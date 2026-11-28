@@ -11054,7 +11054,6 @@ impl Engine {
     /// `vacuum_open_relation` does. As in `expand_vacuum_rel`, every named
     /// relation is first probed with an ACCESS SHARE lock, released at once,
     /// before any is locked for the command itself.
-    #[expect(clippy::type_complexity, reason = "fixed-capacity kept target list")]
     fn lockable_maintenance_targets<'t>(
         &mut self,
         targets: &[ast::MaintenanceTarget<'t>],

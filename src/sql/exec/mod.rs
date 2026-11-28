@@ -24630,6 +24630,54 @@ fn validate_trigger_when(
     Ok(())
 }
 
+fn dml_column_uses_outer(
+    row: &dyn ColumnLookup<'_>,
+    outer: &dyn ColumnLookup<'_>,
+    qualifier: Option<&str>,
+    name: &str,
+) -> Result<bool, SqlError> {
+    if matches!(qualifier, Some("old" | "new")) || outer.column_type_oid(qualifier, name).is_some()
+    {
+        return Ok(true);
+    }
+    if row.col_type(qualifier, name).is_none() {
+        return Ok(qualifier.is_none() || outer.procedural_variable(qualifier, name).is_some());
+    }
+    Ok(!super::eval::column_precedes_variable(
+        Some(outer),
+        qualifier,
+        name,
+    )?)
+}
+
+fn dml_column_stored_form(
+    row: &dyn ColumnLookup<'_>,
+    outer: &dyn ColumnLookup<'_>,
+    qualifier: Option<&str>,
+    name: &str,
+) -> Result<Option<crate::storage::StoredForm>, SqlError> {
+    if dml_column_uses_outer(row, outer, qualifier, name)? {
+        if outer.procedural_variable(qualifier, name).is_some() {
+            match super::guc::active_plan_cache_mode() {
+                super::guc::PlanCacheMode::ForceCustomPlan => {
+                    // Folding a parameter into a constant detoasts its value.
+                    return Ok(None);
+                }
+                super::guc::PlanCacheMode::ForceGenericPlan => {
+                    return outer.stored_form(qualifier, name);
+                }
+                super::guc::PlanCacheMode::Auto => {}
+            }
+        }
+        return Ok(crate::sql::toast::unknown_form(
+            &outer.lookup(qualifier, name)?,
+        ));
+    }
+    Ok(crate::sql::toast::unknown_form(
+        &row.lookup(qualifier, name)?,
+    ))
+}
+
 struct TriggerDmlScope<'t, 'r, 'v, 'd> {
     row: &'r RowCtx<'r, 'v, 'd>,
     outer: &'t dyn ColumnLookup<'v>,
@@ -24653,10 +24701,7 @@ impl<'v> ColumnLookup<'v> for TriggerDmlScope<'_, '_, 'v, '_> {
         qualifier: Option<&str>,
         name: &str,
     ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // This row does not keep its values' stored forms.
-        Ok(crate::sql::toast::unknown_form(
-            &self.lookup(qualifier, name)?,
-        ))
+        dml_column_stored_form(self.row, self.outer, qualifier, name)
     }
 
     fn whole_row_type(&self, table: &str) -> Option<ColType> {
@@ -24699,24 +24744,10 @@ impl<'v> ColumnLookup<'v> for TriggerDmlScope<'_, '_, 'v, '_> {
     }
 
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'v>, SqlError> {
-        if matches!(qualifier, Some("old" | "new"))
-            || self.outer.column_type_oid(qualifier, name).is_some()
-        {
+        if dml_column_uses_outer(self.row, self.outer, qualifier, name)? {
             self.outer.lookup(qualifier, name)
-        } else if qualifier.is_none() && self.row.col_type(None, name).is_none() {
-            self.outer.lookup(None, name)
-        } else if qualifier.is_some()
-            && self.row.col_type(qualifier, name).is_none()
-            && self.outer.procedural_variable(qualifier, name).is_some()
-        {
-            // A parameter qualified by its function's name (`f.a`).
-            self.outer.lookup(qualifier, name)
-        } else if self.row.col_type(qualifier, name).is_none()
-            || super::eval::column_precedes_variable(Some(self.outer), qualifier, name)?
-        {
-            self.row.lookup(qualifier, name)
         } else {
-            self.outer.lookup(qualifier, name)
+            self.row.lookup(qualifier, name)
         }
     }
 
@@ -24807,30 +24838,14 @@ where
         qualifier: Option<&str>,
         name: &str,
     ) -> Result<Option<crate::storage::StoredForm>, SqlError> {
-        Ok(crate::sql::toast::unknown_form(
-            &self.lookup(qualifier, name)?,
-        ))
+        dml_column_stored_form(self.row, self.outer, qualifier, name)
     }
 
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'value>, SqlError> {
-        if matches!(qualifier, Some("old" | "new"))
-            || self.outer.column_type_oid(qualifier, name).is_some()
-        {
+        if dml_column_uses_outer(self.row, self.outer, qualifier, name)? {
             self.outer.lookup(qualifier, name)
-        } else if qualifier.is_none() && self.row.col_type(None, name).is_none() {
-            self.outer.lookup(None, name)
-        } else if qualifier.is_some()
-            && self.row.col_type(qualifier, name).is_none()
-            && self.outer.procedural_variable(qualifier, name).is_some()
-        {
-            // A parameter qualified by its function's name (`f.a`).
-            self.outer.lookup(qualifier, name)
-        } else if self.row.col_type(qualifier, name).is_none()
-            || super::eval::column_precedes_variable(Some(self.outer), qualifier, name)?
-        {
-            self.row.lookup(qualifier, name)
         } else {
-            self.outer.lookup(qualifier, name)
+            self.row.lookup(qualifier, name)
         }
     }
 

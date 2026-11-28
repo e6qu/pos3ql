@@ -4885,6 +4885,18 @@ pub(crate) fn planner_value(name: &str) -> f64 {
     })
 }
 
+/// How the active session chooses a custom or generic plan.
+pub(crate) fn active_plan_cache_mode() -> PlanCacheMode {
+    ACTIVE_GUC.with(|active| {
+        let pointer = active.get();
+        if pointer.is_null() {
+            return PlanCacheMode::Auto;
+        }
+        // SAFETY: `enter_eval_scope` owns the pointer's dynamic extent.
+        unsafe { &*pointer }.plan_cache_mode()
+    })
+}
+
 /// The active `default_statistics_target`.
 pub(crate) fn default_statistics_target() -> usize {
     planner_value("default_statistics_target") as usize

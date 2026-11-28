@@ -303,7 +303,10 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   (`1010`, `1011`). Written rows in `UPDATE ... FROM`, `MERGE`, view
   triggers and partition moves keep the forms checked by fixture `1014`.
   Still open where the form decides a size (`pg_column_size`):
-  - trigger rows on foreign tables and forms passed by logical replication;
+  - trigger rows on foreign tables, forms passed by logical replication,
+    and a routine write's local variable under automatic custom versus
+    generic plan selection. Forced custom and generic plans carry the
+    forms checked in fixture `1014`;
   - `VALUE` of a domain checked by a table write, a routine argument's
     coercion or a validation scan;
   - a SQL function body that returns a parameter without being inlined: its

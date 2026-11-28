@@ -25,13 +25,23 @@ MERGE INTO tu USING (SELECT k + 2 AS k, big, ext FROM src) s ON tu.id = s.k
 MERGE INTO tu USING src ON tu.id = src.k + 2
   WHEN MATCHED THEN UPDATE SET big = src.big, ext = src.ext;
 SELECT id, pg_column_size(big), pg_column_size(ext) FROM tu ORDER BY id;
--- A PL/pgSQL variable holding a stored datum passes it on.
+-- The custom plan detoasts the local variable into a constant. A generic
+-- plan passes the stored datum as a parameter.
+SET plan_cache_mode = force_custom_plan;
 DO $$
 DECLARE v text;
 BEGIN
   SELECT big INTO v FROM src WHERE k = 1;
   UPDATE tu SET big = v WHERE id = 1;
 END $$;
+SET plan_cache_mode = force_generic_plan;
+DO $$
+DECLARE v text;
+BEGIN
+  SELECT big INTO v FROM src WHERE k = 1;
+  UPDATE tu SET big = v WHERE id = 1;
+END $$;
+RESET plan_cache_mode;
 -- An INSTEAD OF trigger's OLD is the view's row flattened, every value
 -- formed anew; NEW holds the written row, a source datum in its stored
 -- form and an unassigned value as OLD holds it.

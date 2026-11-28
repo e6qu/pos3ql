@@ -764,8 +764,9 @@ pub(super) fn merge_through_instead_triggers<'a>(
                                     })
                                     .and_then(|value| {
                                         // A source datum keeps its stored form.
-                                        let catalog =
-                                            super::query::storage_catalog(storage, arena, txn.txid);
+                                        let catalog = crate::sql::query::storage_catalog(
+                                            storage, arena, txn.txid,
+                                        );
                                         let form = crate::sql::toast::passed_form(
                                             expression,
                                             &scope,

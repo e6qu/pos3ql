@@ -4391,8 +4391,9 @@ fn modeled_join_over<'p, 'a: 'p>(
                         special,
                         rel_rows[rel],
                         sized_indexes[rel],
+                        &expressions,
                         planning,
-                    );
+                    )?;
                     loop_rows[rel] = loop_rows[rel].min(unique);
                 }
             }
@@ -6501,11 +6502,8 @@ pub(crate) fn column_of(scope: &QueryScope<'_>, expression: &Expr<'_>) -> Option
     }
 }
 
-/// A plain local table without descendants, indexes, row security or
-/// sampling, read under its own name.
-/// `estimate_num_groups` of a semi join's inner compared columns over
-/// `rows` rows of its one inner relation `rel` (one row without such
-/// columns, as for an empty list).
+/// `estimate_num_groups` for the compared keys of a semi join's one inner
+/// relation, used to size the scans that will be probed by its unique keys.
 #[allow(clippy::too_many_arguments)]
 fn semi_unique_rows(
     storage: &Storage,
@@ -6515,53 +6513,98 @@ fn semi_unique_rows(
     special: &super::joins::SpecialJoin,
     rows: f64,
     indexes: &[super::IndexInfo],
+    expressions: &Expressions<'_, '_>,
     planning: &Arena,
-) -> f64 {
-    let count = usize::from(special.semi_count);
-    if count == 0 {
-        return 1.0;
+) -> Result<f64, SqlError> {
+    use super::GroupVariable;
+
+    let keys = &special.semi_rhs[..usize::from(special.semi_count)];
+    if keys.is_empty() {
+        return Ok(1.0);
     }
     let definition = scope.defs.stored(rel).expect("plain table");
     let slot = scope.slots[rel];
     let statistics = storage.table_statistics(slot, txid);
-    let planner = Planner {
-        variables: super::ExpressionVariables {
-            first: definition.columns().len(),
-            variables: &[],
-        },
-        storage,
-        txid,
-        slot,
-        definition,
-        statistics: &statistics,
-        statistics_key: 0,
-        size: super::relation_size(storage, slot, txid),
-        costs: Costs::current(),
-        indexes,
-        extended: &[],
-        arena: planning,
-    };
-    let mut columns = [0usize; super::joins::MAX_KEYS];
-    for (slot, member) in columns.iter_mut().zip(&special.semi_rhs[..count]) {
-        *slot = usize::from(member.column);
-    }
-    let (groups, _) = super::paths::relation_groups(&planner, &columns[..count], rows);
-    groups.ceil().min(super::clamp_row_est(rows)).max(1.0)
+    let mark = planning.mark();
+    let estimate = (|| {
+        let variables = if keys.iter().any(|key| key.expression_id().is_some()) {
+            let catalog = planning
+                .alloc_slice_with(indexes.len(), |at| indexes[at].catalog)
+                .map_err(|_| crate::sql::eval::arena_full())?;
+            super::expressions::table_expressions(
+                storage,
+                txid,
+                slot,
+                definition,
+                &statistics,
+                catalog,
+                planning,
+            )?
+            .0
+        } else {
+            super::ExpressionVariables {
+                first: definition.columns().len(),
+                variables: &[],
+            }
+        };
+        let planner = Planner {
+            variables,
+            storage,
+            txid,
+            slot,
+            definition,
+            statistics: &statistics,
+            statistics_key: 0,
+            size: super::relation_size(storage, slot, txid),
+            costs: Costs::current(),
+            indexes,
+            extended: &[],
+            arena: planning,
+        };
+        let mut grouping = [GroupVariable::Columns(ColumnSet::EMPTY); super::joins::MAX_KEYS];
+        for (group, key) in grouping.iter_mut().zip(keys) {
+            *group = if let Some(id) = key.expression_id() {
+                let expression = expressions.get(id);
+                let mut columns = ColumnSet::EMPTY;
+                for &(relation, column) in expression.vars.as_slice() {
+                    if usize::from(relation) == rel {
+                        columns.insert(usize::from(column));
+                    }
+                }
+                if expression.ctype == ColType::Bool {
+                    GroupVariable::Boolean(columns)
+                } else if let Some(index) = variables
+                    .variables
+                    .iter()
+                    .position(|variable| *variable.canonical == *expression.canonical)
+                {
+                    GroupVariable::Variable {
+                        variable: variables.first + index,
+                        columns,
+                    }
+                } else {
+                    GroupVariable::Columns(columns)
+                }
+            } else {
+                let column = usize::from(key.column);
+                GroupVariable::Variable {
+                    variable: column,
+                    columns: ColumnSet::from_column(column),
+                }
+            };
+        }
+        Ok(super::paths::estimate_grouping(
+            &planner,
+            &grouping[..keys.len()],
+            rows,
+        ))
+    })();
+    // SAFETY: the estimate and its error carry no arena data.
+    unsafe { planning.rewind_to(mark) };
+    estimate
 }
 
-/// Whether every FROM item of `from` is a plain, analyzed local table the
-/// join search plans, of at least two.
-pub(crate) fn searched_tables<'a>(
-    storage: &Storage,
-    txid: u32,
-    scope: &QueryScope<'_>,
-    from: &'a FromClause<'a>,
-) -> bool {
-    scope.n > 1
-        && scope.n == from.joins.len() + 1
-        && (0..scope.n).all(|table| plain_table(storage, txid, scope, table, source(from, table)))
-}
-
+/// A plain local table the join search can plan.
 fn plain_table(
     storage: &Storage,
     txid: u32,

@@ -251,10 +251,10 @@ items joined by equalities hash the second (`811`); later items join in
 nested loops. `EXPLAIN` with costs of such a join fails with `0A000` naming the
 join node (`810`); `COSTS OFF` prints the tree pos3ql runs. A query of
 analyzed tables reading a shape the search cannot plan (a full join's merged
-column, a `USING` join beside a parenthesized one, a shape the search
-itself declines) fails with `0A000` rather than run that order, and
-`EXPLAIN` of any other join of analyzed tables outside the model fails with
-`0A000` rather than print it (`1001`).
+column, a `USING` join beside a parenthesized one, or a shape the search
+explicitly rejects) fails with `0A000`. The existing `EXPLAIN` paths still
+handle joins with features such as row locking, grouping sets, and
+subplans (`475`, `802`, `474`).
 
 An `UPDATE ... FROM` or `DELETE ... USING` of one plain analyzed FROM table
 without an index on the columns its conditions read runs the hash join or

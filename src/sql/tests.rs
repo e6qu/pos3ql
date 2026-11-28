@@ -69253,7 +69253,7 @@ fn gin_and_spgist_indexes_drive_predicates_catalogs_dml_and_cold_object_scans() 
     engine.commit_wal().unwrap();
     assert!(engine.checkpoint().unwrap());
 
-    let output = data_rows(&run_with(
+    let response = run_with(
         &mut engine,
         &mut budget,
         "SELECT count(*) FROM pg_opclass WHERE opcmethod = 2742;
@@ -69283,7 +69283,10 @@ fn gin_and_spgist_indexes_drive_predicates_catalogs_dml_and_cold_object_scans() 
            WHERE label ~>=~ 'beta' AND label ~<~ 'omega';
          DELETE FROM search_rows WHERE location ~= '(20,20)'::point RETURNING id;
          UPDATE search_rows SET covered = 'matched' WHERE tags && ARRAY[3] RETURNING id",
-    ));
+    );
+    let wire = String::from_utf8_lossy(&response);
+    assert!(!wire.contains("ERROR"), "{wire}");
+    let output = data_rows(&response);
     for expected in [
         "4", "7", "4", "7", "15", "75", "20", "36", "1", "1,3", "1,3", "1,2", "1,2", "2", "3", "2",
     ] {

@@ -4419,8 +4419,9 @@ fn modeled_join_over<'p, 'a: 'p>(
             )?;
             let paths = match planned {
                 Planned::Join(paths) => paths,
-                // A scan the model does not cost is rejected rather than
-                // joined in another order.
+                // Single-relation windows and presorted aggregates can
+                // still use the executor's own scan of this relation.
+                Planned::Outside(_) if n == 1 => return Ok(None),
                 Planned::Outside(shape) => {
                     return Err(crate::sql_err!(
                         crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,

@@ -418,27 +418,53 @@ def identify(connection):
     return rows[0][0] if rows and rows[0] else "unknown"
 
 
+# A realistic row body makes even the small CI dataset span immutable
+# table blocks, so a selective cold index probe competes against an actual
+# multi-block table scan instead of a degenerate one-block fixture.
+BENCHMARK_TABLE = (
+    "CREATE TABLE benchmark_kv("
+    "id integer PRIMARY KEY, hash_key integer NOT NULL, brin_key integer NOT NULL, "
+    "brin_span int4range NOT NULL, gist_span int4range NOT NULL, "
+    "gist_spans int4multirange NOT NULL, gist_address inet NOT NULL, "
+    "gist_location point NOT NULL, "
+    "gin_tags integer[] NOT NULL, gin_document tsvector NOT NULL, "
+    "gist_document tsvector NOT NULL, json_ops jsonb NOT NULL, json_path jsonb NOT NULL, "
+    "spgist_label text NOT NULL, spgist_span int4range NOT NULL, "
+    "spgist_address inet NOT NULL, spgist_location point NOT NULL, "
+    "payload bigint NOT NULL, "
+    "padding text NOT NULL DEFAULT repeat('x', 8192))"
+)
+
+BENCHMARK_INDEXES = (
+    "CREATE INDEX benchmark_hash_lookup ON benchmark_kv USING hash (hash_key)",
+    "CREATE INDEX benchmark_brin_lookup ON benchmark_kv USING brin (brin_key) "
+    "WITH (pages_per_range=32, autosummarize=on)",
+    "CREATE INDEX benchmark_brin_inclusion ON benchmark_kv USING brin "
+    "(brin_span range_inclusion_ops) WITH (pages_per_range=32)",
+    "CREATE INDEX benchmark_gist_inclusion ON benchmark_kv USING gist (gist_span)",
+    "CREATE INDEX benchmark_gist_multirange ON benchmark_kv USING gist (gist_spans)",
+    "CREATE INDEX benchmark_gist_network ON benchmark_kv USING gist (gist_address inet_ops)",
+    "CREATE INDEX benchmark_gist_knn ON benchmark_kv USING gist (gist_location) INCLUDE (id, payload)",
+    "CREATE INDEX benchmark_gin_array ON benchmark_kv USING gin (gin_tags)",
+    "CREATE INDEX benchmark_gin_document ON benchmark_kv USING gin (gin_document)",
+    "CREATE INDEX benchmark_gist_document ON benchmark_kv USING gist (gist_document)",
+    "CREATE INDEX benchmark_gin_json_ops ON benchmark_kv USING gin (json_ops)",
+    "CREATE INDEX benchmark_gin_json_path ON benchmark_kv USING gin (json_path jsonb_path_ops)",
+    "CREATE INDEX benchmark_spgist_prefix ON benchmark_kv USING spgist (spgist_label)",
+    "CREATE INDEX benchmark_spgist_range ON benchmark_kv USING spgist (spgist_span)",
+    "CREATE INDEX benchmark_spgist_network ON benchmark_kv USING spgist (spgist_address inet_ops)",
+    "CREATE INDEX benchmark_spgist_knn ON benchmark_kv USING spgist (spgist_location kd_point_ops) INCLUDE (id, payload)",
+    "CREATE INDEX benchmark_covering "
+    "ON benchmark_kv (id DESC) INCLUDE (payload)",
+)
+
+
 def setup_database(connection, rows, catalog_relations):
     # Setup is untimed and may build many indexes over a large fixture.
     connection.socket.settimeout(max(300, connection.timeout_seconds))
     connection.query("DROP SCHEMA IF EXISTS benchmark_catalog CASCADE")
     connection.query("DROP TABLE IF EXISTS benchmark_kv")
-    # A realistic row body makes even the small CI dataset span immutable
-    # table blocks, so a selective cold index probe competes against an actual
-    # multi-block table scan instead of a degenerate one-block fixture.
-    connection.query(
-        "CREATE TABLE benchmark_kv("
-        "id integer PRIMARY KEY, hash_key integer NOT NULL, brin_key integer NOT NULL, "
-        "brin_span int4range NOT NULL, gist_span int4range NOT NULL, "
-        "gist_spans int4multirange NOT NULL, gist_address inet NOT NULL, "
-        "gist_location point NOT NULL, "
-        "gin_tags integer[] NOT NULL, gin_document tsvector NOT NULL, "
-        "gist_document tsvector NOT NULL, json_ops jsonb NOT NULL, json_path jsonb NOT NULL, "
-        "spgist_label text NOT NULL, spgist_span int4range NOT NULL, "
-        "spgist_address inet NOT NULL, spgist_location point NOT NULL, "
-        "payload bigint NOT NULL, "
-        "padding text NOT NULL DEFAULT repeat('x', 8192))"
-    )
+    connection.query(BENCHMARK_TABLE)
     # Keep setup valid for startup-sized transaction pools smaller than the
     # dataset; each chunk is its own implicit transaction on both engines.
     for first in range(1, rows + 1, 100):
@@ -458,60 +484,8 @@ def setup_database(connection, rows, catalog_relations):
             f"FROM generate_series({first}, {last}) AS value"
         )
     # Build secondary indexes after the bulk load; measured writes still maintain them.
-    connection.query(
-        "CREATE INDEX benchmark_hash_lookup ON benchmark_kv USING hash (hash_key)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_brin_lookup ON benchmark_kv USING brin (brin_key) "
-        "WITH (pages_per_range=32, autosummarize=on)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_brin_inclusion ON benchmark_kv USING brin "
-        "(brin_span range_inclusion_ops) WITH (pages_per_range=32)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_gist_inclusion ON benchmark_kv USING gist (gist_span)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_gist_multirange ON benchmark_kv USING gist (gist_spans)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_gist_network ON benchmark_kv USING gist (gist_address inet_ops)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_gist_knn ON benchmark_kv USING gist (gist_location) INCLUDE (id, payload)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_gin_array ON benchmark_kv USING gin (gin_tags)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_gin_document ON benchmark_kv USING gin (gin_document)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_gist_document ON benchmark_kv USING gist (gist_document)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_gin_json_ops ON benchmark_kv USING gin (json_ops)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_gin_json_path ON benchmark_kv USING gin (json_path jsonb_path_ops)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_spgist_prefix ON benchmark_kv USING spgist (spgist_label)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_spgist_range ON benchmark_kv USING spgist (spgist_span)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_spgist_network ON benchmark_kv USING spgist (spgist_address inet_ops)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_spgist_knn ON benchmark_kv USING spgist (spgist_location kd_point_ops) INCLUDE (id, payload)"
-    )
-    connection.query(
-        "CREATE INDEX benchmark_covering "
-        "ON benchmark_kv (id DESC) INCLUDE (payload)"
-    )
+    for statement in BENCHMARK_INDEXES:
+        connection.query(statement)
     if catalog_relations:
         connection.query("CREATE SCHEMA benchmark_catalog")
         for relation in range(catalog_relations):

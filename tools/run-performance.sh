@@ -28,7 +28,21 @@ INDEX_STATISTICS_SLOTS=4096
 CHECKPOINT_MANIFEST_BYTES=4194304
 OBJECT_STORE_RESPONSE_BYTES=$CHECKPOINT_MANIFEST_BYTES
 
+stop_replicas() {
+  local status=0
+  local replica_pid
+  for replica_pid in $REPLICA_PIDS; do
+    if server_alive "$replica_pid"; then
+      kill "$replica_pid" || status=1
+    fi
+    wait "$replica_pid" || status=1
+  done
+  REPLICA_PIDS=
+  return "$status"
+}
+
 cleanup() {
+  stop_replicas || true
   if [ -n "$SERVER_PID" ] && server_alive "$SERVER_PID"; then
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -38,16 +52,10 @@ cleanup() {
     wait "$S3_PID" 2>/dev/null || true
   fi
   if [ -n "$OBJECT_STORE_CONTAINER" ]; then
-    docker rm -f "$OBJECT_STORE_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -fv "$OBJECT_STORE_CONTAINER" >/dev/null 2>&1 || true
   fi
-  for replica_pid in $REPLICA_PIDS; do
-    if server_alive "$replica_pid"; then
-      kill "$replica_pid" 2>/dev/null || true
-      wait "$replica_pid" 2>/dev/null || true
-    fi
-  done
   if [ -n "$POSTGRES_CONTAINER" ]; then
-    docker rm -f "$POSTGRES_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -fv "$POSTGRES_CONTAINER" >/dev/null 2>&1 || true
   fi
   release_test_ports
   if [ -n "$WORK" ] && [ -d "$WORK" ]; then
@@ -511,7 +519,7 @@ start_postgresql_baseline() {
 
 stop_postgresql_baseline() {
   if [ -n "$POSTGRES_CONTAINER" ]; then
-    docker rm -f "$POSTGRES_CONTAINER" >/dev/null
+    docker rm -fv "$POSTGRES_CONTAINER" >/dev/null
     POSTGRES_CONTAINER=
   fi
   POSTGRES_PORT=
@@ -870,13 +878,18 @@ if [ "$MODE" = full ]; then
   python3 "$ROOT/tools/pg-query.py" --port "$POS3QL_PORT" \
     "CREATE PUBLICATION benchmark_scale_publication FOR TABLE benchmark_kv" >/dev/null
   REPLICA_TARGETS=
-  REPLICA_COUNT=$REPLICA_SETTING
-  for ((replica = 1; replica <= REPLICA_COUNT; replica++)); do
+  REPLICA_SCHEMA=$(PYTHONPATH="$ROOT/tools" python3 -c '
+from benchmark import BENCHMARK_INDEXES, BENCHMARK_TABLE
+print("; ".join((BENCHMARK_TABLE, *BENCHMARK_INDEXES)))
+')
+  for ((replica = 1; replica <= REPLICA_SETTING; replica++)); do
     replica_port=$(claim_test_port "" $((19800 + replica * 10)) $((19809 + replica * 10)))
     replica_operations_port=$(claim_test_port "" 19900 19999)
     launch_replica "replica-$replica" "$replica_port" "$replica_operations_port"
+    python3 "$ROOT/tools/pg-query.py" --port "$replica_port" "$REPLICA_SCHEMA" >/dev/null
+    # PostgreSQL requires CREATE SUBSCRIPTION with slot creation to stand alone.
     python3 "$ROOT/tools/pg-query.py" --port "$replica_port" \
-      "CREATE TABLE benchmark_kv(id integer PRIMARY KEY, hash_key integer NOT NULL, brin_key integer NOT NULL, brin_span int4range NOT NULL, gist_span int4range NOT NULL, gist_spans int4multirange NOT NULL, gist_address inet NOT NULL, gist_location point NOT NULL, gin_tags integer[] NOT NULL, gin_document tsvector NOT NULL, gist_document tsvector NOT NULL, json_ops jsonb NOT NULL, json_path jsonb NOT NULL, spgist_label text NOT NULL, spgist_span int4range NOT NULL, spgist_address inet NOT NULL, spgist_location point NOT NULL, payload bigint NOT NULL, padding text NOT NULL DEFAULT repeat('x', 8192)); CREATE INDEX benchmark_hash_lookup ON benchmark_kv USING hash (hash_key); CREATE INDEX benchmark_brin_lookup ON benchmark_kv USING brin (brin_key) WITH (pages_per_range=32, autosummarize=on); CREATE INDEX benchmark_brin_inclusion ON benchmark_kv USING brin (brin_span range_inclusion_ops) WITH (pages_per_range=32); CREATE INDEX benchmark_gist_inclusion ON benchmark_kv USING gist (gist_span); CREATE INDEX benchmark_gist_multirange ON benchmark_kv USING gist (gist_spans); CREATE INDEX benchmark_gist_network ON benchmark_kv USING gist (gist_address inet_ops); CREATE INDEX benchmark_gist_knn ON benchmark_kv USING gist (gist_location) INCLUDE (id, payload); CREATE INDEX benchmark_gin_array ON benchmark_kv USING gin (gin_tags); CREATE INDEX benchmark_gin_document ON benchmark_kv USING gin (gin_document); CREATE INDEX benchmark_gist_document ON benchmark_kv USING gist (gist_document); CREATE INDEX benchmark_gin_json_ops ON benchmark_kv USING gin (json_ops); CREATE INDEX benchmark_gin_json_path ON benchmark_kv USING gin (json_path jsonb_path_ops); CREATE INDEX benchmark_spgist_prefix ON benchmark_kv USING spgist (spgist_label); CREATE INDEX benchmark_spgist_range ON benchmark_kv USING spgist (spgist_span); CREATE INDEX benchmark_spgist_network ON benchmark_kv USING spgist (spgist_address inet_ops); CREATE INDEX benchmark_spgist_knn ON benchmark_kv USING spgist (spgist_location kd_point_ops) INCLUDE (id, payload); CREATE SUBSCRIPTION benchmark_scale_subscription_$replica CONNECTION 'host=127.0.0.1 port=$POS3QL_PORT user=postgres dbname=postgres application_name=performance_replica_$replica sslmode=disable' PUBLICATION benchmark_scale_publication" >/dev/null
+      "CREATE SUBSCRIPTION benchmark_scale_subscription_$replica CONNECTION 'host=127.0.0.1 port=$POS3QL_PORT user=postgres dbname=postgres application_name=performance_replica_$replica sslmode=disable' PUBLICATION benchmark_scale_publication" >/dev/null
     python3 "$ROOT/tools/pg-query.py" --port "$replica_port" --expect "$SCALE_ROWS" \
       --timeout 30 "SELECT count(*) FROM benchmark_kv" >/dev/null
     REPLICA_TARGETS="$REPLICA_TARGETS --target 127.0.0.1:$replica_port --operations-port $replica_operations_port"
@@ -891,6 +904,8 @@ if [ "$MODE" = full ]; then
       --clients "$CLIENTS" --operations "$OPERATIONS" --rows "$ROWS" --check \
       --output "$OUTPUT/logical-replicas-$replica.json" >/dev/null
   done
+  stop_replicas
+  stop_pos3ql
 
   start_postgresql_baseline host-available
   run_full_postgresql_suite postgresql18

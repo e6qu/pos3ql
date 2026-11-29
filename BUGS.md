@@ -1,7 +1,7 @@
 # Blocked defects
 
 One known defect cannot be repaired within the runtime rules (reviewed
-2026-11-29). The rehearsal checkpoint capacity fix is recorded in
+2026-11-29). The rehearsal checkpoint capacity and replica setup fixes are recorded in
 [PLAN.md](PLAN.md#measure-a-first-deployment-baseline).
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.

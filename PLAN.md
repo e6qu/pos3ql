@@ -178,7 +178,8 @@ the pull executor.
    sorted runs held in `plan_build_bytes` leases (`54000` today).
 4. [x] `DECLARE` and PL/pgSQL `OPEN` plan for `cursor_tuple_fraction`;
    `EXPLAIN DECLARE` shows that plan, adding `Materialize` for a scrollable
-   cursor when its nodes cannot run backward (`995`).
+   cursor when its nodes cannot run backward (`995`). The fixture loads the
+   same seed rows in bounded transactions for the 256 KiB forced-spill run.
 5. [ ] Keep grouped and set-operation cursor plans sensitive to the tuple
    fraction. Make `EXPLAIN` of a scrollable cursor needing `Materialize`
    work with `ANALYZE` and with InitPlans (each `0A000` today).

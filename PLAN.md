@@ -92,7 +92,9 @@ debugging session.
 1. [ ] `tools/run-performance.sh full` and
    `tools/run-performance-matrix.sh full` complete on the current revision
    with MinIO and SeaweedFS; fix at the root whatever fails. The last retained
-   matrix is revision `90861f1b` (2026-09-23).
+   matrix is revision `90861f1b` (2026-09-23). The runner rehearsal reserves
+   4 MiB for manifest serialization and the matching object response, so
+   checkpoint setup can retain the analyzed distribution data.
 2. [x] Count submitted object-store HTTP requests and body bytes by operation
    in `/metrics`. Report the workload interval per completed autocommit
    transaction on every backend. Compare fixture startup with independent

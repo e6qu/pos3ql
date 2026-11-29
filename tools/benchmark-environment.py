@@ -48,6 +48,8 @@ def main():
     parser.add_argument("--definition-image-slots", type=int, required=True)
     parser.add_argument("--table-metadata-bytes", type=int, required=True)
     parser.add_argument("--table-metadata-leases", type=int, required=True)
+    parser.add_argument("--checkpoint-manifest-bytes", type=int, required=True)
+    parser.add_argument("--object-store-response-bytes", type=int, required=True)
     parser.add_argument("--statistics-bytes", type=int, required=True)
     parser.add_argument("--statistics-leases", type=int, required=True)
     parser.add_argument("--index-statistics-slots", type=int, required=True)
@@ -93,6 +95,8 @@ def main():
     if any(value % 64 for value in
            (args.row_work_bytes, args.table_metadata_bytes, args.statistics_bytes)):
         parser.error("row-work-bytes, table-metadata-bytes and statistics-bytes must be multiples of 64")
+    if not 0 < args.checkpoint_manifest_bytes <= args.object_store_response_bytes:
+        parser.error("object-store response capacity must cover the positive checkpoint manifest capacity")
     if not math.isfinite(args.checkpoint_duration_seconds) or args.checkpoint_duration_seconds < 0:
         parser.error("checkpoint duration must be nonnegative and finite")
     if not math.isfinite(args.object_latency_ms) or args.object_latency_ms < 0:
@@ -142,6 +146,8 @@ def main():
             "definition_image_slots": args.definition_image_slots,
             "table_metadata_bytes": args.table_metadata_bytes,
             "table_metadata_leases": args.table_metadata_leases,
+            "checkpoint_manifest_bytes": args.checkpoint_manifest_bytes,
+            "object_store_response_bytes": args.object_store_response_bytes,
             "statistics_bytes": args.statistics_bytes,
             "statistics_leases": args.statistics_leases,
             "index_statistics_slots": args.index_statistics_slots,

@@ -37,6 +37,8 @@ class BenchmarkEnvironmentTests(unittest.TestCase):
             "--definition-image-slots", "256",
             "--table-metadata-bytes", "67108864",
             "--table-metadata-leases", "8192",
+            "--checkpoint-manifest-bytes", "4194304",
+            "--object-store-response-bytes", "4194304",
             "--statistics-bytes", "1048576",
             "--statistics-leases", "1024",
             "--index-statistics-slots", "4096",
@@ -106,6 +108,8 @@ class BenchmarkEnvironmentTests(unittest.TestCase):
 
         self.assertEqual(result["hardware_description"], "fixed host type")
         self.assertEqual(result["suite"]["catalog_relations"], 128)
+        self.assertEqual(result["suite"]["checkpoint_manifest_bytes"], 4194304)
+        self.assertEqual(result["suite"]["object_store_response_bytes"], 4194304)
         self.assertEqual(result["suite"]["execution_control_bytes"], 262144)
         self.assertEqual(result["suite"]["execution_control_leases"], 256)
         self.assertEqual(result["suite"]["cache_storage_description"], "local NVMe")
@@ -143,6 +147,15 @@ class BenchmarkEnvironmentTests(unittest.TestCase):
                 completed = subprocess.run(arguments, text=True, capture_output=True)
                 self.assertNotEqual(completed.returncode, 0)
                 self.assertIn(message, completed.stderr)
+
+    def test_rejects_response_capacity_that_cannot_read_its_checkpoint(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            arguments = self.arguments(pathlib.Path(temporary))
+            arguments[arguments.index("--object-store-response-bytes") + 1] = "524288"
+            completed = subprocess.run(arguments, text=True, capture_output=True)
+
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("response capacity must cover", completed.stderr)
 
     def test_rejects_plaintext_independently_operated_service(self):
         with tempfile.TemporaryDirectory() as temporary:

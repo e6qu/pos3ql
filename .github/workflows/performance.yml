@@ -44,6 +44,7 @@ jobs:
         env:
           REPETITIONS: ${{ inputs.repetitions || '1' }}
           POS3QL_BENCH_ROWS: "1000"
+          POS3QL_BENCH_TABLE_CAPACITY: "2048"
           POS3QL_BENCH_CLIENTS: "4"
           POS3QL_BENCH_OPERATIONS: "64"
         run: |

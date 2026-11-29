@@ -62,6 +62,11 @@ class BenchmarkMatrixReportTest(unittest.TestCase):
                 "request_metrics_available": request_metrics,
             },
         }
+        if deployment:
+            environment["suite"].update({
+                "checkpoint_manifest_bytes": 4194304,
+                "object_store_response_bytes": 4194304,
+            })
         (directory / "environment.json").write_text(json.dumps(environment))
         metrics = None
         if request_metrics:

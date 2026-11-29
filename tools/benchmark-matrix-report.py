@@ -45,6 +45,7 @@ DEPLOYMENT_PAIRS = (
     ("cold-start scan", "cold-object-scan", "postgresql18-scan", "postgresql18-matched-scan"),
     ("update and commit", "concurrent-update", "postgresql18-update", "postgresql18-matched-update"),
 )
+CHECKPOINT_CAPACITY_FIELDS = ("checkpoint_manifest_bytes", "object_store_response_bytes")
 STATISTICS_CAPACITY_FIELDS = (
     "statistics_bytes",
     "statistics_leases",
@@ -90,6 +91,11 @@ def load_run(directory):
     for field in STATISTICS_CAPACITY_FIELDS:
         if type(suite[field]) is not int or suite[field] <= 0:
             raise SystemExit(f"{directory.name} suite {field} must be a positive integer")
+    if any(field in suite for field in CHECKPOINT_CAPACITY_FIELDS):
+        if any(type(suite.get(field)) is not int for field in CHECKPOINT_CAPACITY_FIELDS):
+            raise SystemExit(f"{directory.name} must record both checkpoint capacities in bytes")
+        if not 0 < suite["checkpoint_manifest_bytes"] <= suite["object_store_response_bytes"]:
+            raise SystemExit(f"{directory.name} object-store response capacity cannot cover its checkpoint manifest")
     if suite["statistics_bytes"] % 64:
         raise SystemExit(f"{directory.name} suite statistics_bytes must be a multiple of 64")
     results = {}
@@ -130,8 +136,8 @@ def main():
             raise SystemExit(f"{backend} used a different git commit")
         if environment["pos3ql_binary_sha256"] != reference_environment["pos3ql_binary_sha256"]:
             raise SystemExit(f"{backend} used a different pos3ql binary")
-        for field in SUITE_IDENTITY_FIELDS:
-            if environment["suite"][field] != reference_suite[field]:
+        for field in (*SUITE_IDENTITY_FIELDS, *CHECKPOINT_CAPACITY_FIELDS):
+            if environment["suite"].get(field) != reference_suite.get(field):
                 raise SystemExit(f"{backend} used a different suite {field}")
 
     pairs = CHECKPOINT_PAIRS if reference_suite["mode"] == "checkpoint" else FULL_PAIRS

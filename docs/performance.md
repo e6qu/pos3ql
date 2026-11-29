@@ -166,7 +166,8 @@ combined report. MinIO and SeaweedFS run on the benchmark host without injected
 latency. All three runs read request and byte counters from pos3ql.
 
 The Performance Rehearsal workflow runs the full scenario matrix on a GitHub
-runner with 1,000 rows, four clients and 64 operations per client. It runs once
+runner with 1,000 rows, capacity for 2,048 rows, four clients and 64
+operations per client. It runs once
 on harness changes. Manual runs can repeat the matrix three times on the same
 runner. Download the raw results and reports from the workflow artifacts.
 
@@ -213,7 +214,8 @@ tools/run-performance.sh full ./performance-results/representative
 The output directory contains:
 
 - an environment manifest: commit, binary hash, toolchain, machine, resources,
-  workload sizing, disk cache size, timeout and catalog view count;
+  workload sizing, checkpoint and object response capacities, disk cache size,
+  timeout and catalog view count;
 - one raw JSON file per workload, recovery JSON for initial, warm-disk and
   empty-local-cache starts, and one freshness interval per logical replica;
 - `postgresql-server.json` and `postgresql-matched-server.json` with

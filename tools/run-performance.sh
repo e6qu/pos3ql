@@ -23,6 +23,10 @@ REPLICA_PIDS=
 STATISTICS_BYTES=1048576
 STATISTICS_LEASES=1024
 INDEX_STATISTICS_SLOTS=4096
+# ANALYZE distributions are hex-encoded in the manifest. Leave room for
+# both the encoded statistics and the catalog, and reserve the same read bound.
+CHECKPOINT_MANIFEST_BYTES=4194304
+OBJECT_STORE_RESPONSE_BYTES=$CHECKPOINT_MANIFEST_BYTES
 
 cleanup() {
   if [ -n "$SERVER_PID" ] && server_alive "$SERVER_PID"; then
@@ -347,7 +351,8 @@ object_store_session_token = $OBJECT_STORE_SESSION_TOKEN
 object_store_addressing = $OBJECT_STORE_ADDRESSING
 object_store_tls = $OBJECT_STORE_TLS
 object_store_tls_ca_file = $OBJECT_STORE_TLS_CA_FILE
-object_store_response_bytes = 512 KiB
+checkpoint_manifest_bytes = $CHECKPOINT_MANIFEST_BYTES
+object_store_response_bytes = $OBJECT_STORE_RESPONSE_BYTES
 object_store_get_slots = 4
 wal_upload = on
 wal_upload_sync = on
@@ -643,6 +648,8 @@ python3 "$ROOT/tools/benchmark-environment.py" \
   --row-overlay-slots "$TABLE_CAPACITY" --row-work-bytes 8388608 \
   --row-work-leases 128 --execution-control-bytes 262144 --execution-control-leases 256 --definition-image-slots 256 \
   --table-metadata-bytes 67108864 --table-metadata-leases 8192 \
+  --checkpoint-manifest-bytes "$CHECKPOINT_MANIFEST_BYTES" \
+  --object-store-response-bytes "$OBJECT_STORE_RESPONSE_BYTES" \
   --statistics-bytes "$STATISTICS_BYTES" --statistics-leases "$STATISTICS_LEASES" \
   --index-statistics-slots "$INDEX_STATISTICS_SLOTS" \
   --operations "$OPERATIONS" --clients "$CLIENTS" \

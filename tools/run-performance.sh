@@ -206,7 +206,6 @@ else
     docker run -d --name "$OBJECT_STORE_CONTAINER" -p "$S3_PORT:8333" \
       -e AWS_ACCESS_KEY_ID="$OBJECT_STORE_ACCESS_KEY" \
       -e AWS_SECRET_ACCESS_KEY="$OBJECT_STORE_SECRET_KEY" \
-      -e S3_BUCKET="$OBJECT_STORE_BUCKET" \
       "$OBJECT_STORE_IMAGE" mini -dir=/data >/dev/null
   fi
 fi
@@ -232,11 +231,18 @@ if [ "$OBJECT_STORE" != external ]; then
   done
 fi
 if [ -n "$OBJECT_STORE_CONTAINER" ]; then
+  bucket_url="http://$OBJECT_STORE_ENDPOINT/$OBJECT_STORE_BUCKET"
+  list_url="$bucket_url?encoding-type=url&list-type=2&max-keys=1"
+  s3_curl=(--fail --silent --max-time 2 --output /dev/null
+    --aws-sigv4 "aws:amz:$OBJECT_STORE_REGION:s3"
+    --user "$OBJECT_STORE_ACCESS_KEY:$OBJECT_STORE_SECRET_KEY")
   for attempt in $(seq 1 100); do
-    if curl --silent --output /dev/null "http://$OBJECT_STORE_ENDPOINT/"; then break; fi
+    if curl "${s3_curl[@]}" "$list_url"; then break; fi
+    if curl "${s3_curl[@]}" --show-error --request PUT "$bucket_url" &&
+       curl "${s3_curl[@]}" "$list_url"; then break; fi
     if [ "$attempt" = 100 ]; then
       docker logs "$OBJECT_STORE_CONTAINER" >&2
-      echo "$OBJECT_STORE S3 API did not become ready" >&2
+      echo "$OBJECT_STORE did not serve the benchmark bucket" >&2
       exit 1
     fi
     sleep 0.2
@@ -248,11 +254,6 @@ if [ -n "$METRICS" ]; then
     if [ "$attempt" = 100 ]; then echo "object-store metrics did not start" >&2; exit 1; fi
     sleep 0.05
   done
-elif [ "$OBJECT_STORE" = minio ]; then
-  curl --fail --silent --show-error \
-    --aws-sigv4 "aws:amz:$OBJECT_STORE_REGION:s3" \
-    --user "$OBJECT_STORE_ACCESS_KEY:$OBJECT_STORE_SECRET_KEY" \
-    --request PUT "http://$OBJECT_STORE_ENDPOINT/$OBJECT_STORE_BUCKET" >/dev/null
 fi
 if [ -n "$OBJECT_STORE_CONTAINER" ]; then
   OBJECT_STORE_IMAGE_ID=$(docker inspect --format '{{.Image}}' "$OBJECT_STORE_CONTAINER")

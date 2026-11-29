@@ -172,8 +172,9 @@ latency. All three runs read request and byte counters from pos3ql.
 The Performance Rehearsal workflow runs the full scenario matrix on a GitHub
 runner with 1,000 rows, capacity for 2,048 rows, four clients and 64
 operations per client. It runs once
-on harness changes. Manual runs can repeat the matrix three times on the same
-runner. Download the raw results and reports from the workflow artifacts.
+on harness changes and supports manual runs. Download the raw results and reports
+from the workflow artifacts. For the three-repeat baseline, run the matrix three
+times on the same dedicated host, retaining each output directory.
 
 ### External object storage
 

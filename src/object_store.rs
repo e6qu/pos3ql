@@ -527,6 +527,13 @@ impl Client {
         }
     }
 
+    pub(crate) fn get_readiness_probe(&mut self, key: &str) -> Result<GetResult, Error> {
+        match self {
+            Self::S3(client) => client.get_readiness_probe(key),
+            Self::Simulator(client) => client.get(key, None),
+        }
+    }
+
     /// Bytes returned by the most recent successful GET.
     pub(crate) fn body_bytes(&self) -> &[u8] {
         match self {

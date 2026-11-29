@@ -38,7 +38,14 @@ def main():
         after = json.loads(args.after.read_text(encoding="utf-8"))
         metrics = subtract_metrics(after, before)
     if args.verify_fixture is not None:
-        totals = {key: value for key, value in metrics.items() if key != "by_operation"}
+        probe = metrics["by_operation"]["readiness_get"]
+        totals = {
+            **{key: metrics[key] + probe[key] for key in (
+                "request_body_bytes", "response_body_bytes", "errors",
+            )},
+            "schema_version": metrics["schema_version"],
+            "requests": {**metrics["requests"], "get": metrics["requests"]["get"] + probe["requests"]},
+        }
         deadline = time.monotonic() + 2
         while True:
             fixture = read_metrics(args.verify_fixture)

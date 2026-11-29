@@ -274,7 +274,8 @@ production code never calls a private endpoint.
 The operations listener exposes process-lifetime counter families
 `pos3ql_object_store_requests_total`, `pos3ql_object_store_request_body_bytes_total`,
 `pos3ql_object_store_response_body_bytes_total` and `pos3ql_object_store_errors_total`
-with an `operation` label of `put`, `get`, `range_get`, `list` or `delete`. A
+with an `operation` label of `put`, `get`, `range_get`, `list`, `delete` or
+`readiness_get` for readiness and metrics requests that read the writer fence. A
 request counts when the transport accepts its complete HTTP header. Each
 retry that reaches that point adds another request. Body counts cover payload
 handled by the client, including response error bodies and any partial body
@@ -284,10 +285,12 @@ status, including expected probes that return 404 and conditional requests
 that return 412.
 
 The workload's object counts are the difference between two process snapshots.
-They include background traffic during that interval. Divide the total requests
-and body bytes by completed autocommit operations for the per-transaction
-figures. Update latency starts when the client sends the SQL statement and
-ends when the server acknowledges the implicit commit. The PostgreSQL
+They include background traffic during that interval. The benchmark retains
+`readiness_get` in the raw results and excludes it from the per-transaction
+figures so the measurement itself does not inflate them. It divides the
+remaining requests and body bytes by completed autocommit operations. Update
+latency starts when the client sends the SQL statement and ends when the
+server acknowledges the implicit commit. The PostgreSQL
 controls report the same latency for updates and use warm point and scan
 samples. Their durable storage is local.
 

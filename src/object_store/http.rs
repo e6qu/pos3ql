@@ -399,12 +399,25 @@ impl S3Client {
     /// [`Self::body_bytes`] afterwards. When a non-blocking GET is in
     /// progress, advances it instead of starting a new request.
     pub fn get(&mut self, key: &str, range: Option<ByteRange>) -> Result<GetResult, S3Error> {
+        self.get_with_operation(key, range, Operation::get(range.is_some()))
+    }
+
+    pub(super) fn get_readiness_probe(&mut self, key: &str) -> Result<GetResult, S3Error> {
+        self.get_with_operation(key, None, Operation::ReadinessGet)
+    }
+
+    fn get_with_operation(
+        &mut self,
+        key: &str,
+        range: Option<ByteRange>,
+        operation: Operation,
+    ) -> Result<GetResult, S3Error> {
         if self.pending.is_some() {
             return self.advance_pending();
         }
         if !self.async_gets {
             let response = self.request(
-                Operation::get(range.is_some()),
+                operation,
                 key,
                 "",
                 &[],
@@ -419,14 +432,7 @@ impl S3Client {
                     .ok_or(S3Error::Protocol("GET response missing ETag"))?,
             });
         }
-        self.begin_nonblocking(
-            Operation::get(range.is_some()),
-            key,
-            "",
-            &[],
-            Precondition::None,
-            range,
-        )?;
+        self.begin_nonblocking(operation, key, "", &[], Precondition::None, range)?;
         self.advance_pending()
     }
 

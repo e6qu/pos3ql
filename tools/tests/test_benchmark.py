@@ -54,7 +54,7 @@ class BenchmarkTest(unittest.TestCase):
             return benchmark.object_metrics_from_text("\n".join(
                 f'pos3ql_object_store_{counter}_total{{operation="{operation}"}} '
                 f'{counts.get((operation, counter), 0)}'
-                for operation in benchmark.OBJECT_OPERATIONS
+                for operation in benchmark.OBJECT_TRAFFIC_OPERATIONS
                 for counter in benchmark.OBJECT_COUNTERS
             ))
 
@@ -65,6 +65,8 @@ class BenchmarkTest(unittest.TestCase):
             ("range_get", "requests"): 1,
             ("range_get", "response_body_bytes"): 30,
             ("range_get", "errors"): 1,
+            ("readiness_get", "requests"): 1,
+            ("readiness_get", "response_body_bytes"): 35,
         })
         interval = benchmark.subtract_metrics(after, before)
         combined = benchmark.sum_object_metrics([interval, interval])
@@ -73,6 +75,8 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(combined["request_body_bytes"], 14)
         self.assertEqual(combined["response_body_bytes"], 60)
         self.assertEqual(combined["errors"], 2)
+        self.assertEqual(combined["by_operation"]["readiness_get"]["requests"], 2)
+        self.assertEqual(combined["by_operation"]["readiness_get"]["response_body_bytes"], 70)
         self.assertEqual(combined["by_operation"]["range_get"], {
             "requests": 2, "request_body_bytes": 0, "response_body_bytes": 60, "errors": 2,
         })

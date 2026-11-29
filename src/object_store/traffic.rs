@@ -8,6 +8,7 @@ pub(super) enum Operation {
     Put,
     Get,
     RangeGet,
+    ReadinessGet,
     List,
     Delete,
 }
@@ -18,13 +19,13 @@ impl Operation {
     }
 
     pub(super) fn is_get(self) -> bool {
-        matches!(self, Self::Get | Self::RangeGet)
+        matches!(self, Self::Get | Self::RangeGet | Self::ReadinessGet)
     }
 
     pub(super) const fn http_method(self) -> &'static str {
         match self {
             Self::Put => "PUT",
-            Self::Get | Self::RangeGet | Self::List => "GET",
+            Self::Get | Self::RangeGet | Self::ReadinessGet | Self::List => "GET",
             Self::Delete => "DELETE",
         }
     }
@@ -34,6 +35,7 @@ impl Operation {
             Self::Put => "put",
             Self::Get => "get",
             Self::RangeGet => "range_get",
+            Self::ReadinessGet => "readiness_get",
             Self::List => "list",
             Self::Delete => "delete",
         }
@@ -60,10 +62,11 @@ impl Operation {
     }
 }
 
-const OPERATIONS: [Operation; 5] = [
+const OPERATIONS: [Operation; 6] = [
     Operation::Put,
     Operation::Get,
     Operation::RangeGet,
+    Operation::ReadinessGet,
     Operation::List,
     Operation::Delete,
 ];

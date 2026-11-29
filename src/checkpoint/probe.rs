@@ -185,7 +185,10 @@ impl WriterProbe {
                     deadline: now + REQUEST_TIMEOUT,
                     attempts: attempts + 1,
                 };
-                (attempts + 1, self.client.get(WRITER_FENCE_KEY, None))
+                (
+                    attempts + 1,
+                    self.client.get_readiness_probe(WRITER_FENCE_KEY),
+                )
             }
             State::Active { deadline, attempts } => {
                 if deadline <= now {

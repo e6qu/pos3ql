@@ -74,8 +74,12 @@ curl --fail http://127.0.0.1:9187/capacity
 | `/livez`, `/healthz` | 200 | The event loop answered. |
 | `/readyz` | 200 | Startup finished, durable progress is healthy, and this process still owns the writer fence. |
 | `/readyz` | 503 | Journal (WAL) publication or remote checkpoint work failed, object storage is unavailable, or another process owns the writer fence. |
-| `/metrics` | 200 | Prometheus text: readiness, connections, query workspaces, active leases and waiters, WAL, row memory, checkpoint pressure, cache traffic, immutable-block object requests, result streams and spooled results by reason. |
+| `/metrics` | 200 | Prometheus text: readiness, connections, query workspaces, active leases and waiters, WAL, row memory, checkpoint pressure, cache traffic, object-store HTTP requests and body bytes by operation, result streams and spooled results by reason. |
 | `/capacity` | 200 | JSON: current use, waiting work, and startup limits for memory, connections, query workspaces, WAL, row heap, caches, catalogs, prepared transactions, replication, and whether credential rotation is configured. |
+
+Object-store counters include a `readiness_get` series for the writer-fence
+reads made by the operations listener. See [performance](performance.md#measured-scenarios)
+for the counter definitions.
 
 Only `GET` over HTTP/1.0 or HTTP/1.1 is accepted; other methods and unknown
 paths fail explicitly. Responses are uncacheable and close the connection.

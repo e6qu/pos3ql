@@ -18,6 +18,7 @@ import time
 
 RESULT_SCHEMA_VERSION = 1
 OBJECT_OPERATIONS = ("delete", "get", "list", "put", "range_get")
+OBJECT_TRAFFIC_OPERATIONS = (*OBJECT_OPERATIONS, "readiness_get")
 OBJECT_COUNTERS = ("requests", "request_body_bytes", "response_body_bytes", "errors")
 OBJECT_SAMPLE = re.compile(
     r'pos3ql_object_store_(\w+)_total\{operation="(\w+)"\} ([0-9]+)'
@@ -130,7 +131,7 @@ def read_metrics(path):
 
 
 def object_metrics_from_text(exposition):
-    by_operation = {operation: {} for operation in OBJECT_OPERATIONS}
+    by_operation = {operation: {} for operation in OBJECT_TRAFFIC_OPERATIONS}
     for line in exposition.splitlines():
         match = OBJECT_SAMPLE.fullmatch(line)
         if not match:
@@ -151,9 +152,9 @@ def object_metrics_from_text(exposition):
 def object_metrics_from_operations(by_operation):
     return {
         "schema_version": 1,
-        "requests": {operation: values["requests"] for operation, values in by_operation.items()},
+        "requests": {operation: by_operation[operation]["requests"] for operation in OBJECT_OPERATIONS},
         **{
-            counter: sum(values[counter] for values in by_operation.values())
+            counter: sum(by_operation[operation][counter] for operation in OBJECT_OPERATIONS)
             for counter in OBJECT_COUNTERS if counter != "requests"
         },
         "by_operation": by_operation,
@@ -185,7 +186,7 @@ def subtract_metrics(after, before):
                 - before["by_operation"][operation][counter]
                 for counter in OBJECT_COUNTERS
             }
-            for operation in OBJECT_OPERATIONS
+            for operation in OBJECT_TRAFFIC_OPERATIONS
         }
         if any(value < 0 for counters in delta.values() for value in counters.values()):
             raise RuntimeError("object-store counters went backwards during the workload")
@@ -208,7 +209,7 @@ def sum_object_metrics(intervals):
             counter: sum(interval["by_operation"][operation][counter] for interval in intervals)
             for counter in OBJECT_COUNTERS
         }
-        for operation in OBJECT_OPERATIONS
+        for operation in OBJECT_TRAFFIC_OPERATIONS
     })
 
 

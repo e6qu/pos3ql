@@ -46,6 +46,7 @@ DEPLOYMENT_PAIRS = (
     ("update and commit", "concurrent-update", "postgresql18-update", "postgresql18-matched-update"),
 )
 CHECKPOINT_CAPACITY_FIELDS = ("checkpoint_manifest_bytes", "object_store_response_bytes")
+ADDITIONAL_CAPACITY_FIELDS = (*CHECKPOINT_CAPACITY_FIELDS, "replica_copy_reserve_bytes")
 STATISTICS_CAPACITY_FIELDS = (
     "statistics_bytes",
     "statistics_leases",
@@ -136,7 +137,7 @@ def main():
             raise SystemExit(f"{backend} used a different git commit")
         if environment["pos3ql_binary_sha256"] != reference_environment["pos3ql_binary_sha256"]:
             raise SystemExit(f"{backend} used a different pos3ql binary")
-        for field in (*SUITE_IDENTITY_FIELDS, *CHECKPOINT_CAPACITY_FIELDS):
+        for field in (*SUITE_IDENTITY_FIELDS, *ADDITIONAL_CAPACITY_FIELDS):
             if environment["suite"].get(field) != reference_suite.get(field):
                 raise SystemExit(f"{backend} used a different suite {field}")
 

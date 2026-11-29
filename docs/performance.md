@@ -125,7 +125,11 @@ tools/run-performance.sh [smoke|full|checkpoint] [output-directory]
 
 `full` needs at least four clients so the synchronized update workload can
 enforce the group-commit amplification gate. Table capacity must cover the setup
-rows plus every row the clients insert.
+rows plus every row the clients insert. Each logical replica reserves an
+additional 32 KiB per snapshot row in its fixed row buffer, journal file,
+transaction journal buffer and journal upload buffer. The snapshot includes
+setup rows and measured inserts, and the replica copies it in one transaction.
+These reserves are sized for the benchmark's 8 KiB padding column.
 
 ```sh
 POS3QL_BENCH_ROWS=1000 POS3QL_BENCH_TABLE_CAPACITY=2048 \

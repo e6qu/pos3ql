@@ -57,6 +57,7 @@ def main():
     parser.add_argument("--clients", type=int, required=True)
     parser.add_argument("--catalog-relations", type=int, required=True)
     parser.add_argument("--replicas", type=int, required=True)
+    parser.add_argument("--replica-copy-reserve-bytes", type=int, required=True)
     parser.add_argument("--object-latency-ms", type=float, required=True)
     parser.add_argument("--object-latency-injected", type=int, choices=(0, 1), required=True)
     parser.add_argument("--object-store-implementation", required=True)
@@ -103,6 +104,10 @@ def main():
         parser.error("object latency must be nonnegative and finite")
     if args.mode == "checkpoint" and args.checkpoint_duration_seconds == 0:
         parser.error("checkpoint mode requires a positive duration")
+    if args.replica_copy_reserve_bytes < 0 or (
+        (args.replica_copy_reserve_bytes > 0) != (args.replicas > 0)
+    ):
+        parser.error("replica copy reserve must be positive for replica runs and zero otherwise")
     if args.catalog_relations < 0:
         parser.error("catalog relations must be nonnegative")
     if args.object_store_independently_operated:
@@ -155,6 +160,7 @@ def main():
             "clients": args.clients,
             "catalog_relations": args.catalog_relations,
             "logical_replicas": args.replicas,
+            "replica_copy_reserve_bytes": args.replica_copy_reserve_bytes,
             "object_latency_ms": args.object_latency_ms,
             "object_latency_injected": bool(args.object_latency_injected),
             "disk_cache_mib": args.disk_cache_mib,

@@ -27,6 +27,9 @@ INDEX_STATISTICS_SLOTS=4096
 # both the encoded statistics and the catalog, and reserve the same read bound.
 CHECKPOINT_MANIFEST_BYTES=4194304
 OBJECT_STORE_RESPONSE_BYTES=$CHECKPOINT_MANIFEST_BYTES
+# A subscription copies the entire table in one transaction. Reserve four
+# 8 KiB padding widths per row for row images, metadata and journal framing.
+REPLICA_COPY_BYTES_PER_ROW=32768
 
 stop_replicas() {
   local status=0
@@ -272,6 +275,11 @@ write_config() {
   prefix=$3
   port=$4
   operations_port=$5
+  local copy_reserve_bytes=$6
+  local memtable_bytes=$((16 * 1024 * 1024 + copy_reserve_bytes))
+  local wal_bytes=$((32 * 1024 * 1024 + copy_reserve_bytes))
+  local wal_buffer_bytes=$((2 * 1024 * 1024 + copy_reserve_bytes))
+  local wal_upload_buffer_bytes=$((8 * 1024 * 1024 + copy_reserve_bytes))
   object_prefix=$prefix
   if [ -n "$OBJECT_STORE_PREFIX_ROOT" ]; then
     object_prefix="${OBJECT_STORE_PREFIX_ROOT%/}/$prefix"
@@ -295,9 +303,10 @@ work_arena_bytes = 32 MiB
 max_prepared = 8
 max_portals = 4
 txn_rows = $TABLE_CAPACITY
-memtable_bytes = 16 MiB
-wal_bytes = 32 MiB
-wal_buffer_bytes = 2 MiB
+memtable_bytes = $memtable_bytes
+wal_bytes = $wal_bytes
+wal_buffer_bytes = $wal_buffer_bytes
+wal_upload_buffer_bytes = $wal_upload_buffer_bytes
 max_tables = 16
 max_indexes = 24
 max_extended_statistics = 128
@@ -375,7 +384,7 @@ start_pos3ql() {
   mkdir -p "$data"
   config="$WORK/pos3ql-$prefix.conf"
   log="$WORK/pos3ql-$recovery_label.log"
-  write_config "$config" "$data" "$prefix" "$POS3QL_PORT" "$POS3QL_OPERATIONS_PORT"
+  write_config "$config" "$data" "$prefix" "$POS3QL_PORT" "$POS3QL_OPERATIONS_PORT" 0
   sleep 0.1
   startup_started=$(python3 -c 'import time; print(time.monotonic_ns())')
   : >"$log"
@@ -422,7 +431,8 @@ launch_replica() {
   replica_config="$WORK/$replica_name.conf"
   replica_log="$WORK/$replica_name.log"
   mkdir -p "$replica_data"
-  write_config "$replica_config" "$replica_data" "$replica_name" "$replica_port" "$replica_operations_port"
+  write_config "$replica_config" "$replica_data" "$replica_name" "$replica_port" \
+    "$replica_operations_port" "$REPLICA_COPY_RESERVE_BYTES"
   : >"$replica_log"
   "$ROOT/target/release/pos3ql" --config "$replica_config" >>"$replica_log" 2>&1 &
   LAUNCHED_PID=$!
@@ -646,6 +656,8 @@ if [ "$MODE" != smoke ] && [ "$TABLE_CAPACITY" -lt $((ROWS + CLIENTS * OPERATION
   echo "POS3QL_BENCH_TABLE_CAPACITY must cover setup and inserted rows" >&2
   exit 2
 fi
+SCALE_ROWS=$((ROWS + CLIENTS * OPERATIONS))
+REPLICA_COPY_RESERVE_BYTES=$((REPLICA_SETTING > 0 ? SCALE_ROWS * REPLICA_COPY_BYTES_PER_ROW : 0))
 MAX_CONNECTIONS=$((CLIENTS + 4))
 MAX_VIEWS=$((CATALOG_RELATIONS > 0 ? CATALOG_RELATIONS : 1))
 MAX_RULES=$((CATALOG_RELATIONS + 32))
@@ -662,7 +674,8 @@ python3 "$ROOT/tools/benchmark-environment.py" \
   --index-statistics-slots "$INDEX_STATISTICS_SLOTS" \
   --operations "$OPERATIONS" --clients "$CLIENTS" \
   --catalog-relations "$CATALOG_RELATIONS" \
-  --replicas "$REPLICA_SETTING" --object-latency-ms "$LATENCY_MS" \
+  --replicas "$REPLICA_SETTING" --replica-copy-reserve-bytes "$REPLICA_COPY_RESERVE_BYTES" \
+  --object-latency-ms "$LATENCY_MS" \
   --object-latency-injected "$OBJECT_LATENCY_INJECTED" \
   --object-store-implementation "$OBJECT_STORE_IMPLEMENTATION" \
   --object-store-backing "$OBJECT_STORE_BACKING" \
@@ -874,7 +887,6 @@ bench_pos3ql cold-object-catalog-lookup --workload catalog-lookup --clients 1 \
   --operations "$OPERATIONS" --rows "$ROWS"
 
 if [ "$MODE" = full ]; then
-  SCALE_ROWS=$((ROWS + CLIENTS * OPERATIONS))
   python3 "$ROOT/tools/pg-query.py" --port "$POS3QL_PORT" \
     "CREATE PUBLICATION benchmark_scale_publication FOR TABLE benchmark_kv" >/dev/null
   REPLICA_TARGETS=

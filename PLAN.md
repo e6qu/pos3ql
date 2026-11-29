@@ -96,7 +96,8 @@ debugging session.
    4 MiB for manifest serialization and the matching object response, so
    checkpoint setup can retain the analyzed distribution data. Replica setup
    installs the benchmark schema before creating its replication slot in a
-   standalone statement.
+   standalone statement, with fixed row and journal buffers sized for the
+   initial copy transaction.
 2. [x] Count submitted object-store HTTP requests and body bytes by operation
    in `/metrics`. Report the workload interval per completed autocommit
    transaction on every backend. Compare fixture startup with independent

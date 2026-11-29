@@ -50,6 +50,8 @@ class BenchmarkEnvironmentTests(unittest.TestCase):
             "128",
             "--replicas",
             "2",
+            "--replica-copy-reserve-bytes",
+            "5242880",
             "--object-latency-ms",
             "0",
             "--object-latency-injected",
@@ -110,6 +112,7 @@ class BenchmarkEnvironmentTests(unittest.TestCase):
         self.assertEqual(result["suite"]["catalog_relations"], 128)
         self.assertEqual(result["suite"]["checkpoint_manifest_bytes"], 4194304)
         self.assertEqual(result["suite"]["object_store_response_bytes"], 4194304)
+        self.assertEqual(result["suite"]["replica_copy_reserve_bytes"], 5242880)
         self.assertEqual(result["suite"]["execution_control_bytes"], 262144)
         self.assertEqual(result["suite"]["execution_control_leases"], 256)
         self.assertEqual(result["suite"]["cache_storage_description"], "local NVMe")

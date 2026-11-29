@@ -142,6 +142,7 @@ fn parse_port(port: &str) -> Result<(), &'static str> {
     }
 }
 
+use super::traffic::Operation;
 use crate::object_store::tls;
 
 pub struct S3Client {
@@ -167,29 +168,21 @@ pub struct S3Client {
     async_gets: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PendingMethod {
-    Get,
-    Put,
-    List,
-    Delete,
-}
-
 enum PendingRequest {
     Sending {
-        method: PendingMethod,
+        method: Operation,
         head_sent: usize,
         body_sent: usize,
         body_len: usize,
     },
     Receiving {
-        method: PendingMethod,
+        method: Operation,
         response: PendingResponse,
     },
 }
 
 impl PendingRequest {
-    fn method(&self) -> PendingMethod {
+    fn method(&self) -> Operation {
         match self {
             Self::Sending { method, .. } | Self::Receiving { method, .. } => *method,
         }
@@ -366,8 +359,8 @@ impl S3Client {
     }
 
     pub(crate) fn replace_credentials(&mut self, credentials: Credentials) {
+        self.clear_pending();
         self.stream = None;
-        self.pending = None;
         self.credentials = credentials;
     }
 
@@ -389,7 +382,7 @@ impl S3Client {
     ) -> Result<EntityTag, S3Error> {
         let payload_hash = HexDigest::of(&sha256(body));
         let result = self.request(
-            "PUT",
+            Operation::Put,
             key,
             "",
             body,
@@ -411,7 +404,7 @@ impl S3Client {
         }
         if !self.async_gets {
             let response = self.request(
-                "GET",
+                Operation::get(range.is_some()),
                 key,
                 "",
                 &[],
@@ -426,7 +419,14 @@ impl S3Client {
                     .ok_or(S3Error::Protocol("GET response missing ETag"))?,
             });
         }
-        self.begin_nonblocking(PendingMethod::Get, key, "", &[], Precondition::None, range)?;
+        self.begin_nonblocking(
+            Operation::get(range.is_some()),
+            key,
+            "",
+            &[],
+            Precondition::None,
+            range,
+        )?;
         self.advance_pending()
     }
 
@@ -437,7 +437,7 @@ impl S3Client {
         body: &[u8],
         precondition: Precondition<'_>,
     ) -> Result<EntityTag, S3Error> {
-        self.begin_nonblocking(PendingMethod::Put, key, "", body, precondition, None)?;
+        self.begin_nonblocking(Operation::Put, key, "", body, precondition, None)?;
         self.advance_put(body)
     }
 
@@ -445,7 +445,7 @@ impl S3Client {
         if !self
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.method() == PendingMethod::Put)
+            .is_some_and(|pending| pending.method() == Operation::Put)
         {
             return Err(S3Error::Protocol("no pending PUT"));
         }
@@ -464,7 +464,7 @@ impl S3Client {
 
     fn begin_nonblocking(
         &mut self,
-        method: PendingMethod,
+        method: Operation,
         key: &str,
         query: &str,
         body: &[u8],
@@ -476,11 +476,7 @@ impl S3Client {
         }
         let payload_hash = HexDigest::of(&sha256(body));
         self.build_head(
-            match method {
-                PendingMethod::Get | PendingMethod::List => "GET",
-                PendingMethod::Put => "PUT",
-                PendingMethod::Delete => "DELETE",
-            },
+            method.http_method(),
             key,
             query,
             body.len() as u64,
@@ -573,7 +569,8 @@ impl S3Client {
             // Bound a turn even if the peer continuously drains uploads.
             let mut remaining = 64 * 1024usize;
             while remaining != 0 && (*head_sent < self.head.len() || *body_sent < body.len()) {
-                let (bytes, sent) = if *head_sent < self.head.len() {
+                let sending_head = *head_sent < self.head.len();
+                let (bytes, sent) = if sending_head {
                     (self.head.readable(), &mut *head_sent)
                 } else {
                     (body, &mut *body_sent)
@@ -584,6 +581,13 @@ impl S3Client {
                     Ok(count) => {
                         *sent += count;
                         remaining -= count;
+                        if sending_head {
+                            if *sent == bytes.len() {
+                                method.request();
+                            }
+                        } else {
+                            method.sent(count);
+                        }
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                         return Err(S3Error::WouldBlock);
@@ -639,8 +643,14 @@ impl S3Client {
     /// Cancels an owned request by closing its transport. A sent write may
     /// already have landed; cancellation does not establish a rollback.
     pub fn clear_pending(&mut self) {
-        if self.pending.is_some() {
-            self.pending = None;
+        if let Some(pending) = self.pending.take() {
+            let sent = match &pending {
+                PendingRequest::Sending { head_sent, .. } => *head_sent == self.head.len(),
+                PendingRequest::Receiving { .. } => true,
+            };
+            if sent {
+                pending.method().error();
+            }
             self.stream = None; // force reconnect
         }
     }
@@ -651,7 +661,7 @@ impl S3Client {
         if !self
             .pending
             .as_ref()
-            .is_some_and(|pending| pending.method() == PendingMethod::Get)
+            .is_some_and(|pending| pending.method().is_get())
         {
             return Err(S3Error::Protocol("no pending GET"));
         }
@@ -666,7 +676,7 @@ impl S3Client {
 
     fn advance_response(&mut self) -> Result<Response, S3Error> {
         let stream = self.stream.as_mut().expect("pending implies connected");
-        let Some(PendingRequest::Receiving { response, .. }) = self.pending.as_mut() else {
+        let Some(PendingRequest::Receiving { method, response }) = self.pending.as_mut() else {
             return Err(S3Error::Protocol(
                 "object response requested before sending",
             ));
@@ -707,6 +717,9 @@ impl S3Client {
                             });
                         }
                         assert!(self.body.append(&self.head.readable()[..count]));
+                        if count != 0 {
+                            method.received(count);
+                        }
                         self.head.consume(count);
                         *remaining -= count;
                         if *remaining == 0 {
@@ -814,8 +827,10 @@ impl S3Client {
         if response_head.close || stream.set_nonblocking(false).is_err() {
             self.stream = None;
         }
+        let method = *method;
         self.pending = None;
         if !(200..300).contains(&response_head.status) {
+            method.error();
             return Err(status_error(response_head.status, self.body.readable()));
         }
         Ok(Response {
@@ -837,15 +852,10 @@ impl S3Client {
 
     pub(crate) fn delete_nonblocking(&mut self, key: &str) -> Result<(), S3Error> {
         match self.pending.as_ref().map(PendingRequest::method) {
-            None => self.begin_nonblocking(
-                PendingMethod::Delete,
-                key,
-                "",
-                &[],
-                Precondition::None,
-                None,
-            )?,
-            Some(PendingMethod::Delete) => {}
+            None => {
+                self.begin_nonblocking(Operation::Delete, key, "", &[], Precondition::None, None)?
+            }
+            Some(Operation::Delete) => {}
             Some(_) => return Err(S3Error::Protocol("pending request is not DELETE")),
         }
         match self.advance_request(&[]) {
@@ -867,14 +877,14 @@ impl S3Client {
         let query = self.list_query(prefix, cursor, limit)?;
         match self.pending.as_ref().map(PendingRequest::method) {
             None => self.begin_nonblocking(
-                PendingMethod::List,
+                Operation::List,
                 "",
                 query.as_str(),
                 &[],
                 Precondition::None,
                 None,
             )?,
-            Some(PendingMethod::List) => {}
+            Some(Operation::List) => {}
             Some(_) => return Err(S3Error::Protocol("pending request is not LIST")),
         }
         self.advance_request(&[])?;
@@ -994,7 +1004,7 @@ impl S3Client {
 
     pub fn delete(&mut self, key: &str) -> Result<(), S3Error> {
         match self.request(
-            "DELETE",
+            Operation::Delete,
             key,
             "",
             &[],
@@ -1068,7 +1078,7 @@ impl S3Client {
                 return Err(S3Error::Protocol("list query overflow"));
             }
             self.request(
-                "GET",
+                Operation::List,
                 "",
                 query.as_str(),
                 &[],
@@ -1107,7 +1117,7 @@ impl S3Client {
     )]
     fn request(
         &mut self,
-        method: &str,
+        method: Operation,
         key: &str,
         query: &str,
         body: &[u8],
@@ -1140,7 +1150,7 @@ impl S3Client {
     )]
     fn attempt(
         &mut self,
-        method: &str,
+        method: Operation,
         key: &str,
         query: &str,
         body: &[u8],
@@ -1149,7 +1159,7 @@ impl S3Client {
         range: Option<ByteRange>,
     ) -> Result<Response, S3Error> {
         self.send_head_and_connect(
-            method,
+            method.http_method(),
             key,
             query,
             body.len() as u64,
@@ -1157,9 +1167,25 @@ impl S3Client {
             precondition,
             range,
         )?;
+        method.request();
         let stream = self.stream.as_mut().expect("connected above");
-        let send = stream.write_all(body).and_then(|()| stream.flush());
+        let send = (|| {
+            let mut remaining = body;
+            while !remaining.is_empty() {
+                match stream.write(remaining) {
+                    Ok(0) => return Err(std::io::ErrorKind::WriteZero.into()),
+                    Ok(count) => {
+                        method.sent(count);
+                        remaining = &remaining[count..];
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+            stream.flush()
+        })();
         if let Err(e) = send {
+            method.error();
             self.stream = None;
             return Err(S3Error::Io {
                 context: "send body",
@@ -1172,6 +1198,9 @@ impl S3Client {
         self.head.clear();
         self.body.clear();
         let result = read_response(stream, &mut self.head, &mut self.body);
+        if !self.body.is_empty() {
+            method.received(self.body.len());
+        }
         match result {
             Ok(response) => {
                 if response.close {
@@ -1180,6 +1209,7 @@ impl S3Client {
                 Ok(response)
             }
             Err(e) => {
+                method.error();
                 self.stream = None;
                 Err(e)
             }

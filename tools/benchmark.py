@@ -2,10 +2,12 @@
 """Dependency-free PostgreSQL-wire benchmark and machine-readable result writer."""
 
 import argparse
+import http.client
 import json
 import math
 import os
 import pathlib
+import re
 import socket
 import statistics
 import struct
@@ -15,6 +17,11 @@ import time
 
 
 RESULT_SCHEMA_VERSION = 1
+OBJECT_OPERATIONS = ("delete", "get", "list", "put", "range_get")
+OBJECT_COUNTERS = ("requests", "request_body_bytes", "response_body_bytes", "errors")
+OBJECT_SAMPLE = re.compile(
+    r'pos3ql_object_store_(\w+)_total\{operation="(\w+)"\} ([0-9]+)'
+)
 
 
 def frontend(kind, payload=b""):
@@ -122,9 +129,67 @@ def read_metrics(path):
     raise RuntimeError(f"object-store metrics did not appear at {path}")
 
 
+def object_metrics_from_text(exposition):
+    by_operation = {operation: {} for operation in OBJECT_OPERATIONS}
+    for line in exposition.splitlines():
+        match = OBJECT_SAMPLE.fullmatch(line)
+        if not match:
+            continue
+        counter, operation, value = match.groups()
+        if counter not in OBJECT_COUNTERS or operation not in by_operation:
+            continue
+        if counter in by_operation[operation]:
+            raise RuntimeError(f"duplicate object-store counter {counter} for {operation}")
+        by_operation[operation][counter] = int(value)
+    for operation, counters in by_operation.items():
+        missing = sorted(set(OBJECT_COUNTERS) - counters.keys())
+        if missing:
+            raise RuntimeError(f"missing object-store counters for {operation}: {', '.join(missing)}")
+    return object_metrics_from_operations(by_operation)
+
+
+def object_metrics_from_operations(by_operation):
+    return {
+        "schema_version": 1,
+        "requests": {operation: values["requests"] for operation, values in by_operation.items()},
+        **{
+            counter: sum(values[counter] for values in by_operation.values())
+            for counter in OBJECT_COUNTERS if counter != "requests"
+        },
+        "by_operation": by_operation,
+    }
+
+
+def read_operations_metrics(host, port):
+    connection = http.client.HTTPConnection(host, port, timeout=5)
+    try:
+        connection.request("GET", "/metrics")
+        response = connection.getresponse()
+        if response.status != 200:
+            raise RuntimeError(f"{host}:{port}/metrics returned HTTP {response.status}")
+        body = response.read(16 * 1024 + 1)
+        if len(body) > 16 * 1024:
+            raise RuntimeError(f"{host}:{port}/metrics exceeded the response capacity")
+        return object_metrics_from_text(body.decode("ascii"))
+    finally:
+        connection.close()
+
+
 def subtract_metrics(after, before):
     if after is None or before is None:
         return None
+    if "by_operation" in after:
+        delta = {
+            operation: {
+                counter: after["by_operation"][operation][counter]
+                - before["by_operation"][operation][counter]
+                for counter in OBJECT_COUNTERS
+            }
+            for operation in OBJECT_OPERATIONS
+        }
+        if any(value < 0 for counters in delta.values() for value in counters.values()):
+            raise RuntimeError("object-store counters went backwards during the workload")
+        return object_metrics_from_operations(delta)
     return {
         "schema_version": after["schema_version"],
         "requests": {
@@ -135,6 +200,16 @@ def subtract_metrics(after, before):
         "response_body_bytes": after["response_body_bytes"] - before["response_body_bytes"],
         "errors": after["errors"] - before["errors"],
     }
+
+
+def sum_object_metrics(intervals):
+    return object_metrics_from_operations({
+        operation: {
+            counter: sum(interval["by_operation"][operation][counter] for interval in intervals)
+            for counter in OBJECT_COUNTERS
+        }
+        for operation in OBJECT_OPERATIONS
+    })
 
 
 def process_rss_bytes(pid):
@@ -581,6 +656,8 @@ def run(args):
         finally:
             connection.close()
 
+    operations = list(zip((host for host, _ in targets), args.operations_port))
+    before_operations = [read_operations_metrics(host, port) for host, port in operations]
     if args.object_metrics:
         time.sleep(0.1)
     before_metrics = read_metrics(args.object_metrics)
@@ -610,6 +687,7 @@ def run(args):
     if args.object_metrics:
         time.sleep(0.1)
     after_metrics = read_metrics(args.object_metrics)
+    after_operations = [read_operations_metrics(host, port) for host, port in operations]
     for connection in connections:
         connection.close()
     after_access_path = None
@@ -628,7 +706,13 @@ def run(args):
     ordered = sorted(latencies)
     operation_trace.sort(key=lambda event: (event["started_ns"], event["worker"]))
     completed = len(ordered)
-    object_metrics = subtract_metrics(after_metrics, before_metrics)
+    if operations:
+        object_metrics = sum_object_metrics([
+            subtract_metrics(after, before)
+            for after, before in zip(after_operations, before_operations, strict=True)
+        ])
+    else:
+        object_metrics = subtract_metrics(after_metrics, before_metrics)
     object_requests = (
         sum(object_metrics["requests"].values()) if object_metrics is not None else None
     )
@@ -681,6 +765,10 @@ def run(args):
             "maintenance_operations": maintenance_count[0],
             "access_path": subtract_access_path(after_access_path, before_access_path),
             "object_store": object_metrics,
+            "object_body_bytes_per_operation": (
+                (object_metrics["request_body_bytes"] + object_metrics["response_body_bytes"])
+                / completed if object_metrics is not None and completed else None
+            ),
             "object_requests_per_operation": (
                 object_requests / completed
                 if object_requests is not None and completed
@@ -821,7 +909,10 @@ def parse_args():
     parser.add_argument("--maintenance-interval", type=float, default=0.0)
     parser.add_argument("--maintenance-limit", type=int, default=0)
     parser.add_argument("--require-maintenance-operations", type=int, default=0)
-    parser.add_argument("--object-metrics")
+    object_metrics = parser.add_mutually_exclusive_group()
+    object_metrics.add_argument("--object-metrics")
+    object_metrics.add_argument("--operations-port", type=int, action="append", default=[],
+                                help="pos3ql operations port for each SQL target, in target order")
     parser.add_argument("--pid", type=int)
     parser.add_argument("--fixed-memory-bytes", type=int)
     parser.add_argument("--output")
@@ -836,6 +927,11 @@ def parse_args():
             args.targets.append((host, int(raw_port)))
         except (ValueError, TypeError):
             parser.error(f"invalid target {target!r}; expected host:port")
+    if args.operations_port and (
+        len(args.operations_port) != max(1, len(args.targets))
+        or any(not 1 <= port <= 65535 for port in args.operations_port)
+    ):
+        parser.error("provide one valid --operations-port per SQL target")
     if args.clients < 1 or args.operations < 1 or args.rows < 1:
         parser.error("clients, operations, and rows must be positive")
     if args.catalog_relations < 0:

@@ -68,7 +68,7 @@ behind the first three milestones.
 
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
-| 1 | [Measure a first deployment baseline](#measure-a-first-deployment-baseline) | Next | — |
+| 1 | [Measure a first deployment baseline](#measure-a-first-deployment-baseline) | In progress | — |
 | 2 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | In progress | — |
 | 3 | [Pause and resume every query path](#pause-and-resume-every-query-path) | In progress (pull executor) | — |
 | 4 | [Run SQL on several CPU workers](#run-sql-on-several-cpu-workers) | Not started | 2, 3 |
@@ -93,16 +93,14 @@ debugging session.
    `tools/run-performance-matrix.sh full` complete on the current revision
    with MinIO and SeaweedFS; fix at the root whatever fails. The last retained
    matrix is revision `90861f1b` (2026-09-23).
-2. [ ] Count every object request pos3ql makes, by kind, with bytes:
-   `/metrics` covers only immutable data-file reads through the cache today,
-   not journal, commit-head, manifest, LIST or DELETE requests, so runs
-   outside the instrumented fixture report request counts as unavailable.
-   The report divides them by committed transactions.
-3. [ ] Extend the report to the baseline's figures: typical (p50) and slow
-   (p99) commit latency, point-read and scan latency with warm and empty
-   caches, and object requests and bytes per transaction, beside both
-   PostgreSQL 18 controls (host-available and resource-matched, see
-   [performance](docs/performance.md)).
+2. [x] Count submitted object-store HTTP requests and body bytes by operation
+   in `/metrics`. Report the workload interval per completed autocommit
+   transaction on every backend. Compare fixture startup with independent
+   fixture counters.
+3. [x] Report typical (p50) and slow (p99) update-and-commit latency,
+   warm and cold-start point-read and scan latency, and object requests
+   and bytes per transaction. The two PostgreSQL 18 controls provide
+   update-and-commit and warm read figures. See [performance](docs/performance.md).
 4. [ ] Run the matrix three times on one host and retain the raw results and
    a dated report in [benchmarks](benchmarks/README.md). This is a same-host
    rehearsal: it checks repeatability, not deployment speed.

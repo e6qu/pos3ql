@@ -207,6 +207,7 @@ pub mod http;
 pub(crate) mod signature_v4;
 pub(crate) mod sim;
 pub(crate) mod tls;
+pub(crate) mod traffic;
 pub(crate) mod upload;
 
 /// A strong object generation token returned by the provider.

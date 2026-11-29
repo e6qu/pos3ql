@@ -125,6 +125,15 @@ class S3TestServer(http.server.BaseHTTPRequestHandler):
             f"<Error><Code>{code}</Code><Message>{xml.sax.saxutils.escape(message)}</Message>"
             "</Error>"
         ).encode()
+        if self.metrics_file is not None:
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            operation = self.command.lower()
+            if self.command == "GET":
+                if query.get("list-type") == ["2"]:
+                    operation = "list"
+                elif "range" in self.headers:
+                    operation = "range_get"
+            self.record(operation, self.request_body_bytes, len(body), error=True)
         self.send_response(status)
         self.send_header("content-type", "application/xml")
         self.send_header("content-length", str(len(body)))
@@ -251,7 +260,9 @@ class S3TestServer(http.server.BaseHTTPRequestHandler):
             raise PermissionError("signature mismatch")
 
     def begin(self):
+        self.request_body_bytes = 0
         body = self.read_body()
+        self.request_body_bytes = len(body)
         self.authenticate(body)
         parsed, key = self.target()
         return body, parsed, key
@@ -266,13 +277,11 @@ class S3TestServer(http.server.BaseHTTPRequestHandler):
             with self.mutation_lock:
                 exists = path.exists()
                 if self.headers.get("if-none-match") == "*" and exists:
-                    self.record("put", request_bytes=len(body), error=True)
                     return self.error(412, "PreconditionFailed", "object exists")
                 expected = self.headers.get("if-match")
                 if expected is not None and (
                     not exists or self.etag(path.read_bytes()) != expected
                 ):
-                    self.record("put", request_bytes=len(body), error=True)
                     return self.error(412, "PreconditionFailed", "generation changed")
                 path.parent.mkdir(parents=True, exist_ok=True)
                 temporary = self.root / ".temporary" / self.bucket / key

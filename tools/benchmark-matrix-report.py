@@ -40,6 +40,11 @@ FULL_PAIRS = (
     ("scan", "analytical-scan", "postgresql18-scan", "postgresql18-matched-scan"),
     ("mixed", "mixed-baseline", "postgresql18-mixed", "postgresql18-matched-mixed"),
 )
+DEPLOYMENT_PAIRS = (
+    ("cold-start point", "cold-object-point", "postgresql18-point", "postgresql18-matched-point"),
+    ("cold-start scan", "cold-object-scan", "postgresql18-scan", "postgresql18-matched-scan"),
+    ("update and commit", "concurrent-update", "postgresql18-update", "postgresql18-matched-update"),
+)
 STATISTICS_CAPACITY_FIELDS = (
     "statistics_bytes",
     "statistics_leases",
@@ -130,6 +135,12 @@ def main():
                 raise SystemExit(f"{backend} used a different suite {field}")
 
     pairs = CHECKPOINT_PAIRS if reference_suite["mode"] == "checkpoint" else FULL_PAIRS
+    deployment = pairs == FULL_PAIRS and any(
+        "by_operation" in (results.get("warm-memory-point", {}).get("object_store") or {})
+        for _, results in runs.values()
+    )
+    if deployment:
+        pairs += DEPLOYMENT_PAIRS
     print("# Object-store performance matrix\n")
     has_matched = all(
         all(matched_label in results for _, _, _, matched_label in pairs)
@@ -225,11 +236,19 @@ def main():
             )
 
     print("\n## Paired results\n")
+    if deployment:
+        print(
+            "The cold-start pos3ql point and scan each follow recovery into a fresh local "
+            "directory. The cache fills during each sample. PostgreSQL controls for those "
+            "rows use the same warmed point or scan samples as the warm comparisons. "
+            "Update latency includes the implicit durable commit. Object bytes are HTTP "
+            "body bytes in both directions per completed transaction.\n"
+        )
     print(
-        "| Backend | Engine | Scenario | completed ops | ops/s | p99 ms | max ms | "
-        "object req/op | errors |"
+        "| Backend | Engine | Scenario | completed ops | ops/s | p50 ms | p99 ms | max ms | "
+        "object req/txn | object B/txn | errors |"
     )
-    print("|---|---|---|---:|---:|---:|---:|---:|---:|")
+    print("|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
     for backend in BACKENDS:
         results = runs[backend][1]
         for scenario, pos3ql_label, postgres_label, matched_label in pairs:
@@ -244,9 +263,12 @@ def main():
                     f"| {backend} | {engine} | {scenario} | "
                     f"{measured['completed_operations']} | "
                     f"{number(measured['throughput_ops_per_second'])} | "
+                    f"{number(measured['latency_ms'].get('p50'))} | "
                     f"{number(measured['latency_ms']['p99'])} | "
                     f"{number(measured['latency_ms']['maximum'])} | "
-                    f"{number(request_rate(measured), 3)} | {len(measured['errors'])} |"
+                    f"{number(request_rate(measured), 3)} | "
+                    f"{number(measured.get('object_body_bytes_per_operation'), 1)} | "
+                    f"{len(measured['errors'])} |"
                 )
 
     print("\n## Ratios\n")

@@ -49,6 +49,43 @@ class BenchmarkTest(unittest.TestCase):
             },
         )
 
+    def test_process_object_metrics_subtract_and_aggregate_by_operation(self):
+        def scrape(counts):
+            return benchmark.object_metrics_from_text("\n".join(
+                f'pos3ql_object_store_{counter}_total{{operation="{operation}"}} '
+                f'{counts.get((operation, counter), 0)}'
+                for operation in benchmark.OBJECT_OPERATIONS
+                for counter in benchmark.OBJECT_COUNTERS
+            ))
+
+        before = scrape({("put", "requests"): 3, ("put", "request_body_bytes"): 12})
+        after = scrape({
+            ("put", "requests"): 5,
+            ("put", "request_body_bytes"): 19,
+            ("range_get", "requests"): 1,
+            ("range_get", "response_body_bytes"): 30,
+            ("range_get", "errors"): 1,
+        })
+        interval = benchmark.subtract_metrics(after, before)
+        combined = benchmark.sum_object_metrics([interval, interval])
+        self.assertEqual(combined["requests"], dict.fromkeys(benchmark.OBJECT_OPERATIONS, 0)
+                         | {"put": 4, "range_get": 2})
+        self.assertEqual(combined["request_body_bytes"], 14)
+        self.assertEqual(combined["response_body_bytes"], 60)
+        self.assertEqual(combined["errors"], 2)
+        self.assertEqual(combined["by_operation"]["range_get"], {
+            "requests": 2, "request_body_bytes": 0, "response_body_bytes": 60, "errors": 2,
+        })
+        with self.assertRaisesRegex(RuntimeError, "went backwards"):
+            benchmark.subtract_metrics(before, after)
+
+    def test_process_object_metrics_reject_missing_and_duplicate_counters(self):
+        sample = 'pos3ql_object_store_requests_total{operation="get"} 1'
+        with self.assertRaisesRegex(RuntimeError, "missing object-store counters"):
+            benchmark.object_metrics_from_text(sample)
+        with self.assertRaisesRegex(RuntimeError, "duplicate object-store counter"):
+            benchmark.object_metrics_from_text(f"{sample}\n{sample}")
+
     def test_access_path_counters_are_subtracted(self):
         before = {
             "sequential_scans": 2,
@@ -360,7 +397,7 @@ class BenchmarkTest(unittest.TestCase):
             maintenance_interval=0.0,
             maintenance_limit=0,
             require_maintenance_operations=0,
-            object_metrics=None,
+            object_metrics=None, operations_port=[],
             pid=None,
             fixed_memory_bytes=None,
             label="barrier-failure",
@@ -399,7 +436,7 @@ class BenchmarkTest(unittest.TestCase):
             timeout_seconds=30, setup=False, rows=8, clients=1, operations=1,
             duration_seconds=0.02, synchronized=False, require_index=False,
             workload="point-read", maintenance_interval=0.001, maintenance_limit=1,
-            require_maintenance_operations=1, object_metrics=None, pid=None,
+            require_maintenance_operations=1, object_metrics=None, operations_port=[], pid=None,
             fixed_memory_bytes=None, label="maintenance-order", trace_operations=False,
         )
         benchmark.PgConnection = Connection

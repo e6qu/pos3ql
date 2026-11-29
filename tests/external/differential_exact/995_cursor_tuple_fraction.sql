@@ -6,8 +6,13 @@
 -- a scrollable cursor's nodes cannot run backward.
 CREATE TABLE fo (id int, k int, pad text);
 CREATE TABLE fi (k int, w text);
-INSERT INTO fo SELECT g, CASE WHEN g % 3 = 0 THEN 7 ELSE g % 900 END, repeat('o', 40) FROM generate_series(1, 3000) g;
-INSERT INTO fi SELECT g % 1200, 'w' || g || repeat('i', 60) FROM generate_series(1, 2400) g;
+-- Commit seed rows in batches that fit the forced-spill run's 256 KiB memtable.
+INSERT INTO fo SELECT g, CASE WHEN g % 3 = 0 THEN 7 ELSE g % 900 END, repeat('o', 40) FROM generate_series(1, 1000) g;
+INSERT INTO fo SELECT g, CASE WHEN g % 3 = 0 THEN 7 ELSE g % 900 END, repeat('o', 40) FROM generate_series(1001, 2000) g;
+INSERT INTO fo SELECT g, CASE WHEN g % 3 = 0 THEN 7 ELSE g % 900 END, repeat('o', 40) FROM generate_series(2001, 3000) g;
+INSERT INTO fi SELECT g % 1200, 'w' || g || repeat('i', 60) FROM generate_series(1, 800) g;
+INSERT INTO fi SELECT g % 1200, 'w' || g || repeat('i', 60) FROM generate_series(801, 1600) g;
+INSERT INTO fi SELECT g % 1200, 'w' || g || repeat('i', 60) FROM generate_series(1601, 2400) g;
 ANALYZE fo, fi;
 SET work_mem = '64kB';
 EXPLAIN (COSTS OFF) SELECT fo.id, left(fi.w, 8) FROM fo JOIN fi ON fi.k = fo.k WHERE fo.id < 40;

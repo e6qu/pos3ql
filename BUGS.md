@@ -1,7 +1,10 @@
 # Blocked defects
 
 One known defect cannot be repaired within the runtime rules (reviewed
-2026-11-28).
+2026-11-29). [PLAN.md](PLAN.md#measure-a-first-deployment-baseline) records
+the rehearsal setup fixes. The
+[cursor fixture](PLAN.md#pause-and-resume-every-query-path) records the
+forced-spill seed batching fix.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
 Unfinished work belongs in [PLAN.md](PLAN.md). Add a row here only with a

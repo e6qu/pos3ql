@@ -4033,6 +4033,7 @@ pos3ql_block_object_prefetch_saturated_total {}\n",
             io.object_read_micros as f64 / 1_000_000.0,
             io.object_prefetch_saturated,
         );
+        let _ = crate::object_store::traffic::render(out);
         let streams = self.engine.result_stream_metrics();
         let _ = write!(
             out,

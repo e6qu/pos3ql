@@ -48,6 +48,8 @@ def main():
     parser.add_argument("--definition-image-slots", type=int, required=True)
     parser.add_argument("--table-metadata-bytes", type=int, required=True)
     parser.add_argument("--table-metadata-leases", type=int, required=True)
+    parser.add_argument("--checkpoint-manifest-bytes", type=int, required=True)
+    parser.add_argument("--object-store-response-bytes", type=int, required=True)
     parser.add_argument("--statistics-bytes", type=int, required=True)
     parser.add_argument("--statistics-leases", type=int, required=True)
     parser.add_argument("--index-statistics-slots", type=int, required=True)
@@ -55,6 +57,7 @@ def main():
     parser.add_argument("--clients", type=int, required=True)
     parser.add_argument("--catalog-relations", type=int, required=True)
     parser.add_argument("--replicas", type=int, required=True)
+    parser.add_argument("--replica-copy-reserve-bytes", type=int, required=True)
     parser.add_argument("--object-latency-ms", type=float, required=True)
     parser.add_argument("--object-latency-injected", type=int, choices=(0, 1), required=True)
     parser.add_argument("--object-store-implementation", required=True)
@@ -93,12 +96,18 @@ def main():
     if any(value % 64 for value in
            (args.row_work_bytes, args.table_metadata_bytes, args.statistics_bytes)):
         parser.error("row-work-bytes, table-metadata-bytes and statistics-bytes must be multiples of 64")
+    if not 0 < args.checkpoint_manifest_bytes <= args.object_store_response_bytes:
+        parser.error("object-store response capacity must cover the positive checkpoint manifest capacity")
     if not math.isfinite(args.checkpoint_duration_seconds) or args.checkpoint_duration_seconds < 0:
         parser.error("checkpoint duration must be nonnegative and finite")
     if not math.isfinite(args.object_latency_ms) or args.object_latency_ms < 0:
         parser.error("object latency must be nonnegative and finite")
     if args.mode == "checkpoint" and args.checkpoint_duration_seconds == 0:
         parser.error("checkpoint mode requires a positive duration")
+    if args.replica_copy_reserve_bytes < 0 or (
+        (args.replica_copy_reserve_bytes > 0) != (args.replicas > 0)
+    ):
+        parser.error("replica copy reserve must be positive for replica runs and zero otherwise")
     if args.catalog_relations < 0:
         parser.error("catalog relations must be nonnegative")
     if args.object_store_independently_operated:
@@ -142,6 +151,8 @@ def main():
             "definition_image_slots": args.definition_image_slots,
             "table_metadata_bytes": args.table_metadata_bytes,
             "table_metadata_leases": args.table_metadata_leases,
+            "checkpoint_manifest_bytes": args.checkpoint_manifest_bytes,
+            "object_store_response_bytes": args.object_store_response_bytes,
             "statistics_bytes": args.statistics_bytes,
             "statistics_leases": args.statistics_leases,
             "index_statistics_slots": args.index_statistics_slots,
@@ -149,6 +160,7 @@ def main():
             "clients": args.clients,
             "catalog_relations": args.catalog_relations,
             "logical_replicas": args.replicas,
+            "replica_copy_reserve_bytes": args.replica_copy_reserve_bytes,
             "object_latency_ms": args.object_latency_ms,
             "object_latency_injected": bool(args.object_latency_injected),
             "disk_cache_mib": args.disk_cache_mib,

@@ -21,10 +21,10 @@ def measured(throughput, p99, requests=None):
 
 
 class BenchmarkMatrixReportTest(unittest.TestCase):
-    def write_run(self, root, backend, binary="binary-sha", mode="checkpoint"):
+    def write_run(self, root, backend, binary="binary-sha", mode="checkpoint", deployment=False):
         directory = root / backend
         directory.mkdir()
-        request_metrics = backend == "fixture"
+        request_metrics = deployment or backend == "fixture"
         environment = {
             "schema_version": 2,
             "artifact_type": "environment",
@@ -62,6 +62,11 @@ class BenchmarkMatrixReportTest(unittest.TestCase):
                 "request_metrics_available": request_metrics,
             },
         }
+        if deployment:
+            environment["suite"].update({
+                "checkpoint_manifest_bytes": 4194304,
+                "object_store_response_bytes": 4194304,
+            })
         (directory / "environment.json").write_text(json.dumps(environment))
         metrics = None
         if request_metrics:
@@ -109,6 +114,19 @@ class BenchmarkMatrixReportTest(unittest.TestCase):
                 labels[pos3ql] = measured(100 - index, 2 + index, metrics)
                 labels[postgres] = measured(200 - index, 1 + index)
                 labels[matched] = measured(190 - index, 1.1 + index)
+        if deployment:
+            metrics["by_operation"] = {}
+            labels.update({
+                "cold-object-point": measured(50, 4, metrics),
+                "cold-object-scan": measured(25, 8, metrics),
+                "concurrent-update": measured(75, 6, metrics),
+                "postgresql18-update": measured(100, 4),
+                "postgresql18-matched-update": measured(90, 5),
+            })
+            for result in labels.values():
+                result["latency_ms"]["p50"] = result["latency_ms"]["p99"] / 2
+                if result["object_store"] is not None:
+                    result["object_body_bytes_per_operation"] = 321
         for label, result in labels.items():
             artifact = {
                 "schema_version": 1,
@@ -162,7 +180,7 @@ class BenchmarkMatrixReportTest(unittest.TestCase):
             self.assertIn("| seaweedfs | pos3ql | point", completed.stdout)
             self.assertIn("| fixture | fixture | test storage | 2.00 ms | yes |", completed.stdout)
             self.assertIn("| minio | minio | test storage | none | no |", completed.stdout)
-            self.assertIn("| 1.000 | 0 |", completed.stdout)
+            self.assertIn("| 1.000 | — | 0 |", completed.stdout)
             self.assertIn(
                 "| fixture | 2 | 1.00 | 2.00 | 1.00 | 1.00 |",
                 completed.stdout,
@@ -223,6 +241,20 @@ class BenchmarkMatrixReportTest(unittest.TestCase):
             "| seaweedfs | PostgreSQL 18 resource matched | catalog lookup",
             completed.stdout,
         )
+
+    def test_deployment_matrix_pairs_commit_and_cold_start_with_warm_controls(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            for backend in ("fixture", "minio", "seaweedfs"):
+                self.write_run(root, backend, mode="full", deployment=True)
+            completed = subprocess.run(
+                ["python3", str(SCRIPT), str(root)], check=True, text=True, capture_output=True
+            )
+
+        self.assertIn("| p50 ms | p99 ms |", completed.stdout)
+        self.assertIn("| minio | pos3ql | cold-start scan", completed.stdout)
+        self.assertIn("| seaweedfs | PostgreSQL 18 resource matched | update and commit", completed.stdout)
+        self.assertIn("| 1.000 | 321.0 |", completed.stdout)
 
     def test_rejects_different_shared_capacities(self):
         for field in ("row_work_bytes", "table_metadata_bytes", "table_metadata_leases",

@@ -23,8 +23,29 @@ REPLICA_PIDS=
 STATISTICS_BYTES=1048576
 STATISTICS_LEASES=1024
 INDEX_STATISTICS_SLOTS=4096
+# ANALYZE distributions are hex-encoded in the manifest. Leave room for
+# both the encoded statistics and the catalog, and reserve the same read bound.
+CHECKPOINT_MANIFEST_BYTES=4194304
+OBJECT_STORE_RESPONSE_BYTES=$CHECKPOINT_MANIFEST_BYTES
+# A subscription copies the entire table in one transaction. Reserve four
+# 8 KiB padding widths per row for row images, metadata and journal framing.
+REPLICA_COPY_BYTES_PER_ROW=32768
+
+stop_replicas() {
+  local status=0
+  local replica_pid
+  for replica_pid in $REPLICA_PIDS; do
+    if server_alive "$replica_pid"; then
+      kill "$replica_pid" || status=1
+    fi
+    wait "$replica_pid" || status=1
+  done
+  REPLICA_PIDS=
+  return "$status"
+}
 
 cleanup() {
+  stop_replicas || true
   if [ -n "$SERVER_PID" ] && server_alive "$SERVER_PID"; then
     kill "$SERVER_PID" 2>/dev/null || true
     wait "$SERVER_PID" 2>/dev/null || true
@@ -34,16 +55,10 @@ cleanup() {
     wait "$S3_PID" 2>/dev/null || true
   fi
   if [ -n "$OBJECT_STORE_CONTAINER" ]; then
-    docker rm -f "$OBJECT_STORE_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -fv "$OBJECT_STORE_CONTAINER" >/dev/null 2>&1 || true
   fi
-  for replica_pid in $REPLICA_PIDS; do
-    if server_alive "$replica_pid"; then
-      kill "$replica_pid" 2>/dev/null || true
-      wait "$replica_pid" 2>/dev/null || true
-    fi
-  done
   if [ -n "$POSTGRES_CONTAINER" ]; then
-    docker rm -f "$POSTGRES_CONTAINER" >/dev/null 2>&1 || true
+    docker rm -fv "$POSTGRES_CONTAINER" >/dev/null 2>&1 || true
   fi
   release_test_ports
   if [ -n "$WORK" ] && [ -d "$WORK" ]; then
@@ -92,7 +107,7 @@ OBJECT_STORE_IMAGE=
 OBJECT_STORE_IMAGE_ID=
 OBJECT_STORE_INDEPENDENT_IMPLEMENTATION=0
 OBJECT_STORE_INDEPENDENTLY_OPERATED=0
-OBJECT_STORE_REQUEST_METRICS=0
+OBJECT_STORE_REQUEST_METRICS=1
 BENCHMARK_HARDWARE_DESCRIPTION="automatic host inventory only"
 BENCHMARK_NETWORK_DESCRIPTION="object store on the benchmark host"
 CACHE_STORAGE_DESCRIPTION="temporary local directory; host backing unspecified"
@@ -157,7 +172,6 @@ elif [ "$OBJECT_STORE" = fixture ]; then
   S3_PORT=$(claim_test_port "${POS3QL_BENCH_S3_PORT:-}" 19500 19599)
   OBJECT_STORE_ENDPOINT="127.0.0.1:$S3_PORT"
   METRICS="$WORK/object-store-metrics.json"
-  OBJECT_STORE_REQUEST_METRICS=1
   OBJECT_STORE_IMPLEMENTATION=tests/external/s3_test_server.py
   OBJECT_STORE_BACKING="temporary local filesystem"
   python3 "$ROOT/tests/external/s3_test_server.py" \
@@ -192,7 +206,6 @@ else
     docker run -d --name "$OBJECT_STORE_CONTAINER" -p "$S3_PORT:8333" \
       -e AWS_ACCESS_KEY_ID="$OBJECT_STORE_ACCESS_KEY" \
       -e AWS_SECRET_ACCESS_KEY="$OBJECT_STORE_SECRET_KEY" \
-      -e S3_BUCKET="$OBJECT_STORE_BUCKET" \
       "$OBJECT_STORE_IMAGE" mini -dir=/data >/dev/null
   fi
 fi
@@ -218,11 +231,18 @@ if [ "$OBJECT_STORE" != external ]; then
   done
 fi
 if [ -n "$OBJECT_STORE_CONTAINER" ]; then
+  bucket_url="http://$OBJECT_STORE_ENDPOINT/$OBJECT_STORE_BUCKET"
+  list_url="$bucket_url?encoding-type=url&list-type=2&max-keys=1"
+  s3_curl=(--fail --silent --max-time 2 --output /dev/null
+    --aws-sigv4 "aws:amz:$OBJECT_STORE_REGION:s3"
+    --user "$OBJECT_STORE_ACCESS_KEY:$OBJECT_STORE_SECRET_KEY")
   for attempt in $(seq 1 100); do
-    if curl --silent --output /dev/null "http://$OBJECT_STORE_ENDPOINT/"; then break; fi
+    if curl "${s3_curl[@]}" "$list_url"; then break; fi
+    if curl "${s3_curl[@]}" --show-error --request PUT "$bucket_url" &&
+       curl "${s3_curl[@]}" "$list_url"; then break; fi
     if [ "$attempt" = 100 ]; then
       docker logs "$OBJECT_STORE_CONTAINER" >&2
-      echo "$OBJECT_STORE S3 API did not become ready" >&2
+      echo "$OBJECT_STORE did not serve the benchmark bucket" >&2
       exit 1
     fi
     sleep 0.2
@@ -234,11 +254,6 @@ if [ -n "$METRICS" ]; then
     if [ "$attempt" = 100 ]; then echo "object-store metrics did not start" >&2; exit 1; fi
     sleep 0.05
   done
-elif [ "$OBJECT_STORE" = minio ]; then
-  curl --fail --silent --show-error \
-    --aws-sigv4 "aws:amz:$OBJECT_STORE_REGION:s3" \
-    --user "$OBJECT_STORE_ACCESS_KEY:$OBJECT_STORE_SECRET_KEY" \
-    --request PUT "http://$OBJECT_STORE_ENDPOINT/$OBJECT_STORE_BUCKET" >/dev/null
 fi
 if [ -n "$OBJECT_STORE_CONTAINER" ]; then
   OBJECT_STORE_IMAGE_ID=$(docker inspect --format '{{.Image}}' "$OBJECT_STORE_CONTAINER")
@@ -246,6 +261,7 @@ if [ -n "$OBJECT_STORE_CONTAINER" ]; then
 fi
 
 POS3QL_PORT=$(claim_test_port "${POS3QL_BENCH_PORT:-}" 19600 19699)
+POS3QL_OPERATIONS_PORT=$(claim_test_port "" 19900 19999)
 
 if [ "$CHECKPOINT_PROFILE" = 1 ]; then
   cargo build --release --locked --manifest-path "$ROOT/Cargo.toml" \
@@ -259,6 +275,12 @@ write_config() {
   data=$2
   prefix=$3
   port=$4
+  operations_port=$5
+  local copy_reserve_bytes=$6
+  local memtable_bytes=$((16 * 1024 * 1024 + copy_reserve_bytes))
+  local wal_bytes=$((32 * 1024 * 1024 + copy_reserve_bytes))
+  local wal_buffer_bytes=$((2 * 1024 * 1024 + copy_reserve_bytes))
+  local wal_upload_buffer_bytes=$((8 * 1024 * 1024 + copy_reserve_bytes))
   object_prefix=$prefix
   if [ -n "$OBJECT_STORE_PREFIX_ROOT" ]; then
     object_prefix="${OBJECT_STORE_PREFIX_ROOT%/}/$prefix"
@@ -269,6 +291,8 @@ catalog_history_bytes = 16MiB
 row_history_slots = 65536
 log_format = text
 listen_addr = 127.0.0.1:$port
+operations_listen_addr = 127.0.0.1:$operations_port
+operations_max_connections = 2
 data_dir = $data
 auth = trust
 max_connections = $MAX_CONNECTIONS
@@ -280,9 +304,10 @@ work_arena_bytes = 32 MiB
 max_prepared = 8
 max_portals = 4
 txn_rows = $TABLE_CAPACITY
-memtable_bytes = 16 MiB
-wal_bytes = 32 MiB
-wal_buffer_bytes = 2 MiB
+memtable_bytes = $memtable_bytes
+wal_bytes = $wal_bytes
+wal_buffer_bytes = $wal_buffer_bytes
+wal_upload_buffer_bytes = $wal_upload_buffer_bytes
 max_tables = 16
 max_indexes = 24
 max_extended_statistics = 128
@@ -344,7 +369,8 @@ object_store_session_token = $OBJECT_STORE_SESSION_TOKEN
 object_store_addressing = $OBJECT_STORE_ADDRESSING
 object_store_tls = $OBJECT_STORE_TLS
 object_store_tls_ca_file = $OBJECT_STORE_TLS_CA_FILE
-object_store_response_bytes = 512 KiB
+checkpoint_manifest_bytes = $CHECKPOINT_MANIFEST_BYTES
+object_store_response_bytes = $OBJECT_STORE_RESPONSE_BYTES
 object_store_get_slots = 4
 wal_upload = on
 wal_upload_sync = on
@@ -358,12 +384,9 @@ start_pos3ql() {
   require_read=${4:-no}
   mkdir -p "$data"
   config="$WORK/pos3ql-$prefix.conf"
-  log="$WORK/pos3ql-$prefix.log"
-  write_config "$config" "$data" "$prefix" "$POS3QL_PORT"
+  log="$WORK/pos3ql-$recovery_label.log"
+  write_config "$config" "$data" "$prefix" "$POS3QL_PORT" "$POS3QL_OPERATIONS_PORT" 0
   sleep 0.1
-  if [ -n "$METRICS" ]; then
-    cp "$METRICS" "$WORK/$recovery_label-before.json"
-  fi
   startup_started=$(python3 -c 'import time; print(time.monotonic_ns())')
   : >"$log"
   "$ROOT/target/release/pos3ql" --config "$config" >>"$log" 2>&1 &
@@ -380,26 +403,17 @@ start_pos3ql() {
       test -n "$MEMORY_PLAN_BYTES"
       startup_finished=$(python3 -c 'import time; print(time.monotonic_ns())')
       startup_seconds=$(python3 -c 'import sys; print((int(sys.argv[2]) - int(sys.argv[1])) / 1_000_000_000)' "$startup_started" "$startup_finished")
-      sleep 0.1
-      if [ -n "$METRICS" ]; then
-        cp "$METRICS" "$WORK/$recovery_label-after.json"
-        if [ "$require_read" = yes ]; then
-          python3 "$ROOT/tools/object-metrics-diff.py" \
-            --before "$WORK/$recovery_label-before.json" \
-            --after "$WORK/$recovery_label-after.json" --require-read \
-            --label "$recovery_label" --elapsed-seconds "$startup_seconds" \
-            --output "$OUTPUT/$recovery_label.json"
-        else
-          python3 "$ROOT/tools/object-metrics-diff.py" \
-            --before "$WORK/$recovery_label-before.json" \
-            --after "$WORK/$recovery_label-after.json" \
-            --label "$recovery_label" --elapsed-seconds "$startup_seconds" \
-            --output "$OUTPUT/$recovery_label.json"
-        fi
+      if [ "$require_read" = yes ]; then
+        set -- --require-read
       else
-        python3 "$ROOT/tools/object-metrics-diff.py" --label "$recovery_label" \
-          --elapsed-seconds "$startup_seconds" --output "$OUTPUT/$recovery_label.json"
+        set --
       fi
+      if [ "$recovery_label" = initial-start ] && [ -n "$METRICS" ]; then
+        set -- "$@" --verify-fixture "$METRICS"
+      fi
+      python3 "$ROOT/tools/object-metrics-diff.py" \
+        --operations-port "$POS3QL_OPERATIONS_PORT" --label "$recovery_label" \
+        --elapsed-seconds "$startup_seconds" --output "$OUTPUT/$recovery_label.json" "$@"
       return
     fi
     if ! server_alive "$SERVER_PID"; then cat "$log" >&2; exit 1; fi
@@ -413,11 +427,13 @@ start_pos3ql() {
 launch_replica() {
   replica_name=$1
   replica_port=$2
+  replica_operations_port=$3
   replica_data="$WORK/data-$replica_name"
   replica_config="$WORK/$replica_name.conf"
   replica_log="$WORK/$replica_name.log"
   mkdir -p "$replica_data"
-  write_config "$replica_config" "$replica_data" "$replica_name" "$replica_port"
+  write_config "$replica_config" "$replica_data" "$replica_name" "$replica_port" \
+    "$replica_operations_port" "$REPLICA_COPY_RESERVE_BYTES"
   : >"$replica_log"
   "$ROOT/target/release/pos3ql" --config "$replica_config" >>"$replica_log" 2>&1 &
   LAUNCHED_PID=$!
@@ -442,17 +458,10 @@ stop_pos3ql() {
 bench_pos3ql() {
   label=$1
   shift
-  if [ -n "$METRICS" ]; then
-    python3 "$ROOT/tools/benchmark.py" \
-      --port "$POS3QL_PORT" --label "$label" --pid "$SERVER_PID" \
-      --fixed-memory-bytes "$MEMORY_PLAN_BYTES" --object-metrics "$METRICS" \
-      --output "$OUTPUT/$label.json" --check "$@" >/dev/null
-  else
-    python3 "$ROOT/tools/benchmark.py" \
-      --port "$POS3QL_PORT" --label "$label" --pid "$SERVER_PID" \
-      --fixed-memory-bytes "$MEMORY_PLAN_BYTES" \
-      --output "$OUTPUT/$label.json" --check "$@" >/dev/null
-  fi
+  python3 "$ROOT/tools/benchmark.py" \
+    --port "$POS3QL_PORT" --operations-port "$POS3QL_OPERATIONS_PORT" \
+    --label "$label" --pid "$SERVER_PID" --fixed-memory-bytes "$MEMORY_PLAN_BYTES" \
+    --output "$OUTPUT/$label.json" --check "$@" >/dev/null
 }
 
 start_postgresql_baseline() {
@@ -521,7 +530,7 @@ start_postgresql_baseline() {
 
 stop_postgresql_baseline() {
   if [ -n "$POSTGRES_CONTAINER" ]; then
-    docker rm -f "$POSTGRES_CONTAINER" >/dev/null
+    docker rm -fv "$POSTGRES_CONTAINER" >/dev/null
     POSTGRES_CONTAINER=
   fi
   POSTGRES_PORT=
@@ -574,9 +583,15 @@ run_full_postgresql_suite() {
     --operations "$OPERATIONS" --rows "$ROWS" --check \
     --output "$OUTPUT/$prefix-catalog-lookup.json" >/dev/null
   python3 "$ROOT/tools/benchmark.py" --port "$POSTGRES_PORT" \
+    --label "$prefix-update" --workload update --clients "$CLIENTS" \
+    --operations "$OPERATIONS" --rows "$ROWS" --synchronized --check \
+    --output "$OUTPUT/$prefix-update.json" >/dev/null
+  python3 "$ROOT/tools/benchmark.py" --port "$POSTGRES_PORT" \
     --label "$prefix-insert" --workload insert --clients "$CLIENTS" \
     --operations "$OPERATIONS" --rows "$ROWS" --check \
     --output "$OUTPUT/$prefix-insert.json" >/dev/null
+  python3 "$ROOT/tools/pg-query.py" --port "$POSTGRES_PORT" \
+    --timeout "$BENCH_TIMEOUT_SECONDS" "SELECT sum(payload), count(*) FROM benchmark_kv" >/dev/null
   python3 "$ROOT/tools/benchmark.py" --port "$POSTGRES_PORT" \
     --label "$prefix-scan" --workload scan --clients 1 \
     --operations "$((OPERATIONS / 20 + 1))" --rows "$ROWS" --check \
@@ -642,6 +657,8 @@ if [ "$MODE" != smoke ] && [ "$TABLE_CAPACITY" -lt $((ROWS + CLIENTS * OPERATION
   echo "POS3QL_BENCH_TABLE_CAPACITY must cover setup and inserted rows" >&2
   exit 2
 fi
+SCALE_ROWS=$((ROWS + CLIENTS * OPERATIONS))
+REPLICA_COPY_RESERVE_BYTES=$((REPLICA_SETTING > 0 ? SCALE_ROWS * REPLICA_COPY_BYTES_PER_ROW : 0))
 MAX_CONNECTIONS=$((CLIENTS + 4))
 MAX_VIEWS=$((CATALOG_RELATIONS > 0 ? CATALOG_RELATIONS : 1))
 MAX_RULES=$((CATALOG_RELATIONS + 32))
@@ -652,11 +669,14 @@ python3 "$ROOT/tools/benchmark-environment.py" \
   --row-overlay-slots "$TABLE_CAPACITY" --row-work-bytes 8388608 \
   --row-work-leases 128 --execution-control-bytes 262144 --execution-control-leases 256 --definition-image-slots 256 \
   --table-metadata-bytes 67108864 --table-metadata-leases 8192 \
+  --checkpoint-manifest-bytes "$CHECKPOINT_MANIFEST_BYTES" \
+  --object-store-response-bytes "$OBJECT_STORE_RESPONSE_BYTES" \
   --statistics-bytes "$STATISTICS_BYTES" --statistics-leases "$STATISTICS_LEASES" \
   --index-statistics-slots "$INDEX_STATISTICS_SLOTS" \
   --operations "$OPERATIONS" --clients "$CLIENTS" \
   --catalog-relations "$CATALOG_RELATIONS" \
-  --replicas "$REPLICA_SETTING" --object-latency-ms "$LATENCY_MS" \
+  --replicas "$REPLICA_SETTING" --replica-copy-reserve-bytes "$REPLICA_COPY_RESERVE_BYTES" \
+  --object-latency-ms "$LATENCY_MS" \
   --object-latency-injected "$OBJECT_LATENCY_INJECTED" \
   --object-store-implementation "$OBJECT_STORE_IMPLEMENTATION" \
   --object-store-backing "$OBJECT_STORE_BACKING" \
@@ -692,7 +712,7 @@ if [ "$MODE" = checkpoint ]; then
     --timeout "$BENCH_TIMEOUT_SECONDS" "CHECKPOINT" >/dev/null
   PROFILE_OFFSET=0
   if [ "$CHECKPOINT_PROFILE" = 1 ]; then
-    PROFILE_OFFSET=$(wc -c < "$WORK/pos3ql-primary.log")
+    PROFILE_OFFSET=$(wc -c < "$WORK/pos3ql-initial-start.log")
     if [ -n "$METRICS" ]; then cp "$METRICS" "$WORK/checkpoint-profile-before.json"; fi
   fi
   if [ "$CHECKPOINT_PROFILE" = 1 ]; then
@@ -717,7 +737,7 @@ if [ "$MODE" = checkpoint ]; then
   start_postgresql_baseline resource-matched
   run_checkpoint_postgresql_suite postgresql18-matched
   stop_postgresql_baseline
-  cp "$WORK/pos3ql-primary.log" "$OUTPUT/pos3ql-startup.log"
+  cp "$WORK/pos3ql-initial-start.log" "$OUTPUT/pos3ql-startup.log"
   if [ "$CHECKPOINT_PROFILE" = 1 ]; then
     if [ -n "$METRICS" ]; then
       python3 "$ROOT/tools/checkpoint-profile.py" \
@@ -789,6 +809,8 @@ bench_pos3ql concurrent-update --workload update --clients "$CLIENTS" \
 if [ "$MODE" = full ]; then
   bench_pos3ql concurrent-insert --workload insert --clients "$CLIENTS" \
     --operations "$OPERATIONS" --rows "$ROWS"
+  python3 "$ROOT/tools/pg-query.py" --port "$POS3QL_PORT" \
+    --timeout "$BENCH_TIMEOUT_SECONDS" "SELECT sum(payload), count(*) FROM benchmark_kv" >/dev/null
   bench_pos3ql analytical-scan --workload scan --clients 1 \
     --operations "$((OPERATIONS / 20 + 1))" --rows "$ROWS"
   bench_pos3ql mixed-baseline --workload mixed --clients "$CLIENTS" \
@@ -806,12 +828,12 @@ stop_pos3ql
 
 DATA_COLD="$WORK/data-cold"
 start_pos3ql "$DATA_COLD" primary cold-object-recovery yes
+bench_pos3ql cold-object-point --workload point-read --clients "$CLIENTS" \
+  --operations "$OPERATIONS" --rows "$ROWS"
 bench_pos3ql cold-object-tail-range --workload tail-range --clients 1 \
   --operations "$OPERATIONS" --rows "$ROWS" --require-index
 bench_pos3ql cold-object-ordered-limit --workload ordered-limit --clients 1 \
   --operations "$OPERATIONS" --rows "$ROWS" --require-index
-bench_pos3ql cold-object-point --workload point-read --clients "$CLIENTS" \
-  --operations "$OPERATIONS" --rows "$ROWS"
 bench_pos3ql cold-object-brin-point --workload brin-point --clients 1 \
   --operations "$OPERATIONS" --rows "$ROWS" --require-index
 bench_pos3ql cold-object-brin-inclusion --workload brin-inclusion --clients 1 \
@@ -850,6 +872,14 @@ bench_pos3ql cold-object-spgist-knn --workload spgist-knn --clients 1 \
   --operations "$OPERATIONS" --rows "$ROWS" --require-index
 stop_pos3ql
 
+if [ "$MODE" = full ]; then
+  DATA_COLD_SCAN="$WORK/data-cold-scan"
+  start_pos3ql "$DATA_COLD_SCAN" primary cold-object-scan-recovery yes
+  bench_pos3ql cold-object-scan --workload scan --clients 1 \
+    --operations "$((OPERATIONS / 20 + 1))" --rows "$ROWS"
+  stop_pos3ql
+fi
+
 DATA_COLD_JOIN="$WORK/data-cold-join"
 start_pos3ql "$DATA_COLD_JOIN" primary cold-object-join-recovery yes
 bench_pos3ql cold-object-join-probe --workload join-probe --clients 1 \
@@ -858,19 +888,24 @@ bench_pos3ql cold-object-catalog-lookup --workload catalog-lookup --clients 1 \
   --operations "$OPERATIONS" --rows "$ROWS"
 
 if [ "$MODE" = full ]; then
-  SCALE_ROWS=$((ROWS + CLIENTS * OPERATIONS))
   python3 "$ROOT/tools/pg-query.py" --port "$POS3QL_PORT" \
     "CREATE PUBLICATION benchmark_scale_publication FOR TABLE benchmark_kv" >/dev/null
   REPLICA_TARGETS=
-  REPLICA_COUNT=$REPLICA_SETTING
-  for ((replica = 1; replica <= REPLICA_COUNT; replica++)); do
+  REPLICA_SCHEMA=$(PYTHONPATH="$ROOT/tools" python3 -c '
+from benchmark import BENCHMARK_INDEXES, BENCHMARK_TABLE
+print("; ".join((BENCHMARK_TABLE, *BENCHMARK_INDEXES)))
+')
+  for ((replica = 1; replica <= REPLICA_SETTING; replica++)); do
     replica_port=$(claim_test_port "" $((19800 + replica * 10)) $((19809 + replica * 10)))
-    launch_replica "replica-$replica" "$replica_port"
+    replica_operations_port=$(claim_test_port "" 19900 19999)
+    launch_replica "replica-$replica" "$replica_port" "$replica_operations_port"
+    python3 "$ROOT/tools/pg-query.py" --port "$replica_port" "$REPLICA_SCHEMA" >/dev/null
+    # PostgreSQL requires CREATE SUBSCRIPTION with slot creation to stand alone.
     python3 "$ROOT/tools/pg-query.py" --port "$replica_port" \
-      "CREATE TABLE benchmark_kv(id integer PRIMARY KEY, hash_key integer NOT NULL, brin_key integer NOT NULL, brin_span int4range NOT NULL, gist_span int4range NOT NULL, gist_spans int4multirange NOT NULL, gist_address inet NOT NULL, gist_location point NOT NULL, gin_tags integer[] NOT NULL, gin_document tsvector NOT NULL, gist_document tsvector NOT NULL, json_ops jsonb NOT NULL, json_path jsonb NOT NULL, spgist_label text NOT NULL, spgist_span int4range NOT NULL, spgist_address inet NOT NULL, spgist_location point NOT NULL, payload bigint NOT NULL, padding text NOT NULL DEFAULT repeat('x', 8192)); CREATE INDEX benchmark_hash_lookup ON benchmark_kv USING hash (hash_key); CREATE INDEX benchmark_brin_lookup ON benchmark_kv USING brin (brin_key) WITH (pages_per_range=32, autosummarize=on); CREATE INDEX benchmark_brin_inclusion ON benchmark_kv USING brin (brin_span range_inclusion_ops) WITH (pages_per_range=32); CREATE INDEX benchmark_gist_inclusion ON benchmark_kv USING gist (gist_span); CREATE INDEX benchmark_gist_multirange ON benchmark_kv USING gist (gist_spans); CREATE INDEX benchmark_gist_network ON benchmark_kv USING gist (gist_address inet_ops); CREATE INDEX benchmark_gist_knn ON benchmark_kv USING gist (gist_location) INCLUDE (id, payload); CREATE INDEX benchmark_gin_array ON benchmark_kv USING gin (gin_tags); CREATE INDEX benchmark_gin_document ON benchmark_kv USING gin (gin_document); CREATE INDEX benchmark_gist_document ON benchmark_kv USING gist (gist_document); CREATE INDEX benchmark_gin_json_ops ON benchmark_kv USING gin (json_ops); CREATE INDEX benchmark_gin_json_path ON benchmark_kv USING gin (json_path jsonb_path_ops); CREATE INDEX benchmark_spgist_prefix ON benchmark_kv USING spgist (spgist_label); CREATE INDEX benchmark_spgist_range ON benchmark_kv USING spgist (spgist_span); CREATE INDEX benchmark_spgist_network ON benchmark_kv USING spgist (spgist_address inet_ops); CREATE INDEX benchmark_spgist_knn ON benchmark_kv USING spgist (spgist_location kd_point_ops) INCLUDE (id, payload); CREATE SUBSCRIPTION benchmark_scale_subscription_$replica CONNECTION 'host=127.0.0.1 port=$POS3QL_PORT user=postgres dbname=postgres application_name=performance_replica_$replica sslmode=disable' PUBLICATION benchmark_scale_publication" >/dev/null
+      "CREATE SUBSCRIPTION benchmark_scale_subscription_$replica CONNECTION 'host=127.0.0.1 port=$POS3QL_PORT user=postgres dbname=postgres application_name=performance_replica_$replica sslmode=disable' PUBLICATION benchmark_scale_publication" >/dev/null
     python3 "$ROOT/tools/pg-query.py" --port "$replica_port" --expect "$SCALE_ROWS" \
       --timeout 30 "SELECT count(*) FROM benchmark_kv" >/dev/null
-    REPLICA_TARGETS="$REPLICA_TARGETS --target 127.0.0.1:$replica_port"
+    REPLICA_TARGETS="$REPLICA_TARGETS --target 127.0.0.1:$replica_port --operations-port $replica_operations_port"
     python3 "$ROOT/tools/pg-query.py" --port "$POS3QL_PORT" \
       "UPDATE benchmark_kv SET payload = $replica WHERE id = 1" >/dev/null
     python3 "$ROOT/tools/pg-query.py" --port "$replica_port" --expect "$replica" \
@@ -882,6 +917,8 @@ if [ "$MODE" = full ]; then
       --clients "$CLIENTS" --operations "$OPERATIONS" --rows "$ROWS" --check \
       --output "$OUTPUT/logical-replicas-$replica.json" >/dev/null
   done
+  stop_replicas
+  stop_pos3ql
 
   start_postgresql_baseline host-available
   run_full_postgresql_suite postgresql18
@@ -891,6 +928,6 @@ if [ "$MODE" = full ]; then
   stop_postgresql_baseline
 fi
 
-cp "$WORK/pos3ql-primary.log" "$OUTPUT/pos3ql-startup.log"
+cp "$WORK/pos3ql-initial-start.log" "$OUTPUT/pos3ql-startup.log"
 python3 "$ROOT/tools/benchmark-report.py" "$OUTPUT" >"$OUTPUT/report.md"
 echo "performance results: $OUTPUT"

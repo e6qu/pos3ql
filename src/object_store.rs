@@ -207,6 +207,7 @@ pub mod http;
 pub(crate) mod signature_v4;
 pub(crate) mod sim;
 pub(crate) mod tls;
+pub(crate) mod traffic;
 pub(crate) mod upload;
 
 /// A strong object generation token returned by the provider.
@@ -523,6 +524,13 @@ impl Client {
         match self {
             Self::S3(client) => client.get(key, range),
             Self::Simulator(client) => client.get(key, range),
+        }
+    }
+
+    pub(crate) fn get_readiness_probe(&mut self, key: &str) -> Result<GetResult, Error> {
+        match self {
+            Self::S3(client) => client.get_readiness_probe(key),
+            Self::Simulator(client) => client.get(key, None),
         }
     }
 

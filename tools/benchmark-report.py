@@ -157,17 +157,18 @@ def main():
     matched_postgresql_path = args.directory / "postgresql-matched-server.json"
     if matched_postgresql_path.exists():
         print_postgresql(matched_postgresql_path, "PostgreSQL resource-matched baseline")
-    print("| Scenario | ops/s | p50 ms | p95 ms | p99 ms | max ms | max RSS MiB | index scans | seq scans | object req/op | errors |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    print("| Scenario | ops/s | p50 ms | p95 ms | p99 ms | max ms | max RSS MiB | index scans | seq scans | object req/txn | object B/txn | errors |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for label, value in results.items():
         measured = value["results"]
         latency = measured["latency_ms"]
         objects = measured.get("object_store")
         object_requests = None
-        if objects:
-            object_requests = sum(objects["requests"].values()) / max(
-                1, measured["completed_operations"]
-            )
+        object_bytes = None
+        completed = measured["completed_operations"]
+        if objects and completed:
+            object_requests = sum(objects["requests"].values()) / completed
+            object_bytes = (objects["request_body_bytes"] + objects["response_body_bytes"]) / completed
         rss = measured.get("maximum_rss_bytes")
         access_path = measured.get("access_path") or {}
         print(
@@ -177,7 +178,7 @@ def main():
             f"{number(rss / 1048576 if rss is not None else None)} | "
             f"{access_path.get('index_scans', '—')} | "
             f"{access_path.get('sequential_scans', '—')} | "
-            f"{number(object_requests, 3)} | {len(measured['errors'])} |"
+            f"{number(object_requests, 3)} | {number(object_bytes, 1)} | {len(measured['errors'])} |"
         )
 
     profile_path = args.directory / "checkpoint-profile.json"

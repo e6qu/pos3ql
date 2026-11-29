@@ -125,7 +125,11 @@ tools/run-performance.sh [smoke|full|checkpoint] [output-directory]
 
 `full` needs at least four clients so the synchronized update workload can
 enforce the group-commit amplification gate. Table capacity must cover the setup
-rows plus every row the clients insert.
+rows plus every row the clients insert. Each logical replica reserves an
+additional 32 KiB per snapshot row in its fixed row buffer, journal file,
+transaction journal buffer and journal upload buffer. The snapshot includes
+setup rows and measured inserts, and the replica copies it in one transaction.
+These reserves are sized for the benchmark's 8 KiB padding column.
 
 ```sh
 POS3QL_BENCH_ROWS=1000 POS3QL_BENCH_TABLE_CAPACITY=2048 \
@@ -162,9 +166,15 @@ tools/run-performance-matrix.sh [checkpoint|full] ./performance-results/object-m
 
 This runs the fixture, MinIO and SeaweedFS in turn, each with both PostgreSQL
 controls, and rejects mismatched commits, binaries or workload shapes in the
-combined report. Only the fixture keeps exact request and byte counters; MinIO
-and SeaweedFS run on the benchmark host without injected latency and report
-request metrics as unavailable.
+combined report. MinIO and SeaweedFS run on the benchmark host without injected
+latency. All three runs read request and byte counters from pos3ql.
+
+The Performance Rehearsal workflow runs the full scenario matrix on a GitHub
+runner with 1,000 rows, capacity for 2,048 rows, four clients and 64
+operations per client. It runs once
+on harness changes and supports manual runs. Download the raw results and reports
+from the workflow artifacts. For the three-repeat baseline, run the matrix three
+times on the same dedicated host, retaining each output directory.
 
 ### External object storage
 
@@ -201,15 +211,16 @@ tools/run-performance.sh full ./performance-results/representative
   is reproducible; remove them after retaining the artifacts.
 - Keys, secrets, session tokens and trust-root contents are never written to
   artifacts; a custom trust root is identified only by its SHA-256 digest.
-- Provider request counters are unavailable unless the provider supplies
-  separate evidence.
+- Use the provider's billed request and byte totals alongside pos3ql's client
+  counts when calculating cost.
 
 ### Output
 
 The output directory contains:
 
 - an environment manifest: commit, binary hash, toolchain, machine, resources,
-  workload sizing, disk cache size, timeout and catalog view count;
+  workload sizing, checkpoint and object response capacities, disk cache size,
+  timeout and catalog view count;
 - one raw JSON file per workload, recovery JSON for initial, warm-disk and
   empty-local-cache starts, and one freshness interval per logical replica;
 - `postgresql-server.json` and `postgresql-matched-server.json` with
@@ -225,10 +236,11 @@ RSS through `ps`.
 
 ## Measured scenarios
 
-“Warm” means data is already cached; “object-cold” means the path must read
-from object storage. A “covering” index contains the requested values, so
-eligible reads need not fetch the table row. These are tested paths, not a
-promise that every query uses them.
+Warm workloads follow a read of the same data. The cold-start point and scan
+workloads each run first after recovery into a new local data directory. The
+local cache fills as the workload runs. The recovery artifact records reads
+and time spent before the workload starts. A covering index contains the
+requested values, so eligible reads can use the index alone.
 
 | Scenario | Boundary measured |
 |---|---|
@@ -262,8 +274,32 @@ operations per second, p50/p95/p99/maximum/mean latency, process CPU, peak RSS,
 RSS divided by the fixed memory plan, maintenance count, index/sequential scan
 deltas, and object requests and payload bytes by PUT, full GET, ranged GET, LIST
 and DELETE. The instrumented fixture speaks the same S3 profile as other test
-endpoints; its metrics file and injected latency are test instrumentation, and
+endpoints. Its independent request counts check pos3ql's startup totals.
+Injected latency is test instrumentation, and
 production code never calls a private endpoint.
+
+The operations listener exposes process-lifetime counter families
+`pos3ql_object_store_requests_total`, `pos3ql_object_store_request_body_bytes_total`,
+`pos3ql_object_store_response_body_bytes_total` and `pos3ql_object_store_errors_total`
+with an `operation` label of `put`, `get`, `range_get`, `list`, `delete` or
+`readiness_get` for readiness and metrics requests that read the writer fence. A
+request counts when the transport accepts its complete HTTP header. Each
+retry that reaches that point adds another request. Body counts cover payload
+handled by the client, including response error bodies and any partial body
+handled before a failure. HTTP framing and TLS overhead are excluded. An
+error counts when a submitted exchange fails or returns a non-success HTTP
+status, including expected probes that return 404 and conditional requests
+that return 412.
+
+The workload's object counts are the difference between two process snapshots.
+They include background traffic during that interval. The benchmark retains
+`readiness_get` in the raw results and excludes it from the per-transaction
+figures so the measurement itself does not inflate them. It divides the
+remaining requests and body bytes by completed autocommit operations. Update
+latency starts when the client sends the SQL statement and ends when the
+server acknowledges the implicit commit. The PostgreSQL
+controls report the same latency for updates and use warm point and scan
+samples. Their durable storage is local.
 
 ## Measuring shared startup capacity
 

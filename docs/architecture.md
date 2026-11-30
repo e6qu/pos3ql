@@ -420,13 +420,13 @@ first row of each run. In object-store mode the general executor sorts in
 external runs on the block grid and the result spools; the choice never
 depends on input size.
 
-**`UNION ALL`.** A stream (not a declared cursor) reads a `UNION ALL` as
-PostgreSQL's Append node does, each query with its own plan, read to its end
-before the next starts, its values coerced to the combined column types. Every
-query's expressions must be non-volatile and call no routine body, and the
-physical tables of all queries together are limited to eight. Every protocol
-opens it before running, since the general executor would materialize every
-query before its first row could overflow.
+**`UNION ALL`.** Eligible streams and declared cursors read up to eight
+branches in order, as PostgreSQL's Append node does. Each branch runs its
+own plan and coerces its rows to the combined column types. Its expressions
+must be non-volatile and call no routine body. Streams allow up to eight
+physical tables across the branches and open before executing the first one.
+A scrollable cursor can rewind eligible branches under its opening snapshot
+when it needs to refill a fetch window.
 
 **Opening and capacity.** Eligibility and the reader share one admission
 function, decided from the query's shape before it runs, and promotion never

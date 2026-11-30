@@ -176,11 +176,11 @@ impl<'a> RetainedSource<'a> {
                 }
             }
             Self::Produced { next, .. } => *next = 0,
-            Self::Append { .. } => {
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "an appended result cannot be rewound"
-                ));
+            Self::Append { branches, next, .. } => {
+                for branch in branches.iter_mut().take(*next + 1) {
+                    branch.rewind(state_arena)?;
+                }
+                *next = 0;
             }
         }
         Ok(())
@@ -195,7 +195,12 @@ impl<'a> RetainedSource<'a> {
                 *generator = Some(super::generator::FunctionRows::finished());
             }
             Self::Produced { next, .. } => *next = usize::MAX,
-            Self::Append { branches, next, .. } => *next = branches.len(),
+            Self::Append { branches, next, .. } => {
+                for branch in branches.iter_mut().skip(*next) {
+                    branch.plan.finish_input();
+                }
+                *next = branches.len();
+            }
         }
     }
 }
@@ -218,11 +223,11 @@ impl PendingRow<'_> {
         forms: &mut [crate::storage::StoredForm],
     ) -> Result<(), SqlError> {
         let bytes = match &self.row {
-            RetainedRow::Literal(_) | RetainedRow::Singleton | RetainedRow::Null => {
+            RetainedRow::Singleton | RetainedRow::Null => {
                 forms.fill(crate::storage::StoredForm::Inline);
                 return Ok(());
             }
-            RetainedRow::Saved { values, .. } => {
+            RetainedRow::Literal(values) | RetainedRow::Saved { values, .. } => {
                 forms.fill(crate::storage::StoredForm::Inline);
                 crate::sql::exec::projected_stored_forms(values, forms);
                 return Ok(());
@@ -1931,7 +1936,7 @@ fn branch_admitted<'a>(
 /// `SELECT * FROM (query)` for a set query a stream may append, with the
 /// query's LIMIT and OFFSET moved to the outer reader; `None` when `query`
 /// is not an explicit `UNION ALL` without ORDER BY, WITH or row locks.
-fn appended_select<'a>(
+pub(crate) fn appended_select<'a>(
     query: &'a Select<'a>,
     storage: &Storage,
     txid: u32,
@@ -2116,7 +2121,10 @@ fn next_appended_row<'a, 'w>(
 ) -> Result<Option<&'w [u8]>, SqlError> {
     while let Some(branch) = branches.get_mut(*next) {
         let state_arena = pull.state_arena;
+        let mark = work.mark();
         if !branch.prepare_branch_row(pull)? {
+            // SAFETY: this branch returned no row.
+            unsafe { work.rewind_to(mark) };
             *next += 1;
             continue;
         }
@@ -2131,6 +2139,8 @@ fn next_appended_row<'a, 'w>(
         )?;
         if !passes || branch.skip_statement_row() {
             branch.finish_statement_row(state_arena, false);
+            // SAFETY: the filtered or skipped row left no evaluation values.
+            unsafe { work.rewind_to(mark) };
             continue;
         }
         let mut values = crate::mem::arena::ArenaList::new(work);
@@ -2390,20 +2400,27 @@ impl<'a> RetainedSelect<'a> {
     }
 
     /// Whether [`Self::rewind`] can return to the first row: an unsorted,
-    /// non-locking source of one table, literal rows, generated rows or a
-    /// single row. The same snapshot then yields the same rows in order.
+    /// non-locking source whose input positions can all rewind. The same
+    /// snapshot then yields the same rows in order.
     pub(crate) fn rewindable(&self) -> bool {
         self.order.is_empty()
             && self.locking.is_empty()
             && !self.saves_scroll_output
             && self.plan.group().is_none()
-            && self.branches().is_empty()
+            && self.branches().iter().all(Self::rewindable)
     }
 
     /// Keeps the input readable after its last row, so a scrollable cursor
     /// can [`Self::rewind`] it.
     pub(crate) fn keep_finished_input(&mut self) {
         self.plan.keep_finished = true;
+        if let Some(scan) = self.plan.scan_mut()
+            && let RetainedSource::Append { branches, .. } = &mut scan.source
+        {
+            for branch in branches.iter_mut() {
+                branch.keep_finished_input();
+            }
+        }
     }
 
     /// Returns to the first input row, as PostgreSQL's executor rewind does
@@ -2418,7 +2435,10 @@ impl<'a> RetainedSelect<'a> {
                 "retained cursor input cannot be rewound here"
             ));
         }
-        if matches!(self.plan.state, ReaderState::Eliminated) {
+        if matches!(
+            self.plan.state,
+            ReaderState::Unstarted | ReaderState::Eliminated
+        ) {
             return Ok(());
         }
         self.plan.rewind(state_arena)
@@ -3261,12 +3281,14 @@ impl<'a> RetainedSelect<'a> {
             .and_then(|from| from.base.subquery)
             .and_then(literal_source);
         let literals = literal_count.is_some();
-        // A stream appends the queries of a UNION ALL itself.
-        let appended = if mode == RetainedMode::Cursor && reader_use == RetainedUse::Stream {
+        let appended = if mode == RetainedMode::Cursor {
             appended_leaves(statement, arena)?
         } else {
             None
         };
+        if appended.is_some_and(|leaves| leaves.len() > MAX_RETAINED_SOURCES) {
+            return Ok(None);
+        }
         if from.is_none() && mode == RetainedMode::Statement {
             return Ok(None);
         }
@@ -3685,6 +3707,13 @@ impl<'a> RetainedSelect<'a> {
                 .map_err(|_| arena_full())?;
             let mut opened: [Option<RetainedSelect<'a>>; MAX_RETAINED_SOURCES] = Default::default();
             for (slot, leaf) in opened.iter_mut().zip(leaves) {
+                let mark = planning.mark();
+                let admitted = branch_admitted(storage, txid, leaf, planning);
+                // SAFETY: admission returns only a boolean.
+                unsafe { planning.rewind_to(mark) };
+                if !admitted? {
+                    return Ok(None);
+                }
                 let Some(mut branch) = Self::open_mode(
                     storage,
                     txid,

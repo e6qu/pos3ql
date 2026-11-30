@@ -24642,13 +24642,7 @@ impl Engine {
                         });
                         let plan = plan.and_then(|plan| {
                             if scrollable {
-                                explain::scrollable_plan(
-                                    plan,
-                                    &self.storage,
-                                    txn.txid,
-                                    options.analyze,
-                                    arena,
-                                )
+                                explain::scrollable_plan(plan, &self.storage, txn.txid, arena)
                             } else {
                                 Ok(plan)
                             }

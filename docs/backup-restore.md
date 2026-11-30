@@ -50,6 +50,9 @@ row and index files are kept, and commit history is kept from the oldest
 backup's replay floor, including older prepared transactions and logical
 replication restart positions. An interrupted backup that reached its manifest
 is still kept, even though restore rejects it without a completion record.
+Cleanup scans reader-owned roots, saved manifest records and row rosters in
+batches.
+It validates every saved manifest before listing blocks for deletion.
 Capacity exhaustion stops cleanup before any deletion.
 
 `--delete-backup` removes the completion record first and the manifest last.

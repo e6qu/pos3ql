@@ -35,8 +35,8 @@ pub(crate) use invocation_results::OwnedRoutineResult;
 use invocation_results::{RoutineInvocationResult, RoutineResults};
 mod retained;
 pub(crate) use retained::{
-    LockedRow, MAX_RETAINED_SOURCES, RetainedSelect, RetainedUse, StreamSource, set_query_select,
-    stream_query, union_all_leaves,
+    LockedRow, MAX_RETAINED_SOURCES, RetainedSelect, RetainedUse, StreamSource, appended_select,
+    set_query_select, stream_query, union_all_leaves,
 };
 
 #[cfg(all(test, not(feature = "sql-fixture-suite")))]

@@ -146,9 +146,10 @@ for several CPU workers.
   writes. Root discovery deduplicates through the fixed keep-set. A retained
   scan, a table replacement, a backup, and cold recovery share an end-to-end
   regression. Publication and installed row inventories keep their position
-  across turns. Recheck file owners acquired during discovery and restart the
-  table inventory when a database clone adds aliases. Reader registry snapshots
-  and manifest parsing still run as single steps.
+  across turns. Reader root walks run in batches before and after the table
+  scan and revisit positions changed by removal. A database clone that adds
+  aliases restarts the inventory. Saved manifests and row rosters are marked
+  in batches before deletion begins.
 - [ ] Files of an unfinished checkpoint stay owned until its publication
   resolves; durable manifests never name unfinished uploads; switching output
   producers never cancels another job's files. File cleanup and physical
@@ -205,8 +206,8 @@ the pull executor.
    cursor when its nodes cannot run backward (`995`). The fixture loads the
    same seed rows in bounded transactions for the 256 KiB forced-spill run.
 5. [ ] Keep grouped and set-operation cursor plans sensitive to the tuple
-   fraction. Make `EXPLAIN` of a scrollable cursor needing `Materialize`
-   work with `ANALYZE` and with InitPlans (each `0A000` today).
+   fraction. `EXPLAIN` for scrollable cursors moves InitPlans onto
+   `Materialize`, and `ANALYZE` reports rows from its forward pass (`995`).
 6. [ ] Plan joins of never-analyzed tables with PostgreSQL's search and
    retire the retained reader's `JoinState` levels and
    `MAX_RETAINED_SOURCES` eight-item limit. This depends on steps 1–3 so
@@ -249,8 +250,9 @@ the pull executor.
   the statement inserts.
 - [ ] Retained shapes beyond joins: correlated and grouped or bounded
   subqueries (rewinding a child tree per outer row instead of re-analysing);
-  set operations other than `UNION ALL` (and `UNION ALL` under `ORDER BY`, in
-  a declared cursor, or with volatile or routine-calling expressions);
+  set operations other than `UNION ALL` (and `UNION ALL` under `ORDER BY`
+  or with volatile or routine-calling expressions). Eligible `UNION ALL`
+  cursors fetch through their branches and can rewind across them;
   set-returning functions with non-constant arguments, user-defined ones and
   column definition lists (`jsonb_to_recordset(...) AS t(a int)`).
 - [ ] Object-store sorts stream through a run reader per stream (today a

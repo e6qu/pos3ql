@@ -231,36 +231,43 @@ struct ManifestMetadata {
     writer_range: (usize, usize),
 }
 
-fn parse_manifest_metadata(text: &str) -> Result<ManifestMetadata, &'static str> {
-    let (header, body) = text.split_once('\n').ok_or("unsupported manifest format")?;
-    if header != MANIFEST_HEADER {
-        return Err("unsupported manifest format");
+#[derive(Clone, Copy, Default)]
+struct ManifestMetadataParser {
+    lsn: Option<u64>,
+    next_rowid: Option<u64>,
+    latest_transaction_id: Option<u64>,
+    catalog_sequence: Option<u64>,
+    role_sequence: Option<u64>,
+    next_large_object_oid: Option<Option<crate::sql::ast::LargeObjectId>>,
+    writer: Option<WriterToken>,
+    writer_range: Option<(usize, usize)>,
+    ended: bool,
+    types_finished: bool,
+}
+
+impl ManifestMetadataParser {
+    fn header(bytes: &[u8]) -> Result<usize, &'static str> {
+        let header = MANIFEST_HEADER.as_bytes();
+        let body = bytes
+            .strip_prefix(header)
+            .ok_or("unsupported manifest format")?;
+        if body.first() != Some(&b'\n') {
+            return Err("unsupported manifest format");
+        }
+        Ok(header.len() + 1)
     }
-    let mut lsn = None;
-    let mut next_rowid = None;
-    let mut latest_transaction_id = None;
-    let mut catalog_sequence = None;
-    let mut role_sequence = None;
-    let mut next_large_object_oid = None;
-    let mut writer = None;
-    let mut writer_range = None;
-    let mut ended = false;
-    let mut types_finished = false;
-    let mut offset = header.len() + 1;
-    for line in body.split_inclusive('\n') {
-        if ended {
+
+    fn line(&mut self, content: &str, offset: usize) -> Result<(), &'static str> {
+        if self.ended {
             return Err("trailing manifest records");
         }
-        let content = line
-            .strip_suffix('\n')
-            .ok_or("manifest has no final terminator")?;
         let mut words = content.split(' ');
         let metadata = match words.next() {
             Some("lsn") => {
-                if lsn.is_some() {
+                if self.lsn.is_some() {
                     return Err("duplicate manifest LSN");
                 }
-                lsn = Some(
+                self.lsn = Some(
                     words
                         .next()
                         .and_then(|word| word.parse().ok())
@@ -269,10 +276,10 @@ fn parse_manifest_metadata(text: &str) -> Result<ManifestMetadata, &'static str>
                 true
             }
             Some("next_rowid") => {
-                if next_rowid.is_some() {
+                if self.next_rowid.is_some() {
                     return Err("duplicate row identity allocator");
                 }
-                next_rowid = Some(
+                self.next_rowid = Some(
                     words
                         .next()
                         .and_then(|word| word.parse().ok())
@@ -281,10 +288,10 @@ fn parse_manifest_metadata(text: &str) -> Result<ManifestMetadata, &'static str>
                 true
             }
             Some("latest_transaction_id") => {
-                if latest_transaction_id.is_some() {
+                if self.latest_transaction_id.is_some() {
                     return Err("duplicate transaction identity allocator");
                 }
-                latest_transaction_id = Some(
+                self.latest_transaction_id = Some(
                     words
                         .next()
                         .and_then(|word| word.parse().ok())
@@ -293,18 +300,18 @@ fn parse_manifest_metadata(text: &str) -> Result<ManifestMetadata, &'static str>
                 true
             }
             Some("catalog_sequence") => {
-                if catalog_sequence.is_some() {
+                if self.catalog_sequence.is_some() {
                     return Err("duplicate catalog identity allocator");
                 }
                 let sequence: u64 = words
                     .next()
                     .and_then(|word| word.parse().ok())
                     .ok_or("invalid catalog identity allocator")?;
-                catalog_sequence = Some(sequence);
+                self.catalog_sequence = Some(sequence);
                 true
             }
             Some("role_sequence") => {
-                if role_sequence.is_some() {
+                if self.role_sequence.is_some() {
                     return Err("duplicate role identity allocator");
                 }
                 let sequence: u64 = words
@@ -316,11 +323,11 @@ fn parse_manifest_metadata(text: &str) -> Result<ManifestMetadata, &'static str>
                 {
                     return Err("invalid role identity allocator");
                 }
-                role_sequence = Some(sequence);
+                self.role_sequence = Some(sequence);
                 true
             }
             Some("next_lo_oid") => {
-                if next_large_object_oid.is_some() {
+                if self.next_large_object_oid.is_some() {
                     return Err("duplicate large-object allocator");
                 }
                 let value = words.next().ok_or("large-object allocator missing")?;
@@ -335,11 +342,11 @@ fn parse_manifest_metadata(text: &str) -> Result<ManifestMetadata, &'static str>
                             .ok_or("invalid large-object allocator")?,
                     )
                 };
-                next_large_object_oid = Some(oid);
+                self.next_large_object_oid = Some(oid);
                 true
             }
             Some("writer") => {
-                if writer.is_some() {
+                if self.writer.is_some() {
                     return Err("manifest has an invalid writer identity");
                 }
                 let word = words
@@ -348,28 +355,28 @@ fn parse_manifest_metadata(text: &str) -> Result<ManifestMetadata, &'static str>
                         word.len() == 32 && word.bytes().all(|byte| byte.is_ascii_hexdigit())
                     })
                     .ok_or("manifest has an invalid writer identity")?;
-                writer = Some(
+                self.writer = Some(
                     u128::from_str_radix(word, 16)
                         .ok()
                         .filter(|token| *token != 0)
                         .map(WriterToken)
                         .ok_or("manifest has an invalid writer identity")?,
                 );
-                writer_range = Some((offset, offset + content.len()));
+                self.writer_range = Some((offset, offset + content.len()));
                 true
             }
             Some("types_end") => {
-                if types_finished {
+                if self.types_finished {
                     return Err("duplicate type catalog boundary");
                 }
-                types_finished = true;
+                self.types_finished = true;
                 true
             }
-            Some("dom8" | "enm3" | "cmp2") if types_finished => {
+            Some("dom8" | "enm3" | "cmp2") if self.types_finished => {
                 return Err("type source follows its catalog boundary");
             }
             Some("end") => {
-                ended = true;
+                self.ended = true;
                 true
             }
             _ => false,
@@ -377,26 +384,55 @@ fn parse_manifest_metadata(text: &str) -> Result<ManifestMetadata, &'static str>
         if metadata && words.next().is_some() {
             return Err("trailing manifest metadata fields");
         }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<ManifestMetadata, &'static str> {
+        if !self.ended {
+            return Err("manifest has no final terminator");
+        }
+        if !self.types_finished {
+            return Err("manifest lacks type catalog boundary");
+        }
+        Ok(ManifestMetadata {
+            lsn: self.lsn.ok_or("manifest LSN missing")?,
+            next_rowid: self
+                .next_rowid
+                .ok_or("manifest lacks row identity allocator")?,
+            latest_transaction_id: self
+                .latest_transaction_id
+                .ok_or("manifest lacks transaction identity allocator")?,
+            catalog_sequence: self
+                .catalog_sequence
+                .ok_or("manifest lacks catalog identity allocator")?,
+            role_sequence: self
+                .role_sequence
+                .ok_or("manifest lacks role identity allocator")?,
+            next_large_object_oid: self
+                .next_large_object_oid
+                .ok_or("manifest lacks large-object allocator")?,
+            writer: self.writer.ok_or("manifest writer identity missing")?,
+            writer_range: self
+                .writer_range
+                .ok_or("manifest writer identity missing")?,
+        })
+    }
+}
+
+fn parse_manifest_metadata(text: &str) -> Result<ManifestMetadata, &'static str> {
+    let mut offset = ManifestMetadataParser::header(text.as_bytes())?;
+    let mut metadata = ManifestMetadataParser::default();
+    for line in text[offset..].split_inclusive('\n') {
+        if metadata.ended {
+            return Err("trailing manifest records");
+        }
+        let content = line
+            .strip_suffix('\n')
+            .ok_or("manifest has no final terminator")?;
+        metadata.line(content, offset)?;
         offset += line.len();
     }
-    if !ended {
-        return Err("manifest has no final terminator");
-    }
-    if !types_finished {
-        return Err("manifest lacks type catalog boundary");
-    }
-    Ok(ManifestMetadata {
-        lsn: lsn.ok_or("manifest LSN missing")?,
-        next_rowid: next_rowid.ok_or("manifest lacks row identity allocator")?,
-        latest_transaction_id: latest_transaction_id
-            .ok_or("manifest lacks transaction identity allocator")?,
-        catalog_sequence: catalog_sequence.ok_or("manifest lacks catalog identity allocator")?,
-        role_sequence: role_sequence.ok_or("manifest lacks role identity allocator")?,
-        next_large_object_oid: next_large_object_oid
-            .ok_or("manifest lacks large-object allocator")?,
-        writer: writer.ok_or("manifest writer identity missing")?,
-        writer_range: writer_range.ok_or("manifest writer identity missing")?,
-    })
+    metadata.finish()
 }
 
 #[cfg(feature = "checkpoint-profile")]
@@ -1387,6 +1423,7 @@ pub(crate) struct Checkpointer {
     file_io: MetadataIo,
     file_gc: FileGcProgress,
     file_index_walk: Option<crate::store::ValueRosterWalk>,
+    file_roster: Box<[u8]>,
     uploads: crate::object_store::upload::Uploads,
     block_uploads: crate::object_store::upload::Uploads,
     manifest_uploads: crate::object_store::upload::Uploads,
@@ -1420,8 +1457,6 @@ pub(crate) struct Checkpointer {
     /// checkpoint_live_blocks.
     roster_scratch: Vec<(BlockId, Option<BlockType>)>,
     garbage_seen: FixedMap<BlockId, usize>,
-    garbage_sst_roots: Vec<SstHandle>,
-    garbage_index_roots: Vec<BlockId>,
     doomed_blocks: Vec<StackStr<80>>,
     manifest_buf: FixedBuf,
     manifest_output: FixedBuf,
@@ -1721,13 +1756,12 @@ impl Checkpointer {
             + Self::workspace_budget_bytes(config)
             + Storage::parameter_acl_image_budget_bytes(config)
             + FixedMap::<BlockId, usize>::budget_bytes(config.checkpoint_live_blocks)
+            + crate::store::MAX_PAYLOAD
             + ExternalRunReader::budget_bytes()
             + ValueIndexStream::budget_bytes(config.checkpoint_live_blocks)
             + crate::store::MAX_PAYLOAD
             + 2 * crate::store::MAX_PAYLOAD
             + VALUE_SORT_ROWS_PER_CHUNK * core::mem::size_of::<BufferedValueRow>()
-            + Storage::retained_spill_root_capacity(config) * core::mem::size_of::<SstHandle>()
-            + Storage::retained_index_file_capacity(config) * core::mem::size_of::<BlockId>()
             + CheckpointRowCursor::budget_bytes(
                 config.max_spill_generations_per_table,
                 config.row_overlay_slots.max(config.large_object_pages),
@@ -2422,14 +2456,8 @@ impl Checkpointer {
             .map_err(CheckpointSetupError::Budget)?;
         budget
             .draw(
-                Storage::retained_spill_root_capacity(config) * core::mem::size_of::<SstHandle>(),
-                "garbage collection retained SST roots",
-            )
-            .map_err(CheckpointSetupError::Budget)?;
-        budget
-            .draw(
-                Storage::retained_index_file_capacity(config) * core::mem::size_of::<BlockId>(),
-                "garbage collection retained index roots",
+                crate::store::MAX_PAYLOAD,
+                "garbage collection roster buffer",
             )
             .map_err(CheckpointSetupError::Budget)?;
         let writer_token = new_writer_token().map_err(|error| {
@@ -2448,6 +2476,7 @@ impl Checkpointer {
             )?,
             file_gc: FileGcProgress::Unloaded,
             file_index_walk: None,
+            file_roster: vec![0; crate::store::MAX_PAYLOAD].into_boxed_slice(),
             uploads: crate::object_store::upload::Uploads::new(
                 config,
                 config.object_store_put_slots,
@@ -2528,8 +2557,6 @@ impl Checkpointer {
                 config.checkpoint_live_blocks,
             )
             .map_err(CheckpointSetupError::Budget)?,
-            garbage_sst_roots: Vec::with_capacity(Storage::retained_spill_root_capacity(config)),
-            garbage_index_roots: Vec::with_capacity(Storage::retained_index_file_capacity(config)),
             doomed_blocks: Vec::with_capacity(config.checkpoint_garbage_batch_objects),
             manifest_buf: FixedBuf::new(budget, "manifest_buf", manifest_capacity)
                 .map_err(CheckpointSetupError::Budget)?,
@@ -2913,7 +2940,7 @@ impl Checkpointer {
         // only on consumption. Releasing this request cannot publish new data.
         if admission == crate::object_store::RequestAdmission::Draining {
             self.metadata_io.cancel();
-            self.file_io.cancel();
+            self.cancel_file_request();
         }
         self.metadata_io.set_admission(admission);
         self.file_io.set_admission(admission);
@@ -16600,70 +16627,63 @@ impl<'scratch> BlockKeepSet<'scratch> {
     }
 }
 
-fn retain_manifest_blocks(keep: &mut BlockKeepSet<'_>, bytes: &[u8]) -> Result<(), SqlError> {
-    let text = core::str::from_utf8(bytes)
-        .map_err(|_| sql_err!(SQLSTATE_IO, "saved manifest is not UTF-8"))?;
-    parse_manifest_metadata(text)
-        .map_err(|message| sql_err!(SQLSTATE_IO, "saved manifest: {message}"))?;
-    for line in text.lines().skip(1) {
-        let mut words = line.split(' ');
-        match words.next() {
-            Some("dsst") => {
-                for _ in 0..4 {
-                    words.next().ok_or_else(|| {
-                        sql_err!(SQLSTATE_IO, "saved manifest has a malformed dsst")
-                    })?;
-                }
+fn retain_manifest_root(keep: &mut BlockKeepSet<'_>, line: &str) -> Result<(), SqlError> {
+    let mut words = line.split(' ');
+    match words.next() {
+        Some("dsst") => {
+            for _ in 0..4 {
                 words
                     .next()
                     .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed dsst"))?;
-                words
-                    .next()
-                    .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed dsst"))?;
-                let roster = words
-                    .next()
-                    .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed dsst"))?;
-                if roster == "-" {
-                    continue;
-                }
-                let roster = parse_block_id(roster)
-                    .map_err(|_| sql_err!(SQLSTATE_IO, "saved manifest has a bad dsst roster"))?;
-                keep.insert_root(roster, BlockType::SstRoster)?;
             }
-            Some("vix") => {
-                words
-                    .next()
-                    .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed vix"))?;
-                let column_count: usize = words
-                    .next()
-                    .and_then(|word| word.parse().ok())
-                    .filter(|count| *count != 0 && *count <= crate::storage::MAX_INDEX_COLS)
-                    .ok_or_else(|| {
-                        sql_err!(SQLSTATE_IO, "saved manifest has a bad vix column count")
-                    })?;
-                for _ in 0..column_count {
-                    words.next().ok_or_else(|| {
-                        sql_err!(SQLSTATE_IO, "saved manifest has a malformed vix")
-                    })?;
-                }
-                words
-                    .next()
-                    .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed vix"))?;
-                words
-                    .next()
-                    .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed vix"))?;
-                let roster = words
-                    .next()
-                    .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed vix"))
-                    .and_then(|word| {
-                        parse_block_id(word).map_err(|_| {
-                            sql_err!(SQLSTATE_IO, "saved manifest has a bad vix roster")
-                        })
-                    })?;
-                keep.insert_root(roster, BlockType::ValueIndexRoster)?;
+            words
+                .next()
+                .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed dsst"))?;
+            words
+                .next()
+                .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed dsst"))?;
+            let roster = words
+                .next()
+                .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed dsst"))?;
+            if roster == "-" {
+                return Ok(());
             }
-            _ => {}
+            let roster = parse_block_id(roster)
+                .map_err(|_| sql_err!(SQLSTATE_IO, "saved manifest has a bad dsst roster"))?;
+            keep.insert_root(roster, BlockType::SstRoster)?;
         }
+        Some("vix") => {
+            words
+                .next()
+                .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed vix"))?;
+            let column_count: usize = words
+                .next()
+                .and_then(|word| word.parse().ok())
+                .filter(|count| *count != 0 && *count <= crate::storage::MAX_INDEX_COLS)
+                .ok_or_else(|| {
+                    sql_err!(SQLSTATE_IO, "saved manifest has a bad vix column count")
+                })?;
+            for _ in 0..column_count {
+                words
+                    .next()
+                    .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed vix"))?;
+            }
+            words
+                .next()
+                .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed vix"))?;
+            words
+                .next()
+                .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed vix"))?;
+            let roster = words
+                .next()
+                .ok_or_else(|| sql_err!(SQLSTATE_IO, "saved manifest has a malformed vix"))
+                .and_then(|word| {
+                    parse_block_id(word)
+                        .map_err(|_| sql_err!(SQLSTATE_IO, "saved manifest has a bad vix roster"))
+                })?;
+            keep.insert_root(roster, BlockType::ValueIndexRoster)?;
+        }
+        _ => {}
     }
     Ok(())
 }
@@ -21706,6 +21726,42 @@ mod stored_dependency_tests {
     }
 
     #[test]
+    fn file_cleanup_marks_one_row_roster_across_turns() {
+        let (mut checkpoint, storage, _, config) = index_gc_fixture("bounded-row-roster", 256);
+        let leaves: Vec<_> = (0u8..130).flat_map(|byte| [byte; 32]).collect();
+        let id = checkpoint
+            .blocks
+            .lock()
+            .unwrap()
+            .put(&leaves, BlockType::SstRoster, 0)
+            .unwrap();
+        let mut keep =
+            BlockKeepSet::new(&mut checkpoint.roster_scratch, &mut checkpoint.garbage_seen);
+        keep.insert_root(id, BlockType::SstRoster).unwrap();
+        checkpoint.file_gc = FileGcProgress::Walk { position: 0 };
+        for (count, offset) in [(65, 2048), (129, 4096)] {
+            assert!(!crate::mem::guard::forbid_alloc(|| {
+                checkpoint.collect_block_garbage_batch(&storage).unwrap()
+            }));
+            assert_eq!(checkpoint.roster_scratch.len(), count);
+            assert!(matches!(
+                checkpoint.file_gc,
+                FileGcProgress::RowRoster { position: 0, offset: next, .. } if next == offset
+            ));
+        }
+        assert!(!crate::mem::guard::forbid_alloc(|| {
+            checkpoint.collect_block_garbage_batch(&storage).unwrap()
+        }));
+        assert_eq!(checkpoint.roster_scratch.len(), 131);
+        assert!(matches!(
+            checkpoint.file_gc,
+            FileGcProgress::Walk { position: 1 }
+        ));
+        drop((checkpoint, storage));
+        crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    }
+
+    #[test]
     fn file_cleanup_slices_published_root_inventory() {
         let (mut checkpoint, storage, table, config) =
             index_gc_fixture("bounded-root-inventory", 256);
@@ -21729,7 +21785,7 @@ mod stored_dependency_tests {
         );
         assert!(checkpoint.roster_scratch.is_empty());
         let mut roots = 0;
-        for _ in 0..8 {
+        for _ in 0..12 {
             assert!(
                 !crate::mem::guard::forbid_alloc(
                     || checkpoint.collect_block_garbage_batch(&storage)
@@ -21746,6 +21802,61 @@ mod stored_dependency_tests {
         assert_eq!(roots, 130);
         assert!(matches!(checkpoint.file_gc, FileGcProgress::Backups { .. }));
         drop((storage, checkpoint));
+        crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    }
+
+    #[test]
+    fn file_cleanup_validates_a_saved_manifest_across_turns_before_deleting() {
+        use core::fmt::Write;
+        let (mut checkpoint, storage, _, config) = index_gc_fixture("bounded-saved-manifest", 256);
+        let mut body = format!(
+            "{MANIFEST_HEADER}\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\n\
+             next_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\n\
+             writer 00000000000000000000000000000001\ntypes_end\n"
+        );
+        for byte in 0..130 {
+            writeln!(
+                body,
+                "dsst 0 1 1 1 1 1 {}",
+                index_gc_hex(BlockId([byte; 32]))
+            )
+            .unwrap();
+        }
+        body.push_str("end\ntrailing\n");
+        checkpoint
+            .client
+            .put(MANIFEST_KEY, body.as_bytes(), Precondition::None)
+            .unwrap();
+        checkpoint.manifest_present = true;
+        checkpoint.file_gc = FileGcProgress::Manifests { index: 0 };
+        assert!(!crate::mem::guard::forbid_alloc(|| {
+            checkpoint.collect_block_garbage_batch(&storage).unwrap()
+        }));
+        assert!(matches!(
+            checkpoint.file_gc,
+            FileGcProgress::ManifestRecords { .. }
+        ));
+        assert!(checkpoint.roster_scratch.is_empty());
+        for expected in [56, 120] {
+            assert!(!crate::mem::guard::forbid_alloc(|| {
+                checkpoint.collect_block_garbage_batch(&storage).unwrap()
+            }));
+            assert_eq!(checkpoint.roster_scratch.len(), expected);
+            assert!(matches!(
+                checkpoint.file_gc,
+                FileGcProgress::ManifestRecords { .. }
+            ));
+            assert!(!checkpoint.block_garbage_loaded);
+        }
+        let error = crate::mem::guard::forbid_alloc(|| {
+            checkpoint
+                .collect_block_garbage_batch(&storage)
+                .unwrap_err()
+        });
+        assert!(error.message.as_str().contains("trailing manifest records"));
+        assert!(matches!(checkpoint.file_gc, FileGcProgress::Unloaded));
+        assert!(checkpoint.doomed_blocks.is_empty());
+        drop((checkpoint, storage));
         crate::object_store::sim::drop_namespace(&config.object_store_bucket);
     }
 
@@ -21767,10 +21878,11 @@ mod stored_dependency_tests {
                 .unwrap();
         };
         install(&mut storage, old);
-        assert!(
-            !crate::mem::guard::forbid_alloc(|| checkpoint.collect_block_garbage_batch(&storage))
-                .unwrap()
-        );
+        for _ in 0..2 {
+            assert!(!crate::mem::guard::forbid_alloc(|| {
+                checkpoint.collect_block_garbage_batch(&storage).unwrap()
+            }));
+        }
         assert!(matches!(checkpoint.file_gc, FileGcProgress::Roots { .. }));
         let reader = storage.retain_statement_snapshot(71, |_| 7).unwrap();
         {

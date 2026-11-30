@@ -3388,6 +3388,40 @@ fn scroll_cursors_keep_one_fetch_of_rows_and_reread_their_input_to_move_back() {
 }
 
 #[test]
+fn union_all_cursor_refills_across_branches_with_a_small_fetch_buffer() {
+    use crate::sql::cursor::FetchMotion;
+
+    let mut config = test_config("cursor-union-all-branches");
+    config.cursor_bytes = 128;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "BEGIN; DECLARE c CURSOR FOR SELECT g FROM generate_series(1,400) g \
+         UNION ALL SELECT g::bigint FROM generate_series(401,800) g OFFSET 1 LIMIT 750",
+        true,
+    );
+    let (slot, _) = session
+        .cursors
+        .read_request("c", FetchMotion::Count(1), false)
+        .unwrap()
+        .expect("UNION ALL cursor retains its branches");
+    assert!(session.cursors.windowed(slot));
+    assert_eq!(session.cursors.produced_rows(slot), 0);
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "MOVE 398 FROM c; FETCH 3 FROM c; FETCH BACKWARD 2 FROM c; \
+             FETCH ABSOLUTE 751 FROM c; FETCH PRIOR FROM c; FETCH ABSOLUTE 1 FROM c; \
+             COMMIT",
+            true,
+        )),
+        ["400", "401", "402", "401", "400", "751", "2"]
+    );
+}
+
+#[test]
 fn join_cursors_evaluate_rows_per_fetch_and_materialize_scrolled_output() {
     use crate::sql::cursor::FetchMotion;
     let config = test_config("cursor-retained-joins");

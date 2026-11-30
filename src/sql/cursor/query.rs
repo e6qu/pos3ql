@@ -572,21 +572,27 @@ impl CursorQuery {
         self.prepare_result_types(storage, txid)?;
         let bound = self.bound.as_ref().expect("bound cursor query");
         let mark = self.arena.mark();
-        // A stream appends the queries of a UNION ALL itself.
+        // An explicit UNION ALL can append retained branch readers.
         let statement = match (bound.statement, reader_use) {
             (CursorStatement::Select(statement), crate::sql::query::RetainedUse::Stream) => {
                 crate::sql::query::stream_query(statement, storage, txid, &self.arena)
             }
             (CursorStatement::Select(statement), crate::sql::query::RetainedUse::Cursor) => {
-                Ok(Some(statement))
+                if statement.set_body.is_some() {
+                    crate::sql::query::appended_select(statement, storage, txid, &self.arena)
+                } else {
+                    Ok(Some(statement))
+                }
             }
             (CursorStatement::SetQuery(query), crate::sql::query::RetainedUse::Stream) => {
                 crate::sql::query::set_query_select(query, &self.arena).and_then(|select| {
                     crate::sql::query::stream_query(select, storage, txid, &self.arena)
                 })
             }
-            (CursorStatement::SetQuery(_), crate::sql::query::RetainedUse::Cursor) => {
-                return Ok(false);
+            (CursorStatement::SetQuery(query), crate::sql::query::RetainedUse::Cursor) => {
+                crate::sql::query::set_query_select(query, &self.arena).and_then(|select| {
+                    crate::sql::query::appended_select(select, storage, txid, &self.arena)
+                })
             }
         };
         let statement = match statement {

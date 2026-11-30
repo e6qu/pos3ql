@@ -147,9 +147,10 @@ for several CPU workers.
   scan, a table replacement, a backup, and cold recovery share an end-to-end
   regression. Publication and installed row inventories keep their position
   across turns. Reader root walks run in batches before and after the table
-  scan and revisit positions changed by removal. A database clone that adds
-  aliases restarts the inventory. Saved manifests and row rosters are marked
-  in batches before deletion begins.
+  scan and revisit positions changed by removal. The walks use the registry
+  directly, freeing the startup reservation for copied roots. A database clone
+  that adds aliases restarts the inventory. Saved manifests and row rosters
+  are marked in batches before deletion begins.
 - [ ] Files of an unfinished checkpoint stay owned until its publication
   resolves; durable manifests never name unfinished uploads; switching output
   producers never cancels another job's files. File cleanup and physical

@@ -329,9 +329,10 @@ general executor restarts the statement.
 - A sorted or hashed `Unique` reads its input into the node's store and
   returns the first row of each run or group in its sort's or hash table's
   order.
-- Ordering a store decodes all of its rows into the reader's memory at once
-  and releases them after, so a sort input larger than that memory fails
-  with `54000`.
+- Ordering a store decodes one row at a time to extract the sort keys.
+  It orders those keys together in the statement workspace. A retained reader
+  keeps the resulting order in a lease and releases the scratch before it
+  returns a row. Keys that exceed the statement workspace fail with `54000`.
 - No node keeps a `Storage` or `Arena` reference between calls: each call
   passes them, and a reader's type does not carry the storage borrow, so the
   compiler rejects a node that would keep one.

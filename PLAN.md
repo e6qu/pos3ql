@@ -184,8 +184,10 @@ the pull executor.
    outer row.
 2. [x] Run supported pulled-up subqueries on retained join nodes. `DECLARE`
    keeps the join's input snapshots and produces rows on `FETCH`. Simple
-   queries and paged portals resume semi and anti joins on cold reads. The
-   remaining sort, group and `LATERAL` shapes are covered by the next step.
+   queries and paged portals resume semi and anti joins on cold reads.
+   Merge sorts and semi-join duplicate elimination use statement scratch
+   for their ordering keys (`994` covers the first fetch with a small cursor
+   arena). The next step covers remaining sort, group and `LATERAL` shapes.
 3. [ ] Keep sorts on the `tuplesort` port, `HashAggregate` on `hashagg.rs`
    and `LATERAL` bodies as subtrees a retained reader can resume. Retained
    ordered joins keep their input across cold waits and use leased tuplesort

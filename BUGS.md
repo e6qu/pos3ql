@@ -15,6 +15,8 @@ Declared readers apply their opening snapshot to deferred scans. `IN` and
 scans and nested loops retain the current row while qualifications wait.
 Unordered count groupings over eligible joins retain the planner's hash order.
 `LATERAL` costing uses planning scratch and releases it after copying the costs.
+Retained merge and semi joins no longer fill the cursor arena with ordering
+keys during the first fetch.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
 Unfinished work belongs in [PLAN.md](PLAN.md). Add a row here only with a

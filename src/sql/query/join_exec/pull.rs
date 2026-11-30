@@ -19,8 +19,8 @@
 //!
 //! A merge join ([`merge`]) reads an outer input in merge order from its
 //! path and keeps a sorted input, and always its inner one, in its store; a
-//! sorted or hashed `Unique` keeps its input there too, each ordered over
-//! its rows decoded at once and released. A `Memoize` keeps its cache in
+//! sorted or hashed `Unique` keeps its input there too. Both order their
+//! stored inputs using the statement workspace. A `Memoize` keeps its cache in
 //! leases ([`memo`]), evicting as PostgreSQL does.
 //!
 //! Every node of the join search's plans runs here. A retained reader
@@ -402,8 +402,8 @@ impl<'a> MaterialStore<'a> {
 }
 
 /// Rows a node keeps in its store and reads in the order its sort or hash
-/// table gives them. The order is computed over every row decoded into the
-/// arena at once, which is released after; each read decodes one row.
+/// table gives them. Ordering decodes the keys into statement scratch;
+/// each read decodes only the row it returns.
 struct OrderedRows<'a> {
     store: MaterialStore<'a>,
     /// The stored rows' numbers in read order.
@@ -446,13 +446,18 @@ impl<'a> OrderedRows<'a> {
     /// returns their positions in read order. Only those values are held at
     /// once: each row is decoded alone, its values encoded into a store of
     /// keys, and the keys are decoded together, then released.
-    fn arrange(
+    fn arrange<Figures>(
         &mut self,
         cx: JoinContext<'_, 'a>,
+        workspace: &Arena,
         members: &[(usize, usize)],
         id: u32,
-        order: impl FnOnce(&[&'a [Datum<'a>]], &[(usize, usize)]) -> Result<&'a [u32], SqlError>,
-    ) -> Result<(), SqlError> {
+        order: impl for<'order> FnOnce(
+            &'order Arena,
+            &[&'order [Datum<'order>]],
+            &[(usize, usize)],
+        ) -> Result<(&'order [u32], Figures), SqlError>,
+    ) -> Result<Figures, SqlError> {
         let count = self.store.entries.len() / self.width;
         let space = self.order.space();
         let mut keys = MaterialStore::new(&space)?;
@@ -461,7 +466,7 @@ impl<'a> OrderedRows<'a> {
         // In the general executor's arena the lists grow past any mark, so
         // nothing is released there.
         let releases = self.store.releases();
-        let mark = cx.arena.mark();
+        let mark = workspace.mark();
         let ordered = (|| {
             for row in 0..count {
                 let row_mark = cx.arena.mark();
@@ -483,26 +488,25 @@ impl<'a> OrderedRows<'a> {
                     unsafe { cx.arena.rewind_to(row_mark) };
                 }
             }
-            let rows = cx
-                .arena
-                .alloc_slice_with(count, |_| -> &'a [Datum<'a>] { &[] })
+            let rows = workspace
+                .alloc_slice_with(count, |_| -> &[Datum<'_>] { &[] })
                 .map_err(|_| arena_full())?;
             for (at, row) in rows.iter_mut().enumerate() {
-                *row = keys.load_values(at, members.len(), cx.arena)?;
+                *row = keys.load_values(at, members.len(), workspace)?;
             }
-            let order = order(rows, sizes.as_slice())?;
+            let (order, figures) = order(workspace, rows, sizes.as_slice())?;
             self.order.clear();
             self.order.reserve_exact(order.len()).map_err(store_full)?;
-            self.order.extend_from_slice(order).map_err(store_full)
+            self.order.extend_from_slice(order).map_err(store_full)?;
+            Ok::<_, SqlError>(figures)
         })();
         if releases {
-            // SAFETY: the order was copied into its lease; no row of this
-            // node is bound yet.
-            unsafe { cx.arena.rewind_to(mark) };
+            // SAFETY: only the order in the node's lease survives this call.
+            unsafe { workspace.rewind_to(mark) };
         }
-        ordered?;
+        let figures = ordered?;
         self.arranged = true;
-        Ok(())
+        Ok(figures)
     }
 
     /// Reads the stored rows in the order they were stored.
@@ -1159,6 +1163,7 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
             storage,
             written,
             state_arena,
+            work,
             CursorScratch::Reader(buffers),
             &hooks,
         )
@@ -1175,7 +1180,14 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
         hooks: &EvalHooks<'_, 'a>,
     ) -> Result<bool, SqlError> {
         debug_assert!(self.keep);
-        self.advance(storage, written, arena, CursorScratch::Statement, hooks)
+        self.advance(
+            storage,
+            written,
+            arena,
+            arena,
+            CursorScratch::Statement,
+            hooks,
+        )
     }
 
     fn advance(
@@ -1183,6 +1195,7 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
         storage: &Storage,
         written: &QueryScope<'a>,
         arena: &'a Arena,
+        workspace: &Arena,
         scratch: CursorScratch<'_>,
         hooks: &EvalHooks<'_, 'a>,
     ) -> Result<bool, SqlError> {
@@ -1218,6 +1231,7 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
             records,
             nodes,
             bound,
+            workspace,
             scratch,
             keep: *keep,
             block: *block,
@@ -1305,6 +1319,7 @@ struct Step<'s, 'r, 'a> {
     records: &'s mut [Record<'a>],
     nodes: &'s mut [PathNodes],
     bound: &'s mut [Option<BaseRow<'a>>],
+    workspace: &'s Arena,
     scratch: CursorScratch<'s>,
     /// The general executor reads the plan: no row is released.
     keep: bool,
@@ -1664,29 +1679,17 @@ impl<'a> Step<'_, '_, 'a> {
             let (members, count) = JoinContext::unique_members(keys);
             let members = &members[..count];
             if hashed {
-                let mut figures = None;
-                rows.arrange(cx, members, input, |held, _| {
-                    cx.unique_hashed_order(input, held, members, groups)
-                        .map(|(order, counted)| {
-                            figures = Some(counted);
-                            order
-                        })
-                })?;
-                if let Some(figures) = figures {
-                    nodes.rows.hash_agg_figures(figures);
-                }
+                let figures =
+                    rows.arrange(cx, self.workspace, members, input, |work, held, _| {
+                        cx.unique_hashed_order(work, input, held, members, groups)
+                    })?;
+                nodes.rows.hash_agg_figures(figures);
             } else {
-                let mut space = None;
-                rows.arrange(cx, members, input, |held, sizes| {
-                    cx.unique_order(input, held, sizes, members)
-                        .map(|(order, sorted)| {
-                            space = Some(sorted);
-                            order
-                        })
-                })?;
-                if let Some(space) = space {
-                    nodes.sides[0].sorted(space);
-                }
+                let space =
+                    rows.arrange(cx, self.workspace, members, input, |work, held, sizes| {
+                        cx.unique_order(work, input, held, sizes, members)
+                    })?;
+                nodes.sides[0].sorted(space);
             }
         }
         // Each execution's first fetch reads the `Sort` under a `Unique`

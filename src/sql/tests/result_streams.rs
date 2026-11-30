@@ -148,6 +148,7 @@ enum ColdRequest {
     PagedTopN,
     PagedLateral,
     GroupedJoin,
+    HashedJoin,
     /// A join with a bounded derived table, which the general executor
     /// materializes in an external run written to object storage. With no
     /// block cache, each restart after a cold read loses the blocks the last
@@ -199,6 +200,11 @@ fn paged_orders_and_groups_resume_a_modeled_join_on_cold_reads() {
 fn paged_lateral_and_bounded_sorts_resume_on_cold_reads() {
     cold_result_stream("result-stream-cold-lateral", ColdRequest::PagedLateral);
     cold_result_stream("result-stream-cold-top-n", ColdRequest::PagedTopN);
+}
+
+#[test]
+fn paged_hash_grouping_over_a_join_keeps_the_planned_group_order() {
+    cold_result_stream("result-stream-cold-hash-group", ColdRequest::HashedJoin);
 }
 
 #[test]
@@ -328,6 +334,8 @@ fn uncorrelated_subqueries_run_once_before_the_stream() {
 }
 
 fn cold_result_stream(name: &str, request: ColdRequest) {
+    const HASHED_JOIN: &str = "SELECT a.id, count(*) FROM cold_orders a \
+                               JOIN cold_orders b ON a.id = b.id GROUP BY a.id";
     let paged = matches!(
         request,
         ColdRequest::Paged
@@ -342,6 +350,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::PagedTopN
             | ColdRequest::PagedLateral
             | ColdRequest::GroupedJoin
+            | ColdRequest::HashedJoin
             | ColdRequest::Subquery
     );
     let mut config = test_config(name);
@@ -396,11 +405,23 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         ColdRequest::NestLoopQuery
             | ColdRequest::OrderedSemiJoin
             | ColdRequest::GroupedJoin
+            | ColdRequest::HashedJoin
             | ColdRequest::PagedLateral
             | ColdRequest::PagedTopN
     ) {
         session.success(&mut engine, "ANALYZE cold_orders", false);
     }
+    let group_order = if request == ColdRequest::HashedJoin {
+        let plan = session.success(&mut engine, &format!("EXPLAIN {HASHED_JOIN}"), false);
+        assert!(
+            data_rows(&plan)
+                .iter()
+                .any(|line| line.starts_with("HashAggregate"))
+        );
+        data_rows(&session.success(&mut engine, HASHED_JOIN, false))
+    } else {
+        Vec::new()
+    };
     assert!(engine.checkpoint().unwrap());
     drop((session, engine));
     std::fs::remove_dir_all(&config.data_dir).unwrap();
@@ -497,6 +518,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                  GROUP BY a.id, a.code ORDER BY a.id, a.code",
                 50,
             ),
+            ColdRequest::HashedJoin => paged_request(HASHED_JOIN, 50),
             ColdRequest::SpooledJoin => query(
                 "SELECT a.id, a.code FROM cold_orders a \
                  JOIN (SELECT id FROM cold_orders OFFSET 0) b ON a.id = b.id",
@@ -582,6 +604,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                 | ColdRequest::OrderedSemiJoin
                 | ColdRequest::PagedTopN
                 | ColdRequest::GroupedJoin
+                | ColdRequest::HashedJoin
         );
         if conn.parked_wait() == Some(StatementWait::ObjectIo)
             && conn.result_stream_active()
@@ -652,6 +675,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::OrderedSemiJoin
         | ColdRequest::PagedLateral
         | ColdRequest::GroupedJoin
+        | ColdRequest::HashedJoin
         | ColdRequest::Subquery => {
             // Each full page suspends; the unlimited Execute returns the rest.
             assert_eq!(kinds.iter().filter(|kind| **kind == b's').count(), 3);
@@ -715,6 +739,13 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     );
     for (index, row) in rows.iter().enumerate() {
         let values = fields(row.1);
+        if request == ColdRequest::HashedJoin {
+            let (id, count) = group_order[index]
+                .split_once('|')
+                .expect("reference group row");
+            assert_eq!(values, [id.as_bytes(), count.as_bytes()]);
+            continue;
+        }
         let index = match request {
             ColdRequest::OrderedSemiJoin => expected.len() - 1 - index,
             ColdRequest::PagedTopN => expected.len() - 5 - index,

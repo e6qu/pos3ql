@@ -13,6 +13,7 @@ comparison or a later transition of the same aggregate input row waits.
 Declared readers apply their opening snapshot to deferred scans. `IN` and
 `ANY` validate their operator before a subquery can become a join. Modeled
 scans and nested loops retain the current row while qualifications wait.
+Unordered count groupings over eligible joins retain the planner's hash order.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
 Unfinished work belongs in [PLAN.md](PLAN.md). Add a row here only with a

@@ -552,10 +552,6 @@ impl<'a> OrderedRows<'a> {
 }
 
 /// One plan path's state between rows.
-#[expect(
-    clippy::large_enum_variant,
-    reason = "one per plan path in a fixed lease, never moved between rows"
-)]
 enum Record<'a> {
     /// A path no row reaches, or one reached only as a `Materialize`'s
     /// input after it filled its store.

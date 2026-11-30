@@ -192,9 +192,11 @@ the pull executor.
    runs, bounded heaps and incremental batches. Modeled sequential `LATERAL`
    scans retain their qualification and constant bounds for each outer row.
    Grouped joins with a defined output order retain count, integer and Boolean
-   transition states. Early input release in incremental and top-N sorts,
-   sorts that outgrow the leases, hash-order aggregation and other `LATERAL`
-   plans remain open.
+   transition states. `HashAggregate` supplies hash order for unordered count
+   groupings over joins with integer or Boolean keys. Early input release in
+   incremental and top-N sorts, sorts that outgrow the leases, hash-order
+   aggregation with variable transition states, and other `LATERAL` plans
+   remain open.
 4. [x] `DECLARE` and PL/pgSQL `OPEN` plan for `cursor_tuple_fraction`;
    `EXPLAIN DECLARE` shows that plan, adding `Materialize` for a scrollable
    cursor when its nodes cannot run backward (`995`). The fixture loads the

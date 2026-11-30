@@ -1445,18 +1445,16 @@ fn reader_grouping<'a>(
     columns: &CatalogScopeCols<'_, 'a, '_, '_>,
     catalog: &dyn super::super::eval::CatalogAccess,
     groups_itself: bool,
+    join_hash_order: bool,
     arena: &'a Arena,
-) -> Result<Option<(&'a Select<'a>, Option<grouping::AggregateNodes<'a>>)>, SqlError> {
+) -> Result<Option<(&'a Select<'a>, Option<grouping::GroupingPlan<'a>>)>, SqlError> {
     if !groups_itself {
         return Ok(Some((statement, None)));
     }
     Ok(
-        match grouping::admit_grouping(statement, columns, catalog, arena)? {
+        match grouping::admit_grouping(statement, columns, catalog, join_hash_order, arena)? {
             None => None,
-            Some(grouping::Grouping::Grouped {
-                statement,
-                aggregates,
-            }) => Some((statement, Some(aggregates))),
+            Some(grouping::Grouping::Grouped { statement, plan }) => Some((statement, Some(plan))),
             Some(grouping::Grouping::Plain) => {
                 // Calls passed before scope resolution only as possible
                 // aggregates.
@@ -1506,7 +1504,7 @@ fn retained_join_scope<'a>(
         QueryScope<'a>,
         JoinReader<'a>,
         &'a Select<'a>,
-        Option<grouping::AggregateNodes<'a>>,
+        Option<grouping::GroupingPlan<'a>>,
     )>,
     SqlError,
 > {
@@ -1543,7 +1541,7 @@ fn retained_join_scope<'a>(
         arena,
     };
     let Some((statement, aggregates)) =
-        reader_grouping(statement, &columns, &catalog, groups_itself, arena)?
+        reader_grouping(statement, &columns, &catalog, groups_itself, true, arena)?
     else {
         return Ok(None);
     };
@@ -1580,8 +1578,13 @@ fn retained_join_scope<'a>(
                     super::join_exec::pulls(&model)
                         && model.scope(&planned_scope).n <= MAX_RETAINED_SOURCES
                         && match aggregates {
-                            Some(aggregates) => {
-                                grouping::independent_of_input_order(aggregates, &columns, arena)
+                            Some(group) => {
+                                grouping::independent_of_input_order(group, &columns, arena)
+                                    && (!group.needs_hash_order
+                                        || grouping::modeled_hash_order(
+                                            statement, &model, &columns,
+                                        )?
+                                        .is_some())
                             }
                             None => modeled_sort_admitted(&model),
                         }
@@ -1594,7 +1597,9 @@ fn retained_join_scope<'a>(
     if let Some(pulled) = modeled? {
         return Ok(pulled.then_some((scope, JoinReader::Modeled, statement, aggregates)));
     }
-    if aggregates.is_none() && sort::sorts(statement) && storage.spill_attached() {
+    if aggregates.is_some_and(|group| group.needs_hash_order)
+        || aggregates.is_none() && sort::sorts(statement) && storage.spill_attached()
+    {
         return Ok(None);
     }
     let Some(shape) = join::join_shape(storage, txid, from, statement.where_clause, &scope, arena)?
@@ -2909,7 +2914,7 @@ impl<'a> RetainedSelect<'a> {
             arena,
         };
         let Some((statement, aggregates)) =
-            reader_grouping(statement, &columns, &catalog, true, arena)?
+            reader_grouping(statement, &columns, &catalog, true, false, arena)?
         else {
             return Ok(None);
         };
@@ -3377,7 +3382,7 @@ impl<'a> RetainedSelect<'a> {
             arena,
         };
         let Some((statement, aggregates)) =
-            reader_grouping(statement, &columns, &catalog, groups_itself, arena)?
+            reader_grouping(statement, &columns, &catalog, groups_itself, false, arena)?
         else {
             return Ok(None);
         };
@@ -3763,7 +3768,13 @@ impl<'a> RetainedSelect<'a> {
         };
         let grouping = match (aggregates, from) {
             (Some(aggregates), Some(from)) => Some(grouping::GroupState::new(
-                storage, txid, statement, from, aggregates, &scope, arena,
+                storage,
+                txid,
+                statement,
+                from,
+                aggregates.aggregates,
+                &scope,
+                arena,
             )?),
             _ => None,
         };
@@ -4058,7 +4069,7 @@ impl<'a> RetainedSelect<'a> {
             }
             Ok::<_, SqlError>(())
         };
-        let (leaf, sort_prefix) = match reader {
+        let (leaf, sort_prefix, hash_order) = match reader {
             JoinReader::Levels(shape) => {
                 for (table, item) in shape.items.iter().enumerate().take(scope.n) {
                     if matches!(item, Some(join::ItemShape::Table)) {
@@ -4073,6 +4084,7 @@ impl<'a> RetainedSelect<'a> {
                         storage, txid, from, &scope, &shape, demand, &columns, eliminated, arena,
                     )?),
                     Some(&[][..]),
+                    None,
                 )
             }
             JoinReader::Modeled => {
@@ -4095,13 +4107,22 @@ impl<'a> RetainedSelect<'a> {
                     .upper
                     .sort
                     .map(|(_, _, presorted)| &model.sort_items[..usize::from(presorted)]);
+                let hash_order = if aggregates.is_some_and(|group| group.needs_hash_order) {
+                    let Some(hash) = grouping::modeled_hash_order(statement, &model, &columns)?
+                    else {
+                        return Ok(None);
+                    };
+                    Some(hash)
+                } else {
+                    None
+                };
                 let modeled = super::join_exec::ModeledPull::new(
                     storage, txid, model, &scope, params, arena,
                 )?;
                 for table in modeled.tables(&scope) {
                     lock(table)?;
                 }
-                (PlanNode::Modeled(modeled), sort_prefix)
+                (PlanNode::Modeled(modeled), sort_prefix, hash_order)
             }
         };
         let sort = if let Some(prefix) = sort_prefix
@@ -4117,7 +4138,16 @@ impl<'a> RetainedSelect<'a> {
         };
         let grouping = aggregates
             .map(|aggregates| {
-                grouping::GroupState::new(storage, txid, statement, from, aggregates, &scope, arena)
+                grouping::GroupState::new(
+                    storage,
+                    txid,
+                    statement,
+                    from,
+                    aggregates.aggregates,
+                    &scope,
+                    arena,
+                )?
+                .with_hash_order(storage, hash_order)
             })
             .transpose()?;
         crate::sql::exec::DescriptionTarget::Wire.finish(

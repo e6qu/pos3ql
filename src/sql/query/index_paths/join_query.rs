@@ -6831,7 +6831,7 @@ fn lateral_rel<'a>(
     {
         return Ok(None);
     }
-    let Some((startup, total, rows, _, sequential)) =
+    let Some(plan) =
         crate::sql::explain::lateral_subquery_costs(storage, txid, scope, select, relids, arena)?
     else {
         return Ok(None);
@@ -6842,12 +6842,12 @@ fn lateral_rel<'a>(
         vars: arena
             .alloc_slice_copy(&vars[..count])
             .map_err(|_| crate::sql::eval::arena_full())?,
-        startup,
-        total,
-        rows: super::clamp_row_est(rows),
+        startup: plan.startup,
+        total: plan.total,
+        rows: super::clamp_row_est(plan.rows),
         widths,
         source_slot: slot,
-        retained_sequential: sequential
+        retained_sequential: plan.sequential
             && select.order_by.is_empty()
             && select
                 .where_clause

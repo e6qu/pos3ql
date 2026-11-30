@@ -3359,6 +3359,12 @@ impl Checkpointer {
     }
 
     fn claim_physical_output(&mut self, owner: PhysicalOutputOwner) -> Result<(), SqlError> {
+        if self.file_gc_holds_keep_set() {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "physical output cannot start while file cleanup owns a keep-set"
+            ));
+        }
         if !self.block_output.is_empty() {
             return Err(sql_err!(
                 sqlstate::INTERNAL_ERROR,
@@ -22118,6 +22124,15 @@ mod stored_dependency_tests {
             !crate::mem::guard::forbid_alloc(|| checkpoint.collect_block_garbage_batch(&storage))
                 .unwrap()
         );
+        for owner in [
+            PhysicalOutputOwner::Table,
+            PhysicalOutputOwner::Merge,
+            PhysicalOutputOwner::IndexSchedule,
+            PhysicalOutputOwner::Index,
+        ] {
+            let error = checkpoint.claim_physical_output(owner).unwrap_err();
+            assert_eq!(error.sqlstate, sqlstate::INTERNAL_ERROR);
+        }
         let mut collected = false;
         for _ in 0..64 {
             // This is the same producer admission used behind journal uploads.

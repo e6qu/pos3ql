@@ -46,6 +46,12 @@ impl Checkpointer {
         &mut self,
         storage: &Storage,
     ) -> Result<bool, SqlError> {
+        if self.sweeping || self.manifest_publication_pending() || !self.block_output.is_empty() {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "file cleanup waits for checkpoint output and manifest publication"
+            ));
+        }
         #[cfg(feature = "checkpoint-profile")]
         let profile = (
             checkpoint_profile_start(),

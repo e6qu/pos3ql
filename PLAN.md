@@ -57,27 +57,28 @@ replication apply and a few write steps still block the worker
 The project's core bet, that commits through object storage give useful
 latency and cost compared with PostgreSQL, is untested: the newest comparison
 (2026-09-23) ran MinIO and SeaweedFS on the benchmark host against an older
-revision, and nothing has been measured on separate machines. Measuring that
-is the next milestone.
+revision, and nothing has been measured on separate machines. Deployment
+measurements are deferred while reader isolation, bounded cleanup and
+resumability are finished.
 
 ## Milestones
 
-Milestones ship in complete PRs, in the order of the table. Work already in
-progress is finished, not abandoned. Compatibility work continues alongside,
-behind the first three milestones.
+Reader isolation and bounded cleanup lead implementation, followed by
+resumability. Each PR completes a related set of behavior and its tests.
+Compatibility work continues alongside these milestones.
 
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
-| 1 | [Measure a first deployment baseline](#measure-a-first-deployment-baseline) | In progress | — |
-| 2 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | In progress | — |
-| 3 | [Pause and resume every query path](#pause-and-resume-every-query-path) | In progress (pull executor) | — |
-| 4 | [Run SQL on several CPU workers](#run-sql-on-several-cpu-workers) | Not started | 2, 3 |
-| 5 | [Close application compatibility gaps](#close-application-compatibility-gaps) | In progress; alongside, behind 1–3 | — |
-| 6 | [Share fixed capacity by demand](#share-fixed-capacity-by-demand) | Partly done | — |
-| 7 | [Qualify production deployment](#qualify-production-deployment) | Not started | 1–6 |
-| — | [Adapt batching and layout with feedback control](#adapt-batching-and-layout-with-feedback-control) | Designed; non-blocking | 1, 6 |
+| 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | In progress | — |
+| 2 | [Pause and resume every query path](#pause-and-resume-every-query-path) | In progress (pull executor) | — |
+| 3 | [Run SQL on several CPU workers](#run-sql-on-several-cpu-workers) | Not started | 1, 2 |
+| 4 | [Close application compatibility gaps](#close-application-compatibility-gaps) | In progress alongside 1–3 | — |
+| 5 | [Share fixed capacity by demand](#share-fixed-capacity-by-demand) | Partly done | — |
+| — | [Measure a first deployment baseline](#measure-a-first-deployment-baseline) | Deferred | — |
+| — | [Qualify production deployment](#qualify-production-deployment) | Deferred | 1–5, deployment baseline |
+| — | [Adapt batching and layout with feedback control](#adapt-batching-and-layout-with-feedback-control) | Designed; non-blocking | 5, deployment baseline |
 
-The baseline's results may reorder milestones 2 to 7.
+Review the milestone order once deployment measurements resume.
 
 ### Measure a first deployment baseline
 
@@ -146,7 +147,8 @@ for several CPU workers.
   an end-to-end regression.
 - [ ] Files of an unfinished checkpoint stay owned until its publication
   resolves; durable manifests never name unfinished uploads; switching output
-  producers never cancels another job's files.
+  producers never cancels another job's files. File cleanup and physical
+  output enforce exclusive admission at their shared boundaries.
 - [ ] Read counters survive savepoint rollback and release; a table reusing a
   slot never inherits a retired table's counters. Physical sequential scans
   carry the selected table identity from the row and file snapshot through

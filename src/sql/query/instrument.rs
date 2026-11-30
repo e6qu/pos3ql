@@ -676,6 +676,11 @@ impl SortTuples {
         self
     }
 
+    pub(crate) fn bounded(mut self, bounded: bool) -> Self {
+        self.bounded = bounded;
+        self
+    }
+
     fn length(
         &self,
         sizing: Option<&super::postgres_memory::Sizing<'_>>,

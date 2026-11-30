@@ -53,7 +53,11 @@ is still kept, even though restore rejects it without a completion record.
 Capacity exhaustion stops cleanup before any deletion.
 
 `--delete-backup` removes the completion record first and the manifest last.
-Later checkpoint cleanup can then reclaim objects used only by that backup.
+The command runs saved-file and journal cleanup against the remaining manifests
+before reporting success. The published checkpoint, replication slots and
+prepared transactions still protect the journal they need. If cleanup fails,
+the command reports that the backup was deleted and that cleanup failed. A
+later checkpoint can reclaim the remaining files.
 
 ## Restoring
 

@@ -275,15 +275,15 @@ sides without an equality fails as PostgreSQL's full join does (`0A000`).
 A plan the search chooses runs as **pull nodes**: scans, nested loops
 (inner, left, semi and anti), hash joins and merge joins (every join type),
 `Materialize`, `Memoize`, `Unique` and the scan of a `LATERAL` item
-(`src/sql/query/join_exec/pull.rs`). A result stream or cursor reads a
-plan without a `LATERAL` item a row at a time, and a storage wait
-at any node returns to the reader with every node's position kept, so the
-same call resumes without counting a row twice (`pull_join_waits`). Each
-node's record lives in one `plan_build_bytes` lease per plan path (`54000`
-naming the pool when it is full); the reader keeps the chosen plan, each
-relation's scan and these records (about 18 KB for an analyzed table joined
-with itself, which a stream's estimate counts exactly), while the search and
-its analysis run in the statement's memory.
+(`src/sql/query/join_exec/pull.rs`). A result stream or cursor reads the
+plan a row at a time, including sequential `LATERAL` scans with simple
+projections and constant `LIMIT` or `OFFSET`. After a storage wait it
+continues at the node and row that waited. Retained sorts store input in
+`plan_build_bytes` leases and use the tuplesort routines for in-memory sorts,
+run merges, top-N selection and incremental batches. Joined `count` groups
+with integer or Boolean keys can use the planned `HashAggregate` output
+order. The join's node records and saved input draw from the same pool.
+Exhaustion raises `54000` when no other execution path can serve the query.
 
 The general executor (any other statement, `EXPLAIN ANALYZE` among them)
 reads the same nodes. Its consumers keep the rows they are passed, so no
@@ -329,9 +329,10 @@ general executor restarts the statement.
 - A sorted or hashed `Unique` reads its input into the node's store and
   returns the first row of each run or group in its sort's or hash table's
   order.
-- Ordering a store decodes all of its rows into the reader's memory at once
-  and releases them after, so a sort input larger than that memory fails
-  with `54000`.
+- Ordering a store decodes one row at a time to extract the sort keys.
+  It orders those keys together in the statement workspace. A retained reader
+  keeps the resulting order in a lease and releases the scratch before it
+  returns a row. Keys that exceed the statement workspace fail with `54000`.
 - No node keeps a `Storage` or `Arena` reference between calls: each call
   passes them, and a reader's type does not carry the storage borrow, so the
   compiler rejects a node that would keep one.

@@ -125,11 +125,7 @@ fn ddl_waiting_for_cache_space_runs_before_slow_garbage_collection() {
         .unwrap()
         .put_orphan_blocks_for_test(400);
     let lsn = engine.storage.lsn();
-    engine
-        .ckpt
-        .as_mut()
-        .unwrap()
-        .schedule_file_cleanup_for_test(lsn);
+    engine.ckpt.as_mut().unwrap().schedule_file_cleanup(lsn);
     // A committed change after the publication makes the next capture due.
     session.success(
         &mut engine,
@@ -181,11 +177,7 @@ fn cache_space_waiter_wakes_when_maintenance_ends_without_freeing_space() {
     drain_maintenance(&mut engine, 4096);
     engine.ckpt.as_mut().unwrap().put_orphan_blocks_for_test(8);
     let lsn = engine.storage.lsn();
-    engine
-        .ckpt
-        .as_mut()
-        .unwrap()
-        .schedule_file_cleanup_for_test(lsn);
+    engine.ckpt.as_mut().unwrap().schedule_file_cleanup(lsn);
     // Nothing is left to capture, so the collection frees no heap space.
     fill_heap(&mut engine);
     let ddl = "CREATE TABLE wake_after(k integer)";

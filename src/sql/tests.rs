@@ -83268,6 +83268,203 @@ fn retained_sst_durable_reader_survives_retirement_and_releases_garbage() {
 }
 
 #[test]
+fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
+    use crate::storage::{CursorScratch, RowCursor, SpilledRowRepresentation};
+
+    let mut config = test_config("reader-ownership-reclamation");
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("reader-ownership-reclamation-{}", std::process::id());
+    config.object_store_response_bytes = 1 << 20;
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.block_cache_bytes = 0;
+    config.disk_cache_bytes = 0;
+    config.checkpoint_delete_objects_per_beat = 1;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 0);
+    let mut budget = test_engine_budget(&config, 1 << 30);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut writer = ConfiguredTransactionSession::new(&config, &mut budget);
+    let mut reader = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(2);
+    writer.success(
+        &mut engine,
+        "CREATE TABLE owned_rows(original integer); \
+         CREATE INDEX owned_index ON owned_rows(original); \
+         COMMENT ON TABLE owned_rows IS 'original'; \
+         INSERT INTO owned_rows VALUES (1), (2)",
+        false,
+    );
+    engine.create_backup("reader-ownership").unwrap();
+    let batch_key = |head: &str| {
+        let objects = namespace.borrow();
+        let head = std::str::from_utf8(objects.object_bytes(head).unwrap()).unwrap();
+        let first: u64 = head
+            .lines()
+            .find_map(|line| line.strip_prefix("first "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let digest = head
+            .lines()
+            .find_map(|line| line.strip_prefix("digest "))
+            .unwrap();
+        format!("commits/{first:020}-{digest}.batch")
+    };
+    let old_batch = batch_key("backups/reader-ownership/commit-head");
+    let table = engine.storage.find_table("public", "owned_rows").unwrap();
+    let old = engine
+        .storage
+        .table(table)
+        .spill_generations()
+        .handle(0)
+        .unwrap();
+    let old_identity = engine.storage.table(table).created_at();
+    let mut hex = [0; 64];
+    old.roster.write_key(&mut hex);
+    let old_key = format!("blocks/{}", std::str::from_utf8(&hex).unwrap());
+    let catalog = "SELECT a.attname, i.relname, obj_description(c.oid, 'pg_class'), \
+         to_regclass('owned_rows')::oid = c.oid \
+         FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid \
+         JOIN pg_index x ON x.indrelid = c.oid JOIN pg_class i ON i.oid = x.indexrelid \
+         WHERE c.relname = 'owned_rows' AND a.attnum = 1";
+    reader.success(
+        &mut engine,
+        "BEGIN ISOLATION LEVEL REPEATABLE READ; SAVEPOINT count_reads",
+        false,
+    );
+    assert_eq!(
+        data_rows(&reader.success(&mut engine, catalog, false)),
+        ["original|owned_index|original|t"],
+    );
+    let reader_txid = reader.transaction.txid;
+    let arena = Arena::new(&mut budget, "retained relation scan", 1 << 20).unwrap();
+    let mut cursor = RowCursor::closed();
+    cursor
+        .open(&engine.storage, table, reader_txid, &arena)
+        .unwrap();
+    let selected = cursor.relation_read();
+    let read = |cursor: &mut RowCursor, engine: &Engine| {
+        let row = cursor
+            .next(CursorScratch::Statement, &arena, &arena, None)
+            .unwrap()
+            .expect("selected row remains readable");
+        selected.record_tuple(&engine.storage, reader_txid).unwrap();
+        let mut decoded = [Datum::Null];
+        let value = match row.representation() {
+            SpilledRowRepresentation::Encoded(bytes) => {
+                crate::storage::rowenc::decode(bytes, &[ColType::Int4], &mut decoded).unwrap();
+                decoded[0]
+            }
+            SpilledRowRepresentation::Values(values) => values.values[0],
+        };
+        let Datum::Int4(value) = value else {
+            panic!("expected the retained integer column");
+        };
+        value
+    };
+    selected
+        .record_scan(&engine.storage, reader_txid, 0)
+        .unwrap();
+    assert_eq!(read(&mut cursor, &engine), 1);
+    reader.success(&mut engine, "ROLLBACK TO SAVEPOINT count_reads", false);
+    let statistics = engine
+        .storage
+        .relation_transaction_statistics(reader_txid, table);
+    assert_eq!((statistics.seq_scan, statistics.seq_tup_read), (1, 1));
+
+    writer.success(&mut engine, "DROP TABLE owned_rows", false);
+    writer.success(
+        &mut engine,
+        "CREATE TABLE owned_rows(replacement text); \
+         CREATE INDEX owned_index ON owned_rows(replacement); \
+         COMMENT ON TABLE owned_rows IS 'replacement'; \
+         INSERT INTO owned_rows VALUES ('new')",
+        false,
+    );
+    assert_eq!(
+        engine.storage.find_table("public", "owned_rows"),
+        Some(table),
+    );
+    assert_ne!(engine.storage.table(table).created_at(), old_identity);
+    assert!(engine.checkpoint().unwrap());
+    assert!(namespace.borrow().object_bytes(&old_key).is_some());
+    assert_eq!(
+        data_rows(&reader.success(&mut engine, catalog, false)),
+        ["original|owned_index|original|f"],
+    );
+    assert_eq!(
+        data_rows(&writer.success(&mut engine, catalog, false)),
+        ["replacement|owned_index|replacement|t"],
+    );
+    assert_eq!(read(&mut cursor, &engine), 2);
+    cursor.close();
+    reader.success(&mut engine, "RELEASE SAVEPOINT count_reads; COMMIT", false);
+    let statistics = engine.storage.relation_cumulative_statistics(table);
+    assert_eq!((statistics.seq_scan, statistics.seq_tup_read), (0, 0));
+
+    // Complete the reader-triggered pass first. The backup still owns the files.
+    engine
+        .ckpt
+        .as_mut()
+        .unwrap()
+        .finish_maintenance(&engine.storage)
+        .unwrap();
+    assert!(
+        !engine
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .published_maintenance_pending()
+    );
+    assert!(namespace.borrow().object_bytes(&old_key).is_some());
+    assert!(namespace.borrow().object_bytes(&old_batch).is_some());
+    let live_batch = batch_key("commit-head");
+    assert_ne!(live_batch, old_batch);
+    assert!(engine.delete_backup("reader-ownership").unwrap());
+    let checkpointer = engine.ckpt.as_ref().unwrap();
+    assert!(checkpointer.published_maintenance_pending());
+    assert!(checkpointer.commit_cleanup_pending());
+    for _ in 0..256 {
+        if !engine
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .maintenance_pending(&engine.storage)
+        {
+            break;
+        }
+        engine.checkpoint_beat();
+    }
+    assert!(
+        !engine
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .maintenance_pending(&engine.storage)
+    );
+    assert!(namespace.borrow().object_bytes(&old_key).is_none());
+    assert!(namespace.borrow().object_bytes(&old_batch).is_none());
+    assert!(namespace.borrow().object_bytes(&live_batch).is_some());
+
+    drop((reader, writer, engine));
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+    let mut budget = test_engine_budget(&config, 1 << 30);
+    let mut recovered = Engine::new(&config, &mut budget).unwrap();
+    assert_eq!(
+        data_rows(&run_with(
+            &mut recovered,
+            &mut budget,
+            "SELECT replacement FROM owned_rows"
+        )),
+        ["new"],
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
+#[test]
 fn retained_sst_temporary_reader_survives_retirement_and_releases_blocks() {
     let mut config = test_config("retained-sst-temporary");
     config.temporary_spill_bytes = 64 * crate::store::BLOCK_SIZE;
@@ -97121,7 +97318,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_file_deletion() 
     config.disk_cache_bytes = 0;
     let mut io_budget = Budget::new(crate::checkpoint::Checkpointer::budget_bytes(&config));
     let mut checkpointer = crate::checkpoint::Checkpointer::new(&config, &mut io_budget).unwrap();
-    checkpointer.schedule_file_cleanup_for_test(0);
+    checkpointer.schedule_file_cleanup(0);
     engine.ckpt = Some(checkpointer);
     let empty = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
     let orphan = format!(
@@ -97439,7 +97636,7 @@ fn maintenance_metadata_cache_admission_waits_before_sequences_and_triggers_in_b
             let lsn = engine.storage.lsn();
             if physical_cleanup {
                 let checkpointer = engine.ckpt.as_mut().unwrap();
-                checkpointer.schedule_file_cleanup_for_test(lsn);
+                checkpointer.schedule_file_cleanup(lsn);
                 assert!(!checkpointer.sweep_active());
                 assert!(!checkpointer.manifest_publication_pending());
                 assert!(engine.local_cleanup.is_none());

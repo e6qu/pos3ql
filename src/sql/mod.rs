@@ -12343,19 +12343,19 @@ impl Engine {
             Some(lsn) => {
                 self.begin_checkpoint_cleanup(lsn);
                 self.finish_local_cleanup()?;
-                let ckpt = self
-                    .ckpt
-                    .as_mut()
-                    .expect("checkpoint target remains attached");
-                let maintenance = {
-                    let _atomic_reads = ckpt.atomic_block_read_scope();
-                    ckpt.finish_maintenance(&self.storage)
-                };
-                maintenance?;
+                self.finish_checkpoint_maintenance()?;
                 Ok(true)
             }
             None => Ok(false),
         }
+    }
+
+    pub(crate) fn finish_checkpoint_maintenance(&mut self) -> Result<(), SqlError> {
+        let Some(checkpointer) = self.ckpt.as_mut() else {
+            return Ok(());
+        };
+        let _atomic_reads = checkpointer.atomic_block_read_scope();
+        checkpointer.finish_maintenance(&self.storage)
     }
 
     pub(crate) fn create_backup(&mut self, name: &str) -> Result<u64, SqlError> {
@@ -12374,38 +12374,50 @@ impl Engine {
     }
 
     pub(crate) fn delete_backup(&mut self, name: &str) -> Result<bool, SqlError> {
-        let Some(checkpointer) = self.ckpt.as_mut() else {
+        let Some(checkpointer) = self.ckpt.as_ref() else {
             return Err(sql_err!(
                 sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
                 "backup deletion requires object_store = on"
             ));
         };
-        checkpointer.delete_backup(name)
+        let retain_through = checkpointer
+            .published_manifest_lsn()
+            .and_then(|lsn| self.published_commit_prune_boundary(lsn));
+        self.ckpt
+            .as_mut()
+            .expect("checked above")
+            .delete_backup(name, retain_through)
+    }
+
+    fn published_commit_prune_boundary(&self, lsn: u64) -> Option<u64> {
+        if !self.wal_upload || self.storage.has_active_snapshots() {
+            return None;
+        }
+        // Keep the segment straddling a logical consumer's restart point and
+        // the journal needed to recover any prepared transaction.
+        Some(
+            self.storage
+                .oldest_replication_restart_lsn()
+                .unwrap_or(lsn)
+                .min(lsn)
+                .min(
+                    self.prepared_transactions
+                        .entries()
+                        .map(|(_, metadata)| metadata.first_lsn.saturating_sub(1))
+                        .min()
+                        .unwrap_or(lsn),
+                ),
+        )
     }
 
     /// The published prefix is durable; preserve any later journal suffix.
     fn prepare_checkpoint_cleanup(&mut self, lsn: u64) {
+        if let Some(retain_through) = self.published_commit_prune_boundary(lsn)
+            && let Some(ckpt) = self.ckpt.as_mut()
+        {
+            ckpt.schedule_commit_prune(retain_through);
+        }
         if !self.storage.has_active_snapshots() {
-            if self.wal_upload
-                && let Some(ckpt) = self.ckpt.as_mut()
-            {
-                // A checkpoint covers its own state, but not a logical
-                // consumer's history. Retain the segment straddling the
-                // oldest slot restart point until the slot advances or drops.
-                let retain_through = self
-                    .storage
-                    .oldest_replication_restart_lsn()
-                    .unwrap_or(lsn)
-                    .min(lsn)
-                    .min(
-                        self.prepared_transactions
-                            .entries()
-                            .map(|(_, metadata)| metadata.first_lsn.saturating_sub(1))
-                            .min()
-                            .unwrap_or(lsn),
-                    );
-                ckpt.schedule_commit_prune(retain_through);
-            }
             // A sliced checkpoint can publish a snapshot while later
             // statements have already appended WAL. Retaining the journal in
             // that case lets recovery replay the suffix above this manifest;

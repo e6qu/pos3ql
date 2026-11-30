@@ -850,7 +850,11 @@ work bound, not a latency guarantee.
   ANALYZE results. Index output is saved only when both its catalog identity
   and its row-decoding context are committed.
 - **Merge:** combines saved generations, keeping versions needed by readers.
-- **Deletion:** respects current roots, retained readers and backups.
+- **Deletion:** respects current roots, retained readers and backups. Releasing
+  the final reader schedules eligible file cleanup. Deleting a backup also
+  schedules pruning of the journal covered by the published checkpoint.
+  A retained sequential scan charges reads to its selected relation identity
+  through transaction and savepoint completion.
 - **History cleanup and relocation:** visit the ordinary shared row pool once
   per pass and the large-object pool separately; a typed cursor reports current,
   skipped-stale or complete positions, and generation checks prevent a reused
@@ -862,7 +866,9 @@ maintenance read owner, reserved in the fixed read pool alongside connections
 and subscription workers, with private startup-reserved row and scan buffers.
 Journal cleanup and saved-file cleanup each use their own fixed metadata
 client, backup list and deletion queue, and keep their listing positions across
-waits. Saved-file cleanup validates the complete keep-set before deleting;
+waits. Saved-file cleanup visits published inventories and installed row
+generations over multiple turns. It rechecks readers that acquired a file
+during discovery and validates the complete keep-set before deleting;
 durable file writers pause while that decision drains, while foreground RAM
 edits continue. A cleanup pass has a fixed cutoff; newer checkpoints queue the
 next cutoff instead of restarting it.

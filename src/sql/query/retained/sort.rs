@@ -12,6 +12,7 @@
 use super::*;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::Collation;
+use crate::sql::pg_qsort::{RunScratch, pg_incremental_sort, pg_tuplesort, pg_tuplesort_runs};
 
 #[derive(Clone, Copy)]
 pub(super) struct SortKey<'a> {
@@ -42,6 +43,10 @@ pub(super) struct SortState<'a> {
     keeps_inputs: bool,
     entries: MutableSlice<(u32, u32)>,
     bytes: MutableSlice<u8>,
+    order: MutableSlice<u32>,
+    tuples: Option<&'a super::instrument::SortTuples>,
+    presorted: &'a [u8],
+    bound: Option<usize>,
     filled: bool,
     next: usize,
     current: Option<usize>,
@@ -56,12 +61,12 @@ fn sort_full(error: LeaseError) -> SqlError {
     .plan_build_exhausted()
 }
 
-/// Output values one item produces; a qualified `table.*` is not admitted.
-fn item_width(item: &SelectItem<'_>, scope: &QueryScope<'_>) -> usize {
-    match item {
+fn item_width(item: &SelectItem<'_>, scope: &QueryScope<'_>) -> Result<usize, SqlError> {
+    Ok(match item {
         SelectItem::Wildcard(_) => scope.star_columns(),
+        SelectItem::TableWildcard(table) => return scope.qualified_star_columns(table),
         _ => 1,
-    }
+    })
 }
 
 /// Whether the statement's output is sorted: by its `ORDER BY`, or by its
@@ -71,8 +76,7 @@ pub(super) fn sorts(statement: &Select<'_>) -> bool {
 }
 
 /// Decides whether a retained reader can sort this statement itself, before
-/// it runs: local mode only (object-store mode sorts in external runs), keys
-/// and filter that are non-volatile and need no routine hand-off, and output
+/// it runs: keys and filter that are non-volatile and need no routine hand-off, and output
 /// items that either run before the sort the same way or are volatile and
 /// run after it. With `LIMIT`/`OFFSET`, PostgreSQL may also postpone costly
 /// output, so only columns and constants run before such a sort.
@@ -80,10 +84,11 @@ pub(super) fn sort_admitted(
     statement: &Select<'_>,
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
+    allow_saved_files: bool,
 ) -> Result<bool, SqlError> {
     let storage = columns.storage;
     if !sorts(statement)
-        || storage.spill_attached()
+        || storage.spill_attached() && !allow_saved_files
         || statement.with_ties
         || !statement.locking.is_empty()
     {
@@ -152,8 +157,8 @@ pub(super) fn sort_admitted(
     for item in statement.items {
         let expression = match item {
             SelectItem::Expr { expression, .. } => expression,
-            SelectItem::Wildcard(_) => continue,
-            SelectItem::TableWildcard(_) | SelectItem::RecordStar(_) => return Ok(false),
+            SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => continue,
+            SelectItem::RecordStar(_) => return Ok(false),
         };
         // The general executor postpones volatile output past a sort only
         // without DISTINCT ON.
@@ -231,23 +236,27 @@ impl<'a> SortState<'a> {
                     .map(|expression| (*expression, false, false, "DISTINCT ON")),
             );
         let mut targets = [&Expr::Null; MAX_PROJ];
+        let mut resolved = [None; MAX_PROJ];
         if keys.len() > targets.len() {
             return Err(sql_err!(sqlstate::TOO_MANY_COLUMNS, "too many columns"));
         }
-        for ((key, target), (original, descending, nulls_first, clause)) in
-            keys.iter_mut().zip(&mut targets).zip(orders)
+        for (index, (key, (original, descending, nulls_first, clause))) in
+            keys.iter_mut().zip(orders).enumerate()
         {
-            let expression = crate::sql::query::resolve_position_target(
+            let target = crate::sql::query::resolve_clause_key(
                 original,
                 statement.items,
-                Some(scope),
+                scope,
                 arena,
                 storage,
                 txid,
+                &resolved[..index],
                 clause,
                 None,
             )?;
-            *target = expression;
+            let expression = target.expression;
+            resolved[index] = Some(target);
+            targets[index] = expression;
             *key = SortKey {
                 expression: bind_expression(expression, arena, Some(columns), None)?,
                 descending,
@@ -272,13 +281,38 @@ impl<'a> SortState<'a> {
                 keeps_inputs = true;
                 continue;
             }
-            let width = item_width(item, scope);
+            let width = item_width(item, scope)?;
             *place = ItemPlace::Saved {
                 start: saved_values,
                 width,
             };
             saved_values += width;
         }
+        let tuples = if keeps_inputs {
+            // Output computed after sorting keeps a different tuple layout.
+            None
+        } else {
+            let width = saved_values - keys.len();
+            let mut positions = [0; MAX_PROJ];
+            let count = super::postgres_sort_columns(
+                width,
+                statement.items,
+                &resolved[..keys.len()],
+                &mut positions,
+            );
+            // Retained rows put the sort keys before the output columns.
+            for position in &mut positions[..count] {
+                *position = if *position < width {
+                    *position + keys.len()
+                } else {
+                    *position - width
+                };
+            }
+            let tuples = super::instrument::SortTuples::new(Some(&positions[..count]), 0, false)
+                .ok_or_else(super::instrument::unsized_value)?
+                .computed(super::sole_item_computed(statement.items));
+            Some(&*arena.alloc(tuples).map_err(|_| arena_full())?)
+        };
         let pool = storage.plan_build();
         Ok(Self {
             keys,
@@ -289,6 +323,10 @@ impl<'a> SortState<'a> {
             keeps_inputs,
             entries: pool.lease(0).map_err(sort_full)?,
             bytes: pool.lease(0).map_err(sort_full)?,
+            order: pool.lease(0).map_err(sort_full)?,
+            tuples,
+            presorted: &[],
+            bound: None,
             filled: false,
             next: 0,
             current: None,
@@ -297,6 +335,19 @@ impl<'a> SortState<'a> {
 
     pub(super) fn filled(&self) -> bool {
         self.filled
+    }
+
+    pub(super) fn with_presorted(mut self, keys: &'a [u8]) -> Self {
+        self.presorted = keys;
+        self
+    }
+
+    pub(super) fn set_bound(&mut self, skip: u64, remaining: u64) {
+        let rank = skip.saturating_add(remaining);
+        // tuplesort_set_bound declines a bound above INT_MAX / 2.
+        if self.unique == 0 && rank > 0 && rank <= (i32::MAX as u64) / 2 {
+            self.bound = Some(rank as usize);
+        }
     }
 
     /// Values item `index` saves before the sort.
@@ -313,7 +364,7 @@ impl<'a> SortState<'a> {
     }
 
     fn entry(&self, index: usize) -> &[u8] {
-        let (start, length) = self.entries.as_slice()[index];
+        let (start, length) = self.entries.as_slice()[self.order[index] as usize];
         &self.bytes.as_slice()[start as usize..(start + length) as usize]
     }
 
@@ -322,11 +373,6 @@ impl<'a> SortState<'a> {
             sql_err!(sqlstate::INTERNAL_ERROR, "retained sort has no current row")
         })?;
         Ok(self.entry(index))
-    }
-
-    /// The key expressions, evaluated before the sort in key order.
-    pub(super) fn key_expressions(&self) -> impl Iterator<Item = &'a Expr<'a>> + '_ {
-        self.keys.iter().map(|key| key.expression)
     }
 
     /// Appends one input row, encoded as its keys, saved item values and,
@@ -355,47 +401,148 @@ impl<'a> SortState<'a> {
                 .max(end);
             self.bytes.reserve_exact(grown).map_err(sort_full)?;
         }
+        // Reserve the record before copying bytes. A failed reservation leaves
+        // the current input row intact and nothing half appended to the sort.
+        self.entries.push((start32, length32)).map_err(sort_full)?;
         self.bytes.extend_from_slice(row).map_err(sort_full)?;
-        self.entries.push((start32, length32)).map_err(sort_full)
+        Ok(())
     }
 
-    /// Orders the saved rows; equal keys keep input order.
+    /// Orders the rows and merges any runs in leases separate from the input.
     pub(super) fn finish_fill(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+        if self.entries.len() > u32::MAX as usize {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "retained sort exceeds 4294967295 rows"
+            )
+            .plan_build_exhausted());
+        }
+        self.order.truncate(0);
+        self.order
+            .reserve_exact(self.entries.len())
+            .map_err(sort_full)?;
+        for row in 0..self.entries.len() {
+            self.order.push_reserved(row as u32).map_err(sort_full)?;
+        }
         let keys = self.keys;
         let bytes = self.bytes.as_slice();
-        crate::util::try_sort_unstable_by(self.entries.as_mut_slice(), |left, right| {
-            let left_row = &bytes[left.0 as usize..(left.0 + left.1) as usize];
-            let right_row = &bytes[right.0 as usize..(right.0 + right.1) as usize];
-            for (column, key) in keys.iter().enumerate() {
-                let left_value = crate::sql::exec::ProjectedValue::column(left_row, column);
-                let right_value = crate::sql::exec::ProjectedValue::column(right_row, column);
-                let ordering = match (left_value.is_null(), right_value.is_null()) {
-                    (true, true) => core::cmp::Ordering::Equal,
-                    (true, false) if key.nulls_first => core::cmp::Ordering::Less,
-                    (true, false) => core::cmp::Ordering::Greater,
-                    (false, true) if key.nulls_first => core::cmp::Ordering::Greater,
-                    (false, true) => core::cmp::Ordering::Less,
-                    (false, false) => {
-                        let compared = super::materialize::compare_materialized_key(
-                            storage,
-                            txid,
-                            key.collation,
-                            left_value,
-                            right_value,
-                        )?;
-                        if key.descending {
-                            compared.reverse()
-                        } else {
-                            compared
-                        }
+        let entries = self.entries.as_slice();
+        let row = |(start, length): (u32, u32)| &bytes[start as usize..(start + length) as usize];
+        let compare_key = |left: u32, right: u32, column: usize| {
+            let left_row = row(entries[left as usize]);
+            let right_row = row(entries[right as usize]);
+            let key = keys[column];
+            let left_value = crate::sql::exec::ProjectedValue::column(left_row, column);
+            let right_value = crate::sql::exec::ProjectedValue::column(right_row, column);
+            let ordering = match (left_value.is_null(), right_value.is_null()) {
+                (true, true) => core::cmp::Ordering::Equal,
+                (true, false) if key.nulls_first => core::cmp::Ordering::Less,
+                (true, false) => core::cmp::Ordering::Greater,
+                (false, true) if key.nulls_first => core::cmp::Ordering::Greater,
+                (false, true) => core::cmp::Ordering::Less,
+                (false, false) => {
+                    let compared = super::materialize::compare_materialized_key(
+                        storage,
+                        txid,
+                        key.collation,
+                        left_value,
+                        right_value,
+                    )?;
+                    if key.descending {
+                        compared.reverse()
+                    } else {
+                        compared
                     }
-                };
+                }
+            };
+            Ok(ordering)
+        };
+        let mut compare = |left, right| {
+            for column in 0..keys.len() {
+                let ordering = compare_key(left, right, column)?;
                 if !ordering.is_eq() {
                     return Ok(ordering);
                 }
             }
-            Ok(left.0.cmp(&right.0))
-        })?;
+            Ok(core::cmp::Ordering::Equal)
+        };
+        let pool = storage.plan_build();
+        if !self.presorted.is_empty() {
+            let count = entries.len();
+            let mut scratch = pool.lease::<u32>(3 * count).map_err(sort_full)?;
+            for _ in 0..3 * count {
+                scratch.push_reserved(0).map_err(sort_full)?;
+            }
+            let (workspace, output) = scratch.as_mut_slice().split_at_mut(2 * count);
+            let (kept, _) = pg_incremental_sort(
+                self.order.as_slice(),
+                workspace,
+                output,
+                self.bound,
+                &mut |left, right| {
+                    for &key in self.presorted {
+                        if !compare_key(left, right, usize::from(key))?.is_eq() {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                },
+                &mut compare,
+                &mut |_, _, _| Ok(()),
+            )?;
+            self.order.as_mut_slice()[..kept].copy_from_slice(&output[..kept]);
+            self.order.truncate(kept);
+            self.filled = true;
+            self.next = 0;
+            return Ok(());
+        }
+        let mut runs = pool.lease::<u32>(0).map_err(sort_full)?;
+        let mut merge_order = None;
+        let mut heap_bound = None;
+        if let Some(tuples) = self.tuples {
+            let tuples = tuples.bounded(self.bound.is_some());
+            let first = entries.first().copied().map(row);
+            let source = super::postgres_memory::SizeSource { storage, txid };
+            let mut model = tuples.model(first, self.bound);
+            for &entry in entries {
+                if let Some(length) = tuples.push(source, &mut model, first, row(entry))? {
+                    runs.push(length as u32).map_err(sort_full)?;
+                }
+            }
+            if let Some(length) = model.finish_run() {
+                runs.push(length as u32).map_err(sort_full)?;
+            }
+            merge_order = model.merge_order();
+            if model.bounded() {
+                heap_bound = self.bound;
+            }
+        }
+        if let Some(merge_order) = merge_order {
+            let bounds_len = 2 * (runs.len() + 1);
+            let scratch_len = entries.len() + bounds_len + 2 * merge_order;
+            let mut scratch = pool.lease::<u32>(scratch_len).map_err(sort_full)?;
+            for _ in 0..scratch_len {
+                scratch.push_reserved(0).map_err(sort_full)?;
+            }
+            let (moved, rest) = scratch.as_mut_slice().split_at_mut(entries.len());
+            let (bounds, rest) = rest.split_at_mut(bounds_len);
+            let (heap, cursor) = rest.split_at_mut(merge_order);
+            pg_tuplesort_runs(
+                self.order.as_mut_slice(),
+                runs.as_slice(),
+                merge_order,
+                RunScratch {
+                    moved,
+                    bounds,
+                    heap,
+                    cursor,
+                },
+                &mut compare,
+            )?;
+        } else {
+            let kept = pg_tuplesort(self.order.as_mut_slice(), heap_bound, &mut compare)?;
+            self.order.truncate(kept);
+        }
         self.filled = true;
         self.next = 0;
         Ok(())
@@ -405,10 +552,12 @@ impl<'a> SortState<'a> {
     /// `DISTINCT ON`, a row whose expressions equal its predecessor's is
     /// skipped.
     pub(super) fn advance(&mut self, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
-        while self.next < self.entries.len() {
+        while self.next < self.order.len() {
             let index = self.next;
+            let duplicate =
+                index > 0 && self.unique > 0 && self.same_distinct(storage, txid, index)?;
             self.next += 1;
-            if index > 0 && self.unique > 0 && self.same_distinct(storage, txid, index)? {
+            if duplicate {
                 continue;
             }
             self.current = Some(index);
@@ -472,8 +621,9 @@ impl<'a> SortState<'a> {
         };
         let mut values = crate::mem::arena::ArenaList::new(work);
         let mut forms = crate::mem::arena::ArenaList::new(work);
-        for key in self.key_expressions() {
-            let value = eval_full(key, work, params, row, &hooks)?;
+        for key in self.keys {
+            let value = eval_full(key.expression, work, params, row, &hooks)?;
+            storage.validate_text_collation(key.collation, &value)?;
             values.push(value).map_err(|_| arena_full())?;
             forms.push(StoredForm::Inline).map_err(|_| arena_full())?;
         }

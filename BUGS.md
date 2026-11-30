@@ -4,7 +4,19 @@ One known defect cannot be repaired within the runtime rules (reviewed
 2026-11-29). [PLAN.md](PLAN.md#measure-a-first-deployment-baseline) records
 the rehearsal setup fixes. The
 [cursor fixture](PLAN.md#pause-and-resume-every-query-path) records the
-forced-spill seed batching fix.
+forced-spill seed batching fix. The [reader ownership milestone](PLAN.md#isolate-readers-and-bound-cleanup)
+records fixes for retained scan accounting, unpaced root discovery and backup
+release. The [resumability milestone](PLAN.md#pause-and-resume-every-query-path)
+tracks fixes for joins that fell back to materialization during cursor reads,
+sorting and grouping. Retained readers keep their position when a `DISTINCT ON`
+comparison or a later transition of the same aggregate input row waits.
+Declared readers apply their opening snapshot to deferred scans. `IN` and
+`ANY` validate their operator before a subquery can become a join. Modeled
+scans and nested loops retain the current row while qualifications wait.
+Unordered count groupings over eligible joins retain the planner's hash order.
+`LATERAL` costing uses planning scratch and releases it after copying the costs.
+Retained merge and semi joins no longer fill the cursor arena with ordering
+keys during the first fetch.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
 Unfinished work belongs in [PLAN.md](PLAN.md). Add a row here only with a

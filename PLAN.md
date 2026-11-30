@@ -57,27 +57,28 @@ replication apply and a few write steps still block the worker
 The project's core bet, that commits through object storage give useful
 latency and cost compared with PostgreSQL, is untested: the newest comparison
 (2026-09-23) ran MinIO and SeaweedFS on the benchmark host against an older
-revision, and nothing has been measured on separate machines. Measuring that
-is the next milestone.
+revision, and nothing has been measured on separate machines. Deployment
+measurements are deferred while reader isolation, bounded cleanup and
+resumability are finished.
 
 ## Milestones
 
-Milestones ship in complete PRs, in the order of the table. Work already in
-progress is finished, not abandoned. Compatibility work continues alongside,
-behind the first three milestones.
+Reader isolation and bounded cleanup lead implementation, followed by
+resumability. Each PR completes a related set of behavior and its tests.
+Compatibility work continues alongside these milestones.
 
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
-| 1 | [Measure a first deployment baseline](#measure-a-first-deployment-baseline) | In progress | — |
-| 2 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | In progress | — |
-| 3 | [Pause and resume every query path](#pause-and-resume-every-query-path) | In progress (pull executor) | — |
-| 4 | [Run SQL on several CPU workers](#run-sql-on-several-cpu-workers) | Not started | 2, 3 |
-| 5 | [Close application compatibility gaps](#close-application-compatibility-gaps) | In progress; alongside, behind 1–3 | — |
-| 6 | [Share fixed capacity by demand](#share-fixed-capacity-by-demand) | Partly done | — |
-| 7 | [Qualify production deployment](#qualify-production-deployment) | Not started | 1–6 |
-| — | [Adapt batching and layout with feedback control](#adapt-batching-and-layout-with-feedback-control) | Designed; non-blocking | 1, 6 |
+| 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | In progress | — |
+| 2 | [Pause and resume every query path](#pause-and-resume-every-query-path) | In progress (pull executor) | — |
+| 3 | [Run SQL on several CPU workers](#run-sql-on-several-cpu-workers) | Not started | 1, 2 |
+| 4 | [Close application compatibility gaps](#close-application-compatibility-gaps) | In progress alongside 1–3 | — |
+| 5 | [Share fixed capacity by demand](#share-fixed-capacity-by-demand) | Partly done | — |
+| — | [Measure a first deployment baseline](#measure-a-first-deployment-baseline) | Deferred | — |
+| — | [Qualify production deployment](#qualify-production-deployment) | Deferred | 1–5, deployment baseline |
+| — | [Adapt batching and layout with feedback control](#adapt-batching-and-layout-with-feedback-control) | Designed; non-blocking | 5, deployment baseline |
 
-The baseline's results may reorder milestones 2 to 7.
+Review the milestone order once deployment measurements resume.
 
 ### Measure a first deployment baseline
 
@@ -140,12 +141,22 @@ for several CPU workers.
   older report lists `orders` while `to_regclass('sales')` finds the renamed
   table).
 - [ ] Old rows, indexes and saved files stay until readers and backups finish
-  and are removed in bounded batches.
+  and are removed in bounded batches. Deleting a backup schedules fresh
+  saved-file and journal cleanup, including when the database has no newer
+  writes. Root discovery deduplicates through the fixed keep-set. A retained
+  scan, a table replacement, a backup, and cold recovery share an end-to-end
+  regression. Publication and installed row inventories keep their position
+  across turns. Recheck file owners acquired during discovery and restart the
+  table inventory when a database clone adds aliases. Reader registry snapshots
+  and manifest parsing still run as single steps.
 - [ ] Files of an unfinished checkpoint stay owned until its publication
   resolves; durable manifests never name unfinished uploads; switching output
-  producers never cancels another job's files.
+  producers never cancels another job's files. File cleanup and physical
+  output enforce exclusive admission at their shared boundaries.
 - [ ] Read counters survive savepoint rollback and release; a table reusing a
-  slot never inherits a retired table's counters.
+  slot never inherits a retired table's counters. Physical sequential scans
+  carry the selected table identity from the row and file snapshot through
+  scan accounting.
 - [ ] Corrupt or stale restored state is rejected before writes are accepted;
   a lost commit reply resolves to all changes or none.
 
@@ -171,11 +182,24 @@ the pull executor.
    executor keeps node stores in statement memory so joins of 33 and 130
    relations fit (`972`, `978`). It runs each `LATERAL` subquery in full per
    outer row.
-2. [ ] Run a pulled-up subquery's join as a retained reader.
+2. [x] Run supported pulled-up subqueries on retained join nodes. `DECLARE`
+   keeps the join's input snapshots and produces rows on `FETCH`. Simple
+   queries and paged portals resume semi and anti joins on cold reads.
+   Merge sorts and semi-join duplicate elimination use statement scratch
+   for their ordering keys (`994` covers the first fetch with a small cursor
+   arena). The next step covers remaining sort, group and `LATERAL` shapes.
 3. [ ] Keep sorts on the `tuplesort` port, `HashAggregate` on `hashagg.rs`
-   and `LATERAL` bodies as subtrees a retained reader can resume. An
-   unbounded `ORDER BY` on a join larger than the statement arena needs
-   sorted runs held in `plan_build_bytes` leases (`54000` today).
+   and `LATERAL` bodies as subtrees a retained reader can resume. Retained
+   ordered joins keep their input across cold waits and use leased tuplesort
+   runs, bounded heaps and incremental batches. Modeled sequential `LATERAL`
+   scans retain their qualification and constant bounds for each outer row.
+   Their transient cost plans use the statement's planning arena.
+   Grouped joins with a defined output order retain count, integer and Boolean
+   transition states. `HashAggregate` supplies hash order for unordered count
+   groupings over joins with integer or Boolean keys. Early input release in
+   incremental and top-N sorts, sorts that outgrow the leases, hash-order
+   aggregation with variable transition states, and other `LATERAL` plans
+   remain open.
 4. [x] `DECLARE` and PL/pgSQL `OPEN` plan for `cursor_tuple_fraction`;
    `EXPLAIN DECLARE` shows that plan, adding `Materialize` for a scrollable
    cursor when its nodes cannot run backward (`995`). The fixture loads the

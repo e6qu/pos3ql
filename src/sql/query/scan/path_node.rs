@@ -16,6 +16,7 @@
 //! none. An index's statistics counter is captured for each read only.
 
 use super::*;
+use crate::mem::arena::ArenaMark;
 use crate::storage::{CandidateCursor, Candidates, CursorScratch, RowCursor};
 
 /// The candidates of an index, index-only or bitmap path, in its order.
@@ -83,6 +84,8 @@ pub(crate) struct PathScan<'a> {
     candidates: Option<CandidateRows<'a>>,
     rows: Rows,
     state: State,
+    /// A row read successfully whose qualification may still be waiting.
+    input_mark: Option<ArenaMark>,
     /// The rows a `LIMIT` above an ordered path still takes in this
     /// execution.
     remaining: Option<u64>,
@@ -97,6 +100,53 @@ pub(crate) struct PathScan<'a> {
 }
 
 impl<'a> PathScan<'a> {
+    /// Opens the sequential input of a planned LATERAL subquery. Its
+    /// enclosing node applies the subquery's bounds after the filter.
+    pub(crate) fn lateral_sequential(
+        storage: &Storage,
+        txid: u32,
+        select: &'a Select<'a>,
+        arena: &'a Arena,
+        hooks: &EvalHooks<'_, 'a>,
+    ) -> Result<Self, SqlError> {
+        use super::super::index_paths::{IndexPages, ScanKind, ScanPath, SortKind};
+
+        Self::new(
+            storage,
+            txid,
+            select.from.as_ref().expect("planned LATERAL source"),
+            select.where_clause,
+            ScanPath {
+                kind: ScanKind::Seq,
+                index_oid: 0,
+                index_name: crate::util::StackStr::new(),
+                index_pages: IndexPages::NONE,
+                keys: &[],
+                conditions: &[],
+                predicate: &[],
+                bitmap: &[],
+                recheck: &[],
+                absorbed: &[],
+                rows: 0.0,
+                width: 0,
+                startup_cost: 0.0,
+                total_cost: 0.0,
+                backward: false,
+                sort: SortKind::None,
+                deduplicated: false,
+                stop_after: None,
+                single_row: false,
+                searches_unmodeled: false,
+                sort_cost: None,
+                limit_cost: None,
+                grouped: None,
+            },
+            arena,
+            &[],
+            hooks,
+        )
+    }
+
     /// The rows the scan's `Filter` removed since the last call.
     pub(crate) fn take_removed(&self) -> u64 {
         self.removed.replace(0)
@@ -224,6 +274,7 @@ impl<'a> PathScan<'a> {
             candidates: None,
             rows: Rows::None,
             state: State::Done,
+            input_mark: None,
             remaining: None,
             counts,
             scan_node,
@@ -239,6 +290,11 @@ impl<'a> PathScan<'a> {
     pub(crate) fn rescan(&mut self) {
         self.loops = None;
         self.state = State::Opening;
+        self.input_mark = None;
+    }
+
+    pub(crate) fn has_input(&self) -> bool {
+        self.input_mark.is_some()
     }
 
     /// Ends the running execution where it is, as a node above that stops
@@ -246,6 +302,7 @@ impl<'a> PathScan<'a> {
     pub(crate) fn stop(&mut self) {
         self.loops = None;
         self.state = State::Done;
+        self.input_mark = None;
     }
 
     /// The current row, as a one-table joined row.
@@ -311,26 +368,25 @@ impl<'a> PathScan<'a> {
                 self.loops = None;
                 return Ok(false);
             }
-            // A row the condition rejects releases its bytes.
-            let mark = arena.mark();
-            let read = self.read_row(storage, &mut scratch, arena);
-            let passed = match read.and_then(|found| {
-                if !found {
-                    return Ok(None);
+            if self.input_mark.is_none() {
+                let mark = arena.mark();
+                match self.read_row(storage, &mut scratch, arena) {
+                    Ok(true) => self.input_mark = Some(mark),
+                    other => {
+                        // SAFETY: the failed or exhausted read returned no input.
+                        unsafe { arena.rewind_to(mark) };
+                        other?;
+                        self.state = State::Done;
+                        continue;
+                    }
                 }
-                self.check(arena, params, hooks, outer).map(Some)
-            }) {
-                Ok(Some(passed)) => passed,
-                Ok(None) => {
-                    self.state = State::Done;
-                    continue;
-                }
-                Err(error) => {
-                    // SAFETY: nothing borrows the bytes of a row not returned.
-                    unsafe { arena.rewind_to(mark) };
-                    return Err(error);
-                }
-            };
+            }
+            let qualification = arena.mark();
+            let passed = self.check(arena, params, hooks, outer);
+            // SAFETY: the row predates the mark and the result owns only a flag.
+            unsafe { arena.rewind_to(qualification) };
+            let passed = passed?;
+            let mark = self.input_mark.take().expect("read row stayed pending");
             if !passed {
                 // SAFETY: the rejected row's values are overwritten by the
                 // next row before anything reads them.
@@ -449,13 +505,11 @@ impl<'a> PathScan<'a> {
                 cursor.open(storage, slot, txid, arena)?;
                 self.sequential = Some(cursor);
             }
-            storage.record_relation_scan(
-                txid,
-                slot,
-                None,
-                0,
-                crate::sql::datetime::now_micros(),
-            )?;
+            self.sequential
+                .as_ref()
+                .expect("opened sequential scan")
+                .relation_read()
+                .record_scan(storage, txid, crate::sql::datetime::now_micros())?;
             return Ok(Rows::Sequential);
         }
         // The candidates the snapshot sees, by row identity: rows an index
@@ -567,7 +621,7 @@ impl<'a> PathScan<'a> {
         arena: &'a Arena,
     ) -> Result<bool, SqlError> {
         let (txid, slot) = (self.txid, self.slot);
-        let (rowid, index, representation) = match self.rows {
+        let (rowid, representation) = match self.rows {
             Rows::Sequential => {
                 let cursor = self
                     .sequential
@@ -576,8 +630,8 @@ impl<'a> PathScan<'a> {
                 let Some(row) = cursor.next(scratch.reborrow(), arena, arena, None)? else {
                     return Ok(false);
                 };
-                let rowid = row.rowid;
-                (rowid, None, row.into_representation(arena)?)
+                cursor.relation_read().record_tuple(storage, txid)?;
+                (row.rowid, row.into_representation(arena)?)
             }
             Rows::Candidates => {
                 let rows = self
@@ -592,18 +646,18 @@ impl<'a> PathScan<'a> {
                 else {
                     return Ok(false);
                 };
+                let statistics = rows
+                    .index
+                    .map(|ticket| storage.recapture_index_statistics(ticket))
+                    .transpose()?;
+                storage.record_relation_tuple_read(txid, slot, statistics.as_ref())?;
                 (
                     row.rowid,
-                    rows.index,
                     crate::storage::SpilledRowRepresentation::Encoded(row.bytes),
                 )
             }
             Rows::None | Rows::Empty => return Ok(false),
         };
-        let statistics = index
-            .map(|ticket| storage.recapture_index_statistics(ticket))
-            .transpose()?;
-        storage.record_relation_tuple_read(txid, slot, statistics.as_ref())?;
         let n_columns = self.schema.len();
         let encoded = match representation {
             crate::storage::SpilledRowRepresentation::Encoded(bytes) => {

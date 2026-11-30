@@ -981,11 +981,6 @@ fn garbage_sst_root_capacity(config: &Config) -> usize {
             .saturating_mul(config.max_spill_generations_per_table.saturating_add(1))
 }
 
-fn garbage_index_root_capacity(config: &Config) -> usize {
-    crate::storage::Storage::retained_index_file_capacity(config)
-        .saturating_add(config.max_value_indexes)
-}
-
 pub(crate) struct TemporarySpiller {
     blocks: std::sync::Arc<Mutex<crate::store::EphemeralBlockStore>>,
     handles: Vec<SstHandle>,
@@ -1731,8 +1726,8 @@ impl Checkpointer {
             + crate::store::MAX_PAYLOAD
             + 2 * crate::store::MAX_PAYLOAD
             + VALUE_SORT_ROWS_PER_CHUNK * core::mem::size_of::<BufferedValueRow>()
-            + garbage_sst_root_capacity(config) * core::mem::size_of::<SstHandle>()
-            + garbage_index_root_capacity(config) * core::mem::size_of::<BlockId>()
+            + Storage::retained_spill_root_capacity(config) * core::mem::size_of::<SstHandle>()
+            + Storage::retained_index_file_capacity(config) * core::mem::size_of::<BlockId>()
             + CheckpointRowCursor::budget_bytes(
                 config.max_spill_generations_per_table,
                 config.row_overlay_slots.max(config.large_object_pages),
@@ -1999,6 +1994,10 @@ impl Checkpointer {
 
     pub(crate) fn published_maintenance_pending(&self) -> bool {
         self.published_lsn_pending_maintenance.is_some()
+    }
+
+    pub(crate) fn published_manifest_lsn(&self) -> Option<u64> {
+        self.manifest_present.then_some(self.manifest_lsn)
     }
 
     pub(crate) fn commit_cleanup_pending(&self) -> bool {
@@ -2423,13 +2422,13 @@ impl Checkpointer {
             .map_err(CheckpointSetupError::Budget)?;
         budget
             .draw(
-                garbage_sst_root_capacity(config) * core::mem::size_of::<SstHandle>(),
+                Storage::retained_spill_root_capacity(config) * core::mem::size_of::<SstHandle>(),
                 "garbage collection retained SST roots",
             )
             .map_err(CheckpointSetupError::Budget)?;
         budget
             .draw(
-                garbage_index_root_capacity(config) * core::mem::size_of::<BlockId>(),
+                Storage::retained_index_file_capacity(config) * core::mem::size_of::<BlockId>(),
                 "garbage collection retained index roots",
             )
             .map_err(CheckpointSetupError::Budget)?;
@@ -2529,8 +2528,8 @@ impl Checkpointer {
                 config.checkpoint_live_blocks,
             )
             .map_err(CheckpointSetupError::Budget)?,
-            garbage_sst_roots: Vec::with_capacity(garbage_sst_root_capacity(config)),
-            garbage_index_roots: Vec::with_capacity(garbage_index_root_capacity(config)),
+            garbage_sst_roots: Vec::with_capacity(Storage::retained_spill_root_capacity(config)),
+            garbage_index_roots: Vec::with_capacity(Storage::retained_index_file_capacity(config)),
             doomed_blocks: Vec::with_capacity(config.checkpoint_garbage_batch_objects),
             manifest_buf: FixedBuf::new(budget, "manifest_buf", manifest_capacity)
                 .map_err(CheckpointSetupError::Budget)?,
@@ -2629,12 +2628,6 @@ impl Checkpointer {
                 format!("blocks/{}", core::str::from_utf8(&hex).unwrap())
             })
             .collect()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn schedule_file_cleanup_for_test(&mut self, lsn: u64) {
-        self.block_garbage_pending = true;
-        self.published_lsn_pending_maintenance = Some(lsn);
     }
 
     #[cfg(test)]
@@ -3365,6 +3358,12 @@ impl Checkpointer {
     }
 
     fn claim_physical_output(&mut self, owner: PhysicalOutputOwner) -> Result<(), SqlError> {
+        if self.file_gc_holds_keep_set() {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "physical output cannot start while file cleanup owns a keep-set"
+            ));
+        }
         if !self.block_output.is_empty() {
             return Err(sql_err!(
                 sqlstate::INTERNAL_ERROR,
@@ -3625,7 +3624,11 @@ impl Checkpointer {
         Ok(floor)
     }
 
-    pub(crate) fn delete_backup(&mut self, name: &str) -> Result<bool, SqlError> {
+    pub(crate) fn delete_backup(
+        &mut self,
+        name: &str,
+        commit_prune_through: Option<u64>,
+    ) -> Result<bool, SqlError> {
         validate_backup_name(name)
             .map_err(|message| sql_err!(sqlstate::INVALID_PARAMETER_VALUE, "{message}"))?;
         match self.client.get(RESTORE_PENDING_KEY, None) {
@@ -3649,6 +3652,13 @@ impl Checkpointer {
         // Deletion removes the manifest last. Any interrupted attempt must be
         // rediscovered before the next retention decision.
         self.invalidate_backup_roster();
+        // The manifest can be the last owner even with no subsequent writes.
+        // Schedule both inventories before deleting in case the last request
+        // lands but its response is lost.
+        self.schedule_file_cleanup(self.manifest_lsn);
+        if let Some(lsn) = commit_prune_through {
+            self.schedule_commit_prune(lsn);
+        }
         for suffix in ["complete", "commit-head", "manifest"] {
             let key = stack_format!(128, "backups/{name}/{suffix}");
             self.client
@@ -10295,6 +10305,11 @@ impl Checkpointer {
         self.sweeping || self.requested_checkpoint_epoch > self.published_checkpoint_epoch
     }
 
+    pub(crate) fn schedule_file_cleanup(&mut self, lsn: u64) {
+        self.block_garbage_pending = true;
+        self.published_lsn_pending_maintenance.get_or_insert(lsn);
+    }
+
     fn observe_retained_root_release(&mut self, storage: &Storage) {
         // A sweep owns newly written files that its manifest has not named yet.
         // Starting reader-release garbage collection here would delete those
@@ -10303,9 +10318,7 @@ impl Checkpointer {
             return;
         }
         if !self.block_garbage_pending && storage.take_retained_file_reclamation() {
-            self.block_garbage_pending = true;
-            self.published_lsn_pending_maintenance
-                .get_or_insert(storage.lsn());
+            self.schedule_file_cleanup(storage.lsn());
         }
     }
 
@@ -21652,15 +21665,136 @@ mod stored_dependency_tests {
         assert!(storage.take_retained_file_reclamation());
         assert!(drain_block_gc(&mut checkpoint, &storage).unwrap());
         assert!(namespace.borrow().object_bytes(&old_key).is_some());
-        assert!(checkpoint.delete_backup("first").unwrap());
+        assert!(checkpoint.delete_backup("first", None).unwrap());
         assert!(drain_block_gc(&mut checkpoint, &storage).unwrap());
         assert!(namespace.borrow().object_bytes(&old_key).is_some());
-        assert!(checkpoint.delete_backup("second").unwrap());
+        assert!(checkpoint.delete_backup("second", None).unwrap());
         assert!(drain_block_gc(&mut checkpoint, &storage).unwrap());
         assert!(namespace.borrow().object_bytes(&old_key).is_none());
         assert!(namespace.borrow().object_bytes(&new_key).is_some());
         drop(storage);
         drop(checkpoint);
+        crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    }
+
+    #[test]
+    fn file_cleanup_walk_bounds_leaf_only_turns() {
+        let (mut checkpoint, storage, _, config) = index_gc_fixture("bounded-leaf-marking", 256);
+        let mut keep =
+            BlockKeepSet::new(&mut checkpoint.roster_scratch, &mut checkpoint.garbage_seen);
+        for byte in 0..130 {
+            keep.insert(BlockId([byte; 32])).unwrap();
+        }
+        checkpoint.file_gc = FileGcProgress::Walk { position: 0 };
+        for expected in [64, 128] {
+            assert!(!crate::mem::guard::forbid_alloc(|| {
+                checkpoint.collect_block_garbage_batch(&storage).unwrap()
+            }));
+            assert!(matches!(
+                checkpoint.file_gc,
+                FileGcProgress::Walk { position } if position == expected
+            ));
+            assert!(!checkpoint.block_garbage_loaded);
+        }
+        assert!(!crate::mem::guard::forbid_alloc(|| {
+            checkpoint.collect_block_garbage_batch(&storage).unwrap()
+        }));
+        assert!(matches!(checkpoint.file_gc, FileGcProgress::List { .. }));
+        assert!(checkpoint.block_garbage_loaded);
+        drop((checkpoint, storage));
+        crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    }
+
+    #[test]
+    fn file_cleanup_slices_published_root_inventory() {
+        let (mut checkpoint, storage, table, config) =
+            index_gc_fixture("bounded-root-inventory", 256);
+        let mut writer = SstWriter::new();
+        let mut blocks = checkpoint.blocks.lock().unwrap();
+        writer.append(&mut *blocks, 1, b"row").unwrap();
+        let mut handle = writer.finish(&mut *blocks).unwrap().unwrap();
+        drop(blocks);
+        checkpoint.prev_ssts[table] = SlotList::new(130);
+        for byte in 0..130 {
+            handle.roster = BlockId([byte; 32]);
+            assert!(checkpoint.prev_ssts[table].push(PrevSst {
+                handle,
+                crc: 0,
+                count: 1
+            }));
+        }
+        assert!(
+            !crate::mem::guard::forbid_alloc(|| checkpoint.collect_block_garbage_batch(&storage))
+                .unwrap()
+        );
+        assert!(checkpoint.roster_scratch.is_empty());
+        let mut roots = 0;
+        for _ in 0..8 {
+            assert!(
+                !crate::mem::guard::forbid_alloc(
+                    || checkpoint.collect_block_garbage_batch(&storage)
+                )
+                .unwrap()
+            );
+            let next = checkpoint.roster_scratch.len();
+            assert!(next - roots <= 64);
+            roots = next;
+            if matches!(checkpoint.file_gc, FileGcProgress::Backups { .. }) {
+                break;
+            }
+        }
+        assert_eq!(roots, 130);
+        assert!(matches!(checkpoint.file_gc, FileGcProgress::Backups { .. }));
+        drop((storage, checkpoint));
+        crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    }
+
+    #[test]
+    fn file_cleanup_rechecks_readers_that_pin_a_root_mid_inventory() {
+        let (mut checkpoint, mut storage, table, config) = index_gc_fixture("late-file-owner", 32);
+        let old = write_gc_index(&checkpoint, b"old");
+        let new = write_gc_index(&checkpoint, b"new");
+        let install = |storage: &mut Storage, handle| {
+            storage
+                .install_value_binding(
+                    table,
+                    &[0],
+                    None,
+                    crate::storage::ColumnSet::EMPTY,
+                    Some(handle),
+                    crate::storage::ValueIndexInstallation::Recovery,
+                )
+                .unwrap();
+        };
+        install(&mut storage, old);
+        assert!(
+            !crate::mem::guard::forbid_alloc(|| checkpoint.collect_block_garbage_batch(&storage))
+                .unwrap()
+        );
+        assert!(matches!(checkpoint.file_gc, FileGcProgress::Roots { .. }));
+        let reader = storage.retain_statement_snapshot(71, |_| 7).unwrap();
+        {
+            let _scope = reader.enter_files(&storage).unwrap();
+            assert!(
+                storage
+                    .walk_value_index(table, &[0], |_, _| Ok(()))
+                    .unwrap()
+            );
+        }
+        install(&mut storage, new);
+        assert!(
+            crate::mem::guard::forbid_alloc(|| drain_block_gc(&mut checkpoint, &storage)).unwrap()
+        );
+        let namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 0);
+        let old_key = format!("blocks/{}", index_gc_hex(old.roster));
+        assert!(namespace.borrow().object_bytes(&old_key).is_some());
+        drop(reader);
+        assert!(storage.take_retained_file_reclamation());
+        assert!(
+            crate::mem::guard::forbid_alloc(|| drain_block_gc(&mut checkpoint, &storage)).unwrap()
+        );
+        assert!(namespace.borrow().object_bytes(&old_key).is_none());
+        drop((storage, checkpoint));
         crate::object_store::sim::drop_namespace(&config.object_store_bucket);
     }
 
@@ -22083,12 +22217,21 @@ mod stored_dependency_tests {
             count: 2,
             crc: merged_checksum,
         });
-        checkpoint.schedule_file_cleanup_for_test(storage.lsn());
+        checkpoint.schedule_file_cleanup(storage.lsn());
         // Capture the keep-set before the retained merge emits its final files.
         assert!(
             !crate::mem::guard::forbid_alloc(|| checkpoint.collect_block_garbage_batch(&storage))
                 .unwrap()
         );
+        for owner in [
+            PhysicalOutputOwner::Table,
+            PhysicalOutputOwner::Merge,
+            PhysicalOutputOwner::IndexSchedule,
+            PhysicalOutputOwner::Index,
+        ] {
+            let error = checkpoint.claim_physical_output(owner).unwrap_err();
+            assert_eq!(error.sqlstate, sqlstate::INTERNAL_ERROR);
+        }
         let mut collected = false;
         for _ in 0..64 {
             // This is the same producer admission used behind journal uploads.
@@ -22606,7 +22749,7 @@ mod stored_dependency_tests {
                 .unwrap();
         }
         // Capture roots, then consume only the first 64-name page.
-        for _ in 0..2 {
+        while !matches!(checkpoint.file_gc, FileGcProgress::Backups { .. }) {
             assert!(
                 !crate::mem::guard::forbid_alloc(
                     || checkpoint.collect_block_garbage_batch(&storage)
@@ -22614,6 +22757,9 @@ mod stored_dependency_tests {
                 .unwrap()
             );
         }
+        assert!(!crate::mem::guard::forbid_alloc(|| {
+            checkpoint.collect_block_garbage_batch(&storage).unwrap()
+        }));
         assert!(matches!(checkpoint.file_gc, FileGcProgress::Backups { .. }));
         assert_eq!(checkpoint.file_backup_scratch.len(), 64);
         assert!(!checkpoint.file_backup_roster_loaded);
@@ -22887,7 +23033,7 @@ mod stored_dependency_tests {
         assert!(!checkpointer.prune_backup_roster_loaded);
         assert!(checkpointer.prune_backup_scratch.is_empty());
         assert!(checkpointer.commit_garbage_scratch.is_empty());
-        assert!(checkpointer.delete_backup("old").unwrap());
+        assert!(checkpointer.delete_backup("old", None).unwrap());
         assert!(!checkpointer.prune_commit_batch(8).unwrap());
         assert_eq!(
             checkpointer
@@ -22912,7 +23058,7 @@ mod stored_dependency_tests {
                 oldest: Some(3)
             }
         ));
-        assert!(checkpointer.delete_backup("a").unwrap());
+        assert!(checkpointer.delete_backup("a", None).unwrap());
         assert!(matches!(
             checkpointer.commit_prune,
             CommitPruneProgress::Unloaded
@@ -23324,7 +23470,7 @@ mod stored_dependency_tests {
         value_indexes.max_value_indexes += 1;
         assert_eq!(
             Checkpointer::budget_bytes(&value_indexes) - base_bytes,
-            3 * core::mem::size_of::<BlockId>() + core::mem::size_of::<ValueInstall>()
+            2 * core::mem::size_of::<BlockId>() + core::mem::size_of::<ValueInstall>()
         );
 
         let mut overlay_slots = base.clone();

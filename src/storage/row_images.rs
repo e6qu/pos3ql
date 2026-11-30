@@ -81,6 +81,7 @@ impl RowVersion {
 #[repr(align(8))]
 pub(crate) struct TableRowSnapshot<'arena> {
     pub(super) created_at: u64,
+    database: super::DatabaseOid,
     generation: u64,
     row_layout: super::row_layout::RowLayout,
     table_slot: usize,
@@ -236,6 +237,14 @@ impl<'arena> TableRowSnapshot<'arena> {
         self.table_slot == slot && self.created_at == created_at
     }
 
+    pub(super) fn relation_read(&self) -> super::RelationRead {
+        super::RelationRead {
+            table: self.table_slot,
+            database: self.database,
+            created_at: self.created_at,
+        }
+    }
+
     pub(super) fn capture(
         storage: &super::Storage,
         image: SpillGenerationImage,
@@ -245,6 +254,7 @@ impl<'arena> TableRowSnapshot<'arena> {
     ) -> Result<Self, SqlError> {
         Ok(Self {
             created_at: image.created_at,
+            database: image.database,
             generation: image.data_generation,
             row_layout: image.row_layout,
             table_slot: image.table_slot(),
@@ -816,6 +826,7 @@ mod tests {
         let pool = QueryRootPool::new(&config, &mut budget).unwrap();
         let source = TableRowSnapshot {
             created_at: u64::MAX,
+            database: super::super::DatabaseOid::POSTGRES,
             generation: 0,
             row_layout: super::super::row_layout::RowLayout::initial(),
             table_slot: 17,

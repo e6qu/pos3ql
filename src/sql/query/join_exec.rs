@@ -483,6 +483,26 @@ pub(super) struct JoinContext<'r, 'a> {
 }
 
 impl<'r, 'a> JoinContext<'r, 'a> {
+    fn fill_parameter_row(
+        &self,
+        bound: &[Option<BaseRow<'a>>],
+        parameterized_by: Relids,
+        values: &mut [Datum<'a>],
+        forms: &mut [StoredForm],
+    ) {
+        values.fill(Datum::Null);
+        for (table, bound) in bound.iter().enumerate().take(self.scope.n) {
+            if let Some(row) = bound
+                && parameterized_by.contains(table as u32)
+            {
+                let columns = self.columns_of(row.values);
+                let start = self.offsets[table];
+                values[start..start + columns.len()].copy_from_slice(columns);
+            }
+        }
+        self.flat_forms(bound, Some(parameterized_by), forms);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         storage: &'r Storage,
@@ -722,13 +742,13 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             rowids: &[],
             visible: self.scope.n,
         };
-        let value =
-            crate::sql::eval::eval_full(expression, self.arena, self.params, &row, self.hooks)?;
-        let holds = matches!(value, Datum::Bool(true));
+        let holds =
+            crate::sql::eval::eval_full(expression, self.arena, self.params, &row, self.hooks)
+                .map(|value| matches!(value, Datum::Bool(true)));
         // SAFETY: nothing the evaluation allocated outlives it: the result
         // was read as a flag.
         unsafe { self.arena.rewind_to(mark) };
-        Ok(holds)
+        holds
     }
 
     fn keys(keys: &KeySides) -> impl Iterator<Item = &((usize, usize), (usize, usize))> {
@@ -1649,13 +1669,14 @@ impl<'r, 'a> JoinContext<'r, 'a> {
     /// values each row of `keys` holds: the rows' positions sorted by them
     /// (`pg_qsort`, NULLs last), the first of each run of equal values,
     /// NULLs equal (`execTuplesUnique`).
-    fn unique_order(
+    fn unique_order<'order>(
         &self,
+        workspace: &'order Arena,
         input: u32,
-        keys: &[&[Datum<'a>]],
+        keys: &[&[Datum<'_>]],
         sizes: &[(usize, usize)],
         members: &[(usize, usize)],
-    ) -> Result<(&'a [u32], super::instrument::SortSpace), SqlError> {
+    ) -> Result<(&'order [u32], super::instrument::SortSpace), SqlError> {
         let compare = |a: u32, b: u32| -> Result<Ordering, SqlError> {
             for (at, &member) in members.iter().enumerate() {
                 let (one, two) = (&keys[a as usize][at], &keys[b as usize][at]);
@@ -1677,9 +1698,10 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             }
             Ok(Ordering::Equal)
         };
-        let (order, space) = self.tuplesort((input, members), sizes, &mut |a, b| compare(a, b))?;
-        let kept = self
-            .arena
+        let (order, space) = self.tuplesort(workspace, (input, members), sizes, &mut |a, b| {
+            compare(a, b)
+        })?;
+        let kept = workspace
             .alloc_slice_with(order.len(), |_| 0u32)
             .map_err(|_| arena_full())?;
         let mut count = 0;
@@ -1700,13 +1722,14 @@ impl<'r, 'a> JoinContext<'r, 'a> {
     /// `murmurhash32` of the combined hashes, robin hood insertion, growth
     /// by doubling, `SH_START_ITERATE` from the first empty bucket
     /// backwards).
-    fn unique_hashed_order(
+    fn unique_hashed_order<'order>(
         &self,
+        workspace: &'order Arena,
         input: u32,
-        keys: &[&[Datum<'a>]],
+        keys: &[&[Datum<'_>]],
         members: &[(usize, usize)],
         groups: f64,
-    ) -> Result<(&'a [u32], super::hashagg::HashAggFigures), SqlError> {
+    ) -> Result<(&'order [u32], super::hashagg::HashAggFigures), SqlError> {
         let width = self.model.plan.path(input).width;
         let row_hash = |row: usize| -> Result<u32, SqlError> {
             let mut hash = 0u32;
@@ -1756,12 +1779,10 @@ impl<'r, 'a> JoinContext<'r, 'a> {
                     members.len()
                 )
             })?;
-        let hashes = self
-            .arena
+        let hashes = workspace
             .alloc_slice_with(keys.len(), |_| 0u32)
             .map_err(|_| arena_full())?;
-        let lens = self
-            .arena
+        let lens = workspace
             .alloc_slice_with(keys.len(), |_| 0usize)
             .map_err(|_| arena_full())?;
         for row in 0..keys.len() {
@@ -1773,8 +1794,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             )
             .ok_or_else(super::instrument::unsized_value)?;
         }
-        let order = self
-            .arena
+        let order = workspace
             .alloc_slice_with(keys.len(), |_| 0u32)
             .map_err(|_| arena_full())?;
         let (count, figures) = super::hashagg::hashed_row_order(
@@ -1792,14 +1812,15 @@ impl<'r, 'a> JoinContext<'r, 'a> {
     /// after a sort by `members` with `flags` (PostgreSQL's tuplesort,
     /// NULLs last unless a key puts them first), and the space the sort
     /// reports.
-    fn sort_order(
+    fn sort_order<'order>(
         &self,
+        workspace: &'order Arena,
         id: u32,
-        keys: &[&[Datum<'a>]],
+        keys: &[&[Datum<'_>]],
         sizes: &[(usize, usize)],
         (members, flags): (&[(usize, usize)], &[u8]),
-    ) -> Result<(&'a [u32], super::instrument::SortSpace), SqlError> {
-        self.tuplesort((id, members), sizes, &mut |a, b| {
+    ) -> Result<(&'order [u32], super::instrument::SortSpace), SqlError> {
+        self.tuplesort(workspace, (id, members), sizes, &mut |a, b| {
             for (at, (&member, &key)) in members.iter().zip(flags).enumerate() {
                 let (one, two) = (&keys[a as usize][at], &keys[b as usize][at]);
                 let first = key & KEY_NULLS_FIRST != 0;
@@ -1837,12 +1858,13 @@ impl<'r, 'a> JoinContext<'r, 'a> {
     /// as it arrives, a sort that outgrows `work_mem` forms its runs where
     /// `dumptuples` does and merges them as `mergeruns` does, any other is
     /// one `pg_qsort`. Rows `compare` ranks equal come out in that order.
-    fn tuplesort(
+    fn tuplesort<'order>(
         &self,
+        workspace: &'order Arena,
         (id, keys): (u32, &[(usize, usize)]),
         sizes: &[(usize, usize)],
         compare: &mut dyn FnMut(u32, u32) -> Result<Ordering, SqlError>,
-    ) -> Result<(&'a [u32], super::instrument::SortSpace), SqlError> {
+    ) -> Result<(&'order [u32], super::instrument::SortSpace), SqlError> {
         use super::postgres_memory::{SortTuples, TuplesortModel};
         let mut model = TuplesortModel::new(
             if self.sorts_datums(id, keys) {
@@ -1853,8 +1875,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             None,
         );
         // The row counts of the runs `dumptuples` wrote.
-        let runs = self
-            .arena
+        let runs = workspace
             .alloc_slice_with(sizes.len() + 1, |_| 0u32)
             .map_err(|_| arena_full())?;
         let mut run_count = 0usize;
@@ -1868,26 +1889,21 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             runs[run_count] = run as u32;
             run_count += 1;
         }
-        let order = self
-            .arena
+        let order = workspace
             .alloc_slice_with(sizes.len(), |at| at as u32)
             .map_err(|_| arena_full())?;
         if let Some(merge_order) = model.merge_order() {
             let scratch = crate::sql::pg_qsort::RunScratch {
-                moved: self
-                    .arena
+                moved: workspace
                     .alloc_slice_with(sizes.len(), |_| 0u32)
                     .map_err(|_| arena_full())?,
-                bounds: self
-                    .arena
+                bounds: workspace
                     .alloc_slice_with(2 * (run_count + 1), |_| 0u32)
                     .map_err(|_| arena_full())?,
-                heap: self
-                    .arena
+                heap: workspace
                     .alloc_slice_with(merge_order, |_| 0u32)
                     .map_err(|_| arena_full())?,
-                cursor: self
-                    .arena
+                cursor: workspace
                     .alloc_slice_with(merge_order, |_| 0u32)
                     .map_err(|_| arena_full())?,
             };

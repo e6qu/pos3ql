@@ -2003,25 +2003,6 @@ impl<'a> PlannedJoin<'a> {
     }
 }
 
-/// Whether the join search plans `statement`; the arena space the plan
-/// took is reclaimed.
-pub(crate) fn models_join<'a>(
-    storage: &Storage,
-    txid: u32,
-    statement: &'a Select<'a>,
-    scope: &QueryScope<'a>,
-    params: &[Datum<'a>],
-    arena: &'a Arena,
-) -> Result<bool, SqlError> {
-    let mark = arena.mark();
-    let modeled = modeled_join(storage, txid, statement, scope, params, arena, arena)
-        .map(|planned| planned.is_some());
-    // SAFETY: the answer and its error hold no arena data, and planning
-    // writes into nothing that outlives it.
-    unsafe { arena.rewind_to(mark) };
-    modeled
-}
-
 /// The FROM item count of `table`: one base relation, or a parenthesized
 /// join's members.
 fn leaf_count(table: &TableRef<'_>) -> usize {
@@ -2174,7 +2155,7 @@ fn modeled_join_over<'p, 'a: 'p>(
         if plain_table(storage, txid, scope, table, tref) {
             continue;
         }
-        match lateral_rel(storage, txid, from, scope, table, laterals, arena)? {
+        match lateral_rel(storage, txid, from, scope, table, laterals, arena, planning)? {
             Some(lateral) => laterals[table] = Some(lateral),
             None => return Ok(None),
         }
@@ -6652,6 +6633,9 @@ pub(crate) struct LateralRel<'a> {
     pub(crate) rows: f64,
     /// Each output column's width (`set_subquery_size_estimates`).
     pub(crate) widths: &'a [f64],
+    pub(crate) source_slot: usize,
+    /// An inner scan and bounds that the retained executor can run directly.
+    pub(crate) retained_sequential: bool,
 }
 
 /// Whether `expression` reads a statement parameter, which a custom plan
@@ -6670,6 +6654,10 @@ fn reads_parameter(expression: &Expr<'_>) -> bool {
 /// them another `LATERAL` subquery) in its `WHERE` only, reads no statement
 /// parameter, calls nothing volatile (its join runs it to its end) and is
 /// written after a comma or `CROSS JOIN`. `None` for any other relation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a lateral plan separates retained and scratch memory"
+)]
 fn lateral_rel<'a>(
     storage: &Storage,
     txid: u32,
@@ -6678,6 +6666,7 @@ fn lateral_rel<'a>(
     table: usize,
     laterals: &[Option<LateralRel<'a>>],
     arena: &'a Arena,
+    planning: &Arena,
 ) -> Result<Option<LateralRel<'a>>, SqlError> {
     let tref = source(from, table);
     let Some(select) = tref.subquery else {
@@ -6847,9 +6836,13 @@ fn lateral_rel<'a>(
     {
         return Ok(None);
     }
-    let Some((startup, total, rows, _)) =
-        crate::sql::explain::lateral_subquery_costs(storage, txid, scope, select, relids, arena)?
-    else {
+    let mark = planning.mark();
+    let plan =
+        crate::sql::explain::lateral_subquery_costs(storage, txid, scope, select, relids, planning);
+    // SAFETY: the plan summary owns scalars only. The retained widths and
+    // the subquery's scope were allocated before this mark.
+    unsafe { planning.rewind_to(mark) };
+    let Some(plan) = plan? else {
         return Ok(None);
     };
     Ok(Some(LateralRel {
@@ -6858,10 +6851,25 @@ fn lateral_rel<'a>(
         vars: arena
             .alloc_slice_copy(&vars[..count])
             .map_err(|_| crate::sql::eval::arena_full())?,
-        startup,
-        total,
-        rows: super::clamp_row_est(rows),
+        startup: plan.startup,
+        total: plan.total,
+        rows: super::clamp_row_est(plan.rows),
         widths,
+        source_slot: slot,
+        retained_sequential: plan.sequential
+            && select.order_by.is_empty()
+            && select
+                .where_clause
+                .is_none_or(|condition| !condition.calls_routine())
+            && select.items.iter().all(|item| match item {
+                SelectItem::Wildcard(_) => true,
+                SelectItem::Expr { expression, .. } => matches!(expression, Expr::Column { .. }),
+                _ => false,
+            })
+            && [select.limit, select.offset]
+                .into_iter()
+                .flatten()
+                .all(|bound| matches!(bound, Expr::Int(_) | Expr::Null)),
     }))
 }
 

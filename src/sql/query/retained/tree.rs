@@ -210,7 +210,7 @@ impl<'a> PlanTree<'a> {
             slots[count] = node;
             count += 1;
         }
-        Ok(Self {
+        let mut plan = Self {
             slots,
             count,
             state: if eliminated {
@@ -219,7 +219,11 @@ impl<'a> PlanTree<'a> {
                 ReaderState::Unstarted
             },
             keep_finished: false,
-        })
+        };
+        if let RowBounds::Active { skip, remaining } = bounds {
+            plan.set_sort_bound(skip, remaining);
+        }
+        Ok(plan)
     }
 
     fn nodes(&self) -> &[PlanNode<'a>] {
@@ -272,6 +276,15 @@ impl<'a> PlanTree<'a> {
             PlanNode::Sort(sort) => Some(sort),
             _ => None,
         })
+    }
+
+    pub(super) fn set_sort_bound(&mut self, skip: u64, remaining: u64) {
+        if let Some(sort) = self.nodes_mut().iter_mut().find_map(|node| match node {
+            PlanNode::Sort(sort) => Some(sort),
+            _ => None,
+        }) {
+            sort.set_bound(skip, remaining);
+        }
     }
 
     pub(super) fn group(&self) -> Option<&grouping::GroupState<'a>> {
@@ -442,14 +455,12 @@ fn start_leaf(
     match state {
         ReaderState::Complete | ReaderState::Eliminated => Ok(false),
         ReaderState::Unstarted => {
-            if scan.is_some_and(|scan| matches!(scan.source, RetainedSource::Physical(_))) {
-                pull.storage.record_relation_scan(
-                    pull.txid,
-                    pull.scope.slots[0],
-                    None,
-                    0,
-                    pull.observed_at,
-                )?;
+            if let Some(scan) = scan
+                && let RetainedSource::Physical(cursor) = &scan.source
+            {
+                cursor
+                    .relation_read()
+                    .record_scan(pull.storage, pull.txid, pull.observed_at)?;
             }
             *state = ReaderState::Reading;
             Ok(true)
@@ -527,12 +538,12 @@ fn advance<'a>(
             }
             let pending = scan.pending.as_mut().expect("captured statement row");
             if !pending.counted {
-                if matches!(pending.row, RetainedRow::Physical(_)) {
-                    pull.storage.record_relation_tuple_read(
-                        pull.txid,
-                        pull.scope.slots[0],
-                        None,
-                    )?;
+                if matches!(&pending.row, RetainedRow::Physical(_))
+                    && let RetainedSource::Physical(cursor) = &scan.source
+                {
+                    cursor
+                        .relation_read()
+                        .record_tuple(pull.storage, pull.txid)?;
                 }
                 pending.counted = true;
             }

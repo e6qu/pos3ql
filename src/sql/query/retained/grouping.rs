@@ -38,6 +38,12 @@ use crate::sql::query::group::compare_group_rows;
 /// Aggregate calls by address in the output list, `HAVING` and `ORDER BY`.
 pub(super) type AggregateNodes<'a> = &'a [(*const Expr<'a>, &'a Expr<'a>)];
 
+#[derive(Clone, Copy)]
+pub(super) struct GroupingPlan<'a> {
+    pub(super) aggregates: AggregateNodes<'a>,
+    pub(super) needs_hash_order: bool,
+}
+
 /// How a retained reader treats a statement's grouping.
 pub(super) enum Grouping<'a> {
     /// No `GROUP BY`, `HAVING` or aggregate call.
@@ -46,7 +52,7 @@ pub(super) enum Grouping<'a> {
     /// `GROUP BY` positions resolved, and its aggregate calls.
     Grouped {
         statement: &'a Select<'a>,
-        aggregates: AggregateNodes<'a>,
+        plan: GroupingPlan<'a>,
     },
 }
 
@@ -129,6 +135,7 @@ pub(super) fn admit_grouping<'a>(
     statement: &'a Select<'a>,
     columns: &CatalogScopeCols<'_, 'a, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
+    join_hash_order: bool,
     arena: &'a Arena,
 ) -> Result<Option<Grouping<'a>>, SqlError> {
     let (scope, storage, txid) = (columns.scope, columns.storage, columns.txid);
@@ -212,11 +219,10 @@ pub(super) fn admit_grouping<'a>(
     if super::check_key_types(statement, scope, arena, storage, txid).is_err() {
         return Ok(None);
     }
-    // The groups come in key order here; a grouping PostgreSQL hashes
-    // returns them in its table's order, which the general executor follows.
-    if !crate::sql::query::group::groups_in_key_order(
+    let needs_hash_order = !crate::sql::query::group::groups_in_key_order(
         storage, scope, txid, statement, source, arena,
-    )? {
+    )?;
+    if needs_hash_order && (!join_hash_order || source.1 || !statement.order_by.is_empty()) {
         return Ok(None);
     }
     let aggregates = aggregates.as_slice();
@@ -330,8 +336,78 @@ pub(super) fn admit_grouping<'a>(
     }
     Ok(Some(Grouping::Grouped {
         statement,
-        aggregates,
+        plan: GroupingPlan {
+            aggregates,
+            needs_hash_order,
+        },
     }))
+}
+
+/// A retained grouping consumes joined rows in the chosen join's order,
+/// which can differ from the ordering below a GroupAggregate.
+pub(super) fn independent_of_input_order<'a>(
+    plan: GroupingPlan<'a>,
+    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
+    arena: &'a Arena,
+) -> bool {
+    let mark = arena.mark();
+    let admitted = plan.aggregates.iter().all(|&(_, call)| {
+        let mut state = AggState::default();
+        state
+            .init(call, columns.storage, columns.txid, columns, arena)
+            .is_ok()
+            && match state.fixed_state(call, columns) {
+                Some(FixedState::Count) => true,
+                Some(FixedState::Integer | FixedState::Bool) => !plan.needs_hash_order,
+                _ => false,
+            }
+    });
+    // SAFETY: no transition state or probe allocation survives the check.
+    unsafe { arena.rewind_to(mark) };
+    admitted
+}
+
+/// The hash grouping order of the chosen join. The fixed transitions it
+/// admits allocate no per-input state in PostgreSQL's hash table.
+pub(super) fn modeled_hash_order<'a, 'model>(
+    statement: &'a Select<'a>,
+    model: &super::index_paths::join_query::ModeledJoin<'model>,
+    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
+) -> Result<Option<HashOrder<'model>>, SqlError> {
+    let Some(group) = model.group.filter(|group| group.hashed && !group.distinct) else {
+        return Ok(None);
+    };
+    let Some(sizing) = group.hash_agg else {
+        return Ok(None);
+    };
+    // Limit this path to fixed-width keys with a ported, SQL-equality hash.
+    for &(position, _) in group.keys {
+        let (oid, _) = crate::sql::exec::infer_type_res(statement.group_by[position], columns)?;
+        if !matches!(
+            ColType::from_oid(oid),
+            Some(ColType::Int2 | ColType::Int4 | ColType::Int8 | ColType::Bool)
+        ) {
+            return Ok(None);
+        }
+    }
+    if group.keys.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(HashOrder {
+        keys: group.keys,
+        sizing,
+    }))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HashOrder<'a> {
+    keys: &'a [(usize, u8)],
+    sizing: super::postgres_memory::HashAggSizing,
+}
+
+struct HashInput<'a> {
+    order: HashOrder<'a>,
+    arrival: MutableSlice<u32>,
 }
 
 /// The source columns a grouped reader reads: its output list, filter,
@@ -391,6 +467,13 @@ struct TreeNode {
     left: u32,
     right: u32,
     height: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PendingTransitions {
+    group: u32,
+    next: usize,
+    offset: usize,
 }
 
 const NO_NODE: u32 = u32::MAX;
@@ -507,6 +590,8 @@ pub(super) struct GroupState<'a> {
     group_bytes: MutableSlice<u8>,
     phase: Phase,
     current: Option<usize>,
+    pending: Option<PendingTransitions>,
+    hash_input: Option<HashInput<'a>>,
 }
 
 fn push_record(
@@ -709,7 +794,23 @@ impl<'a> GroupState<'a> {
             group_bytes: pool.lease(0).map_err(group_full)?,
             phase: Phase::Filling,
             current: None,
+            pending: None,
+            hash_input: None,
         })
+    }
+
+    pub(super) fn with_hash_order(
+        mut self,
+        storage: &Storage,
+        order: Option<HashOrder<'a>>,
+    ) -> Result<Self, SqlError> {
+        if let Some(order) = order {
+            self.hash_input = Some(HashInput {
+                order,
+                arrival: storage.plan_build().lease(0).map_err(group_full)?,
+            });
+        }
+        Ok(self)
     }
 
     pub(super) fn filling(&self) -> bool {
@@ -744,15 +845,26 @@ impl<'a> GroupState<'a> {
             let record = self.encode_input(scope, storage, row, work, params, hooks)?;
             return push_record(&mut self.inputs, &mut self.input_bytes, record);
         };
-        let mut keys = crate::mem::arena::ArenaList::new(work);
-        self.push_keys(&mut keys, storage, row, work, params, hooks)?;
-        let key = encode_values(keys.as_slice(), work)?;
-        let group = self.find_or_insert(storage, txid, key)?;
-        let mut offset = group * stride;
-        for ((template, &layout), (_, node)) in
-            self.templates.iter().zip(layouts).zip(self.aggregates)
-        {
-            let saved = &mut self.states.as_mut_slice()[offset..offset + state_bytes(layout)];
+        let mut pending = if let Some(pending) = self.pending {
+            pending
+        } else {
+            let mut keys = crate::mem::arena::ArenaList::new(work);
+            self.push_keys(&mut keys, storage, row, work, params, hooks)?;
+            let key = encode_values(keys.as_slice(), work)?;
+            let group = self.find_or_insert(storage, txid, key)?;
+            PendingTransitions {
+                group: group as u32,
+                next: 0,
+                offset: group * stride,
+            }
+        };
+        self.pending = Some(pending);
+        while pending.next < layouts.len() {
+            let layout = layouts[pending.next];
+            let template = &self.templates[pending.next];
+            let (_, node) = self.aggregates[pending.next];
+            let end = pending.offset + state_bytes(layout);
+            let saved = &mut self.states.as_mut_slice()[pending.offset..end];
             let (state, slot) = saved.split_at_mut(layout.bytes());
             let held = if layout == FixedState::Reference {
                 load_value(self.values.as_slice(), slot, work)?
@@ -764,8 +876,18 @@ impl<'a> GroupState<'a> {
             if layout == FixedState::Reference && value != held {
                 store_value(&mut self.values, slot, value, work)?;
             }
-            offset += state_bytes(layout);
+            // The reader keeps this input row when a later transition waits.
+            pending = PendingTransitions {
+                next: pending.next + 1,
+                offset: end,
+                ..pending
+            };
+            self.pending = Some(pending);
         }
+        if let Some(hash) = self.hash_input.as_mut() {
+            hash.arrival.push(pending.group).map_err(group_full)?;
+        }
+        self.pending = None;
         Ok(())
     }
 
@@ -913,6 +1035,7 @@ impl<'a> GroupState<'a> {
         txid: u32,
         work: &Arena,
     ) -> Result<(), SqlError> {
+        debug_assert!(self.pending.is_none(), "an input row still has transitions");
         if let Method::States { .. } = self.method {
             // A query without GROUP BY has one group, even over no rows.
             if self.keys.is_empty() && self.tree.is_empty() {
@@ -924,6 +1047,11 @@ impl<'a> GroupState<'a> {
                 created?;
             }
             reserve(&mut self.order, self.tree.len())?;
+            if self.hash_input.is_some() {
+                self.finish_hash_order(storage, txid, work)?;
+                self.phase = Phase::Folding { next: 0 };
+                return Ok(());
+            }
             let tree = self.tree.as_slice();
             let mut stack = [NO_NODE; MAX_TREE_DEPTH];
             let mut depth = 0;
@@ -953,6 +1081,54 @@ impl<'a> GroupState<'a> {
             )
         })?;
         self.phase = Phase::Folding { next: 0 };
+        Ok(())
+    }
+
+    fn finish_hash_order(
+        &mut self,
+        storage: &Storage,
+        txid: u32,
+        work: &Arena,
+    ) -> Result<(), SqlError> {
+        let hash = self.hash_input.as_ref().expect("hash grouping order");
+        self.order.truncate(0);
+        for _ in 0..self.tree.len() {
+            self.order.push_reserved(0).map_err(group_full)?;
+        }
+        let mark = work.mark();
+        let result = (|| {
+            let keys = work
+                .alloc_slice_with(self.tree.len(), |index| {
+                    record(&self.inputs, self.input_bytes.as_slice(), index)
+                })
+                .map_err(|_| arena_full())?;
+            let positions = work
+                .alloc_slice_with(hash.order.keys.len(), |index| hash.order.keys[index].0)
+                .map_err(|_| arena_full())?;
+            if crate::sql::query::group::hashed_order(
+                storage,
+                txid,
+                work,
+                hash.arrival.as_slice(),
+                keys,
+                positions,
+                hash.order.sizing,
+                None,
+                self.order.as_mut_slice(),
+            )?
+            .is_none()
+            {
+                return Err(sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "the hash order of this grouping key type is not supported"
+                ));
+            }
+            Ok(())
+        })();
+        // SAFETY: the table wrote only group indices to the retained lease.
+        unsafe { work.rewind_to(mark) };
+        result?;
+        self.hash_input = None;
         Ok(())
     }
 

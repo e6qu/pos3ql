@@ -3049,6 +3049,20 @@ fn sublink_join<'a>(
         } => (*select, JoinKind::Semi, Some((*operand, *operator))),
         _ => return Ok(None),
     };
+    if operand.is_some() {
+        let columns = CatalogScopeCols {
+            scope: outer_scope,
+            outer: None,
+            storage,
+            txid,
+            arena,
+        };
+        // Keep an invalid comparison at its written position so analysis
+        // reports it even if the outer relation produces no rows.
+        if crate::sql::exec::infer_type_res(conjunct, &columns).is_err() {
+            return Ok(None);
+        }
+    }
     // `convert_EXISTS_sublink_to_join` keeps a query with `WITH` queries as
     // a subplan; `convert_ANY_sublink_to_join` pulls it up.
     let subquery = match operand {

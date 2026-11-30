@@ -78,13 +78,18 @@ fn message(kind: u8, payload: &[u8]) -> Vec<u8> {
     message
 }
 
-/// Parse, Bind, three Executes of `page` rows, an unlimited Execute and Sync.
-fn paged_request(sql: &str, page: i32) -> Vec<u8> {
+fn parse_and_bind(sql: &str) -> Vec<u8> {
     let mut parse = b"\0".to_vec();
     parse.extend_from_slice(sql.as_bytes());
     parse.extend_from_slice(b"\0\0\0");
     let mut request = message(b'P', &parse);
     request.extend_from_slice(&message(b'B', b"\0\0\0\0\0\0\0\0"));
+    request
+}
+
+/// Parse, Bind, three Executes of `page` rows, an unlimited Execute and Sync.
+fn paged_request(sql: &str, page: i32) -> Vec<u8> {
+    let mut request = parse_and_bind(sql);
     let mut execute = b"\0".to_vec();
     execute.extend_from_slice(&page.to_be_bytes());
     for _ in 0..3 {
@@ -134,9 +139,16 @@ enum ColdRequest {
     /// A simple Query of an `EXISTS` subquery pulled up into a hash semi
     /// join of the cold table with itself.
     SemiJoinQuery,
+    PagedSemiJoin,
     /// A simple Query of a `NOT EXISTS` subquery pulled up into a hash anti
     /// join whose condition no hashed row meets.
     AntiJoinQuery,
+    PagedAntiJoin,
+    OrderedSemiJoin,
+    PagedTopN,
+    PagedLateral,
+    GroupedJoin,
+    HashedJoin,
     /// A join with a bounded derived table, which the general executor
     /// materializes in an external run written to object storage. With no
     /// block cache, each restart after a cold read loses the blocks the last
@@ -167,6 +179,36 @@ fn result_streams_yield_on_cold_reads_after_delivered_rows() {
 #[test]
 fn paged_portals_yield_on_cold_reads_between_and_within_pages() {
     cold_result_stream("result-stream-cold-paged", ColdRequest::Paged);
+}
+
+#[test]
+fn paged_semi_and_anti_joins_stream_cold_tables() {
+    cold_result_stream("result-stream-cold-paged-semi", ColdRequest::PagedSemiJoin);
+    cold_result_stream("result-stream-cold-paged-anti", ColdRequest::PagedAntiJoin);
+}
+
+#[test]
+fn paged_orders_and_groups_resume_a_modeled_join_on_cold_reads() {
+    cold_result_stream(
+        "result-stream-cold-ordered-semi",
+        ColdRequest::OrderedSemiJoin,
+    );
+    cold_result_stream("result-stream-cold-grouped-join", ColdRequest::GroupedJoin);
+}
+
+#[test]
+fn paged_lateral_resumes_on_cold_reads() {
+    cold_result_stream("result-stream-cold-lateral", ColdRequest::PagedLateral);
+}
+
+#[test]
+fn paged_bounded_sort_resumes_on_cold_reads() {
+    cold_result_stream("result-stream-cold-top-n", ColdRequest::PagedTopN);
+}
+
+#[test]
+fn paged_hash_grouping_over_a_join_keeps_the_planned_group_order() {
+    cold_result_stream("result-stream-cold-hash-group", ColdRequest::HashedJoin);
 }
 
 #[test]
@@ -296,6 +338,8 @@ fn uncorrelated_subqueries_run_once_before_the_stream() {
 }
 
 fn cold_result_stream(name: &str, request: ColdRequest) {
+    const HASHED_JOIN: &str = "SELECT a.id, count(*) FROM cold_orders a \
+                               JOIN cold_orders b ON a.id = b.id GROUP BY a.id";
     let paged = matches!(
         request,
         ColdRequest::Paged
@@ -304,6 +348,13 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::Union
             | ColdRequest::Join
             | ColdRequest::RightJoin
+            | ColdRequest::PagedSemiJoin
+            | ColdRequest::PagedAntiJoin
+            | ColdRequest::OrderedSemiJoin
+            | ColdRequest::PagedTopN
+            | ColdRequest::PagedLateral
+            | ColdRequest::GroupedJoin
+            | ColdRequest::HashedJoin
             | ColdRequest::Subquery
     );
     let mut config = test_config(name);
@@ -353,9 +404,28 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         insert.push_str("')");
     }
     session.success(&mut engine, &insert, false);
-    if request == ColdRequest::NestLoopQuery {
+    if matches!(
+        request,
+        ColdRequest::NestLoopQuery
+            | ColdRequest::OrderedSemiJoin
+            | ColdRequest::GroupedJoin
+            | ColdRequest::HashedJoin
+            | ColdRequest::PagedLateral
+            | ColdRequest::PagedTopN
+    ) {
         session.success(&mut engine, "ANALYZE cold_orders", false);
     }
+    let group_order = if request == ColdRequest::HashedJoin {
+        let plan = session.success(&mut engine, &format!("EXPLAIN {HASHED_JOIN}"), false);
+        assert!(
+            data_rows(&plan)
+                .iter()
+                .any(|line| line.starts_with("HashAggregate"))
+        );
+        data_rows(&session.success(&mut engine, HASHED_JOIN, false))
+    } else {
+        Vec::new()
+    };
     assert!(engine.checkpoint().unwrap());
     drop((session, engine));
     std::fs::remove_dir_all(&config.data_dir).unwrap();
@@ -405,14 +475,54 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             ColdRequest::FullJoinQuery => query(
                 "SELECT a.id, a.code FROM cold_orders a FULL JOIN cold_orders b ON a.id = b.id",
             ),
-            ColdRequest::SemiJoinQuery => query(
-                "SELECT a.id, a.code FROM cold_orders a \
-                 WHERE EXISTS (SELECT 1 FROM cold_orders b WHERE b.id = a.id)",
+            ColdRequest::SemiJoinQuery | ColdRequest::PagedSemiJoin => {
+                let sql = "SELECT a.id, a.code FROM cold_orders a \
+                           WHERE EXISTS (SELECT 1 FROM cold_orders b WHERE b.id = a.id)";
+                if paged {
+                    paged_request(sql, 50)
+                } else {
+                    query(sql)
+                }
+            }
+            ColdRequest::AntiJoinQuery | ColdRequest::PagedAntiJoin => {
+                let sql = "SELECT a.id, a.code FROM cold_orders a WHERE NOT EXISTS \
+                           (SELECT 1 FROM cold_orders b WHERE b.id = a.id AND b.code <> a.code)";
+                if paged {
+                    paged_request(sql, 50)
+                } else {
+                    query(sql)
+                }
+            }
+            ColdRequest::OrderedSemiJoin | ColdRequest::PagedTopN => {
+                let mut wire = Vec::new();
+                let work_mem = if request == ColdRequest::PagedTopN {
+                    "SET work_mem = '256kB'"
+                } else {
+                    "SET work_mem = '64kB'"
+                };
+                for setting in [work_mem, "SET enable_mergejoin = off"] {
+                    wire.extend(parse_and_bind(setting));
+                    wire.extend_from_slice(&message(b'E', b"\0\0\0\0\0"));
+                }
+                let mut sql = String::from("SELECT a.id, a.code FROM cold_orders a \
+                    WHERE EXISTS (SELECT 1 FROM cold_orders b WHERE b.id = a.id) ORDER BY a.id DESC");
+                if request == ColdRequest::PagedTopN {
+                    sql.push_str(" LIMIT 180 OFFSET 4");
+                }
+                wire.extend(paged_request(&sql, 50));
+                wire
+            }
+            ColdRequest::PagedLateral => paged_request(
+                "SELECT s.id, s.code FROM cold_orders a CROSS JOIN LATERAL \
+                 (SELECT b.id, b.code FROM cold_orders b WHERE b.id >= a.id LIMIT 320) s \
+                 WHERE a.id = 1", 50,
             ),
-            ColdRequest::AntiJoinQuery => query(
-                "SELECT a.id, a.code FROM cold_orders a WHERE NOT EXISTS \
-                 (SELECT 1 FROM cold_orders b WHERE b.id = a.id AND b.code <> a.code)",
+            ColdRequest::GroupedJoin => paged_request(
+                "SELECT a.id, a.code, count(*), sum(length(b.code)) FROM cold_orders a JOIN cold_orders b ON a.id = b.id \
+                 GROUP BY a.id, a.code ORDER BY a.id, a.code",
+                50,
             ),
+            ColdRequest::HashedJoin => paged_request(HASHED_JOIN, 50),
             ColdRequest::SpooledJoin => query(
                 "SELECT a.id, a.code FROM cold_orders a \
                  JOIN (SELECT id FROM cold_orders OFFSET 0) b ON a.id = b.id",
@@ -489,16 +599,21 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             Instant::now() < deadline,
             "cold result stream did not finish"
         );
-        // A grouping reads its whole input before its first row: its waits
-        // come before any row.
-        let grouped = matches!(
+        // The sort or grouping can wait while building its first output.
+        let building_output = matches!(
             request,
-            ColdRequest::Grouped | ColdRequest::Distinct | ColdRequest::GroupedQuery
+            ColdRequest::Grouped
+                | ColdRequest::Distinct
+                | ColdRequest::GroupedQuery
+                | ColdRequest::OrderedSemiJoin
+                | ColdRequest::PagedTopN
+                | ColdRequest::GroupedJoin
+                | ColdRequest::HashedJoin
         );
         if conn.parked_wait() == Some(StatementWait::ObjectIo)
             && conn.result_stream_active()
-            && (grouped || !paged || delivered > 50)
-            && (grouped || delivered > 0)
+            && (building_output || !paged || delivered > 50)
+            && (building_output || delivered > 0)
             && !yielded_after_rows
         {
             yielded_after_rows = true;
@@ -542,8 +657,9 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     assert_eq!(
         &kinds[kinds.len() - 2..],
         b"CZ",
-        "{:?}",
-        String::from_utf8_lossy(response[kinds.len() - 2].1)
+        "{name}: {:?}; {:?}",
+        String::from_utf8_lossy(response[kinds.len() - 2].1),
+        engine.result_stream_metrics(),
     );
     match request {
         ColdRequest::Grouped | ColdRequest::Distinct => {
@@ -559,10 +675,20 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::Union
         | ColdRequest::Join
         | ColdRequest::RightJoin
+        | ColdRequest::PagedSemiJoin
+        | ColdRequest::PagedAntiJoin
+        | ColdRequest::OrderedSemiJoin
+        | ColdRequest::PagedLateral
+        | ColdRequest::GroupedJoin
+        | ColdRequest::HashedJoin
         | ColdRequest::Subquery => {
             // Each full page suspends; the unlimited Execute returns the rest.
             assert_eq!(kinds.iter().filter(|kind| **kind == b's').count(), 3);
             assert_eq!(response[kinds.len() - 2].1, b"SELECT 170\0");
+        }
+        ColdRequest::PagedTopN => {
+            assert_eq!(kinds.iter().filter(|kind| **kind == b's').count(), 3);
+            assert_eq!(response[kinds.len() - 2].1, b"SELECT 30\0");
         }
         ColdRequest::Select
         | ColdRequest::Derived
@@ -610,14 +736,36 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         .collect();
     assert_eq!(
         rows.len(),
-        if request == ColdRequest::Copy { 0 } else { 320 }
+        match request {
+            ColdRequest::Copy => 0,
+            ColdRequest::PagedTopN => 180,
+            _ => 320,
+        }
     );
     for (index, row) in rows.iter().enumerate() {
         let values = fields(row.1);
+        if request == ColdRequest::HashedJoin {
+            let (id, count) = group_order[index]
+                .split_once('|')
+                .expect("reference group row");
+            assert_eq!(values, [id.as_bytes(), count.as_bytes()]);
+            continue;
+        }
+        let index = match request {
+            ColdRequest::OrderedSemiJoin => expected.len() - 1 - index,
+            ColdRequest::PagedTopN => expected.len() - 5 - index,
+            _ => index,
+        };
         assert_eq!(values[0], (index + 1).to_string().as_bytes());
         assert_eq!(checksum(values[1]), expected[index]);
-        if matches!(request, ColdRequest::Grouped | ColdRequest::GroupedQuery) {
+        if matches!(
+            request,
+            ColdRequest::Grouped | ColdRequest::GroupedQuery | ColdRequest::GroupedJoin
+        ) {
             assert_eq!(values[2], b"1");
+        }
+        if request == ColdRequest::GroupedJoin {
+            assert_eq!(values[3], b"1024");
         }
     }
     let metrics = engine.result_stream_metrics();

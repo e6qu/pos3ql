@@ -542,17 +542,14 @@ impl<'a> Step<'_, '_, 'a> {
             if !outer.arranged {
                 let (members, flags, count) = cx.sort_members(&join.outer_sort, outer_relids);
                 let keys = (&members[..count], &flags[..count]);
-                let mut space = None;
-                outer.arrange(cx, keys.0, join.outer, |rows, sizes| {
-                    cx.sort_order(join.outer, rows, sizes, keys)
-                        .map(|(order, sorted)| {
-                            space = Some(sorted);
-                            order
-                        })
-                })?;
-                if let Some(space) = space {
-                    self.nodes[id as usize].sides[0].sorted(space);
-                }
+                let space = outer.arrange(
+                    cx,
+                    self.workspace,
+                    keys.0,
+                    join.outer,
+                    |work, rows, sizes| cx.sort_order(work, join.outer, rows, sizes, keys),
+                )?;
+                self.nodes[id as usize].sides[0].sorted(space);
             }
             if record.outer_next < outer.len() {
                 Step::release(cx.arena, self.keep, &mut record.outer_mark);
@@ -609,19 +606,14 @@ impl<'a> Step<'_, '_, 'a> {
             } else {
                 let (members, flags, count) = cx.sort_members(&join.inner_sort, inner_relids);
                 let keys = (&members[..count], &flags[..count]);
-                let mut space = None;
-                record
-                    .inner
-                    .arrange(cx, keys.0, join.inner, |rows, sizes| {
-                        cx.sort_order(join.inner, rows, sizes, keys)
-                            .map(|(order, sorted)| {
-                                space = Some(sorted);
-                                order
-                            })
-                    })?;
-                if let Some(space) = space {
-                    self.nodes[id as usize].sides[1].sorted(space);
-                }
+                let space = record.inner.arrange(
+                    cx,
+                    self.workspace,
+                    keys.0,
+                    join.inner,
+                    |work, rows, sizes| cx.sort_order(work, join.inner, rows, sizes, keys),
+                )?;
+                self.nodes[id as usize].sides[1].sorted(space);
             }
         }
         if join.materialize_inner && instrument::active() && record.counts.material.is_none() {

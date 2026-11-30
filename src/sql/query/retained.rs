@@ -1445,18 +1445,16 @@ fn reader_grouping<'a>(
     columns: &CatalogScopeCols<'_, 'a, '_, '_>,
     catalog: &dyn super::super::eval::CatalogAccess,
     groups_itself: bool,
+    join_hash_order: bool,
     arena: &'a Arena,
-) -> Result<Option<(&'a Select<'a>, Option<grouping::AggregateNodes<'a>>)>, SqlError> {
+) -> Result<Option<(&'a Select<'a>, Option<grouping::GroupingPlan<'a>>)>, SqlError> {
     if !groups_itself {
         return Ok(Some((statement, None)));
     }
     Ok(
-        match grouping::admit_grouping(statement, columns, catalog, arena)? {
+        match grouping::admit_grouping(statement, columns, catalog, join_hash_order, arena)? {
             None => None,
-            Some(grouping::Grouping::Grouped {
-                statement,
-                aggregates,
-            }) => Some((statement, Some(aggregates))),
+            Some(grouping::Grouping::Grouped { statement, plan }) => Some((statement, Some(plan))),
             Some(grouping::Grouping::Plain) => {
                 // Calls passed before scope resolution only as possible
                 // aggregates.
@@ -1506,7 +1504,7 @@ fn retained_join_scope<'a>(
         QueryScope<'a>,
         JoinReader<'a>,
         &'a Select<'a>,
-        Option<grouping::AggregateNodes<'a>>,
+        Option<grouping::GroupingPlan<'a>>,
     )>,
     SqlError,
 > {
@@ -1528,7 +1526,9 @@ fn retained_join_scope<'a>(
         } else {
             &from.joins[table - 1].table
         };
-        if join::item_shape(tref, storage, txid, arena).is_none() {
+        if !(tref.lateral && tref.subquery.is_some())
+            && join::item_shape(tref, storage, txid, arena).is_none()
+        {
             return Ok(None);
         }
     }
@@ -1541,14 +1541,14 @@ fn retained_join_scope<'a>(
         arena,
     };
     let Some((statement, aggregates)) =
-        reader_grouping(statement, &columns, &catalog, groups_itself, arena)?
+        reader_grouping(statement, &columns, &catalog, groups_itself, true, arena)?
     else {
         return Ok(None);
     };
     if !scope_expressions_retained(statement, &columns, &catalog, aggregates.is_some())?
         || aggregates.is_none()
             && sort::sorts(statement)
-            && !sort::sort_admitted(statement, &columns, &catalog)?
+            && !sort::sort_admitted(statement, &columns, &catalog, true)?
     {
         return Ok(None);
     }
@@ -1577,13 +1577,18 @@ fn retained_join_scope<'a>(
                 Ok(Some(
                     super::join_exec::pulls(&model)
                         && model.scope(&planned_scope).n <= MAX_RETAINED_SOURCES
-                        && pulled_join_admitted(
-                            statement,
-                            aggregates.is_some(),
-                            storage,
-                            txid,
-                            planning,
-                        )?,
+                        && match aggregates {
+                            Some(group) => {
+                                grouping::independent_of_input_order(group, &columns, arena)
+                                    && (!group.needs_hash_order
+                                        || grouping::modeled_hash_order(
+                                            statement, &model, &columns,
+                                        )?
+                                        .is_some())
+                            }
+                            None => modeled_sort_admitted(&model),
+                        }
+                        && pulled_join_admitted(statement, storage, txid, planning)?,
                 ))
             });
     // SAFETY: the answer holds no planning data, and nothing allocated
@@ -1591,6 +1596,11 @@ fn retained_join_scope<'a>(
     unsafe { planning.rewind_to(mark) };
     if let Some(pulled) = modeled? {
         return Ok(pulled.then_some((scope, JoinReader::Modeled, statement, aggregates)));
+    }
+    if aggregates.is_some_and(|group| group.needs_hash_order)
+        || aggregates.is_none() && sort::sorts(statement) && storage.spill_attached()
+    {
+        return Ok(None);
     }
     let Some(shape) = join::join_shape(storage, txid, from, statement.where_clause, &scope, arena)?
     else {
@@ -1623,20 +1633,23 @@ fn retained_join_scope<'a>(
     )))
 }
 
-/// Whether a modeled join's reader runs `statement` around its pull nodes:
-/// the plan evaluates the whole `WHERE` clause, so it may not call a
-/// routine that hands off or read a subquery; the rows leave the join in
-/// its order, unsorted and ungrouped.
+/// A presorted prefix names the retained sort keys that mark each batch.
+fn modeled_sort_admitted(model: &super::index_paths::join_query::ModeledJoin<'_>) -> bool {
+    model
+        .plan
+        .upper
+        .sort
+        .is_none_or(|(_, _, presorted)| usize::from(presorted) <= model.sort_items.len())
+}
+
+/// The modeled join evaluates the entire WHERE clause. Any remaining
+/// sublink or routine handoff needs a different execution path.
 fn pulled_join_admitted<'a>(
     statement: &'a Select<'a>,
-    grouped: bool,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
 ) -> Result<bool, SqlError> {
-    if grouped || sort::sorts(statement) {
-        return Ok(false);
-    }
     if !statement_sublinks(statement, storage, txid, arena)?.is_some_and(|links| links.is_empty()) {
         return Ok(false);
     }
@@ -2351,6 +2364,7 @@ impl<'a> RetainedSelect<'a> {
             &crate::sql::eval::NO_HOOKS,
             None,
         )?;
+        self.plan.set_sort_bound(offset, count);
         *self.plan.bounds_mut() = RowBounds::Active {
             skip: 0,
             remaining: u64::MAX,
@@ -2900,7 +2914,7 @@ impl<'a> RetainedSelect<'a> {
             arena,
         };
         let Some((statement, aggregates)) =
-            reader_grouping(statement, &columns, &catalog, true, arena)?
+            reader_grouping(statement, &columns, &catalog, true, false, arena)?
         else {
             return Ok(None);
         };
@@ -2918,7 +2932,8 @@ impl<'a> RetainedSelect<'a> {
                     return Ok(None);
                 }
             }
-            if sort::sorts(statement) && !sort::sort_admitted(statement, &columns, &catalog)? {
+            if sort::sorts(statement) && !sort::sort_admitted(statement, &columns, &catalog, false)?
+            {
                 return Ok(None);
             }
         }
@@ -3174,6 +3189,25 @@ impl<'a> RetainedSelect<'a> {
         reader_use: RetainedUse,
         statement_use: StatementUse,
     ) -> Result<Option<Self>, SqlError> {
+        // Open a pulled-up subquery on the same join nodes as the general
+        // executor, before checking for subqueries that still need a reader.
+        let statement = if statement
+            .where_clause
+            .is_some_and(|condition| condition.contains_subquery())
+        {
+            let pulled = super::pullup::pull_up_subqueries(statement, storage, txid, arena, None)?;
+            if pulled
+                .from
+                .as_ref()
+                .is_some_and(|from| from.joins.iter().any(|join| join.kind.is_semi_or_anti()))
+            {
+                pulled
+            } else {
+                statement
+            }
+        } else {
+            statement
+        };
         // A stream or statement returns its rows once, in order: it sorts
         // them itself. A declared cursor keeps its own ordered path.
         let self_sorts = sort::sorts(statement)
@@ -3202,24 +3236,6 @@ impl<'a> RetainedSelect<'a> {
                 || mode == RetainedMode::Cursor && reader_use == RetainedUse::Stream)
         {
             return Ok(None);
-        }
-        // Subqueries the planner pulls up into a join PostgreSQL's join
-        // search plans run in the general executor, which follows that plan.
-        if statement
-            .where_clause
-            .is_some_and(|condition| condition.contains_subquery())
-        {
-            let pulled = super::pullup::pull_up_subqueries(statement, storage, txid, arena, None)?;
-            if let Some(from) = pulled.from.as_ref()
-                && from.joins.iter().any(|join| join.kind.is_semi_or_anti())
-            {
-                let scope = QueryScope::resolve_schema(storage, from, txid, arena, None)?;
-                if super::index_paths::join_query::models_join(
-                    storage, txid, pulled, &scope, params, planning,
-                )? {
-                    return Ok(None);
-                }
-            }
         }
         if let Some(from) = statement.from.as_ref()
             && !from.joins.is_empty()
@@ -3366,7 +3382,7 @@ impl<'a> RetainedSelect<'a> {
             arena,
         };
         let Some((statement, aggregates)) =
-            reader_grouping(statement, &columns, &catalog, groups_itself, arena)?
+            reader_grouping(statement, &columns, &catalog, groups_itself, false, arena)?
         else {
             return Ok(None);
         };
@@ -3447,7 +3463,7 @@ impl<'a> RetainedSelect<'a> {
         };
         if self_sorts
             && aggregates.is_none()
-            && !sort::sort_admitted(statement, &columns, &catalog)?
+            && !sort::sort_admitted(statement, &columns, &catalog, false)?
         {
             return Ok(None);
         }
@@ -3752,7 +3768,13 @@ impl<'a> RetainedSelect<'a> {
         };
         let grouping = match (aggregates, from) {
             (Some(aggregates), Some(from)) => Some(grouping::GroupState::new(
-                storage, txid, statement, from, aggregates, &scope, arena,
+                storage,
+                txid,
+                statement,
+                from,
+                aggregates.aggregates,
+                &scope,
+                arena,
             )?),
             _ => None,
         };
@@ -4047,7 +4069,7 @@ impl<'a> RetainedSelect<'a> {
             }
             Ok::<_, SqlError>(())
         };
-        let leaf = match reader {
+        let (leaf, sort_prefix, hash_order) = match reader {
             JoinReader::Levels(shape) => {
                 for (table, item) in shape.items.iter().enumerate().take(scope.n) {
                     if matches!(item, Some(join::ItemShape::Table)) {
@@ -4057,9 +4079,13 @@ impl<'a> RetainedSelect<'a> {
                 if !eliminated {
                     scan::validate_materialized_view_reads(storage, &scope, None, arena, txid)?;
                 }
-                PlanNode::Join(join::open_levels(
-                    storage, txid, from, &scope, &shape, demand, &columns, eliminated, arena,
-                )?)
+                (
+                    PlanNode::Join(join::open_levels(
+                        storage, txid, from, &scope, &shape, demand, &columns, eliminated, arena,
+                    )?),
+                    Some(&[][..]),
+                    None,
+                )
             }
             JoinReader::Modeled => {
                 // Planned for the folded statement and its parameters, as
@@ -4071,28 +4097,57 @@ impl<'a> RetainedSelect<'a> {
                 else {
                     return Ok(None);
                 };
-                if !super::join_exec::pulls(&model) {
+                if !super::join_exec::pulls(&model)
+                    || aggregates.is_none() && !modeled_sort_admitted(&model)
+                {
                     return Ok(None);
                 }
+                let sort_prefix = model
+                    .plan
+                    .upper
+                    .sort
+                    .map(|(_, _, presorted)| &model.sort_items[..usize::from(presorted)]);
+                let hash_order = if aggregates.is_some_and(|group| group.needs_hash_order) {
+                    let Some(hash) = grouping::modeled_hash_order(statement, &model, &columns)?
+                    else {
+                        return Ok(None);
+                    };
+                    Some(hash)
+                } else {
+                    None
+                };
                 let modeled = super::join_exec::ModeledPull::new(
                     storage, txid, model, &scope, params, arena,
                 )?;
                 for table in modeled.tables(&scope) {
                     lock(table)?;
                 }
-                PlanNode::Modeled(modeled)
+                (PlanNode::Modeled(modeled), sort_prefix, hash_order)
             }
         };
-        let sort = if self_sorts && aggregates.is_none() {
-            Some(sort::SortState::new(
-                storage, txid, statement, items, &scope, &columns, arena,
-            )?)
+        let sort = if let Some(prefix) = sort_prefix
+            && self_sorts
+            && aggregates.is_none()
+        {
+            Some(
+                sort::SortState::new(storage, txid, statement, items, &scope, &columns, arena)?
+                    .with_presorted(prefix),
+            )
         } else {
             None
         };
         let grouping = aggregates
             .map(|aggregates| {
-                grouping::GroupState::new(storage, txid, statement, from, aggregates, &scope, arena)
+                grouping::GroupState::new(
+                    storage,
+                    txid,
+                    statement,
+                    from,
+                    aggregates.aggregates,
+                    &scope,
+                    arena,
+                )?
+                .with_hash_order(storage, hash_order)
             })
             .transpose()?;
         crate::sql::exec::DescriptionTarget::Wire.finish(
@@ -4502,22 +4557,22 @@ impl<'a> RetainedSelect<'a> {
     {
         self.start_generator(storage, txid, state_arena, params)?;
         if let RowBounds::Unstarted { limit, offset } = self.plan.bounds() {
-            *self.plan.bounds_mut() = RowBounds::Active {
-                skip: super::super::exec::eval_offset_pub(
-                    offset,
-                    work,
-                    params,
-                    &crate::sql::eval::NO_HOOKS,
-                    None,
-                )?,
-                remaining: super::super::exec::eval_limit_pub(
-                    limit,
-                    work,
-                    params,
-                    &crate::sql::eval::NO_HOOKS,
-                    None,
-                )?,
-            };
+            let skip = super::super::exec::eval_offset_pub(
+                offset,
+                work,
+                params,
+                &crate::sql::eval::NO_HOOKS,
+                None,
+            )?;
+            let remaining = super::super::exec::eval_limit_pub(
+                limit,
+                work,
+                params,
+                &crate::sql::eval::NO_HOOKS,
+                None,
+            )?;
+            self.plan.set_sort_bound(skip, remaining);
+            *self.plan.bounds_mut() = RowBounds::Active { skip, remaining };
         }
         self.prepare_statement_row(
             storage,

@@ -1901,6 +1901,7 @@ pub(super) struct SpillGenerationImage {
     schema: [ColType; MAX_COLUMNS],
     n_columns: usize,
     table_slot: usize,
+    pub(super) database: super::DatabaseOid,
     pub(super) created_at: u64,
     pub(super) data_generation: u64,
     pub(super) row_layout: super::row_layout::RowLayout,
@@ -1913,6 +1914,7 @@ impl SpillGenerationImage {
         schema: [ColType::Bool; MAX_COLUMNS],
         n_columns: 0,
         table_slot: 0,
+        database: super::DatabaseOid::POSTGRES,
         created_at: 0,
         data_generation: 0,
         row_layout: super::row_layout::RowLayout::initial(),
@@ -1930,6 +1932,7 @@ impl SpillGenerationImage {
         image.persistence = definition.committed().persistence;
         image.n_columns = definition.committed().schema(&mut image.schema);
         image.table_slot = table_slot;
+        image.database = definition.identity.database;
         image.created_at = definition.identity.created_at;
         image.data_generation = generation;
         image.row_layout = row_layout;
@@ -1942,6 +1945,7 @@ impl SpillGenerationImage {
 struct SpillGenerationMetadata {
     persistence: RelationPersistence,
     table_slot: usize,
+    database: super::DatabaseOid,
     created_at: u64,
     data_generation: u64,
     row_layout: super::row_layout::RowLayout,
@@ -1957,6 +1961,7 @@ impl SpillGenerationImage {
         SpillGenerationMetadata {
             persistence: self.persistence,
             table_slot: self.table_slot,
+            database: self.database,
             created_at: self.created_at,
             data_generation: self.data_generation,
             row_layout: self.row_layout,
@@ -1979,6 +1984,7 @@ impl SpillSourceView<'_> {
         let mut image = SpillGenerationImage::EMPTY;
         image.persistence = self.metadata.persistence;
         image.table_slot = self.metadata.table_slot;
+        image.database = self.metadata.database;
         image.created_at = self.metadata.created_at;
         image.data_generation = self.metadata.data_generation;
         image.row_layout = self.metadata.row_layout;

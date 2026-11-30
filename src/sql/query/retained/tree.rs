@@ -442,14 +442,12 @@ fn start_leaf(
     match state {
         ReaderState::Complete | ReaderState::Eliminated => Ok(false),
         ReaderState::Unstarted => {
-            if scan.is_some_and(|scan| matches!(scan.source, RetainedSource::Physical(_))) {
-                pull.storage.record_relation_scan(
-                    pull.txid,
-                    pull.scope.slots[0],
-                    None,
-                    0,
-                    pull.observed_at,
-                )?;
+            if let Some(scan) = scan
+                && let RetainedSource::Physical(cursor) = &scan.source
+            {
+                cursor
+                    .relation_read()
+                    .record_scan(pull.storage, pull.txid, pull.observed_at)?;
             }
             *state = ReaderState::Reading;
             Ok(true)
@@ -527,12 +525,10 @@ fn advance<'a>(
             }
             let pending = scan.pending.as_mut().expect("captured statement row");
             if !pending.counted {
-                if matches!(pending.row, RetainedRow::Physical(_)) {
-                    pull.storage.record_relation_tuple_read(
-                        pull.txid,
-                        pull.scope.slots[0],
-                        None,
-                    )?;
+                if let RetainedSource::Physical(cursor) = &scan.source {
+                    cursor
+                        .relation_read()
+                        .record_tuple(pull.storage, pull.txid)?;
                 }
                 pending.counted = true;
             }

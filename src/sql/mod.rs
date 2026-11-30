@@ -12343,19 +12343,19 @@ impl Engine {
             Some(lsn) => {
                 self.begin_checkpoint_cleanup(lsn);
                 self.finish_local_cleanup()?;
-                let ckpt = self
-                    .ckpt
-                    .as_mut()
-                    .expect("checkpoint target remains attached");
-                let maintenance = {
-                    let _atomic_reads = ckpt.atomic_block_read_scope();
-                    ckpt.finish_maintenance(&self.storage)
-                };
-                maintenance?;
+                self.finish_checkpoint_maintenance()?;
                 Ok(true)
             }
             None => Ok(false),
         }
+    }
+
+    pub(crate) fn finish_checkpoint_maintenance(&mut self) -> Result<(), SqlError> {
+        let Some(checkpointer) = self.ckpt.as_mut() else {
+            return Ok(());
+        };
+        let _atomic_reads = checkpointer.atomic_block_read_scope();
+        checkpointer.finish_maintenance(&self.storage)
     }
 
     pub(crate) fn create_backup(&mut self, name: &str) -> Result<u64, SqlError> {

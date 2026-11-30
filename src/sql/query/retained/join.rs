@@ -948,14 +948,10 @@ impl<'a> JoinState<'a> {
                     if depth > 0 {
                         level.scan.source.rewind(state_arena)?;
                     }
-                    if matches!(level.scan.source, RetainedSource::Physical(_)) {
-                        storage.record_relation_scan(
-                            txid,
-                            scope.slots[level.table],
-                            None,
-                            0,
-                            observed_at,
-                        )?;
+                    if let RetainedSource::Physical(cursor) = &level.scan.source {
+                        cursor
+                            .relation_read()
+                            .record_scan(storage, txid, observed_at)?;
                     }
                 }
                 let level = &mut self.levels[depth];
@@ -1016,12 +1012,8 @@ impl<'a> JoinState<'a> {
                 };
                 match row {
                     Some(row) => {
-                        if matches!(row, RetainedRow::Physical(_)) {
-                            storage.record_relation_tuple_read(
-                                txid,
-                                scope.slots[level.table],
-                                None,
-                            )?;
+                        if let RetainedSource::Physical(cursor) = &level.scan.source {
+                            cursor.relation_read().record_tuple(storage, txid)?;
                         }
                         level.scan.pending = Some(PendingRow {
                             row,
@@ -1197,7 +1189,11 @@ impl<'a> JoinState<'a> {
             return Ok(());
         }
         if !table.started {
-            storage.record_relation_scan(txid, scope.slots[level.table], None, 0, observed_at)?;
+            if let RetainedSource::Physical(cursor) = &level.scan.source {
+                cursor
+                    .relation_read()
+                    .record_scan(storage, txid, observed_at)?;
+            }
             table.started = true;
         }
         loop {
@@ -1223,7 +1219,9 @@ impl<'a> JoinState<'a> {
                 }
             };
             let inserted = (|| {
-                storage.record_relation_tuple_read(txid, scope.slots[level.table], None)?;
+                if let RetainedSource::Physical(cursor) = &level.scan.source {
+                    cursor.relation_read().record_tuple(storage, txid)?;
+                }
                 let pending = PendingRow {
                     row,
                     mark,

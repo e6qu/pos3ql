@@ -271,13 +271,11 @@ impl Checkpointer {
             FileGcProgress::Walk { mut position } => {
                 // At most one block's metadata per turn. Leaf identities need
                 // no GET: the complete row roster already names their extents.
-                while position < self.roster_scratch.len()
-                    && self.roster_scratch[position].1.is_none()
-                {
+                let end = position.saturating_add(64).min(self.roster_scratch.len());
+                while position < end && self.roster_scratch[position].1.is_none() {
                     position += 1;
                 }
                 if position == self.roster_scratch.len() {
-                    self.roster_scratch.sort_unstable_by_key(|(id, _)| *id);
                     self.block_garbage_loaded = true;
                     self.file_gc = FileGcProgress::List {
                         cursor: ListCursor::START,
@@ -285,6 +283,9 @@ impl Checkpointer {
                     return Ok(false);
                 }
                 self.file_gc = FileGcProgress::Walk { position };
+                if position == end {
+                    return Ok(false);
+                }
                 let (id, kind) = self.roster_scratch[position];
                 self.sst_arena.reset();
                 let scratch = self
@@ -362,7 +363,7 @@ impl Checkpointer {
                 };
             }
             FileGcProgress::List { cursor } => {
-                let keep = &self.roster_scratch;
+                let keep = &self.garbage_seen;
                 let doomed = &mut self.doomed_blocks;
                 let limit = self.file_io.page_keys().min(doomed.capacity());
                 let mut invalid = false;
@@ -374,7 +375,7 @@ impl Checkpointer {
                         invalid = true;
                         return;
                     };
-                    if keep.binary_search_by_key(&id, |(known, _)| *known).is_err() {
+                    if keep.get(&id).is_none() {
                         doomed.push(StackStr::from_str(key));
                     }
                 })?

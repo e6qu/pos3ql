@@ -449,13 +449,11 @@ impl<'a> PathScan<'a> {
                 cursor.open(storage, slot, txid, arena)?;
                 self.sequential = Some(cursor);
             }
-            storage.record_relation_scan(
-                txid,
-                slot,
-                None,
-                0,
-                crate::sql::datetime::now_micros(),
-            )?;
+            self.sequential
+                .as_ref()
+                .expect("opened sequential scan")
+                .relation_read()
+                .record_scan(storage, txid, crate::sql::datetime::now_micros())?;
             return Ok(Rows::Sequential);
         }
         // The candidates the snapshot sees, by row identity: rows an index
@@ -567,7 +565,7 @@ impl<'a> PathScan<'a> {
         arena: &'a Arena,
     ) -> Result<bool, SqlError> {
         let (txid, slot) = (self.txid, self.slot);
-        let (rowid, index, representation) = match self.rows {
+        let (rowid, representation) = match self.rows {
             Rows::Sequential => {
                 let cursor = self
                     .sequential
@@ -576,8 +574,8 @@ impl<'a> PathScan<'a> {
                 let Some(row) = cursor.next(scratch.reborrow(), arena, arena, None)? else {
                     return Ok(false);
                 };
-                let rowid = row.rowid;
-                (rowid, None, row.into_representation(arena)?)
+                cursor.relation_read().record_tuple(storage, txid)?;
+                (row.rowid, row.into_representation(arena)?)
             }
             Rows::Candidates => {
                 let rows = self
@@ -592,18 +590,18 @@ impl<'a> PathScan<'a> {
                 else {
                     return Ok(false);
                 };
+                let statistics = rows
+                    .index
+                    .map(|ticket| storage.recapture_index_statistics(ticket))
+                    .transpose()?;
+                storage.record_relation_tuple_read(txid, slot, statistics.as_ref())?;
                 (
                     row.rowid,
-                    rows.index,
                     crate::storage::SpilledRowRepresentation::Encoded(row.bytes),
                 )
             }
             Rows::None | Rows::Empty => return Ok(false),
         };
-        let statistics = index
-            .map(|ticket| storage.recapture_index_statistics(ticket))
-            .transpose()?;
-        storage.record_relation_tuple_read(txid, slot, statistics.as_ref())?;
         let n_columns = self.schema.len();
         let encoded = match representation {
             crate::storage::SpilledRowRepresentation::Encoded(bytes) => {

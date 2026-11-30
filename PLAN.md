@@ -140,12 +140,17 @@ for several CPU workers.
   older report lists `orders` while `to_regclass('sales')` finds the renamed
   table).
 - [ ] Old rows, indexes and saved files stay until readers and backups finish
-  and are removed in bounded batches.
+  and are removed in bounded batches. Deleting a backup schedules a new
+  saved-file cleanup pass, including when the database has no newer writes.
+  A retained scan, a table replacement, a backup, and cold recovery share
+  an end-to-end regression.
 - [ ] Files of an unfinished checkpoint stay owned until its publication
   resolves; durable manifests never name unfinished uploads; switching output
   producers never cancels another job's files.
 - [ ] Read counters survive savepoint rollback and release; a table reusing a
-  slot never inherits a retired table's counters.
+  slot never inherits a retired table's counters. Physical sequential scans
+  carry the selected table identity from the row and file snapshot through
+  scan accounting.
 - [ ] Corrupt or stale restored state is rejected before writes are accepted;
   a lost commit reply resolves to all changes or none.
 

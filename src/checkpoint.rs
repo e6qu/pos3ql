@@ -2632,12 +2632,6 @@ impl Checkpointer {
     }
 
     #[cfg(test)]
-    pub(crate) fn schedule_file_cleanup_for_test(&mut self, lsn: u64) {
-        self.block_garbage_pending = true;
-        self.published_lsn_pending_maintenance = Some(lsn);
-    }
-
-    #[cfg(test)]
     pub(crate) fn root_etags_for_test(&self) -> (EntityTag, EntityTag) {
         (
             self.manifest_etag.expect("writer loaded a manifest root"),
@@ -3649,6 +3643,10 @@ impl Checkpointer {
         // Deletion removes the manifest last. Any interrupted attempt must be
         // rediscovered before the next retention decision.
         self.invalidate_backup_roster();
+        // The manifest can be the last owner even with no subsequent writes.
+        // Schedule a fresh mark before deleting in case the last request lands
+        // but its response is lost.
+        self.schedule_file_cleanup(self.manifest_lsn);
         for suffix in ["complete", "commit-head", "manifest"] {
             let key = stack_format!(128, "backups/{name}/{suffix}");
             self.client
@@ -10295,6 +10293,11 @@ impl Checkpointer {
         self.sweeping || self.requested_checkpoint_epoch > self.published_checkpoint_epoch
     }
 
+    pub(crate) fn schedule_file_cleanup(&mut self, lsn: u64) {
+        self.block_garbage_pending = true;
+        self.published_lsn_pending_maintenance.get_or_insert(lsn);
+    }
+
     fn observe_retained_root_release(&mut self, storage: &Storage) {
         // A sweep owns newly written files that its manifest has not named yet.
         // Starting reader-release garbage collection here would delete those
@@ -10303,9 +10306,7 @@ impl Checkpointer {
             return;
         }
         if !self.block_garbage_pending && storage.take_retained_file_reclamation() {
-            self.block_garbage_pending = true;
-            self.published_lsn_pending_maintenance
-                .get_or_insert(storage.lsn());
+            self.schedule_file_cleanup(storage.lsn());
         }
     }
 
@@ -21665,6 +21666,34 @@ mod stored_dependency_tests {
     }
 
     #[test]
+    fn file_cleanup_walk_bounds_leaf_only_turns() {
+        let (mut checkpoint, storage, _, config) = index_gc_fixture("bounded-leaf-marking", 256);
+        let mut keep =
+            BlockKeepSet::new(&mut checkpoint.roster_scratch, &mut checkpoint.garbage_seen);
+        for byte in 0..130 {
+            keep.insert(BlockId([byte; 32])).unwrap();
+        }
+        checkpoint.file_gc = FileGcProgress::Walk { position: 0 };
+        for expected in [64, 128] {
+            assert!(!crate::mem::guard::forbid_alloc(|| {
+                checkpoint.collect_block_garbage_batch(&storage).unwrap()
+            }));
+            assert!(matches!(
+                checkpoint.file_gc,
+                FileGcProgress::Walk { position } if position == expected
+            ));
+            assert!(!checkpoint.block_garbage_loaded);
+        }
+        assert!(!crate::mem::guard::forbid_alloc(|| {
+            checkpoint.collect_block_garbage_batch(&storage).unwrap()
+        }));
+        assert!(matches!(checkpoint.file_gc, FileGcProgress::List { .. }));
+        assert!(checkpoint.block_garbage_loaded);
+        drop((checkpoint, storage));
+        crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    }
+
+    #[test]
     fn index_file_owners_garbage_collection_errors_precede_any_deletion() {
         let (mut checkpoint, mut storage, table, config) = index_gc_fixture("index-gc-errors", 1);
         let live = write_gc_index(&checkpoint, b"live");
@@ -22083,7 +22112,7 @@ mod stored_dependency_tests {
             count: 2,
             crc: merged_checksum,
         });
-        checkpoint.schedule_file_cleanup_for_test(storage.lsn());
+        checkpoint.schedule_file_cleanup(storage.lsn());
         // Capture the keep-set before the retained merge emits its final files.
         assert!(
             !crate::mem::guard::forbid_alloc(|| checkpoint.collect_block_garbage_batch(&storage))

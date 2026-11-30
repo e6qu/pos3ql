@@ -18319,6 +18319,48 @@ impl DatabaseCumulativeStatistics {
     }
 }
 
+/// A scan charges the relation it selected, even after its slot is reused.
+#[derive(Clone, Copy)]
+pub(crate) struct RelationRead {
+    table: usize,
+    database: DatabaseOid,
+    created_at: u64,
+}
+
+impl RelationRead {
+    pub(crate) fn record_scan(
+        self,
+        storage: &Storage,
+        txid: u32,
+        observed_at: i64,
+    ) -> Result<(), SqlError> {
+        let current = storage.tables[self.table].identity();
+        if current.database == self.database && current.created_at == self.created_at {
+            storage.record_serializable_read(txid, self.table);
+        }
+        storage.with_relation_transaction_statistics(
+            txid,
+            self.table,
+            (self.database, self.created_at),
+            |statistics| {
+                statistics.seq_scan = statistics.seq_scan.saturating_add(1);
+                statistics.last_seq_scan = Some(observed_at);
+            },
+        )
+    }
+
+    pub(crate) fn record_tuple(self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+        storage.with_relation_transaction_statistics(
+            txid,
+            self.table,
+            (self.database, self.created_at),
+            |statistics| {
+                statistics.seq_tup_read = statistics.seq_tup_read.saturating_add(1);
+            },
+        )
+    }
+}
+
 /// Startup-bounded cumulative statistics behind one synchronization boundary.
 /// Query workers update these counters concurrently. Transaction finalization
 /// publishes relation and database totals as one atomic state transition.
@@ -20744,6 +20786,15 @@ impl Storage {
         Ok(())
     }
 
+    pub(crate) fn relation_read(&self, table: usize) -> RelationRead {
+        let identity = self.tables[table].identity();
+        RelationRead {
+            table,
+            database: identity.database,
+            created_at: identity.created_at,
+        }
+    }
+
     pub(crate) fn record_relation_scan(
         &self,
         txid: u32,
@@ -20752,34 +20803,26 @@ impl Storage {
         index_entries: usize,
         observed_at: i64,
     ) -> Result<(), SqlError> {
-        if let Some(index) = index
-            && !index.matches_table(self, table)?
-        {
-            index.record_scan(index_entries, observed_at);
-            return Ok(());
+        let Some(index) = index else {
+            return self
+                .relation_read(table)
+                .record_scan(self, txid, observed_at);
+        };
+        if index.matches_table(self, table)? {
+            self.record_serializable_read(txid, table);
+            self.with_relation_transaction_statistics(
+                txid,
+                table,
+                index.table_identity(),
+                |statistics| {
+                    statistics.idx_scan = statistics.idx_scan.saturating_add(1);
+                    statistics.last_idx_scan = Some(observed_at);
+                    statistics.idx_tup_read =
+                        statistics.idx_tup_read.saturating_add(index_entries as u64);
+                },
+            )?;
         }
-        self.record_serializable_read(txid, table);
-        let source = index.map_or_else(
-            || {
-                let identity = self.tables[table].identity();
-                (identity.database, identity.created_at)
-            },
-            IndexStatisticsCapture::table_identity,
-        );
-        self.with_relation_transaction_statistics(txid, table, source, |statistics| {
-            if index.is_some() {
-                statistics.idx_scan = statistics.idx_scan.saturating_add(1);
-                statistics.last_idx_scan = Some(observed_at);
-                statistics.idx_tup_read =
-                    statistics.idx_tup_read.saturating_add(index_entries as u64);
-            } else {
-                statistics.seq_scan = statistics.seq_scan.saturating_add(1);
-                statistics.last_seq_scan = Some(observed_at);
-            }
-        })?;
-        if let Some(index) = index {
-            index.record_scan(index_entries, observed_at);
-        }
+        index.record_scan(index_entries, observed_at);
         Ok(())
     }
 
@@ -20789,29 +20832,20 @@ impl Storage {
         table: usize,
         index: Option<&IndexStatisticsCapture<'_>>,
     ) -> Result<(), SqlError> {
-        if let Some(index) = index
-            && !index.matches_table(self, table)?
-        {
-            index.record_tuple();
-            return Ok(());
+        let Some(index) = index else {
+            return self.relation_read(table).record_tuple(self, txid);
+        };
+        if index.matches_table(self, table)? {
+            self.with_relation_transaction_statistics(
+                txid,
+                table,
+                index.table_identity(),
+                |statistics| {
+                    statistics.idx_tup_fetch = statistics.idx_tup_fetch.saturating_add(1);
+                },
+            )?;
         }
-        let source = index.map_or_else(
-            || {
-                let identity = self.tables[table].identity();
-                (identity.database, identity.created_at)
-            },
-            IndexStatisticsCapture::table_identity,
-        );
-        self.with_relation_transaction_statistics(txid, table, source, |statistics| {
-            if index.is_some() {
-                statistics.idx_tup_fetch = statistics.idx_tup_fetch.saturating_add(1);
-            } else {
-                statistics.seq_tup_read = statistics.seq_tup_read.saturating_add(1);
-            }
-        })?;
-        if let Some(index) = index {
-            index.record_tuple();
-        }
+        index.record_tuple();
         Ok(())
     }
 

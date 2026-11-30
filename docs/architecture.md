@@ -850,7 +850,10 @@ work bound, not a latency guarantee.
   ANALYZE results. Index output is saved only when both its catalog identity
   and its row-decoding context are committed.
 - **Merge:** combines saved generations, keeping versions needed by readers.
-- **Deletion:** respects current roots, retained readers and backups.
+- **Deletion:** respects current roots, retained readers and backups. Releasing
+  the final reader or deleting a backup schedules eligible file cleanup.
+  A retained sequential scan charges reads to its selected relation identity
+  through transaction and savepoint completion.
 - **History cleanup and relocation:** visit the ordinary shared row pool once
   per pass and the large-object pool separately; a typed cursor reports current,
   skipped-stale or complete positions, and generation checks prevent a reused

@@ -78,13 +78,18 @@ fn message(kind: u8, payload: &[u8]) -> Vec<u8> {
     message
 }
 
-/// Parse, Bind, three Executes of `page` rows, an unlimited Execute and Sync.
-fn paged_request(sql: &str, page: i32) -> Vec<u8> {
+fn parse_and_bind(sql: &str) -> Vec<u8> {
     let mut parse = b"\0".to_vec();
     parse.extend_from_slice(sql.as_bytes());
     parse.extend_from_slice(b"\0\0\0");
     let mut request = message(b'P', &parse);
     request.extend_from_slice(&message(b'B', b"\0\0\0\0\0\0\0\0"));
+    request
+}
+
+/// Parse, Bind, three Executes of `page` rows, an unlimited Execute and Sync.
+fn paged_request(sql: &str, page: i32) -> Vec<u8> {
+    let mut request = parse_and_bind(sql);
     let mut execute = b"\0".to_vec();
     execute.extend_from_slice(&page.to_be_bytes());
     for _ in 0..3 {
@@ -449,13 +454,21 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                     query(sql)
                 }
             }
-            ColdRequest::OrderedSemiJoin => paged_request(
-                "SELECT a.id, a.code FROM cold_orders a \
-                 WHERE EXISTS (SELECT 1 FROM cold_orders b WHERE b.id = a.id) ORDER BY a.id DESC",
-                50,
-            ),
+            ColdRequest::OrderedSemiJoin => {
+                let mut request = Vec::new();
+                for setting in ["SET work_mem = '64kB'", "SET enable_mergejoin = off"] {
+                    request.extend(parse_and_bind(setting));
+                    request.extend_from_slice(&message(b'E', b"\0\0\0\0\0"));
+                }
+                request.extend(paged_request(
+                    "SELECT a.id, a.code FROM cold_orders a \
+                     WHERE EXISTS (SELECT 1 FROM cold_orders b WHERE b.id = a.id) ORDER BY a.id DESC",
+                    50,
+                ));
+                request
+            }
             ColdRequest::GroupedJoin => paged_request(
-                "SELECT a.id, a.code, count(*) FROM cold_orders a JOIN cold_orders b ON a.id = b.id \
+                "SELECT a.id, a.code, count(*), sum(length(b.code)) FROM cold_orders a JOIN cold_orders b ON a.id = b.id \
                  GROUP BY a.id, a.code ORDER BY a.id, a.code",
                 50,
             ),
@@ -679,6 +692,9 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             ColdRequest::Grouped | ColdRequest::GroupedQuery | ColdRequest::GroupedJoin
         ) {
             assert_eq!(values[2], b"1");
+        }
+        if request == ColdRequest::GroupedJoin {
+            assert_eq!(values[3], b"1024");
         }
     }
     let metrics = engine.result_stream_metrics();

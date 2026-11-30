@@ -8,7 +8,8 @@ forced-spill seed batching fix. The [reader ownership milestone](PLAN.md#isolate
 records fixes for retained scan accounting, unpaced root discovery and backup
 release. The [resumability milestone](PLAN.md#pause-and-resume-every-query-path)
 tracks fixes for joins that fell back to materialization during cursor reads,
-sorting and grouping.
+sorting and grouping. Retained readers keep their position when a `DISTINCT ON`
+comparison or a later transition of the same aggregate input row waits.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
 Unfinished work belongs in [PLAN.md](PLAN.md). Add a row here only with a

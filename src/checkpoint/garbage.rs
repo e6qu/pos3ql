@@ -122,12 +122,20 @@ impl Checkpointer {
         result
     }
 
-    fn capture_retained_gc_roots(&mut self, storage: &Storage) -> Result<(), SqlError> {
+    fn capture_retained_gc_roots(
+        &mut self,
+        storage: &Storage,
+        reset: bool,
+    ) -> Result<(), SqlError> {
         storage.copy_retained_spill_roots(true, &mut self.garbage_sst_roots)?;
         storage.copy_retained_index_roots(&mut self.garbage_index_roots)?;
-        let mut keep = BlockKeepSet {
-            blocks: &mut self.roster_scratch,
-            seen: &mut self.garbage_seen,
+        let mut keep = if reset {
+            BlockKeepSet::new(&mut self.roster_scratch, &mut self.garbage_seen)
+        } else {
+            BlockKeepSet {
+                blocks: &mut self.roster_scratch,
+                seen: &mut self.garbage_seen,
+            }
         };
         for h in self.garbage_sst_roots.iter().copied() {
             keep.insert_root(h.roster, BlockType::SstRoster)?;
@@ -245,9 +253,7 @@ impl Checkpointer {
     fn advance_file_gc(&mut self, storage: &Storage) -> Result<bool, SqlError> {
         match self.file_gc {
             FileGcProgress::Unloaded => {
-                self.roster_scratch.clear();
-                self.garbage_seen.clear();
-                self.capture_retained_gc_roots(storage)?;
+                self.capture_retained_gc_roots(storage, true)?;
                 self.file_index_walk = None;
                 self.file_gc = FileGcProgress::Roots {
                     progress: FileRootProgress::MergeOutput { next: 0 },
@@ -276,7 +282,7 @@ impl Checkpointer {
                 }
                 // A reader may have pinned an installed file before a table
                 // change removed it from the part of the inventory still ahead.
-                self.capture_retained_gc_roots(storage)?;
+                self.capture_retained_gc_roots(storage, false)?;
                 if self.file_backup_roster_loaded {
                     self.file_gc = FileGcProgress::Manifests { index: 0 };
                 } else {

@@ -416,6 +416,12 @@ struct TreeNode {
     height: u32,
 }
 
+#[derive(Clone, Copy)]
+struct PendingTransitions {
+    next: usize,
+    offset: usize,
+}
+
 const NO_NODE: u32 = u32::MAX;
 
 /// A held value's slot: offset, length (`u32::MAX` for none) and capacity.
@@ -530,6 +536,7 @@ pub(super) struct GroupState<'a> {
     group_bytes: MutableSlice<u8>,
     phase: Phase,
     current: Option<usize>,
+    pending: Option<PendingTransitions>,
 }
 
 fn push_record(
@@ -732,6 +739,7 @@ impl<'a> GroupState<'a> {
             group_bytes: pool.lease(0).map_err(group_full)?,
             phase: Phase::Filling,
             current: None,
+            pending: None,
         })
     }
 
@@ -767,15 +775,25 @@ impl<'a> GroupState<'a> {
             let record = self.encode_input(scope, storage, row, work, params, hooks)?;
             return push_record(&mut self.inputs, &mut self.input_bytes, record);
         };
-        let mut keys = crate::mem::arena::ArenaList::new(work);
-        self.push_keys(&mut keys, storage, row, work, params, hooks)?;
-        let key = encode_values(keys.as_slice(), work)?;
-        let group = self.find_or_insert(storage, txid, key)?;
-        let mut offset = group * stride;
-        for ((template, &layout), (_, node)) in
-            self.templates.iter().zip(layouts).zip(self.aggregates)
-        {
-            let saved = &mut self.states.as_mut_slice()[offset..offset + state_bytes(layout)];
+        let mut pending = if let Some(pending) = self.pending {
+            pending
+        } else {
+            let mut keys = crate::mem::arena::ArenaList::new(work);
+            self.push_keys(&mut keys, storage, row, work, params, hooks)?;
+            let key = encode_values(keys.as_slice(), work)?;
+            let group = self.find_or_insert(storage, txid, key)?;
+            PendingTransitions {
+                next: 0,
+                offset: group * stride,
+            }
+        };
+        self.pending = Some(pending);
+        while pending.next < layouts.len() {
+            let layout = layouts[pending.next];
+            let template = &self.templates[pending.next];
+            let (_, node) = self.aggregates[pending.next];
+            let end = pending.offset + state_bytes(layout);
+            let saved = &mut self.states.as_mut_slice()[pending.offset..end];
             let (state, slot) = saved.split_at_mut(layout.bytes());
             let held = if layout == FixedState::Reference {
                 load_value(self.values.as_slice(), slot, work)?
@@ -787,8 +805,14 @@ impl<'a> GroupState<'a> {
             if layout == FixedState::Reference && value != held {
                 store_value(&mut self.values, slot, value, work)?;
             }
-            offset += state_bytes(layout);
+            // The reader keeps this input row when a later transition waits.
+            pending = PendingTransitions {
+                next: pending.next + 1,
+                offset: end,
+            };
+            self.pending = Some(pending);
         }
+        self.pending = None;
         Ok(())
     }
 
@@ -936,6 +960,7 @@ impl<'a> GroupState<'a> {
         txid: u32,
         work: &Arena,
     ) -> Result<(), SqlError> {
+        debug_assert!(self.pending.is_none(), "an input row still has transitions");
         if let Method::States { .. } = self.method {
             // A query without GROUP BY has one group, even over no rows.
             if self.keys.is_empty() && self.tree.is_empty() {

@@ -42,6 +42,7 @@ pub(super) struct SortState<'a> {
     keeps_inputs: bool,
     entries: MutableSlice<(u32, u32)>,
     bytes: MutableSlice<u8>,
+    order: MutableSlice<u32>,
     filled: bool,
     next: usize,
     current: Option<usize>,
@@ -56,12 +57,12 @@ fn sort_full(error: LeaseError) -> SqlError {
     .plan_build_exhausted()
 }
 
-/// Output values one item produces; a qualified `table.*` is not admitted.
-fn item_width(item: &SelectItem<'_>, scope: &QueryScope<'_>) -> usize {
-    match item {
+fn item_width(item: &SelectItem<'_>, scope: &QueryScope<'_>) -> Result<usize, SqlError> {
+    Ok(match item {
         SelectItem::Wildcard(_) => scope.star_columns(),
+        SelectItem::TableWildcard(table) => return scope.qualified_star_columns(table),
         _ => 1,
-    }
+    })
 }
 
 /// Whether the statement's output is sorted: by its `ORDER BY`, or by its
@@ -71,8 +72,7 @@ pub(super) fn sorts(statement: &Select<'_>) -> bool {
 }
 
 /// Decides whether a retained reader can sort this statement itself, before
-/// it runs: local mode only (object-store mode sorts in external runs), keys
-/// and filter that are non-volatile and need no routine hand-off, and output
+/// it runs: keys and filter that are non-volatile and need no routine hand-off, and output
 /// items that either run before the sort the same way or are volatile and
 /// run after it. With `LIMIT`/`OFFSET`, PostgreSQL may also postpone costly
 /// output, so only columns and constants run before such a sort.
@@ -80,10 +80,11 @@ pub(super) fn sort_admitted(
     statement: &Select<'_>,
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
+    allow_saved_files: bool,
 ) -> Result<bool, SqlError> {
     let storage = columns.storage;
     if !sorts(statement)
-        || storage.spill_attached()
+        || storage.spill_attached() && !allow_saved_files
         || statement.with_ties
         || !statement.locking.is_empty()
     {
@@ -152,8 +153,8 @@ pub(super) fn sort_admitted(
     for item in statement.items {
         let expression = match item {
             SelectItem::Expr { expression, .. } => expression,
-            SelectItem::Wildcard(_) => continue,
-            SelectItem::TableWildcard(_) | SelectItem::RecordStar(_) => return Ok(false),
+            SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => continue,
+            SelectItem::RecordStar(_) => return Ok(false),
         };
         // The general executor postpones volatile output past a sort only
         // without DISTINCT ON.
@@ -272,7 +273,7 @@ impl<'a> SortState<'a> {
                 keeps_inputs = true;
                 continue;
             }
-            let width = item_width(item, scope);
+            let width = item_width(item, scope)?;
             *place = ItemPlace::Saved {
                 start: saved_values,
                 width,
@@ -289,6 +290,7 @@ impl<'a> SortState<'a> {
             keeps_inputs,
             entries: pool.lease(0).map_err(sort_full)?,
             bytes: pool.lease(0).map_err(sort_full)?,
+            order: pool.lease(0).map_err(sort_full)?,
             filled: false,
             next: 0,
             current: None,
@@ -313,7 +315,7 @@ impl<'a> SortState<'a> {
     }
 
     fn entry(&self, index: usize) -> &[u8] {
-        let (start, length) = self.entries.as_slice()[index];
+        let (start, length) = self.entries.as_slice()[self.order[index] as usize];
         &self.bytes.as_slice()[start as usize..(start + length) as usize]
     }
 
@@ -355,15 +357,35 @@ impl<'a> SortState<'a> {
                 .max(end);
             self.bytes.reserve_exact(grown).map_err(sort_full)?;
         }
+        // Reserve the record before copying bytes. A failed reservation leaves
+        // the current input row intact and nothing half appended to the sort.
+        self.entries.push((start32, length32)).map_err(sort_full)?;
         self.bytes.extend_from_slice(row).map_err(sort_full)?;
-        self.entries.push((start32, length32)).map_err(sort_full)
+        Ok(())
     }
 
-    /// Orders the saved rows; equal keys keep input order.
+    /// Orders the saved rows with PostgreSQL's in-memory tuplesort.
     pub(super) fn finish_fill(&mut self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
+        if self.entries.len() > u32::MAX as usize {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "retained sort exceeds 4294967295 rows"
+            )
+            .plan_build_exhausted());
+        }
+        self.order.truncate(0);
+        self.order
+            .reserve_exact(self.entries.len())
+            .map_err(sort_full)?;
+        for row in 0..self.entries.len() {
+            self.order.push_reserved(row as u32).map_err(sort_full)?;
+        }
         let keys = self.keys;
         let bytes = self.bytes.as_slice();
-        crate::util::try_sort_unstable_by(self.entries.as_mut_slice(), |left, right| {
+        let entries = self.entries.as_slice();
+        crate::sql::pg_qsort::pg_tuplesort(self.order.as_mut_slice(), None, &mut |left, right| {
+            let left = entries[left as usize];
+            let right = entries[right as usize];
             let left_row = &bytes[left.0 as usize..(left.0 + left.1) as usize];
             let right_row = &bytes[right.0 as usize..(right.0 + right.1) as usize];
             for (column, key) in keys.iter().enumerate() {
@@ -394,7 +416,7 @@ impl<'a> SortState<'a> {
                     return Ok(ordering);
                 }
             }
-            Ok(left.0.cmp(&right.0))
+            Ok(core::cmp::Ordering::Equal)
         })?;
         self.filled = true;
         self.next = 0;

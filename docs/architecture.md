@@ -866,7 +866,9 @@ maintenance read owner, reserved in the fixed read pool alongside connections
 and subscription workers, with private startup-reserved row and scan buffers.
 Journal cleanup and saved-file cleanup each use their own fixed metadata
 client, backup list and deletion queue, and keep their listing positions across
-waits. Saved-file cleanup validates the complete keep-set before deleting;
+waits. Saved-file cleanup visits published inventories and installed row
+generations over multiple turns. It rechecks readers that acquired a file
+during discovery and validates the complete keep-set before deleting;
 durable file writers pause while that decision drains, while foreground RAM
 edits continue. A cleanup pass has a fixed cutoff; newer checkpoints queue the
 next cutoff instead of restarting it.

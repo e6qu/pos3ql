@@ -145,7 +145,10 @@ for several CPU workers.
   saved-file and journal cleanup, including when the database has no newer
   writes. Root discovery deduplicates through the fixed keep-set. A retained
   scan, a table replacement, a backup, and cold recovery share an end-to-end
-  regression.
+  regression. Publication and installed row inventories keep their position
+  across turns. Recheck file owners acquired during discovery and restart the
+  table inventory when a database clone adds aliases. Reader registry snapshots
+  and manifest parsing still run as single steps.
 - [ ] Files of an unfinished checkpoint stay owned until its publication
   resolves; durable manifests never name unfinished uploads; switching output
   producers never cancels another job's files. File cleanup and physical
@@ -184,9 +187,11 @@ the pull executor.
    queries and paged portals resume semi and anti joins on cold reads. The
    remaining sort, group and `LATERAL` shapes are covered by the next step.
 3. [ ] Keep sorts on the `tuplesort` port, `HashAggregate` on `hashagg.rs`
-   and `LATERAL` bodies as subtrees a retained reader can resume. An
-   unbounded `ORDER BY` on a join larger than the statement arena needs
-   sorted runs held in `plan_build_bytes` leases (`54000` today).
+   and `LATERAL` bodies as subtrees a retained reader can resume. Retained
+   ordered joins keep their input and in-memory tuplesort rows across cold
+   waits. Grouped joins with a defined output order can retain count, integer
+   and Boolean transition states. Incremental sorts, top-N, large sorted runs,
+   hash-order aggregation and retained `LATERAL` bodies remain open.
 4. [x] `DECLARE` and PL/pgSQL `OPEN` plan for `cursor_tuple_fraction`;
    `EXPLAIN DECLARE` shows that plan, adding `Materialize` for a scrollable
    cursor when its nodes cannot run backward (`995`). The fixture loads the

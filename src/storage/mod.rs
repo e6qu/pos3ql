@@ -18631,6 +18631,7 @@ pub struct Storage {
     catalog_history: std::sync::Arc<CatalogHistory>,
     pub(crate) heap: RowHeap,
     tables: FixedVec<Table>,
+    file_alias_revision: u64,
     /// Serializes table-name checks and empty-slot initialization, never row I/O.
     table_creation: Mutex<()>,
     table_definition_images: std::sync::Arc<definition_images::TableDefinitionImagePool>,
@@ -25156,6 +25157,7 @@ impl Storage {
             catalog_capture_cross_check: config.catalog_capture_cross_check,
             heap,
             tables,
+            file_alias_revision: 0,
             table_creation: Mutex::new(()),
             table_definition_images,
             max_row_versions_per_row: config.max_row_versions_per_row,
@@ -26859,6 +26861,9 @@ impl Storage {
         allocation: DatabaseCloneAllocation<'_>,
         txid: u32,
     ) -> Result<(), SqlError> {
+        // An installed root can gain an owner in a slot traversed already by
+        // a paused garbage collection pass.
+        self.file_alias_revision = self.file_alias_revision.wrapping_add(1);
         let prior_database = current_database();
         crate::sql::set_execution_database_oid(target);
         let result = (|| {
@@ -29747,6 +29752,10 @@ impl Storage {
 
     pub(crate) fn physical_table_count(&self) -> usize {
         self.tables.len()
+    }
+
+    pub(crate) fn file_alias_revision(&self) -> u64 {
+        self.file_alias_revision
     }
 
     pub(crate) fn restore_large_object(

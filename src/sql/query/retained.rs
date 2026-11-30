@@ -1548,7 +1548,7 @@ fn retained_join_scope<'a>(
     if !scope_expressions_retained(statement, &columns, &catalog, aggregates.is_some())?
         || aggregates.is_none()
             && sort::sorts(statement)
-            && !sort::sort_admitted(statement, &columns, &catalog)?
+            && !sort::sort_admitted(statement, &columns, &catalog, true)?
     {
         return Ok(None);
     }
@@ -1577,13 +1577,13 @@ fn retained_join_scope<'a>(
                 Ok(Some(
                     super::join_exec::pulls(&model)
                         && model.scope(&planned_scope).n <= MAX_RETAINED_SOURCES
-                        && pulled_join_admitted(
-                            statement,
-                            aggregates.is_some(),
-                            storage,
-                            txid,
-                            planning,
-                        )?,
+                        && match aggregates {
+                            Some(aggregates) => {
+                                grouping::independent_of_input_order(aggregates, &columns, arena)
+                            }
+                            None => modeled_sort_admitted(statement, &model),
+                        }
+                        && pulled_join_admitted(statement, storage, txid, planning)?,
                 ))
             });
     // SAFETY: the answer holds no planning data, and nothing allocated
@@ -1591,6 +1591,9 @@ fn retained_join_scope<'a>(
     unsafe { planning.rewind_to(mark) };
     if let Some(pulled) = modeled? {
         return Ok(pulled.then_some((scope, JoinReader::Modeled, statement, aggregates)));
+    }
+    if aggregates.is_none() && sort::sorts(statement) && storage.spill_attached() {
+        return Ok(None);
     }
     let Some(shape) = join::join_shape(storage, txid, from, statement.where_clause, &scope, arena)?
     else {
@@ -1623,20 +1626,26 @@ fn retained_join_scope<'a>(
     )))
 }
 
-/// Whether a modeled join's reader runs `statement` around its pull nodes:
-/// the plan evaluates the whole `WHERE` clause, so it may not call a
-/// routine that hands off or read a subquery; the rows leave the join in
-/// its order, unsorted and ungrouped.
+/// A join already in order can pass rows through. A full retained sort
+/// handles unbounded ORDER BY. Incremental and top-N sorts need their own
+/// tuple selection rules.
+fn modeled_sort_admitted(
+    statement: &Select<'_>,
+    model: &super::index_paths::join_query::ModeledJoin<'_>,
+) -> bool {
+    model.plan.upper.sort.is_none_or(|(_, _, presorted)| {
+        presorted == 0 && statement.limit.is_none() && statement.offset.is_none()
+    })
+}
+
+/// The modeled join evaluates the entire WHERE clause. Any remaining
+/// sublink or routine handoff needs a different execution path.
 fn pulled_join_admitted<'a>(
     statement: &'a Select<'a>,
-    grouped: bool,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
 ) -> Result<bool, SqlError> {
-    if grouped || sort::sorts(statement) {
-        return Ok(false);
-    }
     if !statement_sublinks(statement, storage, txid, arena)?.is_some_and(|links| links.is_empty()) {
         return Ok(false);
     }
@@ -2918,7 +2927,8 @@ impl<'a> RetainedSelect<'a> {
                     return Ok(None);
                 }
             }
-            if sort::sorts(statement) && !sort::sort_admitted(statement, &columns, &catalog)? {
+            if sort::sorts(statement) && !sort::sort_admitted(statement, &columns, &catalog, false)?
+            {
                 return Ok(None);
             }
         }
@@ -3448,7 +3458,7 @@ impl<'a> RetainedSelect<'a> {
         };
         if self_sorts
             && aggregates.is_none()
-            && !sort::sort_admitted(statement, &columns, &catalog)?
+            && !sort::sort_admitted(statement, &columns, &catalog, false)?
         {
             return Ok(None);
         }
@@ -4048,7 +4058,7 @@ impl<'a> RetainedSelect<'a> {
             }
             Ok::<_, SqlError>(())
         };
-        let leaf = match reader {
+        let (leaf, needs_sort) = match reader {
             JoinReader::Levels(shape) => {
                 for (table, item) in shape.items.iter().enumerate().take(scope.n) {
                     if matches!(item, Some(join::ItemShape::Table)) {
@@ -4058,9 +4068,12 @@ impl<'a> RetainedSelect<'a> {
                 if !eliminated {
                     scan::validate_materialized_view_reads(storage, &scope, None, arena, txid)?;
                 }
-                PlanNode::Join(join::open_levels(
-                    storage, txid, from, &scope, &shape, demand, &columns, eliminated, arena,
-                )?)
+                (
+                    PlanNode::Join(join::open_levels(
+                        storage, txid, from, &scope, &shape, demand, &columns, eliminated, arena,
+                    )?),
+                    true,
+                )
             }
             JoinReader::Modeled => {
                 // Planned for the folded statement and its parameters, as
@@ -4072,19 +4085,22 @@ impl<'a> RetainedSelect<'a> {
                 else {
                     return Ok(None);
                 };
-                if !super::join_exec::pulls(&model) {
+                if !super::join_exec::pulls(&model)
+                    || aggregates.is_none() && !modeled_sort_admitted(statement, &model)
+                {
                     return Ok(None);
                 }
+                let needs_sort = model.plan.upper.sort.is_some();
                 let modeled = super::join_exec::ModeledPull::new(
                     storage, txid, model, &scope, params, arena,
                 )?;
                 for table in modeled.tables(&scope) {
                     lock(table)?;
                 }
-                PlanNode::Modeled(modeled)
+                (PlanNode::Modeled(modeled), needs_sort)
             }
         };
-        let sort = if self_sorts && aggregates.is_none() {
+        let sort = if self_sorts && needs_sort && aggregates.is_none() {
             Some(sort::SortState::new(
                 storage, txid, statement, items, &scope, &columns, arena,
             )?)

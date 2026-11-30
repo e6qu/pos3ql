@@ -5,9 +5,10 @@ One known defect cannot be repaired within the runtime rules (reviewed
 the rehearsal setup fixes. The
 [cursor fixture](PLAN.md#pause-and-resume-every-query-path) records the
 forced-spill seed batching fix. The [reader ownership milestone](PLAN.md#isolate-readers-and-bound-cleanup)
-records fixes for retained scan accounting, duplicate root discovery and backup
+records fixes for retained scan accounting, unpaced root discovery and backup
 release. The [resumability milestone](PLAN.md#pause-and-resume-every-query-path)
-records the fix for pulled-up subqueries that fell back to materialized cursors.
+tracks fixes for joins that fell back to materialization during cursor reads,
+sorting and grouping.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
 Unfinished work belongs in [PLAN.md](PLAN.md). Add a row here only with a

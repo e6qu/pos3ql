@@ -1170,6 +1170,8 @@ fn cursor_retained_fetch_advances_only_requested_rows_and_keeps_opening_values()
 
 #[test]
 fn cursor_retains_pulled_up_semi_and_anti_joins() {
+    use crate::sql::cursor::FetchMotion;
+
     let config = test_config("cursor-retained-pulled-up-joins");
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();

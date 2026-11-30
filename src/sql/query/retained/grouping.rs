@@ -334,6 +334,29 @@ pub(super) fn admit_grouping<'a>(
     }))
 }
 
+/// A retained grouping consumes joined rows in the chosen join's order,
+/// which can differ from the ordering below a GroupAggregate.
+pub(super) fn independent_of_input_order<'a>(
+    aggregates: AggregateNodes<'a>,
+    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
+    arena: &'a Arena,
+) -> bool {
+    let mark = arena.mark();
+    let admitted = aggregates.iter().all(|&(_, call)| {
+        let mut state = AggState::default();
+        state
+            .init(call, columns.storage, columns.txid, columns, arena)
+            .is_ok()
+            && matches!(
+                state.fixed_state(call, columns),
+                Some(FixedState::Count | FixedState::Integer | FixedState::Bool)
+            )
+    });
+    // SAFETY: no transition state or probe allocation survives the check.
+    unsafe { arena.rewind_to(mark) };
+    admitted
+}
+
 /// The source columns a grouped reader reads: its output list, filter,
 /// `HAVING`, keys and `ORDER BY`.
 pub(super) fn input_demand<'a>(

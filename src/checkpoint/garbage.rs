@@ -3,6 +3,27 @@
 
 use super::*;
 
+const ROOTS_PER_TURN: usize = 64;
+
+#[derive(Clone, Copy)]
+pub(super) enum FileRootProgress {
+    MergeOutput {
+        next: usize,
+    },
+    Table {
+        slot: usize,
+        source: TableRootSource,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum TableRootSource {
+    Published(usize),
+    Installed(usize),
+    IndexBindings,
+    CompletedMerge,
+}
+
 #[derive(Clone, Copy)]
 #[allow(
     clippy::large_enum_variant,
@@ -10,11 +31,25 @@ use super::*;
 )]
 pub(super) enum FileGcProgress {
     Unloaded,
-    Backups { cursor: ListCursor },
-    Manifests { index: usize },
-    Walk { position: usize },
-    List { cursor: ListCursor },
-    Delete { next: Option<ListCursor> },
+    Roots {
+        progress: FileRootProgress,
+        revision: u64,
+    },
+    Backups {
+        cursor: ListCursor,
+    },
+    Manifests {
+        index: usize,
+    },
+    Walk {
+        position: usize,
+    },
+    List {
+        cursor: ListCursor,
+    },
+    Delete {
+        next: Option<ListCursor>,
+    },
 }
 
 impl Checkpointer {
@@ -87,89 +122,161 @@ impl Checkpointer {
         result
     }
 
-    fn capture_gc_roots(&mut self, storage: &Storage) -> Result<(), SqlError> {
-        let mut keep = BlockKeepSet::new(&mut self.roster_scratch, &mut self.garbage_seen);
-        // A merge mid-flight has written blocks no published roster names
-        // yet; sweeping them would destroy the job's progress.
-        if self.merge_job.is_some() {
-            for id in self.merge_writer.roster_so_far() {
-                keep.insert(*id)?;
-            }
-        }
+    fn capture_retained_gc_roots(&mut self, storage: &Storage) -> Result<(), SqlError> {
         storage.copy_retained_spill_roots(true, &mut self.garbage_sst_roots)?;
-        // A completed merge can finish after another manifest was
-        // captured. It still owns its graph until a later publication
-        // installs it or its source pair is replaced.
-        let completed = self
-            .merge_done
-            .iter()
-            .filter_map(|done| done.as_ref()?.merged);
-        let finishing = self.merge_job.as_ref().and_then(|job| match job.phase {
-            MergePhase::Finish { merged } => merged,
-            _ => None,
-        });
-        for prev in self
-            .prev_ssts
-            .iter()
-            .flat_map(SlotList::iter)
-            .copied()
-            .chain(completed)
-            .chain(finishing)
-        {
-            if self.garbage_sst_roots.len() == self.garbage_sst_roots.capacity() {
-                return Err(sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "garbage collection SST roots exceed fixed scratch capacity"
-                ));
-            }
-            self.garbage_sst_roots.push(prev.handle);
-        }
+        storage.copy_retained_index_roots(&mut self.garbage_index_roots)?;
+        let mut keep = BlockKeepSet {
+            blocks: &mut self.roster_scratch,
+            seen: &mut self.garbage_seen,
+        };
         for h in self.garbage_sst_roots.iter().copied() {
             keep.insert_root(h.roster, BlockType::SstRoster)?;
         }
-        // A schema change can make a captured manifest's local install
-        // inapplicable. Tables still own their older installed files.
-        // Stream missing roots without enlarging the reserved inventory.
-        for slot in 0..storage.physical_table_count() {
-            let table = storage.table(slot);
-            if !table.live()
-                || table.definition().persistence == crate::storage::RelationPersistence::Temporary
-            {
-                continue;
-            }
-            let count = table.spill_generations().len();
-            for index in 0..count {
-                let handle = table
-                    .spill_generations()
-                    .handle(index)
-                    .expect("installed generation position");
-                keep.insert_root(handle.roster, BlockType::SstRoster)?;
-            }
-        }
-        if let Some(job) = &self.merge_job {
-            for source in [job.old0.handle, job.old1.handle] {
-                keep.insert_root(source.roster, BlockType::SstRoster)?;
-            }
-        }
-        storage.copy_retained_index_roots(&mut self.garbage_index_roots)?;
         for roster in self.garbage_index_roots.iter().copied() {
             keep.insert_root(roster, BlockType::ValueIndexRoster)?;
         }
-        for slot in 0..storage.physical_table_count() {
-            for binding in 0..storage.value_binding_count(slot) {
-                if let Some(handle) = storage.value_binding_handle(slot, binding) {
-                    keep.insert_root(handle.roster, BlockType::ValueIndexRoster)?;
-                }
-            }
-        }
         Ok(())
+    }
+
+    fn advance_gc_roots(
+        &mut self,
+        storage: &Storage,
+        mut progress: FileRootProgress,
+    ) -> Result<Option<FileRootProgress>, SqlError> {
+        use FileRootProgress::{MergeOutput, Table};
+        use TableRootSource::{CompletedMerge, IndexBindings, Installed, Published};
+
+        let mut keep = BlockKeepSet {
+            blocks: &mut self.roster_scratch,
+            seen: &mut self.garbage_seen,
+        };
+        for _ in 0..ROOTS_PER_TURN {
+            progress = match progress {
+                MergeOutput { next } => {
+                    if let Some(job) = &self.merge_job {
+                        if let Some(id) = self.merge_writer.roster_so_far().get(next) {
+                            // Output written by a paused merge may still lack a roster.
+                            keep.insert(*id)?;
+                            progress = MergeOutput { next: next + 1 };
+                            continue;
+                        }
+                        for source in [job.old0, job.old1] {
+                            keep.insert_root(source.handle.roster, BlockType::SstRoster)?;
+                        }
+                        if let MergePhase::Finish {
+                            merged: Some(merged),
+                        } = job.phase
+                        {
+                            keep.insert_root(merged.handle.roster, BlockType::SstRoster)?;
+                        }
+                    }
+                    Table {
+                        slot: 0,
+                        source: Published(0),
+                    }
+                }
+                Table { slot, .. } if slot == self.prev_ssts.len() => return Ok(None),
+                Table { slot, source } => {
+                    let source = match source {
+                        Published(next) => {
+                            let previous = &self.prev_ssts[slot];
+                            if next < previous.n {
+                                let root = previous.ssts[next].expect("published generation");
+                                keep.insert_root(root.handle.roster, BlockType::SstRoster)?;
+                                Published(next + 1)
+                            } else {
+                                Installed(0)
+                            }
+                        }
+                        Installed(next) => {
+                            // A table can still own files from a local install that
+                            // predates the manifest after a concurrent schema change.
+                            let handle = (slot < storage.physical_table_count())
+                                .then(|| storage.table(slot))
+                                .filter(|table| {
+                                    table.live()
+                                        && table.definition().persistence
+                                            != crate::storage::RelationPersistence::Temporary
+                                })
+                                .and_then(|table| table.spill_generations().handle(next));
+                            if let Some(handle) = handle {
+                                keep.insert_root(handle.roster, BlockType::SstRoster)?;
+                                Installed(next + 1)
+                            } else {
+                                IndexBindings
+                            }
+                        }
+                        IndexBindings => {
+                            // Binding positions can move after DDL. Visit the
+                            // table's fixed-width binding list in the same turn.
+                            if slot < storage.physical_table_count() {
+                                for binding in 0..storage.value_binding_count(slot) {
+                                    if let Some(handle) =
+                                        storage.value_binding_handle(slot, binding)
+                                    {
+                                        keep.insert_root(
+                                            handle.roster,
+                                            BlockType::ValueIndexRoster,
+                                        )?;
+                                    }
+                                }
+                            }
+                            CompletedMerge
+                        }
+                        CompletedMerge => {
+                            if let Some(merged) = self.merge_done[slot].and_then(|done| done.merged)
+                            {
+                                keep.insert_root(merged.handle.roster, BlockType::SstRoster)?;
+                            }
+                            progress = Table {
+                                slot: slot + 1,
+                                source: Published(0),
+                            };
+                            continue;
+                        }
+                    };
+                    Table { slot, source }
+                }
+            };
+        }
+        Ok(Some(progress))
     }
 
     fn advance_file_gc(&mut self, storage: &Storage) -> Result<bool, SqlError> {
         match self.file_gc {
             FileGcProgress::Unloaded => {
-                self.capture_gc_roots(storage)?;
+                self.roster_scratch.clear();
+                self.garbage_seen.clear();
+                self.capture_retained_gc_roots(storage)?;
                 self.file_index_walk = None;
+                self.file_gc = FileGcProgress::Roots {
+                    progress: FileRootProgress::MergeOutput { next: 0 },
+                    revision: storage.file_alias_revision(),
+                };
+            }
+            FileGcProgress::Roots {
+                mut progress,
+                revision,
+            } => {
+                let current_revision = storage.file_alias_revision();
+                if current_revision != revision
+                    && let FileRootProgress::Table { .. } = progress
+                {
+                    progress = FileRootProgress::Table {
+                        slot: 0,
+                        source: TableRootSource::Published(0),
+                    };
+                }
+                if let Some(progress) = self.advance_gc_roots(storage, progress)? {
+                    self.file_gc = FileGcProgress::Roots {
+                        progress,
+                        revision: current_revision,
+                    };
+                    return Ok(false);
+                }
+                // A reader may have pinned an installed file before a table
+                // change removed it from the part of the inventory still ahead.
+                self.capture_retained_gc_roots(storage)?;
                 if self.file_backup_roster_loaded {
                     self.file_gc = FileGcProgress::Manifests { index: 0 };
                 } else {
@@ -250,7 +357,9 @@ impl Checkpointer {
             FileGcProgress::Walk { mut position } => {
                 // At most one block's metadata per turn. Leaf identities need
                 // no GET: the complete row roster already names their extents.
-                let end = position.saturating_add(64).min(self.roster_scratch.len());
+                let end = position
+                    .saturating_add(ROOTS_PER_TURN)
+                    .min(self.roster_scratch.len());
                 while position < end && self.roster_scratch[position].1.is_none() {
                     position += 1;
                 }

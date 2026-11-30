@@ -657,6 +657,11 @@ impl CursorQuery {
         work: &Arena,
         buffers: &mut crate::storage::RowCursorBuffers,
     ) -> Result<bool, SqlError> {
+        let _snapshot = self
+            .snapshot
+            .as_ref()
+            .map(|_| self.enter_snapshot(storage))
+            .transpose()?;
         let bound = self.bound.as_ref().expect("bound cursor query");
         let source = self.retained.as_mut().expect("retained cursor input");
         // Retention stores bytes in this allocation, never the movable Arena object.
@@ -686,6 +691,11 @@ impl CursorQuery {
         work: &Arena,
         buffers: &mut crate::storage::RowCursorBuffers,
     ) -> Result<(), SqlError> {
+        let _snapshot = self
+            .snapshot
+            .as_ref()
+            .map(|_| self.enter_snapshot(storage))
+            .transpose()?;
         let source = self.retained.as_mut().expect("retained cursor input");
         // Retention stores bytes in this allocation, never the movable Arena object.
         let arena: &'static Arena = unsafe { &*(&self.arena as *const Arena) };

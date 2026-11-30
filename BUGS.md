@@ -10,6 +10,9 @@ release. The [resumability milestone](PLAN.md#pause-and-resume-every-query-path)
 tracks fixes for joins that fell back to materialization during cursor reads,
 sorting and grouping. Retained readers keep their position when a `DISTINCT ON`
 comparison or a later transition of the same aggregate input row waits.
+Declared readers apply their opening snapshot to deferred scans. `IN` and
+`ANY` validate their operator before a subquery can become a join. Modeled
+scans and nested loops retain the current row while qualifications wait.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
 Unfinished work belongs in [PLAN.md](PLAN.md). Add a row here only with a

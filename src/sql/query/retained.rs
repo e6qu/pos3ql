@@ -1528,7 +1528,9 @@ fn retained_join_scope<'a>(
         } else {
             &from.joins[table - 1].table
         };
-        if join::item_shape(tref, storage, txid, arena).is_none() {
+        if !(tref.lateral && tref.subquery.is_some())
+            && join::item_shape(tref, storage, txid, arena).is_none()
+        {
             return Ok(None);
         }
     }
@@ -1581,7 +1583,7 @@ fn retained_join_scope<'a>(
                             Some(aggregates) => {
                                 grouping::independent_of_input_order(aggregates, &columns, arena)
                             }
-                            None => modeled_sort_admitted(statement, &model),
+                            None => modeled_sort_admitted(&model),
                         }
                         && pulled_join_admitted(statement, storage, txid, planning)?,
                 ))
@@ -1626,16 +1628,13 @@ fn retained_join_scope<'a>(
     )))
 }
 
-/// A join already in order can pass rows through. A full retained sort
-/// handles unbounded ORDER BY. Incremental and top-N sorts need their own
-/// tuple selection rules.
-fn modeled_sort_admitted(
-    statement: &Select<'_>,
-    model: &super::index_paths::join_query::ModeledJoin<'_>,
-) -> bool {
-    model.plan.upper.sort.is_none_or(|(_, _, presorted)| {
-        presorted == 0 && statement.limit.is_none() && statement.offset.is_none()
-    })
+/// A presorted prefix names the retained sort keys that mark each batch.
+fn modeled_sort_admitted(model: &super::index_paths::join_query::ModeledJoin<'_>) -> bool {
+    model
+        .plan
+        .upper
+        .sort
+        .is_none_or(|(_, _, presorted)| usize::from(presorted) <= model.sort_items.len())
 }
 
 /// The modeled join evaluates the entire WHERE clause. Any remaining
@@ -2360,6 +2359,7 @@ impl<'a> RetainedSelect<'a> {
             &crate::sql::eval::NO_HOOKS,
             None,
         )?;
+        self.plan.set_sort_bound(offset, count);
         *self.plan.bounds_mut() = RowBounds::Active {
             skip: 0,
             remaining: u64::MAX,
@@ -4058,7 +4058,7 @@ impl<'a> RetainedSelect<'a> {
             }
             Ok::<_, SqlError>(())
         };
-        let (leaf, needs_sort) = match reader {
+        let (leaf, sort_prefix) = match reader {
             JoinReader::Levels(shape) => {
                 for (table, item) in shape.items.iter().enumerate().take(scope.n) {
                     if matches!(item, Some(join::ItemShape::Table)) {
@@ -4072,7 +4072,7 @@ impl<'a> RetainedSelect<'a> {
                     PlanNode::Join(join::open_levels(
                         storage, txid, from, &scope, &shape, demand, &columns, eliminated, arena,
                     )?),
-                    true,
+                    Some(&[][..]),
                 )
             }
             JoinReader::Modeled => {
@@ -4086,24 +4086,32 @@ impl<'a> RetainedSelect<'a> {
                     return Ok(None);
                 };
                 if !super::join_exec::pulls(&model)
-                    || aggregates.is_none() && !modeled_sort_admitted(statement, &model)
+                    || aggregates.is_none() && !modeled_sort_admitted(&model)
                 {
                     return Ok(None);
                 }
-                let needs_sort = model.plan.upper.sort.is_some();
+                let sort_prefix = model
+                    .plan
+                    .upper
+                    .sort
+                    .map(|(_, _, presorted)| &model.sort_items[..usize::from(presorted)]);
                 let modeled = super::join_exec::ModeledPull::new(
                     storage, txid, model, &scope, params, arena,
                 )?;
                 for table in modeled.tables(&scope) {
                     lock(table)?;
                 }
-                (PlanNode::Modeled(modeled), needs_sort)
+                (PlanNode::Modeled(modeled), sort_prefix)
             }
         };
-        let sort = if self_sorts && needs_sort && aggregates.is_none() {
-            Some(sort::SortState::new(
-                storage, txid, statement, items, &scope, &columns, arena,
-            )?)
+        let sort = if let Some(prefix) = sort_prefix
+            && self_sorts
+            && aggregates.is_none()
+        {
+            Some(
+                sort::SortState::new(storage, txid, statement, items, &scope, &columns, arena)?
+                    .with_presorted(prefix),
+            )
         } else {
             None
         };
@@ -4519,22 +4527,22 @@ impl<'a> RetainedSelect<'a> {
     {
         self.start_generator(storage, txid, state_arena, params)?;
         if let RowBounds::Unstarted { limit, offset } = self.plan.bounds() {
-            *self.plan.bounds_mut() = RowBounds::Active {
-                skip: super::super::exec::eval_offset_pub(
-                    offset,
-                    work,
-                    params,
-                    &crate::sql::eval::NO_HOOKS,
-                    None,
-                )?,
-                remaining: super::super::exec::eval_limit_pub(
-                    limit,
-                    work,
-                    params,
-                    &crate::sql::eval::NO_HOOKS,
-                    None,
-                )?,
-            };
+            let skip = super::super::exec::eval_offset_pub(
+                offset,
+                work,
+                params,
+                &crate::sql::eval::NO_HOOKS,
+                None,
+            )?;
+            let remaining = super::super::exec::eval_limit_pub(
+                limit,
+                work,
+                params,
+                &crate::sql::eval::NO_HOOKS,
+                None,
+            )?;
+            self.plan.set_sort_bound(skip, remaining);
+            *self.plan.bounds_mut() = RowBounds::Active { skip, remaining };
         }
         self.prepare_statement_row(
             storage,

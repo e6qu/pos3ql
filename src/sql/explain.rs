@@ -17494,7 +17494,7 @@ pub(super) fn lateral_subquery_plan<'a>(
 }
 
 /// The top node of [`lateral_subquery_plan`]: its startup and total costs,
-/// rows and width.
+/// rows, width and whether it reads through a sequential scan and optional limit.
 pub(crate) fn lateral_subquery_costs(
     storage: &Storage,
     txid: u32,
@@ -17502,12 +17502,25 @@ pub(crate) fn lateral_subquery_costs(
     select: &Select<'_>,
     outer: Relids,
     arena: &Arena,
-) -> Result<Option<(f64, f64, f64, u32)>, SqlError> {
+) -> Result<Option<(f64, f64, f64, u32, bool)>, SqlError> {
     Ok(
         lateral_subquery_plan(storage, txid, scope, select, outer, BlockId::ROOT, arena)?.map(
             |plan| {
                 let top = &plan.nodes[0];
-                (top.startup_cost, top.total_cost, top.rows, top.width)
+                let sequential = match &plan.nodes[..plan.count] {
+                    [scan] => scan.name.as_str() == "Seq Scan",
+                    [limit, scan] => {
+                        limit.name.as_str() == "Limit" && scan.name.as_str() == "Seq Scan"
+                    }
+                    _ => false,
+                };
+                (
+                    top.startup_cost,
+                    top.total_cost,
+                    top.rows,
+                    top.width,
+                    sequential,
+                )
             },
         ),
     )

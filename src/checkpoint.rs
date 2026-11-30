@@ -23470,7 +23470,7 @@ mod stored_dependency_tests {
         value_indexes.max_value_indexes += 1;
         assert_eq!(
             Checkpointer::budget_bytes(&value_indexes) - base_bytes,
-            3 * core::mem::size_of::<BlockId>() + core::mem::size_of::<ValueInstall>()
+            2 * core::mem::size_of::<BlockId>() + core::mem::size_of::<ValueInstall>()
         );
 
         let mut overlay_slots = base.clone();

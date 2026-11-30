@@ -12,7 +12,7 @@
 use super::*;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::Collation;
-use crate::sql::pg_qsort::{RunScratch, pg_tuplesort, pg_tuplesort_runs};
+use crate::sql::pg_qsort::{RunScratch, pg_incremental_sort, pg_tuplesort, pg_tuplesort_runs};
 
 #[derive(Clone, Copy)]
 pub(super) struct SortKey<'a> {
@@ -45,6 +45,8 @@ pub(super) struct SortState<'a> {
     bytes: MutableSlice<u8>,
     order: MutableSlice<u32>,
     tuples: Option<&'a super::instrument::SortTuples>,
+    presorted: &'a [u8],
+    bound: Option<usize>,
     filled: bool,
     next: usize,
     current: Option<usize>,
@@ -323,6 +325,8 @@ impl<'a> SortState<'a> {
             bytes: pool.lease(0).map_err(sort_full)?,
             order: pool.lease(0).map_err(sort_full)?,
             tuples,
+            presorted: &[],
+            bound: None,
             filled: false,
             next: 0,
             current: None,
@@ -331,6 +335,19 @@ impl<'a> SortState<'a> {
 
     pub(super) fn filled(&self) -> bool {
         self.filled
+    }
+
+    pub(super) fn with_presorted(mut self, keys: &'a [u8]) -> Self {
+        self.presorted = keys;
+        self
+    }
+
+    pub(super) fn set_bound(&mut self, skip: u64, remaining: u64) {
+        let rank = skip.saturating_add(remaining);
+        // tuplesort_set_bound declines a bound above INT_MAX / 2.
+        if self.unique == 0 && rank > 0 && rank <= (i32::MAX as u64) / 2 {
+            self.bound = Some(rank as usize);
+        }
     }
 
     /// Values item `index` saves before the sort.
@@ -411,33 +428,38 @@ impl<'a> SortState<'a> {
         let bytes = self.bytes.as_slice();
         let entries = self.entries.as_slice();
         let row = |(start, length): (u32, u32)| &bytes[start as usize..(start + length) as usize];
-        let mut compare = |left, right| {
+        let compare_key = |left: u32, right: u32, column: usize| {
             let left_row = row(entries[left as usize]);
             let right_row = row(entries[right as usize]);
-            for (column, key) in keys.iter().enumerate() {
-                let left_value = crate::sql::exec::ProjectedValue::column(left_row, column);
-                let right_value = crate::sql::exec::ProjectedValue::column(right_row, column);
-                let ordering = match (left_value.is_null(), right_value.is_null()) {
-                    (true, true) => core::cmp::Ordering::Equal,
-                    (true, false) if key.nulls_first => core::cmp::Ordering::Less,
-                    (true, false) => core::cmp::Ordering::Greater,
-                    (false, true) if key.nulls_first => core::cmp::Ordering::Greater,
-                    (false, true) => core::cmp::Ordering::Less,
-                    (false, false) => {
-                        let compared = super::materialize::compare_materialized_key(
-                            storage,
-                            txid,
-                            key.collation,
-                            left_value,
-                            right_value,
-                        )?;
-                        if key.descending {
-                            compared.reverse()
-                        } else {
-                            compared
-                        }
+            let key = keys[column];
+            let left_value = crate::sql::exec::ProjectedValue::column(left_row, column);
+            let right_value = crate::sql::exec::ProjectedValue::column(right_row, column);
+            let ordering = match (left_value.is_null(), right_value.is_null()) {
+                (true, true) => core::cmp::Ordering::Equal,
+                (true, false) if key.nulls_first => core::cmp::Ordering::Less,
+                (true, false) => core::cmp::Ordering::Greater,
+                (false, true) if key.nulls_first => core::cmp::Ordering::Greater,
+                (false, true) => core::cmp::Ordering::Less,
+                (false, false) => {
+                    let compared = super::materialize::compare_materialized_key(
+                        storage,
+                        txid,
+                        key.collation,
+                        left_value,
+                        right_value,
+                    )?;
+                    if key.descending {
+                        compared.reverse()
+                    } else {
+                        compared
                     }
-                };
+                }
+            };
+            Ok(ordering)
+        };
+        let mut compare = |left, right| {
+            for column in 0..keys.len() {
+                let ordering = compare_key(left, right, column)?;
                 if !ordering.is_eq() {
                     return Ok(ordering);
                 }
@@ -445,12 +467,43 @@ impl<'a> SortState<'a> {
             Ok(core::cmp::Ordering::Equal)
         };
         let pool = storage.plan_build();
+        if !self.presorted.is_empty() {
+            let count = entries.len();
+            let mut scratch = pool.lease::<u32>(3 * count).map_err(sort_full)?;
+            for _ in 0..3 * count {
+                scratch.push_reserved(0).map_err(sort_full)?;
+            }
+            let (workspace, output) = scratch.as_mut_slice().split_at_mut(2 * count);
+            let (kept, _) = pg_incremental_sort(
+                self.order.as_slice(),
+                workspace,
+                output,
+                self.bound,
+                &mut |left, right| {
+                    for &key in self.presorted {
+                        if !compare_key(left, right, usize::from(key))?.is_eq() {
+                            return Ok(false);
+                        }
+                    }
+                    Ok(true)
+                },
+                &mut compare,
+                &mut |_, _, _| Ok(()),
+            )?;
+            self.order.as_mut_slice()[..kept].copy_from_slice(&output[..kept]);
+            self.order.truncate(kept);
+            self.filled = true;
+            self.next = 0;
+            return Ok(());
+        }
         let mut runs = pool.lease::<u32>(0).map_err(sort_full)?;
         let mut merge_order = None;
+        let mut heap_bound = None;
         if let Some(tuples) = self.tuples {
+            let tuples = tuples.bounded(self.bound.is_some());
             let first = entries.first().copied().map(row);
             let source = super::postgres_memory::SizeSource { storage, txid };
-            let mut model = tuples.model(first, None);
+            let mut model = tuples.model(first, self.bound);
             for &entry in entries {
                 if let Some(length) = tuples.push(source, &mut model, first, row(entry))? {
                     runs.push(length as u32).map_err(sort_full)?;
@@ -460,6 +513,9 @@ impl<'a> SortState<'a> {
                 runs.push(length as u32).map_err(sort_full)?;
             }
             merge_order = model.merge_order();
+            if model.bounded() {
+                heap_bound = self.bound;
+            }
         }
         if let Some(merge_order) = merge_order {
             let bounds_len = 2 * (runs.len() + 1);
@@ -484,7 +540,8 @@ impl<'a> SortState<'a> {
                 &mut compare,
             )?;
         } else {
-            pg_tuplesort(self.order.as_mut_slice(), None, &mut compare)?;
+            let kept = pg_tuplesort(self.order.as_mut_slice(), heap_bound, &mut compare)?;
+            self.order.truncate(kept);
         }
         self.filled = true;
         self.next = 0;
@@ -495,7 +552,7 @@ impl<'a> SortState<'a> {
     /// `DISTINCT ON`, a row whose expressions equal its predecessor's is
     /// skipped.
     pub(super) fn advance(&mut self, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
-        while self.next < self.entries.len() {
+        while self.next < self.order.len() {
             let index = self.next;
             let duplicate =
                 index > 0 && self.unique > 0 && self.same_distinct(storage, txid, index)?;

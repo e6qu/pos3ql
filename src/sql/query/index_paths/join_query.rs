@@ -6633,6 +6633,9 @@ pub(crate) struct LateralRel<'a> {
     pub(crate) rows: f64,
     /// Each output column's width (`set_subquery_size_estimates`).
     pub(crate) widths: &'a [f64],
+    pub(crate) source_slot: usize,
+    /// An inner scan and bounds that the retained executor can run directly.
+    pub(crate) retained_sequential: bool,
 }
 
 /// Whether `expression` reads a statement parameter, which a custom plan
@@ -6828,7 +6831,7 @@ fn lateral_rel<'a>(
     {
         return Ok(None);
     }
-    let Some((startup, total, rows, _)) =
+    let Some((startup, total, rows, _, sequential)) =
         crate::sql::explain::lateral_subquery_costs(storage, txid, scope, select, relids, arena)?
     else {
         return Ok(None);
@@ -6843,6 +6846,21 @@ fn lateral_rel<'a>(
         total,
         rows: super::clamp_row_est(rows),
         widths,
+        source_slot: slot,
+        retained_sequential: sequential
+            && select.order_by.is_empty()
+            && select
+                .where_clause
+                .is_none_or(|condition| !condition.calls_routine())
+            && select.items.iter().all(|item| match item {
+                SelectItem::Wildcard(_) => true,
+                SelectItem::Expr { expression, .. } => matches!(expression, Expr::Column { .. }),
+                _ => false,
+            })
+            && [select.limit, select.offset]
+                .into_iter()
+                .flatten()
+                .all(|bound| matches!(bound, Expr::Int(_) | Expr::Null)),
     }))
 }
 

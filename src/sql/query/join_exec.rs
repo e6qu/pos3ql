@@ -483,6 +483,26 @@ pub(super) struct JoinContext<'r, 'a> {
 }
 
 impl<'r, 'a> JoinContext<'r, 'a> {
+    fn fill_parameter_row(
+        &self,
+        bound: &[Option<BaseRow<'a>>],
+        parameterized_by: Relids,
+        values: &mut [Datum<'a>],
+        forms: &mut [StoredForm],
+    ) {
+        values.fill(Datum::Null);
+        for (table, bound) in bound.iter().enumerate().take(self.scope.n) {
+            if let Some(row) = bound
+                && parameterized_by.contains(table as u32)
+            {
+                let columns = self.columns_of(row.values);
+                let start = self.offsets[table];
+                values[start..start + columns.len()].copy_from_slice(columns);
+            }
+        }
+        self.flat_forms(bound, Some(parameterized_by), forms);
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         storage: &'r Storage,
@@ -722,13 +742,13 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             rowids: &[],
             visible: self.scope.n,
         };
-        let value =
-            crate::sql::eval::eval_full(expression, self.arena, self.params, &row, self.hooks)?;
-        let holds = matches!(value, Datum::Bool(true));
+        let holds =
+            crate::sql::eval::eval_full(expression, self.arena, self.params, &row, self.hooks)
+                .map(|value| matches!(value, Datum::Bool(true)));
         // SAFETY: nothing the evaluation allocated outlives it: the result
         // was read as a flag.
         unsafe { self.arena.rewind_to(mark) };
-        Ok(holds)
+        holds
     }
 
     fn keys(keys: &KeySides) -> impl Iterator<Item = &((usize, usize), (usize, usize))> {

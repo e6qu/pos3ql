@@ -24,7 +24,8 @@
 //! leases ([`memo`]), evicting as PostgreSQL does.
 //!
 //! Every node of the join search's plans runs here. A retained reader
-//! holds a plan scanning no `LATERAL` item ([`pulls`]); the general
+//! holds a plan whose scans can resume, including sequential `LATERAL`
+//! subqueries ([`pulls`]); the general
 //! executor reads every plan ([`ModeledPull::general`], from
 //! [`super::run_modeled`]): its consumers keep the joined rows they are
 //! passed, so no row is released there, a store keeps its rows bound as
@@ -45,19 +46,21 @@ use std::sync::Arc;
 use super::super::instrument;
 
 mod hash;
+mod lateral;
 mod list;
 mod memo;
 mod merge;
 
 use list::{ListError, NodeList, Space};
 
-/// Whether every node of `model`'s plan runs as a pull node: every node
-/// but a scan of a `LATERAL` item, which reads its own subquery.
+/// Whether each scan of the chosen plan can resume independently.
 pub(crate) fn pulls(model: &ModeledJoin<'_>) -> bool {
     fn path_pulls(model: &ModeledJoin<'_>, id: u32) -> bool {
         match model.plan.path(id).kind {
             PathKind::Dummy => true,
-            PathKind::Scan { rel, .. } => model.rels[usize::from(rel)].lateral.is_none(),
+            PathKind::Scan { rel, .. } => model.rels[usize::from(rel)]
+                .lateral
+                .is_none_or(|lateral| lateral.retained_sequential),
             PathKind::Material { input }
             | PathKind::Unique { input, .. }
             | PathKind::Memoize { input, .. } => path_pulls(model, input),
@@ -78,6 +81,12 @@ enum LoopPhase {
     Outer,
     /// The next call reads the current outer row's next inner row.
     Inner,
+    /// Both inputs stay bound while the join qualifications run.
+    Match,
+    /// The matched pair is ready for qualifications that filter joined rows.
+    FilterMatch,
+    /// The outer row is NULL-extended and waits for output qualifications.
+    FilterUnmatched,
     Done,
 }
 
@@ -555,6 +564,7 @@ enum Record<'a> {
         record: ScanRecord<'a>,
         /// The arena's frontier before the current row.
         mark: Option<ArenaMark>,
+        projecting: bool,
     },
     NestLoop {
         phase: LoopPhase,
@@ -587,6 +597,7 @@ enum Record<'a> {
         filled: bool,
         at: usize,
     },
+    RetainedLateral(lateral::LateralScan<'a>),
     MergeJoin(merge::MergeRecord<'a>),
 }
 
@@ -852,8 +863,8 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
         keep: bool,
     ) -> Result<Self, SqlError> {
         let model: &ModeledJoin<'a> = owned.borrow();
-        // A retained reader reads no `LATERAL` subquery, which reruns at
-        // each outer row; the general executor reads every plan.
+        // The general executor also reads lateral subqueries that need
+        // their own executor.
         debug_assert!(keep || pulls(model));
         let params: &'a [Datum<'a>] = arena.alloc_slice_copy(params).map_err(|_| arena_full())?;
         let scope = model.scope(written);
@@ -894,15 +905,23 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
         for id in 0..paths {
             let record = match model.plan.paths[id].kind {
                 _ if !reached[id] => Record::Idle,
-                PathKind::Scan { rel, .. } if model.rels[usize::from(rel)].lateral.is_some() => {
-                    Record::Lateral {
-                        store: MaterialStore::new(&space)?,
-                        filled: false,
-                        at: 0,
-                    }
-                }
                 PathKind::Scan { rel, path } => {
                     let modeled = model.rels[usize::from(rel)];
+                    if let Some(lateral) = modeled.lateral {
+                        let record = if keep {
+                            Record::Lateral {
+                                store: MaterialStore::new(&space)?,
+                                filled: false,
+                                at: 0,
+                            }
+                        } else {
+                            Record::RetainedLateral(lateral::LateralScan::open(
+                                storage, txid, lateral, &layout, arena, hooks,
+                            )?)
+                        };
+                        records.push_reserved(record).map_err(node_pool_full)?;
+                        continue;
+                    }
                     let scan = modeled.scan(storage, txid, path, params, arena)?;
                     let _block =
                         instrument::enter_block(block.child(scan_segment(usize::from(rel))));
@@ -931,6 +950,7 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
                                 .map_err(|_| arena_full())?,
                         },
                         mark: None,
+                        projecting: false,
                     }
                 }
                 PathKind::NestLoop { .. } => Record::NestLoop {
@@ -1016,12 +1036,14 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
         let model = self.model.borrow();
         let scope = model.scope(written);
         model
-            .plan
-            .paths
+            .rels
             .iter()
-            .filter_map(move |path| match path.kind {
-                PathKind::Scan { rel, .. } => Some(scope.slots[usize::from(rel)]),
-                _ => None,
+            .enumerate()
+            .filter_map(move |(table, relation)| {
+                let slot = relation
+                    .lateral
+                    .map_or(scope.slots[table], |lateral| lateral.source_slot);
+                (slot != usize::MAX).then_some(slot)
             })
     }
 
@@ -1039,8 +1061,10 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
     /// Ends every scan; nothing is read again.
     pub(crate) fn close(&mut self) {
         for record in self.records.iter_mut() {
-            if let Record::Scan { record, .. } = record {
-                record.node.stop();
+            match record {
+                Record::Scan { record, .. } => record.node.stop(),
+                Record::RetainedLateral(lateral) => lateral.stop(),
+                _ => {}
             }
         }
         self.done = true;
@@ -1063,15 +1087,21 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
         for record in self.records.iter_mut() {
             match record {
                 Record::Idle => {}
-                Record::Scan { record, mark } => {
+                Record::Scan {
+                    record,
+                    mark,
+                    projecting,
+                } => {
                     record.node.rescan();
                     *mark = None;
+                    *projecting = false;
                 }
                 Record::Lateral { store, filled, at } => {
                     store.clear();
                     *filled = false;
                     *at = 0;
                 }
+                Record::RetainedLateral(lateral) => lateral.rescan(),
                 Record::NestLoop { phase, matched } => {
                     *phase = LoopPhase::Outer;
                     *matched = false;
@@ -1335,7 +1365,11 @@ impl<'a> Step<'_, '_, 'a> {
             PathKind::Scan { rel, .. }
                 if self.cx.model.rels[usize::from(rel)].lateral.is_some() =>
             {
-                self.lateral(id, usize::from(rel))
+                if self.keep {
+                    self.lateral(id, usize::from(rel))
+                } else {
+                    self.retained_lateral(id, usize::from(rel))
+                }
             }
             PathKind::Scan { rel, .. } => self.scan(id, usize::from(rel)),
             PathKind::Material { input } => self.material(id, input),
@@ -1371,32 +1405,34 @@ impl<'a> Step<'_, '_, 'a> {
                             self.set_loop(id, LoopPhase::Inner, false);
                         }
                         LoopPhase::Inner => {
-                            if !self.next(inner)? {
+                            if self.next(inner)? {
+                                self.set_loop(id, LoopPhase::Match, matched);
+                            } else if !matched && jointype.fills_outer() {
+                                self.cx.null_extend(self.bound, inner_relids);
+                                self.set_loop(id, LoopPhase::FilterUnmatched, false);
+                            } else {
                                 self.set_loop(id, LoopPhase::Outer, matched);
-                                if !matched && jointype.fills_outer() {
-                                    self.cx.null_extend(self.bound, inner_relids);
-                                    if self.cx.equal(self.bound, &other_quals)? {
-                                        return Ok(true);
-                                    }
-                                    join.filtered();
-                                }
-                                continue;
                             }
+                        }
+                        LoopPhase::Match => {
                             if !self.cx.equal(self.bound, &join_quals)? {
                                 join.join_filtered();
-                                continue;
-                            }
-                            if jointype == JoinType::Anti {
+                                self.set_loop(id, LoopPhase::Inner, matched);
+                            } else if jointype == JoinType::Anti {
                                 self.set_loop(id, LoopPhase::Outer, true);
-                                continue;
+                            } else {
+                                self.set_loop(id, LoopPhase::FilterMatch, true);
                             }
-                            let phase = if single_match {
+                        }
+                        phase @ (LoopPhase::FilterMatch | LoopPhase::FilterUnmatched) => {
+                            let passes = self.cx.equal(self.bound, &other_quals)?;
+                            let next = if single_match || phase == LoopPhase::FilterUnmatched {
                                 LoopPhase::Outer
                             } else {
                                 LoopPhase::Inner
                             };
-                            self.set_loop(id, phase, true);
-                            if self.cx.equal(self.bound, &other_quals)? {
+                            self.set_loop(id, next, matched);
+                            if passes {
                                 return Ok(true);
                             }
                             join.filtered();
@@ -1500,9 +1536,14 @@ impl<'a> Step<'_, '_, 'a> {
         self.nodes[id as usize].execution = Execution::Fresh;
         match self.cx.model.plan.path(id).kind {
             PathKind::Scan { .. } => match &mut self.records[id as usize] {
-                Record::Scan { record, mark } => {
+                Record::Scan {
+                    record,
+                    mark,
+                    projecting,
+                } => {
                     record.node.rescan();
                     *mark = None;
+                    *projecting = false;
                 }
                 Record::Lateral { store, filled, at } => {
                     if lateral_stopped(store, *filled, *at) {
@@ -1512,6 +1553,7 @@ impl<'a> Step<'_, '_, 'a> {
                     *at = 0;
                     store.clear();
                 }
+                Record::RetainedLateral(lateral) => lateral.rescan(),
                 _ => {}
             },
             PathKind::Material { .. } => {
@@ -1764,10 +1806,17 @@ impl<'a> Step<'_, '_, 'a> {
 
     fn scan(&mut self, id: u32, rel: usize) -> Result<bool, SqlError> {
         let cx = self.cx;
-        let Record::Scan { record, mark } = &mut self.records[id as usize] else {
+        let Record::Scan {
+            record,
+            mark,
+            projecting,
+        } = &mut self.records[id as usize]
+        else {
             unreachable!("a scan's record");
         };
-        Self::release(cx.arena, self.keep, mark);
+        if !*projecting && !record.node.has_input() {
+            Self::release(cx.arena, self.keep, mark);
+        }
         let ScanRecord {
             node,
             param,
@@ -1777,20 +1826,7 @@ impl<'a> Step<'_, '_, 'a> {
         // The bound rows of the relations the scan's join clauses read.
         let outer_row;
         let outer: Option<&dyn ColumnLookup<'a>> = if *param != Relids::EMPTY {
-            for table in 0..cx.scope.n {
-                let start = cx.offsets[table];
-                let width = cx.scope.stored_width(table);
-                let slots = &mut outer_values[start..start + width];
-                match self.bound[table] {
-                    Some(row) if param.contains(table as u32) => {
-                        let columns = cx.columns_of(row.values);
-                        slots[..columns.len()].copy_from_slice(columns);
-                        slots[columns.len()..].fill(Datum::Null);
-                    }
-                    _ => slots.fill(Datum::Null),
-                }
-            }
-            cx.flat_forms(self.bound, Some(*param), outer_forms);
+            cx.fill_parameter_row(self.bound, *param, outer_values, outer_forms);
             outer_row = JoinRow {
                 scope: cx.scope,
                 values: JoinRowValues::Flat {
@@ -1808,40 +1844,55 @@ impl<'a> Step<'_, '_, 'a> {
         // The scan's nodes, and the expressions its rows compute, count in
         // its relation's block.
         let _block = instrument::enter_block(self.block.child(scan_segment(rel)));
-        if !node.next(
-            cx.storage,
-            self.scratch.reborrow(),
-            cx.arena,
-            cx.params,
-            cx.hooks,
-            outer,
-        )? {
+        if !*projecting
+            && !node.next(
+                cx.storage,
+                self.scratch.reborrow(),
+                cx.arena,
+                cx.params,
+                cx.hooks,
+                outer,
+            )?
+        {
             return Ok(false);
         }
-        let columns = node.values();
-        let values = cx
-            .arena
-            .alloc_slice_with(columns.len() + cx.model.expressions.len(), |_| Datum::Null)
-            .map_err(|_| arena_full())?;
-        values[..columns.len()].copy_from_slice(columns);
-        // The relation's expression members, computed by its scan.
-        let row = node.row();
-        for (at, expression) in cx.model.expressions.iter().enumerate() {
-            if expression.of(rel) {
-                values[columns.len() + at] = crate::sql::eval::eval_full(
-                    expression.expression,
-                    cx.arena,
-                    cx.params,
-                    &row,
-                    cx.hooks,
-                )?;
+        *projecting = true;
+        let projection = cx.arena.mark();
+        let projected = (|| {
+            let columns = node.values();
+            let values = cx
+                .arena
+                .alloc_slice_with(columns.len() + cx.model.expressions.len(), |_| Datum::Null)
+                .map_err(|_| arena_full())?;
+            values[..columns.len()].copy_from_slice(columns);
+            let row = node.row();
+            for (at, expression) in cx.model.expressions.iter().enumerate() {
+                if expression.of(rel) {
+                    values[columns.len() + at] = crate::sql::eval::eval_full(
+                        expression.expression,
+                        cx.arena,
+                        cx.params,
+                        &row,
+                        cx.hooks,
+                    )?;
+                }
+            }
+            Ok(BaseRow {
+                values,
+                forms: node.stored_forms(cx.arena)?,
+                rowid: node.rowid(),
+            })
+        })();
+        match projected {
+            Ok(row) => self.bound[rel] = Some(row),
+            Err(error) => {
+                // SAFETY: the failed projection bound no values. The scan's row
+                // and the outer bindings predate the mark and stay available.
+                unsafe { cx.arena.rewind_to(projection) };
+                return Err(error);
             }
         }
-        self.bound[rel] = Some(BaseRow {
-            values,
-            forms: node.stored_forms(cx.arena)?,
-            rowid: node.rowid(),
-        });
+        *projecting = false;
         Ok(true)
     }
 

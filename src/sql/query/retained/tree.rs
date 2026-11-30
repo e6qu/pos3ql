@@ -525,7 +525,9 @@ fn advance<'a>(
             }
             let pending = scan.pending.as_mut().expect("captured statement row");
             if !pending.counted {
-                if let RetainedSource::Physical(cursor) = &scan.source {
+                if matches!(&pending.row, RetainedRow::Physical(_))
+                    && let RetainedSource::Physical(cursor) = &scan.source
+                {
                     cursor
                         .relation_read()
                         .record_tuple(pull.storage, pull.txid)?;

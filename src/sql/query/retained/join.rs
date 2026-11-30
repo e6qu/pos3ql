@@ -1012,7 +1012,11 @@ impl<'a> JoinState<'a> {
                 };
                 match row {
                     Some(row) => {
-                        if let RetainedSource::Physical(cursor) = &level.scan.source {
+                        // Hash rows have already been counted by build_hash;
+                        // their physical source is closed after the build.
+                        if matches!(&row, RetainedRow::Physical(_))
+                            && let RetainedSource::Physical(cursor) = &level.scan.source
+                        {
                             cursor.relation_read().record_tuple(storage, txid)?;
                         }
                         level.scan.pending = Some(PendingRow {

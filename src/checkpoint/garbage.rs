@@ -124,9 +124,6 @@ impl Checkpointer {
             }
             self.garbage_sst_roots.push(prev.handle);
         }
-        self.garbage_sst_roots
-            .sort_unstable_by_key(|handle| handle.roster);
-        self.garbage_sst_roots.dedup_by_key(|handle| handle.roster);
         for h in self.garbage_sst_roots.iter().copied() {
             keep.insert_root(h.roster, BlockType::SstRoster)?;
         }
@@ -146,48 +143,24 @@ impl Checkpointer {
                     .spill_generations()
                     .handle(index)
                     .expect("installed generation position");
-                if self
-                    .garbage_sst_roots
-                    .binary_search_by_key(&handle.roster, |h| h.roster)
-                    .is_err()
-                {
-                    keep.insert_root(handle.roster, BlockType::SstRoster)?;
-                }
+                keep.insert_root(handle.roster, BlockType::SstRoster)?;
             }
         }
         if let Some(job) = &self.merge_job {
             for source in [job.old0.handle, job.old1.handle] {
-                if self
-                    .garbage_sst_roots
-                    .binary_search_by_key(&source.roster, |h| h.roster)
-                    .is_err()
-                {
-                    keep.insert_root(source.roster, BlockType::SstRoster)?;
-                }
+                keep.insert_root(source.roster, BlockType::SstRoster)?;
             }
         }
         storage.copy_retained_index_roots(&mut self.garbage_index_roots)?;
-        for slot in 0..storage.physical_table_count() {
-            for binding in 0..storage.value_binding_count(slot) {
-                let Some(handle) = storage.value_binding_handle(slot, binding) else {
-                    continue;
-                };
-                if self.garbage_index_roots.contains(&handle.roster) {
-                    continue;
-                }
-                if self.garbage_index_roots.len() == self.garbage_index_roots.capacity() {
-                    return Err(sql_err!(
-                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                        "garbage collection index roots exceed fixed scratch capacity"
-                    ));
-                }
-                self.garbage_index_roots.push(handle.roster);
-            }
-        }
-        self.garbage_index_roots.sort_unstable();
-        self.garbage_index_roots.dedup();
         for roster in self.garbage_index_roots.iter().copied() {
             keep.insert_root(roster, BlockType::ValueIndexRoster)?;
+        }
+        for slot in 0..storage.physical_table_count() {
+            for binding in 0..storage.value_binding_count(slot) {
+                if let Some(handle) = storage.value_binding_handle(slot, binding) {
+                    keep.insert_root(handle.roster, BlockType::ValueIndexRoster)?;
+                }
+            }
         }
         Ok(())
     }

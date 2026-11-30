@@ -2003,25 +2003,6 @@ impl<'a> PlannedJoin<'a> {
     }
 }
 
-/// Whether the join search plans `statement`; the arena space the plan
-/// took is reclaimed.
-pub(crate) fn models_join<'a>(
-    storage: &Storage,
-    txid: u32,
-    statement: &'a Select<'a>,
-    scope: &QueryScope<'a>,
-    params: &[Datum<'a>],
-    arena: &'a Arena,
-) -> Result<bool, SqlError> {
-    let mark = arena.mark();
-    let modeled = modeled_join(storage, txid, statement, scope, params, arena, arena)
-        .map(|planned| planned.is_some());
-    // SAFETY: the answer and its error hold no arena data, and planning
-    // writes into nothing that outlives it.
-    unsafe { arena.rewind_to(mark) };
-    modeled
-}
-
 /// The FROM item count of `table`: one base relation, or a parenthesized
 /// join's members.
 fn leaf_count(table: &TableRef<'_>) -> usize {

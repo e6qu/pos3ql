@@ -83296,6 +83296,22 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
         false,
     );
     engine.create_backup("reader-ownership").unwrap();
+    let batch_key = |head: &str| {
+        let objects = namespace.borrow();
+        let head = std::str::from_utf8(objects.object_bytes(head).unwrap()).unwrap();
+        let first: u64 = head
+            .lines()
+            .find_map(|line| line.strip_prefix("first "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let digest = head
+            .lines()
+            .find_map(|line| line.strip_prefix("digest "))
+            .unwrap();
+        format!("commits/{first:020}-{digest}.batch")
+    };
+    let old_batch = batch_key("backups/reader-ownership/commit-head");
     let table = engine.storage.find_table("public", "owned_rows").unwrap();
     let old = engine
         .storage
@@ -83402,20 +83418,19 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
             .published_maintenance_pending()
     );
     assert!(namespace.borrow().object_bytes(&old_key).is_some());
+    assert!(namespace.borrow().object_bytes(&old_batch).is_some());
+    let live_batch = batch_key("commit-head");
+    assert_ne!(live_batch, old_batch);
     assert!(engine.delete_backup("reader-ownership").unwrap());
-    assert!(
-        engine
-            .ckpt
-            .as_ref()
-            .unwrap()
-            .published_maintenance_pending()
-    );
+    let checkpointer = engine.ckpt.as_ref().unwrap();
+    assert!(checkpointer.published_maintenance_pending());
+    assert!(checkpointer.commit_cleanup_pending());
     for _ in 0..256 {
         if !engine
             .ckpt
             .as_ref()
             .unwrap()
-            .published_maintenance_pending()
+            .maintenance_pending(&engine.storage)
         {
             break;
         }
@@ -83426,9 +83441,11 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
             .ckpt
             .as_ref()
             .unwrap()
-            .published_maintenance_pending()
+            .maintenance_pending(&engine.storage)
     );
     assert!(namespace.borrow().object_bytes(&old_key).is_none());
+    assert!(namespace.borrow().object_bytes(&old_batch).is_none());
+    assert!(namespace.borrow().object_bytes(&live_batch).is_some());
 
     drop((reader, writer, engine));
     std::fs::remove_dir_all(&config.data_dir).unwrap();

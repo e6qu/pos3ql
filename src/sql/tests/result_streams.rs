@@ -134,9 +134,11 @@ enum ColdRequest {
     /// A simple Query of an `EXISTS` subquery pulled up into a hash semi
     /// join of the cold table with itself.
     SemiJoinQuery,
+    PagedSemiJoin,
     /// A simple Query of a `NOT EXISTS` subquery pulled up into a hash anti
     /// join whose condition no hashed row meets.
     AntiJoinQuery,
+    PagedAntiJoin,
     /// A join with a bounded derived table, which the general executor
     /// materializes in an external run written to object storage. With no
     /// block cache, each restart after a cold read loses the blocks the last
@@ -167,6 +169,12 @@ fn result_streams_yield_on_cold_reads_after_delivered_rows() {
 #[test]
 fn paged_portals_yield_on_cold_reads_between_and_within_pages() {
     cold_result_stream("result-stream-cold-paged", ColdRequest::Paged);
+}
+
+#[test]
+fn paged_semi_and_anti_joins_stream_cold_tables() {
+    cold_result_stream("result-stream-cold-paged-semi", ColdRequest::PagedSemiJoin);
+    cold_result_stream("result-stream-cold-paged-anti", ColdRequest::PagedAntiJoin);
 }
 
 #[test]
@@ -304,6 +312,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::Union
             | ColdRequest::Join
             | ColdRequest::RightJoin
+            | ColdRequest::PagedSemiJoin
+            | ColdRequest::PagedAntiJoin
             | ColdRequest::Subquery
     );
     let mut config = test_config(name);
@@ -405,14 +415,24 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             ColdRequest::FullJoinQuery => query(
                 "SELECT a.id, a.code FROM cold_orders a FULL JOIN cold_orders b ON a.id = b.id",
             ),
-            ColdRequest::SemiJoinQuery => query(
-                "SELECT a.id, a.code FROM cold_orders a \
-                 WHERE EXISTS (SELECT 1 FROM cold_orders b WHERE b.id = a.id)",
-            ),
-            ColdRequest::AntiJoinQuery => query(
-                "SELECT a.id, a.code FROM cold_orders a WHERE NOT EXISTS \
-                 (SELECT 1 FROM cold_orders b WHERE b.id = a.id AND b.code <> a.code)",
-            ),
+            ColdRequest::SemiJoinQuery | ColdRequest::PagedSemiJoin => {
+                let sql = "SELECT a.id, a.code FROM cold_orders a \
+                           WHERE EXISTS (SELECT 1 FROM cold_orders b WHERE b.id = a.id)";
+                if paged {
+                    paged_request(sql, 50)
+                } else {
+                    query(sql)
+                }
+            }
+            ColdRequest::AntiJoinQuery | ColdRequest::PagedAntiJoin => {
+                let sql = "SELECT a.id, a.code FROM cold_orders a WHERE NOT EXISTS \
+                           (SELECT 1 FROM cold_orders b WHERE b.id = a.id AND b.code <> a.code)";
+                if paged {
+                    paged_request(sql, 50)
+                } else {
+                    query(sql)
+                }
+            }
             ColdRequest::SpooledJoin => query(
                 "SELECT a.id, a.code FROM cold_orders a \
                  JOIN (SELECT id FROM cold_orders OFFSET 0) b ON a.id = b.id",
@@ -559,6 +579,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::Union
         | ColdRequest::Join
         | ColdRequest::RightJoin
+        | ColdRequest::PagedSemiJoin
+        | ColdRequest::PagedAntiJoin
         | ColdRequest::Subquery => {
             // Each full page suspends; the unlimited Execute returns the rest.
             assert_eq!(kinds.iter().filter(|kind| **kind == b's').count(), 3);

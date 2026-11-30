@@ -2001,6 +2001,10 @@ impl Checkpointer {
         self.published_lsn_pending_maintenance.is_some()
     }
 
+    pub(crate) fn published_manifest_lsn(&self) -> Option<u64> {
+        self.manifest_present.then_some(self.manifest_lsn)
+    }
+
     pub(crate) fn commit_cleanup_pending(&self) -> bool {
         self.commit_prune_through.is_some()
     }
@@ -3625,7 +3629,11 @@ impl Checkpointer {
         Ok(floor)
     }
 
-    pub(crate) fn delete_backup(&mut self, name: &str) -> Result<bool, SqlError> {
+    pub(crate) fn delete_backup(
+        &mut self,
+        name: &str,
+        commit_prune_through: Option<u64>,
+    ) -> Result<bool, SqlError> {
         validate_backup_name(name)
             .map_err(|message| sql_err!(sqlstate::INVALID_PARAMETER_VALUE, "{message}"))?;
         match self.client.get(RESTORE_PENDING_KEY, None) {
@@ -3650,9 +3658,12 @@ impl Checkpointer {
         // rediscovered before the next retention decision.
         self.invalidate_backup_roster();
         // The manifest can be the last owner even with no subsequent writes.
-        // Schedule a fresh mark before deleting in case the last request lands
-        // but its response is lost.
+        // Schedule both inventories before deleting in case the last request
+        // lands but its response is lost.
         self.schedule_file_cleanup(self.manifest_lsn);
+        if let Some(lsn) = commit_prune_through {
+            self.schedule_commit_prune(lsn);
+        }
         for suffix in ["complete", "commit-head", "manifest"] {
             let key = stack_format!(128, "backups/{name}/{suffix}");
             self.client
@@ -21659,10 +21670,10 @@ mod stored_dependency_tests {
         assert!(storage.take_retained_file_reclamation());
         assert!(drain_block_gc(&mut checkpoint, &storage).unwrap());
         assert!(namespace.borrow().object_bytes(&old_key).is_some());
-        assert!(checkpoint.delete_backup("first").unwrap());
+        assert!(checkpoint.delete_backup("first", None).unwrap());
         assert!(drain_block_gc(&mut checkpoint, &storage).unwrap());
         assert!(namespace.borrow().object_bytes(&old_key).is_some());
-        assert!(checkpoint.delete_backup("second").unwrap());
+        assert!(checkpoint.delete_backup("second", None).unwrap());
         assert!(drain_block_gc(&mut checkpoint, &storage).unwrap());
         assert!(namespace.borrow().object_bytes(&old_key).is_none());
         assert!(namespace.borrow().object_bytes(&new_key).is_some());
@@ -22931,7 +22942,7 @@ mod stored_dependency_tests {
         assert!(!checkpointer.prune_backup_roster_loaded);
         assert!(checkpointer.prune_backup_scratch.is_empty());
         assert!(checkpointer.commit_garbage_scratch.is_empty());
-        assert!(checkpointer.delete_backup("old").unwrap());
+        assert!(checkpointer.delete_backup("old", None).unwrap());
         assert!(!checkpointer.prune_commit_batch(8).unwrap());
         assert_eq!(
             checkpointer
@@ -22956,7 +22967,7 @@ mod stored_dependency_tests {
                 oldest: Some(3)
             }
         ));
-        assert!(checkpointer.delete_backup("a").unwrap());
+        assert!(checkpointer.delete_backup("a", None).unwrap());
         assert!(matches!(
             checkpointer.commit_prune,
             CommitPruneProgress::Unloaded

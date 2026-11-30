@@ -3174,6 +3174,25 @@ impl<'a> RetainedSelect<'a> {
         reader_use: RetainedUse,
         statement_use: StatementUse,
     ) -> Result<Option<Self>, SqlError> {
+        // Open a pulled-up subquery on the same join nodes as the general
+        // executor, before checking for subqueries that still need a reader.
+        let statement = if statement
+            .where_clause
+            .is_some_and(|condition| condition.contains_subquery())
+        {
+            let pulled = super::pullup::pull_up_subqueries(statement, storage, txid, arena, None)?;
+            if pulled
+                .from
+                .as_ref()
+                .is_some_and(|from| from.joins.iter().any(|join| join.kind.is_semi_or_anti()))
+            {
+                pulled
+            } else {
+                statement
+            }
+        } else {
+            statement
+        };
         // A stream or statement returns its rows once, in order: it sorts
         // them itself. A declared cursor keeps its own ordered path.
         let self_sorts = sort::sorts(statement)
@@ -3202,24 +3221,6 @@ impl<'a> RetainedSelect<'a> {
                 || mode == RetainedMode::Cursor && reader_use == RetainedUse::Stream)
         {
             return Ok(None);
-        }
-        // Subqueries the planner pulls up into a join PostgreSQL's join
-        // search plans run in the general executor, which follows that plan.
-        if statement
-            .where_clause
-            .is_some_and(|condition| condition.contains_subquery())
-        {
-            let pulled = super::pullup::pull_up_subqueries(statement, storage, txid, arena, None)?;
-            if let Some(from) = pulled.from.as_ref()
-                && from.joins.iter().any(|join| join.kind.is_semi_or_anti())
-            {
-                let scope = QueryScope::resolve_schema(storage, from, txid, arena, None)?;
-                if super::index_paths::join_query::models_join(
-                    storage, txid, pulled, &scope, params, planning,
-                )? {
-                    return Ok(None);
-                }
-            }
         }
         if let Some(from) = statement.from.as_ref()
             && !from.joins.is_empty()

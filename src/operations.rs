@@ -102,7 +102,7 @@ pub fn delete_backup(config: &Config, name: &str) -> Result<bool, String> {
     if deleted {
         engine.finish_checkpoint_maintenance().map_err(|error| {
             format!(
-                "backup {name} deleted, but file cleanup failed: {}",
+                "backup {name} deleted, but cleanup failed: {}",
                 error.message.as_str()
             )
         })?;

@@ -851,7 +851,8 @@ work bound, not a latency guarantee.
   and its row-decoding context are committed.
 - **Merge:** combines saved generations, keeping versions needed by readers.
 - **Deletion:** respects current roots, retained readers and backups. Releasing
-  the final reader or deleting a backup schedules eligible file cleanup.
+  the final reader schedules eligible file cleanup. Deleting a backup also
+  schedules pruning of the journal covered by the published checkpoint.
   A retained sequential scan charges reads to its selected relation identity
   through transaction and savepoint completion.
 - **History cleanup and relocation:** visit the ordinary shared row pool once

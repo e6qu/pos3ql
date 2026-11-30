@@ -141,10 +141,11 @@ for several CPU workers.
   older report lists `orders` while `to_regclass('sales')` finds the renamed
   table).
 - [ ] Old rows, indexes and saved files stay until readers and backups finish
-  and are removed in bounded batches. Deleting a backup schedules a new
-  saved-file cleanup pass, including when the database has no newer writes.
-  A retained scan, a table replacement, a backup, and cold recovery share
-  an end-to-end regression.
+  and are removed in bounded batches. Deleting a backup schedules fresh
+  saved-file and journal cleanup, including when the database has no newer
+  writes. Root discovery deduplicates through the fixed keep-set. A retained
+  scan, a table replacement, a backup, and cold recovery share an end-to-end
+  regression.
 - [ ] Files of an unfinished checkpoint stay owned until its publication
   resolves; durable manifests never name unfinished uploads; switching output
   producers never cancels another job's files. File cleanup and physical
@@ -178,7 +179,10 @@ the pull executor.
    executor keeps node stores in statement memory so joins of 33 and 130
    relations fit (`972`, `978`). It runs each `LATERAL` subquery in full per
    outer row.
-2. [ ] Run a pulled-up subquery's join as a retained reader.
+2. [x] Run supported pulled-up subqueries on retained join nodes. `DECLARE`
+   keeps the join's input snapshots and produces rows on `FETCH`. Simple
+   queries and paged portals resume semi and anti joins on cold reads. The
+   remaining sort, group and `LATERAL` shapes are covered by the next step.
 3. [ ] Keep sorts on the `tuplesort` port, `HashAggregate` on `hashagg.rs`
    and `LATERAL` bodies as subtrees a retained reader can resume. An
    unbounded `ORDER BY` on a join larger than the statement arena needs

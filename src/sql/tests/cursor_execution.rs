@@ -1169,6 +1169,44 @@ fn cursor_retained_fetch_advances_only_requested_rows_and_keeps_opening_values()
 }
 
 #[test]
+fn cursor_retains_pulled_up_semi_and_anti_joins() {
+    let config = test_config("cursor-retained-pulled-up-joins");
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE candidates(id integer); CREATE TABLE selected(id integer); \
+         INSERT INTO candidates VALUES (1),(2),(3),(4),(5),(6); \
+         INSERT INTO selected VALUES (2),(2),(4),(6); ANALYZE candidates; ANALYZE selected; \
+         BEGIN; DECLARE matches NO SCROLL CURSOR FOR SELECT * FROM candidates a \
+           WHERE EXISTS (SELECT 1 FROM selected b WHERE b.id = a.id); \
+         DECLARE missing NO SCROLL CURSOR FOR SELECT * FROM candidates a \
+           WHERE NOT EXISTS (SELECT 1 FROM selected b WHERE b.id = a.id); \
+         DELETE FROM selected; INSERT INTO selected VALUES (1),(3),(5)",
+        true,
+    );
+    for (name, expected) in [("matches", ["2", "4", "6"]), ("missing", ["1", "3", "5"])] {
+        let (slot, _) = session
+            .cursors
+            .read_request(name, FetchMotion::Count(1), false)
+            .unwrap()
+            .expect("subquery join opens its retained reader at DECLARE");
+        assert_eq!(session.cursors.produced_rows(slot), 0);
+        let first = session.success(&mut engine, &format!("FETCH NEXT FROM {name}"), true);
+        assert_eq!(data_rows(&first).len(), 1);
+        assert_eq!(session.cursors.produced_rows(slot), 1);
+        let rest = session.success(&mut engine, &format!("FETCH ALL FROM {name}"), true);
+        let mut rows = data_rows(&first);
+        rows.extend(data_rows(&rest));
+        rows.sort_unstable();
+        assert_eq!(rows, expected);
+        assert_eq!(session.cursors.produced_rows(slot), 3);
+    }
+    session.success(&mut engine, "COMMIT", true);
+}
+
+#[test]
 fn cursor_retained_native_open_captures_inputs_and_fetch_into_uses_the_reader() {
     let config = test_config("cursor-retained-native");
     let mut budget = test_engine_budget(&config, 1 << 29);

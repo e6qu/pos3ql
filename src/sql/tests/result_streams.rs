@@ -197,8 +197,12 @@ fn paged_orders_and_groups_resume_a_modeled_join_on_cold_reads() {
 }
 
 #[test]
-fn paged_lateral_and_bounded_sorts_resume_on_cold_reads() {
+fn paged_lateral_resumes_on_cold_reads() {
     cold_result_stream("result-stream-cold-lateral", ColdRequest::PagedLateral);
+}
+
+#[test]
+fn paged_bounded_sort_resumes_on_cold_reads() {
     cold_result_stream("result-stream-cold-top-n", ColdRequest::PagedTopN);
 }
 
@@ -653,8 +657,9 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     assert_eq!(
         &kinds[kinds.len() - 2..],
         b"CZ",
-        "{:?}",
-        String::from_utf8_lossy(response[kinds.len() - 2].1)
+        "{name}: {:?}; {:?}",
+        String::from_utf8_lossy(response[kinds.len() - 2].1),
+        engine.result_stream_metrics(),
     );
     match request {
         ColdRequest::Grouped | ColdRequest::Distinct => {

@@ -2155,7 +2155,7 @@ fn modeled_join_over<'p, 'a: 'p>(
         if plain_table(storage, txid, scope, table, tref) {
             continue;
         }
-        match lateral_rel(storage, txid, from, scope, table, laterals, arena)? {
+        match lateral_rel(storage, txid, from, scope, table, laterals, arena, planning)? {
             Some(lateral) => laterals[table] = Some(lateral),
             None => return Ok(None),
         }
@@ -6654,6 +6654,10 @@ fn reads_parameter(expression: &Expr<'_>) -> bool {
 /// them another `LATERAL` subquery) in its `WHERE` only, reads no statement
 /// parameter, calls nothing volatile (its join runs it to its end) and is
 /// written after a comma or `CROSS JOIN`. `None` for any other relation.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a lateral plan separates retained and scratch memory"
+)]
 fn lateral_rel<'a>(
     storage: &Storage,
     txid: u32,
@@ -6662,6 +6666,7 @@ fn lateral_rel<'a>(
     table: usize,
     laterals: &[Option<LateralRel<'a>>],
     arena: &'a Arena,
+    planning: &Arena,
 ) -> Result<Option<LateralRel<'a>>, SqlError> {
     let tref = source(from, table);
     let Some(select) = tref.subquery else {
@@ -6831,9 +6836,13 @@ fn lateral_rel<'a>(
     {
         return Ok(None);
     }
-    let Some(plan) =
-        crate::sql::explain::lateral_subquery_costs(storage, txid, scope, select, relids, arena)?
-    else {
+    let mark = planning.mark();
+    let plan =
+        crate::sql::explain::lateral_subquery_costs(storage, txid, scope, select, relids, planning);
+    // SAFETY: the plan summary owns scalars only. The retained widths and
+    // the subquery's scope were allocated before this mark.
+    unsafe { planning.rewind_to(mark) };
+    let Some(plan) = plan? else {
         return Ok(None);
     };
     Ok(Some(LateralRel {

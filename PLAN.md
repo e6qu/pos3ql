@@ -191,6 +191,7 @@ the pull executor.
    ordered joins keep their input across cold waits and use leased tuplesort
    runs, bounded heaps and incremental batches. Modeled sequential `LATERAL`
    scans retain their qualification and constant bounds for each outer row.
+   Their transient cost plans use the statement's planning arena.
    Grouped joins with a defined output order retain count, integer and Boolean
    transition states. `HashAggregate` supplies hash order for unordered count
    groupings over joins with integer or Boolean keys. Early input release in

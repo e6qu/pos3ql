@@ -83335,18 +83335,22 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
             .expect("selected row remains readable");
         selected.record_tuple(&engine.storage, reader_txid).unwrap();
         let mut decoded = [Datum::Null];
-        match row.representation() {
+        let value = match row.representation() {
             SpilledRowRepresentation::Encoded(bytes) => {
                 crate::storage::rowenc::decode(bytes, &[ColType::Int4], &mut decoded).unwrap();
                 decoded[0]
             }
             SpilledRowRepresentation::Values(values) => values.values[0],
-        }
+        };
+        let Datum::Int4(value) = value else {
+            panic!("expected the retained integer column");
+        };
+        value
     };
     selected
         .record_scan(&engine.storage, reader_txid, 0)
         .unwrap();
-    assert_eq!(read(&mut cursor, &engine), Datum::Int4(1));
+    assert_eq!(read(&mut cursor, &engine), 1);
     reader.success(&mut engine, "ROLLBACK TO SAVEPOINT count_reads", false);
     let statistics = engine
         .storage
@@ -83377,7 +83381,7 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
         data_rows(&writer.success(&mut engine, catalog, false)),
         ["replacement|owned_index|replacement|t"],
     );
-    assert_eq!(read(&mut cursor, &engine), Datum::Int4(2));
+    assert_eq!(read(&mut cursor, &engine), 2);
     cursor.close();
     reader.success(&mut engine, "RELEASE SAVEPOINT count_reads; COMMIT", false);
     let statistics = engine.storage.relation_cumulative_statistics(table);

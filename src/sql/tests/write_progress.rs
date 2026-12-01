@@ -1279,6 +1279,11 @@ fn commit_saves_held_cursors_without_repeating_effects() {
             assert!(waits > 0);
             assert_eq!(cold.commit_waits, waits);
             assert!(error_sqlstates(cold.writer.send.readable()).is_empty());
+            assert!(!cold.writer.transaction.commit_pending());
+            if extended {
+                assert!(cold.writer.transaction.is_implicit());
+                cold.sync();
+            }
             assert!(!cold.writer.transaction.is_active());
             assert_eq!(cold.rows("SELECT n FROM hold_audit"), ["1"]);
             assert_eq!(cold.rows("FETCH ALL FROM warm"), ["2", "3"]);
@@ -1330,10 +1335,19 @@ fn commit_retries_a_cold_deferred_foreign_key_check() {
                     "COMMIT"
                 }
             };
-            let waits = cold.run(sql, boundary == "explicit", other_client_progresses);
-            assert!(waits > 0);
-            assert_eq!(cold.commit_waits, waits);
-            assert!(error_sqlstates(cold.writer.send.readable()).is_empty());
+            let extended = boundary == "explicit";
+            let waits = cold.run(sql, extended, other_client_progresses);
+            assert!(waits > 0, "{mode:?} {boundary}");
+            assert_eq!(cold.commit_waits, waits, "{mode:?} {boundary}");
+            let output = cold.writer.send.readable();
+            assert!(
+                error_sqlstates(output).is_empty(),
+                "{mode:?} {boundary}: {}",
+                String::from_utf8_lossy(output)
+            );
+            if extended {
+                cold.sync();
+            }
             assert_eq!(
                 cold.rows("SELECT parent_id FROM held_child ORDER BY parent_id"),
                 ["19", "23"]

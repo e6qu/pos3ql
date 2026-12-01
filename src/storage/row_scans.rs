@@ -25,10 +25,6 @@ pub(crate) struct ValidationRead {
 }
 
 impl ValidationRead {
-    pub(crate) fn at(commit_lsn: u64) -> Self {
-        Self { commit_lsn }
-    }
-
     pub(crate) fn scan_in<'arena>(
         self,
         storage: &Storage,
@@ -73,7 +69,9 @@ impl ValidationRead {
 
 impl Storage {
     pub(crate) fn validation_read(&self) -> ValidationRead {
-        ValidationRead::at(self.lsn())
+        ValidationRead {
+            commit_lsn: self.lsn(),
+        }
     }
 
     pub(crate) fn captured_row_scan_in<'arena>(

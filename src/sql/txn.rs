@@ -393,12 +393,18 @@ pub(super) enum CommitPreparationStep {
     DeferredAfterCursors,
 }
 
-/// The deferred foreign key check in progress retains its validation cut
-/// and file owners. Completed events keep their queue receipts.
+/// A check may use a newer snapshot for validation than for its command rows.
+pub(super) struct CommitConstraintSnapshot {
+    pub(super) command: crate::storage::StatementSnapshotLease,
+    pub(super) validation: crate::storage::ValidationRead,
+}
+
+/// The deferred foreign key check in progress retains its snapshots and
+/// file owners. Completed events keep their queue receipts.
 #[derive(Default)]
 pub(super) struct CommitConstraintProgress {
     pub(super) next: u64,
-    pub(super) snapshot: Option<crate::storage::StatementSnapshotLease>,
+    pub(super) snapshot: Option<CommitConstraintSnapshot>,
 }
 
 struct CommitPreparation {

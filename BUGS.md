@@ -24,6 +24,7 @@ value-index installs after removal of the temporary root copies. Scrollable
 scratch for skipped rows. Client commit retries keep the held cursor rows and
 deferred foreign-key checks already completed. Cancellation before journal
 staging releases the commit's object read and rolls back tentative cursors.
+The HTTP test server keeps serving requests after an abandoned socket closes.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
 Unfinished work belongs in [PLAN.md](PLAN.md). Add a row here only with a

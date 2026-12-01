@@ -12243,6 +12243,7 @@ mod tests {
                 query(&mut conn, "COMMIT");
             }
 
+            let requests = server.requests.load(Ordering::Acquire);
             server.hold_response.store(true, Ordering::Release);
             assert!(matches!(step(&mut conn, &mut engine), Step::Parked));
             assert_eq!(conn.parked_wait, crate::sql::StatementWait::ObjectIo);
@@ -12253,6 +12254,19 @@ mod tests {
                 wire::MSG_READY_FOR_QUERY
             ));
 
+            let deadline = crate::test_wait::deadline();
+            while server.requests.load(Ordering::Acquire) == requests {
+                assert!(
+                    Instant::now() < deadline,
+                    "{outcome}: no commit GET reached the server"
+                );
+                crate::mem::guard::forbid_alloc(|| {
+                    for slot in 0..engine.block_read_slots() {
+                        engine.advance_pending_block_read(slot).unwrap();
+                    }
+                });
+                std::thread::yield_now();
+            }
             if outcome == "cancel" {
                 assert!(crate::mem::guard::forbid_alloc(
                     || conn.cancel_parked(&mut engine)

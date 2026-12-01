@@ -4125,7 +4125,12 @@ pub(super) fn fire_commit_foreign_key_check(
     progress: &mut crate::sql::txn::CommitConstraintProgress,
 ) -> Result<(), SqlError> {
     if progress.snapshot.is_none() {
-        progress.snapshot = Some(storage.retain_statement_snapshot(txn.txid, |lsn| lsn)?);
+        let command = storage.commit_snapshot();
+        let lease = storage.retain_statement_snapshot(txn.txid, |latest| command.min(latest))?;
+        progress.snapshot = Some(crate::sql::txn::CommitConstraintSnapshot {
+            command: lease,
+            validation: storage.validation_read(),
+        });
     }
     let snapshot = progress
         .snapshot
@@ -4133,15 +4138,10 @@ pub(super) fn fire_commit_foreign_key_check(
         .expect("commit validation snapshot");
     let mark = arena.mark();
     let result = {
-        let _files = snapshot.enter_files(storage)?;
-        let _snapshot = storage.cursor_snapshot(crate::storage::SNAPSHOT_ALL, snapshot.snapshot());
-        fire_key_check_event(
-            storage,
-            txn,
-            index,
-            arena,
-            Some(ValidationRead::at(snapshot.snapshot())),
-        )
+        let _files = snapshot.command.enter_files(storage)?;
+        let _snapshot =
+            storage.cursor_snapshot(crate::storage::SNAPSHOT_ALL, snapshot.command.snapshot());
+        fire_key_check_event(storage, txn, index, arena, Some(snapshot.validation))
     };
     // SAFETY: queue marks, locks and the snapshot own their state. The
     // check returns only an owned error or unit.

@@ -46846,6 +46846,77 @@ pub(crate) fn fire_statement_after_events(
     Ok(())
 }
 
+/// Only deferred foreign key checks can redo an unfinished read without
+/// re-executing a trigger body, unique/exclusion predicate or action.
+pub(super) fn commit_checks_can_resume(txn: &mut TxnState) -> Result<bool, SqlError> {
+    use crate::sql::txn::{DeferredTriggerKind, KeyCheck};
+
+    txn.queue_all_pending_row_events()?;
+    let mut next = 0;
+    while next < txn.trigger_events_end() {
+        let (event, following, fired) = txn.trigger_event(next)?;
+        next = following;
+        if !fired
+            && !matches!(
+                event.kind,
+                DeferredTriggerKind::KeyCheck {
+                    check: KeyCheck::Referencing | KeyCheck::Referenced { .. },
+                    ..
+                } | DeferredTriggerKind::Transition { .. }
+            )
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Fires one eligible foreign-key check. The caller advances its read
+/// progress only after this check finishes and cannot run again.
+pub(super) fn fire_next_commit_foreign_key_check(
+    storage: &Storage,
+    txn: &mut TxnState,
+    arena: &Arena,
+    progress: &mut super::txn::CommitConstraintProgress,
+) -> Result<bool, SqlError> {
+    use crate::sql::txn::{DeferredTriggerKind, KeyCheck};
+
+    while progress.next < txn.trigger_events_end() {
+        let index = progress.next;
+        let (event, following, fired) = txn.trigger_event(index)?;
+        if !fired {
+            match event.kind {
+                DeferredTriggerKind::KeyCheck {
+                    identity,
+                    check: check @ (KeyCheck::Referencing | KeyCheck::Referenced { .. }),
+                    ..
+                } => {
+                    if constraints::key_check_event_mode(storage, txn, identity, check).is_some() {
+                        constraints::fire_commit_foreign_key_check(
+                            storage, txn, index, arena, progress,
+                        )?;
+                    } else {
+                        txn.fire_trigger_event(index)?;
+                        progress.snapshot = None;
+                    }
+                    progress.next = following;
+                    return Ok(true);
+                }
+                DeferredTriggerKind::Transition { .. } => {}
+                _ => {
+                    return Err(sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "an ineligible deferred event entered a resumable commit"
+                    ));
+                }
+            }
+        }
+        progress.next = following;
+        progress.snapshot = None;
+    }
+    Ok(false)
+}
+
 /// Fires deferred constraint triggers at their typed boundary. Row images were
 /// captured at the event, so later updates cannot change OLD or NEW.
 pub(crate) fn fire_constraint_triggers(

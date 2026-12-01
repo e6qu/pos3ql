@@ -16,6 +16,8 @@ struct ColdTable {
     kept_waits: usize,
     /// Waits during which it kept the write's finished AFTER work.
     completion_waits: usize,
+    /// Waits after client commit work began, before journal staging.
+    commit_waits: usize,
 }
 
 /// `cold_items` (`id`, `code`) holds rows 1..=40 only in saved objects; GET
@@ -77,6 +79,7 @@ fn cold_table(label: &str, mode: crate::config::TransactionMode, setup: &str) ->
         other,
         kept_waits: 0,
         completion_waits: 0,
+        commit_waits: 0,
     }
 }
 
@@ -158,6 +161,7 @@ impl ColdTable {
             self.kept_waits += usize::from(self.writer.transaction.has_retained_write());
             self.completion_waits +=
                 usize::from(self.writer.transaction.has_pending_write_completion());
+            self.commit_waits += usize::from(self.writer.transaction.commit_preparing());
             output_mark.truncate_unsent(&mut self.writer.send);
             self.writer.arena.recycle_front();
             completed_statements = completed;
@@ -1236,6 +1240,123 @@ fn restartable_statements_finish_without_block_caches() {
                 cold.rows("SELECT string_agg(stage, ',' ORDER BY stage) FROM seen_log"),
                 ["r333,u1,u1,u1"],
                 "{mode:?} extended={extended}"
+            );
+            cold.finish();
+        }
+    }
+}
+
+#[test]
+fn commit_saves_held_cursors_without_repeating_effects() {
+    for mode in [
+        crate::config::TransactionMode::Mvcc,
+        crate::config::TransactionMode::Locking,
+    ] {
+        for extended in [false, true] {
+            let mut cold = cold_table(
+                &format!("commit-hold-{extended}"),
+                mode,
+                "CREATE SEQUENCE hold_calls;
+                 CREATE TABLE hold_source(id integer);
+                 CREATE TABLE hold_audit(n bigint);
+                 CREATE TABLE hot_log(code text);
+                 CREATE FUNCTION hold_trigger() RETURNS trigger LANGUAGE plpgsql AS
+                 $$BEGIN INSERT INTO hold_audit VALUES(nextval('hold_calls')); RETURN NEW; END$$;
+                 CREATE CONSTRAINT TRIGGER hold_deferred AFTER INSERT ON hold_source
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION hold_trigger()",
+            );
+            cold.writer.success(
+                &mut cold.engine,
+                "BEGIN; INSERT INTO hold_source VALUES (1);
+                 DECLARE warm NO SCROLL CURSOR WITH HOLD FOR
+                   SELECT nextval('hold_calls') FROM generate_series(1, 2);
+                 DECLARE frozen NO SCROLL CURSOR WITH HOLD FOR
+                   SELECT id, nextval('hold_calls') FROM cold_items WHERE id <= 3;
+                 DECLARE backwards SCROLL CURSOR WITH HOLD FOR SELECT id FROM cold_items",
+                true,
+            );
+            let waits = cold.run("COMMIT", extended, other_client_progresses);
+            assert!(waits > 0);
+            assert_eq!(cold.commit_waits, waits);
+            assert!(error_sqlstates(cold.writer.send.readable()).is_empty());
+            assert!(!cold.writer.transaction.commit_pending());
+            if extended {
+                assert!(cold.writer.transaction.is_implicit());
+                cold.sync();
+            }
+            assert!(!cold.writer.transaction.is_active());
+            assert_eq!(cold.rows("SELECT n FROM hold_audit"), ["1"]);
+            assert_eq!(cold.rows("FETCH ALL FROM warm"), ["2", "3"]);
+            assert_eq!(cold.rows("FETCH ALL FROM frozen"), ["1|4", "2|5", "3|6"]);
+            assert_eq!(cold.rows("FETCH ABSOLUTE 3 FROM backwards"), ["3"]);
+            assert_eq!(cold.rows("FETCH PRIOR FROM backwards"), ["2"]);
+            assert_eq!(cold.rows("SELECT last_value FROM hold_calls"), ["6"]);
+            assert_eq!(cold.rows("SELECT code FROM hot_log"), ["other"]);
+            cold.finish();
+        }
+    }
+}
+
+#[test]
+fn commit_retries_a_cold_deferred_foreign_key_check() {
+    for mode in [
+        crate::config::TransactionMode::Mvcc,
+        crate::config::TransactionMode::Locking,
+    ] {
+        for boundary in ["implicit", "explicit", "held cursor"] {
+            let mut cold = cold_table(
+                &format!("commit-check-{}", boundary.replace(' ', "-")),
+                mode,
+                "CREATE TABLE held_child(parent_id integer
+                 REFERENCES cold_items(id) DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TABLE hot_log(code text);
+                 CREATE FUNCTION queue_held_child(parent integer) RETURNS integer
+                 LANGUAGE plpgsql AS
+                 $$BEGIN INSERT INTO held_child VALUES (parent); RETURN parent; END$$",
+            );
+            let sql = match boundary {
+                "implicit" => "INSERT INTO held_child VALUES (19), (23)",
+                "explicit" => {
+                    cold.writer.success(
+                        &mut cold.engine,
+                        "BEGIN; INSERT INTO held_child VALUES (19), (23)",
+                        true,
+                    );
+                    "COMMIT"
+                }
+                _ => {
+                    cold.writer.success(
+                        &mut cold.engine,
+                        "BEGIN; INSERT INTO held_child VALUES (23);
+                         DECLARE check_hold NO SCROLL CURSOR WITH HOLD FOR
+                           SELECT queue_held_child(19) FROM generate_series(1, 1)",
+                        true,
+                    );
+                    "COMMIT"
+                }
+            };
+            let extended = boundary == "explicit";
+            let waits = cold.run(sql, extended, other_client_progresses);
+            assert!(waits > 0, "{mode:?} {boundary}");
+            assert_eq!(cold.commit_waits, waits, "{mode:?} {boundary}");
+            let output = cold.writer.send.readable();
+            assert!(
+                error_sqlstates(output).is_empty(),
+                "{mode:?} {boundary}: {}",
+                String::from_utf8_lossy(output)
+            );
+            if extended {
+                cold.sync();
+            }
+            assert_eq!(
+                cold.rows("SELECT parent_id FROM held_child ORDER BY parent_id"),
+                ["19", "23"]
+            );
+            cold.run("INSERT INTO held_child VALUES (19), (41)", false, |_, _| {});
+            assert_eq!(error_sqlstates(cold.writer.send.readable()), ["23503"]);
+            assert_eq!(
+                cold.rows("SELECT parent_id FROM held_child ORDER BY parent_id"),
+                ["19", "23"]
             );
             cold.finish();
         }

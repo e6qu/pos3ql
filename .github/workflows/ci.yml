@@ -465,11 +465,15 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Checkpoint and catalog regression diagnostics
+      - name: Checkpoint, catalog and commit regression diagnostics
         run: >-
           cargo test --lib --locked --
           sql::tests::catalog_snapshot_view_columns_survive_table_column_rename
-          maintenance_metadata_ --nocapture --test-threads=1
+          maintenance_metadata_
+          pg::conn::tests::commit_protocol_parks_before_publication
+          sql::tests::write_progress::commit_saves_held_cursors_without_repeating_effects
+          sql::tests::write_progress::commit_retries_a_cold_deferred_foreign_key_check
+          --nocapture --test-threads=1
 
       - name: Integration guards
         run: cargo test --locked --test no_noops --test sqlstate_gate

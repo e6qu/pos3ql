@@ -86,6 +86,7 @@ impl HttpObjectServer {
                             waiting.push((stream, Box::new([0u8; 8192]), 0));
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(error) if peer_disconnected(&error) => continue,
                         Err(error) => panic!("accept object read: {error}"),
                     }
                 }
@@ -112,6 +113,10 @@ impl HttpObjectServer {
                             }
                             Ok(count) => *received += count,
                             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                            Err(error) if peer_disconnected(&error) => {
+                                waiting.swap_remove(index);
+                                continue;
+                            }
                             Err(error) => panic!("read request headers: {error}"),
                         }
                     }
@@ -177,7 +182,14 @@ impl HttpObjectServer {
                     "unexpected bytes after the request body"
                 );
                 body[..buffered].copy_from_slice(&request[header_end..received]);
-                stream.read_exact(&mut body[buffered..]).unwrap();
+                if let Err(error) = stream.read_exact(&mut body[buffered..]) {
+                    if peer_disconnected(&error)
+                        || error.kind() == std::io::ErrorKind::UnexpectedEof
+                    {
+                        continue;
+                    }
+                    panic!("read object request body: {error}");
+                }
                 if let Some(query) = query {
                     assert_eq!(method, "GET");
                     assert_eq!(path, prefix.trim_end_matches('/'));
@@ -205,7 +217,14 @@ impl HttpObjectServer {
                                 if server_stop.load(Ordering::Acquire) {
                                     break;
                                 }
-                                write!(stream, "HTTP/1.1 200 OK\r\nETag: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", tag.as_str()).unwrap();
+                                reply(
+                                    &mut stream,
+                                    format_args!(
+                                        "HTTP/1.1 200 OK\r\nETag: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        tag.as_str()
+                                    ),
+                                    &[],
+                                );
                             }
                             Err(crate::object_store::Error::Status { code: 412, .. }) => {
                                 reply_object_error(
@@ -220,7 +239,13 @@ impl HttpObjectServer {
                     }
                     "DELETE" => {
                         backing.delete(key).unwrap();
-                        stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        reply(
+                            &mut stream,
+                            format_args!(
+                                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            ),
+                            &[],
+                        );
                     }
                     "GET" => {
                         let metadata = match backing.get(key, None) {
@@ -251,16 +276,38 @@ impl HttpObjectServer {
                             let first: usize = first.parse().unwrap();
                             let last: usize = last.parse().unwrap();
                             if first >= data.len() || last < first {
-                                write!(stream, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", data.len()).unwrap();
+                                reply(
+                                    &mut stream,
+                                    format_args!(
+                                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        data.len()
+                                    ),
+                                    &[],
+                                );
                                 continue;
                             }
                             let last = last.min(data.len() - 1);
                             let selected = &data[first..=last];
-                            write!(stream, "HTTP/1.1 206 Partial Content\r\nETag: {}\r\nContent-Length: {}\r\nContent-Range: bytes {first}-{last}/{}\r\nConnection: close\r\n\r\n", metadata.etag.as_str(), selected.len(), data.len()).unwrap();
-                            stream.write_all(selected).unwrap();
+                            reply(
+                                &mut stream,
+                                format_args!(
+                                    "HTTP/1.1 206 Partial Content\r\nETag: {}\r\nContent-Length: {}\r\nContent-Range: bytes {first}-{last}/{}\r\nConnection: close\r\n\r\n",
+                                    metadata.etag.as_str(),
+                                    selected.len(),
+                                    data.len()
+                                ),
+                                selected,
+                            );
                         } else {
-                            write!(stream, "HTTP/1.1 200 OK\r\nETag: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", metadata.etag.as_str(), data.len()).unwrap();
-                            stream.write_all(data).unwrap();
+                            reply(
+                                &mut stream,
+                                format_args!(
+                                    "HTTP/1.1 200 OK\r\nETag: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    metadata.etag.as_str(),
+                                    data.len()
+                                ),
+                                data,
+                            );
                         }
                     }
                     _ => panic!("unsupported fixture method: {method}"),
@@ -310,6 +357,26 @@ fn decode_http_component(input: &str) -> String {
     String::from_utf8(output).expect("fixture URI must be UTF-8")
 }
 
+fn peer_disconnected(error: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+
+    matches!(
+        error.kind(),
+        ErrorKind::BrokenPipe | ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted
+    )
+}
+
+fn reply(stream: &mut TcpStream, headers: core::fmt::Arguments<'_>, body: &[u8]) {
+    // Canceling a statement can close the socket while this reply is held.
+    if let Err(error) = stream
+        .write_fmt(headers)
+        .and_then(|()| stream.write_all(body))
+        && !peer_disconnected(&error)
+    {
+        panic!("write object response: {error}");
+    }
+}
+
 fn reply_object_error(stream: &mut TcpStream, status: u16, code: &str, message: &str) {
     let reason = match status {
         404 => "Not Found",
@@ -317,8 +384,14 @@ fn reply_object_error(stream: &mut TcpStream, status: u16, code: &str, message: 
         _ => panic!("unsupported fixture error status: {status}"),
     };
     let body = format!("<Error><Code>{code}</Code><Message>{message}</Message></Error>");
-    write!(stream, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
-    stream.write_all(body.as_bytes()).unwrap();
+    reply(
+        stream,
+        format_args!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ),
+        body.as_bytes(),
+    );
 }
 
 fn reply_object_list(
@@ -370,11 +443,12 @@ fn reply_object_list(
         body.push_str("</NextContinuationToken>");
     }
     body.push_str("</ListBucketResult>");
-    write!(
+    reply(
         stream,
-        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    )
-    .unwrap();
-    stream.write_all(body.as_bytes()).unwrap();
+        format_args!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ),
+        body.as_bytes(),
+    );
 }

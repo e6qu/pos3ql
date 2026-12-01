@@ -1001,7 +1001,7 @@ impl Conn {
 
     /// Ends the parked statement with `message`, consuming only its frontend
     /// message (and, for the extended protocol, input through Sync).
-    fn abort_parked(&mut self, engine: &mut Engine, code: &str, message: &str) -> bool {
+    fn abort_parked(&mut self, engine: &mut Engine, code: impl AsRef<str>, message: &str) -> bool {
         if self.txn.staged_commit().is_some() {
             self.txn.defer_concurrent_index_cancel();
             return false;
@@ -1051,7 +1051,7 @@ impl Conn {
         if self.copy.take().is_some() || self.copy_refused.take().is_some() {
             engine.copy_abort(&mut self.txn, &self.guc);
             self.copy_transition_scratch.clear();
-        } else if self.txn.commit_admission().is_some() {
+        } else if self.txn.cancellable_commit_pending() {
             engine.rollback_txn(&mut self.txn, &self.guc);
         } else if self.txn.is_explicit() {
             self.txn.failed = true;
@@ -1929,7 +1929,7 @@ impl Conn {
         let lock_timeout_expired = self.lock_timeout_expired();
         let login_trigger_result = if self.phase == Phase::AwaitLoginCommit {
             engine
-                .check_commit_admission_wait(&mut self.txn, &self.guc, lock_timeout_expired)
+                .check_cancellable_commit_wait(&mut self.txn, &self.guc, lock_timeout_expired)
                 .and_then(|()| engine.finish_pending_transaction(&mut self.txn, &self.guc))
         } else {
             self.arena.reset();
@@ -2377,6 +2377,13 @@ impl Conn {
         };
         let interrupted_query = msg_type == wire::FMSG_QUERY && timeout_error.is_some();
         let step = if let Some(error) = timeout_error {
+            if self.txn.commit_preparing() {
+                return if self.abort_parked(engine, error.sqlstate, error.message.as_str()) {
+                    Step::Continue
+                } else {
+                    Step::Close
+                };
+            }
             ext_err(
                 &mut self.send,
                 &mut self.phase,
@@ -2391,17 +2398,16 @@ impl Conn {
                     let lock_timeout_expired = self.lock_timeout_expired();
                     let result = if self.txn.is_implicit() {
                         engine
-                            .check_commit_admission_wait(
+                            .check_cancellable_commit_wait(
                                 &mut self.txn,
                                 &self.guc,
                                 lock_timeout_expired,
                             )
                             .and_then(|()| {
                                 let mut responder = output(&mut self.send, &mut self.overflow);
-                                engine.commit_txn_with_triggers(
+                                engine.commit_client_transaction(
                                     &mut self.txn,
                                     &self.guc,
-                                    crate::sql::txn::CommitTarget::Ordinary,
                                     crate::sql::CursorCommitContext {
                                         cursors: &mut self.cursors,
                                         plans: Some(&mut self.sqlprep),
@@ -2417,8 +2423,7 @@ impl Conn {
                     if let Err(error) = result {
                         if (error.sqlstate == sqlstate::INTERNAL_IO_WAIT
                             || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
-                            && (self.txn.staged_commit().is_some()
-                                || self.txn.commit_admission().is_some())
+                            && self.txn.commit_pending()
                         {
                             let wait = if self.txn.staged_commit().is_some() {
                                 crate::sql::StatementWait::ObjectIo
@@ -2506,7 +2511,7 @@ impl Conn {
             let admitting = self.txn.commit_admission().is_some();
             let lock_timeout_expired = self.lock_timeout_expired();
             match engine
-                .check_commit_admission_wait(&mut self.txn, &self.guc, lock_timeout_expired)
+                .check_cancellable_commit_wait(&mut self.txn, &self.guc, lock_timeout_expired)
                 .and_then(|()| engine.finish_pending_transaction(&mut self.txn, &self.guc))
             {
                 Ok(()) => {
@@ -3283,7 +3288,7 @@ impl Conn {
     fn copy_finish(&mut self, engine: &mut Engine) -> Step {
         let lock_timeout_expired = self.lock_timeout_expired();
         if let Err(error) =
-            engine.check_commit_admission_wait(&mut self.txn, &self.guc, lock_timeout_expired)
+            engine.check_cancellable_commit_wait(&mut self.txn, &self.guc, lock_timeout_expired)
         {
             self.copy.as_mut().expect("in copy-in mode").failed = Some(error);
         }
@@ -4568,7 +4573,7 @@ impl Conn {
                 Ok(crate::sql::ExtendedExecutionStatus::Blocked { wait }) => {
                     self.park(wait, engine.statement_wait_generation(wait, self.id));
                     engine.park_backend_statement(self.id, self.parked_wait);
-                    if !self.txn.retains_statement_progress() {
+                    if !self.txn.retains_statement_progress() && !self.txn.commit_pending() {
                         if paged {
                             self.portals[portal_slot].result.clear();
                         } else if !self.truncate_output(send_mark) {
@@ -12114,6 +12119,265 @@ mod tests {
         assert!(!hot_standby_feedback(&feedback[..24]));
         feedback[0] = b'r';
         assert!(!hot_standby_feedback(&feedback));
+    }
+
+    #[test]
+    fn commit_protocol_parks_before_publication() {
+        use crate::storage::{EntryCleanup, HeapCleanup, RowCleanupTarget, RowCleanupTask};
+        use std::sync::atomic::Ordering;
+
+        fn query(conn: &mut Conn, sql: &str) {
+            conn.send.clear();
+            let mut payload = sql.as_bytes().to_vec();
+            payload.push(0);
+            assert!(conn.recv.append(&frontend(wire::FMSG_QUERY, &payload)));
+        }
+        fn step(conn: &mut Conn, engine: &mut Engine) -> Step {
+            crate::mem::guard::forbid_alloc(|| conn.process_message(engine))
+        }
+        fn success(conn: &mut Conn, engine: &mut Engine, sql: &str) {
+            query(conn, sql);
+            assert!(matches!(step(conn, engine), Step::Continue));
+            assert!(
+                !has_backend_message(conn.send.readable(), wire::MSG_ERROR_RESPONSE),
+                "{sql}: {}",
+                String::from_utf8_lossy(conn.send.readable())
+            );
+        }
+        fn count_rows(conn: &Conn) -> usize {
+            let mut bytes = conn.send.readable();
+            let mut rows = 0;
+            while !bytes.is_empty() {
+                rows += usize::from(bytes[0] == wire::MSG_DATA_ROW);
+                let length = u32::from_be_bytes(bytes[1..5].try_into().unwrap()) as usize;
+                bytes = &bytes[1 + length..];
+            }
+            rows
+        }
+
+        for outcome in ["cancel", "timeout", "recover", "sync"] {
+            let name = format!("commit-hold-protocol-{outcome}-{}", std::process::id());
+            let directory = std::env::temp_dir().join(&name);
+            let mut config = Config::default_dev();
+            config.data_dir = directory.to_string_lossy().into_owned();
+            config.max_tables = 8;
+            config.max_connections = 2;
+            config.block_cache_bytes = 0;
+            config.disk_cache_bytes = 0;
+            config.wal_bytes = 1 << 20;
+            config.wal_buffer_bytes = 1 << 16;
+            config.wal_upload_buffer_bytes = 1 << 16;
+            config.object_store_on = true;
+            config.object_store_bucket = name;
+            config.wal_upload = true;
+            config.wal_upload_sync = true;
+            crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+            let server = crate::sql::HttpObjectServer::start(&mut config);
+            let mut budget = crate::sql::test_engine_budget(&config, 1 << 29);
+            let mut engine = Engine::new(&config, &mut budget).unwrap();
+            let mut conn = Conn::new(&config, &mut budget).unwrap();
+            conn.enter_ready_for_tests(&engine);
+            success(
+                &mut conn,
+                &mut engine,
+                "CREATE TABLE commit_cold(id integer PRIMARY KEY);
+                 INSERT INTO commit_cold SELECT generate_series(1, 40);
+                 CREATE TABLE commit_rows(id integer REFERENCES commit_cold(id)
+                   DEFERRABLE INITIALLY DEFERRED);
+                 CREATE TABLE commit_audit(n integer);
+                 CREATE FUNCTION commit_audit_fn() RETURNS trigger LANGUAGE plpgsql AS
+                 $$BEGIN INSERT INTO commit_audit VALUES(NEW.id + 1); RETURN NEW; END$$;
+                 CREATE TRIGGER commit_audit AFTER INSERT ON commit_rows
+                   FOR EACH ROW EXECUTE FUNCTION commit_audit_fn()",
+            );
+            engine.commit_wal().unwrap();
+            assert!(crate::mem::guard::forbid_alloc(|| engine.checkpoint()).unwrap());
+            let storage = engine.publication_storage_for_tests();
+            let table = storage.find_table("public", "commit_cold").unwrap();
+            storage.finish_row_cleanup(
+                RowCleanupTask::HeapRows(HeapCleanup::AllSaved),
+                RowCleanupTarget::Table(table),
+            );
+            storage.finish_row_cleanup(
+                RowCleanupTask::SavedEntries(EntryCleanup::AllSaved),
+                RowCleanupTarget::Table(table),
+            );
+            engine.enable_async_block_reads();
+            engine.enable_async_durability();
+
+            if outcome == "sync" {
+                conn.send.clear();
+                assert!(conn.recv.append(&frontend(
+                    wire::FMSG_PARSE,
+                    b"\0INSERT INTO commit_rows VALUES (19) RETURNING id\0\0\0",
+                )));
+                assert!(
+                    conn.recv
+                        .append(&frontend(wire::FMSG_BIND, b"\0\0\0\0\0\0\0\0"))
+                );
+                assert!(
+                    conn.recv
+                        .append(&frontend(wire::FMSG_EXECUTE, b"\0\0\0\0\0"))
+                );
+                for _ in 0..3 {
+                    assert!(matches!(step(&mut conn, &mut engine), Step::Continue));
+                }
+                assert_eq!(count_rows(&conn), 1);
+                assert!(conn.recv.append(&frontend(wire::FMSG_SYNC, &[])));
+            } else {
+                success(
+                    &mut conn,
+                    &mut engine,
+                    "BEGIN; INSERT INTO commit_rows VALUES (19);
+                     DECLARE commit_hold NO SCROLL CURSOR WITH HOLD FOR SELECT id FROM commit_cold",
+                );
+                if outcome == "timeout" {
+                    success(
+                        &mut conn,
+                        &mut engine,
+                        "SET LOCAL statement_timeout = '30s'",
+                    );
+                }
+                query(&mut conn, "COMMIT");
+            }
+
+            let requests = server.requests.load(Ordering::Acquire);
+            server.hold_response.store(true, Ordering::Release);
+            assert!(matches!(step(&mut conn, &mut engine), Step::Parked));
+            assert_eq!(conn.parked_wait, crate::sql::StatementWait::ObjectIo);
+            assert!(conn.txn.commit_preparing());
+            assert!(conn.txn.staged_commit().is_none());
+            assert!(!has_backend_message(
+                conn.send.readable(),
+                wire::MSG_READY_FOR_QUERY
+            ));
+
+            let deadline = crate::test_wait::deadline();
+            while server.requests.load(Ordering::Acquire) == requests {
+                assert!(
+                    Instant::now() < deadline,
+                    "{outcome}: no commit GET reached the server"
+                );
+                crate::mem::guard::forbid_alloc(|| {
+                    for slot in 0..engine.block_read_slots() {
+                        engine.advance_pending_block_read(slot).unwrap();
+                    }
+                });
+                std::thread::yield_now();
+            }
+            if outcome == "cancel" {
+                assert!(crate::mem::guard::forbid_alloc(
+                    || conn.cancel_parked(&mut engine)
+                ));
+            } else if outcome == "timeout" {
+                conn.txn.expire_suspended_statement_deadline();
+                assert!(crate::mem::guard::forbid_alloc(|| {
+                    conn.retry_parked(&mut engine, &[0; 16], 0, true).is_some()
+                }));
+            }
+            server.hold_response.store(false, Ordering::Release);
+
+            if matches!(outcome, "recover" | "sync") {
+                let deadline = crate::test_wait::deadline();
+                while conn.txn.staged_commit().is_none() {
+                    assert!(conn.parked && std::time::Instant::now() < deadline);
+                    crate::mem::guard::forbid_alloc(|| {
+                        for slot in 0..engine.block_read_slots() {
+                            engine.advance_pending_block_read(slot).unwrap();
+                        }
+                        let _ = conn.retry_parked(&mut engine, &[0; 16], 0, true);
+                    });
+                    std::thread::yield_now();
+                }
+                assert!(!conn.txn.commit_preparing());
+                assert!(!has_backend_message(
+                    conn.send.readable(),
+                    wire::MSG_READY_FOR_QUERY
+                ));
+                assert!(!crate::mem::guard::forbid_alloc(
+                    || conn.cancel_parked(&mut engine)
+                ));
+                engine.commit_wal().unwrap();
+                assert!(crate::mem::guard::forbid_alloc(|| {
+                    conn.retry_parked(&mut engine, &[0; 16], 0, true).is_some()
+                }));
+                assert!(!has_backend_message(
+                    conn.send.readable(),
+                    wire::MSG_ERROR_RESPONSE
+                ));
+                if outcome == "sync" {
+                    assert_eq!(count_rows(&conn), 1);
+                } else {
+                    assert!(has_backend_message(
+                        conn.send.readable(),
+                        wire::MSG_COMMAND_COMPLETE
+                    ));
+                }
+            } else {
+                assert!(
+                    conn.send
+                        .readable()
+                        .windows(5)
+                        .any(|bytes| bytes == b"57014")
+                );
+                assert!(!has_backend_message(
+                    conn.send.readable(),
+                    wire::MSG_COMMAND_COMPLETE
+                ));
+                assert!(
+                    !engine.read_owner_awaits_read(),
+                    "{outcome}: commit GET still held"
+                );
+            }
+            assert!(
+                !conn.parked && conn.recv.is_empty() && !conn.txn.is_active(),
+                "{outcome}"
+            );
+            assert!(conn.send.readable().ends_with(b"Z\0\0\0\x05I"));
+
+            if outcome == "recover" {
+                // Drop the reply and the entire local store before reconnecting.
+                drop((conn, engine));
+                std::fs::remove_dir_all(&directory).unwrap();
+                let mut budget = crate::sql::test_engine_budget(&config, 1 << 29);
+                engine = Engine::new(&config, &mut budget).unwrap();
+                conn = Conn::new(&config, &mut budget).unwrap();
+                conn.enter_ready_for_tests(&engine);
+            }
+            success(&mut conn, &mut engine, "SELECT id FROM commit_rows");
+            let committed = matches!(outcome, "recover" | "sync");
+            assert_eq!(count_rows(&conn), usize::from(committed));
+            if committed {
+                assert!(
+                    conn.send
+                        .readable()
+                        .windows(6)
+                        .any(|bytes| bytes == b"\0\0\0\x0219")
+                );
+            }
+            success(&mut conn, &mut engine, "SELECT n FROM commit_audit");
+            assert_eq!(count_rows(&conn), usize::from(committed));
+            if committed {
+                assert!(
+                    conn.send
+                        .readable()
+                        .windows(6)
+                        .any(|bytes| bytes == b"\0\0\0\x0220")
+                );
+            } else {
+                query(&mut conn, "FETCH ALL FROM commit_hold");
+                assert!(matches!(step(&mut conn, &mut engine), Step::Continue));
+                assert!(
+                    conn.send
+                        .readable()
+                        .windows(5)
+                        .any(|bytes| bytes == b"34000")
+                );
+            }
+            drop((conn, engine, server));
+            std::fs::remove_dir_all(directory).unwrap();
+            crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+        }
     }
 
     #[test]

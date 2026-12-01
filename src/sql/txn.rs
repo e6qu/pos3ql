@@ -386,6 +386,35 @@ pub(crate) struct StagedCommit {
     pub target: CommitTarget,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommitPreparationStep {
+    Deferred,
+    HoldCursors,
+    DeferredAfterCursors,
+}
+
+/// A check may use a newer snapshot for validation than for its command rows.
+pub(super) struct CommitConstraintSnapshot {
+    pub(super) command: crate::storage::StatementSnapshotLease,
+    pub(super) validation: crate::storage::ValidationRead,
+}
+
+/// The deferred foreign key check in progress retains its snapshots and
+/// file owners. Completed events keep their queue receipts.
+#[derive(Default)]
+pub(super) struct CommitConstraintProgress {
+    pub(super) next: u64,
+    pub(super) snapshot: Option<CommitConstraintSnapshot>,
+}
+
+struct CommitPreparation {
+    clock: super::datetime::StatementClock,
+    deadline: i64,
+    read_owner: Option<crate::store::ReadOwner>,
+    step: CommitPreparationStep,
+    constraints: Option<CommitConstraintProgress>,
+}
+
 #[derive(Clone, Copy)]
 struct CommitAdmission {
     target: CommitTarget,
@@ -422,6 +451,7 @@ pub struct TxnState {
     plan_invalidations: Option<std::sync::Arc<super::plan_invalidations::LocalPlanInvalidations>>,
     staged_commit: Option<StagedCommit>,
     commit_admission: Option<CommitAdmission>,
+    commit_preparation: Option<CommitPreparation>,
     pub(super) catalog_history: Option<crate::storage::CatalogHistoryBatch>,
     pub mode: TxnMode,
     /// An error occurred inside an explicit block: everything until
@@ -1435,6 +1465,7 @@ impl TxnState {
             plan_invalidations: None,
             staged_commit: None,
             commit_admission: None,
+            commit_preparation: None,
             catalog_history: None,
             mode: TxnMode::Idle,
             failed: false,
@@ -1737,6 +1768,8 @@ impl TxnState {
     pub(crate) fn begin_statement_clock(&self) {
         if let Some(admission) = &self.commit_admission {
             super::datetime::restore_statement_clock(admission.clock);
+        } else if let Some(preparation) = &self.commit_preparation {
+            super::datetime::restore_statement_clock(preparation.clock);
         } else if let Some(suspended) = &self.suspended_statement {
             super::datetime::restore_statement_clock(suspended.clock);
         } else if let Some(wait) = &self.cache_capacity_wait {
@@ -1795,6 +1828,71 @@ impl TxnState {
 
     pub(crate) fn staged_commit(&self) -> Option<StagedCommit> {
         self.staged_commit
+    }
+
+    pub(super) fn begin_commit_preparation(
+        &mut self,
+        step: CommitPreparationStep,
+        read_owner: Option<crate::store::ReadOwner>,
+    ) {
+        debug_assert!(self.is_active() && !self.commit_pending());
+        self.commit_preparation = Some(CommitPreparation {
+            clock: super::datetime::statement_clock(),
+            deadline: super::query::statement_deadline(),
+            read_owner,
+            step,
+            constraints: (step == CommitPreparationStep::Deferred)
+                .then(CommitConstraintProgress::default),
+        });
+    }
+
+    pub(crate) fn commit_preparing(&self) -> bool {
+        self.commit_preparation.is_some()
+    }
+
+    pub(super) fn commit_preparation_step(&self) -> Option<CommitPreparationStep> {
+        self.commit_preparation
+            .as_ref()
+            .map(|preparation| preparation.step)
+    }
+
+    pub(super) fn set_commit_preparation_step(
+        &mut self,
+        step: CommitPreparationStep,
+        constraints: Option<CommitConstraintProgress>,
+    ) {
+        let preparation = self
+            .commit_preparation
+            .as_mut()
+            .expect("commit preparation");
+        preparation.step = step;
+        preparation.constraints = constraints;
+    }
+
+    pub(super) fn has_commit_constraint_progress(&self) -> bool {
+        self.commit_preparation
+            .as_ref()
+            .is_some_and(|preparation| preparation.constraints.is_some())
+    }
+
+    pub(super) fn take_commit_constraint_progress(&mut self) -> Option<CommitConstraintProgress> {
+        self.commit_preparation
+            .as_mut()
+            .and_then(|preparation| preparation.constraints.take())
+    }
+
+    pub(super) fn finish_commit_preparation(&mut self) -> Option<crate::store::ReadOwner> {
+        self.commit_preparation
+            .take()
+            .and_then(|preparation| preparation.read_owner)
+    }
+
+    pub(crate) fn cancellable_commit_pending(&self) -> bool {
+        self.commit_preparing() || self.commit_admission().is_some()
+    }
+
+    pub(crate) fn commit_pending(&self) -> bool {
+        self.cancellable_commit_pending() || self.staged_commit().is_some()
     }
 
     /// SQL effects are complete, but admission may still wait before WAL is
@@ -1895,6 +1993,11 @@ impl TxnState {
             .as_ref()
             .map(|admission| admission.deadline)
             .or_else(|| {
+                self.commit_preparation
+                    .as_ref()
+                    .map(|preparation| preparation.deadline)
+            })
+            .or_else(|| {
                 self.suspended_statement
                     .as_ref()
                     .map(|suspended| suspended.deadline)
@@ -1912,12 +2015,18 @@ impl TxnState {
     /// deadline it replaced.
     #[cfg(test)]
     pub(crate) fn expire_suspended_statement_deadline(&mut self) -> i64 {
-        let suspended = self
-            .suspended_statement
+        let deadline = self
+            .commit_preparation
             .as_mut()
+            .map(|preparation| &mut preparation.deadline)
+            .or_else(|| {
+                self.suspended_statement
+                    .as_mut()
+                    .map(|suspended| &mut suspended.deadline)
+            })
             .expect("a suspended statement");
-        assert_ne!(suspended.deadline, 0, "statement_timeout is armed");
-        core::mem::replace(&mut suspended.deadline, 1)
+        assert_ne!(*deadline, 0, "statement_timeout is armed");
+        core::mem::replace(deadline, 1)
     }
 
     pub(crate) fn enter_statement_timeout(&mut self, entry: super::StatementTimeoutEntry) {
@@ -3931,6 +4040,7 @@ impl TxnState {
         }
         self.staged_commit = None;
         self.commit_admission = None;
+        self.commit_preparation = None;
         self.catalog_history = None;
         self.mode = TxnMode::Idle;
         self.command_id = 0;

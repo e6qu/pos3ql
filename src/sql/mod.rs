@@ -3929,6 +3929,20 @@ fn is_commit_wait(error: &SqlError) -> bool {
     error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT || error.sqlstate == sqlstate::INTERNAL_IO_WAIT
 }
 
+fn blocked_commit_work(error: SqlError) -> SqlError {
+    match error.sqlstate.internal_control() {
+        Some(sqlstate::INTERNAL_LOCK_WAIT) => sql_err!(
+            sqlstate::LOCK_NOT_AVAILABLE,
+            "could not obtain a lock while saving held cursors or running their deferred triggers"
+        ),
+        Some(sqlstate::INTERNAL_IO_WAIT) => sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "atomic commit work attempted to wait for an object read"
+        ),
+        _ => error,
+    }
+}
+
 impl Engine {
     /// The shared overflow file connections attach their AFTER trigger
     /// queues to, when `trigger_event_spill_bytes` is not 0.
@@ -6944,7 +6958,7 @@ impl Engine {
             // Rows a resumed write kept move its journal position.
             checkpointer.begin_statement_reads(
                 owner,
-                resumed.is_some(),
+                resumed.is_some() || txn.commit_preparing(),
                 self.wal.stage_mark(txn.txid),
             )?;
         }
@@ -9305,11 +9319,48 @@ impl Engine {
         txn: &mut TxnState,
         guc: &GucState,
         target: txn::CommitTarget,
-        mut cursors: CursorCommitContext<'_>,
+        cursors: CursorCommitContext<'_>,
         arena: &Arena,
         responder: &mut Responder,
     ) -> Result<(), SqlError> {
         let _atomic_reads = self.atomic_block_read_scope();
+        self.commit_with_cursor_reads(txn, guc, target, cursors, arena, responder, false)
+    }
+
+    /// The client retains the commit message and its output across a wait.
+    pub(crate) fn commit_client_transaction(
+        &mut self,
+        txn: &mut TxnState,
+        guc: &GucState,
+        cursors: CursorCommitContext<'_>,
+        arena: &Arena,
+        responder: &mut Responder,
+    ) -> Result<(), SqlError> {
+        self.commit_with_cursor_reads(
+            txn,
+            guc,
+            txn::CommitTarget::Ordinary,
+            cursors,
+            arena,
+            responder,
+            true,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "commit shares one cursor and trigger boundary"
+    )]
+    fn commit_with_cursor_reads(
+        &mut self,
+        txn: &mut TxnState,
+        guc: &GucState,
+        target: txn::CommitTarget,
+        mut cursors: CursorCommitContext<'_>,
+        arena: &Arena,
+        responder: &mut Responder,
+        resumable: bool,
+    ) -> Result<(), SqlError> {
         let _active_cursors = cursor::enter_active(&*cursors.cursors as *const _);
         if let Some(pending) = txn
             .staged_commit()
@@ -9326,51 +9377,96 @@ impl Engine {
             cursors.on_commit();
             return Ok(());
         }
-        if let Err(error) = self.fire_constraint_trigger_boundary(
-            txn,
-            guc,
-            cursors.cursors,
-            arena,
-            responder,
-            exec::TriggerQueueBoundary::Transaction,
-        ) {
-            // A deferred foreign key check waiting for a row lock keeps the
-            // events fired so far; COMMIT continues at that check.
-            if !is_commit_wait(&error) {
+        use txn::CommitPreparationStep::{Deferred, DeferredAfterCursors, HoldCursors};
+        let restarting = txn.commit_preparing();
+        let result = (|| {
+            if !restarting {
+                let can_park = resumable && txn.is_active();
+                if can_park
+                    && exec::commit_checks_can_resume(txn).map_err(|error| (false, error))?
+                {
+                    txn.begin_commit_preparation(Deferred, self.read_owner);
+                } else {
+                    self.fire_constraint_trigger_boundary(
+                        txn,
+                        guc,
+                        cursors.cursors,
+                        arena,
+                        responder,
+                        exec::TriggerQueueBoundary::Transaction,
+                    )
+                    .map_err(|error| (is_commit_wait(&error), error))?;
+                    if can_park {
+                        txn.begin_commit_preparation(HoldCursors, self.read_owner);
+                        query::reopen_reads_after_kept_work();
+                    }
+                }
+            }
+            if txn.commit_preparing()
+                && let (Some(checkpointer), Some(owner)) = (&mut self.ckpt, self.read_owner)
+            {
+                checkpointer
+                    .begin_statement_reads(owner, restarting, self.wal.stage_mark(txn.txid))
+                    .map_err(|error| (false, error))?;
+            }
+            if txn.commit_preparation_step() == Some(Deferred) {
+                self.commit_constraint_checks(txn, guc, cursors.cursors, arena, responder)
+                    .map_err(|error| (is_commit_wait(&error), error))?;
+                txn.set_commit_preparation_step(HoldCursors, None);
+            }
+            if txn.commit_preparation_step() != Some(DeferredAfterCursors) {
+                self.save_hold_cursors(
+                    txn,
+                    cursors.cursors,
+                    cursors.plans.as_deref_mut(),
+                    guc,
+                    cursors.arena,
+                    responder,
+                )
+                .map_err(|error| {
+                    let retry = resumable && error.sqlstate == sqlstate::INTERNAL_IO_WAIT;
+                    (
+                        retry,
+                        if retry {
+                            error
+                        } else {
+                            blocked_commit_work(error)
+                        },
+                    )
+                })?;
+                if txn.commit_preparing() {
+                    let constraints = exec::commit_checks_can_resume(txn)
+                        .map_err(|error| (false, error))?
+                        .then(txn::CommitConstraintProgress::default);
+                    txn.set_commit_preparation_step(DeferredAfterCursors, constraints);
+                }
+            }
+            // Saving held rows can run functions that queue more constraints.
+            self.commit_constraint_checks(txn, guc, cursors.cursors, arena, responder)
+                .map_err(|error| {
+                    let retry = is_commit_wait(&error)
+                        && (!txn.commit_preparing() || txn.has_commit_constraint_progress());
+                    (
+                        retry,
+                        if retry {
+                            error
+                        } else {
+                            blocked_commit_work(error)
+                        },
+                    )
+                })
+        })();
+        if let Err((retry, error)) = result {
+            if !retry {
                 cursors.on_rollback();
                 self.rollback_txn(txn, guc);
             }
             return Err(error);
         }
-        if let Err(error) = self.save_hold_cursors(
-            txn,
-            cursors.cursors,
-            cursors.plans.as_deref_mut(),
-            guc,
-            cursors.arena,
-            responder,
-        ) {
-            cursors.on_rollback();
-            self.rollback_txn(txn, guc);
-            return Err(error);
+        if let Some(owner) = txn.finish_commit_preparation() {
+            self.cancel_read_owner(owner);
         }
-        // Saving held results can execute functions that queue more constraints.
-        if let Err(error) = self.fire_constraint_trigger_boundary(
-            txn,
-            guc,
-            cursors.cursors,
-            arena,
-            responder,
-            exec::TriggerQueueBoundary::Transaction,
-        ) {
-            // A deferred foreign key check waiting for a row lock keeps the
-            // events fired so far; COMMIT continues at that check.
-            if !is_commit_wait(&error) {
-                cursors.on_rollback();
-                self.rollback_txn(txn, guc);
-            }
-            return Err(error);
-        }
+        let _atomic_reads = self.atomic_block_read_scope();
         let result = self.finish_txn(txn, guc, target);
         if result.is_ok() {
             cursors.on_commit();
@@ -9895,6 +9991,40 @@ impl Engine {
         )
     }
 
+    fn commit_constraint_checks(
+        &mut self,
+        txn: &mut TxnState,
+        guc: &GucState,
+        cursors: &mut cursor::CursorPool,
+        arena: &Arena,
+        responder: &mut Responder,
+    ) -> Result<(), SqlError> {
+        let Some(mut progress) = txn.take_commit_constraint_progress() else {
+            return self.fire_constraint_trigger_boundary(
+                txn,
+                guc,
+                cursors,
+                arena,
+                responder,
+                exec::TriggerQueueBoundary::Transaction,
+            );
+        };
+        let _settings = guc::enter_settings_scope(guc);
+        let step = txn
+            .commit_preparation_step()
+            .expect("commit constraint phase");
+        let result = loop {
+            match exec::fire_next_commit_foreign_key_check(&self.storage, txn, arena, &mut progress)
+            {
+                Ok(true) => self.statement_progressed(),
+                Ok(false) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
+        txn.set_commit_preparation_step(step, Some(progress));
+        result
+    }
+
     /// Applies a committing transaction's buffered LISTEN/UNLISTEN to the shared
     /// registry and moves its NOTIFYs into the delivery outbox. Called only past
     /// the commit's durability point.
@@ -9975,6 +10105,9 @@ impl Engine {
                 ));
             }
             return;
+        }
+        if let Some(owner) = txn.finish_commit_preparation() {
+            self.cancel_read_owner(owner);
         }
         // The next statement starts a fresh transaction clock.
         datetime::end_transaction();
@@ -13651,19 +13784,19 @@ impl Engine {
         result
     }
 
-    pub(crate) fn check_commit_admission_wait(
+    pub(crate) fn check_cancellable_commit_wait(
         &mut self,
         txn: &mut TxnState,
         guc: &GucState,
         lock_timeout_expired: bool,
     ) -> Result<(), SqlError> {
-        if txn.commit_admission().is_none() {
+        if !txn.cancellable_commit_pending() {
             return Ok(());
         }
         txn.begin_statement_clock();
         txn.restore_statement_deadline(
             txn.suspended_statement_deadline()
-                .expect("admission retains its deadline"),
+                .expect("the commit retains its deadline"),
         );
         let result = if lock_timeout_expired {
             Err(sql_err!(
@@ -13705,7 +13838,7 @@ impl Engine {
         let result = (|| {
             self.dml_scratch.clear();
             self.bind_query_connection(conn_id);
-            if let Err(error) = self.check_commit_admission_wait(txn, guc, lock_timeout_expired) {
+            if let Err(error) = self.check_cancellable_commit_wait(txn, guc, lock_timeout_expired) {
                 cursors.on_rollback();
                 responder.error(error.sqlstate, error.message.as_str())?;
                 return Ok(ExecutionStatus::Complete);
@@ -14110,8 +14243,7 @@ impl Engine {
                 if let Err(mut e) = outcome {
                     if (e.sqlstate == sqlstate::INTERNAL_IO_WAIT
                         || e.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
-                        && txn.staged_commit().is_none()
-                        && txn.commit_admission().is_none()
+                        && !txn.commit_pending()
                         && txn.pending_write_completion.is_none()
                         && txn.pending_procedure.is_none()
                         && let Err(error) = sequence::ensure_statement_effects_replayable()
@@ -14159,7 +14291,7 @@ impl Engine {
                                 wait: StatementWait::of_internal(e.sqlstate),
                             });
                         }
-                        if txn.staged_commit().is_some() || txn.commit_admission().is_some() {
+                        if txn.commit_pending() {
                             if txn.concurrent_index.is_some() {
                                 self.storage.preserve_advisory_statement();
                             } else {
@@ -14313,10 +14445,9 @@ impl Engine {
             // commits before reporting it.
             if txn.is_implicit()
                 && self.pending_copy.is_none()
-                && let Err(e) = self.commit_txn_with_triggers(
+                && let Err(e) = self.commit_client_transaction(
                     txn,
                     guc,
-                    crate::sql::txn::CommitTarget::Ordinary,
                     CursorCommitContext {
                         cursors,
                         plans: Some(sqlprep),
@@ -14328,7 +14459,7 @@ impl Engine {
             {
                 if (e.sqlstate == sqlstate::INTERNAL_IO_WAIT
                     || e.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
-                    && (txn.staged_commit().is_some() || txn.commit_admission().is_some())
+                    && txn.commit_pending()
                 {
                     return Ok(ExecutionStatus::Blocked {
                         completed_statements: statement_count,
@@ -14496,7 +14627,7 @@ impl Engine {
                 return Ok(ExtendedExecutionStatus::Complete(false));
             }
             self.bind_query_connection(conn_id);
-            if let Err(error) = self.check_commit_admission_wait(txn, guc, lock_timeout_expired) {
+            if let Err(error) = self.check_cancellable_commit_wait(txn, guc, lock_timeout_expired) {
                 cursors.on_rollback();
                 responder.error(error.sqlstate, error.message.as_str())?;
                 return Ok(ExtendedExecutionStatus::Complete(false));
@@ -14893,8 +15024,7 @@ impl Engine {
                             Err(mut e) => {
                                 if (e.sqlstate == sqlstate::INTERNAL_IO_WAIT
                                     || e.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
-                                    && txn.staged_commit().is_none()
-                                    && txn.commit_admission().is_none()
+                                    && !txn.commit_pending()
                                     && txn.pending_write_completion.is_none()
                                     && txn.pending_procedure.is_none()
                                     && let Err(error) =
@@ -14940,9 +15070,7 @@ impl Engine {
                                             wait: StatementWait::of_internal(e.sqlstate),
                                         });
                                     }
-                                    if txn.staged_commit().is_some()
-                                        || txn.commit_admission().is_some()
-                                    {
+                                    if txn.commit_pending() {
                                         if txn.concurrent_index.is_some() {
                                             self.storage.preserve_advisory_statement();
                                         } else {
@@ -23557,9 +23685,7 @@ impl Engine {
             error.sqlstate == sqlstate::INTERNAL_IO_WAIT
             || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
         {
-            if txn.concurrent_index.is_none()
-                && (txn.staged_commit().is_some() || txn.commit_admission().is_some())
-            {
+            if txn.concurrent_index.is_none() && txn.commit_pending() {
                 sequence_scope.discard(guc.seq_session());
             }
             txn.suspend_statement(
@@ -24097,7 +24223,7 @@ impl Engine {
         responder: &mut Responder,
         prepare: bool,
     ) -> Result<Result<(), SqlError>, WireFull> {
-        if !txn.is_explicit() && txn.staged_commit().is_none() && txn.commit_admission().is_none() {
+        if !txn.is_explicit() && !txn.commit_pending() {
             responder.warning("25P01", "there is no transaction in progress")?;
         }
         let tag = if txn.failed || prepare {
@@ -24108,21 +24234,18 @@ impl Engine {
         if txn.failed {
             self.rollback_txn(txn, guc);
             cursors.on_rollback();
-        } else {
-            if let Err(e) = self.commit_txn_with_triggers(
-                txn,
-                guc,
-                crate::sql::txn::CommitTarget::Ordinary,
-                CursorCommitContext {
-                    cursors,
-                    plans: Some(sqlprep),
-                    arena,
-                },
+        } else if let Err(error) = self.commit_client_transaction(
+            txn,
+            guc,
+            CursorCommitContext {
+                cursors,
+                plans: Some(sqlprep),
                 arena,
-                responder,
-            ) {
-                return Ok(Err(e));
-            }
+            },
+            arena,
+            responder,
+        ) {
+            return Ok(Err(error));
         }
         responder.command_complete(tag)?;
         // Later statements in this message get a fresh implicit txn.
@@ -29109,6 +29232,9 @@ impl Engine {
             if sorted {
                 cursors.finish_sorted_row(at);
             }
+            if txn.commit_preparing() {
+                self.statement_progressed();
+            }
             if emitted {
                 return Ok(true);
             }
@@ -29160,6 +29286,9 @@ impl Engine {
                 cursors.save_pending_input(at)?;
             }
             cursors.execution_parts(at).0.finish_row(false);
+            if txn.commit_preparing() {
+                self.statement_progressed();
+            }
         }
         Ok(())
     }
@@ -29296,6 +29425,13 @@ impl Engine {
         guc: &GucState,
         responder: &mut Responder,
     ) -> Result<bool, SqlError> {
+        // A saved cursor row resumes at its input boundary. Its filter and
+        // projection can run routines, so they finish before the next wait.
+        let _atomic_reads = if txn.commit_preparing() {
+            self.atomic_block_read_scope()
+        } else {
+            None
+        };
         let txid = txn.txid;
         let changed = || {
             sql_err!(
@@ -29454,6 +29590,9 @@ impl Engine {
         if cursors.plan_owner(at)? != owner {
             return Err(changed());
         }
+        if txn.commit_preparing() {
+            query::reopen_reads_after_kept_work();
+        }
         Ok(produced)
     }
 
@@ -29562,6 +29701,9 @@ impl Engine {
                         cursor::VisitOutcome::Rejected
                     };
                     cursors.scroll_complete(at, outcome)?;
+                    if txn.commit_preparing() {
+                        self.statement_progressed();
+                    }
                 }
             }
         }
@@ -29587,6 +29729,7 @@ impl Engine {
             )
         })?;
         while let Some((at, fill)) = cursors.next_hold_fill() {
+            let _atomic_reads = self.atomic_block_read_scope();
             match fill {
                 cursor::PendingFill::Write => {
                     self.fill_writing_cursor(at, arena, txn, sqlprep, cursors, guc, responder)?;
@@ -29594,6 +29737,10 @@ impl Engine {
                 cursor::PendingFill::Read => {
                     self.fill_reading_cursor(at, arena, txn, sqlprep, cursors, guc, responder)?;
                 }
+            }
+            if txn.commit_preparing() {
+                query::reopen_reads_after_kept_work();
+                self.statement_progressed();
             }
         }
         while let Some(at) = cursors.next_hold_source() {

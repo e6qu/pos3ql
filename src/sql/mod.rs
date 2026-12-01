@@ -3930,12 +3930,12 @@ fn is_commit_wait(error: &SqlError) -> bool {
 }
 
 fn blocked_commit_work(error: SqlError) -> SqlError {
-    match error.sqlstate {
-        sqlstate::INTERNAL_LOCK_WAIT => sql_err!(
+    match error.sqlstate.internal_control() {
+        Some(sqlstate::INTERNAL_LOCK_WAIT) => sql_err!(
             sqlstate::LOCK_NOT_AVAILABLE,
             "could not obtain a lock while saving held cursors or running their deferred triggers"
         ),
-        sqlstate::INTERNAL_IO_WAIT => sql_err!(
+        Some(sqlstate::INTERNAL_IO_WAIT) => sql_err!(
             sqlstate::INTERNAL_ERROR,
             "atomic commit work attempted to wait for an object read"
         ),
@@ -24229,20 +24229,18 @@ impl Engine {
         if txn.failed {
             self.rollback_txn(txn, guc);
             cursors.on_rollback();
-        } else {
-            if let Err(e) = self.commit_client_transaction(
-                txn,
-                guc,
-                CursorCommitContext {
-                    cursors,
-                    plans: Some(sqlprep),
-                    arena,
-                },
+        } else if let Err(error) = self.commit_client_transaction(
+            txn,
+            guc,
+            CursorCommitContext {
+                cursors,
+                plans: Some(sqlprep),
                 arena,
-                responder,
-            ) {
-                return Ok(Err(e));
-            }
+            },
+            arena,
+            responder,
+        ) {
+            return Ok(Err(error));
         }
         responder.command_complete(tag)?;
         // Later statements in this message get a fresh implicit txn.

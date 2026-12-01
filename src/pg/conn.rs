@@ -1001,7 +1001,7 @@ impl Conn {
 
     /// Ends the parked statement with `message`, consuming only its frontend
     /// message (and, for the extended protocol, input through Sync).
-    fn abort_parked(&mut self, engine: &mut Engine, code: &str, message: &str) -> bool {
+    fn abort_parked(&mut self, engine: &mut Engine, code: impl AsRef<str>, message: &str) -> bool {
         if self.txn.staged_commit().is_some() {
             self.txn.defer_concurrent_index_cancel();
             return false;
@@ -4575,7 +4575,7 @@ impl Conn {
                 Ok(crate::sql::ExtendedExecutionStatus::Blocked { wait }) => {
                     self.park(wait, engine.statement_wait_generation(wait, self.id));
                     engine.park_backend_statement(self.id, self.parked_wait);
-                    if !self.txn.retains_statement_progress() {
+                    if !self.txn.retains_statement_progress() && !self.txn.commit_pending() {
                         if paged {
                             self.portals[portal_slot].result.clear();
                         } else if !self.truncate_output(send_mark) {

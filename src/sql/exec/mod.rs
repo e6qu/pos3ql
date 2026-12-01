@@ -46846,6 +46846,31 @@ pub(crate) fn fire_statement_after_events(
     Ok(())
 }
 
+/// Only deferred foreign key checks can redo an unfinished read without
+/// re-executing a trigger body, unique/exclusion predicate or action.
+pub(crate) fn commit_checks_can_resume(txn: &mut TxnState) -> Result<bool, SqlError> {
+    use crate::sql::txn::{DeferredTriggerKind, KeyCheck};
+
+    txn.queue_all_pending_row_events()?;
+    let mut next = 0;
+    while next < txn.trigger_events_end() {
+        let (event, following, fired) = txn.trigger_event(next)?;
+        next = following;
+        if !fired
+            && !matches!(
+                event.kind,
+                DeferredTriggerKind::KeyCheck {
+                    check: KeyCheck::Referencing | KeyCheck::Referenced { .. },
+                    ..
+                } | DeferredTriggerKind::Transition { .. }
+            )
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Fires deferred constraint triggers at their typed boundary. Row images were
 /// captured at the event, so later updates cannot change OLD or NEW.
 pub(crate) fn fire_constraint_triggers(
@@ -46855,6 +46880,7 @@ pub(crate) fn fire_constraint_triggers(
     services: &mut TriggerServices<'_>,
     responder: &mut Responder,
     boundary: TriggerQueueBoundary,
+    mut progress: Option<&mut super::txn::CommitConstraintProgress>,
 ) -> Result<(), SqlError> {
     txn.queue_all_pending_row_events()?;
     let mut context = TriggerExecContext {
@@ -46867,9 +46893,15 @@ pub(crate) fn fire_constraint_triggers(
         params: crate::sql::eval::NO_PARAMS,
         responder,
     };
-    let mut next = 0u64;
+    let mut next = progress.as_ref().map_or(0, |progress| progress.next);
     while next < context.txn.trigger_events_end() {
         let index = next;
+        if let Some(progress) = progress.as_deref_mut()
+            && progress.next != index
+        {
+            progress.next = index;
+            progress.snapshot = None;
+        }
         let (event, following, fired) = context.txn.trigger_event(index)?;
         next = following;
         if fired {
@@ -46938,7 +46970,17 @@ pub(crate) fn fire_constraint_triggers(
                     }
                 };
                 if fires {
-                    constraints::fire_queued_key_check_event(&mut context, index)?;
+                    if let Some(progress) = progress.as_deref_mut() {
+                        constraints::fire_commit_foreign_key_check(
+                            context.host.storage(),
+                            context.txn,
+                            index,
+                            arena,
+                            progress,
+                        )?;
+                    } else {
+                        constraints::fire_queued_key_check_event(&mut context, index)?;
+                    }
                 }
                 continue;
             }
@@ -46973,6 +47015,9 @@ pub(crate) fn fire_constraint_triggers(
             }
         };
         execute_deferred_trigger_event(&mut context, index, trigger_slot, table, None)?;
+    }
+    if let Some(progress) = progress {
+        progress.next = next;
     }
     Ok(())
 }

@@ -21,7 +21,9 @@ backup manifests across bounded turns. The exact startup budget check counts
 value-index installs after removal of the temporary root copies. Scrollable
 `EXPLAIN DECLARE` moves InitPlans and reports the forward pass under
 `ANALYZE`. Eligible `UNION ALL` cursors retain branch positions and release
-scratch for skipped rows.
+scratch for skipped rows. Client commit retries keep the held cursor rows and
+deferred foreign-key checks already completed. Cancellation before journal
+staging releases the commit's object read and rolls back tentative cursors.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
 Unfinished work belongs in [PLAN.md](PLAN.md). Add a row here only with a

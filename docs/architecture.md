@@ -315,7 +315,8 @@ cold block of `orders`, other connections run. In object-store mode `SELECT
 | Top-level `CALL` and `DO` bodies: queries and write scans before the statement's first effect | Yields; the body resumes at its waiting statement |
 | Statements after the first effect inside a `CALL` or `DO` body | Blocks |
 | PL/pgSQL `OPEN`, `FETCH` and cursor `FOR` loops reading cold rows (a lock wait parks) | Blocks |
-| Commit processing, deferred constraint triggers, `SET CONSTRAINTS`, `PREPARE TRANSACTION`, `COMMIT PREPARED`/`ROLLBACK PREPARED` | Blocks |
+| Client `COMMIT` and implicit Query and Sync commits: reads while saving retained holdable cursor inputs and processing queues of deferred foreign-key checks | Yields before journal staging. Completed cursor rows and checks are kept |
+| Held cursor queries that materialize as a unit and SQL in their row expressions. Other deferred work, `SET CONSTRAINTS`, `PREPARE TRANSACTION`, `COMMIT PREPARED`/`ROLLBACK PREPARED` | Blocks on storage reads |
 | `COPY FROM` rows and completion; a `COPY TO` that cannot stream once its first byte reaches the client; logical-replication apply and initial copy | Blocks |
 | Large-object fast-path calls, login event triggers, manual `CHECKPOINT` | Blocks |
 

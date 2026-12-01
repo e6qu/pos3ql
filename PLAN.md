@@ -50,8 +50,9 @@ are compared with PostgreSQL 18 in CI. Object-store requests overlap and
 commits share uploads. SQL runs on one CPU worker. Queries, cursors, routines,
 triggers and writes pause during a storage wait and resume where they stopped;
 joins planned as nested loops, hash joins and `Materialize` run as pull nodes
-that do the same. DDL, `COPY`, PL/pgSQL cursor reads, commit processing,
-replication apply and a few write steps still block the worker
+that do the same. Client commits pause while saving retained cursor inputs
+and checking eligible deferred foreign keys. DDL, `COPY`, PL/pgSQL cursor reads,
+other commit work, replication apply and a few write steps still block the worker
 ([execution model](docs/architecture.md#execution-model)).
 
 The project's core bet, that commits through object storage give useful
@@ -267,8 +268,16 @@ the pull executor.
 - [ ] In object-store mode a join or grouping opens as a stream before it
   runs: the retained readers report the general executor's analysis errors
   and resume concurrent cold reads without stalling.
-- [ ] Saving a held cursor at commit pauses on storage reads (the fourteen
-  commit-path callers accept a wait before the commit is staged).
+- [x] Client `COMMIT` and implicit Query and Sync commits retain held cursor
+  input and deferred foreign-key checks across pre-publication waits. Finished
+  cursors and events are kept, and a canceled or expired commit rolls back
+  before staging. Tests hold a real HTTP object read, run a second client,
+  check effects and cursor positions, and recover the commit from object storage
+  after dropping its reply and local data.
+- [ ] Extend pre-publication waits to cursor queries that materialize as a unit,
+  SQL run inside cursor expressions, mixed deferred queues and other deferred
+  constraint work. Carry the progress through PL/pgSQL transaction control,
+  prepared transactions and internal commit callers, including COPY completion.
 
 **Done when:**
 

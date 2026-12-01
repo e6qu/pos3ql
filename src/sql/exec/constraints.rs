@@ -4105,8 +4105,51 @@ pub(super) fn fire_queued_key_check_event(
             check: crate::sql::txn::KeyCheck::Action(_),
             ..
         } => fire_foreign_key_action(context, index),
-        _ => fire_key_check_event(context.host.storage(), context.txn, index, context.arena),
+        _ => fire_key_check_event(
+            context.host.storage(),
+            context.txn,
+            index,
+            context.arena,
+            None,
+        ),
     }
+}
+
+/// Keeps the validation position and selected files while this check's
+/// input is cold. No row bytes or expression values escape the attempt.
+pub(super) fn fire_commit_foreign_key_check(
+    storage: &Storage,
+    txn: &mut TxnState,
+    index: u64,
+    arena: &Arena,
+    progress: &mut crate::sql::txn::CommitConstraintProgress,
+) -> Result<(), SqlError> {
+    if progress.snapshot.is_none() {
+        progress.snapshot = Some(storage.retain_statement_snapshot(txn.txid, |lsn| lsn)?);
+    }
+    let snapshot = progress
+        .snapshot
+        .as_ref()
+        .expect("commit validation snapshot");
+    let mark = arena.mark();
+    let result = {
+        let _files = snapshot.enter_files(storage)?;
+        let _snapshot = storage.cursor_snapshot(crate::storage::SNAPSHOT_ALL, snapshot.snapshot());
+        fire_key_check_event(
+            storage,
+            txn,
+            index,
+            arena,
+            Some(ValidationRead::at(snapshot.snapshot())),
+        )
+    };
+    // SAFETY: queue marks, locks and the snapshot own their state. The
+    // check returns only an owned error or unit.
+    unsafe { arena.rewind_to(mark) };
+    if result.is_ok() {
+        progress.snapshot = None;
+    }
+    result
 }
 
 /// Runs the queued foreign key check `index` and marks it fired. A check
@@ -4116,6 +4159,7 @@ fn fire_key_check_event(
     txn: &mut TxnState,
     index: u64,
     arena: &Arena,
+    retained_read: Option<ValidationRead>,
 ) -> Result<(), SqlError> {
     let (event, _, fired) = txn.trigger_event(index)?;
     if fired {
@@ -4138,8 +4182,9 @@ fn fire_key_check_event(
         return txn.fire_trigger_event(index);
     }
     let current = txn.current_constraint_identity(identity);
-    let read = txn
-        .take_awaited_parent_read(current)
+    let awaited_read = txn.take_awaited_parent_read(current);
+    let read = retained_read
+        .or(awaited_read)
         .unwrap_or_else(|| storage.validation_read());
     // A data-modifying `WITH` reads below its own command; its checks do not.
     let _own_changes = storage.own_changes_snapshot();

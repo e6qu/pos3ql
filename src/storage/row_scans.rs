@@ -25,6 +25,10 @@ pub(crate) struct ValidationRead {
 }
 
 impl ValidationRead {
+    pub(crate) fn at(commit_lsn: u64) -> Self {
+        Self { commit_lsn }
+    }
+
     pub(crate) fn scan_in<'arena>(
         self,
         storage: &Storage,

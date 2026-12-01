@@ -12234,7 +12234,11 @@ mod tests {
                      DECLARE commit_hold NO SCROLL CURSOR WITH HOLD FOR SELECT id FROM commit_cold",
                 );
                 if outcome == "timeout" {
-                    success(&mut conn, &mut engine, "SET LOCAL statement_timeout = '2s'");
+                    success(
+                        &mut conn,
+                        &mut engine,
+                        "SET LOCAL statement_timeout = '30s'",
+                    );
                 }
                 query(&mut conn, "COMMIT");
             }
@@ -12254,7 +12258,7 @@ mod tests {
                     || conn.cancel_parked(&mut engine)
                 ));
             } else if outcome == "timeout" {
-                std::thread::sleep(conn.statement_wait_remaining().unwrap());
+                conn.txn.expire_suspended_statement_deadline();
                 assert!(crate::mem::guard::forbid_alloc(|| {
                     conn.retry_parked(&mut engine, &[0; 16], 0, true).is_some()
                 }));

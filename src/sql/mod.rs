@@ -9986,7 +9986,6 @@ impl Engine {
             ),
             responder,
             boundary,
-            None,
         )
     }
 
@@ -10012,19 +10011,14 @@ impl Engine {
         let step = txn
             .commit_preparation_step()
             .expect("commit constraint phase");
-        let result = exec::fire_constraint_triggers(
-            &mut self.storage,
-            txn,
-            arena,
-            &mut exec::TriggerServices::new(
-                guc.seq_session(),
-                cursors,
-                self.work.row_cursor_buffers(),
-            ),
-            responder,
-            exec::TriggerQueueBoundary::Transaction,
-            Some(&mut progress),
-        );
+        let result = loop {
+            match exec::fire_next_commit_foreign_key_check(&self.storage, txn, arena, &mut progress)
+            {
+                Ok(true) => self.statement_progressed(),
+                Ok(false) => break Ok(()),
+                Err(error) => break Err(error),
+            }
+        };
         txn.set_commit_preparation_step(step, Some(progress));
         result
     }
@@ -13215,7 +13209,6 @@ impl Engine {
             &mut exec::TriggerServices::new(guc.seq_session(), cursors, row_buffers),
             responder,
             boundary,
-            None,
         )?;
         txn.compact_trigger_events();
         Ok(())
@@ -29290,6 +29283,9 @@ impl Engine {
                 cursors.save_pending_input(at)?;
             }
             cursors.execution_parts(at).0.finish_row(false);
+            if txn.commit_preparing() {
+                self.statement_progressed();
+            }
         }
         Ok(())
     }

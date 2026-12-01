@@ -2001,12 +2001,18 @@ impl TxnState {
     /// deadline it replaced.
     #[cfg(test)]
     pub(crate) fn expire_suspended_statement_deadline(&mut self) -> i64 {
-        let suspended = self
-            .suspended_statement
+        let deadline = self
+            .commit_preparation
             .as_mut()
+            .map(|preparation| &mut preparation.deadline)
+            .or_else(|| {
+                self.suspended_statement
+                    .as_mut()
+                    .map(|suspended| &mut suspended.deadline)
+            })
             .expect("a suspended statement");
-        assert_ne!(suspended.deadline, 0, "statement_timeout is armed");
-        core::mem::replace(&mut suspended.deadline, 1)
+        assert_ne!(*deadline, 0, "statement_timeout is armed");
+        core::mem::replace(deadline, 1)
     }
 
     pub(crate) fn enter_statement_timeout(&mut self, entry: super::StatementTimeoutEntry) {

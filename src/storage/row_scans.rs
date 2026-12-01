@@ -73,9 +73,7 @@ impl ValidationRead {
 
 impl Storage {
     pub(crate) fn validation_read(&self) -> ValidationRead {
-        ValidationRead {
-            commit_lsn: self.lsn(),
-        }
+        ValidationRead::at(self.lsn())
     }
 
     pub(crate) fn captured_row_scan_in<'arena>(

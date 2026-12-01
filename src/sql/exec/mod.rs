@@ -46871,6 +46871,52 @@ pub(crate) fn commit_checks_can_resume(txn: &mut TxnState) -> Result<bool, SqlEr
     Ok(true)
 }
 
+/// Fires one eligible foreign-key check. The caller advances its read
+/// progress only after this check finishes and cannot run again.
+pub(crate) fn fire_next_commit_foreign_key_check(
+    storage: &Storage,
+    txn: &mut TxnState,
+    arena: &Arena,
+    progress: &mut super::txn::CommitConstraintProgress,
+) -> Result<bool, SqlError> {
+    use crate::sql::txn::{DeferredTriggerKind, KeyCheck};
+
+    while progress.next < txn.trigger_events_end() {
+        let index = progress.next;
+        let (event, following, fired) = txn.trigger_event(index)?;
+        if !fired {
+            match event.kind {
+                DeferredTriggerKind::KeyCheck {
+                    identity,
+                    check: check @ (KeyCheck::Referencing | KeyCheck::Referenced { .. }),
+                    ..
+                } => {
+                    if constraints::key_check_event_mode(storage, txn, identity, check).is_some() {
+                        constraints::fire_commit_foreign_key_check(
+                            storage, txn, index, arena, progress,
+                        )?;
+                    } else {
+                        txn.fire_trigger_event(index)?;
+                        progress.snapshot = None;
+                    }
+                    progress.next = following;
+                    return Ok(true);
+                }
+                DeferredTriggerKind::Transition { .. } => {}
+                _ => {
+                    return Err(sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "an ineligible deferred event entered a resumable commit"
+                    ));
+                }
+            }
+        }
+        progress.next = following;
+        progress.snapshot = None;
+    }
+    Ok(false)
+}
+
 /// Fires deferred constraint triggers at their typed boundary. Row images were
 /// captured at the event, so later updates cannot change OLD or NEW.
 pub(crate) fn fire_constraint_triggers(
@@ -46880,7 +46926,6 @@ pub(crate) fn fire_constraint_triggers(
     services: &mut TriggerServices<'_>,
     responder: &mut Responder,
     boundary: TriggerQueueBoundary,
-    mut progress: Option<&mut super::txn::CommitConstraintProgress>,
 ) -> Result<(), SqlError> {
     txn.queue_all_pending_row_events()?;
     let mut context = TriggerExecContext {
@@ -46893,15 +46938,9 @@ pub(crate) fn fire_constraint_triggers(
         params: crate::sql::eval::NO_PARAMS,
         responder,
     };
-    let mut next = progress.as_ref().map_or(0, |progress| progress.next);
+    let mut next = 0u64;
     while next < context.txn.trigger_events_end() {
         let index = next;
-        if let Some(progress) = progress.as_deref_mut()
-            && progress.next != index
-        {
-            progress.next = index;
-            progress.snapshot = None;
-        }
         let (event, following, fired) = context.txn.trigger_event(index)?;
         next = following;
         if fired {
@@ -46970,17 +47009,7 @@ pub(crate) fn fire_constraint_triggers(
                     }
                 };
                 if fires {
-                    if let Some(progress) = progress.as_deref_mut() {
-                        constraints::fire_commit_foreign_key_check(
-                            context.host.storage(),
-                            context.txn,
-                            index,
-                            arena,
-                            progress,
-                        )?;
-                    } else {
-                        constraints::fire_queued_key_check_event(&mut context, index)?;
-                    }
+                    constraints::fire_queued_key_check_event(&mut context, index)?;
                 }
                 continue;
             }
@@ -47015,9 +47044,6 @@ pub(crate) fn fire_constraint_triggers(
             }
         };
         execute_deferred_trigger_event(&mut context, index, trigger_slot, table, None)?;
-    }
-    if let Some(progress) = progress {
-        progress.next = next;
     }
     Ok(())
 }

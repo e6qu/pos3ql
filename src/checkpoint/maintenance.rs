@@ -168,6 +168,12 @@ impl MetadataIo {
         }
     }
 
+    /// The completed GET's bytes, held until the next request or cancellation.
+    pub(super) fn get_body(&self) -> &[u8] {
+        debug_assert!(!self.busy());
+        self.client.body_bytes()
+    }
+
     pub(super) fn delete(&mut self, key: &str) -> Result<Poll<()>, SqlError> {
         match self.poll(Operation::Delete(Self::key(key)?))? {
             Poll::Ready(Response::Delete) => Ok(Poll::Ready(())),

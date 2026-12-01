@@ -31,6 +31,10 @@ pub(super) enum TableRootSource {
 )]
 pub(super) enum FileGcProgress {
     Unloaded,
+    Readers {
+        restart: bool,
+        after_tables: Option<u64>,
+    },
     Roots {
         progress: FileRootProgress,
         revision: u64,
@@ -41,8 +45,17 @@ pub(super) enum FileGcProgress {
     Manifests {
         index: usize,
     },
+    ManifestRecords {
+        index: usize,
+        scan: ManifestRootScan,
+    },
     Walk {
         position: usize,
+    },
+    RowRoster {
+        position: usize,
+        offset: usize,
+        len: usize,
     },
     List {
         cursor: ListCursor,
@@ -52,7 +65,68 @@ pub(super) enum FileGcProgress {
     },
 }
 
+/// The validation and root collection position in one fetched manifest.
+#[derive(Clone, Copy)]
+pub(super) struct ManifestRootScan {
+    offset: usize,
+    metadata: ManifestMetadataParser,
+}
+
+impl ManifestRootScan {
+    fn start(bytes: &[u8]) -> Result<Self, SqlError> {
+        let offset = ManifestMetadataParser::header(bytes)
+            .map_err(|message| sql_err!(SQLSTATE_IO, "saved manifest: {message}"))?;
+        Ok(Self {
+            offset,
+            metadata: ManifestMetadataParser::default(),
+        })
+    }
+
+    fn advance(&mut self, bytes: &[u8], keep: &mut BlockKeepSet<'_>) -> Result<bool, SqlError> {
+        for _ in 0..ROOTS_PER_TURN {
+            if self.offset == bytes.len() {
+                self.metadata
+                    .finish()
+                    .map_err(|message| sql_err!(SQLSTATE_IO, "saved manifest: {message}"))?;
+                return Ok(true);
+            }
+            if self.metadata.ended {
+                return Err(sql_err!(
+                    SQLSTATE_IO,
+                    "saved manifest: trailing manifest records"
+                ));
+            }
+            let length = bytes[self.offset..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .ok_or_else(|| {
+                    sql_err!(
+                        SQLSTATE_IO,
+                        "saved manifest: manifest has no final terminator"
+                    )
+                })?;
+            let end = self.offset + length;
+            let line = core::str::from_utf8(&bytes[self.offset..end])
+                .map_err(|_| sql_err!(SQLSTATE_IO, "saved manifest is not UTF-8"))?;
+            self.metadata
+                .line(line, self.offset)
+                .map_err(|message| sql_err!(SQLSTATE_IO, "saved manifest: {message}"))?;
+            retain_manifest_root(keep, line)?;
+            self.offset = end + 1;
+        }
+        Ok(false)
+    }
+}
+
 impl Checkpointer {
+    /// Credential rotation invalidates held responses as well as requests.
+    pub(super) fn cancel_file_request(&mut self) {
+        self.file_io.cancel();
+        if let FileGcProgress::ManifestRecords { index, .. } = self.file_gc {
+            self.file_gc = FileGcProgress::Manifests { index };
+        }
+    }
+
     pub(super) fn reset_file_gc(&mut self) {
         self.file_io.cancel();
         self.file_gc = FileGcProgress::Unloaded;
@@ -120,30 +194,6 @@ impl Checkpointer {
             self.reset_file_gc();
         }
         result
-    }
-
-    fn capture_retained_gc_roots(
-        &mut self,
-        storage: &Storage,
-        reset: bool,
-    ) -> Result<(), SqlError> {
-        storage.copy_retained_spill_roots(true, &mut self.garbage_sst_roots)?;
-        storage.copy_retained_index_roots(&mut self.garbage_index_roots)?;
-        let mut keep = if reset {
-            BlockKeepSet::new(&mut self.roster_scratch, &mut self.garbage_seen)
-        } else {
-            BlockKeepSet {
-                blocks: &mut self.roster_scratch,
-                seen: &mut self.garbage_seen,
-            }
-        };
-        for h in self.garbage_sst_roots.iter().copied() {
-            keep.insert_root(h.roster, BlockType::SstRoster)?;
-        }
-        for roster in self.garbage_index_roots.iter().copied() {
-            keep.insert_root(roster, BlockType::ValueIndexRoster)?;
-        }
-        Ok(())
     }
 
     fn advance_gc_roots(
@@ -253,12 +303,52 @@ impl Checkpointer {
     fn advance_file_gc(&mut self, storage: &Storage) -> Result<bool, SqlError> {
         match self.file_gc {
             FileGcProgress::Unloaded => {
-                self.capture_retained_gc_roots(storage, true)?;
+                BlockKeepSet::new(&mut self.roster_scratch, &mut self.garbage_seen);
                 self.file_index_walk = None;
-                self.file_gc = FileGcProgress::Roots {
-                    progress: FileRootProgress::MergeOutput { next: 0 },
-                    revision: storage.file_alias_revision(),
+                self.file_gc = FileGcProgress::Readers {
+                    restart: true,
+                    after_tables: None,
                 };
+            }
+            FileGcProgress::Readers {
+                restart,
+                after_tables,
+            } => {
+                let revision = storage.file_alias_revision();
+                if after_tables.is_some_and(|previous| previous != revision) {
+                    self.file_gc = FileGcProgress::Roots {
+                        progress: FileRootProgress::Table {
+                            slot: 0,
+                            source: TableRootSource::Published(0),
+                        },
+                        revision,
+                    };
+                    return Ok(false);
+                }
+                let mut keep = BlockKeepSet {
+                    blocks: &mut self.roster_scratch,
+                    seen: &mut self.garbage_seen,
+                };
+                if !storage.visit_garbage_roots(restart, ROOTS_PER_TURN, |id, kind| {
+                    keep.insert_root(id, kind)
+                })? {
+                    self.file_gc = FileGcProgress::Readers {
+                        restart: false,
+                        after_tables,
+                    };
+                } else if after_tables.is_none() {
+                    self.file_gc = FileGcProgress::Roots {
+                        progress: FileRootProgress::MergeOutput { next: 0 },
+                        revision,
+                    };
+                } else if self.file_backup_roster_loaded {
+                    self.file_gc = FileGcProgress::Manifests { index: 0 };
+                } else {
+                    self.file_backup_scratch.clear();
+                    self.file_gc = FileGcProgress::Backups {
+                        cursor: ListCursor::START,
+                    };
+                }
             }
             FileGcProgress::Roots {
                 mut progress,
@@ -280,17 +370,12 @@ impl Checkpointer {
                     };
                     return Ok(false);
                 }
-                // A reader may have pinned an installed file before a table
-                // change removed it from the part of the inventory still ahead.
-                self.capture_retained_gc_roots(storage, false)?;
-                if self.file_backup_roster_loaded {
-                    self.file_gc = FileGcProgress::Manifests { index: 0 };
-                } else {
-                    self.file_backup_scratch.clear();
-                    self.file_gc = FileGcProgress::Backups {
-                        cursor: ListCursor::START,
-                    };
-                }
+                // Catch readers of files removed before the inventory reached them.
+                // Any later reader must select an installed or already pinned file.
+                self.file_gc = FileGcProgress::Readers {
+                    restart: true,
+                    after_tables: Some(current_revision),
+                };
             }
             FileGcProgress::Backups { cursor } => {
                 let names = &mut self.file_backup_scratch;
@@ -352,13 +437,25 @@ impl Checkpointer {
                     if bytes.len() > self.manifest_buf.capacity() {
                         return Err(manifest_full());
                     }
-                    let mut keep = BlockKeepSet {
-                        blocks: &mut self.roster_scratch,
-                        seen: &mut self.garbage_seen,
+                    self.file_gc = FileGcProgress::ManifestRecords {
+                        index,
+                        scan: ManifestRootScan::start(bytes)?,
                     };
-                    retain_manifest_blocks(&mut keep, bytes)?;
+                } else {
+                    self.file_gc = FileGcProgress::Manifests { index: index + 1 };
                 }
-                self.file_gc = FileGcProgress::Manifests { index: index + 1 };
+            }
+            FileGcProgress::ManifestRecords { index, mut scan } => {
+                let bytes = self.file_io.get_body();
+                let mut keep = BlockKeepSet {
+                    blocks: &mut self.roster_scratch,
+                    seen: &mut self.garbage_seen,
+                };
+                self.file_gc = if scan.advance(bytes, &mut keep)? {
+                    FileGcProgress::Manifests { index: index + 1 }
+                } else {
+                    FileGcProgress::ManifestRecords { index, scan }
+                };
             }
             FileGcProgress::Walk { mut position } => {
                 // At most one block's metadata per turn. Leaf identities need
@@ -381,11 +478,7 @@ impl Checkpointer {
                     return Ok(false);
                 }
                 let (id, kind) = self.roster_scratch[position];
-                self.sst_arena.reset();
-                let scratch = self
-                    .sst_arena
-                    .alloc_slice_with(crate::store::MAX_PAYLOAD, |_| 0u8)
-                    .map_err(|_| sql_err!(SQLSTATE_IO, "gc scratch"))?;
+                let scratch = &mut *self.file_roster;
                 let mut keep = BlockKeepSet {
                     blocks: &mut self.roster_scratch,
                     seen: &mut self.garbage_seen,
@@ -402,9 +495,8 @@ impl Checkpointer {
                             "invalid saved row roster type or length"
                         ));
                     }
-                    for bytes in scratch[..len].as_chunks::<32>().0 {
-                        keep.insert(BlockId(*bytes))?;
-                    }
+                    self.file_gc = mark_row_roster(&mut keep, position, scratch, 0, len)?;
+                    return Ok(false);
                 } else {
                     let walk = self
                         .file_index_walk
@@ -456,6 +548,18 @@ impl Checkpointer {
                     position: position + 1,
                 };
             }
+            FileGcProgress::RowRoster {
+                position,
+                offset,
+                len,
+            } => {
+                let mut keep = BlockKeepSet {
+                    blocks: &mut self.roster_scratch,
+                    seen: &mut self.garbage_seen,
+                };
+                self.file_gc =
+                    mark_row_roster(&mut keep, position, &self.file_roster, offset, len)?;
+            }
             FileGcProgress::List { cursor } => {
                 let keep = &self.garbage_seen;
                 let doomed = &mut self.doomed_blocks;
@@ -506,6 +610,32 @@ impl Checkpointer {
         }
         Ok(false)
     }
+}
+
+/// Marks one batch from a validated row roster, keeping its fetched bytes
+/// until the last batch has been marked.
+fn mark_row_roster(
+    keep: &mut BlockKeepSet<'_>,
+    position: usize,
+    bytes: &[u8],
+    offset: usize,
+    len: usize,
+) -> Result<FileGcProgress, SqlError> {
+    let end = (offset + 32 * ROOTS_PER_TURN).min(len);
+    for id in bytes[offset..end].as_chunks::<32>().0 {
+        keep.insert(BlockId(*id))?;
+    }
+    Ok(if end == len {
+        FileGcProgress::Walk {
+            position: position + 1,
+        }
+    } else {
+        FileGcProgress::RowRoster {
+            position,
+            offset: end,
+            len,
+        }
+    })
 }
 
 /// Reuse cache bytes without consuming a statement's pending request. Cache

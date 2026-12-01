@@ -23964,15 +23964,13 @@ impl Storage {
         SpillRootRegistry::capacity(config)
     }
 
-    pub(crate) fn retained_index_file_capacity(config: &Config) -> usize {
-        SpillRootRegistry::index_capacity(config)
-    }
-
-    pub(crate) fn copy_retained_index_roots(
+    pub(crate) fn visit_garbage_roots(
         &self,
-        output: &mut Vec<crate::store::BlockId>,
-    ) -> Result<(), SqlError> {
-        self.spill_roots.copy_index_roots(output)
+        restart: bool,
+        count: usize,
+        visit: impl FnMut(crate::store::BlockId, crate::store::BlockType) -> Result<(), SqlError>,
+    ) -> Result<bool, SqlError> {
+        self.spill_roots.visit_garbage_roots(restart, count, visit)
     }
 
     pub(crate) fn copy_retained_spill_roots(

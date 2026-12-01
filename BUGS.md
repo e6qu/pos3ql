@@ -16,7 +16,12 @@ scans and nested loops retain the current row while qualifications wait.
 Unordered count groupings over eligible joins retain the planner's hash order.
 `LATERAL` costing uses planning scratch and releases it after copying the costs.
 Retained merge and semi joins no longer fill the cursor arena with ordering
-keys during the first fetch.
+keys during the first fetch. File cleanup walks reader roots and validates
+backup manifests across bounded turns. The exact startup budget check counts
+value-index installs after removal of the temporary root copies. Scrollable
+`EXPLAIN DECLARE` moves InitPlans and reports the forward pass under
+`ANALYZE`. Eligible `UNION ALL` cursors retain branch positions and release
+scratch for skipped rows.
 
 Fix reproducible defects, including incidental ones, in the PR that finds them.
 Unfinished work belongs in [PLAN.md](PLAN.md). Add a row here only with a

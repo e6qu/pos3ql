@@ -104,8 +104,8 @@ struct PlanNode {
     remote_sql: StackStr<REMOTE_SQL_BYTES>,
     /// The rows a postgres_fdw INSERT sends per remote command.
     batch_size: Option<u32>,
-    /// A `Subquery Scan` that returns every row of its child unchanged,
-    /// reported with its child's figures.
+    /// A node that forwards every row of its child unchanged and uses the
+    /// child's row counts.
     passthrough: bool,
     /// For the `Append` of a partitioned table's members, how many members
     /// executor startup pruned (`Subplans Removed`).
@@ -741,9 +741,11 @@ impl<'a> Plan<'a> {
         if let Some(counters) = counters.filter(|counters| counters.loops != 0) {
             return NodeActual::Ran(counters);
         }
-        // The root always runs once. When the path execution took does not
-        // count it, its rows are the statement's.
-        if index == 0 {
+        // The statement produces the top operator's rows. EXPLAIN's forward
+        // cursor runs also pass every one through the extra Materialize.
+        if index == 0
+            || node.depth == 1 && cursor_material_input(&self.nodes[..self.count]) == Some(index)
+        {
             return NodeActual::Ran(NodeCounters {
                 loops: 1,
                 rows: actual.rows,
@@ -11548,44 +11550,56 @@ pub(super) fn scrollable_plan<'a>(
     plan: Plan<'a>,
     storage: &Storage,
     txid: u32,
-    analyze: bool,
     arena: &'a Arena,
 ) -> Result<Plan<'a>, SqlError> {
     let nodes = &plan.nodes[..plan.count];
     if runs_backward(nodes, 0, storage, txid) {
         return Ok(plan);
     }
-    if analyze {
-        return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "EXPLAIN ANALYZE of a scrollable cursor whose plan cannot run backward is not supported"
-        ));
-    }
-    // The `Materialize` would take over the top node's InitPlans.
-    if nodes[1..]
-        .iter()
-        .any(|node| node.depth == 1 && node.subplan.is_some())
-    {
-        return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "EXPLAIN of a scrollable cursor whose plan has InitPlans and cannot run backward is not supported"
-        ));
+    // materialize_finished_plan moves top-level InitPlans and their costs
+    // onto the wrapper. Correlated SubPlans remain attached where they run.
+    let mut input = 1;
+    let mut initplan_cost = 0.0;
+    while let Some(initplan) = nodes.get(input).filter(|node| {
+        node.depth == 1
+            && node
+                .subplan
+                .is_some_and(|(kind, _)| kind == SubplanKind::InitPlan)
+    }) {
+        initplan_cost += initplan.initplan_charge;
+        input += 1;
+        while nodes.get(input).is_some_and(|node| node.depth > 1) {
+            input += 1;
+        }
     }
     let top = &nodes[0];
-    let (startup_cost, total_cost) =
-        material_costs(top.startup_cost, top.total_cost, top.rows, top.width);
+    let (startup_cost, total_cost) = material_costs(
+        top.startup_cost - initplan_cost,
+        top.total_cost - initplan_cost,
+        top.rows,
+        top.width,
+    );
     let wrapped = arena
         .alloc_slice_with(plan.count + 1, |index| match index {
             0 => PlanNode {
                 name: StackStr::from_str("Materialize"),
-                startup_cost,
-                total_cost,
+                startup_cost: startup_cost + initplan_cost,
+                total_cost: total_cost + initplan_cost,
                 rows: top.rows,
                 width: top.width,
                 output: top.output,
                 output_unprintable: top.output_unprintable,
                 unmodeled_costs: top.unmodeled_costs,
+                // EXPLAIN ANALYZE runs forward without rewind or mark flags.
+                passthrough: true,
                 ..PlanNode::EMPTY
+            },
+            index if index < input => nodes[index],
+            index if index == input => PlanNode {
+                depth: 1,
+                startup_cost: top.startup_cost - initplan_cost,
+                total_cost: top.total_cost - initplan_cost,
+                ..*top
             },
             _ => PlanNode {
                 depth: nodes[index - 1].depth + 1,
@@ -17834,11 +17848,33 @@ pub(super) fn analyze_rewritten<'a, R>(
     Ok(result)
 }
 
-/// Gives each passthrough `Subquery Scan` the figures of its child, the
-/// node after it, from the last such scan up.
+/// The input of the `Materialize` added to a scrollable cursor's plan.
+fn cursor_material_input(nodes: &[PlanNode]) -> Option<usize> {
+    let top = nodes.first()?;
+    if top.passthrough && top.name.as_str() == "Materialize" {
+        return nodes
+            .iter()
+            .position(|node| node.depth == 1 && node.subplan.is_none());
+    }
+    None
+}
+
+/// Copies the figures of each passthrough node's child, bottom up.
 fn mirror_passthrough(nodes: &[PlanNode], counters: &mut [NodeCounters]) {
+    let cursor_input = cursor_material_input(nodes);
     for index in (0..nodes.len().saturating_sub(1)).rev() {
-        if nodes[index].passthrough {
+        if index == 0
+            && let Some(child) = cursor_input
+        {
+            let child = counters[child];
+            counters[0] = NodeCounters {
+                loops: child.loops,
+                rows: child.rows,
+                startup_nanos: child.startup_nanos,
+                total_nanos: child.total_nanos,
+                ..NodeCounters::default()
+            };
+        } else if nodes[index].passthrough {
             let child = counters[index + 1];
             counters[index] = NodeCounters {
                 hash: None,

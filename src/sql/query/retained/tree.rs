@@ -344,7 +344,7 @@ impl<'a> PlanTree<'a> {
 
     /// Closes the leaf's source after its last row, unless a scrollable
     /// cursor reads it again.
-    fn finish_input(&mut self) {
+    pub(super) fn finish_input(&mut self) {
         if !matches!(self.state, ReaderState::Eliminated) {
             self.state = ReaderState::Complete;
         }

@@ -495,6 +495,7 @@ trait RetainedFileRoot: Copy + Eq {
     const REFERENCE_ERROR: &'static str;
 
     fn durable(self) -> bool;
+    fn roster(self) -> (BlockId, crate::store::BlockType);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -512,6 +513,10 @@ impl RetainedFileRoot for RowFileRoot {
     fn durable(self) -> bool {
         self.durable
     }
+
+    fn roster(self) -> (BlockId, crate::store::BlockType) {
+        (self.handle.roster, crate::store::BlockType::SstRoster)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -525,6 +530,10 @@ impl RetainedFileRoot for IndexFileRoot {
 
     fn durable(self) -> bool {
         true
+    }
+
+    fn roster(self) -> (BlockId, crate::store::BlockType) {
+        (self.0, crate::store::BlockType::ValueIndexRoster)
     }
 }
 
@@ -554,6 +563,8 @@ struct RetainedRootPool<Root> {
     roots: FixedVec<PinnedRoot<Root>>,
     members: FixedVec<u64>,
     words_per_root: usize,
+    /// First slot of this pool that still needs a visit in the current pass.
+    garbage_position: usize,
 }
 
 impl<Root> Deref for RetainedRootPool<Root> {
@@ -597,6 +608,7 @@ impl<Root: RetainedFileRoot> RetainedRootPool<Root> {
             roots,
             members,
             words_per_root,
+            garbage_position: 0,
         })
     }
 
@@ -628,7 +640,33 @@ impl<Root: RetainedFileRoot> RetainedRootPool<Root> {
         self.members
             .copy_within(last * width..(last + 1) * width, position * width);
         self.members[last * width..(last + 1) * width].fill(0);
+        // Swap removal can move a root the walk has not visited into its
+        // visited prefix. Newly appended roots start at or past the frontier.
+        if position < self.garbage_position && last >= self.garbage_position {
+            self.garbage_position = position;
+        }
+        self.garbage_position = self.garbage_position.min(last);
         self.roots.swap_remove(position)
+    }
+
+    fn visit_garbage_roots(
+        &mut self,
+        remaining: &mut usize,
+        visit: &mut impl FnMut(BlockId, crate::store::BlockType) -> Result<(), SqlError>,
+    ) -> Result<bool, SqlError> {
+        let end = self
+            .garbage_position
+            .saturating_add(*remaining)
+            .min(self.roots.len());
+        let roots = &mut self.roots[self.garbage_position..end];
+        for root in roots.iter_mut().filter(|root| root.handle.durable()) {
+            let (id, kind) = root.handle.roster();
+            visit(id, kind)?;
+            root.garbage_retained = true;
+        }
+        *remaining -= roots.len();
+        self.garbage_position = end;
+        Ok(end == self.roots.len())
     }
 
     fn pin(
@@ -1388,6 +1426,31 @@ impl SpillRootRegistry {
         }
         Ok(())
     }
+
+    /// Visits both pools in a fixed-size batch under the registry lock.
+    pub(super) fn visit_garbage_roots(
+        &self,
+        restart: bool,
+        mut remaining: usize,
+        mut visit: impl FnMut(BlockId, crate::store::BlockType) -> Result<(), SqlError>,
+    ) -> Result<bool, SqlError> {
+        let mut state = self.roots.lock().expect("retained file root lock poisoned");
+        if restart {
+            state.roots.garbage_position = 0;
+            state.index_roots.garbage_position = 0;
+        }
+        if !state
+            .roots
+            .visit_garbage_roots(&mut remaining, &mut visit)?
+        {
+            return Ok(false);
+        }
+        state
+            .index_roots
+            .visit_garbage_roots(&mut remaining, &mut visit)
+    }
+
+    #[cfg(all(test, not(feature = "sql-fixture-suite")))]
     pub(super) fn copy_index_roots(&self, output: &mut Vec<BlockId>) -> Result<(), SqlError> {
         let mut state = self.roots.lock().expect("retained file root lock poisoned");
         output.clear();
@@ -2421,6 +2484,30 @@ mod tests {
             entries: 3,
             published_lsn: 7,
         }
+    }
+
+    #[test]
+    fn garbage_root_walk_revisits_a_slot_filled_by_dense_removal() {
+        let mut budget = Budget::new(RetainedRootPool::<IndexFileRoot>::budget_bytes(4, 1));
+        let mut roots = RetainedRootPool::<IndexFileRoot>::new(&mut budget, 4, 1).unwrap();
+        let keys = [1, 2, 3, 4].map(|byte| IndexFileRoot(BlockId([byte; 32])));
+        crate::mem::guard::forbid_alloc(|| {
+            roots.pin(keys.into_iter(), None).unwrap();
+            let mut visited = [0; 4];
+            let mut next = 0;
+            let mut visit = |id: BlockId, kind| {
+                assert_eq!(kind, crate::store::BlockType::ValueIndexRoster);
+                visited[next] = id.0[0];
+                next += 1;
+                Ok(())
+            };
+            assert!(!roots.visit_garbage_roots(&mut 1, &mut visit).unwrap());
+            // Removing the captured root moves the uncaptured tail behind the walk.
+            assert!(roots.release(core::iter::once(keys[0])));
+            assert!(!roots.visit_garbage_roots(&mut 2, &mut visit).unwrap());
+            assert!(roots.visit_garbage_roots(&mut 1, &mut visit).unwrap());
+            assert_eq!(visited, [1, 4, 2, 3]);
+        });
     }
 
     #[test]

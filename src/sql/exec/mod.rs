@@ -46848,7 +46848,7 @@ pub(crate) fn fire_statement_after_events(
 
 /// Only deferred foreign key checks can redo an unfinished read without
 /// re-executing a trigger body, unique/exclusion predicate or action.
-pub(crate) fn commit_checks_can_resume(txn: &mut TxnState) -> Result<bool, SqlError> {
+pub(super) fn commit_checks_can_resume(txn: &mut TxnState) -> Result<bool, SqlError> {
     use crate::sql::txn::{DeferredTriggerKind, KeyCheck};
 
     txn.queue_all_pending_row_events()?;
@@ -46873,7 +46873,7 @@ pub(crate) fn commit_checks_can_resume(txn: &mut TxnState) -> Result<bool, SqlEr
 
 /// Fires one eligible foreign-key check. The caller advances its read
 /// progress only after this check finishes and cannot run again.
-pub(crate) fn fire_next_commit_foreign_key_check(
+pub(super) fn fire_next_commit_foreign_key_check(
     storage: &Storage,
     txn: &mut TxnState,
     arena: &Arena,

@@ -1052,7 +1052,6 @@ impl Conn {
             engine.copy_abort(&mut self.txn, &self.guc);
             self.copy_transition_scratch.clear();
         } else if self.txn.cancellable_commit_pending() {
-            engine.cancel_read_owner(self.execution_identity().read_owner());
             engine.rollback_txn(&mut self.txn, &self.guc);
         } else if self.txn.is_explicit() {
             self.txn.failed = true;
@@ -2443,7 +2442,6 @@ impl Conn {
                             return Step::Close;
                         }
                     }
-                    engine.cancel_read_owner(self.execution_identity().read_owner());
                     self.finish_query_cycle()
                 }
                 wire::FMSG_FLUSH => Step::Continue,
@@ -12326,9 +12324,15 @@ mod tests {
                     conn.send.readable(),
                     wire::MSG_COMMAND_COMPLETE
                 ));
-                assert!(!engine.read_owner_awaits_read());
+                assert!(
+                    !engine.read_owner_awaits_read(),
+                    "{outcome}: commit GET still held"
+                );
             }
-            assert!(!conn.parked && conn.recv.is_empty() && !conn.txn.is_active());
+            assert!(
+                !conn.parked && conn.recv.is_empty() && !conn.txn.is_active(),
+                "{outcome}"
+            );
             assert!(conn.send.readable().ends_with(b"Z\0\0\0\x05I"));
 
             if outcome == "recover" {

@@ -410,6 +410,7 @@ pub(super) struct CommitConstraintProgress {
 struct CommitPreparation {
     clock: super::datetime::StatementClock,
     deadline: i64,
+    read_owner: Option<crate::store::ReadOwner>,
     step: CommitPreparationStep,
     constraints: Option<CommitConstraintProgress>,
 }
@@ -1829,11 +1830,16 @@ impl TxnState {
         self.staged_commit
     }
 
-    pub(super) fn begin_commit_preparation(&mut self, step: CommitPreparationStep) {
+    pub(super) fn begin_commit_preparation(
+        &mut self,
+        step: CommitPreparationStep,
+        read_owner: Option<crate::store::ReadOwner>,
+    ) {
         debug_assert!(self.is_active() && !self.commit_pending());
         self.commit_preparation = Some(CommitPreparation {
             clock: super::datetime::statement_clock(),
             deadline: super::query::statement_deadline(),
+            read_owner,
             step,
             constraints: (step == CommitPreparationStep::Deferred)
                 .then(CommitConstraintProgress::default),
@@ -1875,8 +1881,10 @@ impl TxnState {
             .and_then(|preparation| preparation.constraints.take())
     }
 
-    pub(super) fn finish_commit_preparation(&mut self) {
-        self.commit_preparation = None;
+    pub(super) fn finish_commit_preparation(&mut self) -> Option<crate::store::ReadOwner> {
+        self.commit_preparation
+            .take()
+            .and_then(|preparation| preparation.read_owner)
     }
 
     pub(crate) fn cancellable_commit_pending(&self) -> bool {

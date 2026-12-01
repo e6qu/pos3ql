@@ -9385,7 +9385,7 @@ impl Engine {
                 if can_park
                     && exec::commit_checks_can_resume(txn).map_err(|error| (false, error))?
                 {
-                    txn.begin_commit_preparation(Deferred);
+                    txn.begin_commit_preparation(Deferred, self.read_owner);
                 } else {
                     self.fire_constraint_trigger_boundary(
                         txn,
@@ -9397,7 +9397,7 @@ impl Engine {
                     )
                     .map_err(|error| (is_commit_wait(&error), error))?;
                     if can_park {
-                        txn.begin_commit_preparation(HoldCursors);
+                        txn.begin_commit_preparation(HoldCursors, self.read_owner);
                         query::reopen_reads_after_kept_work();
                     }
                 }
@@ -9463,7 +9463,9 @@ impl Engine {
             }
             return Err(error);
         }
-        txn.finish_commit_preparation();
+        if let Some(owner) = txn.finish_commit_preparation() {
+            self.cancel_read_owner(owner);
+        }
         let _atomic_reads = self.atomic_block_read_scope();
         let result = self.finish_txn(txn, guc, target);
         if result.is_ok() {
@@ -10103,6 +10105,9 @@ impl Engine {
                 ));
             }
             return;
+        }
+        if let Some(owner) = txn.finish_commit_preparation() {
+            self.cancel_read_owner(owner);
         }
         // The next statement starts a fresh transaction clock.
         datetime::end_transaction();

@@ -112,7 +112,9 @@ class Client(threading.Thread):
         super().__init__(daemon=True)
         self.port, self.index, self.stop = port, index, stop
         self.random = random.Random(seed * 1000 + index)
-        self.next_row = first_row
+        # Rows from first_row on are this load's; earlier loads' rows of the
+        # same client stay in the table.
+        self.first_row = self.next_row = first_row
         self.acknowledged = {}  # row -> sequence value
         self.transactions = 0
         self.in_flight = set()  # rows whose acknowledgement may be lost
@@ -171,8 +173,9 @@ class Client(threading.Thread):
             self.transaction_in_flight = False
         elif choice < 0.85:
             cursor.execute(
-                "SELECT count(*), coalesce(sum(id), 0) FROM worker_rows WHERE client = %s",
-                (self.index,),
+                "SELECT count(*), coalesce(sum(id), 0) FROM worker_rows "
+                "WHERE client = %s AND row >= %s",
+                (self.index, self.first_row),
             )
             count, total = cursor.fetchone()
             expected = (len(self.acknowledged), sum(self.acknowledged.values()))

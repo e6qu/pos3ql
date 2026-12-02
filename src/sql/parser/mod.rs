@@ -2493,16 +2493,117 @@ impl<'a> Parser<'a> {
                 detail: None,
             });
         }
+        self.explainable()?;
         let statement = self.statement()?;
-        if matches!(statement, Stmt::Explain { .. }) {
-            return Err(self.err_here("EXPLAIN cannot be nested"));
-        }
         let statement = self
             .arena
             .alloc(statement)
             .map(|statement| &*statement)
             .map_err(|_| self.err_here("statement too large"))?;
         Ok(Stmt::Explain { options, statement })
+    }
+
+    /// PostgreSQL's `ExplainableStmt`: a query, `INSERT`, `UPDATE`,
+    /// `DELETE`, `MERGE`, `DECLARE`, `CREATE TABLE ... AS`, `SELECT INTO`,
+    /// `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW` or `EXECUTE`.
+    /// Any other statement is a syntax error at the token where the grammar
+    /// leaves those forms: its first word, or for `CREATE` the word after the
+    /// optional persistence that names no table or materialized view, the
+    /// first column list entry that is not a bare name, or the first word
+    /// after the table's name and column list that cannot continue
+    /// `CREATE TABLE ... AS`.
+    fn explainable(&self) -> Result<(), ParseError> {
+        let mut lexer = self.lexer.clone();
+        let mut token = self.peeked;
+        let mut start = self.peek_at;
+        let mut end = self.lexer.token_end();
+        let fail = |token: Tok<'a>, start: usize, end: usize| {
+            if token == Tok::Eof {
+                ParseError {
+                    at: start,
+                    cursor: Some(start),
+                    hint: None,
+                    message: StackStr::from_str("syntax error at end of input"),
+                    near: None,
+                    detail: None,
+                    sqlstate: sqlstate::SYNTAX_ERROR,
+                }
+            } else {
+                self.syntax_error_near(start, end)
+            }
+        };
+        let mut next = |token: &mut Tok<'a>, start: &mut usize, end: &mut usize| {
+            *token = lexer
+                .next_token()
+                .map_err(|error| ParseError::lexical(error, self.text))?;
+            *start = lexer.token_start();
+            *end = lexer.token_end();
+            Ok::<(), ParseError>(())
+        };
+        let name = |token: Tok<'a>| matches!(token, Tok::Ident(_) | Tok::QuotedIdent(_));
+        match token {
+            Tok::Ident(
+                "select" | "table" | "values" | "with" | "insert" | "update" | "delete" | "merge"
+                | "declare" | "execute" | "refresh",
+            )
+            | Tok::Op("(") => Ok(()),
+            Tok::Ident("create") => {
+                next(&mut token, &mut start, &mut end)?;
+                match token {
+                    Tok::Ident("temp" | "temporary" | "unlogged") => {
+                        next(&mut token, &mut start, &mut end)?;
+                    }
+                    Tok::Ident("local" | "global") => {
+                        next(&mut token, &mut start, &mut end)?;
+                        if !matches!(token, Tok::Ident("temp" | "temporary")) {
+                            return Err(fail(token, start, end));
+                        }
+                        next(&mut token, &mut start, &mut end)?;
+                    }
+                    _ => {}
+                }
+                match token {
+                    Tok::Ident("materialized") => return Ok(()),
+                    Tok::Ident("table") => {}
+                    _ => return Err(fail(token, start, end)),
+                }
+                next(&mut token, &mut start, &mut end)?;
+                if token == Tok::Ident("if") {
+                    return Ok(());
+                }
+                if !name(token) {
+                    return Err(fail(token, start, end));
+                }
+                next(&mut token, &mut start, &mut end)?;
+                while token == Tok::Op(".") {
+                    next(&mut token, &mut start, &mut end)?;
+                    if !name(token) {
+                        return Err(fail(token, start, end));
+                    }
+                    next(&mut token, &mut start, &mut end)?;
+                }
+                if token == Tok::Op("(") {
+                    loop {
+                        next(&mut token, &mut start, &mut end)?;
+                        if !name(token) {
+                            return Err(fail(token, start, end));
+                        }
+                        next(&mut token, &mut start, &mut end)?;
+                        match token {
+                            Tok::Op(",") => {}
+                            Tok::Op(")") => break,
+                            _ => return Err(fail(token, start, end)),
+                        }
+                    }
+                    next(&mut token, &mut start, &mut end)?;
+                }
+                match token {
+                    Tok::Ident("as" | "using" | "with" | "on" | "tablespace") => Ok(()),
+                    _ => Err(fail(token, start, end)),
+                }
+            }
+            _ => Err(fail(token, start, end)),
+        }
     }
 
     fn statement(&mut self) -> Result<Stmt<'a>, ParseError> {

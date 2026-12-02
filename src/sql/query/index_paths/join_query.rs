@@ -4858,6 +4858,21 @@ fn modeled_join_over<'p, 'a: 'p>(
     let variables = per_relation(planning, n, None::<super::ExpressionVariables<'a>>)?;
     let mut expression_columns = [0usize; MAX_JOIN_EXPRESSIONS];
     let mut expression_vars = [VarList::default(); MAX_JOIN_EXPRESSIONS];
+    let expression_hashes: [bool; MAX_JOIN_EXPRESSIONS] = core::array::from_fn(|id| {
+        id < expressions.count
+            && crate::sql::query::join_exec::key_type_hashable(expressions.get(id).ctype)
+    });
+    let hashes = |member: Member| match member.expression_id() {
+        Some(id) => expression_hashes[id],
+        None => scope
+            .defs
+            .get(usize::from(member.rel))
+            .is_some_and(|definition| {
+                crate::sql::query::join_exec::key_type_hashable(
+                    definition.columns[usize::from(member.column)].ctype,
+                )
+            }),
+    };
     // An expression of several relations has no variable of its own:
     // `estimate_num_groups` counts the columns it reads.
     for (id, vars) in expression_vars
@@ -4961,6 +4976,7 @@ fn modeled_join_over<'p, 'a: 'p>(
         rels: base,
         expression_columns: &expression_columns,
         expression_vars: &expression_vars,
+        hashes: &hashes,
     };
     let restriction =
         |table: usize, expression: &'p Expr<'p>| -> Result<Option<(f64, f64)>, SqlError> {
@@ -5444,6 +5460,7 @@ fn modeled_join_over<'p, 'a: 'p>(
         rels: base,
         expression_columns: &expression_columns,
         expression_vars: &expression_vars,
+        hashes: &hashes,
     };
     let subproblems = prepared.subproblems.borrowed_slice();
     let problem = JoinProblem {
@@ -5533,53 +5550,6 @@ fn modeled_join_over<'p, 'a: 'p>(
         }
     };
     let plan = plan.copy_into(arena, planning)?;
-    // A hashed unique-ified relation returns its groups in its hash table's
-    // order, by the hash values only some key types have here.
-    // The type of a class member.
-    let member_type = |member: &Member| match member.expression_id() {
-        Some(id) => expressions.get(id).ctype,
-        None => {
-            scope
-                .defs
-                .stored(usize::from(member.rel))
-                .expect("plain table")
-                .columns()[usize::from(member.column)]
-            .ctype
-        }
-    };
-    if reaches_hashed_unique(&plan, &|member| {
-        crate::sql::query::join_exec::datum_type_hashable(member_type(member))
-    }) {
-        return Ok(None);
-    }
-    // A hash join planned with several batches, or one returning its
-    // inner rows without a match or at their first match, walks its table
-    // by the keys' hash values, which only some key types have here.
-    for path in plan.paths {
-        if let super::joins::PathKind::HashJoin {
-            hash,
-            batches,
-            jointype,
-            ..
-        } = path.kind
-            && (batches > 1
-                || jointype.fills_inner()
-                || jointype == super::joins::JoinType::RightSemi)
-            && hash.as_slice().iter().any(|&id| {
-                let clause = &plan.clauses[usize::from(id)];
-                let member = match clause.form {
-                    ClauseForm::Equality { class, left, .. } => {
-                        classes[usize::from(class)].members()[usize::from(left)]
-                    }
-                    ClauseForm::Join { left, .. } => left,
-                    ClauseForm::Other => return true,
-                };
-                !crate::sql::query::join_exec::datum_type_hashable(member_type(&member))
-            })
-        {
-            return Ok(None);
-        }
-    }
     // The grouping the plan chose: its keys as the `GROUP BY` names them.
     let modeled_group = match plan.upper.group {
         Some(chosen) => {
@@ -6790,6 +6760,8 @@ struct RelStatistics<'r, 's, 'a> {
     expression_columns: &'r [usize; MAX_JOIN_EXPRESSIONS],
     /// Each expression member's columns.
     expression_vars: &'r [VarList; MAX_JOIN_EXPRESSIONS],
+    /// Whether the executor hashes a member's type ([`JoinStatistics::hashes`]).
+    hashes: &'r dyn Fn(Member) -> bool,
 }
 
 impl RelStatistics<'_, '_, '_> {
@@ -6929,6 +6901,10 @@ impl RelStatistics<'_, '_, '_> {
 }
 
 impl JoinStatistics for RelStatistics<'_, '_, '_> {
+    fn hashes(&self, member: Member) -> bool {
+        (self.hashes)(member)
+    }
+
     fn equality(&self, left: Member, right: Member) -> Result<f64, SqlError> {
         // An expression of several relations has no statistics and the
         // default distinct count (`get_variable_numdistinct` without a
@@ -7301,36 +7277,6 @@ impl JoinStatistics for RelStatistics<'_, '_, '_> {
         }
         Ok(Some(range))
     }
-}
-
-/// Whether the chosen plan hashes a unique-ified relation by a key
-/// `hashable` rejects.
-fn reaches_hashed_unique(plan: &JoinPlan<'_>, hashable: &dyn Fn(&Member) -> bool) -> bool {
-    fn reaches(plan: &JoinPlan<'_>, id: u32, hashable: &dyn Fn(&Member) -> bool) -> bool {
-        use super::joins::PathKind;
-        match plan.path(id).kind {
-            PathKind::Unique {
-                method,
-                input,
-                keys,
-                key_count,
-            } => {
-                (method == super::joins::UniqueMethod::Hash
-                    && !plan.keys(keys, key_count).iter().all(hashable))
-                    || reaches(plan, input, hashable)
-            }
-            PathKind::Scan { .. } | PathKind::Dummy => false,
-            PathKind::Material { input } | PathKind::Memoize { input, .. } => {
-                reaches(plan, input, hashable)
-            }
-            PathKind::NestLoop { outer, inner, .. }
-            | PathKind::HashJoin { outer, inner, .. }
-            | PathKind::MergeJoin { outer, inner, .. } => {
-                reaches(plan, outer, hashable) || reaches(plan, inner, hashable)
-            }
-        }
-    }
-    reaches(plan, plan.top, hashable)
 }
 
 /// `get_typavgwidth` of a column type without a type modifier.

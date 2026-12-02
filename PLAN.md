@@ -109,9 +109,10 @@ not reproduce; hash aggregates are sized by pos3ql's own accounting, and a
 grouping whose hash order pos3ql does not replay returns its rows in key
 order. Values without a PostgreSQL size are sized as pos3ql forms them, and
 the differential harness compares results without an outer `ORDER BY` as
-sets. A few `MERGE` shapes and join conditions outside the deparser still
-fail `EXPLAIN` (below). The [public interface](#the-public-interface) above
-retires the rest of that goal.
+sets. `EXPLAIN` of every `MERGE` prints the join its executor runs, and
+`EXPLAIN` accepts exactly the statements PostgreSQL's grammar explains. The
+[public interface](#the-public-interface) above retires the rest of that
+goal.
 
 The project's core bet, that commits through object storage give useful
 latency and cost compared with PostgreSQL, is untested: the newest comparison
@@ -267,18 +268,36 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   several rows, hash aggregates and sorts without a PostgreSQL memory figure,
   bounded sorts, merge joins that spill, and pruning by a subquery value.
   `VERBOSE` omits an `Output:` line the deparser cannot print; `BUFFERS`
-  counts nothing for pages outside its model. The legacy `EXPLAIN` path stays:
-  it is the plan pos3ql's executor runs for shapes the ported planner does not
-  model.
-- [ ] `EXPLAIN` of the `MERGE` shapes the plan builder does not model (into a
-  view, `ONLY` a partitioned table, a target with a foreign member or row
-  security; from a source other than a table or `VALUES`, or a table with row
-  security or descendants; an `ON` condition with a subquery or one the
-  builder does not split; a filtered `VALUES` source; a nested loop that keeps
-  the target's unmatched rows) and of join keys and conditions the deparser
-  cannot print. Blocker: a plan builder for pos3ql's general `MERGE` executor
-  and deparser coverage of those expressions; until then they fail with
-  `0A000` rather than print a plan that is not the one run.
+  counts nothing for pages outside its model. The second `EXPLAIN` path
+  describes the executor's own plan where the ported planner reports a shape
+  outside its model (`Planned::Outside`: index paths it does not cost, more
+  than 32 indexes or conditions, join clauses other than comparisons, trees of
+  more than 256 members) and for joins and writes the join search does not
+  plan; both paths print the plan that runs.
+- [x] `EXPLAIN` of every `MERGE` prints the join its general executor runs:
+  into a view (its base table, filtered by the views) or through `INSTEAD OF`
+  triggers, `ONLY` a partitioned table or a pruning that keeps no member, a
+  target with row security, a source read by its own query (subquery,
+  function, `WITH` query, join, view, row security, inheritance), `ON`
+  conditions with subqueries, a filtered `VALUES` source, and nested loops
+  without statistics. A foreign member raises PostgreSQL's `cannot execute
+  MERGE on relation` error. `MERGE`'s subplans are numbered and attached as
+  PostgreSQL's (`RETURNING`, `ON`, then each action's values and condition,
+  `ON` again for `WHEN NOT MATCHED BY SOURCE`).
+- [x] Join keys and conditions print through the deparser; one it has no text
+  for is an internal error. The join search does not hash a key type the
+  executor cannot hash, so hash joins, `Memoize` and hashed unique-ification
+  never meet one.
+- [x] `EXPLAIN` accepts PostgreSQL 18's `ExplainableStmt` set (`SELECT`,
+  `VALUES`, `TABLE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `DECLARE`,
+  `EXECUTE`, `CREATE TABLE AS`, `SELECT INTO`, `CREATE MATERIALIZED VIEW`,
+  `REFRESH MATERIALIZED VIEW`) and raises PostgreSQL's syntax error at the
+  token where any other statement leaves the grammar.
+- [x] A semi or anti join whose condition is an `OR` runs with pos3ql's own
+  estimate instead of failing the query (`join search: ... is not
+  supported`).
+- [ ] `CREATE TABLE ... AS EXECUTE name` (and its `EXPLAIN`) fails with a
+  syntax error at `EXECUTE`; it runs a prepared statement into a new table.
 - [x] Hash aggregates over more than seven grouping columns, with transition
   states outside the memory model (`json_agg`, `range_agg`, ordered-set,
   `array_agg` of arrays, `min`/`max` of arrays, records and bit strings), or

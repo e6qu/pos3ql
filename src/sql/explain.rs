@@ -1408,6 +1408,18 @@ fn table_qual_cost<'t>(
 /// PostgreSQL's EXPLAIN text of `conjuncts` combined with AND: each
 /// deparsed as `ruleutils.c` prints a qualification. None when one of them
 /// is outside the deparser's coverage.
+/// A condition's text, which a plan node holds in a fixed buffer: a longer
+/// one is a named error rather than a truncated or missing condition.
+pub(super) fn held_condition(text: StackStr<512>) -> Result<StackStr<512>, SqlError> {
+    if text.is_truncated() {
+        return Err(sql_err!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "EXPLAIN condition text is longer than 512 bytes"
+        ));
+    }
+    Ok(text)
+}
+
 fn deparse_qual(
     context: &crate::sql::catalog::deparse::Context<'_>,
     conjuncts: &[&Expr<'_>],
@@ -1440,7 +1452,7 @@ fn deparse_qual(
         if conjuncts.len() > 1 {
             let _ = write!(text, ")");
         }
-        Ok((!text.is_truncated()).then_some(text))
+        held_condition(text).map(Some)
     })();
     // SAFETY: the text was copied out of the arena.
     unsafe { arena.rewind_to(mark) };
@@ -6424,8 +6436,21 @@ fn attach_subplans<'a>(
         1 => find(Role::Scan(0)),
         _ => find(Role::Join(u16::try_from(relations - 1).unwrap_or(u16::MAX))),
     };
+    // The node whose condition prints a subplan's reference evaluates it.
+    let referenced = |number: u16| {
+        let mut reference = StackStr::<16>::new();
+        let _ = write!(reference, "SubPlan {number}");
+        nodes.iter().position(|node| {
+            node.qualifications().any(|(_, text)| {
+                text.match_indices(reference.as_str()).any(|(at, found)| {
+                    !text[at + found.len()..].starts_with(|c: char| c.is_ascii_digit())
+                })
+            })
+        })
+    };
     let host = |sublink: &Sublink<'_>| -> usize {
         let at = match (sublink.kind, sublink.origin) {
+            (SubplanKind::SubPlan, _) if let Some(at) = referenced(sublink.number) => Some(at),
             (SubplanKind::InitPlan, _) => None,
             (SubplanKind::SubPlan, SublinkOrigin::Having) => find(Role::Aggregate),
             (SubplanKind::SubPlan, SublinkOrigin::Items) => find(Role::SortedProjection)
@@ -6588,11 +6613,11 @@ fn attach_subplans<'a>(
         } else {
             attached.push(*node)?;
         }
+        // The InitPlans print in the order they were planned.
         if index == initplans_after {
-            for (at, _) in sublinks
+            for &at in ordered
                 .iter()
-                .enumerate()
-                .filter(|(_, sublink)| sublink.kind == SubplanKind::InitPlan)
+                .filter(|&&at| sublinks[at].kind == SubplanKind::InitPlan)
             {
                 push_subplan(&mut attached, nodes[0], at)?;
             }
@@ -11138,6 +11163,35 @@ pub(super) fn declared_query<'a>(sql: &str, arena: &'a Arena) -> Result<&'a Stmt
         .map_err(|_| arena_full())
 }
 
+/// The query of `CREATE TABLE ... AS` or `CREATE MATERIALIZED VIEW`, as
+/// `EXPLAIN` plans it.
+pub(super) fn table_as_query<'a>(sql: &str, arena: &'a Arena) -> Result<&'a Stmt<'a>, SqlError> {
+    let source = arena.alloc_str(sql).map_err(|_| arena_full())?;
+    crate::sql::parser::parse_cursor_command(source, arena, &[], &[], |_| Ok(()))
+}
+
+/// `ExplainOneUtility` for a statement without a plan: its one line, or
+/// a `Utility Statement` group in a structured format.
+pub(super) fn emit_utility(
+    options: ExplainOptions,
+    arena: &Arena,
+    responder: &mut Responder,
+) -> Result<Result<(), SqlError>, WireFull> {
+    responder.row_description(&[result_column(options.format)])?;
+    if options.format == ExplainFormat::Text {
+        responder.data_row(&[Datum::Text("Utility statements have no plan structure")])?;
+    } else {
+        let mut document = Document::new(options.format, arena);
+        document.dummy_group("Utility Statement");
+        match document.finish() {
+            Ok(text) => responder.data_row(&[Datum::Text(text)])?,
+            Err(error) => return Ok(Err(error)),
+        }
+    }
+    responder.command_complete("EXPLAIN")?;
+    Ok(Ok(()))
+}
+
 /// A scrollable cursor's plan (`standard_planner` under
 /// `CURSOR_OPT_SCROLL`): its nodes, under a `Materialize`
 /// (`materialize_finished_plan`) unless they run backward.
@@ -11935,7 +11989,10 @@ pub(super) fn plan_modification<'a>(
     let prior = SUBPLAN_RELATIONS.with(|planned| planned.replace(planned.get() || reads));
     let plan = plan_write(storage, txid, statement, block, arena);
     SUBPLAN_RELATIONS.with(|planned| planned.set(prior));
-    attach_subplans(plan?, 1, block, initplans, arena)
+    // `MERGE`'s node evaluates its actions' conditions and values; the
+    // join's parts evaluate `ON`, whose conditions print their subplans.
+    let relations = usize::from(!matches!(statement, Stmt::Merge(_)));
+    attach_subplans(plan?, relations, block, initplans, arena)
 }
 
 /// The subplans of a write: each subquery of an `UPDATE`'s new values or an
@@ -11952,6 +12009,7 @@ fn write_initplans<'a, 'e>(
     block: BlockId,
     arena: &'a Arena,
 ) -> Result<&'a [Sublink<'a>], SqlError> {
+    let merge_from;
     let (target, alias, assignments, condition, returning, from): (
         _,
         _,
@@ -11984,13 +12042,33 @@ fn write_initplans<'a, 'e>(
             insert.returning,
             None,
         ),
+        Stmt::Merge(merge) => {
+            merge_from = crate::sql::ast::FromClause {
+                base: merge.source,
+                joins: &[],
+            };
+            (
+                merge.target,
+                merge.target_alias,
+                &[],
+                Some(merge.on),
+                merge.returning,
+                Some(&merge_from),
+            )
+        }
         _ => return Ok(&[]),
     };
+    // Each subquery with the rank of the expression its node initializes,
+    // which orders the SubPlans the node prints; the found order numbers
+    // them (`subquery_planner` preprocesses the target list, `RETURNING`,
+    // the conditions, `ON CONFLICT`, then each `MERGE` action's list and
+    // condition).
     let mut found = crate::mem::arena::ArenaList::new(arena);
-    let mut collect = |expression: &'e Expr<'e>| -> Result<(), SqlError> {
+    let mut rank = 0u32;
+    let mut collect = |expression: &'e Expr<'e>, rank: u32| -> Result<(), SqlError> {
         let mut failed = false;
         visit_sublinks(expression, &mut |node| {
-            failed |= found.push(node).is_err();
+            failed |= found.push((node, rank)).is_err();
         });
         if failed { Err(arena_full()) } else { Ok(()) }
     };
@@ -12001,14 +12079,14 @@ fn write_initplans<'a, 'e>(
             for column in definition.columns() {
                 for (name, value) in assignments {
                     if *name == column.name.as_str() {
-                        collect(value)?;
+                        collect(value, rank)?;
                     }
                 }
             }
         }
         None => {
             for (_, value) in assignments {
-                collect(value)?;
+                collect(value, rank)?;
             }
         }
     }
@@ -12025,37 +12103,108 @@ fn write_initplans<'a, 'e>(
                             .position(|named| *named == column.name.as_str())
                     };
                     if let Some(value) = at.and_then(|at| row.get(at)) {
-                        collect(value)?;
+                        collect(value, rank)?;
                     }
                 }
             }
             (rows, _) => {
                 for value in rows.iter().flat_map(|row| row.iter()) {
-                    collect(value)?;
+                    collect(value, rank)?;
                 }
             }
         }
     }
+    for item in returning.items {
+        if let SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) = item {
+            collect(expression, rank)?;
+        }
+    }
     if let Some(condition) = condition {
-        collect(condition)?;
+        collect(condition, rank)?;
     }
     if let Stmt::Insert(insert) = statement
         && let Some(on_conflict) = &insert.on_conflict
     {
         for expression in on_conflict
-            .update
-            .unwrap_or(&[])
-            .iter()
-            .map(|(_, value)| *value)
+            .target_where
+            .into_iter()
+            .chain(
+                on_conflict
+                    .update
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|(_, value)| *value),
+            )
             .chain(on_conflict.update_where)
-            .chain(on_conflict.target_where)
         {
-            collect(expression)?;
+            collect(expression, rank)?;
         }
     }
-    for item in returning.items {
-        if let SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) = item {
-            collect(expression)?;
+    if let Stmt::Merge(merge) = statement {
+        // Each action's list, in column order, then its condition; its node
+        // initializes the condition first. With a `NOT MATCHED BY SOURCE`
+        // action the node tests `ON` again (`mergeJoinCondition`), before
+        // the actions.
+        let definition = definition.as_deref();
+        for when in merge.whens {
+            rank += 2;
+            match (when.action(), definition) {
+                (crate::sql::ast::MergeActionRef::Update(assignments), Some(definition)) => {
+                    for column in definition.columns() {
+                        for (name, value) in assignments {
+                            if *name == column.name.as_str() {
+                                collect(value, rank + 1)?;
+                            }
+                        }
+                    }
+                }
+                (crate::sql::ast::MergeActionRef::Update(assignments), None) => {
+                    for (_, value) in assignments {
+                        collect(value, rank + 1)?;
+                    }
+                }
+                (
+                    crate::sql::ast::MergeActionRef::Insert {
+                        columns,
+                        values: row,
+                        ..
+                    },
+                    Some(definition),
+                ) => {
+                    for (index, column) in definition.columns().iter().enumerate() {
+                        let at = if columns.is_empty() {
+                            Some(index)
+                        } else {
+                            columns
+                                .iter()
+                                .position(|named| *named == column.name.as_str())
+                        };
+                        if let Some(value) = at.and_then(|at| row.get(at)) {
+                            collect(value, rank + 1)?;
+                        }
+                    }
+                }
+                (crate::sql::ast::MergeActionRef::Insert { values: row, .. }, None) => {
+                    for value in row.iter() {
+                        collect(value, rank + 1)?;
+                    }
+                }
+                (
+                    crate::sql::ast::MergeActionRef::Delete
+                    | crate::sql::ast::MergeActionRef::DoNothing,
+                    _,
+                ) => {}
+            }
+            if let Some(condition) = when.condition() {
+                collect(condition, rank)?;
+            }
+        }
+        if merge
+            .whens
+            .iter()
+            .any(|when| when.kind() == crate::sql::ast::MergeMatchKind::NotMatchedBySource)
+        {
+            collect(merge.on, 1)?;
         }
     }
     // The relations a correlated subquery reads columns of: the target
@@ -12082,7 +12231,8 @@ fn write_initplans<'a, 'e>(
         }
     }
     let mut planned = crate::mem::arena::ArenaList::new(arena);
-    for &node in found.as_slice() {
+    let mut ranks = crate::mem::arena::ArenaList::new(arena);
+    for &(node, rank) in found.as_slice() {
         let Some(select) = sublink_query(node) else {
             continue;
         };
@@ -12105,6 +12255,8 @@ fn write_initplans<'a, 'e>(
         } else {
             0
         };
+        // The subquery's conditions may name any of the write's relations.
+        let prior_outer = JOIN_OUTER_RELATIONS.with(|join| join.replace(pushed));
         SUBLINK_DEPTH.with(|depth| depth.set(depth.get() + 1));
         let inner = plan_select(
             storage,
@@ -12115,6 +12267,7 @@ fn write_initplans<'a, 'e>(
             arena,
         );
         SUBLINK_DEPTH.with(|depth| depth.set(depth.get() - 1));
+        JOIN_OUTER_RELATIONS.with(|join| join.set(prior_outer));
         OUTER_RELATIONS.with(|outer| outer.borrow_mut().1 -= pushed);
         let Plan { nodes, count, .. } = inner?;
         if matches!(node, Expr::Exists(_)) {
@@ -12140,8 +12293,21 @@ fn write_initplans<'a, 'e>(
                 exists: matches!(node, Expr::Exists(_)),
             })
             .map_err(|_| arena_full())?;
+        ranks.push(rank).map_err(|_| arena_full())?;
     }
-    Ok(planned.into_mut_slice().map_err(|_| arena_full())?)
+    // The node prints its SubPlans in the order of the expressions it
+    // initializes: a stable insertion sort by rank.
+    let planned = planned.into_mut_slice().map_err(|_| arena_full())?;
+    let ranks = ranks.into_mut_slice().map_err(|_| arena_full())?;
+    for at in 1..planned.len() {
+        let mut position = at;
+        while position > 0 && ranks[position - 1] > ranks[position] {
+            planned.swap(position - 1, position);
+            ranks.swap(position - 1, position);
+            position -= 1;
+        }
+    }
+    Ok(planned)
 }
 
 /// The resolution of `on_conflict` on the table in `slot`: the unique
@@ -12401,8 +12567,8 @@ fn plan_write<'a>(
         ),
         _ => {
             return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "EXPLAIN does not support this statement type"
+                sqlstate::INTERNAL_ERROR,
+                "EXPLAIN planned a write that is not INSERT, UPDATE, DELETE or MERGE"
             ));
         }
     };
@@ -12453,6 +12619,14 @@ fn plan_write<'a>(
         && let Some(on_conflict) = &insert.on_conflict
         && let Some(slot) = relation_slot(storage, txid, target.schema, target.name)
     {
+        // The analysis and planning errors of the arbiter the write uses.
+        crate::sql::exec::resolve_arbiter(
+            storage,
+            &*storage.table_def(slot, txid),
+            on_conflict,
+            txid,
+            arena,
+        )?;
         let conflict = conflict_resolution(
             storage,
             txid,
@@ -13797,11 +13971,39 @@ fn plan_joined_write<'a, 'e>(
     Ok(plan)
 }
 
-/// Plans a `MERGE` as execution joins its target and source
-/// (`query::merge_join_plan`): a hash join building on the smaller
-/// relation, or a nested loop rescanning it, whose `ON` conditions reading
-/// one side filter that side's scan unless the join keeps that side's
-/// unmatched rows. `plan` holds the write's node.
+/// The `AND` conjuncts of `condition`, in order; one past [`MAX_CONJUNCTS`]
+/// keeps the whole condition as one.
+fn merge_conjuncts<'l, 'e: 'l>(
+    condition: Option<&'e Expr<'e>>,
+    list: &mut crate::mem::arena::ArenaList<'l, &'e Expr<'e>>,
+    arena: &Arena,
+) -> Result<(), SqlError> {
+    let Some(condition) = condition else {
+        return Ok(());
+    };
+    let mut conjuncts = [&Expr::Null; MAX_CONJUNCTS];
+    let mut count = 0;
+    let split: &[&'e Expr<'e>] =
+        if split_conjuncts(condition, &mut conjuncts, &mut count, arena).is_some() {
+            &conjuncts[..count]
+        } else {
+            core::slice::from_ref(&condition)
+        };
+    for &conjunct in split {
+        list.push(conjunct).map_err(|_| arena_full())?;
+    }
+    Ok(())
+}
+
+/// `MERGE`'s plan, as its execution runs it: the target's rows, read by its
+/// scan (each member's, under an `Append`, for a partitioned or inheritance
+/// target) and filtered by the target's own `ON` conjuncts, its view's
+/// filters and its `SELECT` row-security policies, joined with the source's
+/// rows, read by the source's own query and filtered by the source's own
+/// conjuncts. The join hashes the smaller side by the key equalities of
+/// `ON` (`Hash Cond`), or rescans a `Materialize` copy of its inner rows,
+/// and filters the pairs by the rest (`Join Filter`). A view written by its
+/// `INSTEAD OF` triggers joins the view's rows, inner to the source's.
 fn plan_merge<'a, 'e>(
     mut plan: Plan<'a>,
     storage: &Storage,
@@ -13810,58 +14012,280 @@ fn plan_merge<'a, 'e>(
     block: BlockId,
     arena: &'a Arena,
 ) -> Result<Plan<'a>, SqlError> {
-    let unsupported = |what: &str| {
-        sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "EXPLAIN of MERGE {} is not supported",
-            what
-        )
-    };
+    // The relation execution writes (`RewriteQuery`): a view's base table
+    // under the views' filters, or the view its triggers write.
+    let (merge, view_filter, trigger_view) =
+        match crate::sql::exec::merge_route(storage, merge, txid, arena)? {
+            crate::sql::exec::MergeRoute::Target(statement, view) => {
+                (statement, view.map(|view| view.filter), None)
+            }
+            crate::sql::exec::MergeRoute::Triggers(statement, target) => (
+                statement,
+                Some(target.above.and_then(|above| above.filter)),
+                Some(target.view),
+            ),
+        };
+    let view_target = trigger_view.is_none() && view_filter.is_some();
+    let view_filter = view_filter.flatten();
     let target = merge.target;
-    let Some(target_slot) = relation_slot(storage, txid, target.schema, target.name) else {
-        return Err(unsupported("into a view"));
-    };
-    let role = storage.current_role_slot(txid).ok_or_else(|| {
-        sql_err!(
-            sqlstate::INSUFFICIENT_PRIVILEGE,
-            "current role is not present in the role catalog"
-        )
-    })?;
     let source = merge.source;
-    // Whether the `ON` condition reads column `name` of the target
-    // (`relation` 0) or the source (1), or reads either's whole row.
-    let target_name = merge.target_alias.unwrap_or(target.name);
-    let source_name = source.alias.unwrap_or(source.table);
+    let join = query::merge_join_plan(storage, merge, txid, arena)?;
+    let values = source.subquery.and_then(values_list);
+    // A stored table the source's query reads as one scan of its rows.
+    let source_slot = match storage.resolve_relation(source.schema, source.table, txid) {
+        Some(crate::storage::ResolvedRelation::Table(slot))
+            if source.subquery.is_none()
+                && source.cte.is_none()
+                && source.func_args.is_none()
+                && source.rows_from.is_none()
+                && source.join_members.is_none()
+                && !storage.relation_has_descendants(slot, txid)
+                && storage.table_def(slot, txid).kind == crate::storage::TableKind::Local
+                && storage
+                    .current_role_slot(txid)
+                    .is_some_and(|role| !storage.row_security_applies(slot, role, txid)) =>
+        {
+            Some(slot)
+        }
+        _ => None,
+    };
+    // The relations' names and columns, as the conditions print them.
+    let source_from = &*arena
+        .alloc(crate::sql::ast::FromClause {
+            base: source,
+            joins: &[],
+        })
+        .map_err(|_| arena_full())?;
+    let (scope, _) = query::dml_join_scope(
+        storage,
+        target,
+        merge.target_alias,
+        Some(source_from),
+        txid,
+        arena,
+        None,
+    )?;
+    let source_name = scope.names[1];
+    let target_name = scope.names[0];
+    let source_definition = source_slot.map(|slot| (*storage.table_def(slot, txid)).clone());
+    let source_joined = match (source_definition.as_ref(), values) {
+        (Some(definition), _) => crate::sql::catalog::deparse::Joined::new(source_name, definition),
+        (None, values) => {
+            let definition = scope.defs.get(1).expect("resolved source");
+            let columns = arena
+                .alloc_slice_with(definition.n_columns, |index| {
+                    crate::sql::catalog::deparse::Column {
+                        name: definition.columns[index].name.as_str(),
+                        type_oid: None,
+                        merged: None,
+                    }
+                })
+                .map_err(|_| arena_full())?;
+            // A `VALUES` list's columns are its `column1`, `column2`, ...
+            if values.is_some() {
+                for (index, column) in columns.iter_mut().enumerate() {
+                    let printed = arena
+                        .alloc_str_display(format_args!("column{}", index + 1))
+                        .map_err(|_| arena_full())?;
+                    column.merged = Some((Some("*VALUES*"), printed));
+                }
+            }
+            crate::sql::catalog::deparse::Joined {
+                unqualified: values.is_some(),
+                printed: crate::sql::catalog::deparse::printed_name(source_name),
+                ..crate::sql::catalog::deparse::Joined::rule_columns(
+                    source_name,
+                    crate::sql::catalog::deparse::Columns::Derived(columns),
+                )
+            }
+        }
+    };
+    let target_definition = match trigger_view {
+        Some(_) => None,
+        None => {
+            let slot =
+                relation_slot(storage, txid, target.schema, target.name).ok_or_else(|| {
+                    sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "a MERGE target is no table after rewriting"
+                    )
+                })?;
+            Some((slot, (*storage.table_def(slot, txid)).clone()))
+        }
+    };
+    let target_joined = match target_definition.as_ref() {
+        Some((_, definition)) => crate::sql::catalog::deparse::Joined::new(target_name, definition),
+        None => {
+            let definition = scope.defs.get(0).expect("resolved target");
+            let columns = arena
+                .alloc_slice_with(definition.n_columns, |index| {
+                    crate::sql::catalog::deparse::Column {
+                        name: definition.columns[index].name.as_str(),
+                        type_oid: None,
+                        merged: None,
+                    }
+                })
+                .map_err(|_| arena_full())?;
+            crate::sql::catalog::deparse::Joined {
+                printed: crate::sql::catalog::deparse::printed_name(target_name),
+                ..crate::sql::catalog::deparse::Joined::rule_columns(
+                    target_name,
+                    crate::sql::catalog::deparse::Columns::Derived(columns),
+                )
+            }
+        }
+    };
+    // The query execution reads a source other than a stored table or
+    // `VALUES` list with; a join source's members follow the source, for
+    // the conditions that name them.
+    let read = match (source_slot, values) {
+        (None, None) => Some(crate::sql::exec::merge_source(
+            storage, merge, txid, arena, None,
+        )?),
+        _ => None,
+    };
+    let members = read
+        .as_ref()
+        .map_or(0, |read| read.member_columns().count());
+    let joined = arena
+        .alloc_slice_with(2 + members, |at| match at {
+            0 => target_joined,
+            _ => source_joined,
+        })
+        .map_err(|_| arena_full())?;
+    for ((name, member), slot) in read
+        .iter()
+        .flat_map(|read| read.member_columns())
+        .zip(joined.iter_mut().skip(2))
+    {
+        let columns = arena
+            .alloc_slice_with(member.len(), |index| crate::sql::catalog::deparse::Column {
+                name: member[index].name.as_str(),
+                type_oid: None,
+                merged: None,
+            })
+            .map_err(|_| arena_full())?;
+        *slot = crate::sql::catalog::deparse::Joined {
+            printed: crate::sql::catalog::deparse::printed_name(name),
+            ..crate::sql::catalog::deparse::Joined::rule_columns(
+                name,
+                crate::sql::catalog::deparse::Columns::Derived(columns),
+            )
+        };
+    }
+    let context = crate::sql::catalog::deparse::Context {
+        storage,
+        txid,
+        table: None,
+        parameters: &[],
+        joined,
+        pretty: false,
+        qualify: true,
+        bare: None,
+        domain_value: None,
+        sublinks: Some(&registered_sublink),
+        references: None,
+        folded: true,
+        arena,
+        dependencies: None,
+    };
+    // The root names the relation execution writes: a view's base table
+    // under its own name, as the rewriter adds it to the range table.
+    let exposed = merge.target_alias.unwrap_or(target.name);
+    let printed_target = if view_target { target.name } else { exposed };
+    if let Some((_, definition)) = target_definition.as_ref() {
+        plan.nodes[0].relation = StackStr::from_str(definition.name.as_str());
+        plan.nodes[0].schema = StackStr::from_str(definition.schema.as_str());
+        plan.nodes[0].alias = StackStr::from_str(if printed_target == definition.name.as_str() {
+            ""
+        } else {
+            printed_target
+        });
+    }
+    // The target's members the join reads: those pruning keeps under the
+    // target's own conjuncts, unless its unmatched rows reach an action.
+    // `ONLY` of a partitioned table and a pruning that keeps none read no
+    // rows.
+    let mut expansion = None;
+    let mut target_empty = false;
+    let mut leaves: &[usize] = &[];
+    if let Some((target_slot, definition)) = target_definition.as_ref() {
+        let tree = query::partition_prune::expands(storage, *target_slot, txid)
+            && (merge.target_inheritance == crate::sql::ast::RelationInheritance::Descendants
+                || definition.partition.is_partitioned());
+        let all = if tree && merge.target_inheritance != crate::sql::ast::RelationInheritance::Only
+        {
+            crate::sql::exec::relation_leaves_in_order(storage, *target_slot, txid, arena)?
+        } else {
+            core::slice::from_ref(target_slot)
+        };
+        // PostgreSQL's planner refuses a foreign result relation.
+        if let Some(&leaf) = all
+            .iter()
+            .find(|&&leaf| storage.table_def(leaf, txid).kind == crate::storage::TableKind::Foreign)
+        {
+            return Err(crate::sql::eval::with_detail(
+                sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot execute MERGE on relation \"{}\"",
+                    storage.table_def(leaf, txid).name.as_str()
+                ),
+                format_args!("This operation is not supported for foreign tables."),
+            ));
+        }
+        if tree {
+            if merge.target_inheritance == crate::sql::ast::RelationInheritance::Only {
+                target_empty = true;
+            } else {
+                match target_members(
+                    storage,
+                    txid,
+                    *target_slot,
+                    exposed,
+                    (!join.preserves_target).then_some(merge.on),
+                    true,
+                    arena,
+                )? {
+                    Some(members) => {
+                        leaves = members.planned.leaves;
+                        expansion = Some(members);
+                    }
+                    None => target_empty = true,
+                }
+            }
+        } else {
+            leaves = core::slice::from_ref(target_slot);
+        }
+    }
+    // A column `ON` reads only in the hash join's key equalities.
     let reads_in = |condition: &Expr<'_>,
                     relation: usize,
                     name: &str,
                     columns: &[crate::storage::ColumnMeta]| {
         let named = |column: &str| columns.iter().any(|meta| meta.name.as_str() == column);
+        let relation_name = if relation == 0 {
+            target_name
+        } else {
+            source_name
+        };
         let mut reads = false;
         condition.for_each_column_reference(&mut |qualifier, column| {
             reads |= column == name
                 && match qualifier {
-                    Some(qualifier) => {
-                        qualifier
-                            == if relation == 0 {
-                                target_name
-                            } else {
-                                source_name
-                            }
-                    }
+                    Some(qualifier) => qualifier == relation_name,
                     None => named(column),
                 };
         });
         let mut whole = false;
-        visit_whole_rows(condition, &mut |table| {
-            whole |= table
-                == if relation == 0 {
-                    target_name
-                } else {
-                    source_name
-                };
-        });
+        visit_whole_rows(condition, &mut |table| whole |= table == relation_name);
         reads || whole
+    };
+    let key_only = |relation: usize, name: &str, columns: &[crate::storage::ColumnMeta]| {
+        let conditions = join.conditions;
+        [conditions.target, conditions.source, conditions.join]
+            .into_iter()
+            .flatten()
+            .all(|condition| !reads_in(condition, relation, name, columns))
     };
     // Whether a unique index or constraint of the relation in `slot` covers
     // `key` columns PostgreSQL may hash, which makes it unique for the join.
@@ -13887,95 +14311,27 @@ fn plan_merge<'a, 'e>(
                         .all(|&column| name(column).is_some_and(key))
             })
     };
-    let values = source.subquery.and_then(values_list);
-    let source_slot = match storage.resolve_relation(source.schema, source.table, txid) {
-        Some(crate::storage::ResolvedRelation::Table(slot))
-            if source.subquery.is_none()
-                && source.cte.is_none()
-                && source.func_args.is_none()
-                && source.rows_from.is_none()
-                && source.join_members.is_none() =>
-        {
-            Some(slot)
-        }
-        _ => None,
-    };
-    if source_slot.is_none() && values.is_none() {
-        return Err(unsupported(
-            "from a source other than a table or VALUES list",
-        ));
-    }
-    if let Some(slot) = source_slot
-        && (storage.relation_has_descendants(slot, txid)
-            || storage.table_def(slot, txid).kind != crate::storage::TableKind::Local
-            || storage.row_security_applies(slot, role, txid))
-    {
-        return Err(unsupported("from a table with row security or descendants"));
-    }
-    if storage.row_security_applies(target_slot, role, txid) {
-        return Err(unsupported("into a table with row security"));
-    }
-    let join = query::merge_join_plan(storage, merge, txid, arena)?;
-    let inheritance = merge.target_inheritance;
-    let target_definition = (*storage.table_def(target_slot, txid)).clone();
-    let exposed = merge.target_alias.unwrap_or(target.name);
-    let tree = query::partition_prune::expands(storage, target_slot, txid)
-        && (inheritance == crate::sql::ast::RelationInheritance::Descendants
-            || target_definition.partition.is_partitioned());
-    let expansion = if tree {
-        if inheritance == crate::sql::ast::RelationInheritance::Only {
-            return Err(unsupported("into ONLY a partitioned table"));
-        }
-        match target_members(
-            storage,
-            txid,
-            target_slot,
-            exposed,
-            (!join.preserves_target).then_some(merge.on),
-            true,
-            arena,
-        )? {
-            Some(expansion) => Some(expansion),
-            None => return Err(unsupported("whose target pruning leaves no member")),
-        }
-    } else {
-        None
-    };
-    let leaves = match expansion {
-        Some(expansion) => expansion.planned.leaves,
-        None => core::slice::from_ref(&target_slot),
-    };
-    if leaves
-        .iter()
-        .any(|&leaf| storage.table_def(leaf, txid).kind != crate::storage::TableKind::Local)
-    {
-        return Err(unsupported("into a table with a foreign member"));
-    }
-    // A column `ON` reads only in the hash join's key equalities.
-    let key_only = |relation: usize, name: &str, columns: &[crate::storage::ColumnMeta]| {
-        let conditions = join.conditions;
-        [conditions.target, conditions.source, conditions.join]
-            .into_iter()
-            .flatten()
-            .all(|condition| !reads_in(condition, relation, name, columns))
-    };
-    let target_key = |name: &str| {
-        join.keys()
-            .iter()
-            .any(|&(column, _)| target_definition.columns()[column].name.as_str() == name)
-            && key_only(0, name, target_definition.columns())
-    };
-    let source_columns = source_slot.map(|slot| (*storage.table_def(slot, txid)).clone());
-    let source_key = |name: &str| {
-        join.keys().iter().any(|&(_, column)| column == name)
-            && source_columns
-                .as_ref()
-                .is_some_and(|definition| key_only(1, name, definition.columns()))
-    };
     // PostgreSQL proves no tree's members unique together.
-    let target_unique = expansion.is_none() && unique_on(target_slot, &target_key);
-    let source_unique = source_slot.is_some_and(|slot| unique_on(slot, &source_key));
-    // PostgreSQL merges relations it knows no statistics for.
+    let target_unique = match target_definition.as_ref() {
+        Some((slot, definition)) if expansion.is_none() && !target_empty => {
+            unique_on(*slot, &|name| {
+                join.keys()
+                    .iter()
+                    .any(|&(column, _)| definition.columns()[column].name.as_str() == name)
+                    && key_only(0, name, definition.columns())
+            })
+        }
+        _ => false,
+    };
+    let source_unique = match (source_slot, source_definition.as_ref()) {
+        (Some(slot), Some(definition)) => unique_on(slot, &|name| {
+            join.keys().iter().any(|&(_, column)| column == name)
+                && key_only(1, name, definition.columns())
+        }),
+        _ => false,
+    };
+    // PostgreSQL merges relations it knows no statistics for; execution then
+    // loops over one side's rows (`MergeJoinPlan::unplanned`).
     let target_rows = leaves.iter().try_fold(0u64, |rows, &leaf| {
         storage
             .table_statistics(leaf, txid)
@@ -13987,203 +14343,22 @@ fn plan_merge<'a, 'e>(
         .map_or(0, |(rows, _)| rows as usize);
     let source_rows =
         crate::sql::exec::merge_source_planned_rows(storage, merge, values_count, txid);
-    // Without statistics execution loops over the source rows, as
-    // `MERGE` runs.
-    let (join, source_outer) = match (target_rows, source_rows) {
-        (Some(target_rows), Some(source_rows)) => {
-            (join, join.source_outer(target_rows, source_rows))
-        }
-        _ => (join.unplanned(), true),
+    let (join, source_outer) = match trigger_view {
+        // The triggers' execution loops over the source's rows, rescanning
+        // the view's for each.
+        Some(_) => (join.unplanned().0, true),
+        None => match (target_rows, source_rows) {
+            (Some(target_rows), Some(source_rows)) => {
+                (join, join.source_outer(target_rows, source_rows))
+            }
+            _ => join.unplanned(),
+        },
     };
-    // Execution joins as `join` plans, whatever indexes the relations have.
     let inner_unique = if source_outer {
         target_unique
     } else {
         source_unique
     };
-    // The relations' names and columns, as the conditions print them.
-    let source_from = &*arena
-        .alloc(crate::sql::ast::FromClause {
-            base: source,
-            joins: &[],
-        })
-        .map_err(|_| arena_full())?;
-    let (scope, _) = query::dml_join_scope(
-        storage,
-        target,
-        merge.target_alias,
-        Some(source_from),
-        txid,
-        arena,
-        None,
-    )?;
-    let source_name = scope.names[1];
-    let source_definition = source_slot.map(|slot| (*storage.table_def(slot, txid)).clone());
-    let source_joined = match source_definition.as_ref() {
-        Some(definition) => crate::sql::catalog::deparse::Joined::new(source_name, definition),
-        None => {
-            let definition = scope.defs.get(1).expect("resolved source");
-            let columns = arena
-                .alloc_slice_with(definition.n_columns, |index| {
-                    crate::sql::catalog::deparse::Column {
-                        name: definition.columns[index].name.as_str(),
-                        type_oid: None,
-                        merged: None,
-                    }
-                })
-                .map_err(|_| arena_full())?;
-            for (index, column) in columns.iter_mut().enumerate() {
-                let printed = arena
-                    .alloc_str_display(format_args!("column{}", index + 1))
-                    .map_err(|_| arena_full())?;
-                column.merged = Some((Some("*VALUES*"), printed));
-            }
-            crate::sql::catalog::deparse::Joined {
-                unqualified: true,
-                printed: crate::sql::catalog::deparse::printed_name(source_name),
-                ..crate::sql::catalog::deparse::Joined::rule_columns(
-                    source_name,
-                    crate::sql::catalog::deparse::Columns::Derived(columns),
-                )
-            }
-        }
-    };
-    let target_table = &target_definition;
-    let joined = arena
-        .alloc_slice_with(2, |at| {
-            if at == 0 {
-                crate::sql::catalog::deparse::Joined::new(exposed, target_table)
-            } else {
-                source_joined
-            }
-        })
-        .map_err(|_| arena_full())?;
-    let context = crate::sql::catalog::deparse::Context {
-        storage,
-        txid,
-        table: None,
-        parameters: &[],
-        joined,
-        pretty: false,
-        qualify: true,
-        bare: None,
-        domain_value: None,
-        sublinks: Some(&registered_sublink),
-        references: None,
-        folded: true,
-        arena,
-        dependencies: None,
-    };
-    // Each `ON` conjunct by the relations it reads: a hash key, a filter of
-    // one side's scan, or the join's filter.
-    let resolve = |qualifier: Option<&str>, name: &str| -> Option<usize> {
-        let reads = |relation: &crate::sql::catalog::deparse::Joined<'_>| {
-            qualifier.is_none_or(|qualifier| qualifier == relation.name)
-                && relation.columns.position(name).is_some()
-        };
-        if reads(&joined[0]) {
-            Some(0)
-        } else if reads(&joined[1]) {
-            Some(1)
-        } else {
-            None
-        }
-    };
-    let mut conjuncts = [&Expr::Null; MAX_CONJUNCTS];
-    let mut count = 0;
-    if split_conjuncts(merge.on, &mut conjuncts, &mut count, arena).is_none() {
-        return Err(unsupported("with this join condition"));
-    }
-    let column_of = |side: &Expr<'e>| -> Option<(usize, &'e str)> {
-        match side {
-            Expr::Column { qualifier, name } => {
-                resolve(*qualifier, name).map(|relation| (relation, *name))
-            }
-            _ => None,
-        }
-    };
-    let mut hash_conds = crate::mem::arena::ArenaList::new(arena);
-    let mut join_filters = crate::mem::arena::ArenaList::new(arena);
-    // The conjuncts the join evaluates, in `ON` order.
-    let mut join_conjuncts = crate::mem::arena::ArenaList::new(arena);
-    let mut target_filters = crate::mem::arena::ArenaList::new(arena);
-    let mut source_filters = crate::mem::arena::ArenaList::new(arena);
-    for &conjunct in &conjuncts[..count] {
-        if conjunct.contains_subquery() {
-            return Err(unsupported("with a subquery in its join condition"));
-        }
-        let key = match conjunct {
-            Expr::Binary {
-                operator: crate::sql::ast::BinaryOp::Eq,
-                left,
-                right,
-                source_position,
-            } => match (column_of(left), column_of(right)) {
-                (Some((0, target_column)), Some((1, source_column)))
-                | (Some((1, source_column)), Some((0, target_column)))
-                    if join.keys().iter().any(|&(column, name)| {
-                        target_table.columns()[column].name.as_str() == target_column
-                            && name == source_column
-                    }) =>
-                {
-                    let (target_side, source_side) =
-                        if column_of(left).is_some_and(|(relation, _)| relation == 0) {
-                            (*left, *right)
-                        } else {
-                            (*right, *left)
-                        };
-                    let (outer_side, inner_side) = if source_outer {
-                        (source_side, target_side)
-                    } else {
-                        (target_side, source_side)
-                    };
-                    Some(
-                        &*arena
-                            .alloc(Expr::Binary {
-                                operator: crate::sql::ast::BinaryOp::Eq,
-                                left: outer_side,
-                                right: inner_side,
-                                source_position: *source_position,
-                            })
-                            .map_err(|_| arena_full())?,
-                    )
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(key) = key {
-            hash_conds.push(key).map_err(|_| arena_full())?;
-            join_conjuncts.push(conjunct).map_err(|_| arena_full())?;
-            continue;
-        }
-        let list = match relation_mask(conjunct, &resolve) {
-            Some(1) if !join.preserves_target => &mut target_filters,
-            Some(2) if !join.preserves_source => &mut source_filters,
-            Some(1..=3) => {
-                join_conjuncts.push(conjunct).map_err(|_| arena_full())?;
-                &mut join_filters
-            }
-            _ => return Err(unsupported("with this join condition")),
-        };
-        list.push(conjunct).map_err(|_| arena_full())?;
-    }
-    if values.is_some() && !source_filters.as_slice().is_empty() {
-        return Err(unsupported("filtering its VALUES list"));
-    }
-    let hash_cond = deparse_qual(&context, hash_conds.as_slice(), arena)?;
-    let join_filter = deparse_qual(&context, join_filters.as_slice(), arena)?;
-    let and_all = |list: &[&'e Expr<'e>]| -> Result<Option<&Expr<'_>>, SqlError> {
-        let mut condition = None;
-        for &conjunct in list {
-            condition = query::and_where(condition, Some(conjunct), arena)?;
-        }
-        Ok(condition)
-    };
-    let target_condition = and_all(target_filters.as_slice())?;
-    let source_condition = and_all(source_filters.as_slice())?;
-    // The scans, the outer one at depth 2 and the inner one below a `Hash`
-    // or `Materialize`.
     let (outer_preserved, inner_preserved) = if source_outer {
         (join.preserves_source, join.preserves_target)
     } else {
@@ -14196,58 +14371,195 @@ fn plan_merge<'a, 'e>(
         (true, true, true) => "Hash Full Join",
         (false, false, false) => "Nested Loop",
         (false, true, false) => "Nested Loop Left Join",
-        (false, _, true) => return Err(unsupported("joining without an equality")),
+        // Execution keeps the inner rows no outer row matched after its
+        // loop, which PostgreSQL's planner leaves to other joins.
+        (false, false, true) => "Nested Loop Right Join",
+        (false, true, true) => "Nested Loop Full Join",
     };
-    if !join.hashed() && (values.is_some() || !crate::sql::guc::planner_methods().material) {
-        return Err(unsupported("joining without an equality"));
+    // The conjuncts each part evaluates, as execution splits `ON`
+    // (`merge_join_plan`): the hash keys, outer side first, then the join's
+    // filter; a nested loop evaluates the key equalities as its filter too.
+    let mut hash_conds = crate::mem::arena::ArenaList::new(arena);
+    let mut join_filters = crate::mem::arena::ArenaList::new(arena);
+    let mut join_conjuncts = crate::mem::arena::ArenaList::new(arena);
+    let mut keys = crate::mem::arena::ArenaList::new(arena);
+    merge_conjuncts(join.conditions.hash, &mut keys, arena)?;
+    let target_side = |side: &Expr<'_>| match side {
+        Expr::Column { qualifier, name } => {
+            qualifier.is_none_or(|qualifier| qualifier == target_name)
+                && joined[0].columns.position(name).is_some()
+        }
+        _ => false,
+    };
+    for &key in keys.as_slice() {
+        join_conjuncts.push(key).map_err(|_| arena_full())?;
+        if !join.hashed() {
+            join_filters.push(key).map_err(|_| arena_full())?;
+            continue;
+        }
+        let Expr::Binary {
+            operator: crate::sql::ast::BinaryOp::Eq,
+            left,
+            right,
+            source_position,
+        } = key
+        else {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a MERGE hash key is no equality"
+            ));
+        };
+        let (target_operand, source_operand) = if target_side(left) {
+            (*left, *right)
+        } else {
+            (*right, *left)
+        };
+        let (outer_operand, inner_operand) = if source_outer {
+            (source_operand, target_operand)
+        } else {
+            (target_operand, source_operand)
+        };
+        hash_conds
+            .push(
+                &*arena
+                    .alloc(Expr::Binary {
+                        operator: crate::sql::ast::BinaryOp::Eq,
+                        left: outer_operand,
+                        right: inner_operand,
+                        source_position: *source_position,
+                    })
+                    .map_err(|_| arena_full())?,
+            )
+            .map_err(|_| arena_full())?;
     }
-    let lists = targets::RelationTargets::merge_write(
-        storage,
-        txid,
-        target_table,
-        exposed,
-        joined,
-        values.is_some(),
-        expansion.is_some(),
-        merge,
-        join.preserves_target,
-        join_conjuncts.as_slice(),
-        arena,
-    )?;
-    let (target_depth, source_depth) = if source_outer { (3, 2) } else { (2, 3) };
-    let mut target_scan = physical_scan_node(
-        storage,
-        target_slot,
-        target.name,
-        target_condition.is_some(),
-        txid,
-        target_depth,
-        None,
-    );
-    target_scan.alias = plan.nodes[0].alias;
-    let filter = |verbose: bool| {
-        single_relation_quals(
+    let mut rest = crate::mem::arena::ArenaList::new(arena);
+    merge_conjuncts(join.conditions.join, &mut rest, arena)?;
+    for &conjunct in rest.as_slice() {
+        join_conjuncts.push(conjunct).map_err(|_| arena_full())?;
+        join_filters.push(conjunct).map_err(|_| arena_full())?;
+    }
+    let hash_cond = merge_qual(&context, hash_conds.as_slice(), arena)?;
+    let join_filter = merge_qual(&context, join_filters.as_slice(), arena)?;
+    // The target's filter: its views' filters, over the base relation the
+    // statement names by its own name, then its own conjuncts.
+    let view_filter = match view_filter {
+        Some(filter) if exposed != target.name => {
+            Some(requalified_columns(filter, target.name, exposed, arena)?)
+        }
+        filter => filter,
+    };
+    let target_condition = query::and_where(view_filter, join.conditions.target, arena)?;
+    let mut target_conjuncts = crate::mem::arena::ArenaList::new(arena);
+    merge_conjuncts(target_condition, &mut target_conjuncts, arena)?;
+    let lists = match target_definition.as_ref() {
+        Some((_, definition)) => targets::RelationTargets::merge_write(
             storage,
             txid,
+            definition,
             exposed,
-            target_table,
-            &[],
-            target_condition,
-            &[],
-            None,
-            verbose,
+            joined,
+            values.is_some(),
+            read.is_some(),
+            expansion.is_some(),
+            merge,
+            join.preserves_target,
+            join_conjuncts.as_slice(),
             arena,
-        )
-        .map(|(_, filter)| filter)
+        )?,
+        None => None,
     };
-    let mut target_scan = target_scan
-        .with_qual(QualLabel::Filter, filter(false)?)
-        .with_verbose_qual(QualLabel::Filter, filter(true)?);
-    target_scan.key = Some(NodeKey::new(block, Role::Scan(0)));
-    target_scan.set_output(lists.as_ref().map(|lists| lists.scans[0]));
-    let source_scan = match source_slot {
-        Some(slot) => {
-            let definition = &storage.table_def(slot, txid);
+    let (target_depth, source_depth) = if source_outer { (3, 2) } else { (2, 3) };
+    // The target's scan, or the view's rows its triggers write.
+    let target_scan = match target_definition.as_ref() {
+        _ if target_empty => PlanNode {
+            name: StackStr::from_str("Result"),
+            depth: target_depth,
+            constant_false: true,
+            key: Some(NodeKey::new(block, Role::Scan(0))),
+            ..PlanNode::EMPTY
+        },
+        Some((target_slot, definition)) => {
+            // Its `SELECT` policies filter a target whose columns the
+            // statement reads (`get_row_security_policies`).
+            let security = match storage.current_role_slot(txid) {
+                Some(role)
+                    if !crate::sql::exec::merge_target_reads(
+                        merge, definition, storage, txid, arena,
+                    )?
+                    .is_empty() =>
+                {
+                    match query::plan_row_security(
+                        storage,
+                        *target_slot,
+                        role,
+                        crate::storage::PolicyCommandKind::Select,
+                        query::RowSecurityExpression::Using,
+                        txid,
+                        arena,
+                    )? {
+                        Some(policies) => policies.security_quals(arena)?,
+                        None => &[],
+                    }
+                }
+                _ => &[],
+            };
+            let mut scan = physical_scan_node(
+                storage,
+                *target_slot,
+                target.name,
+                target_condition.is_some() || !security.is_empty(),
+                txid,
+                target_depth,
+                None,
+            );
+            scan.alias = plan.nodes[0].alias;
+            let filter = |verbose: bool| {
+                single_relation_quals(
+                    storage,
+                    txid,
+                    exposed,
+                    definition,
+                    &[],
+                    target_condition,
+                    security,
+                    None,
+                    verbose,
+                    arena,
+                )
+                .map(|(_, filter)| filter)
+            };
+            let (plain, verbose) = (filter(false)?, filter(true)?);
+            if plain.is_none() && (!target_conjuncts.as_slice().is_empty() || !security.is_empty())
+            {
+                return Err(unprinted_merge_condition());
+            }
+            let mut scan = scan
+                .with_qual(QualLabel::Filter, plain)
+                .with_verbose_qual(QualLabel::Filter, verbose);
+            scan.key = Some(NodeKey::new(block, Role::Scan(0)));
+            scan.set_output(lists.as_ref().map(|lists| lists.scans[0]));
+            scan
+        }
+        None => PlanNode {
+            name: StackStr::from_str("Subquery Scan"),
+            alias: StackStr::from_str(target_name),
+            depth: target_depth,
+            unmodeled_costs: true,
+            key: Some(NodeKey::new(block, Role::Scan(0))),
+            ..PlanNode::EMPTY
+        }
+        .with_qual(
+            QualLabel::Filter,
+            merge_qual(&context, target_conjuncts.as_slice(), arena)?,
+        ),
+    };
+    // The source's scan: a stored table's, a `VALUES` list's, or the
+    // source's query under a `Subquery Scan`.
+    let mut source_conjuncts = crate::mem::arena::ArenaList::new(arena);
+    merge_conjuncts(join.conditions.source, &mut source_conjuncts, arena)?;
+    let source_condition = join.conditions.source;
+    let mut source_scan = match (source_slot, source_definition.as_ref()) {
+        (Some(slot), Some(definition)) => {
             let mut scan = physical_scan_node(
                 storage,
                 slot,
@@ -14275,20 +14587,51 @@ fn plan_merge<'a, 'e>(
                 )
                 .map(|(_, filter)| filter)
             };
-            scan.with_qual(QualLabel::Filter, filter(false)?)
-                .with_verbose_qual(QualLabel::Filter, filter(true)?)
+            let (plain, verbose) = (filter(false)?, filter(true)?);
+            if plain.is_none() && !source_conjuncts.as_slice().is_empty() {
+                return Err(unprinted_merge_condition());
+            }
+            scan.with_qual(QualLabel::Filter, plain)
+                .with_verbose_qual(QualLabel::Filter, verbose)
         }
-        None => PlanNode {
+        _ if values.is_some() => PlanNode {
             name: StackStr::from_str("Values Scan"),
             alias: StackStr::from_str("*VALUES*"),
             depth: source_depth,
             rows: values_count as f64,
             total_cost: 0.01,
             ..PlanNode::EMPTY
-        },
+        }
+        // A scan's own filter names its columns bare unless `VERBOSE`.
+        .with_qual(
+            QualLabel::Filter,
+            merge_qual(
+                &crate::sql::catalog::deparse::Context {
+                    joined: bare_values(joined, arena)?,
+                    ..context
+                },
+                source_conjuncts.as_slice(),
+                arena,
+            )?,
+        )
+        .with_verbose_qual(
+            QualLabel::Filter,
+            merge_qual(&context, source_conjuncts.as_slice(), arena)?,
+        ),
+        _ => PlanNode {
+            name: StackStr::from_str("Subquery Scan"),
+            alias: StackStr::from_str(source_name),
+            depth: source_depth,
+            unmodeled_costs: true,
+            ..PlanNode::EMPTY
+        }
+        .with_qual(
+            QualLabel::Filter,
+            merge_qual(&context, source_conjuncts.as_slice(), arena)?,
+        ),
     };
-    let mut source_scan = source_scan;
-    source_scan.set_output(lists.as_ref().map(|lists| lists.scans[1]));
+    let source_output = lists.as_ref().map(|lists| lists.scans[1]);
+    source_scan.set_output(source_output);
     source_scan.key = Some(NodeKey::new(block, Role::Scan(1)));
     let fresh_names = || -> Result<RangeTableNames<'_>, SqlError> {
         let names = arena
@@ -14336,7 +14679,7 @@ fn plan_merge<'a, 'e>(
     )?;
     let push_target = |plan: &mut Plan<'a>, scan: PlanNode| -> Result<(), SqlError> {
         match expansion {
-            Some(expansion) => {
+            Some(expansion) if !target_empty => {
                 push_members(
                     plan,
                     storage,
@@ -14362,7 +14705,7 @@ fn plan_merge<'a, 'e>(
                 }
                 Ok(())
             }
-            None => push_scan(plan, scan),
+            _ => push_scan(plan, scan),
         }
     };
     let inner = |scan: &PlanNode, relation: usize| PlanNode {
@@ -14405,7 +14748,168 @@ fn plan_merge<'a, 'e>(
         }
         None => plan.nodes[0].set_output(None),
     }
+    // The queries execution runs for a source other than a stored table or
+    // `VALUES` list, and for a view its triggers write, under their scans.
+    let mut used = crate::mem::arena::ArenaList::new(arena);
+    for node in &plan.nodes[..plan.count] {
+        if !node.relation.as_str().is_empty() || node.name.as_str() == "Subquery Scan" {
+            used.push(StackStr::<96>::from_str(node.exposed_name()))
+                .map_err(|_| arena_full())?;
+        }
+    }
+    // A `Subquery Scan` without a filter passes its query's rows through,
+    // so PostgreSQL prints the query in its place; the filter of one over a
+    // query whose own top is that `Subquery Scan` moves onto it.
+    let mut derived_query = |plan: Plan<'a>,
+                             name: &str,
+                             select: &Select<'_>,
+                             segment,
+                             output: Option<targets::Output>| {
+        let derived = plan_derived(storage, txid, select, None, block.child(segment), arena)?;
+        // A scan the query keeps under the relation's name returns what
+        // the join reads of it.
+        if let Some(output) = output
+            && derived.nodes[0].exposed_name() == name
+        {
+            derived.nodes[0].set_output(Some(output));
+        }
+        let Some(at) = plan.nodes[..plan.count].iter().position(|node| {
+            node.name.as_str() == "Subquery Scan"
+                && node.relation.as_str().is_empty()
+                && node.alias.as_str() == name
+        }) else {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "MERGE planned no scan of its query's rows"
+            ));
+        };
+        let top = &mut derived.nodes[0];
+        if top.name.as_str() == "Subquery Scan"
+            && top.relation.as_str().is_empty()
+            && top.alias.as_str() == name
+            && top.qualifications().next().is_none()
+        {
+            top.quals = core::mem::replace(&mut plan.nodes[at].quals, PlanNode::EMPTY.quals);
+            top.verbose_quals = core::mem::replace(
+                &mut plan.nodes[at].verbose_quals,
+                PlanNode::EMPTY.verbose_quals,
+            );
+        }
+        if plan.nodes[at].qualifications().next().is_none() {
+            // The query's scan takes the name of the scan it replaces.
+            for used in used.as_mut_slice().map_err(|_| arena_full())? {
+                if used.as_str() == name {
+                    *used = StackStr::new();
+                    break;
+                }
+            }
+        }
+        for at in 0..derived.count {
+            let node = &mut derived.nodes[at];
+            if node.relation.as_str().is_empty() {
+                continue;
+            }
+            let exposed = StackStr::<96>::from_str(node.exposed_name());
+            let unique = unique_rtable_name(exposed.as_str(), used.as_slice());
+            if unique.as_str() != exposed.as_str() {
+                node.alias = unique;
+                for other in derived.nodes[..derived.count].iter_mut() {
+                    other.requalify(exposed.as_str(), unique.as_str());
+                }
+            }
+            used.push(unique).map_err(|_| arena_full())?;
+        }
+        with_derived_plan(plan, name, true, derived, arena)
+    };
+    if let Some(read) = read.as_ref() {
+        plan = derived_query(
+            plan,
+            source_name,
+            &read.select,
+            Segment::Source,
+            source_output,
+        )?;
+    }
+    if let Some(view) = trigger_view {
+        let view_select = crate::sql::exec::view_row_query(storage, view, txid, arena)?;
+        plan = derived_query(plan, target_name, view_select, Segment::Derived(0), None)?;
+    }
+    if printed_target != exposed {
+        for node in &mut plan.nodes[..plan.count] {
+            node.requalify(exposed, printed_target);
+            if node.alias.as_str() == exposed {
+                node.alias = StackStr::new();
+            }
+        }
+    }
     Ok(plan)
+}
+
+/// `expression` with each column qualified by `old` qualified by `new`.
+fn requalified_columns<'x>(
+    expression: &'x Expr<'x>,
+    old: &str,
+    new: &str,
+    arena: &'x Arena,
+) -> Result<&'x Expr<'x>, SqlError> {
+    let new = arena.alloc_str(new).map_err(|_| arena_full())?;
+    crate::sql::ast::rewrite_expression(expression, arena, &mut |node: &'x Expr<'x>| -> Result<
+        Option<&'x Expr<'x>>,
+        RewriteFailure,
+    > {
+        Ok(match node {
+            Expr::Column {
+                qualifier: Some(qualifier),
+                name,
+            } if *qualifier == old => Some(&*arena.alloc(Expr::Column {
+                qualifier: Some(new),
+                name,
+            })?),
+            _ => None,
+        })
+    })
+    .map_err(|RewriteFailure(error)| error)
+}
+
+/// `joined` with its `VALUES` source's columns printed bare, as the scan
+/// of the list prints its own filter.
+fn bare_values<'s>(
+    joined: &[crate::sql::catalog::deparse::Joined<'s>],
+    arena: &'s Arena,
+) -> Result<&'s [crate::sql::catalog::deparse::Joined<'s>], SqlError> {
+    let bare = arena
+        .alloc_slice_with(joined.len(), |at| joined[at])
+        .map_err(|_| arena_full())?;
+    if let crate::sql::catalog::deparse::Columns::Derived(columns) = bare[1].columns {
+        let columns = arena
+            .alloc_slice_with(columns.len(), |at| crate::sql::catalog::deparse::Column {
+                merged: columns[at].merged.map(|(_, name)| (None, name)),
+                ..columns[at]
+            })
+            .map_err(|_| arena_full())?;
+        bare[1].columns = crate::sql::catalog::deparse::Columns::Derived(columns);
+    }
+    Ok(bare)
+}
+
+/// The text of `conjuncts`, which a `MERGE` plan prints as one of its
+/// conditions.
+fn merge_qual(
+    context: &crate::sql::catalog::deparse::Context<'_>,
+    conjuncts: &[&Expr<'_>],
+    arena: &Arena,
+) -> Result<Option<StackStr<512>>, SqlError> {
+    match deparse_qual(context, conjuncts, arena)? {
+        None if !conjuncts.is_empty() => Err(unprinted_merge_condition()),
+        text => Ok(text),
+    }
+}
+
+fn unprinted_merge_condition() -> SqlError {
+    sql_err!(
+        sqlstate::INTERNAL_ERROR,
+        "the deparser has no text for a MERGE condition"
+    )
 }
 
 /// Calls `visit` with the relation of each whole-row reference of
@@ -15718,8 +16222,8 @@ fn plan_folded_statement<'a>(
             plan
         }
         _ => Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "EXPLAIN does not support this statement type"
+            sqlstate::INTERNAL_ERROR,
+            "EXPLAIN planned a statement the grammar does not explain"
         )),
     }
 }

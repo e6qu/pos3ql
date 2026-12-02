@@ -1001,8 +1001,8 @@ impl Writer<'_, '_, '_, '_> {
             let Some(printed) = self.deparse_as(self.model.expressions[id].expression, false)?
             else {
                 return Err(crate::sql_err!(
-                    crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                    "EXPLAIN of this join key expression is not supported"
+                    crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                    "the deparser has no text for a join key expression"
                 ));
             };
             let _ = write!(text, "{}", printed.as_str());
@@ -1103,8 +1103,8 @@ impl Writer<'_, '_, '_, '_> {
                 let expression = self.model.condition(clause).expect("a written condition");
                 let Some(part) = self.deparse(expression)? else {
                     return Err(crate::sql_err!(
-                        crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                        "EXPLAIN of this join condition is not supported"
+                        crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                        "the deparser has no text for a join condition"
                     ));
                 };
                 let _ = write!(text, "{}", part.as_str());
@@ -1138,7 +1138,7 @@ impl Writer<'_, '_, '_, '_> {
         if ids.len() > 1 {
             let _ = write!(text, ")");
         }
-        Ok(Some(text))
+        super::held_condition(text).map(Some)
     }
 
     /// A condition as `ruleutils.c` prints a join's qualification, its
@@ -1199,11 +1199,9 @@ impl Writer<'_, '_, '_, '_> {
             crate::sql::catalog::deparse::Destination::Value,
             self.arena,
         )
-        .map(|part| {
-            part.and_then(|part| {
-                let text = StackStr::<512>::from_str(part);
-                (!text.is_truncated()).then_some(text)
-            })
+        .and_then(|part| {
+            part.map(|part| super::held_condition(StackStr::<512>::from_str(part)))
+                .transpose()
         });
         // SAFETY: the text was copied out of the arena.
         unsafe { self.arena.rewind_to(mark) };

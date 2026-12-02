@@ -770,12 +770,19 @@ impl<'a> MergeJoinPlan<'a> {
         self.key_count != 0
     }
 
-    /// The join without its hash keys: the nested loop over the source rows
-    /// a `MERGE` of relations without statistics runs.
-    pub(crate) fn unplanned(self) -> Self {
-        Self {
+    /// The join a `MERGE` of relations without statistics runs, and whether
+    /// the source is its outer relation: a nested loop over the source rows,
+    /// or over the target rows when only the target's unmatched rows are
+    /// kept; a join keeping both sides' unmatched rows hashes as planned.
+    pub(crate) fn unplanned(self) -> (Self, bool) {
+        let looped = Self {
             key_count: 0,
             ..self
+        };
+        match (self.preserves_source, self.preserves_target) {
+            (true, true) if self.hashed() => (self, true),
+            (false, true) => (looped, false),
+            _ => (looped, true),
         }
     }
 

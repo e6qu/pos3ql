@@ -1574,6 +1574,27 @@ fn write_extension_qualified_identifier<const N: usize>(
     write_extension_identifier(output, name)
 }
 
+/// Whether the relation `CREATE TABLE ... AS` would create already exists
+/// in its creation schema (`CreateTableAsRelExists`).
+fn table_as_relation_exists(
+    storage: &Storage,
+    name: &ast::QualName<'_>,
+    persistence: ast::RelationPersistence,
+    txid: u32,
+) -> Result<bool, SqlError> {
+    let schema = if persistence == ast::RelationPersistence::Temporary {
+        storage.temporary_schema()?
+    } else {
+        storage.creation_schema(
+            name.schema,
+            name.name,
+            txid,
+            crate::storage::SchemaObjectKind::Relation,
+        )?
+    };
+    Ok(storage.relation_name_taken(schema.as_str(), name.name, txid))
+}
+
 pub(crate) fn explained_root_rows(statement: &Stmt<'_>, emitted_rows: u64) -> u64 {
     let returned = |items: &[ast::SelectItem<'_>]| {
         if items.is_empty() { 0 } else { emitted_rows }
@@ -22046,9 +22067,46 @@ impl Engine {
             | Stmt::With { .. } => self.execute_modification_resumable(
                 statement, arena, params, txn, sqlprep, cursors, guc, responder,
             ),
+            Stmt::CreateTableAs {
+                name,
+                columns,
+                sql,
+                with_data,
+                if_not_exists,
+                kind,
+                options,
+                persistence,
+            } => exec::create_table_as(
+                &mut self.storage,
+                &mut self.wal,
+                txn,
+                name,
+                columns,
+                sql,
+                *with_data,
+                *if_not_exists,
+                *kind,
+                *options,
+                *persistence,
+                guc.search_path().as_str(),
+                guc.seq_session(),
+                arena,
+                params,
+                responder,
+            ),
+            Stmt::RefreshMaterializedView { name } => exec::refresh_materialized_view(
+                &mut self.storage,
+                &mut self.wal,
+                txn,
+                name,
+                guc.seq_session(),
+                arena,
+                params,
+                responder,
+            ),
             _ => Ok(Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "EXPLAIN does not support this statement type"
+                sqlstate::INTERNAL_ERROR,
+                "EXPLAIN ANALYZE of a statement the grammar does not explain"
             ))),
         }
     }
@@ -24668,6 +24726,29 @@ impl Engine {
                 } else {
                     guc::PlannerSettings::EMPTY
                 };
+                // `ExplainOneUtility`: `REFRESH MATERIALIZED VIEW` has no
+                // plan; `ANALYZE` runs it.
+                if matches!(**statement, Stmt::RefreshMaterializedView { .. }) {
+                    if options.analyze {
+                        responder.begin_discard_query_output(options.serialize);
+                        let ran = self.execute_explained_statement(
+                            statement,
+                            arena,
+                            params,
+                            txn,
+                            (&mut *sqlprep, &mut *cursors),
+                            guc,
+                            &mut *responder,
+                        );
+                        responder.finish_discard_query_output();
+                        match ran {
+                            Err(wire) => return Err(wire),
+                            Ok(Err(error)) => return Ok(Err(error)),
+                            Ok(Ok(())) => {}
+                        }
+                    }
+                    return explain::emit_utility(*options, arena, responder);
+                }
                 let (planned_statement, parameter_types) = match statement {
                     Stmt::ExecutePrepared { name, args } => {
                         let declared = self
@@ -24691,6 +24772,48 @@ impl Engine {
                         Ok(declared) => (declared, None),
                         Err(error) => return Ok(Err(error)),
                     },
+                    // `ExplainOneUtility` stops at an existing relation
+                    // (`CreateTableAsRelExists`), then plans the query;
+                    // `ANALYZE` creates the table.
+                    Stmt::CreateTableAs {
+                        name,
+                        sql,
+                        if_not_exists,
+                        persistence,
+                        ..
+                    } => {
+                        match table_as_relation_exists(&self.storage, name, *persistence, txn.txid)
+                        {
+                            Err(error) => return Ok(Err(error)),
+                            Ok(true) if *if_not_exists => {
+                                responder.notice(
+                                    sqlstate::DUPLICATE_TABLE,
+                                    stack_format!(
+                                        128,
+                                        "relation \"{}\" already exists, skipping",
+                                        name.name
+                                    )
+                                    .as_str(),
+                                )?;
+                                responder
+                                    .row_description(&[explain::result_column(options.format)])?;
+                                responder.command_complete("EXPLAIN")?;
+                                return Ok(Ok(()));
+                            }
+                            Ok(true) => {
+                                return Ok(Err(sql_err!(
+                                    sqlstate::DUPLICATE_TABLE,
+                                    "relation \"{}\" already exists",
+                                    name.name
+                                )));
+                            }
+                            Ok(false) => {}
+                        }
+                        match explain::table_as_query(sql, arena) {
+                            Ok(query) => (query, None),
+                            Err(error) => return Ok(Err(error)),
+                        }
+                    }
                     _ => (&**statement, None),
                 };
                 // A scrollable cursor's plan runs backward, under a
@@ -24796,7 +24919,11 @@ impl Engine {
                         with_prepared_parameter_types(parameter_types, || {
                             let mut execute = || {
                                 self.execute_explained_statement(
-                                    planned_statement,
+                                    if matches!(**statement, Stmt::CreateTableAs { .. }) {
+                                        statement
+                                    } else {
+                                        planned_statement
+                                    },
                                     arena,
                                     execution_params,
                                     txn,

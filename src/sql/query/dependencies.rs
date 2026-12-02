@@ -3538,7 +3538,6 @@ impl<'storage> DependencyTypes<'_, '_, 'storage> {
 }
 
 impl<'a> crate::sql::eval::ColumnLookup<'a> for DependencyTypes<'_, '_, '_> {
-
     fn whole_row_field_metadata(
         &self,
         table: &str,

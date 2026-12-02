@@ -205,12 +205,7 @@ fn count(
 
 /// The heap tuple length of the row `values` of the table in `slot`, formed
 /// without TOAST: pos3ql does not model the pages of a TOAST relation.
-fn row_length(
-    storage: &Storage,
-    txid: u32,
-    slot: usize,
-    values: &[Datum<'_>],
-) -> usize {
+fn row_length(storage: &Storage, txid: u32, slot: usize, values: &[Datum<'_>]) -> usize {
     let mut schema = [ColType::Bool; MAX_COLUMNS];
     let n_columns = storage.table_def(slot, txid).schema(&mut schema);
     let n_columns = n_columns.min(values.len());

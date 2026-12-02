@@ -94,7 +94,6 @@ struct GroupRow<'g, 's, 'd, 'a> {
 }
 
 impl<'a> ColumnLookup<'a> for GroupRow<'_, '_, '_, 'a> {
-
     fn outer_aggregate(&self, call: *const Expr<'_>) -> Option<Datum<'a>> {
         self.aggregates
             .iter()

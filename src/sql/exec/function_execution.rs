@@ -576,11 +576,7 @@ impl SuspendedFunctionState {
             Ok(formal) => formal,
             Err(error) => return Err((frame, error)),
         };
-        let seeded = match seeded_arguments(
-            &self.binding.all_parameters,
-            inputs,
-            arena,
-        ) {
+        let seeded = match seeded_arguments(&self.binding.all_parameters, inputs, arena) {
             Ok(seeded) => seeded,
             Err(error) => return Err((frame, error)),
         };

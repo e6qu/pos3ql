@@ -992,8 +992,6 @@ fn same_resolved_column<'a>(row: &impl ColumnLookup<'a>, a: &Expr, b: &Expr) -> 
 pub(crate) struct EnclosingRow<'s, 'a>(pub(crate) &'s dyn ColumnLookup<'a>);
 
 impl<'b, 'a: 'b> ColumnLookup<'b> for EnclosingRow<'_, 'a> {
-
-
     fn resolve_column_type_unsuggested(
         &self,
         qualifier: Option<&str>,
@@ -1101,8 +1099,6 @@ impl RoutineVariables<'_, '_> {
 }
 
 impl<'b, 'a: 'b> ColumnLookup<'b> for RoutineVariables<'_, 'a> {
-
-
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'b>, SqlError> {
         if self.names(qualifier, name) {
             return self.0.lookup(qualifier, name);
@@ -1182,8 +1178,6 @@ impl<'b, 'a: 'b> ColumnLookup<'b> for RoutineVariables<'_, 'a> {
 
 pub trait ColumnLookup<'a> {
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError>;
-
-
 
     /// [`Self::lookup`] for a caller that may still find the column in an
     /// enclosing scope: a missing column's spelling suggestion is left to the
@@ -2123,7 +2117,6 @@ impl crate::sql::exec::ColTypeResolver for RuntimeColumnTypes<'_, '_> {
 /// A reference to a lookup is itself a lookup, so `&dyn ColumnLookup` can be
 /// passed to the generic `eval`/`where_passes` helpers.
 impl<'a, T: ColumnLookup<'a> + ?Sized> ColumnLookup<'a> for &T {
-
     fn outer_aggregate(&self, call: *const Expr<'_>) -> Option<Datum<'a>> {
         (**self).outer_aggregate(call)
     }
@@ -2397,7 +2390,6 @@ pub(crate) fn empty_scope_column_error(qualifier: Option<&str>, name: &str) -> S
 }
 
 impl<'a> ColumnLookup<'a> for NoColumns {
-
     fn is_empty_scope(&self) -> bool {
         true
     }
@@ -4297,7 +4289,6 @@ impl<'a> StatementSubqueryScope<'_, 'a> {
 }
 
 impl<'a> ColumnLookup<'a> for StatementSubqueryScope<'_, 'a> {
-
     fn resolve_column_type_unsuggested(
         &self,
         qualifier: Option<&str>,
@@ -8543,12 +8534,7 @@ fn eval_full_inner<'a>(
             Some(fields) if row.whole_row_is_scalar(table) => {
                 Ok(fields.first().map(|f| f.value).unwrap_or(Datum::Null))
             }
-            Some(fields) => Ok(whole_row_value(
-                row,
-                hooks.catalog,
-                table,
-                fields,
-            )),
+            Some(fields) => Ok(whole_row_value(row, hooks.catalog, table, fields)),
             None => Ok(Datum::Null), // outer-join null row
         },
         Expr::Bool(b) => Ok(Datum::Bool(b)),
@@ -8577,12 +8563,7 @@ fn eval_full_inner<'a>(
                     Ok(Some(fields)) if row.whole_row_is_scalar(name) => {
                         Ok(fields.first().map(|f| f.value).unwrap_or(Datum::Null))
                     }
-                    Ok(Some(fields)) => Ok(whole_row_value(
-                        row,
-                        hooks.catalog,
-                        name,
-                        fields,
-                    )),
+                    Ok(Some(fields)) => Ok(whole_row_value(row, hooks.catalog, name, fields)),
                     Ok(None) => Ok(Datum::Null),
                     Err(_) => Err(crate::sql::error_position::column_reference(
                         e, qualifier, name,
@@ -8984,13 +8965,8 @@ fn eval_full_inner<'a>(
             // resolve and validate there.
             if ColType::from_sql_name(type_name).is_none() {
                 if let Some(cat) = hooks.catalog
-                    && let Some(value) = cat.cast_user_type(
-                        type_name,
-                        v,
-                        coercion,
-                        arena,
-                        hooks.sequences,
-                    )?
+                    && let Some(value) =
+                        cat.cast_user_type(type_name, v, coercion, arena, hooks.sequences)?
                 {
                     return Ok(value);
                 }
@@ -16388,7 +16364,6 @@ mod tests {
                 }
                 struct Columns;
                 impl<'a> ColumnLookup<'a> for Columns {
-
                     fn lookup(&self, _: Option<&str>, _: &str) -> Result<Datum<'a>, SqlError> {
                         panic!("collation inference must not evaluate an argument")
                     }
@@ -16447,7 +16422,6 @@ mod tests {
         }];
         struct Columns;
         impl<'a> ColumnLookup<'a> for Columns {
-
             fn lookup(&self, _: Option<&str>, _: &str) -> Result<Datum<'a>, SqlError> {
                 panic!("collation inference must not read row values")
             }
@@ -17057,7 +17031,6 @@ mod tests {
     fn whole_row_argument_types_do_not_read_values() {
         struct SchemaOnly;
         impl<'a> ColumnLookup<'a> for SchemaOnly {
-
             fn lookup(&self, _: Option<&str>, _: &str) -> Result<Datum<'a>, SqlError> {
                 panic!("type inference must not read a row");
             }
@@ -17117,7 +17090,6 @@ mod tests {
             }
         }
         impl<'a> ColumnLookup<'a> for Hidden {
-
             fn lookup(&self, _: Option<&str>, _: &str) -> Result<Datum<'a>, SqlError> {
                 Err(sql_err!(
                     sqlstate::UNDEFINED_TABLE,

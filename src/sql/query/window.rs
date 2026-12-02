@@ -3728,7 +3728,9 @@ pub(crate) fn external_window_into<'a>(
                             } else if index < width + n_order {
                                 keys[index - width]
                             } else {
-                                Datum::Int8(ranks[chain[chain.len() - 1 - (index - width - n_order)]])
+                                Datum::Int8(
+                                    ranks[chain[chain.len() - 1 - (index - width - n_order)]],
+                                )
                             })
                         },
                         &mut out_compare,
@@ -3800,9 +3802,8 @@ pub(crate) fn external_window_into<'a>(
                 below_limit.row();
                 stages.limit.row();
                 let mut output = [Datum::Null; MAX_PROJ];
-                for column in 0..width {
-                    output[column] =
-                        crate::sql::exec::decode_projected_col_record(row, column, arena)?;
+                for (column, value) in output.iter_mut().enumerate().take(width) {
+                    *value = crate::sql::exec::decode_projected_col_record(row, column, arena)?;
                 }
                 if !emit(&output[..width])? {
                     false
@@ -3889,9 +3890,7 @@ pub(crate) fn window_select<'a>(
                 None,
                 limit,
                 offset,
-                &mut |values| match super::emit_data_row(
-                    storage, txid, arena, responder, values,
-                ) {
+                &mut |values| match super::emit_data_row(storage, txid, arena, responder, values) {
                     Ok(Ok(())) => Ok(true),
                     Ok(Err(error)) => Err(error),
                     Err(_) => {

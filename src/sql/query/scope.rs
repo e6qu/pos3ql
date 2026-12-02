@@ -1039,7 +1039,6 @@ fn left_items<'s, 'd>(
 }
 
 impl<'a> ColumnLookup<'a> for DerivedTableOuter<'_, '_, '_, 'a> {
-
     fn suggest_columns(
         &self,
         suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,
@@ -1262,7 +1261,6 @@ pub(crate) struct OuterColumnTypes<'s, 'row>(pub(crate) &'s dyn ColumnLookup<'ro
 pub(crate) struct ResolverColumns<'s>(pub(crate) &'s dyn crate::sql::exec::ColTypeResolver);
 
 impl<'a> ColumnLookup<'a> for ResolverColumns<'_> {
-
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
         self.0.resolve(qualifier, name).map(|_| Datum::Null)
     }
@@ -1303,7 +1301,6 @@ impl<'a> ColumnLookup<'a> for ResolverColumns<'_> {
 }
 
 impl<'a> ColumnLookup<'a> for OuterColumnTypes<'_, '_> {
-
     fn suggest_columns(
         &self,
         suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,
@@ -1408,7 +1405,6 @@ impl<'a> ColumnLookup<'a> for OuterColumnTypes<'_, '_> {
 }
 
 impl<'a> ColumnLookup<'a> for ScopeTypes<'_, '_> {
-
     fn suggest_columns(
         &self,
         suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,

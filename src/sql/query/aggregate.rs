@@ -2302,10 +2302,7 @@ impl<'a> AggState<'a> {
                 } else {
                     0
                 };
-            let encoded = crate::sql::exec::encode_projected_pub(
-                &tuple[..width],
-                arena,
-            )?;
+            let encoded = crate::sql::exec::encode_projected_pub(&tuple[..width], arena)?;
             self.push_ordered(encoded, arena)?;
             self.count += 1;
             return Ok(());

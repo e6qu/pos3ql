@@ -1719,10 +1719,7 @@ impl<'a> Step<'_, '_, 'a> {
             let (values, offsets) = cx.outer_values(self.bound, lateral.relids)?;
             let outer_row = JoinRow {
                 scope: cx.scope,
-                values: JoinRowValues::Flat {
-                    values,
-                    offsets,
-                },
+                values: JoinRowValues::Flat { values, offsets },
                 rowids: &[],
                 visible: cx.scope.n,
             };

@@ -755,9 +755,7 @@ impl<'a> SortState<'a> {
                     *value =
                         crate::sql::exec::decode_projected_col_record(row, column + offset, work)?;
                 }
-                *target = Some(scan::BoundRow::Values {
-                    values,
-                });
+                *target = Some(scan::BoundRow::Values { values });
             }
             column += width;
         }

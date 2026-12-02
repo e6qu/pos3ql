@@ -3188,10 +3188,7 @@ impl RoutineInvocationState {
                             )
                         })?,
                 ),
-                arguments: PendingRoutineInvocation::capture_arguments(
-                    arguments,
-                    statement_arena,
-                )?,
+                arguments: PendingRoutineInvocation::capture_arguments(arguments, statement_arena)?,
                 argument_count: arguments.len(),
             })
         };
@@ -3264,10 +3261,7 @@ impl RoutineInvocationState {
             input_collation: super::ast::Collation::None,
             access: super::eval::RoutineCallAccess::Caller,
             target: PendingRoutineTarget::Intrinsic(oid),
-            arguments: PendingRoutineInvocation::capture_arguments(
-                arguments,
-                statement_arena,
-            )?,
+            arguments: PendingRoutineInvocation::capture_arguments(arguments, statement_arena)?,
             argument_count: arguments.len(),
         }));
         Err(sql_err!(
@@ -3338,10 +3332,7 @@ impl RoutineInvocationState {
                 access: super::eval::RoutineCallAccess::Caller,
                 target: PendingRoutineTarget::Trigger(firing.call),
                 constant_arguments: false,
-                arguments: PendingRoutineInvocation::capture_arguments(
-                    arguments,
-                    statement_arena,
-                )?,
+                arguments: PendingRoutineInvocation::capture_arguments(arguments, statement_arena)?,
                 argument_count: arguments.len(),
             }));
             Ok(())
@@ -3477,10 +3468,7 @@ impl RoutineInvocationState {
                         )
                     })?,
             ),
-            arguments: PendingRoutineInvocation::capture_arguments(
-                arguments,
-                statement_arena,
-            )?,
+            arguments: PendingRoutineInvocation::capture_arguments(arguments, statement_arena)?,
             argument_count: arguments.len(),
         }));
         Err(sql_err!(
@@ -4498,9 +4486,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
         slot: usize,
         declared: &mut crate::storage::RoutineDef,
         inputs: RoutineCallInputs<'_, 'a>,
-        evaluate: &mut dyn FnMut(
-            &'a Expr<'a>,
-        ) -> Result<Datum<'a>, SqlError>,
+        evaluate: &mut dyn FnMut(&'a Expr<'a>) -> Result<Datum<'a>, SqlError>,
         arena: &'a Arena,
     ) -> Result<Option<CompletedRoutineInputs<'a>>, SqlError> {
         use super::eval::CatalogAccess as _;
@@ -4956,32 +4942,31 @@ impl StorageCatalog<'_, '_, '_, '_> {
             } else if supplied {
                 continue;
             } else if let Some(expression) = default_expressions[input_index] {
-                completed[input_index] =
-                    match constant_defaults[input_index] {
-                        Some(value) => value,
-                        None => input_progress::value(
-                            input_progress::InputSite::Argument {
-                                routine: crate::storage::routine_oid(routine),
-                                parameter: input_index,
-                                written: None,
-                                source: input_type_oids[input_index],
-                                target: expected,
-                            },
-                            arena,
-                            || {
-                                coerce_input(
-                                    evaluate(expression)?,
-                                    input_type_oids[input_index],
-                                    argument,
-                                    expected,
-                                    default_collations[input_index].map_or(
-                                        super::ast::Collation::None,
-                                        super::eval::DerivedCollation::input_collation,
-                                    ),
-                                )
-                            },
-                        )?,
-                    };
+                completed[input_index] = match constant_defaults[input_index] {
+                    Some(value) => value,
+                    None => input_progress::value(
+                        input_progress::InputSite::Argument {
+                            routine: crate::storage::routine_oid(routine),
+                            parameter: input_index,
+                            written: None,
+                            source: input_type_oids[input_index],
+                            target: expected,
+                        },
+                        arena,
+                        || {
+                            coerce_input(
+                                evaluate(expression)?,
+                                input_type_oids[input_index],
+                                argument,
+                                expected,
+                                default_collations[input_index].map_or(
+                                    super::ast::Collation::None,
+                                    super::eval::DerivedCollation::input_collation,
+                                ),
+                            )
+                        },
+                    )?,
+                };
             } else {
                 return Err(sql_err!(
                     sqlstate::INTERNAL_ERROR,
@@ -5525,17 +5510,16 @@ impl StorageCatalog<'_, '_, '_, '_> {
             .invocations
             .filter(|invocations| invocations.resolves(routine))
         {
-            return invocations
-                .resolve(
-                    routine,
-                    arguments,
-                    self.statement_arena
-                        .expect("routine invocation state has statement arena"),
-                    arena,
-                    source_position,
-                    input_collation,
-                    access,
-                );
+            return invocations.resolve(
+                routine,
+                arguments,
+                self.statement_arena
+                    .expect("routine invocation state has statement arena"),
+                arena,
+                source_position,
+                input_collation,
+                access,
+            );
         }
         if let Some(result) = with_active_routine_invocations(|context| {
             context
@@ -5762,21 +5746,19 @@ impl StorageCatalog<'_, '_, '_, '_> {
                     sequences,
                     &mut |values| {
                         if result.is_none() {
-                            result = Some(
-                                result_shape.capture(
-                                    values,
-                                    || {
-                                        RoutineResultContract::stored(
-                                            self.storage,
-                                            self.txid,
-                                            routine,
-                                            arena,
-                                        )
-                                        .map(RoutineResultContract::name)
-                                    },
-                                    arena,
-                                )?,
-                            );
+                            result = Some(result_shape.capture(
+                                values,
+                                || {
+                                    RoutineResultContract::stored(
+                                        self.storage,
+                                        self.txid,
+                                        routine,
+                                        arena,
+                                    )
+                                    .map(RoutineResultContract::name)
+                                },
+                                arena,
+                            )?);
                         }
                         Ok(())
                     },
@@ -7305,8 +7287,7 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
             return Ok(Some(result));
         };
         let routine = self.storage.routine_for(slot, self.txid);
-        if arguments.len() != routine.argument_count
-            || argument_type_oids.len() != arguments.len()
+        if arguments.len() != routine.argument_count || argument_type_oids.len() != arguments.len()
         {
             return Err(sql_err!(
                 sqlstate::INTERNAL_ERROR,
@@ -15522,13 +15503,7 @@ pub(crate) fn select_query_resumable<'a>(
                         &mut projected,
                         None,
                     )?;
-                    match emit_data_row(
-                        storage,
-                        txid,
-                        arena,
-                        responder,
-                        &projected[..n],
-                    ) {
+                    match emit_data_row(storage, txid, arena, responder, &projected[..n]) {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => return Err(error),
                         Err(wire) => {
@@ -16522,12 +16497,10 @@ pub(crate) fn constant_select_resumable<'a>(
 }
 
 /// A consumer of result rows: each row's values.
-pub(crate) type RowSink<'s> =
-    dyn for<'row> FnMut(&[Datum<'row>]) -> Result<(), SqlError> + 's;
+pub(crate) type RowSink<'s> = dyn for<'row> FnMut(&[Datum<'row>]) -> Result<(), SqlError> + 's;
 
 /// [`RowSink`] that answers whether to keep reading rows.
-pub(crate) type RowEmitter<'s> =
-    dyn for<'row> FnMut(&[Datum<'row>]) -> Result<bool, SqlError> + 's;
+pub(crate) type RowEmitter<'s> = dyn for<'row> FnMut(&[Datum<'row>]) -> Result<bool, SqlError> + 's;
 
 /// Stop the producer immediately after the requested number of completed
 /// rows. The local flag identifies this consumer's private completion only.
@@ -17671,9 +17644,7 @@ fn project_row<'a>(
     // outer column in the select list resolves after this row's own.
     outer: Option<&dyn ColumnLookup<'a>>,
 ) -> Result<usize, SqlError> {
-    project_row_skipping(
-        items, None, scope, row, arena, params, hooks, out, outer,
-    )
+    project_row_skipping(items, None, scope, row, arena, params, hooks, out, outer)
 }
 
 /// [`project_row`], with `skip` marking items whose evaluation is deferred

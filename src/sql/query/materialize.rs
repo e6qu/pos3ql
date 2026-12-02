@@ -37,7 +37,6 @@ struct EncodedRawRow<'s, 'd, 'a> {
 }
 
 impl<'a> ColumnLookup<'a> for EncodedRawRow<'_, '_, 'a> {
-
     fn whole_row_field_metadata(
         &self,
         table: &str,
@@ -276,11 +275,7 @@ fn for_each_materialized_projection<'a>(
     postponed: Option<&[bool; MAX_PROJ]>,
     has_srf: bool,
     outer: Option<&dyn ColumnLookup<'a>>,
-    consume: &mut impl FnMut(
-        &JoinRow<'_, 'a, '_>,
-        &[Datum<'a>],
-        &[Datum<'a>],
-    ) -> Result<(), SqlError>,
+    consume: &mut impl FnMut(&JoinRow<'_, 'a, '_>, &[Datum<'a>], &[Datum<'a>]) -> Result<(), SqlError>,
 ) -> Result<(), SqlError> {
     if !where_correlated.is_empty()
         && !correlated_where_passes(
@@ -323,10 +318,7 @@ fn for_each_materialized_projection<'a>(
         } else {
             row_hooks
         };
-        let ProjectionBuffers {
-            projected,
-            keys,
-        } = &mut *buffers;
+        let ProjectionBuffers { projected, keys } = &mut *buffers;
         let width = project_row_skipping(
             statement.items,
             postponed,
@@ -481,7 +473,6 @@ fn encode_materialized_row<'a>(
 
 /// [`encode_materialized_row`] into the persistent tail, or the arena's
 /// front when the caller rewinds it after copying the row out.
-#[expect(clippy::too_many_arguments, reason = "materialized row layout")]
 fn encode_materialized_row_in<'a>(
     scope: &QueryScope<'a>,
     row: &JoinRow<'_, 'a, '_>,
@@ -930,9 +921,7 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
                         arena,
                     )?;
                 }
-                read[table] = Some(BoundRow::Values {
-                    values,
-                });
+                read[table] = Some(BoundRow::Values { values });
             }
             column_at += n_columns;
             bound[table] = read[table];
@@ -979,9 +968,7 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
                                 self.hooks.sequences,
                             )? {
                                 super::joined_from::LateralRowRecheck::Rerun(values) => {
-                                    bound[table] = Some(BoundRow::Values {
-                                        values,
-                                    });
+                                    bound[table] = Some(BoundRow::Values { values });
                                 }
                                 super::joined_from::LateralRowRecheck::Lost => {
                                     bound[table] = None;
@@ -1021,9 +1008,7 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
                             &chained,
                             self.hooks,
                         )?;
-                        bound[table] = first.map(|values| BoundRow::Values {
-                            values,
-                        });
+                        bound[table] = first.map(|values| BoundRow::Values { values });
                         // An inner or cross join to a source that yields no
                         // row drops the locked row; a left join null-extends.
                         if first.is_none()
@@ -1220,7 +1205,6 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
 /// and bare ungrouped references remain the same error.
 pub(crate) struct ScopeSchema<'s, 'd>(pub(crate) &'s QueryScope<'d>);
 impl<'a> ColumnLookup<'a> for ScopeSchema<'_, '_> {
-
     fn suggest_columns(
         &self,
         suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,
@@ -1374,7 +1358,6 @@ impl ScopePrefix<'_, '_> {
 }
 
 impl<'a> ColumnLookup<'a> for ScopePrefix<'_, '_> {
-
     fn column_type_mod(&self, qualifier: Option<&str>, name: &str) -> i32 {
         if self.whole() {
             return ColumnLookup::<'a>::column_type_mod(&ScopeSchema(self.scope), qualifier, name);
@@ -1576,14 +1559,14 @@ fn decode_formed_output<'a>(
     arena: &'a Arena,
     output: &mut [Datum<'a>; MAX_PROJ],
 ) -> Result<(), SqlError> {
-    for column in 0..width {
-        output[column] = crate::sql::exec::decode_projected_col_record(encoded, column, arena)?;
+    for (column, value) in output.iter_mut().enumerate().take(width) {
+        *value = crate::sql::exec::decode_projected_col_record(encoded, column, arena)?;
     }
     Ok(())
 }
 
-type ExternalRowEmitter<'a> = dyn for<'row> FnMut(&[Datum<'row>], &[Option<u64>]) -> Result<bool, SqlError>
-    + 'a;
+type ExternalRowEmitter<'a> =
+    dyn for<'row> FnMut(&[Datum<'row>], &[Option<u64>]) -> Result<bool, SqlError> + 'a;
 
 pub(super) struct MaterializationPlan<'a> {
     n_order: usize,
@@ -3574,10 +3557,8 @@ pub(crate) fn external_materialized_into<'a>(
                         .expect("spill-attached block store");
                 }
                 if let Some(hashed) = hashed.as_mut() {
-                    let encoded = crate::sql::exec::encode_projected_pub(
-                        &projected[..plan.width],
-                        arena,
-                    )?;
+                    let encoded =
+                        crate::sql::exec::encode_projected_pub(&projected[..plan.width], arena)?;
                     return hashed.offer(encoded);
                 }
                 if let Some(distinct_rows) = distinct_rows.as_mut() {
@@ -3860,12 +3841,7 @@ pub(crate) fn external_materialized_into<'a>(
                         } else {
                             (|| {
                                 let mut output = [Datum::Null; MAX_PROJ];
-                                decode_formed_output(
-                                    row,
-                                    plan.width,
-                                    arena,
-                                    &mut output,
-                                )?;
+                                decode_formed_output(row, plan.width, arena, &mut output)?;
                                 if logical_index >= offset && !lookahead {
                                     crate::sql::exec::encode_projected_into(
                                         &output[..plan.width],
@@ -3997,9 +3973,7 @@ fn external_materialized_select<'a>(
         None,
         limit,
         offset,
-        &mut |values, _rowids| match super::emit_data_row(
-            storage, txid, arena, responder, values,
-        ) {
+        &mut |values, _rowids| match super::emit_data_row(storage, txid, arena, responder, values) {
             Ok(Ok(())) => Ok(true),
             Ok(Err(error)) => Err(error),
             Err(_) => {
@@ -4170,9 +4144,7 @@ pub(crate) fn materialized_select<'a>(
         limit,
         offset,
         &stages,
-        &mut |values| match super::emit_data_row(
-            storage, txid, arena, responder, values,
-        ) {
+        &mut |values| match super::emit_data_row(storage, txid, arena, responder, values) {
             Ok(Ok(())) => Ok(true),
             Ok(Err(error)) => Err(error),
             Err(_) => {

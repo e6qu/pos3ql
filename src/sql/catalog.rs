@@ -23965,7 +23965,6 @@ fn index_operator_classes<'a>(
 struct TableColumnTypes<'a>(&'a TableDef);
 
 impl<'a> ColumnLookup<'a> for TableColumnTypes<'_> {
-
     fn lookup(&self, _qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
         Err(sql_err!(
             sqlstate::UNDEFINED_COLUMN,

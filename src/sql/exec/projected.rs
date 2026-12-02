@@ -1362,7 +1362,7 @@ impl<'a> ProjectedValue<'a> {
         Self::at(bytes, Self::column_tag_at(bytes, col))
     }
 
-    /// The tag position of column `col`, 
+    /// The tag position of column `col`,
     fn column_tag_at(bytes: &[u8], col: usize) -> usize {
         let mut at = 2usize;
         for _ in 0..col {

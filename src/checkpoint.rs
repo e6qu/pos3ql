@@ -23711,6 +23711,8 @@ mod stored_dependency_tests {
                 "pos3ql-manifest-v46",
                 "pos3ql-manifest-v47",
                 "pos3ql-manifest-v48",
+                "pos3ql-manifest-v49",
+                "pos3ql-manifest-v50",
                 "pos3ql-manifest-v51 trailing",
             ] {
                 let rejected = stack_format!(512, "{header}\n{body}");

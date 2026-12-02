@@ -502,13 +502,7 @@ fn external_list_subquery<'a>(
             }
             storage
                 .with_block_store(|blocks| {
-                    sorter.push_projected_by(
-                        storage,
-                        blocks,
-                        1,
-                        |_| Ok(value),
-                        &mut compare,
-                    )
+                    sorter.push_projected_by(storage, blocks, 1, |_| Ok(value), &mut compare)
                 })
                 .expect("external subquery run has a block store")
         },
@@ -664,13 +658,7 @@ fn streaming_scalar_subquery<'a>(
             let value = values[0];
             storage
                 .with_block_store(|blocks| {
-                    sorter.push_projected_by(
-                        storage,
-                        blocks,
-                        1,
-                        |_| Ok(value),
-                        &mut compare,
-                    )
+                    sorter.push_projected_by(storage, blocks, 1, |_| Ok(value), &mut compare)
                 })
                 .expect("external scalar-subquery run has a block store")
         },
@@ -736,13 +724,7 @@ fn streaming_array_subquery<'a>(
             count += 1;
             storage
                 .with_block_store(|blocks| {
-                    sorter.push_projected_by(
-                        storage,
-                        blocks,
-                        1,
-                        |_| Ok(values[0]),
-                        &mut compare,
-                    )
+                    sorter.push_projected_by(storage, blocks, 1, |_| Ok(values[0]), &mut compare)
                 })
                 .expect("external array-subquery run has a block store")
         },
@@ -1248,7 +1230,6 @@ struct SubqueryCollationLookup<'scope, 'definition, 'outer, 'row> {
 }
 
 impl<'a> ColumnLookup<'a> for SubqueryCollationLookup<'_, 'a, '_, 'a> {
-
     fn whole_row_field_metadata(
         &self,
         table: &str,

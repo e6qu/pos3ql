@@ -119,7 +119,7 @@ pub(crate) fn encode(values: &[Datum], out: &mut [u8]) {
                 text,
                 ..
             } => {
-                                let prefix = encode_physical_field_count(*physical_fields, rest);
+                let prefix = encode_physical_field_count(*physical_fields, rest);
                 rest[prefix..prefix + 4].copy_from_slice(&(text.len() as u32).to_le_bytes());
                 rest[prefix + 4..prefix + 4 + text.len()].copy_from_slice(text.as_bytes());
                 take = prefix + 4 + text.len();
@@ -432,7 +432,8 @@ pub(crate) fn encoded_value_len(bytes: &[u8], column: ColType) -> Result<usize, 
         | ColType::Bytea
         | ColType::PgNodeTree => {
             let length = bytes.get(..4).ok_or_else(corrupt)?;
-            let length = u32::from_le_bytes(length.try_into().expect("a four-byte length word")) as usize;
+            let length =
+                u32::from_le_bytes(length.try_into().expect("a four-byte length word")) as usize;
             Some(4 + length)
         }
         ColType::Regtype => {
@@ -454,7 +455,8 @@ pub(crate) fn encoded_value_len(bytes: &[u8], column: ColType) -> Result<usize, 
         }
         ColType::Array(_) | ColType::Bit { .. } => {
             let length = bytes.get(..4).ok_or_else(corrupt)?;
-            let payload = u32::from_le_bytes(length.try_into().expect("a four-byte length word")) as usize;
+            let payload =
+                u32::from_le_bytes(length.try_into().expect("a four-byte length word")) as usize;
             if payload == 0 {
                 return Err(corrupt());
             }
@@ -484,7 +486,8 @@ pub(crate) fn encoded_value_len(bytes: &[u8], column: ColType) -> Result<usize, 
         ColType::Composite(_) => {
             let (_, prefix) = decode_physical_field_count(bytes).ok_or_else(corrupt)?;
             let length = bytes.get(prefix..prefix + 4).ok_or_else(corrupt)?;
-            let length = u32::from_le_bytes(length.try_into().expect("a four-byte length word")) as usize;
+            let length =
+                u32::from_le_bytes(length.try_into().expect("a four-byte length word")) as usize;
             Some(prefix + 4 + length)
         }
     };
@@ -770,7 +773,8 @@ pub(crate) fn decode<'a>(
             | ColType::Bpchar
             | ColType::Name => {
                 let b = bytes.get(at..at + 4).ok_or_else(corrupt)?;
-                let len = u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
+                let len =
+                    u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
                 at += 4;
                 let raw = bytes.get(at..at + len).ok_or_else(corrupt)?;
                 at += len;
@@ -815,7 +819,8 @@ pub(crate) fn decode<'a>(
             }
             ColType::Array(element) => {
                 let b = bytes.get(at..at + 4).ok_or_else(corrupt)?;
-                let payload = u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
+                let payload =
+                    u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
                 at += 4;
                 // Skip the element-type code byte; the schema is authoritative.
                 let raw = bytes.get(at + 1..at + payload).ok_or_else(corrupt)?;
@@ -824,7 +829,8 @@ pub(crate) fn decode<'a>(
             }
             ColType::Json | ColType::Jsonb => {
                 let b = bytes.get(at..at + 4).ok_or_else(corrupt)?;
-                let len = u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
+                let len =
+                    u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
                 at += 4;
                 let raw = bytes.get(at..at + len).ok_or_else(corrupt)?;
                 at += len;
@@ -836,7 +842,8 @@ pub(crate) fn decode<'a>(
             }
             ColType::Xml => {
                 let b = bytes.get(at..at + 4).ok_or_else(corrupt)?;
-                let len = u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
+                let len =
+                    u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
                 at += 4;
                 let raw = bytes.get(at..at + len).ok_or_else(corrupt)?;
                 at += len;
@@ -844,7 +851,8 @@ pub(crate) fn decode<'a>(
             }
             ColType::Jsonpath => {
                 let b = bytes.get(at..at + 4).ok_or_else(corrupt)?;
-                let len = u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
+                let len =
+                    u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
                 at += 4;
                 let raw = bytes.get(at..at + len).ok_or_else(corrupt)?;
                 at += len;
@@ -852,7 +860,8 @@ pub(crate) fn decode<'a>(
             }
             ColType::TsVector | ColType::TsQuery => {
                 let b = bytes.get(at..at + 4).ok_or_else(corrupt)?;
-                let len = u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
+                let len =
+                    u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
                 at += 4;
                 let raw = bytes.get(at..at + len).ok_or_else(corrupt)?;
                 at += len;
@@ -865,7 +874,8 @@ pub(crate) fn decode<'a>(
             }
             ColType::Range(kind) => {
                 let b = bytes.get(at..at + 4).ok_or_else(corrupt)?;
-                let len = u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
+                let len =
+                    u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
                 at += 4;
                 let raw = bytes.get(at..at + len).ok_or_else(corrupt)?;
                 at += len;
@@ -874,7 +884,8 @@ pub(crate) fn decode<'a>(
             }
             ColType::Multirange(kind) => {
                 let b = bytes.get(at..at + 4).ok_or_else(corrupt)?;
-                let len = u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
+                let len =
+                    u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
                 at += 4;
                 let raw = bytes.get(at..at + len).ok_or_else(corrupt)?;
                 at += len;
@@ -883,7 +894,8 @@ pub(crate) fn decode<'a>(
             }
             ColType::Geometry(kind) => {
                 let b = bytes.get(at..at + 4).ok_or_else(corrupt)?;
-                let len = u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
+                let len =
+                    u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
                 at += 4;
                 let raw = bytes.get(at..at + len).ok_or_else(corrupt)?;
                 at += len;
@@ -895,7 +907,8 @@ pub(crate) fn decode<'a>(
             ColType::Record => return Err(corrupt()),
             ColType::Bit { varying } => {
                 let b = bytes.get(at..at + 4).ok_or_else(corrupt)?;
-                let payload = u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
+                let payload =
+                    u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
                 at += 4;
                 if payload == 0 {
                     return Err(corrupt());
@@ -954,7 +967,8 @@ pub(crate) fn decode<'a>(
             }
             ColType::Bytea => {
                 let b = bytes.get(at..at + 4).ok_or_else(corrupt)?;
-                let len = u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
+                let len =
+                    u32::from_le_bytes(b.try_into().expect("a four-byte length word")) as usize;
                 at += 4;
                 let raw = bytes.get(at..at + len).ok_or_else(corrupt)?;
                 at += len;
@@ -1018,7 +1032,13 @@ pub(crate) fn decode<'a>(
                     decode_physical_field_count(bytes.get(at..).ok_or_else(corrupt)?)
                         .ok_or_else(corrupt)?;
                 at += consumed;
-                let len = u32::from_le_bytes(bytes.get(at..at + 4).ok_or_else(corrupt)?.try_into().expect("a four-byte length word")) as usize;
+                let len = u32::from_le_bytes(
+                    bytes
+                        .get(at..at + 4)
+                        .ok_or_else(corrupt)?
+                        .try_into()
+                        .expect("a four-byte length word"),
+                ) as usize;
                 at += 4;
                 let raw = bytes.get(at..at + len).ok_or_else(corrupt)?;
                 at += len;

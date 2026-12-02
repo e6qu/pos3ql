@@ -44,13 +44,9 @@ fn numeric_scope_owners_outlive_layout_and_syntax_without_borrowing_their_memory
     crate::mem::guard::forbid_alloc(|| {
         let mut outer = frames.take().unwrap();
         let mut inner = frames.take().unwrap();
-        outer.values[0] = Datum::Text(
-            source.alloc_str("outer remains selected").unwrap(),
-        );
+        outer.values[0] = Datum::Text(source.alloc_str("outer remains selected").unwrap());
         inner.values[0] = Datum::Int4(7);
-        inner.values[1] = Datum::Text(
-            source.alloc_str("inner remains selected").unwrap(),
-        );
+        inner.values[1] = Datum::Text(source.alloc_str("inner remains selected").unwrap());
         drop(frames);
         let moved = outer;
         assert_eq!(moved.values[0], Datum::Text("outer remains selected"));
@@ -97,8 +93,7 @@ fn numeric_control_admission_preserves_live_owners_and_releases_partial_reservat
         let mut outer = frames.take().unwrap();
         let inner = frames.take().unwrap();
         outer.locals[0] = locals[0];
-        outer.values[0] =
-            Datum::Text(arena.alloc_str("live outer value").unwrap());
+        outer.values[0] = Datum::Text(arena.alloc_str("live outer value").unwrap());
         drop(frames);
         assert!(pool.lease::<u8>(8192).is_err());
         drop(inner);

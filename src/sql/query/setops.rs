@@ -195,13 +195,7 @@ pub fn set_query<'a>(
                 Err(error) => return sql_fail(error),
             };
         }
-        match super::emit_data_row(
-            storage,
-            txid,
-            arena,
-            responder,
-            &out[..n_cols],
-        ) {
+        match super::emit_data_row(storage, txid, arena, responder, &out[..n_cols]) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return sql_fail(error),
             Err(wire) => return Err(wire),
@@ -341,8 +335,8 @@ fn decode_set_row<'a>(
     arena: &'a Arena,
     values: &mut [Datum<'a>; MAX_PROJ],
 ) -> Result<(), SqlError> {
-    for column in 0..width {
-        values[column] = exec::decode_projected_col_record(row, column, arena)?;
+    for (column, value) in values.iter_mut().enumerate().take(width) {
+        *value = exec::decode_projected_col_record(row, column, arena)?;
     }
     Ok(())
 }

@@ -1123,7 +1123,6 @@ struct ViewCheckContext<'storage, 'arena, 'params, 'sequence> {
 }
 
 impl<'v> ColumnLookup<'v> for RowCtx<'_, 'v, '_> {
-
     fn column_type_mod(&self, qualifier: Option<&str>, name: &str) -> i32 {
         describe::AliasedDefCols {
             definition: self.def,
@@ -1353,7 +1352,6 @@ impl<'v> ReturningLookup<'_, 'v> {
 }
 
 impl<'v> ColumnLookup<'v> for ReturningLookup<'_, 'v> {
-
     fn whole_row_field_metadata(
         &self,
         table: &str,
@@ -1531,7 +1529,6 @@ impl<'v> JoinedReturningLookup<'_, '_, 'v> {
 }
 
 impl<'v> ColumnLookup<'v> for JoinedReturningLookup<'_, '_, 'v> {
-
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'v>, SqlError> {
         // The target's `tableoid` is the changed row's table, which the
         // joined row's flattened values do not carry.
@@ -8953,7 +8950,6 @@ impl<'o, 's, 'e, 'x, 'v, 'd> ColumnLookup<'v> for ExcludedCtx<'o, 's, 'e, 'x, 'v
 where
     's: 'v,
 {
-
     fn column_type_oid(&self, qualifier: Option<&str>, name: &str) -> Option<i32> {
         self.outer?.column_type_oid(qualifier, name)
     }
@@ -24226,8 +24222,6 @@ impl<'d, 's, 'stored, 'value> ColumnLookup<'value> for TriggerTransition<'d, 's,
 where
     'stored: 'value,
 {
-
-
     fn whole_row_field_metadata(
         &self,
         table: &str,
@@ -24560,7 +24554,6 @@ impl<'v> TriggerDmlScope<'_, '_, 'v, '_> {
 }
 
 impl<'v> ColumnLookup<'v> for TriggerDmlScope<'_, '_, 'v, '_> {
-
     fn whole_row_type(&self, table: &str) -> Option<ColType> {
         self.whole_row_owner(table).whole_row_type(table)
     }
@@ -24690,7 +24683,6 @@ where
     'rv: 'value,
     'v: 'value,
 {
-
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'value>, SqlError> {
         if dml_column_uses_outer(self.row, self.outer, qualifier, name)? {
             self.outer.lookup(qualifier, name)
@@ -25460,13 +25452,8 @@ fn run_atomic_sql_procedure_call<'a>(
             types[index] =
                 crate::sql::eval::expression_type_identity(argument, &NoColumns, &hooks)?
                     .routine_argument_oid();
-            values[index] = crate::sql::eval::eval_full(
-                argument,
-                arena,
-                context.params,
-                &NoColumns,
-                &hooks,
-            )?;
+            values[index] =
+                crate::sql::eval::eval_full(argument, arena, context.params, &NoColumns, &hooks)?;
         }
     }
     let values = arena
@@ -25660,12 +25647,8 @@ impl<'a> ProcedureOutputs<'a> {
             .parameters()
             .iter()
             .filter(|parameter| parameter.mode.is_output());
-        for (index, ((slot, value), parameter)) in self
-            .values
-            .iter_mut()
-            .zip(values)
-            .zip(outputs)
-            .enumerate()
+        for (index, ((slot, value), parameter)) in
+            self.values.iter_mut().zip(values).zip(outputs).enumerate()
         {
             self.names[index] = parameter.name;
             self.type_oids[index] = storage
@@ -32661,8 +32644,6 @@ impl<'t, 'stored, 'value> ColumnLookup<'value> for TriggerLocalScope<'t, 'stored
 where
     'stored: 'value,
 {
-
-
     fn procedural_variable(
         &self,
         qualifier: Option<&str>,
@@ -32932,15 +32913,14 @@ where
                 (ctype, _) => ctype,
             })
             .or_else(|| {
-                self.record_index(qualifier, name).and_then(|index| {
-                    match self.values[index] {
+                self.record_index(qualifier, name)
+                    .and_then(|index| match self.values[index] {
                         Datum::Record(fields) | Datum::Composite { fields, .. } => fields
                             .iter()
                             .find(|field| field.name == name)
                             .and_then(|field| ColType::from_oid(field.type_oid)),
                         _ => None,
-                    }
-                })
+                    })
             })
             .or_else(|| self.transition.col_type(qualifier, name))
     }
@@ -33085,8 +33065,7 @@ where
                 query_arena,
                 Some(&live),
             )?;
-            let encoded =
-                encode_projected_persistent_pub(values, result_arena)?;
+            let encoded = encode_projected_persistent_pub(values, result_arena)?;
             rows.push(encoded)
                 .map_err(|_| super::query::arena_full_pub())?;
             Ok(())
@@ -33152,8 +33131,6 @@ impl<'stored, 'value> ColumnLookup<'value> for TriggerDmlSnapshot<'stored>
 where
     'stored: 'value,
 {
-
-
     fn column_type_oid(&self, qualifier: Option<&str>, name: &str) -> Option<i32> {
         if matches!(qualifier, Some("old" | "new")) || self.named(qualifier, name).is_some() {
             return None;
@@ -39419,8 +39396,7 @@ fn assign_trigger_record_field<'a>(
             .map(|fields| &*fields)
             .map_err(|_| super::query::arena_full_pub())
     };
-    let current: &[RecordField<'a>] = match (values[record], local.record_shape, local.ctype)
-    {
+    let current: &[RecordField<'a>] = match (values[record], local.record_shape, local.ctype) {
         (Datum::Record(fields) | Datum::Composite { fields, .. }, _, _) => fields,
         (Datum::Null, Some(PlpgsqlRecordShape::Table { slot, .. }), _) => {
             let definition = storage.table_def(usize::from(slot), txid);
@@ -39765,8 +39741,7 @@ where
                 values.first().copied().unwrap_or(Datum::Null),
                 result_arena,
             )?;
-            rows.push(value)
-                .map_err(|_| super::query::arena_full_pub())
+            rows.push(value).map_err(|_| super::query::arena_full_pub())
         },
     )?;
     Ok(TriggerForRows {
@@ -43130,13 +43105,7 @@ fn execute_trigger_step_in<'a>(
                                 .map_err(|_| super::query::arena_full_pub())?,
                         ),
                     };
-                    assign_trigger_local(
-                        context,
-                        locals,
-                        local_values,
-                        assignment.target,
-                        value,
-                    )?;
+                    assign_trigger_local(context, locals, local_values, assignment.target, value)?;
                 }
 
                 Ok(None)
@@ -43175,13 +43144,7 @@ fn execute_trigger_step_in<'a>(
                         Some(field) => exception.text(field, context.arena)?.unwrap_or(""),
                         None => "",
                     });
-                    assign_trigger_local(
-                        context,
-                        locals,
-                        local_values,
-                        assignment.target,
-                        value,
-                    )?;
+                    assign_trigger_local(context, locals, local_values, assignment.target, value)?;
                 }
 
                 Ok(None)
@@ -44940,15 +44903,12 @@ impl CursorOutputSlot {
         records: &mut TriggerRows<'_, 'a>,
     ) -> Result<Datum<'a>, SqlError> {
         match self {
-            Self::Local(index) => local_values
-                .get(index)
-                .copied()
-                .ok_or_else(|| {
-                    sql_err!(
-                        sqlstate::INTERNAL_ERROR,
-                        "cursor output local is unavailable"
-                    )
-                }),
+            Self::Local(index) => local_values.get(index).copied().ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "cursor output local is unavailable"
+                )
+            }),
             Self::Assigned(name) => Ok(Datum::Bool(records.record_mut(name).row().is_some())),
             Self::Field(name, column) => Ok(records
                 .record_mut(name)
@@ -46704,18 +46664,10 @@ fn execute_statement_trigger<'a>(
                 target,
                 event,
             });
-    engine_triggers::fire(
-        context,
-        movable,
-        None,
-        &mut None,
-        |context, _| {
-            execute_statement_trigger_here(
-                context, trigger, target, definition, event, before, rows,
-            )
+    engine_triggers::fire(context, movable, None, &mut None, |context, _| {
+        execute_statement_trigger_here(context, trigger, target, definition, event, before, rows)
             .map(|()| true)
-        },
-    )
+    })
     .map(|_| ())
 }
 
@@ -60241,7 +60193,6 @@ impl RuleConditionColumns<'_> {
 }
 
 impl<'value> ColumnLookup<'value> for RuleConditionColumns<'_> {
-
     fn suggest_columns(
         &self,
         suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,
@@ -63136,14 +63087,7 @@ pub fn create_table_as(
                     Err(e) => return sql_fail(e),
                 }
             }
-            if let Err(e) = store_row(
-                storage,
-                txn,
-                write_target,
-                None,
-                &values[..n_cols],
-                arena,
-            ) {
+            if let Err(e) = store_row(storage, txn, write_target, None, &values[..n_cols], arena) {
                 return sql_fail(e);
             }
             count += 1;
@@ -63430,14 +63374,7 @@ pub fn refresh_materialized_view(
                 Err(e) => return sql_fail(e),
             }
         }
-        if let Err(e) = store_row(
-            storage,
-            txn,
-            write_target,
-            None,
-            &values[..n_cols],
-            arena,
-        ) {
+        if let Err(e) = store_row(storage, txn, write_target, None, &values[..n_cols], arena) {
             return sql_fail(e);
         }
     }
@@ -75879,7 +75816,10 @@ fn pack_stored_rows(
         storage.with_row_bytes(table_index, rowid, home, |bytes| {
             let mut values = [Datum::Null; MAX_COLUMNS];
             rowenc::decode(bytes, schema, &mut values)?;
-            packing.add(crate::storage::heap_layout::tuple_length(&values[..schema.len()], schema));
+            packing.add(crate::storage::heap_layout::tuple_length(
+                &values[..schema.len()],
+                schema,
+            ));
             rows += 1;
             Ok(())
         })?;
@@ -84192,21 +84132,11 @@ fn copy_out_rows(
     let sel = super::query::expand_ctes_exec(sel, storage, txid, arena, params, &[])?;
     let fmt = &fmt;
     let mut count = 0u64;
-    super::query::select_into_rows(
-        storage,
-        txid,
-        sel,
-        arena,
-        params,
-        None,
-        seq,
-        &mut |vals| {
-            emit_copy_row(storage, txid, fmt, arena, responder, &vals[..n])
-                .map_err(&mut wire)??;
-            count += 1;
-            Ok(())
-        },
-    )?;
+    super::query::select_into_rows(storage, txid, sel, arena, params, None, seq, &mut |vals| {
+        emit_copy_row(storage, txid, fmt, arena, responder, &vals[..n]).map_err(&mut wire)??;
+        count += 1;
+        Ok(())
+    })?;
     finish_copy_out(fmt, responder).map_err(&mut wire)?;
     Ok(count)
 }
@@ -84323,7 +84253,7 @@ pub(crate) fn binary_field_plan<'a>(
             text,
         } => {
             let decoded =
-                decode_stored_composite_text(*text, *slot, *physical_fields, storage, txid, arena)?;
+                decode_stored_composite_text(text, *slot, *physical_fields, storage, txid, arena)?;
             binary_field_plan(&decoded, storage, txid, arena)
         }
         Datum::Record(fields) | Datum::Composite { fields, .. } => {
@@ -84970,7 +84900,6 @@ struct ProceduralMergeScope<'s, 'o, R> {
 }
 
 impl<'o: 'v, 'v, R: ColumnLookup<'v>> ColumnLookup<'v> for ProceduralMergeScope<'_, 'o, R> {
-
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'v>, SqlError> {
         match self.variable(qualifier, name) {
             Some(outer) => outer.lookup(qualifier, name),
@@ -85110,7 +85039,6 @@ struct MergeLookup<'d, 'v> {
 }
 
 impl<'v> ColumnLookup<'v> for MergeLookup<'_, 'v> {
-
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'v>, SqlError> {
         match self.table_oid(qualifier, name) {
             Some(MergeTableOid::Target(oid)) => return Ok(oid),
@@ -86957,10 +86885,7 @@ fn merge_target<'a>(
                     seq_session,
                     arena,
                     params,
-                    &ProceduralMergeScope {
-                        row: &scope,
-                        outer,
-                    },
+                    &ProceduralMergeScope { row: &scope, outer },
                     None,
                 ) {
                     Ok(Datum::Bool(true)) => {
@@ -88258,7 +88183,7 @@ fn merge_target<'a>(
                                             row: &lookup,
                                             outer,
                                         };
-                                        let value = match eval_merge_expression(
+                                        match eval_merge_expression(
                                             expression,
                                             storage,
                                             txn.txid,
@@ -88281,8 +88206,7 @@ fn merge_target<'a>(
                                         ) {
                                             Ok(value) => value,
                                             Err(error) => return sql_fail(error),
-                                        };
-                                        value
+                                        }
                                     };
                                     new_values[ci] = value;
                                 }
@@ -93487,7 +93411,7 @@ where
                                         params,
                                     )
                                 },
-                                |row| Ok(row),
+                                Ok,
                             )
                             .and_then(|row| {
                                 coerce_insert_projection(
@@ -94051,10 +93975,7 @@ where
                         params,
                         &value_scope,
                         &hooks,
-                    )
-                    .and_then(|value| {
-                        Ok(value)
-                    }) {
+                    ) {
                         Ok(v) => values[targets[i]] = v,
                         Err(e) => return sql_fail(e),
                     }
@@ -94547,13 +94468,7 @@ fn emit_projected<Definition0: crate::storage::DefinitionBacking>(
             return Ok(Err(e));
         }
     } else {
-        match crate::sql::query::emit_data_row(
-            storage,
-            txid,
-            arena,
-            responder,
-            &projected[..n],
-        ) {
+        match crate::sql::query::emit_data_row(storage, txid, arena, responder, &projected[..n]) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Ok(Err(error)),
             Err(wire) => return Err(wire),
@@ -94750,13 +94665,7 @@ fn emit_merge_returning<'a, Definition0: crate::storage::DefinitionBacking>(
             Err(error) => Ok(Err(error)),
         }
     } else {
-        match crate::sql::query::emit_data_row(
-            storage,
-            txid,
-            arena,
-            responder,
-            &projected[..n],
-        ) {
+        match crate::sql::query::emit_data_row(storage, txid, arena, responder, &projected[..n]) {
             Ok(Ok(())) => Ok(Ok(())),
             Ok(Err(error)) => Ok(Err(error)),
             Err(wire) => Err(wire),
@@ -96565,7 +96474,6 @@ pub(crate) fn update<'a>(
                             }
                             None => &context,
                         };
-                        // A variable's stored datum keeps its form.
                         let value = eval_prepared_assignment(
                             assignment_casts,
                             expression,
@@ -106672,13 +106580,7 @@ fn alter_table_relation(
                     catalog: Some(&catalog),
                     scratch: arena,
                 };
-                match encode_row_as(
-                    new_def.columns(),
-                    new_def.has_toast,
-                    &sizing,
-                    values,
-                    arena,
-                ) {
+                match encode_row_as(new_def.columns(), new_def.has_toast, &sizing, values, arena) {
                     Ok(bytes) => bytes,
                     Err(error) => return sql_fail(error),
                 }

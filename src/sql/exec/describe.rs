@@ -4505,7 +4505,6 @@ impl ColTypeResolver for NoCols {
 struct NoColumnLookup;
 
 impl<'a> ColumnLookup<'a> for NoColumnLookup {
-
     fn is_empty_scope(&self) -> bool {
         true
     }
@@ -4571,7 +4570,6 @@ impl ColTypeResolver for DefCols<'_> {
 }
 
 impl<'a> ColumnLookup<'a> for DefCols<'_> {
-
     fn whole_row_field_metadata(
         &self,
         table: &str,
@@ -4708,7 +4706,6 @@ impl ColTypeResolver for AliasedDefCols<'_, '_> {
 }
 
 impl<'a> ColumnLookup<'a> for AliasedDefCols<'_, '_> {
-
     fn whole_row_field_metadata(
         &self,
         table: &str,

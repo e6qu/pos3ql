@@ -75,11 +75,7 @@ impl<'a> Step<'_, '_, 'a> {
         if record.remaining == 0 {
             return Ok(false);
         }
-        let ScanRecord {
-            node,
-            param,
-            outer,
-        } = &mut record.scan;
+        let ScanRecord { node, param, outer } = &mut record.scan;
         cx.fill_parameter_row(self.bound, *param, outer);
         let outer_row = JoinRow {
             scope: cx.scope,

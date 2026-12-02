@@ -7,8 +7,7 @@
 use super::*;
 
 /// Maps a resumed procedure's saved inputs to its parameters' variables.
-type SeedParameters<'s, 'a> =
-    dyn Fn(&'a [Datum<'a>]) -> Result<&'a [Datum<'a>], SqlError> + 's;
+type SeedParameters<'s, 'a> = dyn Fn(&'a [Datum<'a>]) -> Result<&'a [Datum<'a>], SqlError> + 's;
 use crate::mem::lease_pool::MutableSlice;
 use call_environment::SavedCallEnvironment;
 

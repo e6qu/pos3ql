@@ -20,8 +20,7 @@ use crate::sql::eval::{
 use crate::sql::types::{ColType, Datum};
 use crate::sql_err;
 use crate::storage::{
-    ColumnSet, MAX_COLUMNS, MAX_INDEX_COLS, PolicyCommandKind, Storage, TableDef,
-    rowenc,
+    ColumnSet, MAX_COLUMNS, MAX_INDEX_COLS, PolicyCommandKind, Storage, TableDef, rowenc,
 };
 use crate::util::StackStr;
 
@@ -671,7 +670,6 @@ pub(crate) fn row_security_passes<'a>(
 }
 
 impl<'a> ColumnLookup<'a> for NoColumns {
-
     fn is_empty_scope(&self) -> bool {
         true
     }
@@ -849,7 +847,6 @@ mod tests {
         use crate::sql::types::Datum;
         struct Unknown;
         impl<'a> ColumnLookup<'a> for Unknown {
-
             fn lookup(&self, _: Option<&str>, _: &str) -> Result<Datum<'a>, SqlError> {
                 panic!("scope classification must not read values");
             }
@@ -894,7 +891,6 @@ mod tests {
         use crate::sql::types::{ColType, Datum};
         struct Scope(bool);
         impl<'a> ColumnLookup<'a> for Scope {
-
             fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
                 if self.col_type(qualifier, name).is_some() {
                     Ok(Datum::Int4(7))
@@ -915,7 +911,6 @@ mod tests {
         }
         struct Hidden;
         impl<'a> ColumnLookup<'a> for Hidden {
-
             fn lookup(&self, _: Option<&str>, _: &str) -> Result<Datum<'a>, SqlError> {
                 panic!("column typing must not read values");
             }
@@ -1222,10 +1217,10 @@ impl<'a> IndexedCandidates<'a> {
 pub(crate) enum BoundRow<'a> {
     Encoded(&'a [u8]),
     /// Decoded columns.
-    Values { values: &'a [Datum<'a>] },
+    Values {
+        values: &'a [Datum<'a>],
+    },
 }
-
-/// A partition tree's row: its values and its stored bytes.
 
 /// Fixed physical-column demand for every base table in one source scan.
 ///
@@ -5313,7 +5308,6 @@ impl<'v> ColumnLookup<'v> for JoinRow<'_, 'v, '_> {
         }
     }
 
-
     fn recursive_state(&self, qualifier: &str, index: usize) -> Result<Datum<'v>, SqlError> {
         let table = self.scope.source(qualifier)?.table;
         let visible = self.scope.defs.n_columns(table).expect("resolved");
@@ -5704,7 +5698,6 @@ impl<'a> ColumnLookup<'a> for Chained<'_, 'a> {
         self.lookup_unsuggested(q, name)
             .map_err(|error| self.suggested(q, name, error))
     }
-
 
     fn lookup_unsuggested(&self, q: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
         let saved = crate::sql::error_position::save_pending();
@@ -9839,9 +9832,7 @@ fn scan_source_mode<'a>(
                                 ) => {
                                     insert(
                                         Some(spilled.rowid),
-                                        BoundRow::Values {
-                                            values,
-                                        },
+                                        BoundRow::Values { values },
                                         values,
                                     )?;
                                 }
@@ -9954,9 +9945,7 @@ fn scan_source_mode<'a>(
                         let row = match spilled.representation {
                             crate::storage::SpilledRowRepresentation::Values(
                                 &crate::storage::SpilledValues { values, .. },
-                            ) => BoundRow::Values {
-                                values,
-                            },
+                            ) => BoundRow::Values { values },
                             crate::storage::SpilledRowRepresentation::Encoded(bytes) => {
                                 BoundRow::Encoded(bytes)
                             }
@@ -10238,9 +10227,7 @@ fn scan_source_mode<'a>(
                     let probe = match spilled.representation {
                         crate::storage::SpilledRowRepresentation::Values(
                             &crate::storage::SpilledValues { values, .. },
-                        ) => BoundRow::Values {
-                            values,
-                        },
+                        ) => BoundRow::Values { values },
                         crate::storage::SpilledRowRepresentation::Encoded(bytes) => {
                             let mut decoded = [Datum::Null; MAX_COLUMNS];
                             rowenc::decode(bytes, probe_schema, &mut decoded)?;
@@ -10911,9 +10898,7 @@ fn scan_source_mode<'a>(
                                             ) => BoundRow::Encoded(bytes),
                                             crate::storage::SpilledRowRepresentation::Values(
                                                 &crate::storage::SpilledValues { values, .. },
-                                            ) => BoundRow::Values {
-                                                values,
-                                            },
+                                            ) => BoundRow::Values { values },
                                         },
                                         Some(spilled.rowid)
                                     )
@@ -11448,11 +11433,7 @@ fn scan_source_mode<'a>(
                                         &mut values[..logical.n_columns],
                                         arena,
                                     )?;
-                                    visit_candidate!(
-                                        this,
-                                        BoundRow::Values { values },
-                                        Some(rowid)
-                                    )
+                                    visit_candidate!(this, BoundRow::Values { values }, Some(rowid))
                                 })?
                             }};
                         }
@@ -11808,9 +11789,7 @@ fn scan_source_mode<'a>(
                             // which `index_form_tuple` forms anew.
                             visit_candidate!(
                                 this,
-                                BoundRow::Values {
-                                    values,
-                                },
+                                BoundRow::Values { values },
                                 Some(candidate.rowid)
                             )
                         })?;
@@ -12759,9 +12738,7 @@ fn scan_source_mode<'a>(
                                         ) => BoundRow::Encoded(bytes),
                                         crate::storage::SpilledRowRepresentation::Values(
                                             &crate::storage::SpilledValues { values, .. },
-                                        ) => BoundRow::Values {
-                                            values,
-                                        },
+                                        ) => BoundRow::Values { values },
                                     },
                                     Some(spilled.rowid),
                                     f,
@@ -12840,8 +12817,7 @@ fn scan_source_mode<'a>(
 }
 
 /// A member row's visitor: its identity and values.
-type MemberRowVisitor<'v, 'a> =
-    dyn FnMut(Option<u64>, &[Datum<'a>]) -> Result<bool, SqlError> + 'v;
+type MemberRowVisitor<'v, 'a> = dyn FnMut(Option<u64>, &[Datum<'a>]) -> Result<bool, SqlError> + 'v;
 
 /// Visits each row of `leaf`, a member of an expanded FROM item, with its
 /// identity (none for a foreign member's, which come from its server as a

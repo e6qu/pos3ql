@@ -215,7 +215,7 @@ pub(crate) fn key_hash(
             text,
         } => {
             let decoded = crate::sql::exec::decode_stored_composite_text(
-                *text,
+                text,
                 *slot,
                 *physical_fields,
                 storage,
@@ -1169,10 +1169,7 @@ fn run_modeled_sorted<'a>(
         let (values, rowids, _) = rows[at as usize];
         if !visit(&JoinRow {
             scope,
-            values: JoinRowValues::Flat {
-                values,
-                offsets,
-            },
+            values: JoinRowValues::Flat { values, offsets },
             rowids,
             visible: scope.n,
         })? {

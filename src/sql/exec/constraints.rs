@@ -405,7 +405,6 @@ struct ValueLookup<'v> {
 }
 
 impl<'v> ColumnLookup<'v> for ValueLookup<'v> {
-
     fn col_type(&self, qualifier: Option<&str>, name: &str) -> Option<crate::sql::types::ColType> {
         (qualifier.is_none() && name.eq_ignore_ascii_case("value")).then_some(self.ctype)
     }
@@ -552,10 +551,6 @@ fn coerce_selected_domain_value<'a>(
 }
 
 /// Enforces a domain's base domains' rules, outermost first, then its own.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "domain checks preserve explicit sequence context"
-)]
 fn validate_domain_chain(
     storage: &Storage,
     domain: &crate::storage::DomainDef,
@@ -577,17 +572,11 @@ fn validate_domain_chain(
                     parent_name.name.as_str()
                 )
             })?;
-        validate_domain_chain(
-            storage, &parent, value, txid, arena, params, sequences,
-        )?;
+        validate_domain_chain(storage, &parent, value, txid, arena, params, sequences)?;
     }
     validate_domain_value(storage, txid, domain, value, arena, params, sequences)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "domain checks preserve explicit sequence context"
-)]
 fn validate_domain_value(
     storage: &Storage,
     txid: u32,

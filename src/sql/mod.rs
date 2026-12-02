@@ -3660,14 +3660,8 @@ impl TriggerCursorRead<'_, '_> {
         };
         let mut capture = Responder::for_cursor(description, sink);
         capture.set_render(self.render);
-        query::emit_data_row(
-            storage,
-            txid,
-            arena,
-            &mut capture,
-            projected.as_slice(),
-        )
-        .map_err(|_| cursor_result_too_large())??;
+        query::emit_data_row(storage, txid, arena, &mut capture, projected.as_slice())
+            .map_err(|_| cursor_result_too_large())??;
         Ok(true)
     }
 

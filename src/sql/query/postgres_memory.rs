@@ -263,12 +263,9 @@ pub(crate) fn varlena_payload(sizing: Option<&Sizing<'_>>, value: &Datum<'_>) ->
         Datum::Int2Vector { raw, .. } => values::vector_payload(raw.len() / 2, 2),
         Datum::OidVector { raw, .. } => values::vector_payload(raw.len() / 4, 4),
         Datum::Record(fields) | Datum::Composite { fields, .. } => {
-            composite_length(
-                fields
-                    .iter()
-                    .map(|field| (!field.value.is_null())
-                        .then(|| stored(sizing, Some(field.type_oid), &field.value))),
-            ) - 4
+            composite_length(fields.iter().map(|field| {
+                (!field.value.is_null()).then(|| stored(sizing, Some(field.type_oid), &field.value))
+            })) - 4
         }
         _ => return None,
     })
@@ -295,7 +292,7 @@ pub(crate) fn stored(sizing: Option<&Sizing<'_>>, hint: Option<i32>, value: &Dat
 }
 
 /// [`stored`] where the model covers PostgreSQL's layout and size of
-/// `value`, else `None`. Only the TOAST form model, which must not guess
+/// `value`, else `None`. Only the row-size check, which must not guess
 /// PostgreSQL's choices, needs the distinction.
 pub(crate) fn postgres_stored(
     sizing: Option<&Sizing<'_>>,

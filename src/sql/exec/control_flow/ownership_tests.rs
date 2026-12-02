@@ -513,10 +513,7 @@ fn numeric_positions_restore_parent_values_and_release_all_scope_references() {
         let mut status =
             TriggerExecutionStatus::new(&arena, &code, &locals, 0, &pool, &pool).unwrap();
         drop(status.control_frames.take().unwrap());
-        let mut values = [
-            Datum::Text("outside"),
-            Datum::Int4(0),
-        ];
+        let mut values = [Datum::Text("outside"), Datum::Int4(0)];
         for success in [false, true] {
             // Calls share the reusable numeric workspace, while each call has
             // its own control stack and completion position.
@@ -633,10 +630,7 @@ fn active_numeric_positions_and_values_rebind_after_syntax_storage_is_replaced()
             TriggerExecutionStatus::new(&workspace, &code, &locals, 0, &pool, &pool).unwrap();
         let mut retained = status.control_frames.take().unwrap();
 
-        let mut values = [
-            Datum::Text("outside counter"),
-            Datum::Text("before"),
-        ];
+        let mut values = [Datum::Text("outside counter"), Datum::Text("before")];
         {
             let mut frames = retained.execution(&workspace, &code).unwrap();
             frames.start(program.body);
@@ -659,9 +653,7 @@ fn active_numeric_positions_and_values_rebind_after_syntax_storage_is_replaced()
             };
             frames.enter(entry);
             let (_, current, _) = frames.scope(&locals, &mut values);
-            current[1] = Datum::Text(
-                workspace.alloc_str("changed once before waiting").unwrap(),
-            );
+            current[1] = Datum::Text(workspace.alloc_str("changed once before waiting").unwrap());
             let TriggerStatement::While(program) = program.block.statements[0] else {
                 panic!("while loop")
             };
@@ -1418,10 +1410,7 @@ fn lexical_variable_values_types_and_domains_select_one_binding() {
         ];
         let selected = plpgsql_variable(
             &declarations,
-            &[
-                Datum::Int4(7),
-                Datum::Text("body local"),
-            ],
+            &[Datum::Int4(7), Datum::Text("body local")],
             invocation,
             Some(false),
             "value",
@@ -1619,8 +1608,7 @@ fn suspended_execution_preserves_scopes_and_failed_restore_after_workspace_destr
         let mut execution =
             ExecutionFrame::new(&workspace, &code, &locals, 1, &controls, &rows).unwrap();
         execution.status.set_output_locals(&[0], locals.len());
-        execution.values[0] =
-            Datum::Text(workspace.alloc_str("outside counter").unwrap());
+        execution.values[0] = Datum::Text(workspace.alloc_str("outside counter").unwrap());
         let large = workspace.alloc_slice_with(4096, |_| b'z').unwrap();
         execution.values[1] = Datum::Text(core::str::from_utf8(large).unwrap());
         execution.status.found = Some(true);
@@ -1926,8 +1914,7 @@ fn declaration_capture_is_failure_preserving_and_repeated_pauses_share_metadata(
         }];
         let mut execution =
             ExecutionFrame::new(&workspace, &code, &declarations, 0, &controls, &rows).unwrap();
-        execution.values[0] =
-            Datum::Text(workspace.alloc_str("live value").unwrap());
+        execution.values[0] = Datum::Text(workspace.alloc_str("live value").unwrap());
         execution.initialization = execution_frame::Initialization::Coerce(0);
         let free = controls.lease::<u8>(4096).err().unwrap().free_bytes;
         let held = controls.lease::<u8>(free).unwrap();

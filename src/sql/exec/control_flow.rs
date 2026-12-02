@@ -461,9 +461,7 @@ impl ExecutionProgress<'_> {
                     TriggerReturnValue::Old => TriggerReturnValue::Old,
                     TriggerReturnValue::Null => TriggerReturnValue::Null,
                     TriggerReturnValue::Void => TriggerReturnValue::Void,
-                    TriggerReturnValue::Value(_) => {
-                        TriggerReturnValue::Value(Datum::Null)
-                    }
+                    TriggerReturnValue::Value(_) => TriggerReturnValue::Value(Datum::Null),
                 }),
             }),
             Self::Error(error) => ExecutionProgress::Error(error),
@@ -1108,14 +1106,7 @@ pub(super) fn start_row_loop<'syntax, 'a>(
             .transpose()?;
         drop(rows);
         if let Some(empty) = empty {
-            assign_loop_row(
-                context,
-                locals,
-                values,
-                program,
-                empty,
-                None,
-            )?;
+            assign_loop_row(context, locals, values, program, empty, None)?;
         }
         status.set_found(false);
         return Ok(Step::complete());
@@ -1653,16 +1644,14 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                                     invocation,
                                     transition: &transition,
                                 };
-                                let value =
-                                    initialize_phase(status, context, |context, continuation| {
-                                        eval_procedural_expression(
-                                            context,
-                                            initial,
-                                            &scope,
-                                            continuation,
-                                        )
-                                    })?;
-                                value
+                                initialize_phase(status, context, |context, continuation| {
+                                    eval_procedural_expression(
+                                        context,
+                                        initial,
+                                        &scope,
+                                        continuation,
+                                    )
+                                })?
                             }
                             None => Datum::Null,
                         };

@@ -27,7 +27,6 @@ pub(super) struct MetadataOnly<'s, 'v> {
 }
 
 impl<'a> ColumnLookup<'a> for MetadataOnly<'_, '_> {
-
     fn column_type_mod(&self, qualifier: Option<&str>, name: &str) -> i32 {
         self.columns
             .column_meta(qualifier, name)
@@ -1978,7 +1977,6 @@ impl RemoteCtid<'_> {
 }
 
 impl<'a> ColumnLookup<'a> for RemoteCtid<'_> {
-
     fn lookup(
         &self,
         qualifier: Option<&str>,

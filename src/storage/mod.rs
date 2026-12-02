@@ -717,7 +717,7 @@ pub(crate) enum SpilledRowRepresentation<'a> {
 }
 
 /// A PAX row's decoded columns and the table encoding of those leading
-/// columns, which records each value's stored form.
+/// columns.
 #[derive(Clone, Copy)]
 pub(crate) struct SpilledValues<'a> {
     pub(crate) values: &'a [Datum<'a>],
@@ -39268,10 +39268,7 @@ impl Storage {
                     SpilledRowRepresentation::Values(&crate::storage::SpilledValues {
                         values,
                         encoded,
-                    }) => (
-                        encoded.len(),
-                        heap_layout::tuple_length(values, schema),
-                    ),
+                    }) => (encoded.len(), heap_layout::tuple_length(values, schema)),
                 };
                 packing.add(tuple);
                 rows = rows.saturating_add(1);
@@ -39616,7 +39613,10 @@ impl Storage {
         for (position, &row) in sample_rows.iter().enumerate() {
             let mut values = [Datum::Null; MAX_COLUMNS];
             rowenc::decode(row, &schema[..n_columns], &mut values)?;
-            let page = packing.add(heap_layout::tuple_length(&values[..n_columns], &schema[..n_columns]));
+            let page = packing.add(heap_layout::tuple_length(
+                &values[..n_columns],
+                &schema[..n_columns],
+            ));
             if position as u64 == first_new_row && first_new_page.is_none() {
                 first_new_page = Some(page);
             }

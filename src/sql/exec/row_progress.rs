@@ -344,16 +344,15 @@ impl RowProgress {
             return Ok(());
         }
         let mark = arena.mark();
-        let saved = projected::encode_projected_pub(values, arena)
-            .and_then(|row| {
-                transition_rows::SavedTransitionRows::capture(
-                    TransitionRows {
-                        old: core::slice::from_ref(&row),
-                        new: &[],
-                    },
-                    pool,
-                )
-            });
+        let saved = projected::encode_projected_pub(values, arena).and_then(|row| {
+            transition_rows::SavedTransitionRows::capture(
+                TransitionRows {
+                    old: core::slice::from_ref(&row),
+                    new: &[],
+                },
+                pool,
+            )
+        });
         // SAFETY: the encoded row was copied into the saved owner.
         unsafe { arena.rewind_to(mark) };
         self.source_row = Some((index, saved?));

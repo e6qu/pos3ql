@@ -19,7 +19,6 @@ struct MetadataColumns<'a> {
 }
 
 impl<'a> crate::sql::eval::ColumnLookup<'a> for MetadataColumns<'_> {
-
     fn whole_row_field_metadata(
         &self,
         table: &str,

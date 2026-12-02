@@ -171,7 +171,6 @@ impl<'l, 'a> LevelColumns<'l, 'a> {
 }
 
 impl<'v> crate::sql::eval::ColumnLookup<'v> for LevelColumns<'_, '_> {
-
     fn lookup(
         &self,
         _qualifier: Option<&str>,

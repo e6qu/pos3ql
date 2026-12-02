@@ -1392,9 +1392,7 @@ impl<'a> JoinState<'a> {
                 ),
             };
             pending.decode_table(scope, level.table, values)?;
-            bound[level.table] = Some(scan::BoundRow::Values {
-                values,
-            });
+            bound[level.table] = Some(scan::BoundRow::Values { values });
             rowids[level.table] = rowid;
         }
         each(&scan::JoinRow {

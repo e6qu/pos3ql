@@ -603,3 +603,76 @@ fn plpgsql_create_table_as_takes_using_values() {
         assert_eq!(error(&mut session, &mut engine, sql), expected, "{sql}");
     }
 }
+
+#[test]
+fn explain_analyze_create_table_as_execute_runs_rewritten_writes() {
+    let (mut session, mut engine) = setup("explain-rules");
+    session.success_script(
+        &mut engine,
+        "CREATE TABLE logt (a int);
+CREATE TABLE other (a int, b text);
+CREATE RULE also AS ON INSERT TO src DO ALSO INSERT INTO logt VALUES (NEW.a);
+PREPARE ins7(int) AS INSERT INTO src VALUES ($1, 'ins') RETURNING a;
+CREATE VIEW v AS SELECT a, b FROM other;
+CREATE RULE inst AS ON INSERT TO v DO INSTEAD \
+INSERT INTO other VALUES (NEW.a, NEW.b || '!') RETURNING other.a, other.b;
+PREPARE vins(int) AS INSERT INTO v VALUES ($1, 'v') RETURNING a, b;
+CREATE RULE nothing AS ON UPDATE TO src DO INSTEAD NOTHING;
+PREPARE upd AS UPDATE src SET b = 'x' RETURNING a;",
+        true,
+    );
+    // The query returning the rows counts them; the rule's query runs too.
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            &format!("{ANALYZE}CREATE TABLE r1 AS EXECUTE ins7(7)")
+        ),
+        [
+            "Insert on src (actual rows=1.00 loops=1)",
+            "  ->  Result (actual rows=1.00 loops=1)",
+            "",
+            "Insert on logt (actual rows=0.00 loops=1)",
+            "  ->  Result (actual rows=1.00 loops=1)"
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            "SELECT (SELECT a FROM r1), (SELECT a FROM logt)"
+        ),
+        ["7|7"]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            &format!("{ANALYZE}INSERT INTO src VALUES (9, 'n') RETURNING a")
+        )[0],
+        "Insert on src (actual rows=1.00 loops=1)"
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            &format!("{ANALYZE}CREATE TABLE r2 AS EXECUTE vins(8)")
+        ),
+        [
+            "Insert on other (actual rows=1.00 loops=1)",
+            "  ->  Result (actual rows=1.00 loops=1)"
+        ]
+    );
+    assert_eq!(
+        rows(&mut session, &mut engine, "SELECT * FROM r2"),
+        ["8|v!"]
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            &mut engine,
+            &format!("{ANALYZE}CREATE TABLE r3 AS EXECUTE upd")
+        ),
+        "0A000: cannot perform UPDATE RETURNING on relation \"src\""
+    );
+}

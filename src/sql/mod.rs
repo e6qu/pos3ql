@@ -25440,7 +25440,16 @@ impl Engine {
                                 ..
                             }
                         ),
-                        rows: explained_root_rows(planned_statement, output.rows),
+                        // A write filling a table returns its rows there:
+                        // `CREATE TABLE AS` completes with their count.
+                        rows: explained_root_rows(
+                            planned_statement,
+                            if table_as_write {
+                                responder.take_affected_rows().unwrap_or(0)
+                            } else {
+                                output.rows
+                            },
+                        ),
                         elapsed_micros,
                         serialized_bytes: output.serialized_bytes,
                         serialization_micros: output.serialization_micros,
@@ -37724,27 +37733,6 @@ impl<'a> exec::TableAsWrites<'a> for EngineTableAsWrites<'_, 'a> {
             Stmt::With { ctes, statement } => (*ctes, *statement),
             write => (&[][..], write),
         };
-        // One query runs; PostgreSQL would run each query rules rewrite the
-        // write into, each filling the table.
-        let mut rewritten = 0usize;
-        rule_rewrite::walk_rewritten(
-            storage,
-            txn.txid,
-            self.guc.session_replication_role(),
-            main,
-            self.arena,
-            &mut |_| {
-                rewritten += 1;
-                Ok(())
-            },
-        )?;
-        if rewritten != 1 {
-            return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "EXPLAIN ANALYZE of CREATE TABLE AS EXECUTE of a write that rules rewrite into {} statements is not supported",
-                rewritten
-            ));
-        }
         let reader = query::CteReader::Statement(main);
         let written = query::without_routine_invocations(|| {
             self.engine.bind_dml_ctes(

@@ -1657,10 +1657,14 @@ DATA` as `SELECT 0`. The table's existence is checked first (`IF NOT EXISTS`
 skips with a notice, even for a missing prepared statement), then the
 statement, its arguments, and that it is a `SELECT`, `VALUES` or set query
 (`42809`, "prepared statement is not a SELECT"). `EXPLAIN` prints the
-prepared statement's plan. Two forms are rejected with `0A000` where
-PostgreSQL accepts them: `EXPLAIN ANALYZE` of one whose prepared statement is
-an `INSERT`, `UPDATE`, `DELETE` or `MERGE`, and the form inside a PL/pgSQL
-dynamic `EXECUTE`.
+prepared statement's plan. `EXPLAIN ANALYZE` of one whose prepared statement
+is an `INSERT`, `UPDATE`, `DELETE` or `MERGE` runs the write, as PostgreSQL
+does: with `RETURNING`, its rows fill the new table (`PREPARE upd AS UPDATE t
+SET b = b || '!' RETURNING a, b`, then `EXPLAIN ANALYZE CREATE TABLE changed
+AS EXECUTE upd`); without it, the write runs and no table is created. A
+PL/pgSQL dynamic `EXECUTE 'CREATE TABLE r AS EXECUTE q(1)'` works too, and
+`GET DIAGNOSTICS n = ROW_COUNT` after it, or after any `CREATE TABLE AS`, is
+the number of rows stored.
 
 Index names describe SQL behavior, not PostgreSQL's page layout; native index
 callbacks are not available. MVCC visibility and SQL rechecks decide every

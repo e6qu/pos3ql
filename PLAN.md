@@ -301,8 +301,24 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   of checks (relation, then statement, arguments, then "prepared statement is
   not a SELECT"), `IF NOT EXISTS`, column name lists, `WITH NO DATA`
   (`SELECT 0`) and plan-cache counts; `EXPLAIN [ANALYZE]` prints the prepared
-  statement's plan. `EXPLAIN ANALYZE` of one whose prepared statement is not
-  a `SELECT` is rejected, and PL/pgSQL dynamic commands reject the form.
+  statement's plan. `EXPLAIN ANALYZE` of one whose prepared statement is an
+  `INSERT`, `UPDATE`, `DELETE` or `MERGE` runs the write (and the queries its
+  rules add) and fills the table from its `RETURNING` rows; without
+  `RETURNING` the write runs and no table is created, and `WITH NO DATA` runs
+  nothing. PL/pgSQL dynamic `EXECUTE` runs the form; its `USING` values are
+  not the parameters of the prepared statement's arguments.
+- [x] `CREATE TABLE AS` and `CREATE TABLE ... AS EXECUTE` of a query with
+  data-modifying `WITH` queries run them, read or not; a materialized view
+  with one fails with PostgreSQL's `0A000`.
+- [x] A `$n` in a query analysed without parameters raises PostgreSQL's
+  `42P02` "there is no parameter $n" at the `$`: `CREATE VIEW`, and `CREATE
+  TABLE AS` or `CREATE MATERIALIZED VIEW` given no values. A materialized view
+  given `USING` values fails with "materialized views may not be defined
+  using bound parameters"; any other PL/pgSQL dynamic utility command takes
+  `USING` values (`CREATE TABLE AS` reads them).
+- [x] PL/pgSQL `ROW_COUNT` after `CREATE TABLE AS` or `CREATE MATERIALIZED
+  VIEW`, static or dynamic, is the rows it stored (0 for `WITH NO DATA` and
+  `REFRESH MATERIALIZED VIEW`).
 - [x] `CREATE TABLE AS` with fewer column names than the query renames the
   first columns; too many raise PostgreSQL's "too many column names were
   specified".
@@ -325,10 +341,18 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   subplan `EXPLAIN` prints (a rebound copy of a subquery counts as the
   original). Subqueries in a `SELECT`'s join conditions are numbered before
   its `WHERE`'s, as `preprocess_qual_conditions` numbers them.
-- [ ] `EXPLAIN ANALYZE` of an `UPDATE` or `DELETE ... FROM` whose condition
-  holds a subquery prints the join's nodes without counts: that statement
-  runs the per-target-row scan of the `FROM` items, not the join `EXPLAIN`
-  prints.
+- [x] An `UPDATE ... FROM` or `DELETE ... USING` whose condition reads one
+  relation and uncorrelated subqueries runs the planned join `EXPLAIN`
+  prints, its scan filtered by that condition, and `EXPLAIN ANALYZE` counts
+  every node; a correlated subquery still runs the per-target-row scan, whose
+  join `EXPLAIN ANALYZE` prints without counts.
+- [x] `EXPLAIN ANALYZE` of a write rules rewrite into several queries counts
+  its `RETURNING` rows at the query returning them (the original for a `DO
+  ALSO` rule, the rule's action for `DO INSTEAD`), not as zero.
+- [x] A join's scan tests the error-safe conjuncts of its relation that read
+  InitPlans or hashed SubPlans, from `WHERE` and from an inner join's `ON`,
+  where `EXPLAIN` prints them, so `EXPLAIN ANALYZE` counts the rows they
+  remove at that scan as PostgreSQL does.
 - [x] Hash aggregates over more than seven grouping columns, with transition
   states outside the memory model (`json_agg`, `range_agg`, ordered-set,
   `array_agg` of arrays, `min`/`max` of arrays, records and bit strings), or

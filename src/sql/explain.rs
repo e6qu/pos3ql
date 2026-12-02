@@ -17538,7 +17538,9 @@ impl From<crate::mem::arena::ArenaFull> for RewriteFailure {
 /// One query of a statement a rewrite rule changes: a planned statement,
 /// or a `NOTIFY` action, which has no plan.
 pub(super) enum RewrittenQuery<'a> {
-    Planned(Plan<'a>),
+    /// A planned query, and whether it returns the statement's `RETURNING`
+    /// rows (at most one query does).
+    Planned(Plan<'a>, bool),
     Notify,
 }
 
@@ -17576,7 +17578,9 @@ pub(super) fn rewritten_queries<'a>(
             {
                 node.key = Some(NodeKey::new(block.child(Segment::Source), Role::Scan(0)));
             }
-            *query = RewrittenQuery::Planned(plan);
+            let returns = crate::sql::explained_root_rows(statement, 1) == 1
+                && !matches!(statement, Stmt::Select(_) | Stmt::SetQuery(_));
+            *query = RewrittenQuery::Planned(plan, returns);
         }
     }
     Ok(Some(queries))
@@ -17592,13 +17596,13 @@ pub(super) fn analyze_rewritten<'a, R>(
     execute: impl FnOnce() -> R,
 ) -> Result<R, SqlError> {
     let planned = |query: &RewrittenQuery<'a>| match query {
-        RewrittenQuery::Planned(plan) => plan.count,
+        RewrittenQuery::Planned(plan, _) => plan.count,
         RewrittenQuery::Notify => 0,
     };
     let total: usize = queries.iter().map(planned).sum();
     let slot_at = |mut index: usize| {
         for query in queries.iter() {
-            if let RewrittenQuery::Planned(plan) = query {
+            if let RewrittenQuery::Planned(plan, _) = query {
                 if index < plan.count {
                     let node = &plan.nodes[index];
                     return Slot::new(node.key)
@@ -17616,7 +17620,7 @@ pub(super) fn analyze_rewritten<'a, R>(
     let result = query::instrument::analyze_queries(slots, timing, buffers, execute);
     let mut start = 0;
     for query in queries.iter_mut() {
-        if let RewrittenQuery::Planned(plan) = query {
+        if let RewrittenQuery::Planned(plan, _) = query {
             let counters = arena
                 .alloc_slice_with(plan.count, |index| slots[start + index].counters())
                 .map_err(|_| query::arena_full_pub())?;
@@ -17699,13 +17703,16 @@ pub(super) fn visit_rewritten_rows<E>(
     mut emit: impl FnMut(&str) -> Result<(), E>,
 ) -> Result<Result<(), SqlError>, E> {
     let last = queries.len().saturating_sub(1);
+    // The query returning the statement's `RETURNING` rows returns them all.
     let query_actual = |index: usize| {
+        let returns = matches!(queries[index], RewrittenQuery::Planned(_, true));
         actual.map(|actual| {
+            let rows = if returns { actual.rows } else { 0 };
             if index == last {
-                ExplainActual { rows: 0, ..actual }
+                ExplainActual { rows, ..actual }
             } else {
                 ExplainActual {
-                    rows: 0,
+                    rows,
                     elapsed_micros: 0,
                     serialized_bytes: 0,
                     serialization_micros: 0,
@@ -17723,7 +17730,7 @@ pub(super) fn visit_rewritten_rows<E>(
             }
             match query {
                 RewrittenQuery::Notify => emit("NOTIFY")?,
-                RewrittenQuery::Planned(plan) => {
+                RewrittenQuery::Planned(plan, _) => {
                     visit_text_rows(plan, options, query_actual(index), settings, &mut emit)?;
                 }
             }
@@ -17734,7 +17741,7 @@ pub(super) fn visit_rewritten_rows<E>(
     for (index, query) in queries.iter().enumerate() {
         match query {
             RewrittenQuery::Notify => document.dummy_group("Notify"),
-            RewrittenQuery::Planned(plan) => {
+            RewrittenQuery::Planned(plan, _) => {
                 structured_query(&mut document, plan, options, query_actual(index), settings);
             }
         }

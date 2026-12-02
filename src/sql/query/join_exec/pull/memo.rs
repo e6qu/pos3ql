@@ -471,8 +471,8 @@ impl<'a> Step<'_, '_, 'a> {
             hash ^=
                 super::super::key_hash(value, cx.storage, cx.txid, cx.arena)?.ok_or_else(|| {
                     crate::sql_err!(
-                        crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                        "a Memoize key of this type is not supported"
+                        crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                        "the join search keyed a Memoize by a type the executor cannot hash"
                     )
                 })?;
         }

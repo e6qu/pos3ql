@@ -841,8 +841,8 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             // type's hash support function does.
             let one = key_hash(&value, self.storage, self.txid, self.arena)?.ok_or_else(|| {
                 crate::sql_err!(
-                    crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                    "a hash join over keys of this type is not supported"
+                    crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                    "the join search hashed a key type the executor cannot hash"
                 )
             })?;
             hash = if at == 0 {
@@ -1732,8 +1732,8 @@ impl<'r, 'a> JoinContext<'r, 'a> {
                 }
                 hash ^= key_hash(value, self.storage, self.txid, self.arena)?.ok_or_else(|| {
                     crate::sql_err!(
-                        crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                        "a hashed unique-ified relation over keys of this type is not supported"
+                        crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                        "the join search unique-ified by a key type the executor cannot hash"
                     )
                 })?;
             }

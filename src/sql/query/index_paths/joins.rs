@@ -579,6 +579,9 @@ pub(crate) trait JoinStatistics {
     /// `estimate_hash_bucket_stats` of `member` over `buckets`: its most
     /// common value's frequency and its bucket size fraction.
     fn bucket(&self, member: Member, buckets: f64) -> Result<(f64, f64), SqlError>;
+    /// Whether the executor hashes `member`'s values: a hash join, hashed
+    /// unique-ification or `Memoize` keys only by such members.
+    fn hashes(&self, member: Member) -> bool;
     /// `mergejoinscansel` of `left = right` merged in the given direction:
     /// `(leftstart, leftend, rightstart, rightend)`.
     /// `None` when PostgreSQL's estimate is outside the model.
@@ -2273,7 +2276,9 @@ impl<'p, 'a, 's> Search<'p, 'a, 's> {
                 input.disabled + u32::from(!settings.sort),
             )
         });
-        let hashed = (info.semi_can_hash && (input.width + 64.0) * rows <= settings.hash_mem_bytes)
+        let hashed = (info.semi_can_hash
+            && keys.iter().all(|&key| self.statistics.hashes(key))
+            && (input.width + 64.0) * rows <= settings.hash_mem_bytes)
             .then(|| {
                 let (startup, total, _) = super::aggregate::cost_agg(
                     super::aggregate::AggStrategy::Hashed,
@@ -2781,10 +2786,10 @@ impl<'p, 'a, 's> Search<'p, 'a, 's> {
                             1.0 - right_nulls
                         }
                     }
-                    _ => {
-                        self.outside = Some("an OR condition of a semi or anti join");
-                        1.0
-                    }
+                    // pos3ql's own estimate of a condition PostgreSQL
+                    // estimates arm by arm (an `OR`): every outer row may
+                    // find its match.
+                    _ => 1.0,
                 }
             }
             // Other clauses come with their estimate.
@@ -4356,6 +4361,9 @@ impl<'p, 'a, 's> Search<'p, 'a, 's> {
             } else {
                 return Ok(None);
             };
+            if !self.statistics.hashes(key) {
+                return Ok(None);
+            }
             if !keys[..key_count].contains(&key) {
                 if key_count == MAX_KEYS {
                     return Ok(None);
@@ -4368,6 +4376,9 @@ impl<'p, 'a, 's> Search<'p, 'a, 's> {
         // `paraminfo_get_equal_hashops` keys lateral references in binary
         // mode: it cannot tell how the subquery reads them.
         for &key in lateral_vars {
+            if !self.statistics.hashes(key) {
+                return Ok(None);
+            }
             binary = true;
             if !keys[..key_count].contains(&key) {
                 if key_count == MAX_KEYS {
@@ -5194,7 +5205,11 @@ impl<'p, 'a, 's> Search<'p, 'a, 's> {
             if inputs.jointype.is_outer() && self.clause(id).is_pushed_down(joined) {
                 continue;
             }
-            if self.outer_is_left(id, inputs.outer, inputs.inner).is_some() {
+            if self.outer_is_left(id, inputs.outer, inputs.inner).is_some()
+                && self.sides(id).is_some_and(|(left, right, ..)| {
+                    self.statistics.hashes(left) && self.statistics.hashes(right)
+                })
+            {
                 let _ = hash.push(id);
             }
         }
@@ -5893,6 +5908,9 @@ mod tests {
     struct Uniform;
 
     impl JoinStatistics for Uniform {
+        fn hashes(&self, _: Member) -> bool {
+            true
+        }
         fn equality(&self, _: Member, _: Member) -> Result<f64, SqlError> {
             Ok(1.0 / 1000.0)
         }
@@ -6045,6 +6063,9 @@ mod tests {
     struct TenKeys;
 
     impl JoinStatistics for TenKeys {
+        fn hashes(&self, _: Member) -> bool {
+            true
+        }
         fn equality(&self, left: Member, right: Member) -> Result<f64, SqlError> {
             Uniform.equality(left, right)
         }

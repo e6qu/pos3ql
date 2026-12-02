@@ -2479,6 +2479,16 @@ impl Conn {
             match msg_type {
                 wire::FMSG_QUERY => self.handle_query(engine, total),
                 wire::FMSG_TERMINATE => Step::Close,
+                wire::FMSG_SYNC
+                    if self.txn.is_implicit()
+                        && crate::sql::step_gate::in_shared_step()
+                        && !self.txn.changed_nothing() =>
+                {
+                    // A transaction with changes commits in an exclusive step;
+                    // the Sync waits, unread, for one.
+                    self.park(crate::sql::StatementWait::ExclusiveStep, 0);
+                    Step::Parked
+                }
                 wire::FMSG_SYNC => {
                     let lock_timeout_expired = self.lock_timeout_expired();
                     let result = if self.txn.is_implicit() {

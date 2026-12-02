@@ -1,22 +1,25 @@
 //! Whether the running statement step shares the engine with other steps.
 //!
 //! The SQL workers admit steps through one gate. A shared step runs beside
-//! other shared steps and may only read: before its first effect, and
-//! before any output leaves for its client, it stops with an internal wait
-//! and the reactor reruns it as an exclusive step, which runs alone. Code outside a worker step (the reactor, startup, tests)
-//! runs alone too, so it counts as exclusive.
+//! other shared steps; an exclusive step runs alone. Code outside a worker
+//! step (the reactor, startup, tests) runs alone too, so it counts as
+//! exclusive.
 //!
-//! The rerun is the ordinary retry of a statement that waits before its
-//! effects, so a shared step must stop at the first point that would make
-//! that retry unsound. [`require_exclusive`] is that stop. Effects and
-//! atomic read scopes also assert [`in_shared_step`] is false, so a missed
-//! stop fails loudly instead of racing.
+//! A shared read may only read: before its first effect, and before any
+//! output leaves for its client, it stops with an internal wait and reruns
+//! as an exclusive step. A writing statement ([`WriterStatement`]) may
+//! write rows, take row locks and key claims and reserve sequence values,
+//! all owned by its own transaction; at what only an exclusive step may do
+//! it parks as after a lock wait and resumes there exclusively.
+//! [`require_exclusive`] is that stop, and effects assert their owner
+//! ([`assert_effect_owner`]), so a missed stop fails loudly instead of
+//! racing.
 //!
-//! Commits are the exception: a transaction whose every step was shared
-//! changed nothing, so it commits or rolls back in a shared step under the
-//! engine's commit lock ([`CommitLock`]), which serializes commits and
-//! rollbacks with each other but not with reads. Journal records and
-//! commits assert they run exclusively or under that lock.
+//! A transaction whose every step was shared and changed nothing commits
+//! or rolls back in a shared step under the engine's commit lock
+//! ([`CommitLock`]), which serializes commits and rollbacks with each other
+//! but not with other steps. Journal commits assert they run exclusively or
+//! under that lock.
 
 use core::cell::Cell;
 
@@ -26,6 +29,8 @@ thread_local! {
     static SHARED: Cell<bool> = const { Cell::new(false) };
     /// How many [`CommitLock`] guards the calling thread holds.
     static COMMIT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    /// The calling thread runs a [`WriterStatement`].
+    static WRITER: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Marks the calling thread's step shared until the guard drops.
@@ -53,22 +58,67 @@ pub(crate) fn in_shared_step() -> bool {
 }
 
 /// Stops a shared step that is about to do what only an exclusive step may.
-/// The error is an internal wait; the statement reruns exclusively.
+/// A read reruns exclusively (an internal I/O wait); a writing statement,
+/// whose row changes and sequence values belong to its own transaction,
+/// parks there and resumes exclusively (an internal lock wait), as it
+/// would after waiting for a row lock.
 pub(crate) fn require_exclusive() -> Result<(), SqlError> {
-    if in_shared_step() {
+    if !in_shared_step() {
+        Ok(())
+    } else if in_writer_statement() {
+        Err(SqlError::exclusive_step_lock_wait())
+    } else {
+        Err(SqlError::exclusive_step_wait())
+    }
+}
+
+/// Stops a shared read before what only a writing statement or an
+/// exclusive step may do: take row locks or write rows.
+pub(crate) fn require_writer() -> Result<(), SqlError> {
+    if in_shared_step() && !in_writer_statement() {
         Err(SqlError::exclusive_step_wait())
     } else {
         Ok(())
     }
 }
 
-/// Asserts the calling thread may change shared engine state.
+/// Asserts the calling thread may make a statement effect: it runs
+/// exclusively, or runs a writing statement whose effects belong to its own
+/// transaction (rows it claims, locks it holds, sequence values it took).
 #[track_caller]
-pub(crate) fn assert_exclusive(what: &str) {
+pub(crate) fn assert_effect_owner(what: &str) {
     assert!(
-        !in_shared_step(),
-        "{what} reached a shared step; it must stop for an exclusive step first"
+        !in_shared_step() || in_writer_statement(),
+        "{what} reached a shared read; it must stop for an exclusive step first"
     );
+}
+
+/// Marks a writing statement (`INSERT`, `UPDATE`, `DELETE`, `MERGE`, a
+/// data-modifying `WITH`, a locking `SELECT`) in a shared step until
+/// dropped. Nested statements keep the outermost mark.
+pub(crate) struct WriterStatement {
+    outer: bool,
+}
+
+impl WriterStatement {
+    pub(crate) fn enter() -> Self {
+        let outer = WRITER.with(|writer| writer.replace(true));
+        Self { outer }
+    }
+}
+
+impl Drop for WriterStatement {
+    fn drop(&mut self) {
+        WRITER.with(|writer| writer.set(self.outer));
+        if !self.outer {
+            crate::storage::key_claims::release_all();
+        }
+    }
+}
+
+/// Whether the calling thread runs a writing statement in a shared step.
+pub(crate) fn in_writer_statement() -> bool {
+    WRITER.with(Cell::get)
 }
 
 /// Holds the engine's commit lock on the calling thread until dropped.
@@ -98,8 +148,19 @@ pub(crate) fn holds_commit_lock() -> bool {
     COMMIT_DEPTH.with(Cell::get) > 0
 }
 
-/// Asserts the calling thread may write the journal or publish a commit:
-/// it runs exclusively, or holds the commit lock.
+/// Asserts the calling thread may stage journal records or open an atomic
+/// read scope: it runs exclusively, holds the commit lock, or runs a
+/// writing statement, which stages only its own transaction's records.
+#[track_caller]
+pub(crate) fn assert_journal_owner(what: &str) {
+    assert!(
+        !in_shared_step() || holds_commit_lock() || in_writer_statement(),
+        "{what} reached a shared read outside the commit lock"
+    );
+}
+
+/// Asserts the calling thread may commit to the journal: it runs
+/// exclusively or holds the commit lock.
 #[track_caller]
 pub(crate) fn assert_commit_owner(what: &str) {
     assert!(

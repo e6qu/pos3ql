@@ -1806,15 +1806,16 @@ impl TxnState {
                 && !self.changed_nothing()
     }
 
-    /// Every step of the transaction was shared, so it wrote no rows,
-    /// definitions or trigger events: it may commit or roll back in a
-    /// shared step under the commit lock.
+    /// Every step of the transaction was shared and it wrote no rows or
+    /// trigger events: it may commit in a shared step under the commit lock.
     pub(crate) fn changed_nothing(&self) -> bool {
-        !self.exclusive_work
-            && self.touched.is_empty()
-            && self.ddl.is_empty()
-            && self.truncates.is_empty()
-            && self.trigger_queue_is_empty()
+        self.changed_only_rows() && self.touched.is_empty() && self.trigger_queue_is_empty()
+    }
+
+    /// Every step of the transaction was shared, so it changed at most rows
+    /// it owns: it may roll back in a shared step under the commit lock.
+    pub(crate) fn changed_only_rows(&self) -> bool {
+        !self.exclusive_work && self.ddl.is_empty() && self.truncates.is_empty()
     }
 
     pub(crate) fn activate_transaction_clock(&mut self) {
@@ -3747,7 +3748,11 @@ impl TxnState {
                 "row definition selection belongs to another transaction"
             ));
         }
-        let undo = storage.write_pending_image(target, rowid, command, image, statistics)?;
+        let written = storage.write_pending_image(target, rowid, command, image, statistics);
+        // The row is published (or not written): other writers' key checks
+        // of the table may proceed.
+        storage.release_table_keys(target.table());
+        let undo = written?;
         if let Err(error) = self.touch(target.table() as u32, rowid, undo) {
             storage.restore_pending(target.table(), rowid, self.txid, undo);
             return Err(error);

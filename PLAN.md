@@ -94,8 +94,9 @@ SQL, transactions in `mvcc` and `locking` modes, PostgreSQL clients, indexes,
 logical replication, backup and recovery from object storage work today and
 are compared with PostgreSQL 18 in CI. Object-store requests overlap and
 commits share uploads. SQL runs on a reloadable pool of CPU worker threads;
-reads and read-only transaction blocks without volatile calls run side by
-side and commit under a short commit lock; every write runs alone. Queries, cursors, routines,
+reads and DML writes run side by side, and read-only transactions commit
+under a short commit lock; DDL, `COPY`, triggers, foreign-key checks and
+the commits of writing transactions run alone. Queries, cursors, routines,
 triggers and writes pause during a storage wait and resume where they stopped;
 joins planned as nested loops, hash joins and `Materialize` run as pull nodes
 that do the same. Client commits pause while saving retained cursor inputs
@@ -128,7 +129,7 @@ Each PR completes a related set of behavior and its tests.
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | In progress | — |
 | 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | Not started | — |
-| 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads and their commits run side by side; writes one at a time) | 1, 2 |
+| 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads and DML run side by side; DDL, `COPY` and writing commits one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
 | 6 | [Share fixed capacity by demand](#share-fixed-capacity-by-demand) | Partly done | — |
@@ -494,11 +495,11 @@ each with the 128 MiB query stack; workers beyond `sql_workers` park and own
 no work. Each reactor turn hands its queued connection steps to the active
 workers as one batch and waits for it, so a connection's next step, or a
 paused statement's resumption, runs on any active worker. An execution
-gate runs eligible reads, and the commits of transactions that only read,
-as shared steps side by side and every other step exclusively
+gate runs reads, DML writers and the commits of transactions that only
+read as shared steps side by side, and every other step exclusively
 ([shared and exclusive steps](docs/architecture.md#execution-model)); a
-shared step that reaches an effect, row lock or write reruns exclusively
-before it. Each connection owns its thread-local engine state
+shared read that reaches an effect reruns exclusively before it, and a
+writer parks there and resumes exclusively. Each connection owns its thread-local engine state
 (published identity, search path, clocks, effect epochs, write-order memos,
 UUIDv7 time; `src/sql/thread_carry.rs`) between steps, each query workspace
 owns its record shapes, and per-step scratch is reserved once per worker.
@@ -584,26 +585,46 @@ server under load and checks recovery.
   the committed row in READ COMMITTED, 40001 in REPEATABLE READ, 40P01 for
   exactly one of two crossed lockers, and concurrent increments kept, all
   with four workers.
-- [ ] Run writes side by side. Writes, DDL, `SET`, savepoints and the rest
-  of a transaction block after them stay exclusive. Blockers:
-  - A unique-key check (`pending_scan_uniqueness`) scans other transactions'
-    pending rows and the row is published afterwards
-    (`write_pending_image_inner`), so two concurrent inserters of one key
-    could both pass. Publish first and check after, as PostgreSQL's btree
-    does, or claim the key in a startup-sized key lock table from the check
-    until the row is published; foreign-key checks need the same review.
-  - A write's row changes are effects, so a write step cannot rerun when it
-    later reaches what must run alone (DDL in a trigger, a volatile call).
-    It must instead park and resume exclusively at a point that already
-    resumes after a lock wait, or every such path must be made safe to run
-    beside other writers.
-  - Catalog edits release their lock between check and claim in places
-    (`create_large_object` finds a free slot after dropping the lock that
-    checked the OID); each catalog's sequences need one lock hold, or DDL
-    keeps the exclusive step with relation locks in PostgreSQL's modes.
-  - `nextval` is an unreplayable effect; it needs a per-sequence lock and a
-    step that resumes instead of rerunning.
-
+- [x] Run DML writers side by side. `INSERT`, `UPDATE`, `DELETE`, `MERGE`,
+  data-modifying `WITH` and locking queries run as writing statements in
+  shared steps. What only an exclusive step may do (a volatile call other
+  than a sequence function, a routine body, nested DML, DDL, the
+  end-of-statement boundary that fires triggers and foreign-key checks)
+  parks a writing statement as a lock wait (`ExclusiveStepLockWait`), and it
+  resumes there exclusively; its rows, row locks and sequence values belong
+  to its own transaction, so nothing reruns. A unique or exclusion check
+  claims its table's keys (`src/storage/key_claims.rs`) until the checked
+  row is published, as PostgreSQL's btree checks under the page lock, so a
+  second inserter waits for the first's transaction and then gets `23505`
+  or proceeds. Row locks use the startup-sized lock table with its
+  wait-for graph (`40P01`). `nextval`/`setval` reserve in one hold of the
+  sequence catalog's lock. `create_large_object` now checks the identifier
+  and claims its slot under one lock hold. Statement effects assert an
+  exclusive step or a writing statement; journal records also accept the
+  commit lock. The server test runs four writers on one row, separate rows,
+  a serial key and a foreign key in autocommit and transaction blocks,
+  asserts they ran in shared steps, and checks unique waits, `FOR UPDATE`
+  re-checks, `40001`, `40P01` and `23503`; the same scenarios give the same
+  results on PostgreSQL 18.7.
+- [ ] Commit writing transactions, and run `COPY FROM`, foreign-key checks,
+  triggers, `SET` and savepoints, beside other steps. They run exclusively
+  today (and a transaction block runs exclusively after its first such
+  statement):
+  - A writing transaction's commit admits, validates and installs its rows
+    (`prepare_commit_row_keys`, `prepare_commit_generations`,
+    `validate_row_history_publication`, `validate_serializable`, row
+    publication); those steps have not been shown atomic against other
+    writers publishing rows in the same tables, so the commit takes an
+    exclusive step.
+  - Foreign-key checks and triggers run from the end-of-statement boundary,
+    which resumes exclusively; running them shared needs key-share row locks
+    on referenced rows taken beside concurrent deletes, and trigger bodies
+    audited like top-level statements.
+  - `COPY FROM` receives rows as separate CopyData messages and ingests them
+    in atomic read scopes; the copy state would have to resume on any
+    worker as a writing statement, with claims released per row.
+  - `SET` and savepoints change session and transaction state that their
+    rollback and the commit path read; they taint the rest of the block.
 - [ ] Let the reactor serve sockets while steps run, instead of waiting for
   each batch; cancellation, settings changes, termination and notifications
   for a running connection then wait in a per-connection mailbox.

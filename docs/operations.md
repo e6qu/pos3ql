@@ -57,22 +57,25 @@ connection is not tied to a worker: each step of its work (a protocol
 message, or resuming a statement that waited for storage or a lock) runs on
 whichever active worker is free.
 
-**Current behavior:** with more than one active worker, reads run side by
-side: a `SELECT`, `VALUES`, set operation, `SHOW` or `EXPLAIN` without
-`FOR UPDATE`/`FOR SHARE`, a data-modifying `WITH`, or a volatile or
-user-defined function call, in autocommit or in a `BEGIN` ... `COMMIT`
-block that only reads. Their commits run one at a time but beside other
-reads. Every write, DDL statement, `COPY`, `SET`, savepoint and
-replication step still runs alone, and so does the rest of a transaction
-block after its first such statement
-([shared and exclusive steps](architecture.md#execution-model);
-[PLAN.md](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). A read
-that turns out to call a volatile function, such as `random()` or
-`nextval`, reruns alone before the call; its result is the same.
+**Current behavior:** with more than one active worker, reads and writes
+run side by side: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE` and
+`SELECT ... FOR UPDATE`, in autocommit or in a `BEGIN` ... `COMMIT` block.
+A read-only transaction also commits beside other work. The commit of a
+transaction that changed rows, its foreign-key checks and triggers, volatile
+function calls other than `nextval`/`setval`, and every DDL statement,
+`COPY`, `SET`, savepoint and replication step still run alone, one at a
+time, and so does the rest of a transaction block after its first such
+statement ([shared and exclusive steps](architecture.md#execution-model);
+[PLAN.md](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). Results
+are the same as running alone: a read that reaches `random()` reruns alone
+before the call, and a write that reaches a trigger resumes alone where it
+stopped.
 
-**Example:** two clients each run `SELECT count(*) FROM orders` while a third
-runs `INSERT INTO orders ...`. With `sql_workers = 2` or more, the two counts
-run at the same time; the insert waits until they finish and then runs alone.
+**Example:** two clients each run `INSERT INTO orders ...` while a third
+runs `SELECT count(*) FROM orders`. With `sql_workers = 3` or more, the two
+inserts and the count run at the same time; each insert's commit then runs
+alone for a moment, and an `ALTER TABLE orders ...` waits until the running
+steps finish.
 
 **Example:** start with
 

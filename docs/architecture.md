@@ -61,48 +61,64 @@ steps may run on different workers.
 
 **Shared and exclusive steps.** An execution gate decides which steps run
 side by side. A **shared** step runs beside other shared steps; an
-**exclusive** step runs alone. Only reads and the transactions around them
-can be shared: a `SELECT`, `VALUES`, set operation, `SHOW` or `EXPLAIN`
-without `FOR UPDATE`/`FOR SHARE` and without a data-modifying `WITH`, and
-`BEGIN`, `COMMIT` and `ROLLBACK`, sent as a simple query or through the
-extended protocol. Everything else is exclusive: writes, DDL, `COPY`,
-`SET`, savepoints, `LOCK TABLE`, two-phase commit, cursors, the rest of a
-transaction block once one of its steps ran exclusively, replication, and
-any step of a connection that is not between messages. With one active
-worker every step is exclusive.
+**exclusive** step runs alone. Shared steps run reads (`SELECT`, `VALUES`,
+set operations, `SHOW`, `EXPLAIN` of a read), writes
+(`INSERT`, `UPDATE`, `DELETE`, `MERGE`, a data-modifying `WITH`, `SELECT
+... FOR UPDATE`/`FOR SHARE`), and `BEGIN`, `COMMIT` and `ROLLBACK`, sent as
+a simple query or through the extended protocol. Everything else is
+exclusive: DDL, `COPY`, `CALL`, `DO`, `SET`, savepoints, `LOCK TABLE`,
+two-phase commit, cursors, the rest of a transaction block once one of its
+steps ran exclusively, the commit of a transaction that changed rows,
+replication, and any step of a connection that is not between messages.
+With one active worker every step is exclusive.
 
-**Example:** with `sql_workers = 4`, four clients running `BEGIN ISOLATION
-LEVEL REPEATABLE READ; SELECT ...; SELECT ...; COMMIT` all run at once; a
-fifth client's `UPDATE` waits until the running steps finish, runs alone,
-and then the readers continue.
-
-A transaction whose every step was shared changed nothing, so it commits or
-rolls back in its shared step. Even such a commit can record sequence
-advances, statistics and index counts in the journal, so commits and
-rollbacks take the engine's **commit lock**: they run one at a time among
-themselves, but beside reads. The journal accepts records only from an
-exclusive step or a holder of the commit lock.
+**Example:** with `sql_workers = 4`, four clients each running `INSERT INTO
+orders ...` write their rows at the same time; each insert then commits in
+a short exclusive step. A client running `ALTER TABLE` waits until the
+running steps finish and then runs alone.
 
 A shared step that reaches something only an exclusive step may do (a
-volatile function or a user routine body, `nextval`, a row lock, nested data
-modification, a statement other than those above, or a protocol message
-other than a query message) stops before it, as it would for a storage wait,
-and the step reruns exclusively. That is sound because a shared step has had
-no effect yet: it writes nothing to the client until it ends (large results
-move to a result stream, as they do before any effect), and every effect and
-atomic block-read scope checks that it runs exclusively (or, for a commit,
-under the commit lock), so a missed path aborts instead of racing. A step
-takes the gate before it starts and keeps it to its end, so the gate cannot
-deadlock; an exclusive step waits for running shared steps to finish.
+volatile function other than a sequence function, a user routine body, a
+trigger or foreign-key check queued by its rows, a statement other than
+those above, or a protocol message other than a query message) stops
+before it. A read reruns exclusively, as it would after a storage wait: it
+has had no effect, writes nothing to the client until it ends, and every
+effect asserts it runs exclusively or in a writing statement. A writing
+statement instead parks where it stopped, as after a row-lock wait, and
+resumes exclusively: its rows, row locks and sequence values belong to its
+own uncommitted transaction. A step takes the gate before it starts and
+keeps it to its end, and a parked step gives it up, so the gate cannot
+deadlock.
 
-Writes still run alone. Two concurrent writers would race in check-then-act
-sequences that the exclusive step makes atomic today: a unique-key check
-scans other transactions' pending rows and only then publishes the new row
-(`src/sql/exec/constraints.rs`, `src/storage/row_publication.rs`), so two
-inserters of one key could both pass; and some catalogs release their lock
-between checking and claiming a slot. A write step's row changes are
-effects, so a write cannot simply rerun when it later needs to run alone
-([PLAN.md](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)).
+Writers beside each other stay correct at their own choke points:
+
+- **Unique and exclusion keys.** A writing statement claims its table's keys
+  before it checks other transactions' pending rows and committed keys, and
+  keeps the claim until its own row is published (`src/storage/key_claims.rs`),
+  as PostgreSQL inserts and checks a btree entry under one page lock. The
+  second inserter of a key sees the first's pending row and waits for its
+  transaction, then fails with `23505` or proceeds. A claim lasts one row, a
+  thread blocks for one only while it holds none, and no claim outlives its
+  step.
+- **Row locks** come from the startup-sized lock table with its wait-for
+  graph, so `FOR UPDATE`, `UPDATE` and `DELETE` of one row wait for the
+  holder's transaction and crossed waits end in `40P01`.
+- **Sequences** reserve or set values in one hold of the sequence
+  catalog's lock.
+- **Foreign keys, triggers and commits** of transactions that changed rows
+  run in an exclusive step: the statement's rows are written in parallel,
+  then it resumes alone at its end-of-statement trigger boundary and at
+  commit.
+
+A transaction whose every step was shared and that changed nothing commits
+or rolls back in its shared step under the engine's **commit lock**, which
+serializes commits and rollbacks among themselves but not with other steps;
+its commit sweep (sequence advances, statistics, index counts) stages
+revisions, so counters other steps move meanwhile stay dirty for the next
+commit. A transaction that changed only rows may roll back in a shared step
+under the same lock. The journal accepts records only from an exclusive
+step, the commit lock's holder, or a writing statement staging its own
+transaction's records.
 
 Storage and the journal take shared references: their catalogs, table
 definitions and counters have their own locks and atomics, the durable

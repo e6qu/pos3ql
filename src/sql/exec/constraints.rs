@@ -1698,6 +1698,9 @@ fn enforce_key_uniqueness(
     if !nulls_not_distinct && columns.iter().any(|&c| values[c as usize].is_null()) {
         return Ok(());
     }
+    // The check and the publication of the checked row are one step for
+    // other writers of this table.
+    storage.claim_table_keys(table_index)?;
     if storage.has_pending_table_def(table_index, txid) {
         if !storage.pending_table_rows_rewritten(table_index, txid) {
             committed_scan_uniqueness(
@@ -3529,6 +3532,11 @@ fn enforce_exclusion_constraint_in<'a>(
     read: Option<ValidationRead>,
     duplicate: DuplicateKey,
 ) -> Result<(), SqlError> {
+    if duplicate == DuplicateKey::Write {
+        // As for unique keys, the check and the row's publication are one
+        // step for other writers of this table.
+        storage.claim_table_keys(table_index)?;
+    }
     let decoder =
         crate::storage::RelationRowDecoder::new(def, &storage.table_def(table_index, txid))?;
     let catalog = crate::sql::query::storage_catalog(storage, arena, txid);

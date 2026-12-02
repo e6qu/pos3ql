@@ -248,6 +248,10 @@ enum ErrorOrigin {
     /// An [`InternalControl::IoWait`] that stops a shared step before what
     /// only an exclusive step may do; the statement reruns exclusively.
     ExclusiveStepWait,
+    /// An [`InternalControl::LockWait`] that parks a writing statement in a
+    /// shared step before what only an exclusive step may do; it resumes
+    /// where it stopped, exclusively, as after a row-lock wait.
+    ExclusiveStepLockWait,
     /// A retained plan node's build did not fit `plan_build_bytes`; the
     /// statement can still run the general executor's way.
     PlanBuild,
@@ -326,7 +330,10 @@ impl SqlState {
     /// Whether this internal I/O wait reruns its statement as an exclusive
     /// step.
     pub(crate) fn awaits_exclusive_step(self) -> bool {
-        self.1 == ErrorOrigin::ExclusiveStepWait
+        matches!(
+            self.1,
+            ErrorOrigin::ExclusiveStepWait | ErrorOrigin::ExclusiveStepLockWait
+        )
     }
 
     pub(crate) fn internal_control(self) -> Option<InternalControl> {
@@ -335,6 +342,7 @@ impl SqlState {
             ErrorOrigin::CacheSpaceWait | ErrorOrigin::ExclusiveStepWait => {
                 Some(InternalControl::IoWait)
             }
+            ErrorOrigin::ExclusiveStepLockWait => Some(InternalControl::LockWait),
             ErrorOrigin::Sql
             | ErrorOrigin::InputExpression
             | ErrorOrigin::TypeModifierCoercion
@@ -503,6 +511,20 @@ impl SqlError {
         );
         if error.sqlstate == sqlstate::INTERNAL_IO_WAIT {
             error.sqlstate.1 = ErrorOrigin::ExclusiveStepWait;
+        }
+        error
+    }
+
+    /// An internal lock wait that parks a writing statement and resumes it
+    /// where it stopped in an exclusive step. Every path treats it as
+    /// [`InternalControl::LockWait`]; only the wake condition differs.
+    pub(crate) fn exclusive_step_lock_wait() -> Self {
+        let mut error = Self::formatted(
+            sqlstate::INTERNAL_LOCK_WAIT.into(),
+            format_args!("statement waits for an exclusive step"),
+        );
+        if error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT {
+            error.sqlstate.1 = ErrorOrigin::ExclusiveStepLockWait;
         }
         error
     }
@@ -12045,8 +12067,14 @@ fn call<'a>(
     // exclusively before calling one. Sequence calls replay from the
     // statement's log, so they protect themselves as replayable effects.
     if super::ast::is_volatile_function(name) {
-        crate::sql::step_gate::require_exclusive()?;
-        if !matches!(name, "nextval" | "setval" | "currval" | "lastval") {
+        // A sequence reserves or sets its value in one hold of the sequence
+        // catalog's lock, so a writing statement takes values beside other
+        // writers; every other volatile call runs exclusively.
+        let sequence = matches!(name, "nextval" | "setval" | "currval" | "lastval");
+        if !(sequence && crate::sql::step_gate::in_writer_statement()) {
+            crate::sql::step_gate::require_exclusive()?;
+        }
+        if !sequence {
             super::query::protect_unreplayable_effect();
         }
     }

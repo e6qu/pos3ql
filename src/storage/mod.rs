@@ -113,6 +113,7 @@ pub(crate) use definition_images::with_definition_image_exhaustion_trace;
 mod definition_pool;
 mod index_bindings;
 mod index_statistics;
+pub(crate) mod key_claims;
 use index_statistics::IndexCounterSlot;
 pub(crate) use index_statistics::{IndexLayout, IndexRelationCounts};
 pub(crate) use index_statistics::{IndexStatisticsCapture, IndexStatisticsTicket};
@@ -4101,6 +4102,8 @@ struct TablePublication {
 pub struct Table {
     /// Excludes overlapping existence changes and cleanup of this table.
     lifecycle: Mutex<()>,
+    /// A writing statement's key check and row publication (`key_claims`).
+    key_claim: Mutex<()>,
     definition: TableDefinitionOwner,
     pub rows: RowMap,
     /// Changed since the last checkpoint (drives delta checkpoints).
@@ -24472,6 +24475,7 @@ impl Storage {
             tables
                 .push(Table {
                     lifecycle: Mutex::new(()),
+                    key_claim: Mutex::new(()),
                     definition: TableDefinitionOwner::new(TableDef::empty()),
                     rows,
                     publication: Mutex::new(TablePublication {
@@ -29660,7 +29664,7 @@ impl Storage {
     ) -> Result<(usize, LargeObjectOid), SqlError> {
         let ownership = self.initial_ownership(txid)?;
         let database = current_database();
-        let (oid, allocated, blocker) = {
+        let (slot, oid) = {
             let mut catalog = self
                 .large_objects
                 .lock()
@@ -29699,17 +29703,14 @@ impl Storage {
                     .then_some(object.ddl_state.pending_txid()?)
                     .filter(|owner| *owner != txid)
             });
-            (oid, allocated, blocker)
-        };
-        if let Some(owner) = blocker {
-            return Err(self.catalog_ddl_wait_error(txid, owner, "large object"));
-        }
-        let slot = {
-            let catalog = self
-                .large_objects
-                .lock()
-                .expect("large object catalog lock poisoned");
-            catalog
+            if let Some(owner) = blocker {
+                drop(catalog);
+                return Err(self.catalog_ddl_wait_error(txid, owner, "large object"));
+            }
+            // Claim the slot under the same lock that checked the
+            // identifier: a pending entry (or, outside a transaction, the
+            // entry itself) keeps a concurrent creator from choosing either.
+            let slot = catalog
                 .definitions
                 .iter()
                 .position(|object| object.ddl_state == CatalogDdlState::Absent)
@@ -29719,28 +29720,42 @@ impl Storage {
                         "too many large objects (limit {})",
                         catalog.definitions.len()
                     )
-                })?
+                })?;
+            catalog.definitions[slot] = LargeObjectDef {
+                database,
+                oid,
+                ownership,
+                created_at: 0,
+                allocated,
+                ddl_state: CatalogDdlState::PendingCreate { txid },
+            };
+            (slot, oid)
         };
-        let created_at = creation.resolve(&self.catalog_sequence)?;
+        let created_at = match creation.resolve(&self.catalog_sequence) {
+            Ok(created_at) => created_at,
+            Err(error) => {
+                self.large_objects
+                    .lock()
+                    .expect("large object catalog lock poisoned")
+                    .definitions[slot]
+                    .ddl_state = CatalogDdlState::Absent;
+                return Err(error);
+            }
+        };
         self.clear_object_acl_entries(AccessObject {
             class: AccessClass::LargeObject,
             slot: slot as u16,
         });
-        self.large_objects
+        let mut catalog = self
+            .large_objects
             .lock()
-            .expect("large object catalog lock poisoned")
-            .definitions[slot] = LargeObjectDef {
-            database,
-            oid,
-            ownership,
-            created_at,
-            allocated,
-            ddl_state: if txid == 0 {
-                CatalogDdlState::Present
-            } else {
-                CatalogDdlState::PendingCreate { txid }
-            },
-        };
+            .expect("large object catalog lock poisoned");
+        let object = &mut catalog.definitions[slot];
+        object.created_at = created_at;
+        if txid == 0 {
+            object.ddl_state = CatalogDdlState::Present;
+        }
+        drop(catalog);
         self.catalog_sequence.observe(created_at);
         Ok((slot, oid))
     }
@@ -44730,6 +44745,22 @@ impl Storage {
 
     pub fn table(&self, index: usize) -> &Table {
         &self.tables[index]
+    }
+
+    /// Claims table `table`'s keys for a writing statement in a shared step
+    /// until its checked row is published ([`key_claims`]). An exclusive
+    /// step runs alone and claims nothing.
+    pub(crate) fn claim_table_keys(&self, table: usize) -> Result<(), SqlError> {
+        if !crate::sql::step_gate::in_shared_step() {
+            return Ok(());
+        }
+        key_claims::claim(&self.tables[table].key_claim, table)
+    }
+
+    /// Releases the calling writer's claim on `table` once its row is
+    /// published.
+    pub(crate) fn release_table_keys(&self, table: usize) {
+        key_claims::release(table);
     }
 
     pub(crate) fn table_slot_visible_to(&self, index: usize, txid: u32) -> bool {

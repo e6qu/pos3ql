@@ -5791,7 +5791,7 @@ mod tests {
     /// of one row are all kept.
     #[test]
     fn writers_on_several_workers_wait_recheck_and_detect_deadlocks() {
-        let (server, address, _) = start_four_worker_server("writer-conflicts");
+        let (server, address, operations) = start_four_worker_server("writer-conflicts");
         let mut control = TestClient::connect(address);
         control
             .query("CREATE TABLE accounts (id int PRIMARY KEY, v int)")
@@ -5801,6 +5801,12 @@ mod tests {
             .unwrap();
         control
             .query("CREATE TABLE keys (k int PRIMARY KEY)")
+            .unwrap();
+        control
+            .query("CREATE TABLE events (id serial PRIMARY KEY, writer int)")
+            .unwrap();
+        control
+            .query("CREATE TABLE ledger (n int, account int REFERENCES accounts)")
             .unwrap();
         let mut first = TestClient::connect(address);
         let mut second = TestClient::connect(address);
@@ -5913,7 +5919,20 @@ mod tests {
         );
 
         // Concurrent increments of one row and of separate rows, in
-        // autocommit and in transaction blocks, are all kept.
+        // autocommit and in transaction blocks, are all kept, and the
+        // writing statements run in shared steps beside each other.
+        let shared_steps = || -> f64 {
+            let metrics = fetch_metrics(operations);
+            (0..4)
+                .map(|worker| {
+                    metric(
+                        &metrics,
+                        &format!("pos3ql_sql_worker_shared_steps_total{{worker=\"{worker}\"}}"),
+                    )
+                })
+                .sum()
+        };
+        let shared_before = shared_steps();
         const WRITERS: usize = 4;
         const ROUNDS: usize = 25;
         let writers: Vec<_> = (0..WRITERS)
@@ -5923,6 +5942,14 @@ mod tests {
                     for round in 0..ROUNDS {
                         connection
                             .query("UPDATE accounts SET v = v + 1 WHERE id = 5")
+                            .unwrap();
+                        // A serial key takes its value beside other writers; a
+                        // foreign key's check resumes in an exclusive step.
+                        connection
+                            .query(&format!("INSERT INTO events (writer) VALUES ({writer})"))
+                            .unwrap();
+                        connection
+                            .query(&format!("INSERT INTO ledger VALUES ({round}, 5)"))
                             .unwrap();
                         connection.query("BEGIN").unwrap();
                         connection
@@ -5956,6 +5983,27 @@ mod tests {
         assert_eq!(
             control.value("SELECT count(*) FROM keys WHERE k >= 100"),
             (WRITERS * ROUNDS).to_string()
+        );
+        assert_eq!(
+            control.value("SELECT count(DISTINCT id) || ' ' || max(id) FROM events"),
+            format!("{0} {0}", WRITERS * ROUNDS)
+        );
+        assert_eq!(
+            control.value("SELECT count(*) FROM ledger"),
+            (WRITERS * ROUNDS).to_string()
+        );
+        assert_eq!(
+            control
+                .query("INSERT INTO ledger VALUES (0, 99)")
+                .unwrap_err()
+                .0,
+            "23503"
+        );
+        // Each round's autocommit UPDATE, BEGIN, UPDATE and INSERT run shared.
+        let shared = shared_steps() - shared_before;
+        assert!(
+            shared >= (WRITERS * ROUNDS * 4) as f64,
+            "writers ran {shared} shared steps"
         );
         drop(control);
         super::on_signal(libc::SIGTERM);

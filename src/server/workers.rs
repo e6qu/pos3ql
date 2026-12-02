@@ -315,6 +315,8 @@ fn work(shared: &'static Shared, index: usize) {
                 let _gate = shared.gate.read().expect("execution gate poisoned");
                 let _shared = crate::sql::step_gate::SharedStep::enter();
                 unsafe { (*step).run(index, item) };
+                // No key claim outlives its step.
+                crate::storage::key_claims::release_all();
                 worker.shared_steps.fetch_add(1, Ordering::Relaxed);
             }
             core::mem::forget(abort);

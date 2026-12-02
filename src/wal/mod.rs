@@ -3264,7 +3264,7 @@ impl Wal {
         provisional_lsn: u64,
         operation: &WalOp,
     ) -> Result<(), SqlError> {
-        crate::sql::step_gate::assert_commit_owner("a journal record");
+        crate::sql::step_gate::assert_journal_owner("a journal record");
         let fresh = self.stage_index(transaction_id).is_none();
         let (_, mut state) = self.claim_stage(transaction_id)?;
         if fresh {

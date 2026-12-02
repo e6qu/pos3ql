@@ -1239,12 +1239,12 @@ pub enum StatementWait {
 impl StatementWait {
     /// The wait an internal lock or I/O control names.
     pub(crate) fn of_internal(state: eval::SqlState) -> Self {
-        if state == sqlstate::INTERNAL_LOCK_WAIT {
+        if state.awaits_exclusive_step() {
+            Self::ExclusiveStep
+        } else if state == sqlstate::INTERNAL_LOCK_WAIT {
             Self::Lock
         } else if state.awaits_cache_space() {
             Self::CacheCapacity
-        } else if state.awaits_exclusive_step() {
-            Self::ExclusiveStep
         } else {
             debug_assert!(state == sqlstate::INTERNAL_IO_WAIT);
             Self::ObjectIo
@@ -1354,20 +1354,36 @@ fn calls_routines_outside_queries(statement: &Stmt<'_>, txn: &TxnState) -> bool 
     }
 }
 
-/// Statements a shared step may run (see [`step_gate`]): queries without
-/// row locks or data-modifying `WITH`, `SHOW`, and `BEGIN`, `COMMIT` and
-/// `ROLLBACK`, since a transaction a shared step continues changed nothing.
-/// What they call that only an exclusive step may do stops them when they
-/// reach it.
-fn shared_step_statement(statement: &Stmt<'_>) -> bool {
+/// Reads a shared step may run (see [`step_gate`]): queries without row
+/// locks or data-modifying `WITH`, `SHOW`, and `BEGIN`, `COMMIT` and
+/// `ROLLBACK`. What they call that only an exclusive step may do stops them
+/// when they reach it, and they rerun exclusively.
+fn shared_read_statement(statement: &Stmt<'_>) -> bool {
     let reads = |with: &[ast::Cte<'_>], locking: &[ast::LockClause<'_>]| {
         locking.is_empty() && with.iter().all(|cte| cte.dml.is_none())
     };
     match statement {
         Stmt::Select(select) => reads(select.with, select.locking),
         Stmt::SetQuery(query) => reads(query.with, query.locking),
-        Stmt::Explain { statement, .. } => shared_step_statement(statement),
+        Stmt::Explain { statement, .. } => shared_read_statement(statement),
         Stmt::Show(_) | Stmt::ShowAll | Stmt::Begin(..) | Stmt::Commit | Stmt::Rollback => true,
+        _ => false,
+    }
+}
+
+/// Writing statements a shared step may run as a
+/// [`step_gate::WriterStatement`]: `INSERT`, `UPDATE`, `DELETE`, `MERGE`,
+/// a data-modifying `WITH` and a locking query. Their rows, row locks, key
+/// claims and sequence values belong to their own transaction; what only an
+/// exclusive step may do parks them, and they resume exclusively.
+fn shared_writer_statement(statement: &Stmt<'_>) -> bool {
+    match statement {
+        Stmt::Insert(_)
+        | Stmt::Update(_)
+        | Stmt::Delete(_)
+        | Stmt::Merge(_)
+        | Stmt::With { .. } => true,
+        Stmt::Select(_) | Stmt::SetQuery(_) => !shared_read_statement(statement),
         _ => false,
     }
 }
@@ -10873,13 +10889,15 @@ impl Engine {
         responder: &mut Responder,
         boundary: exec::TriggerQueueBoundary,
     ) -> Result<(), SqlError> {
-        // A shared step's reads queue no trigger events; any queued event
-        // fires in an exclusive step.
+        // A shared read queues no trigger events; a writing statement's
+        // events fire in an exclusive step.
         if step_gate::in_shared_step() {
             if txn.trigger_queue_is_empty() {
                 return Ok(());
             }
-            step_gate::require_exclusive()?;
+            // The statement's rows are written; its queued triggers and
+            // foreign-key checks resume in an exclusive step.
+            return Err(SqlError::exclusive_step_lock_wait());
         }
         let _atomic_reads = self.atomic_block_read_scope();
         let _settings = guc::enter_settings_scope(guc);
@@ -11008,8 +11026,8 @@ impl Engine {
     /// statement continues, so its effect journal stays for later waits.
     pub(crate) fn rollback_txn_within_statement(&mut self, txn: &mut TxnState, guc: &GucState) {
         assert!(
-            !step_gate::in_shared_step() || txn.changed_nothing(),
-            "a rollback with changes reached a shared step"
+            !step_gate::in_shared_step() || txn.changed_only_rows(),
+            "a rollback of definitions reached a shared step"
         );
         let shared = std::sync::Arc::clone(&self.shared);
         let _commit = step_gate::CommitLock::enter(&shared.commit_lock);
@@ -14622,6 +14640,19 @@ impl Engine {
                     None => report_parse_error(responder, error, text)?,
                 }
                 return Ok(ExecutionStatus::Complete);
+            }
+            // A shared step commits only a transaction that changed nothing;
+            // one with changes resumes after its last statement exclusively.
+            if txn.is_implicit()
+                && self.pending_copy.is_none()
+                && step_gate::in_shared_step()
+                && !txn.changed_nothing()
+            {
+                return Ok(ExecutionStatus::Blocked {
+                    completed_statements: statement_count,
+                    output_mark: responder.mark(),
+                    wait: StatementWait::ExclusiveStep,
+                });
             }
             if !executed_any {
                 responder.empty_query_response()?;
@@ -24268,13 +24299,19 @@ impl Engine {
         reset_workspace: bool,
         capture: Option<&'capture mut ReturningCapture<'capture>>,
     ) -> Result<Result<(), SqlError>, WireFull> {
-        // Only queries run in a shared step; anything else stops here, before
-        // it starts, for an exclusive step.
-        if !shared_step_statement(statement)
-            && let Err(error) = step_gate::require_exclusive()
-        {
+        // Only reads, transaction control and writing statements run in a
+        // shared step; anything else stops here, before it starts, for an
+        // exclusive step, and so does the commit of a transaction that
+        // changed rows.
+        let writer = shared_writer_statement(statement);
+        let shared = writer
+            || shared_read_statement(statement)
+                && !(matches!(statement, Stmt::Commit) && !txn.changed_nothing());
+        if !shared && let Err(error) = step_gate::require_exclusive() {
             return Ok(Err(error));
         }
+        let _writer =
+            (writer && step_gate::in_shared_step()).then(step_gate::WriterStatement::enter);
         if reset_workspace {
             self.dml_scratch.clear();
         }
@@ -32155,10 +32192,10 @@ impl EngineShared {
     }
 
     fn atomic_block_read_scope(&self) -> Option<crate::checkpoint::AtomicBlockReadScope> {
-        // An atomic scope never yields, so nothing after it could stop for
-        // an exclusive step; a shared step opens one only to commit a
-        // transaction that changed nothing.
-        step_gate::assert_commit_owner("an atomic block-read scope");
+        // An atomic scope never yields: a shared read opens one only to
+        // commit a transaction that changed nothing, and a writing statement
+        // that must run alone parks inside it as after a lock wait.
+        step_gate::assert_journal_owner("an atomic block-read scope");
         self.block_reads
             .as_ref()
             .map(crate::checkpoint::BlockReads::atomic_block_read_scope)

@@ -94,8 +94,8 @@ SQL, transactions in `mvcc` and `locking` modes, PostgreSQL clients, indexes,
 logical replication, backup and recovery from object storage work today and
 are compared with PostgreSQL 18 in CI. Object-store requests overlap and
 commits share uploads. SQL runs on a reloadable pool of CPU worker threads;
-autocommit reads without volatile calls run side by side, and every write,
-commit and transaction block runs alone. Queries, cursors, routines,
+reads and read-only transaction blocks without volatile calls run side by
+side and commit under a short commit lock; every write runs alone. Queries, cursors, routines,
 triggers and writes pause during a storage wait and resume where they stopped;
 joins planned as nested loops, hash joins and `Materialize` run as pull nodes
 that do the same. Client commits pause while saving retained cursor inputs
@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | In progress | — |
 | 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | Not started | — |
-| 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads run side by side; writes and commits one at a time) | 1, 2 |
+| 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads and their commits run side by side; writes one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
 | 6 | [Share fixed capacity by demand](#share-fixed-capacity-by-demand) | Partly done | — |
@@ -494,10 +494,11 @@ each with the 128 MiB query stack; workers beyond `sql_workers` park and own
 no work. Each reactor turn hands its queued connection steps to the active
 workers as one batch and waits for it, so a connection's next step, or a
 paused statement's resumption, runs on any active worker. An execution
-gate runs eligible reads as shared steps side by side and every other step
-exclusively ([shared and exclusive steps](docs/architecture.md#execution-model));
-a shared step that reaches an effect, row lock, commit or write reruns
-exclusively before it. Each connection owns its thread-local engine state
+gate runs eligible reads, and the commits of transactions that only read,
+as shared steps side by side and every other step exclusively
+([shared and exclusive steps](docs/architecture.md#execution-model)); a
+shared step that reaches an effect, row lock or write reruns exclusively
+before it. Each connection owns its thread-local engine state
 (published identity, search path, clocks, effect epochs, write-order memos,
 UUIDv7 time; `src/sql/thread_carry.rs`) between steps, each query workspace
 owns its record shapes, and per-step scratch is reserved once per worker.
@@ -538,13 +539,13 @@ server under load and checks recovery.
   the handle and back at the end of the step, so it has one owner at a
   time.
 - [x] Run reads side by side. A step picks its gate mode before it starts:
-  shared for an autocommit read (`SELECT`, set operation, `SHOW`,
-  `EXPLAIN` without row locks or a data-modifying `WITH`) of a connection
-  between messages, exclusive otherwise and whenever one worker is active.
-  A shared step never upgrades in place (an upgrader holding read guards
-  could deadlock an exclusive waiter); at a volatile or user routine call,
-  `nextval`, a row lock, nested data modification, a commit, an
-  end-of-transaction `Sync` or a non-query message it stops, parks
+  shared for a read (`SELECT`, set operation, `SHOW`, `EXPLAIN` without
+  row locks or a data-modifying `WITH`) of a connection between messages
+  whose transaction changed nothing, exclusive otherwise and whenever one
+  worker is active. A shared step never upgrades in place (an upgrader
+  holding read guards could deadlock an exclusive waiter); at a volatile or
+  user routine call, `nextval`, a row lock, nested data modification, any
+  other statement or a non-query message it stops, parks
   (`Extension`/`ExclusiveStep`) and reruns exclusively. That restart is free
   because a shared step writes no client output before it ends, and every
   statement effect, journal record and atomic block-read scope asserts it
@@ -567,14 +568,41 @@ server under load and checks recovery.
   The block store's read owner and atomic read scopes belong to the calling
   thread. Collation and domain-graph scratch stay single shared locks (leaf
   locks, held only within one call).
-- [ ] Run writes side by side. Writers and commits stay exclusive until
-  their check-then-act sequences are proven safe under concurrency: unique
-  and foreign-key checks against concurrent inserts, row-lock acquisition,
-  sequence and OID reservation, catalog edits, and the commit sweep of
-  sequence advances, statistics and index counts that even a read-only
-  commit journals. A response's durable position now comes from the step's
-  own commit (the journal records each thread's last commit position), not
-  the journal position before and after the step.
+- [x] Commit read-only transactions beside reads. `BEGIN`, `COMMIT` and
+  `ROLLBACK` are shared statements; a transaction whose every step was
+  shared commits or rolls back in its shared step under the engine's commit
+  lock, which serializes commits and rollbacks with each other only. Its
+  commit sweep (sequence advances, statistics, index counts) stages
+  revisions, so reads that move those counts meanwhile stay dirty for the
+  next commit. Journal records, journal commits and atomic read scopes
+  assert an exclusive step or the commit lock. A response's durable
+  position comes from the step's own commit (the journal records each
+  thread's last commit position), not the journal position before and after
+  the step. A server test runs four readers' repeatable-read blocks beside a
+  writer; another checks unique-key waits (23505 after the holder commits,
+  success after it rolls back), an update behind `FOR UPDATE` re-checking
+  the committed row in READ COMMITTED, 40001 in REPEATABLE READ, 40P01 for
+  exactly one of two crossed lockers, and concurrent increments kept, all
+  with four workers.
+- [ ] Run writes side by side. Writes, DDL, `SET`, savepoints and the rest
+  of a transaction block after them stay exclusive. Blockers:
+  - A unique-key check (`pending_scan_uniqueness`) scans other transactions'
+    pending rows and the row is published afterwards
+    (`write_pending_image_inner`), so two concurrent inserters of one key
+    could both pass. Publish first and check after, as PostgreSQL's btree
+    does, or claim the key in a startup-sized key lock table from the check
+    until the row is published; foreign-key checks need the same review.
+  - A write's row changes are effects, so a write step cannot rerun when it
+    later reaches what must run alone (DDL in a trigger, a volatile call).
+    It must instead park and resume exclusively at a point that already
+    resumes after a lock wait, or every such path must be made safe to run
+    beside other writers.
+  - Catalog edits release their lock between check and claim in places
+    (`create_large_object` finds a free slot after dropping the lock that
+    checked the OID); each catalog's sequences need one lock hold, or DDL
+    keeps the exclusive step with relation locks in PostgreSQL's modes.
+  - `nextval` is an unreplayable effect; it needs a per-sequence lock and a
+    step that resumes instead of rerunning.
 
 - [ ] Let the reactor serve sockets while steps run, instead of waiting for
   each batch; cancellation, settings changes, termination and notifications

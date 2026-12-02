@@ -1797,12 +1797,24 @@ impl TxnState {
     }
 
     /// Whether only an exclusive step may continue this transaction: one
-    /// worked in it, or its commit is under way.
+    /// worked in it, or the commit under way carries changes.
     pub(crate) fn needs_exclusive_step(&self) -> bool {
         self.is_active() && self.exclusive_work
-            || self.staged_commit.is_some()
-            || self.commit_admission.is_some()
-            || self.commit_preparation.is_some()
+            || (self.staged_commit.is_some()
+                || self.commit_admission.is_some()
+                || self.commit_preparation.is_some())
+                && !self.changed_nothing()
+    }
+
+    /// Every step of the transaction was shared, so it wrote no rows,
+    /// definitions or trigger events: it may commit or roll back in a
+    /// shared step under the commit lock.
+    pub(crate) fn changed_nothing(&self) -> bool {
+        !self.exclusive_work
+            && self.touched.is_empty()
+            && self.ddl.is_empty()
+            && self.truncates.is_empty()
+            && self.trigger_queue_is_empty()
     }
 
     pub(crate) fn activate_transaction_clock(&mut self) {

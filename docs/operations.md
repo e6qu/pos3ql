@@ -58,11 +58,14 @@ message, or resuming a statement that waited for storage or a lock) runs on
 whichever active worker is free.
 
 **Current behavior:** with more than one active worker, reads run side by
-side: an autocommit `SELECT`, `VALUES`, set operation, `SHOW` or `EXPLAIN`
-without `FOR UPDATE`/`FOR SHARE`, a data-modifying `WITH`, or a volatile or
-user-defined function call. Its commit, and every write, DDL statement,
-`COPY`, transaction block and replication step, still runs alone, one at a
-time ([shared and exclusive steps](architecture.md#execution-model);
+side: a `SELECT`, `VALUES`, set operation, `SHOW` or `EXPLAIN` without
+`FOR UPDATE`/`FOR SHARE`, a data-modifying `WITH`, or a volatile or
+user-defined function call, in autocommit or in a `BEGIN` ... `COMMIT`
+block that only reads. Their commits run one at a time but beside other
+reads. Every write, DDL statement, `COPY`, `SET`, savepoint and
+replication step still runs alone, and so does the rest of a transaction
+block after its first such statement
+([shared and exclusive steps](architecture.md#execution-model);
 [PLAN.md](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). A read
 that turns out to call a volatile function, such as `random()` or
 `nextval`, reruns alone before the call; its result is the same.

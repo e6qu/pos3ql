@@ -5715,12 +5715,16 @@ mod tests {
         let _ = std::fs::remove_file(&config_path);
     }
 
-    /// Readers share the SQL workers while a writer commits beside them: each
-    /// reader sees the writer's committed rows grow, never a partial one;
-    /// volatile and user-defined calls rerun exclusively and stay exact.
-    #[test]
-    fn shared_steps_read_beside_each_other_and_writers_stay_exact() {
-        let name = format!("pos3ql-shared-steps-{}", std::process::id());
+    /// A server with four active SQL workers on loopback ports: its thread,
+    /// SQL address and operations address. `on_signal(SIGTERM)` stops it.
+    fn start_four_worker_server(
+        test: &str,
+    ) -> (
+        std::thread::JoinHandle<()>,
+        std::net::SocketAddr,
+        std::net::SocketAddr,
+    ) {
+        let name = format!("pos3ql-{test}-{}", std::process::id());
         let (sender, receiver) = std::sync::mpsc::channel();
         let server = std::thread::Builder::new()
             .stack_size(crate::sql::exec::QUERY_STACK_BYTES)
@@ -5762,6 +5766,208 @@ mod tests {
             })
             .unwrap();
         let (address, operations) = receiver.recv().unwrap();
+        (server, address, operations)
+    }
+
+    /// Waits until `count` sessions wait on a lock, as `pg_stat_activity`
+    /// reports them.
+    fn await_lock_waiters(control: &mut TestClient, count: usize) {
+        for _ in 0..2000 {
+            if control.value("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
+                == count.to_string()
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("{count} sessions never waited on a lock");
+    }
+
+    /// Writers on several SQL workers keep PostgreSQL 18's results: a
+    /// second inserter of a key waits for the first and then fails with
+    /// 23505, an update waits behind `FOR UPDATE` and re-checks the new row
+    /// version in READ COMMITTED, REPEATABLE READ fails with 40001, crossed
+    /// row locks end in 40P01 for one of the two, and concurrent increments
+    /// of one row are all kept.
+    #[test]
+    fn writers_on_several_workers_wait_recheck_and_detect_deadlocks() {
+        let (server, address, _) = start_four_worker_server("writer-conflicts");
+        let mut control = TestClient::connect(address);
+        control
+            .query("CREATE TABLE accounts (id int PRIMARY KEY, v int)")
+            .unwrap();
+        control
+            .query("INSERT INTO accounts SELECT g, 0 FROM generate_series(1, 8) g")
+            .unwrap();
+        control
+            .query("CREATE TABLE keys (k int PRIMARY KEY)")
+            .unwrap();
+        let mut first = TestClient::connect(address);
+        let mut second = TestClient::connect(address);
+
+        // A second inserter of an uncommitted key waits, then fails once
+        // the first commits.
+        first.query("BEGIN").unwrap();
+        first.query("INSERT INTO keys VALUES (1)").unwrap();
+        let waiter = std::thread::spawn(move || {
+            let outcome = second.query("INSERT INTO keys VALUES (1)");
+            (second, outcome)
+        });
+        await_lock_waiters(&mut control, 1);
+        first.query("COMMIT").unwrap();
+        let (mut second, outcome) = waiter.join().unwrap();
+        assert_eq!(
+            outcome.unwrap_err(),
+            (
+                "23505".to_owned(),
+                "duplicate key value violates unique constraint \"keys_pkey\"".to_owned()
+            )
+        );
+        // When the first rolls back instead, the waiter's insert succeeds.
+        first.query("BEGIN").unwrap();
+        first.query("INSERT INTO keys VALUES (2)").unwrap();
+        let waiter = std::thread::spawn(move || {
+            let outcome = second.query("INSERT INTO keys VALUES (2)");
+            (second, outcome)
+        });
+        await_lock_waiters(&mut control, 1);
+        first.query("ROLLBACK").unwrap();
+        let (mut second, outcome) = waiter.join().unwrap();
+        outcome.unwrap();
+
+        // An update waits behind FOR UPDATE and, in READ COMMITTED, applies
+        // to the row version the lock holder committed.
+        first.query("BEGIN").unwrap();
+        first
+            .query("SELECT v FROM accounts WHERE id = 1 FOR UPDATE")
+            .unwrap();
+        let waiter = std::thread::spawn(move || {
+            let outcome = second.query("UPDATE accounts SET v = v + 1 WHERE id = 1");
+            (second, outcome)
+        });
+        await_lock_waiters(&mut control, 1);
+        first
+            .query("UPDATE accounts SET v = 10 WHERE id = 1")
+            .unwrap();
+        first.query("COMMIT").unwrap();
+        let (mut second, outcome) = waiter.join().unwrap();
+        outcome.unwrap();
+        assert_eq!(control.value("SELECT v FROM accounts WHERE id = 1"), "11");
+
+        // REPEATABLE READ cannot update a row changed after its snapshot.
+        second
+            .query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        assert_eq!(second.value("SELECT v FROM accounts WHERE id = 2"), "0");
+        first
+            .query("UPDATE accounts SET v = 5 WHERE id = 2")
+            .unwrap();
+        assert_eq!(
+            second
+                .query("UPDATE accounts SET v = v + 1 WHERE id = 2")
+                .unwrap_err(),
+            (
+                "40001".to_owned(),
+                "could not serialize access due to concurrent update".to_owned()
+            )
+        );
+        second.query("ROLLBACK").unwrap();
+
+        // Crossed row locks: exactly one transaction fails with 40P01 and
+        // the other completes.
+        first.query("BEGIN").unwrap();
+        second.query("BEGIN").unwrap();
+        first
+            .query("UPDATE accounts SET v = v + 1 WHERE id = 3")
+            .unwrap();
+        second
+            .query("UPDATE accounts SET v = v + 1 WHERE id = 4")
+            .unwrap();
+        let crossing = std::thread::spawn(move || {
+            let outcome = first.query("UPDATE accounts SET v = v + 1 WHERE id = 4");
+            (first, outcome)
+        });
+        await_lock_waiters(&mut control, 1);
+        let other = second.query("UPDATE accounts SET v = v + 1 WHERE id = 3");
+        match other {
+            Err((state, _)) => {
+                assert_eq!(state, "40P01");
+                second.query("ROLLBACK").unwrap();
+                let (mut first, outcome) = crossing.join().unwrap();
+                outcome.unwrap();
+                first.query("COMMIT").unwrap();
+            }
+            Ok(_) => {
+                let (mut first, outcome) = crossing.join().unwrap();
+                assert_eq!(outcome.unwrap_err().0, "40P01");
+                first.query("ROLLBACK").unwrap();
+                second.query("COMMIT").unwrap();
+            }
+        }
+        // The survivor changed both rows once; the victim changed neither.
+        assert_eq!(
+            control.value(
+                "SELECT string_agg(v::text, ',' ORDER BY id) FROM accounts WHERE id IN (3, 4)"
+            ),
+            "1,1"
+        );
+
+        // Concurrent increments of one row and of separate rows, in
+        // autocommit and in transaction blocks, are all kept.
+        const WRITERS: usize = 4;
+        const ROUNDS: usize = 25;
+        let writers: Vec<_> = (0..WRITERS)
+            .map(|writer| {
+                std::thread::spawn(move || {
+                    let mut connection = TestClient::connect(address);
+                    for round in 0..ROUNDS {
+                        connection
+                            .query("UPDATE accounts SET v = v + 1 WHERE id = 5")
+                            .unwrap();
+                        connection.query("BEGIN").unwrap();
+                        connection
+                            .query(&format!(
+                                "UPDATE accounts SET v = v + 1 WHERE id = {}",
+                                6 + writer % 3
+                            ))
+                            .unwrap();
+                        connection
+                            .query(&format!(
+                                "INSERT INTO keys VALUES ({})",
+                                100 + writer * ROUNDS + round
+                            ))
+                            .unwrap();
+                        connection.query("COMMIT").unwrap();
+                    }
+                })
+            })
+            .collect();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        assert_eq!(
+            control.value("SELECT v FROM accounts WHERE id = 5"),
+            (WRITERS * ROUNDS).to_string()
+        );
+        assert_eq!(
+            control.value("SELECT sum(v) FROM accounts WHERE id BETWEEN 6 AND 8"),
+            (WRITERS * ROUNDS).to_string()
+        );
+        assert_eq!(
+            control.value("SELECT count(*) FROM keys WHERE k >= 100"),
+            (WRITERS * ROUNDS).to_string()
+        );
+        drop(control);
+        super::on_signal(libc::SIGTERM);
+        server.join().unwrap();
+    }
+
+    /// Readers share the SQL workers while a writer commits beside them: each
+    /// reader sees the writer's committed rows grow, never a partial one;
+    /// volatile and user-defined calls rerun exclusively and stay exact.
+    #[test]
+    fn shared_steps_read_beside_each_other_and_writers_stay_exact() {
+        let (server, address, operations) = start_four_worker_server("shared-steps");
         let mut control = TestClient::connect(address);
         control
             .query("CREATE TABLE facts (id int PRIMARY KEY, grp int, v bigint)")
@@ -5809,6 +6015,15 @@ mod tests {
                             .unwrap();
                         assert!(logged.is_multiple_of(2) && logged >= seen, "{logged} after {seen}");
                         seen = logged;
+                        // A read-only block runs and commits in shared steps;
+                        // its snapshot holds while the writer commits.
+                        connection
+                            .query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                            .unwrap();
+                        let first = connection.value("SELECT count(*) FROM log");
+                        std::thread::yield_now();
+                        assert_eq!(connection.value("SELECT count(*) FROM log"), first);
+                        connection.query("COMMIT").unwrap();
                         if round % 5 == reader % 5 {
                             assert_eq!(
                                 connection.value("SELECT doubled(v) FROM facts WHERE id = 10"),

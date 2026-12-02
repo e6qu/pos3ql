@@ -930,6 +930,9 @@ pub struct EngineShared {
     /// drives it between steps; a committing step takes it to queue its
     /// commit.
     publisher: Mutex<Publisher>,
+    /// Serializes commits and rollbacks run in shared steps with each other
+    /// ([`step_gate::CommitLock`]); exclusive steps take it too.
+    commit_lock: Mutex<()>,
     /// The query workspaces no handle holds.
     workspace_pool: QueryWorkspacePool,
     /// The durable block store's statement read state, when object storage
@@ -1352,8 +1355,10 @@ fn calls_routines_outside_queries(statement: &Stmt<'_>, txn: &TxnState) -> bool 
 }
 
 /// Statements a shared step may run (see [`step_gate`]): queries without
-/// row locks or data-modifying `WITH`, and `SHOW`. What they call that only
-/// an exclusive step may do stops them when they reach it.
+/// row locks or data-modifying `WITH`, `SHOW`, and `BEGIN`, `COMMIT` and
+/// `ROLLBACK`, since a transaction a shared step continues changed nothing.
+/// What they call that only an exclusive step may do stops them when they
+/// reach it.
 fn shared_step_statement(statement: &Stmt<'_>) -> bool {
     let reads = |with: &[ast::Cte<'_>], locking: &[ast::LockClause<'_>]| {
         locking.is_empty() && with.iter().all(|cte| cte.dml.is_none())
@@ -1362,7 +1367,7 @@ fn shared_step_statement(statement: &Stmt<'_>) -> bool {
         Stmt::Select(select) => reads(select.with, select.locking),
         Stmt::SetQuery(query) => reads(query.with, query.locking),
         Stmt::Explain { statement, .. } => shared_step_statement(statement),
-        Stmt::Show(_) | Stmt::ShowAll => true,
+        Stmt::Show(_) | Stmt::ShowAll | Stmt::Begin(..) | Stmt::Commit | Stmt::Rollback => true,
         _ => false,
     }
 }
@@ -5853,6 +5858,7 @@ impl Engine {
 
             fatal_commit_failure: std::sync::OnceLock::new(),
             publisher: Mutex::new(publisher),
+            commit_lock: Mutex::new(()),
             workspace_pool,
             statistics_receipts: crate::storage::StatisticsReceiptPool::new(config, budget)?,
             max_connections: config.max_connections,
@@ -7603,6 +7609,8 @@ impl Engine {
     }
 
     pub fn commit_txn(&mut self, txn: &mut TxnState, guc: &GucState) -> Result<(), SqlError> {
+        let shared = std::sync::Arc::clone(&self.shared);
+        let _commit = step_gate::CommitLock::enter(&shared.commit_lock);
         let _atomic_reads = self.atomic_block_read_scope();
         self.finish_txn(txn, guc, txn::CommitTarget::Ordinary)
     }
@@ -7653,7 +7661,13 @@ impl Engine {
         guc: &GucState,
         target: txn::CommitTarget,
     ) -> Result<(), SqlError> {
-        step_gate::assert_exclusive("a commit");
+        assert!(
+            !step_gate::in_shared_step()
+                || txn.changed_nothing() && !matches!(target, txn::CommitTarget::Prepare { .. }),
+            "a commit with changes reached a shared step"
+        );
+        let shared = std::sync::Arc::clone(&self.shared);
+        let _commit = step_gate::CommitLock::enter(&shared.commit_lock);
         self.check_publication_health()?;
         if txn.concurrent_index.is_some() {
             return Err(sql_err!(
@@ -9119,6 +9133,8 @@ impl Engine {
         if txn.staged_commit().is_none() && txn.commit_admission().is_none() {
             return Ok(());
         }
+        let shared = std::sync::Arc::clone(&self.shared);
+        let _commit = step_gate::CommitLock::enter(&shared.commit_lock);
         let _atomic_reads = self.atomic_block_read_scope();
         let _published = eval::funcs::system::retain_session_evaluation();
         let _evaluation = guc::enter_eval_scope(guc, txn);
@@ -9169,6 +9185,8 @@ impl Engine {
         txn: &mut TxnState,
         guc: &GucState,
     ) -> Result<(), SqlError> {
+        let shared = std::sync::Arc::clone(&self.shared);
+        let _commit = step_gate::CommitLock::enter(&shared.commit_lock);
         self.check_publication_health()?;
         let staged = txn
             .staged_commit()
@@ -10178,6 +10196,8 @@ impl Engine {
         arena: &Arena,
         responder: &mut Responder,
     ) -> Result<(), SqlError> {
+        let shared = std::sync::Arc::clone(&self.shared);
+        let _commit = step_gate::CommitLock::enter(&shared.commit_lock);
         let _atomic_reads = self.atomic_block_read_scope();
         self.commit_with_cursor_reads(txn, guc, target, cursors, arena, responder, false)
     }
@@ -10325,6 +10345,8 @@ impl Engine {
         if let Some(owner) = txn.finish_commit_preparation() {
             self.cancel_read_owner(owner);
         }
+        let shared = std::sync::Arc::clone(&self.shared);
+        let _commit = step_gate::CommitLock::enter(&shared.commit_lock);
         let _atomic_reads = self.atomic_block_read_scope();
         let result = self.finish_txn(txn, guc, target);
         if result.is_ok() {
@@ -10985,6 +11007,12 @@ impl Engine {
     /// Rolls back the transaction a procedure's `ROLLBACK` ends. The calling
     /// statement continues, so its effect journal stays for later waits.
     pub(crate) fn rollback_txn_within_statement(&mut self, txn: &mut TxnState, guc: &GucState) {
+        assert!(
+            !step_gate::in_shared_step() || txn.changed_nothing(),
+            "a rollback with changes reached a shared step"
+        );
+        let shared = std::sync::Arc::clone(&self.shared);
+        let _commit = step_gate::CommitLock::enter(&shared.commit_lock);
         if txn.staged_commit().is_some() || self.publisher().transaction_publication.owns(txn.txid)
         {
             crate::logging::error_args(
@@ -14594,15 +14622,6 @@ impl Engine {
                     None => report_parse_error(responder, error, text)?,
                 }
                 return Ok(ExecutionStatus::Complete);
-            }
-            // A commit runs alone: a shared step stops before it, and its
-            // exclusive rerun resumes after the last statement.
-            if txn.is_implicit() && self.pending_copy.is_none() && step_gate::in_shared_step() {
-                return Ok(ExecutionStatus::Blocked {
-                    completed_statements: statement_count,
-                    output_mark: responder.mark(),
-                    wait: StatementWait::ExclusiveStep,
-                });
             }
             if !executed_any {
                 responder.empty_query_response()?;
@@ -32137,8 +32156,9 @@ impl EngineShared {
 
     fn atomic_block_read_scope(&self) -> Option<crate::checkpoint::AtomicBlockReadScope> {
         // An atomic scope never yields, so nothing after it could stop for
-        // an exclusive step.
-        step_gate::assert_exclusive("an atomic block-read scope");
+        // an exclusive step; a shared step opens one only to commit a
+        // transaction that changed nothing.
+        step_gate::assert_commit_owner("an atomic block-read scope");
         self.block_reads
             .as_ref()
             .map(crate::checkpoint::BlockReads::atomic_block_read_scope)

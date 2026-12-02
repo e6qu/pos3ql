@@ -75966,7 +75966,7 @@ fn scan_index_rows(
         let mut rows = 0u64;
         let mut row_bytes = 0u64;
         let mut packing = crate::storage::heap_layout::HeapPacking::new();
-        let mut pack = |bytes: &[u8], values: &[Datum]| -> Result<(u64, usize), SqlError> {
+        let mut pack = |values: &[Datum]| -> Result<(u64, usize), SqlError> {
             let schema = &schema[..definition.n_columns];
             packing.add(crate::storage::heap_layout::tuple_length(values, schema));
             Ok(packing.position())
@@ -75991,7 +75991,7 @@ fn scan_index_rows(
                         &crate::storage::SpilledValues { encoded: bytes, .. },
                     ) => bytes,
                 };
-                let position = pack(bytes, values)?;
+                let position = pack(values)?;
                 validate_values(spilled.rowid, values, position)?;
                 rows = rows.saturating_add(1);
                 row_bytes = row_bytes.saturating_add(bytes.len() as u64);
@@ -76002,7 +76002,7 @@ fn scan_index_rows(
             storage.with_row_bytes(table_index, rowid, home, |bytes| {
                 let mut values = [Datum::Null; MAX_COLUMNS];
                 rowenc::decode(bytes, schema, &mut values)?;
-                let position = pack(bytes, &values[..definition.n_columns])?;
+                let position = pack(&values[..definition.n_columns])?;
                 validate_values(rowid, &values[..definition.n_columns], position)?;
                 rows = rows.saturating_add(1);
                 row_bytes = row_bytes.saturating_add(bytes.len() as u64);
@@ -87880,7 +87880,6 @@ fn merge_target<'a>(
                 // was deleted.
                 let mut pair_target = target_vals[j];
                 let mut pair_physical = target_physical[j];
-                let mut pair_bytes = target_bytes[j];
                 let mut pair_row = selected_rows[j];
                 let mut by_source_actions = by_source;
                 let mut pair_lost = false;
@@ -87914,12 +87913,10 @@ fn merge_target<'a>(
                                 }
                                 Ok(MergeRowLock::Updated {
                                     row,
-                                    bytes,
                                     physical,
                                     target,
                                 }) => {
                                     pair_row = Some(row);
-                                    pair_bytes = bytes;
                                     pair_physical = physical;
                                     pair_target = target;
                                     if !by_source_actions {
@@ -88285,8 +88282,6 @@ fn merge_target<'a>(
                                             Ok(value) => value,
                                             Err(error) => return sql_fail(error),
                                         };
-                                        let catalog =
-                                            super::query::storage_catalog(storage, arena, txn.txid);
                                         value
                                     };
                                     new_values[ci] = value;
@@ -88295,9 +88290,6 @@ fn merge_target<'a>(
                                 physical_new[..row_definition.n_columns]
                                     .copy_from_slice(pair_physical);
                                 row_layout.overlay(&new_values, &mut physical_new);
-                                let mut pair_schema = [ColType::Bool; MAX_COLUMNS];
-                                row_definition.schema(&mut pair_schema);
-                                let pair_schema = &pair_schema[..row_definition.n_columns];
                                 if !match fire_partition_row_triggers(
                                     storage,
                                     txn,
@@ -89814,8 +89806,6 @@ enum MergeRowLock<'a> {
     /// its latest version, which the pair's actions are chosen again for.
     Updated {
         row: PhysicalRow,
-        /// The latest version's stored bytes, which `physical` decodes.
-        bytes: &'a [u8],
         physical: &'a [Datum<'a>],
         target: &'a [Datum<'a>],
     },
@@ -89867,7 +89857,6 @@ fn lock_merge_row<'a>(
             layout.project(physical, target);
             Ok(MergeRowLock::Updated {
                 row: PhysicalRow::local(table, rowid, snapshot),
-                bytes,
                 physical,
                 target,
             })
@@ -93212,7 +93201,6 @@ where
                     rows.push(encoded).map_err(|_| super::eval::arena_full())?;
                     return Ok(());
                 }
-                let source = vals;
                 let vals = coerce_insert_projection(
                     vals,
                     !statement.values_defaults.is_empty(),

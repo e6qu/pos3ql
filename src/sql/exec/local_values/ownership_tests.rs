@@ -17,7 +17,7 @@ fn local_slot_owners_preserve_values_on_failed_admission_and_return_capacity_on_
         let mut values = allocate_plpgsql_local_values(&pool, 3).unwrap();
         values[0] = Datum::Text(source.alloc_str("selected value").unwrap());
         values[1] = Datum::Int4(73);
-        assert!(values[2].value.is_null());
+        assert!(values[2].is_null());
         let held = pool.lease::<u8>(64).unwrap();
         let error = allocate_plpgsql_local_values(&pool, 1).err().unwrap();
         assert_eq!(error.sqlstate, "54000");
@@ -277,7 +277,7 @@ fn suspended_local_slots_drop_source_borrows_and_preserve_images_after_failed_re
         let suspended = values.suspend();
         assert_eq!(suspended.slots.as_ptr() as usize, address);
         assert_eq!(suspended.slots.slot(), slot);
-        assert!(suspended.iter().all(|slot| slot.value.is_null()));
+        assert!(suspended.iter().all(|slot| slot.is_null()));
         source.reset();
         source.alloc_slice_with(4096, |_| 0xffu8).unwrap();
         drop(source);

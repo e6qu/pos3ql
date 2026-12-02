@@ -71,7 +71,7 @@ fn bounded_consumer_stops_before_another_row_effect_and_keeps_unowned_errors() {
                     }
                     Ok(())
                 },
-                &mut |_, _| {
+                &mut |_| {
                     emitted += 1;
                     Ok(())
                 },
@@ -88,7 +88,7 @@ fn bounded_consumer_stops_before_another_row_effect_and_keeps_unowned_errors() {
                     "unowned source error"
                 ))
             },
-            &mut |_, _| panic!("source failed before any row"),
+            &mut |_| panic!("source failed before any row"),
         )
         .unwrap_err();
         assert_eq!(error.message.as_str(), "unowned source error");
@@ -191,8 +191,7 @@ fn pending_calls_own_nested_arguments_and_types_after_scratch_release_and_arena_
                     ),
                     arguments: PendingRoutineInvocation::capture_arguments(
                         &[Datum::Record(fields)],
-                        &[crate::sql::toast::DatumForm::Formed],
-                        &original,
+                                                &original,
                     )
                     .unwrap(),
                     argument_count: 1,
@@ -296,8 +295,7 @@ fn pending_call_argument_exhaustion_and_borrow_failures_preserve_the_owner() {
         assert_eq!(
             PendingRoutineInvocation::capture_arguments(
                 &[Datum::Text("x")],
-                &[crate::sql::toast::DatumForm::Formed],
-                &tiny,
+                                &tiny,
             )
             .err()
             .unwrap()

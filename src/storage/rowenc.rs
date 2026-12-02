@@ -336,14 +336,6 @@ pub(crate) fn encode(values: &[Datum], out: &mut [u8]) {
     }
 }
 
-/// The number of columns the encoded row `bytes` holds.
-pub(crate) fn encoded_column_count(bytes: &[u8]) -> Result<usize, SqlError> {
-    bytes
-        .get(..2)
-        .map(|count| u16::from_le_bytes([count[0], count[1]]) as usize)
-        .ok_or_else(|| sql_err!(sqlstate::PROTOCOL_VIOLATION, "corrupt row encoding"))
-}
-
 /// Splits a canonical stored row into its physical column payloads.  The
 /// payloads exclude the row header and null bitmap, so a columnar SST can
 /// retain exactly the bytes decoded by [`decode`] without constructing Datum

@@ -1965,7 +1965,7 @@ mod tests {
         let arena = Arena::new(&mut budget, "persistent projected row", 2048).unwrap();
         let mark = arena.mark();
         let encoded =
-            encode_projected_persistent_pub(&[Datum::Text("persistent")], &[], &arena).unwrap();
+            encode_projected_persistent_pub(&[Datum::Text("persistent")], &arena).unwrap();
         let _scratch = arena.alloc_slice_with(512, |_| 0xa5u8).unwrap();
         unsafe { arena.rewind_to(mark) };
         let _overwrite = arena.alloc_slice_with(1024, |_| 0x5au8).unwrap();

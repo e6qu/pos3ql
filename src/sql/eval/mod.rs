@@ -6177,9 +6177,6 @@ struct BinaryExpression<'expression, 'a> {
     right: &'expression Expr<'a>,
     search_catalog: bool,
     nulls: OperatorNulls,
-    /// The written operator expression, which a user-defined operator's
-    /// result is recorded against.
-    site: Option<&'expression Expr<'a>>,
 }
 
 fn validate_enum_operator_types<'a>(
@@ -7055,7 +7052,6 @@ fn eval_binary_values<'a>(
         right,
         search_catalog,
         nulls,
-        site,
     } = expression;
     let comparison = operators::Comparison::from_binary(operator);
     if search_catalog
@@ -7946,7 +7942,6 @@ fn eval_full_unpositioned<'a>(
             }
         }
         let position = super::query::input_progress::enter_expression(expression)?;
-        let written = expression;
         let bound;
         let expression = if let (
             Some(oid),
@@ -8745,7 +8740,6 @@ fn eval_full_inner<'a>(
                 right,
                 search_catalog: true,
                 nulls: OperatorNulls::RoutineStrictness,
-                site: Some(expression),
             },
             arena,
             params,
@@ -9212,7 +9206,6 @@ fn eval_full_inner<'a>(
                         right: args[1],
                         search_catalog: false,
                         nulls: OperatorNulls::RoutineStrictness,
-                        site: None,
                     },
                     arena,
                     params,
@@ -9235,7 +9228,6 @@ fn eval_full_inner<'a>(
                     star,
                     builtin: selected_builtin,
                     kind,
-                    site: Some(expression),
                 },
                 arena,
                 params,
@@ -11876,7 +11868,6 @@ pub(crate) fn builtin_operator_function<'a>(
                 right,
                 search_catalog: false,
                 nulls: OperatorNulls::RoutineStrictness,
-                site: None,
             },
             values[0],
             values[1],
@@ -11926,7 +11917,6 @@ pub(crate) fn call_builtin_oid<'a>(
                 star: false,
                 builtin: Some((oid, declaration.schema)),
                 kind: super::ast::CallKind::Routine,
-                site: None,
             },
             arena,
             values,
@@ -11943,8 +11933,6 @@ struct CallSyntax<'slice, 'text> {
     star: bool,
     builtin: Option<(i32, &'static str)>,
     kind: super::ast::CallKind,
-    /// The written call, which a routine's result is recorded against.
-    site: Option<&'slice Expr<'text>>,
 }
 
 impl CallSyntax<'static, 'static> {
@@ -11955,7 +11943,6 @@ impl CallSyntax<'static, 'static> {
             star: false,
             builtin: None,
             kind: super::ast::CallKind::Routine,
-            site: None,
         }
     }
 }
@@ -11975,7 +11962,6 @@ fn call<'a>(
         star,
         builtin,
         kind,
-        site,
     } = syntax;
     let args = if let Some((oid, _)) = builtin {
         if let Some(catalog) = hooks.catalog {

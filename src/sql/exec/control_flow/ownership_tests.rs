@@ -190,7 +190,6 @@ fn unfinished_returns_preserve_values_after_failed_capture_and_workspace_destruc
         let text = workspace.alloc_slice_with(1024, |_| b'r').unwrap();
         frames.progress = ExecutionProgress::Flow(TriggerFlow::Return(TriggerReturnValue::Value(
             Datum::Text(core::str::from_utf8(text).unwrap()),
-            crate::sql::toast::DatumForm::Formed,
         )));
         let held = rows.lease::<u8>(1024).unwrap();
         let (execution, error) = execution.suspend().err().unwrap();
@@ -585,7 +584,7 @@ fn numeric_positions_restore_parent_values_and_release_all_scope_references() {
                     .iter()
                     .all(|local| local.name == SqlName::EMPTY)
             );
-            assert!(workspace.values.iter().all(|slot| slot.value.is_null()));
+            assert!(workspace.values.iter().all(|slot| slot.is_null()));
             status.numeric_frames.restore(workspace);
         }
     });
@@ -1729,7 +1728,7 @@ fn suspended_execution_preserves_scopes_and_failed_restore_after_workspace_destr
         assert_eq!(execution.locals[1].type_mod, 4128);
         assert_eq!(execution.values[0], Datum::Text("outside counter"));
         assert!(
-            matches!(execution.values[1].value, Datum::Text(value) if value.len() == 4096 && value.bytes().all(|byte| byte == b'z'))
+            matches!(execution.values[1], Datum::Text(value) if value.len() == 4096 && value.bytes().all(|byte| byte == b'z'))
         );
         assert_eq!(
             execution.initialization,
@@ -1750,7 +1749,7 @@ fn suspended_execution_preserves_scopes_and_failed_restore_after_workspace_destr
         assert_eq!(current[2], Datum::Int4(1));
         assert_eq!(current[3], Datum::Int4(1));
         assert!(
-            matches!(current[1].value, Datum::Text(value) if value.len() == 256 && value.bytes().all(|byte| byte == b'b'))
+            matches!(current[1], Datum::Text(value) if value.len() == 256 && value.bytes().all(|byte| byte == b'b'))
         );
         let inner = frames.pop();
         frames.finish(
@@ -1770,7 +1769,7 @@ fn suspended_execution_preserves_scopes_and_failed_restore_after_workspace_destr
         );
         assert_eq!(execution.values[0], Datum::Text("outside counter"));
         assert!(
-            matches!(execution.values[1].value, Datum::Text(value) if value.len() == 256 && value.bytes().all(|byte| byte == b'b'))
+            matches!(execution.values[1], Datum::Text(value) if value.len() == 256 && value.bytes().all(|byte| byte == b'b'))
         );
         let root = frames.pop();
         frames.finish(
@@ -1876,7 +1875,7 @@ fn failed_frame_capture_preserves_live_scopes_and_drop_returns_paused_capacity()
             assert_eq!(values[0], Datum::Text("outside counter"));
             assert_eq!(values[2], Datum::Int4(1));
             assert!(
-                matches!(values[1].value, Datum::Text(value) if value.len() == 512 && value.bytes().all(|byte| byte == b'q'))
+                matches!(values[1], Datum::Text(value) if value.len() == 512 && value.bytes().all(|byte| byte == b'q'))
             );
         }
         execution.status.control_frames = Some(retained);

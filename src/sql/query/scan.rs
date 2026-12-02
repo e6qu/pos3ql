@@ -1226,7 +1226,6 @@ pub(crate) enum BoundRow<'a> {
 }
 
 /// A partition tree's row: its values and its stored bytes.
-type TreeRow<'a> = (&'a mut [Datum<'a>], &'a [u8]);
 
 /// Fixed physical-column demand for every base table in one source scan.
 ///
@@ -8438,7 +8437,7 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
             .alloc_slice_with(rows.len() * count, |_| Datum::Null)
             .map_err(|_| arena_full())?;
         for (at, &rowid) in rows.iter().enumerate() {
-            if let Some((values, _)) = self.row(member, rowid)? {
+            if let Some(values) = self.row(member, rowid)? {
                 for (key_at, key) in self.order.iter().enumerate() {
                     if let OrderKey::Column { column, .. } = key {
                         keys[at * count + key_at] = values[*column];
@@ -8451,7 +8450,11 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
 
     /// The row `rowid` of `member`, decoded into the tree's columns with the
     /// member's oid after them.
-    fn row(&self, member: &TreeMember<'a>, rowid: u64) -> Result<Option<TreeRow<'a>>, SqlError> {
+    fn row(
+        &self,
+        member: &TreeMember<'a>,
+        rowid: u64,
+    ) -> Result<Option<&'a mut [Datum<'a>]>, SqlError> {
         let storage = self.storage;
         let Some(state) = storage.row_state(member.leaf, rowid)? else {
             return Ok(None);
@@ -8471,7 +8474,7 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
             .mapping
             .project(&physical[..member.schema.len()], &mut values[..columns]);
         values[columns] = member.leaf_oid;
-        Ok(Some((values, bytes)))
+        Ok(Some(values))
     }
 
     /// The encoded length of the row `rowid` of `member`.
@@ -8491,7 +8494,7 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
     /// Whether `rowid` of `member` passes the scan's conditions, counted as
     /// the member's scan counts the rows its path reaches.
     fn passes(&self, member: &TreeMember<'a>, rowid: u64) -> Result<Option<bool>, SqlError> {
-        let Some((values, _)) = self.row(member, rowid)? else {
+        let Some(values) = self.row(member, rowid)? else {
             return Ok(None);
         };
         let row = crate::sql::exec::RowCtx {
@@ -8609,7 +8612,7 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
                 member.head = at;
                 return Ok(Some(at));
             }
-            let Some((values, _)) = self.row(member, member.rows[at])? else {
+            let Some(values) = self.row(member, member.rows[at])? else {
                 continue;
             };
             let row = crate::sql::exec::RowCtx {
@@ -8657,7 +8660,7 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
             return Ok(());
         }
         let rowid = member.rows[member.head];
-        let Some((values, _)) = self.row(member, rowid)? else {
+        let Some(values) = self.row(member, rowid)? else {
             return Ok(());
         };
         let row = crate::sql::exec::RowCtx {
@@ -9207,7 +9210,7 @@ pub(super) fn heap_pages_of_rows<'a>(
         .map_err(|_| arena_full())?;
     let mut packing = crate::storage::heap_layout::HeapPacking::new();
     let mut filled = 0usize;
-    let mut place = |rowid: u64, bytes: &[u8], values: &[Datum<'_>]| -> Result<(), SqlError> {
+    let mut place = |rowid: u64, values: &[Datum<'_>]| -> Result<(), SqlError> {
         let page = packing.add(crate::storage::heap_layout::tuple_length(values, schema));
         if filled < pages.len() {
             pages[filled] = (rowid, page);
@@ -9221,16 +9224,16 @@ pub(super) fn heap_pages_of_rows<'a>(
     scan.for_each_spilled_row_batch(arena, true, None, &mut |batch| {
         for row in batch {
             let mut values = [Datum::Null; MAX_COLUMNS];
-            let (bytes, values) = match row.representation {
+            let values = match row.representation {
                 crate::storage::SpilledRowRepresentation::Encoded(bytes) => {
                     rowenc::decode(bytes, schema, &mut values)?;
-                    (bytes, &values[..n_columns])
+                    &values[..n_columns]
                 }
                 crate::storage::SpilledRowRepresentation::Values(
-                    &crate::storage::SpilledValues { values, encoded },
-                ) => (encoded, values),
+                    &crate::storage::SpilledValues { values, .. },
+                ) => values,
             };
-            place(row.rowid, bytes, values)?;
+            place(row.rowid, values)?;
         }
         Ok(core::ops::ControlFlow::Continue(()))
     })?;
@@ -9238,7 +9241,7 @@ pub(super) fn heap_pages_of_rows<'a>(
         storage.with_row_bytes(slot, rowid, home, |bytes| {
             let mut values = [Datum::Null; MAX_COLUMNS];
             rowenc::decode(bytes, schema, &mut values)?;
-            place(rowid, bytes, &values[..n_columns])
+            place(rowid, &values[..n_columns])
         })?;
         Ok(core::ops::ControlFlow::Continue(()))
     })?;
@@ -9832,7 +9835,7 @@ fn scan_source_mode<'a>(
                             // Rows not yet in column blocks arrive encoded.
                             match spilled.representation {
                                 crate::storage::SpilledRowRepresentation::Values(
-                                    &crate::storage::SpilledValues { values, encoded },
+                                    &crate::storage::SpilledValues { values, .. },
                                 ) => {
                                     insert(
                                         Some(spilled.rowid),
@@ -9950,7 +9953,7 @@ fn scan_source_mode<'a>(
                     for spilled in rows {
                         let row = match spilled.representation {
                             crate::storage::SpilledRowRepresentation::Values(
-                                &crate::storage::SpilledValues { values, encoded },
+                                &crate::storage::SpilledValues { values, .. },
                             ) => BoundRow::Values {
                                 values,
                             },
@@ -10234,7 +10237,7 @@ fn scan_source_mode<'a>(
                     // Rows not yet in column blocks arrive encoded.
                     let probe = match spilled.representation {
                         crate::storage::SpilledRowRepresentation::Values(
-                            &crate::storage::SpilledValues { values, encoded },
+                            &crate::storage::SpilledValues { values, .. },
                         ) => BoundRow::Values {
                             values,
                         },
@@ -10907,7 +10910,7 @@ fn scan_source_mode<'a>(
                                                 bytes,
                                             ) => BoundRow::Encoded(bytes),
                                             crate::storage::SpilledRowRepresentation::Values(
-                                                &crate::storage::SpilledValues { values, encoded },
+                                                &crate::storage::SpilledValues { values, .. },
                                             ) => BoundRow::Values {
                                                 values,
                                             },
@@ -11436,7 +11439,7 @@ fn scan_source_mode<'a>(
                                 let this = index;
                                 index += 1;
                                 recycled(arena, recycle_rows, retain_match, || {
-                                    let Some((values, bytes)) = scan.row(&member, rowid)? else {
+                                    let Some(values) = scan.row(&member, rowid)? else {
                                         return Ok(true);
                                     };
                                     refresh_catalog_object_names(
@@ -11560,12 +11563,8 @@ fn scan_source_mode<'a>(
                             crate::storage::RelationColumnMap::new(logical, physical, arena)?;
                         let leaf_oid =
                             Datum::Oid(crate::sql::catalog::user_table_oid(storage, leaf) as u32);
-                        let mut physical_schema = [ColType::Bool; MAX_COLUMNS];
-                        physical.schema(&mut physical_schema);
-                        let physical_schema = &physical_schema[..physical.n_columns];
                         let mut visit = |rowid: Option<u64>,
-                                         physical_values: &[Datum<'a>],
-                                         encoded: Option<&[u8]>|
+                                         physical_values: &[Datum<'a>]|
                          -> Result<bool, SqlError> {
                             check_timeout()?;
                             if !foreign {
@@ -12350,7 +12349,7 @@ fn scan_source_mode<'a>(
                     params,
                     hooks,
                     None,
-                    &mut |_, _, _| {
+                    &mut |_, _| {
                         total += 1;
                         Ok(true)
                     },
@@ -12585,9 +12584,6 @@ fn scan_source_mode<'a>(
                 for &(leaf, first) in members {
                     let physical = definitions.definition(storage, leaf, txid)?;
                     let mapping = crate::storage::RelationColumnMap::new(logical, physical, arena)?;
-                    let mut physical_schema = [ColType::Bool; MAX_COLUMNS];
-                    physical.schema(&mut physical_schema);
-                    let physical_schema = &physical_schema[..physical.n_columns];
                     let leaf_oid =
                         Datum::Oid(crate::sql::catalog::user_table_oid(storage, leaf) as u32);
                     let mut ordinal = first;
@@ -12601,7 +12597,7 @@ fn scan_source_mode<'a>(
                         params,
                         hooks,
                         None,
-                        &mut |rowid, physical_values, encoded| {
+                        &mut |rowid, physical_values| {
                             check_timeout()?;
                             let this = ordinal;
                             ordinal += 1;
@@ -12762,7 +12758,7 @@ fn scan_source_mode<'a>(
                                             bytes,
                                         ) => BoundRow::Encoded(bytes),
                                         crate::storage::SpilledRowRepresentation::Values(
-                                            &crate::storage::SpilledValues { values, encoded },
+                                            &crate::storage::SpilledValues { values, .. },
                                         ) => BoundRow::Values {
                                             values,
                                         },
@@ -12843,10 +12839,9 @@ fn scan_source_mode<'a>(
     Ok(())
 }
 
-/// A member row's visitor: its identity, values and the table encoding that
-/// records its values' stored forms (none for a foreign member's row).
+/// A member row's visitor: its identity and values.
 type MemberRowVisitor<'v, 'a> =
-    dyn FnMut(Option<u64>, &[Datum<'a>], Option<&[u8]>) -> Result<bool, SqlError> + 'v;
+    dyn FnMut(Option<u64>, &[Datum<'a>]) -> Result<bool, SqlError> + 'v;
 
 /// Visits each row of `leaf`, a member of an expanded FROM item, with its
 /// identity (none for a foreign member's, which come from its server as a
@@ -12885,7 +12880,7 @@ fn for_each_member_row<'a>(
             &mut |bytes| {
                 let mut values = [Datum::Null; MAX_COLUMNS];
                 let width = crate::sql::exec::decode_projected_row_into(bytes, arena, &mut values)?;
-                visit(None, &values[..width], None)
+                visit(None, &values[..width])
             },
         );
     }
@@ -12898,16 +12893,16 @@ fn for_each_member_row<'a>(
     scan.for_each_spilled_row_batch(arena, recycle_rows, None, &mut |rows| {
         for row in rows {
             let mut decoded = [Datum::Null; MAX_COLUMNS];
-            let (values, encoded) = match row.representation {
+            let values = match row.representation {
                 crate::storage::SpilledRowRepresentation::Encoded(bytes) => {
                     rowenc::decode(bytes, schema, &mut decoded)?;
-                    (&decoded[..physical.n_columns], bytes)
+                    &decoded[..physical.n_columns]
                 }
                 crate::storage::SpilledRowRepresentation::Values(
-                    &crate::storage::SpilledValues { values, encoded },
-                ) => (values, encoded),
+                    &crate::storage::SpilledValues { values, .. },
+                ) => values,
             };
-            if !visit(Some(row.rowid), values, Some(encoded))? {
+            if !visit(Some(row.rowid), values)? {
                 aborted = true;
                 return Ok(core::ops::ControlFlow::Break(()));
             }
@@ -12921,7 +12916,7 @@ fn for_each_member_row<'a>(
         let bytes = storage.row_bytes(leaf, rowid, home, arena)?;
         let mut values = [Datum::Null; MAX_COLUMNS];
         rowenc::decode(bytes, schema, &mut values)?;
-        if !visit(Some(rowid), &values[..physical.n_columns], Some(bytes))? {
+        if !visit(Some(rowid), &values[..physical.n_columns])? {
             return Ok(core::ops::ControlFlow::Break(()));
         }
         Ok(core::ops::ControlFlow::Continue(()))

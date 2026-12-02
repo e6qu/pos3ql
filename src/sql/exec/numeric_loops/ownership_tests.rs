@@ -155,7 +155,7 @@ fn nested_frames_reuse_backing_and_release_references_before_scratch_rewinds() {
             // Both frames have cleared all references into this suffix.
             unsafe { arena.rewind_to(mark) };
             let outer = frames.take().unwrap();
-            assert!(outer.values.iter().all(|slot| slot.value.is_null()));
+            assert!(outer.values.iter().all(|slot| slot.is_null()));
             assert!(
                 outer
                     .locals
@@ -163,7 +163,7 @@ fn nested_frames_reuse_backing_and_release_references_before_scratch_rewinds() {
                     .all(|local| local.name == SqlName::EMPTY)
             );
             let inner = frames.take().unwrap();
-            assert!(inner.values.iter().all(|slot| slot.value.is_null()));
+            assert!(inner.values.iter().all(|slot| slot.is_null()));
             frames.restore(inner);
             frames.restore(outer);
             if let Some(prior) = prior_high_water {

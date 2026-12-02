@@ -87,6 +87,7 @@ mod spgist_catalog;
 pub(crate) mod stack_depth;
 pub(crate) mod statistics;
 pub(crate) mod text_parser;
+pub(crate) mod thread_carry;
 pub mod timezone;
 mod timezone_abbreviation_data;
 mod timezone_data;
@@ -144,6 +145,25 @@ std::thread_local! {
         const { core::cell::Cell::new(crate::storage::DatabaseOid::POSTGRES) };
     static EXECUTION_QUERY_WORKSPACE: core::cell::Cell<usize> =
         const { core::cell::Cell::new(0) };
+}
+
+/// This thread's execution identity and selected query workspace, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadCarry(i32, crate::storage::DatabaseOid, usize);
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(
+        EXECUTION_CONNECTION_ID.with(core::cell::Cell::get),
+        EXECUTION_DATABASE_OID.with(core::cell::Cell::get),
+        EXECUTION_QUERY_WORKSPACE.with(core::cell::Cell::get),
+    )
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(connection, database, workspace): ThreadCarry) {
+    EXECUTION_CONNECTION_ID.with(|cell| cell.set(connection));
+    EXECUTION_DATABASE_OID.with(|cell| cell.set(database));
+    EXECUTION_QUERY_WORKSPACE.with(|cell| cell.set(workspace));
 }
 
 pub(crate) fn set_execution_connection_id(connection_id: i32) {
@@ -825,6 +845,9 @@ pub struct Engine {
     /// introducing runtime allocation.
     work: QueryWorkspaces,
     max_connections: u32,
+    /// The SQL worker threads started, and how many take steps now.
+    max_sql_workers: usize,
+    sql_workers: usize,
     max_prepared_transactions: usize,
     max_locks_per_transaction: usize,
     commit_altered_tables: FixedVec<(usize, bool)>,
@@ -845,8 +868,10 @@ pub struct Engine {
     role_connections: FixedVec<RoleConnections>,
     database_connections: FixedVec<u16>,
     active_system_settings: ActiveSystemSettings,
-    object_store_credentials_reload_requested: bool,
+    configuration_reload_requested: bool,
     protocol_reset: ProtocolReset,
+    /// The SQL thread-locals while no thread holds the engine.
+    thread_state: Option<thread_carry::ThreadState>,
     clean_shutdown_path: std::path::PathBuf,
     #[cfg(test)]
     _test_data_dir_cleanup: Option<std::sync::Arc<crate::config::TestDataDirCleanup>>,
@@ -1002,7 +1027,7 @@ impl Drop for ConfigurationReloadScope {
         let engine = unsafe { &mut *self.engine };
         let guc = unsafe { &*self.guc };
         engine.reload_system_settings();
-        engine.object_store_credentials_reload_requested = true;
+        engine.configuration_reload_requested = true;
         engine
             .apply_system_settings(guc)
             .expect("stored system settings were validated before publication");
@@ -3950,6 +3975,32 @@ impl Engine {
         self.trigger_event_spill.clone()
     }
 
+    /// Records the `sql_workers` a configuration reload applied, which
+    /// `SHOW sql_workers` reports.
+    pub(crate) fn set_sql_workers(&mut self, workers: usize) {
+        assert!((1..=self.max_sql_workers).contains(&workers));
+        self.sql_workers = workers;
+    }
+
+    /// Moves the SQL thread-locals off the calling thread before another
+    /// thread runs the engine.
+    pub(crate) fn leave_thread(&mut self) {
+        assert!(
+            self.thread_state.is_none(),
+            "the engine's thread state is already detached"
+        );
+        self.thread_state = Some(thread_carry::ThreadState::leave());
+    }
+
+    /// Installs the SQL thread-locals on the calling thread, which now runs
+    /// the engine.
+    pub(crate) fn enter_thread(&mut self) {
+        self.thread_state
+            .take()
+            .expect("the engine's thread state is attached to another thread")
+            .enter();
+    }
+
     /// Selects one exclusively leased startup-reserved query workspace.
     pub(crate) fn select_query_workspace(&mut self, workspace: QueryWorkspaceId) {
         self.work.select(workspace);
@@ -4991,8 +5042,10 @@ impl Engine {
         self.active_system_settings.take_reload()
     }
 
-    pub(crate) fn take_object_store_credentials_reload(&mut self) -> bool {
-        core::mem::take(&mut self.object_store_credentials_reload_requested)
+    /// Whether `pg_reload_conf()` asked the server to reload its
+    /// configuration since the last call.
+    pub(crate) fn take_configuration_reload(&mut self) -> bool {
+        core::mem::take(&mut self.configuration_reload_requested)
     }
 
     pub(crate) fn role_can_connect(&self, login: RoleLogin) -> bool {
@@ -5508,6 +5561,8 @@ impl Engine {
             )?,
             work,
             max_connections: config.max_connections,
+            max_sql_workers: config.max_sql_workers,
+            sql_workers: config.sql_workers,
             max_prepared_transactions: config.max_prepared_transactions,
             max_locks_per_transaction: config.max_locks_per_transaction,
             commit_altered_tables: FixedVec::new(
@@ -5543,8 +5598,9 @@ impl Engine {
             role_connections,
             database_connections,
             active_system_settings: ActiveSystemSettings::new(active_system_settings),
-            object_store_credentials_reload_requested: false,
+            configuration_reload_requested: false,
             protocol_reset: ProtocolReset::None,
+            thread_state: None,
             clean_shutdown_path,
             #[cfg(test)]
             _test_data_dir_cleanup: config.test_data_dir_cleanup.clone(),
@@ -30283,6 +30339,12 @@ impl Engine {
         if name.eq_ignore_ascii_case("max_locks_per_transaction") {
             return Some(stack_format!(256, "{}", self.max_locks_per_transaction));
         }
+        if name.eq_ignore_ascii_case("max_sql_workers") {
+            return Some(stack_format!(256, "{}", self.max_sql_workers));
+        }
+        if name.eq_ignore_ascii_case("sql_workers") {
+            return Some(stack_format!(256, "{}", self.sql_workers));
+        }
         fixed_setting(name).map(crate::util::StackStr::from_str)
     }
 
@@ -30546,6 +30608,7 @@ pub(crate) const SETTING_NAMES: &[&str] = &[
     "max_locks_per_transaction",
     "max_parallel_workers_per_gather",
     "max_prepared_transactions",
+    "max_sql_workers",
     "min_parallel_index_scan_size",
     "min_parallel_table_scan_size",
     "parallel_setup_cost",
@@ -30566,6 +30629,7 @@ pub(crate) const SETTING_NAMES: &[&str] = &[
     "server_version",
     "server_version_num",
     "session_replication_role",
+    "sql_workers",
     "standard_conforming_strings",
     "statement_timeout",
     "synchronize_seqscans",

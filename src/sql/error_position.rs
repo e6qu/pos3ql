@@ -240,6 +240,18 @@ std::thread_local! {
     static CLIENT_QUERY: Cell<(*const u8, usize)> = const { Cell::new((core::ptr::null(), 0)) };
 }
 
+/// This thread's pending error position, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+pub(crate) struct ThreadCarry(Option<Pending>);
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(PENDING.with(|slot| slot.borrow_mut().take()))
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(pending): ThreadCarry) {
+    PENDING.with(|slot| *slot.borrow_mut() = pending);
+}
+
 struct ClientQueryScope(Option<(*const u8, usize)>);
 
 impl Drop for ClientQueryScope {

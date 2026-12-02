@@ -144,6 +144,22 @@ std::thread_local! {
         const { core::cell::RefCell::new(None) };
 }
 
+/// This thread's pending error diagnostic and deferred folding error, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+pub(crate) struct ThreadCarry(Option<Diagnostic>, Option<SqlError>);
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(
+        PENDING_DIAGNOSTIC.with(|slot| slot.borrow_mut().take()),
+        DEFERRED_FOLD_ERROR.with(|slot| slot.borrow_mut().take()),
+    )
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(diagnostic, fold_error): ThreadCarry) {
+    PENDING_DIAGNOSTIC.with(|slot| *slot.borrow_mut() = diagnostic);
+    DEFERRED_FOLD_ERROR.with(|slot| *slot.borrow_mut() = fold_error);
+}
+
 pub fn stash_diagnostic(detail: Option<DiagnosticText>, hint: Option<DiagnosticText>) {
     stash_full_diagnostic(Diagnostic::new(detail, hint, ErrorObjects::default()));
 }

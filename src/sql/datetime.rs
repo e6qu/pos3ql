@@ -2231,6 +2231,23 @@ std::thread_local! {
     static TRANSACTION_START: Cell<i64> = const { Cell::new(0) };
 }
 
+/// This thread's statement and transaction clocks, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadCarry(i64, i64);
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(
+        STATEMENT_START.with(Cell::get),
+        TRANSACTION_START.with(Cell::get),
+    )
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(statement, transaction): ThreadCarry) {
+    STATEMENT_START.with(|cell| cell.set(statement));
+    TRANSACTION_START.with(|cell| cell.set(transaction));
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct StatementClock {
     statement: i64,

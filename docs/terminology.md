@@ -66,8 +66,9 @@ definitions keep technical text consistent.
 - **retention**: keeping bytes or objects while a reader, recovery or backup still needs them.
 - **S3-compatible API**: the HTTP data-plane subset qualified against MinIO and compatible stores; no vendor SDK or control plane.
 - **snapshot**: the read position and transaction context that decide which row versions a read sees.
-- **SQL worker**: a thread that runs SQL CPU work. `max_sql_workers` are reserved at startup; `sql_workers` of them take work, and a configuration reload changes that number (planned; one worker today).
+- **SQL worker**: a thread that runs SQL CPU work. `max_sql_workers` are reserved at startup; `sql_workers` of them take work, and a configuration reload changes that number. Steps still run one at a time.
 - **SST**: sorted string table: an immutable object of versioned rows with index, filter and roster blocks. Writes create replacement objects instead of editing published ones.
+- **step**: one unit of a connection's work that a SQL worker runs: a ready protocol message, or a parked statement resumed once its wait ends. A connection's steps may run on different workers.
 - **stored form**: how PostgreSQL's TOAST stored a value (compressed, out of line, or as formed); a value passed on keeps it, and `pg_column_size` reports it. Not part of the public interface.
 - **value slot**: one typed SQL value entry; large values refer to bytes stored elsewhere, which the slot does not own.
 - **VOPR**: deterministic simulation that injects faults from a reproducible seed.

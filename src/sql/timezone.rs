@@ -105,6 +105,19 @@ std::thread_local! {
     static SESSION: Cell<Option<Timezone>> = const { Cell::new(None) };
 }
 
+/// This thread's session time zone, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadCarry(Option<Timezone>);
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(SESSION.with(Cell::get))
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(zone): ThreadCarry) {
+    SESSION.with(|cell| cell.set(zone));
+}
+
 /// Publishes the session zone for the statement about to run.
 pub fn set_session(zone: Timezone) {
     SESSION.with(|z| z.set(Some(zone)));

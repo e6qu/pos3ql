@@ -180,7 +180,7 @@ pub(crate) const UNRECORDED_ARGUMENTS: [DatumForm; crate::storage::MAX_ROUTINE_A
 /// the result finds it here by the calling expression and the datum's
 /// identity. Entries live in a fixed thread-local table: the newest result
 /// of each call expression replaces the oldest entry when the table is full.
-mod call_results {
+pub(crate) mod call_results {
     use super::DatumForm;
     use core::cell::{Cell, RefCell};
 
@@ -204,6 +204,22 @@ mod call_results {
     thread_local! {
         static ENTRIES: RefCell<[Entry; CAPACITY]> = const { RefCell::new([EMPTY; CAPACITY]) };
         static AGE: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// This thread's call results, which move with the engine between SQL
+    /// threads (see `crate::sql::thread_carry`).
+    pub(crate) struct ThreadCarry([Entry; CAPACITY], u64);
+
+    pub(crate) fn take_thread_carry() -> ThreadCarry {
+        ThreadCarry(
+            ENTRIES.with(|table| table.replace([EMPTY; CAPACITY])),
+            AGE.with(Cell::get),
+        )
+    }
+
+    pub(crate) fn put_thread_carry(ThreadCarry(entries, age): ThreadCarry) {
+        ENTRIES.with(|table| *table.borrow_mut() = entries);
+        AGE.with(|cell| cell.set(age));
     }
 
     pub(super) fn record(call: usize, identity: (usize, usize), form: DatumForm) {

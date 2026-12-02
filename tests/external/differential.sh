@@ -225,6 +225,9 @@ fi
 cat > "$WORK/p3.conf" <<EOF
 listen_addr = 127.0.0.1:${P3_PORT}
 data_dir = ${WORK}/p3data
+query_workspace_slots = 4
+max_sql_workers = 4
+sql_workers = 3
 object_store = ${POS3QL_DIFF_OBJECT_STORE:-off}
 max_tables = 64
 max_indexes = 64

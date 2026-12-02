@@ -12,9 +12,10 @@ results, errors and client behavior with PostgreSQL 18. Unsupported features
 return explicit errors; the [compatibility guide](docs/postgresql-18-compatibility.md)
 lists the limits.
 
-SQL runs on one CPU worker per server; a
-[reloadable pool of workers](PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)
-is planned. Object-store requests overlap, and transactions can share one
+SQL runs on a pool of CPU worker threads (`max_sql_workers`, with
+`sql_workers` of them active and changeable by configuration reload), but
+statement steps still take turns, one at a time; running them side by side
+is [planned](PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers). Object-store requests overlap, and transactions can share one
 durable upload. For example, a cached invoice can be read while another
 connection waits for storage. Speed and cost on separate machines have not
 been measured yet; that

@@ -45,6 +45,44 @@ tree and the packaged `/etc/pos3ql/pos3ql.conf`; physical limits are in
 | `error_text_leases` | yes | Long error texts held at once (e.g. `64`): one per message, DETAIL or HINT being reported, caught by an exception handler, or saved for a later report. |
 | `trigger_event_spill_bytes` | yes | Local file shared by all connections for queued `AFTER` trigger and foreign key events once a connection's `deferred_trigger_bytes` (default `256KiB`) is full; recreated empty at startup. `0` keeps every queue in memory, otherwise at least `64KiB` (e.g. `1GiB`). A statement queuing past both gets `54000`. |
 | `large_object_pages` | no (default `8192`, must be nonzero) | Resident 2 KiB large-object pages. |
+| `max_sql_workers` | no (default `1`) | SQL CPU worker threads started at startup, each with a 128 MiB query stack (address space, touched as used). 1 to `query_workspace_slots`, at most 64: every running statement step holds a query workspace, so more workers than workspaces could never all run. Changing it needs a restart. |
+| `sql_workers` | yes when `max_sql_workers` is set (default `1`) | How many of those workers run statement steps, 1 to `max_sql_workers`. A [configuration reload](#sql-workers) changes it. |
+
+### SQL workers
+
+Statements run on SQL CPU worker threads rather than on the thread that
+waits for sockets. `max_sql_workers` threads start with the server;
+`sql_workers` of them take work and the rest wait, owning no work. A
+connection is not tied to a worker: each step of its work (a protocol
+message, or resuming a statement that waited for storage or a lock) runs on
+whichever active worker is free.
+
+**Current behavior:** statement steps still run one at a time, so more
+workers do not yet make queries faster; they prepare the server for steps
+that run side by side ([PLAN.md](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)).
+
+**Example:** start with
+
+```text
+query_workspace_slots = 16
+max_sql_workers = 16
+sql_workers = 4
+```
+
+To move to 12 workers, edit the file to `sql_workers = 12` and send `SIGHUP`
+or run `SELECT pg_reload_conf()`. `SHOW sql_workers` then returns `12`. The
+change applies between statement steps: a worker leaving the active range has
+already finished its step, and no connection, transaction, cursor, prepared
+statement or running statement is interrupted or repeated.
+
+A reload rereads only `sql_workers` (and the object-store credential file);
+other settings apply at the next start. A value outside 1 to
+`max_sql_workers`, a duplicate or malformed `sql_workers` line, or an
+unreadable file keeps the current count, logs `sql_workers_reload_failed`
+and increases `pos3ql_sql_workers_reload_failures_total`. A changed
+`max_sql_workers` is logged as needing a restart. `SET sql_workers` fails
+with `55P02` (`parameter "sql_workers" cannot be changed now`), as
+PostgreSQL refuses a reload-only parameter.
 
 ## Operational listener
 
@@ -159,10 +197,17 @@ Scrape `/metrics` from the private network. Suggested first alerts:
 | `pos3ql_up == 0` | Process or operational listener unreachable. |
 | `pos3ql_ready == 0` | Stop routing new work; inspect publication errors. |
 | `pos3ql_object_store_credential_reload_failures_total` increases | Fix the credential file and reload. |
+| `pos3ql_sql_workers_reload_failures_total` increases | Fix `sql_workers` in the configuration file and reload; the log line names the problem. |
 | Connections near `pos3ql_postgres_connection_capacity` | Raise the startup limit or reduce client concurrency. |
 | WAL or row-heap use near capacity | Check checkpoint progress and object-store latency. |
 | Sustained object read latency, cache misses, or prefetch saturation | Compare the working set with cache and object-read slot capacities. |
 | `pos3ql_result_stream_spooled_total{reason="capacity"}` grows | Large results queue in the spool (or paged portals buffer in `portal_result_bytes`) because their read position exceeds `result_stream_bytes`, their sort or hash table did not fit the free `plan_build_bytes`, or suspended portals hold all `result_stream_slots`; raise the setting that applies, checkpoint more often, or finish one portal before paging the next. |
+
+SQL worker series: `pos3ql_sql_workers_max` (`max_sql_workers`),
+`pos3ql_sql_workers` (`sql_workers` in effect), `pos3ql_sql_workers_parked`
+(threads waiting for work), `pos3ql_sql_worker_busy_seconds_total{worker="N"}`
+and `pos3ql_sql_worker_steps_total{worker="N"}` per worker, and
+`pos3ql_sql_workers_reload_successes_total` and `_failures_total`.
 
 Counters reset at process start. Block-object request counters cover
 immutable SST traffic through the cache stack only, not root, commit-batch,

@@ -161,6 +161,28 @@ std::thread_local! {
     static TABLE_REWRITE_CONTEXT: core::cell::Cell<Option<TableRewriteContext>> = const { core::cell::Cell::new(None) };
 }
 
+/// This thread's session and current role and database name, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+pub(crate) struct ThreadCarry(
+    crate::storage::SessionIdentity,
+    crate::storage::SessionIdentity,
+    crate::util::StackStr<64>,
+);
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(
+        SESSION_USER.with(core::cell::Cell::get),
+        CURRENT_USER.with(core::cell::Cell::get),
+        CURRENT_DATABASE.with(|name| *name.borrow()),
+    )
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(session, current, database): ThreadCarry) {
+    SESSION_USER.with(|cell| cell.set(session));
+    CURRENT_USER.with(|cell| cell.set(current));
+    CURRENT_DATABASE.with(|name| *name.borrow_mut() = database);
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct TableRewriteContext {
     pub relation_oid: i32,

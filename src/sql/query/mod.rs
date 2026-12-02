@@ -2617,6 +2617,35 @@ thread_local! {
     static RESUMABLE_ROW: Cell<bool> = const { Cell::new(false) };
 }
 
+/// This thread's statement deadline, effect epochs, routine log numbering and resumable-row flag, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadCarry {
+    deadline: i64,
+    invocation_log_ids: u64,
+    statement_effects: u64,
+    unreplayable_effects: u64,
+    resumable_row: bool,
+}
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry {
+        deadline: DEADLINE.with(Cell::get),
+        invocation_log_ids: INVOCATION_LOG_IDS.with(Cell::get),
+        statement_effects: STATEMENT_EFFECT_EPOCH.with(Cell::get),
+        unreplayable_effects: UNREPLAYABLE_EFFECT_EPOCH.with(Cell::get),
+        resumable_row: RESUMABLE_ROW.with(Cell::get),
+    }
+}
+
+pub(crate) fn put_thread_carry(carry: ThreadCarry) {
+    DEADLINE.with(|cell| cell.set(carry.deadline));
+    INVOCATION_LOG_IDS.with(|cell| cell.set(carry.invocation_log_ids));
+    STATEMENT_EFFECT_EPOCH.with(|cell| cell.set(carry.statement_effects));
+    UNREPLAYABLE_EFFECT_EPOCH.with(|cell| cell.set(carry.unreplayable_effects));
+    RESUMABLE_ROW.with(|cell| cell.set(carry.resumable_row));
+}
+
 /// Changes whenever a statement starts an effect that a later attempt
 /// cannot replay, such as a volatile built-in function's result.
 pub(crate) fn unreplayable_effect_epoch() -> u64 {

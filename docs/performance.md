@@ -86,8 +86,9 @@ transfer/CPU cost. That is at least 40 ms per batch, at most 25 batches/s. With
 an optimistic 200 committed transactions/s; one per batch gives 25. The server
 promises neither these rates nor any batch occupancy.
 
-**CPU.** SQL runs on one CPU worker
-([several workers are planned](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). If
+**CPU.** SQL statement steps run one at a time, on any of the
+`sql_workers` worker threads
+([running them side by side is planned](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). If
 processing costs an assumed 2 ms per operation, that worker completes at most
 500 operations/s before maintenance and scheduling. Network and CPU ceilings
 cannot simply be added.

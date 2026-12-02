@@ -603,6 +603,19 @@ thread_local! {
     static PLPGSQL_USED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// This thread's PL/pgSQL load flag, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadCarry(bool);
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(PLPGSQL_USED.with(Cell::get))
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(used): ThreadCarry) {
+    PLPGSQL_USED.with(|cell| cell.set(used));
+}
+
 /// Records that the running statement compiled PL/pgSQL, which loads it as
 /// PostgreSQL loads its library on first use.
 pub(crate) fn note_plpgsql_use() {
@@ -5241,6 +5254,8 @@ pub(crate) fn validate_search_path(value: &str) -> Result<(), SqlError> {
 #[derive(Clone, Copy)]
 enum ReadOnlyParameterContext {
     Startup,
+    /// Set by the configuration file and applied by a reload.
+    Reload,
     Internal,
 }
 
@@ -5250,11 +5265,15 @@ fn read_only_parameter_context(name: &str) -> Option<ReadOnlyParameterContext> {
         "max_connections",
         "max_locks_per_transaction",
         "max_prepared_transactions",
+        "max_sql_workers",
     ]
     .iter()
     .any(|parameter| name.eq_ignore_ascii_case(parameter))
     {
         return Some(ReadOnlyParameterContext::Startup);
+    }
+    if name.eq_ignore_ascii_case("sql_workers") {
+        return Some(ReadOnlyParameterContext::Reload);
     }
     if [
         "server_version",
@@ -5288,6 +5307,11 @@ fn read_only_parameter(name: &str) -> SqlError {
         Some(ReadOnlyParameterContext::Startup) => sql_err!(
             sqlstate::CANT_CHANGE_RUNTIME_PARAM,
             "parameter \"{}\" cannot be changed without restarting the server",
+            name
+        ),
+        Some(ReadOnlyParameterContext::Reload) => sql_err!(
+            sqlstate::CANT_CHANGE_RUNTIME_PARAM,
+            "parameter \"{}\" cannot be changed now",
             name
         ),
         _ => sql_err!(

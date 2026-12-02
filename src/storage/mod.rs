@@ -17196,6 +17196,23 @@ thread_local! {
         const { Cell::new(VisibilityContext::all()) };
 }
 
+/// This thread's search path and row visibility, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadCarry(PathContext, VisibilityContext);
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(
+        EXECUTION_PATH.with(Cell::get),
+        EXECUTION_VISIBILITY.with(Cell::get),
+    )
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(path, visibility): ThreadCarry) {
+    EXECUTION_PATH.with(|cell| cell.set(path));
+    EXECUTION_VISIBILITY.with(|cell| cell.set(visibility));
+}
+
 #[derive(Clone, Copy)]
 struct VisibilityContext {
     /// A row's own-transaction pending change is visible only when its command

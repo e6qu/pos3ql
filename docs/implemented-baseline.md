@@ -18,7 +18,8 @@ work. Unfinished work lives only in [PLAN.md](../PLAN.md).
 | Operate and replace a server | Readiness, metrics, credential reload, packages and passive-candidate promotion | [Operations](operations.md) |
 | Query documents | JSON, JSONB, JSON paths and SQL/XML in their stated forms | [JSON](sql-json.md), [XML](sql-xml.md) |
 
-SQL runs on one CPU worker. Several storage requests can be in flight, and
+SQL runs on `sql_workers` CPU worker threads, one statement step at a time
+([operations](operations.md#sql-workers)). Several storage requests can be in flight, and
 cached work runs while another query waits for storage. The
 [execution model](architecture.md#execution-model) lists the paths that still
 block that worker.

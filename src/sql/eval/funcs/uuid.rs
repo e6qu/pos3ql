@@ -34,6 +34,19 @@ std::thread_local! {
     static PREVIOUS_UUID_V7_NS: Cell<i64> = const { Cell::new(0) };
 }
 
+/// This thread's last UUIDv7 time, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadCarry(i64);
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(PREVIOUS_UUID_V7_NS.with(Cell::get))
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(previous): ThreadCarry) {
+    PREVIOUS_UUID_V7_NS.with(|cell| cell.set(previous));
+}
+
 fn undefined_function(name: &str, argument: Option<ColType>) -> SqlError {
     let arguments = argument.map_or_else(crate::util::StackStr::<64>::new, |argument| {
         stack_format!(64, "{}", argument.name())

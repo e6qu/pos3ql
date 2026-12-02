@@ -1650,9 +1650,11 @@ A query reading one table, a join of analyzed tables, and the scan of an
 costs and return rows in that plan's order; `EXPLAIN` prints the same plan.
 [Query planning](query-planning.md) lists the covered shapes, the figures
 `EXPLAIN ANALYZE` and `BUFFERS` report, and the planner settings. Where
-PostgreSQL could choose a path pos3ql does not model, `EXPLAIN` fails with
-`0A000` naming the shape, for example `EXPLAIN of a scan of one table with a
-GiST index is not supported`.
+PostgreSQL could choose a path pos3ql does not model, `EXPLAIN` prints the plan
+pos3ql runs, with pos3ql's own costs and figures, in PostgreSQL's format. Plans,
+costs and `EXPLAIN` figures are not part of the compatibility promise; results,
+errors and the output format are. A few `MERGE` shapes and join conditions the
+deparser cannot print still fail `EXPLAIN` with `0A000`.
 
 Index names describe SQL behavior, not PostgreSQL's page layout; native index
 callbacks are not available. MVCC visibility and SQL rechecks decide every
@@ -1813,21 +1815,13 @@ workspace of `work_arena_bytes`, fixed at startup. Exhausting any of these
 fails with `54000` naming it, whatever `work_mem` says; raise the reservation
 and restart.
 
-After a session runs or explains a hash aggregate (a hashed `GROUP BY` or
-`DISTINCT`) with `work_mem` below 1MB, PostgreSQL may reuse that
-aggregate's memory for a later one, changing its row order in ways pos3ql
-cannot follow. From the next statement on, such a later hash aggregate
-fails with `0A000` ("the memory of a hash aggregate after an earlier hash
-aggregate of this session ran with work_mem below 1MB is not supported")
-while its table is small. For example:
-
-```sql
-SET work_mem = '64kB';
-EXPLAIN SELECT DISTINCT a FROM big;   -- plans a 64kB hash aggregate
-SELECT DISTINCT a FROM big;           -- 0A000 once its table outgrows 1 kB
-```
-
-Start a new session, or keep `work_mem` at 1MB or more, to avoid it.
+A hash aggregate (a hashed `GROUP BY` or `DISTINCT`) is sized by pos3ql's own
+memory accounting against `work_mem`, whatever its grouping columns and
+aggregates. After a session runs one with `work_mem` below 1MB, PostgreSQL may
+reuse that aggregate's memory for a later one, which changes the later one's
+`EXPLAIN ANALYZE` memory figures and its row order without `ORDER BY`; pos3ql
+does not follow that reuse, so its figures and that unspecified order are its
+own. Add `ORDER BY` when the order matters.
 
 ### Planner settings
 
@@ -1985,7 +1979,8 @@ read `FOR UPDATE` and each is changed with `... WHERE ctid = $1`. A direct
 or a stored generated column, runs row by row (`differential_exact/506`). A
 grouped query whose keys and `WHERE` ship is sent as one grouped remote query
 (`507`); joins are not sent, so a foreign table joined with other relations is
-read whole and joined here, and `EXPLAIN` of such a query fails with `0A000`.
+read whole and joined here, and `EXPLAIN` of such a query prints that join over
+the `Foreign Scan`.
 Connection options beyond host, hostaddr, port, dbname, user, password,
 connect_timeout, application_name and sslmode fail with `HV00D`; the host must
 be a numeric address ([B-351](../BUGS.md)). A failed connection reports

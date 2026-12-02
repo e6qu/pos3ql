@@ -723,16 +723,12 @@ pub(crate) fn plan_grouping_sets<'a>(
             if available > 0.0 && rollups.len() > 1 {
                 let scale = (available / (20.0 * rollups.len() as f64)).max(1.0);
                 let capacity = (available / scale).floor() as usize;
+                // The knapsack weighs the first 64 hashable rollups; the
+                // rest stay sorted.
                 let mut weights = [0usize; 64];
                 let mut items = 0;
                 for rollup in &rollups[1..] {
-                    if rollup.hashable {
-                        if items == weights.len() {
-                            return Err(crate::sql_err!(
-                                crate::sql::eval::sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                                "EXPLAIN of more than 64 hashable grouping set rollups is not supported"
-                            ));
-                        }
+                    if rollup.hashable && items < weights.len() {
                         let size = table_size(query, rollup.groups);
                         weights[items] = (size / scale).floor().min(capacity as f64 + 1.0) as usize;
                         items += 1;
@@ -749,7 +745,7 @@ pub(crate) fn plan_grouping_sets<'a>(
                     kept.push(rollups[0]).map_err(|_| arena_full())?;
                     let mut item = 0;
                     for rollup in &rollups[1..] {
-                        if rollup.hashable {
+                        if rollup.hashable && item < weights.len() {
                             if chosen & (1 << item) != 0 {
                                 for &set in rollup.sets {
                                     hash_sets.push(set).map_err(|_| arena_full())?;

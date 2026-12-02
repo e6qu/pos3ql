@@ -204,10 +204,6 @@ pub(crate) struct NodeCounters {
     pub(crate) memoize: Option<MemoizeStats>,
     /// The pages the node itself read and changed, without its inputs'.
     pub(crate) buffers: BufferUsage,
-    /// A page model counted the node's pages.
-    pub(crate) paged: bool,
-    /// The node wrote rows the page model does not cover.
-    pub(crate) unmodeled: bool,
     /// The rows an `INSERT ... ON CONFLICT` found conflicting.
     pub(crate) conflicts: u64,
 }
@@ -1365,8 +1361,6 @@ impl Slot {
                     temp_read: 0,
                     temp_written: 0,
                 },
-                paged: false,
-                unmodeled: false,
                 conflicts: 0,
             },
             open: 0,
@@ -2257,7 +2251,6 @@ impl Node {
                 slot.page_loop.misses = crate::store::thread_misses();
             }
             slot.pages = Some(model);
-            slot.counters.paged = true;
         });
     }
 
@@ -2266,18 +2259,12 @@ impl Node {
     pub(crate) fn add_buffers(self, usage: BufferUsage) {
         self.with(|slot, _| {
             slot.counters.buffers = slot.counters.buffers.plus(usage);
-            slot.counters.paged = true;
         });
     }
 
     /// Counts a row an `INSERT ... ON CONFLICT` found conflicting.
     pub(crate) fn conflicted(self) {
         self.with(|slot, _| slot.counters.conflicts = slot.counters.conflicts.saturating_add(1));
-    }
-
-    /// Marks the node as having written rows the page model does not cover.
-    pub(crate) fn unmodeled(self) {
-        self.with(|slot, _| slot.counters.unmodeled = true);
     }
 
     /// Counts a read of heap page `page`, unless it is the page the scan

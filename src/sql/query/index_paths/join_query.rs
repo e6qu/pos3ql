@@ -346,10 +346,6 @@ pub(crate) struct ModeledJoin<'a> {
     /// the plan's relation numbers name; `None` when the plan's relations
     /// are the written FROM's entries.
     pub(crate) nested: Option<NestedMembers<'a>>,
-    /// Two scans of one table joined on columns a unique index covers,
-    /// which PostgreSQL 18's `remove_useless_self_joins` may merge into
-    /// one scan, and which the search does not remove.
-    pub(crate) self_join: bool,
     /// The scan read in each removed self-join relation's place.
     pub(crate) kept_for: KeptFor<'a>,
 }
@@ -2834,13 +2830,6 @@ fn modeled_join_over<'p, 'a: 'p>(
         SelfJoins {
             kept_for: per_relation(arena, n, None)?,
             removed: Relids::EMPTY,
-            declined: removable_self_join(
-                storage,
-                txid,
-                scope,
-                &prepared,
-                removed | lateral_relids,
-            ),
         }
     } else {
         remove_self_joins(
@@ -2866,7 +2855,6 @@ fn modeled_join_over<'p, 'a: 'p>(
         }
     }
     removed |= self_joins.removed;
-    let self_join = self_joins.declined;
     let kept_for = self_joins.kept_for;
     // The query reads each removed scan's columns from the kept one.
     let kept = |table: usize| kept_for[table].map_or(table, usize::from);
@@ -5675,7 +5663,6 @@ fn modeled_join_over<'p, 'a: 'p>(
             .map_err(|_| crate::sql::eval::arena_full())?,
         expressions,
         nested: None,
-        self_join,
         kept_for,
     }))
 }
@@ -5792,12 +5779,10 @@ fn join_is_removable(
 /// removed relation's place.
 pub(crate) type KeptFor<'a> = &'a [Option<u8>];
 
-/// The self-joins removed and whether one the model does not remove
-/// (an expression or subquery reads a scan) may be one PostgreSQL removes.
+/// The self-joins removed: the relation kept in each removed one's place.
 struct SelfJoins<'a> {
     kept_for: &'a mut [Option<u8>],
     removed: Relids,
-    declined: bool,
 }
 
 /// `expression` reading each relation `kept` maps to another from that
@@ -6032,7 +6017,6 @@ fn remove_self_joins<'p, 'a>(
     let mut joins = SelfJoins {
         kept_for: per_relation(arena, scope.n, None)?,
         removed: Relids::EMPTY,
-        declined: false,
     };
     if crate::sql::guc::planner_value("enable_self_join_elimination") == 0.0 {
         return Ok(joins);
@@ -6160,7 +6144,6 @@ fn remove_self_joins_one_group<'p, 'a>(
                 (Relids::of(expression.rel) | expression.reads) & r_bit != Relids::EMPTY
             });
             if unmodeled {
-                joins.declined = true;
                 continue;
             }
             if non_unique[k] & r_bit != Relids::EMPTY {
@@ -6352,79 +6335,6 @@ fn remove_self_joins_one_group<'p, 'a>(
     }
     joins.removed |= result;
     Ok(result)
-}
-
-/// Whether `remove_useless_self_joins` may remove one of two scans of the
-/// same table that no outer join separates: the columns one class equates
-/// between them cover a unique index (`innerrel_is_unique_ext`). A
-/// superset of PostgreSQL's removals, for `EXPLAIN` to refuse rather than
-/// print a join PostgreSQL does not run.
-fn removable_self_join(
-    storage: &Storage,
-    txid: u32,
-    scope: &QueryScope<'_>,
-    prepared: &join_tree::Prepared,
-    removed: Relids,
-) -> bool {
-    if crate::sql::guc::planner_value("enable_self_join_elimination") == 0.0 {
-        return false;
-    }
-    let n = scope.n;
-    for r in 0..n {
-        for k in r + 1..n {
-            if removed & (Relids::of(r) | Relids::of(k)) != Relids::EMPTY
-                || scope.slots[r] != scope.slots[k]
-            {
-                continue;
-            }
-            let (r_bit, k_bit): (Relids, Relids) = (Relids::of(r), Relids::of(k));
-            if prepared.specials[..prepared.special_count]
-                .iter()
-                .any(|info| {
-                    (info.syn_left & r_bit != Relids::EMPTY)
-                        != (info.syn_left & k_bit != Relids::EMPTY)
-                        || (info.syn_right & r_bit != Relids::EMPTY)
-                            != (info.syn_right & k_bit != Relids::EMPTY)
-                })
-            {
-                continue;
-            }
-            let mut covered = 0u64;
-            for class in prepared.classes() {
-                let plain = |rel: usize| {
-                    class.members().iter().filter(move |member| {
-                        usize::from(member.rel) == rel
-                            && member.nulling == Relids::EMPTY
-                            && member.reads == Relids::EMPTY
-                            && member.column < 64
-                            && member.expression_id().is_none()
-                    })
-                };
-                for member in plain(k) {
-                    if plain(r).any(|other| other.column == member.column) {
-                        covered |= 1 << member.column;
-                    }
-                }
-            }
-            if covered == 0 {
-                continue;
-            }
-            let mut unique = false;
-            crate::sql::catalog::planner_indexes(storage, txid, scope.slots[k], &mut |index| {
-                unique |= index.unique
-                    && index.immediate
-                    && (0..index.n_cols).all(|position| {
-                        !index.expression_keys[position]
-                            && index.columns[position] < 64
-                            && covered & 1 << index.columns[position] != 0
-                    });
-            });
-            if unique {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 fn and<'a>(

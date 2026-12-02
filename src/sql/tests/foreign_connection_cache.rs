@@ -801,15 +801,22 @@ fn postgres_fdw_sends_initplan_values_as_parameters() {
 }
 
 #[test]
-fn explain_rejects_joins_over_foreign_scans() {
+fn explain_prints_joins_over_foreign_scans_as_pos3ql_runs_them() {
     let (_log, mut engine, mut budget) = scripted_table();
     for query in [
-        "EXPLAIN SELECT a.id FROM ft a JOIN ft b ON a.id = b.id",
-        "EXPLAIN SELECT x FROM (VALUES (3)) v(x) WHERE x IN (SELECT id FROM ft)",
-        "EXPLAIN SELECT * FROM (SELECT id FROM ft LIMIT 3) s \
+        "EXPLAIN (COSTS OFF) SELECT a.id FROM ft a JOIN ft b ON a.id = b.id",
+        "EXPLAIN (COSTS OFF) SELECT x FROM (VALUES (3)) v(x) WHERE x IN (SELECT id FROM ft)",
+        "EXPLAIN (COSTS OFF) SELECT * FROM (SELECT id FROM ft LIMIT 3) s \
          JOIN (VALUES (1)) v(x) ON s.id = v.x",
     ] {
         let rows = run_with(&mut engine, &mut budget, query);
-        assert_eq!(error_sqlstates(&rows), ["0A000"], "{query}");
+        assert!(error_sqlstates(&rows).is_empty(), "{query}");
+        assert!(
+            data_rows(&rows)
+                .iter()
+                .any(|line| line.contains("Foreign Scan on ft")),
+            "{query}: {:?}",
+            data_rows(&rows)
+        );
     }
 }

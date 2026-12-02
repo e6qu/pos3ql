@@ -102,12 +102,15 @@ other commit work, replication apply and a few write steps still block the worke
 ([execution model](docs/architecture.md#execution-model)).
 
 The planner is a port of PostgreSQL 18's, and many tests compare its plans,
-costs and `EXPLAIN` figures exactly. 55 distinct `EXPLAIN` refusals exist only
-because pos3ql cannot reproduce a PostgreSQL figure, as do some hash aggregate
-refusals. Values without a PostgreSQL size are now sized as pos3ql forms them
-instead of being refused, and the differential harness compares results
-without an outer `ORDER BY` as sets. The
-[public interface](#the-public-interface) above retires the rest of that goal.
+costs and `EXPLAIN` figures exactly. `EXPLAIN` now prints the plan pos3ql
+runs, with its own figures, where it used to refuse a shape or figure it could
+not reproduce; hash aggregates are sized by pos3ql's own accounting, and a
+grouping whose hash order pos3ql does not replay returns its rows in key
+order. Values without a PostgreSQL size are sized as pos3ql forms them, and
+the differential harness compares results without an outer `ORDER BY` as
+sets. A few `MERGE` shapes and join conditions outside the deparser still
+fail `EXPLAIN` (below). The [public interface](#the-public-interface) above
+retires the rest of that goal.
 
 The project's core bet, that commits through object storage give useful
 latency and cost compared with PostgreSQL, is untested: the newest comparison
@@ -253,22 +256,38 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 **Remove refusals that guard only an internal figure:**
 
-- [ ] `EXPLAIN`, `EXPLAIN ANALYZE`, `BUFFERS` and `VERBOSE` describe the plan
-  pos3ql runs, with its own figures, for every statement pos3ql can run. This
-  removes the 55 `EXPLAIN` refusals (windows, subplans, partition and
-  inheritance members, foreign members, `MERGE`, `ON CONFLICT`, `LATERAL`
-  while `enable_memoize` is on, joins and writes outside the join search,
-  hash aggregates and sorts without a PostgreSQL memory figure, bounded sorts,
-  pruning by a subquery value, among others) and the legacy `EXPLAIN` path.
-- [ ] Hash aggregates over more than
-  seven grouping columns or with `json_agg`, `range_agg`, ordered-set,
-  `array_agg` of arrays and `min`/`max` of arrays, records and bit-string
-  transition states; hash aggregates after a session ran one under `work_mem`
-  below 1MB (the `aset.c` recycled-context model); hash joins on keys without
-  a ported hash function (`numeric`) that outgrow one batch. pos3ql sizes them
-  by its own memory accounting against `work_mem`.
-- [ ] `EXPLAIN (ANALYZE, BUFFERS)` of a write that compresses a value works;
-  a btree entry over 2,704 bytes that fits only if PostgreSQL compresses a
+- [x] `EXPLAIN`, `EXPLAIN ANALYZE`, `BUFFERS` and `VERBOSE` describe the plan
+  pos3ql runs, with its own figures: windows, subplans, partition and
+  inheritance members, foreign members and joins over foreign scans,
+  `ON CONFLICT`, `LATERAL` while `enable_memoize` is on, self-joins and joins
+  outside the join search, writes with subqueries or joined through an index,
+  uninlined SQL functions, parallel-scan candidates, rule actions inserting
+  several rows, hash aggregates and sorts without a PostgreSQL memory figure,
+  bounded sorts, merge joins that spill, and pruning by a subquery value.
+  `VERBOSE` omits an `Output:` line the deparser cannot print; `BUFFERS`
+  counts nothing for pages outside its model. The legacy `EXPLAIN` path stays:
+  it is the plan pos3ql's executor runs for shapes the ported planner does not
+  model.
+- [ ] `EXPLAIN` of the `MERGE` shapes the plan builder does not model (into a
+  view, `ONLY` a partitioned table, a target with a foreign member or row
+  security; from a source other than a table or `VALUES`, or a table with row
+  security or descendants; an `ON` condition with a subquery or one the
+  builder does not split; a filtered `VALUES` source; a nested loop that keeps
+  the target's unmatched rows) and of join keys and conditions the deparser
+  cannot print. Blocker: a plan builder for pos3ql's general `MERGE` executor
+  and deparser coverage of those expressions; until then they fail with
+  `0A000` rather than print a plan that is not the one run.
+- [x] Hash aggregates over more than seven grouping columns, with transition
+  states outside the memory model (`json_agg`, `range_agg`, ordered-set,
+  `array_agg` of arrays, `min`/`max` of arrays, records and bit strings), or
+  after a session ran one under `work_mem` below 1MB, are sized by pos3ql's
+  own accounting against `work_mem`. A grouping or `DISTINCT` whose hash order
+  pos3ql does not replay returns its rows in key order. Hash joins, `Memoize`
+  and hashed unique-ification hash enum, array, range, record and `jsonb`
+  keys with their types' hash functions.
+- [x] `EXPLAIN (ANALYZE, BUFFERS)` of a write that compresses a value works,
+  counting the row as pos3ql forms it.
+- [ ] A btree entry over 2,704 bytes that fits only if PostgreSQL compresses a
   value whose compression pos3ql does not model (`an entry of index ... is
   not supported`) is decided without the model, once the index size error
   becomes pos3ql's own limit.
@@ -281,7 +300,7 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   public behavior depends on it: TOAST stored-form tracking for sizes (with a
   durable format version change, as rows record the forms), btree
   page-split and placement models (`nbtsort`, `nbtsplitloc`), heap placement
-  and free-space-map order, `aset.c` context recycling, `BUFFERS` page models,
+  and free-space-map order, `BUFFERS` page models,
   index `relpages` and `reltuples` counting, and tie order in external sorts.
   Keep statistics, the join search and the estimates the planner uses to
   choose plans.

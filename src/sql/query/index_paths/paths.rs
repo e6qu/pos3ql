@@ -1921,35 +1921,6 @@ impl<'p, 's, 'a> Paths<'p, 's, 'a> {
 }
 
 impl<'a> Paths<'_, '_, 'a> {
-    /// Whether the index path searches an array or skips a key column over
-    /// an index of more than one leaf page.
-    fn searches_unmodeled(&self, path: &IndexPath<'a>) -> bool {
-        let info = self.index(path.index);
-        if info.pages <= 2.0 {
-            return false;
-        }
-        let mut equal_through = 0;
-        for clause in path.clauses {
-            if clause.array_length().is_some() || clause.position > equal_through {
-                return true;
-            }
-            if clause.is_equality() && clause.position == equal_through {
-                equal_through += 1;
-            }
-        }
-        false
-    }
-
-    /// [`Self::searches_unmodeled`] of any index path of the bitmap `node`.
-    fn bitmap_searches_unmodeled(&self, node: usize) -> bool {
-        match self.nodes.items[node].kind {
-            BitmapKind::Index(path) => self.searches_unmodeled(&self.index_paths.items[path]),
-            BitmapKind::And(children) | BitmapKind::Or(children) => children
-                .iter()
-                .any(|&child| self.bitmap_searches_unmodeled(child)),
-        }
-    }
-
     /// Whether an index could serve `restriction`: it matches a key column
     /// of a modeled index, or it is a condition the model has no form for
     /// over one.
@@ -4507,7 +4478,6 @@ fn describe<'a>(
         sort: chosen.sort,
         deduplicated: false,
         single_row: false,
-        searches_unmodeled: false,
         predicate: &[],
         sort_cost: None,
         limit_cost: None,
@@ -4565,7 +4535,6 @@ fn describe<'a>(
                 });
             path.conditions = outside!(conditions(arena, index_path.clauses)?);
             path.predicate = predicate_sources(arena, paths.predicate(index_path.index))?;
-            path.searches_unmodeled = paths.searches_unmodeled(&index_path);
             // The restrictions the index conditions apply or imply.
             let mut index_props = [Prop::And(&[]); MAX_INDEX_CLAUSES];
             for (at, clause) in index_path.clauses.iter().enumerate() {
@@ -4607,7 +4576,6 @@ fn describe<'a>(
             path.bitmap = arena
                 .alloc_slice_with(node_count, |at| nodes[at].expect("dense nodes"))
                 .map_err(|_| crate::sql::eval::arena_full())?;
-            path.searches_unmodeled = paths.bitmap_searches_unmodeled(chosen.path);
             // A bitmap of one index scan prints its conditions as the heap
             // scan's child.
             if let [node] = path.bitmap

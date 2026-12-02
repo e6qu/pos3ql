@@ -898,10 +898,11 @@ impl TuplesortModel {
             } else {
                 0
             };
-        let rows = if self.heap {
-            heap_charge.unwrap_or(0) as i64
-        } else {
-            self.allowed - array - self.available
+        // A heap without its replayed charge reports the rows the model
+        // held before the heap formed.
+        let rows = match heap_charge {
+            Some(charge) if self.heap => charge as i64,
+            _ => self.allowed - array - self.available,
         };
         TuplesortSpace::Memory((array + rows) as usize)
     }
@@ -1181,11 +1182,18 @@ pub(crate) struct HashAggSizing {
 /// (`pg_log_backend_memory_contexts` before the first group).
 const META_HEADERS: usize = 136 + 72;
 const META_REST: [usize; 7] = [3288, 3656, 4128, 6400, 7128, 7480, 7696];
+/// pos3ql's own step past the measured columns: the last measured step.
+const META_REST_STEP: usize = META_REST[6] - META_REST[5];
+
+/// [`META_REST`] for `columns` grouping columns, at least one.
+fn meta_rest(columns: usize) -> usize {
+    match META_REST.get(columns.saturating_sub(1)) {
+        Some(&rest) => rest,
+        None => META_REST[6] + (columns - META_REST.len()) * META_REST_STEP,
+    }
+}
 
 impl HashAggSizing {
-    /// The most grouping columns the meta context model covers.
-    pub(crate) const MAX_COLUMNS: usize = META_REST.len();
-
     /// `build_hash_tables`' buckets for a table of `groups` estimated groups
     /// whose entries `hash_agg_entry_size` estimates at `entry_size`:
     /// `hash_choose_num_buckets` halves what `hash_mem` holds, and
@@ -1229,10 +1237,6 @@ pub(crate) const fn alloc_chunk_limit(max_block: usize) -> usize {
 /// `AllocSetFree` and `AllocSetRealloc` charge it: chunks of a power of two
 /// from the active block or a freelist, a block of its own for a request
 /// past the chunk limit.
-///
-/// A context aset.c recycles from its freelist keeps the chunk limit of the
-/// context it was, so the limit is known only to lie between `floor` and
-/// `limit`; a request between the two is marked ambiguous.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AllocSet {
     /// `mem_allocated`.
@@ -1242,34 +1246,27 @@ pub(crate) struct AllocSet {
     next_block: usize,
     max_block: usize,
     limit: usize,
-    floor: usize,
     /// The chunks on each freelist.
     freelists: [u32; FREELISTS],
-    ambiguous: bool,
 }
 
 impl AllocSet {
-    /// A context whose blocks grow up to `max_block` bytes and whose chunk
-    /// limit lies between `floor` and `limit`.
-    pub(crate) const fn new(max_block: usize, limit: usize, floor: usize) -> Self {
+    /// A context whose blocks grow up to `max_block` bytes, with chunk
+    /// limit `limit`.
+    pub(crate) const fn new(max_block: usize, limit: usize) -> Self {
         Self {
             allocated: DEFAULT_INIT_BLOCK,
             free: DEFAULT_INIT_BLOCK - ALLOC_SET_CONTEXT - ALLOC_BLOCK_HEADER,
             next_block: DEFAULT_INIT_BLOCK,
             max_block,
             limit,
-            floor: if floor < limit { floor } else { limit },
             freelists: [0; FREELISTS],
-            ambiguous: false,
         }
     }
 
     /// `AllocSetReset`: back to the keeper block, every freelist emptied.
     pub(crate) fn reset(&mut self) {
-        *self = Self {
-            ambiguous: self.ambiguous,
-            ..Self::new(self.max_block, self.limit, self.floor)
-        };
+        *self = Self::new(self.max_block, self.limit);
     }
 
     /// `mem_allocated`.
@@ -1277,14 +1274,8 @@ impl AllocSet {
         self.allocated
     }
 
-    /// A request fell between the chunk limits the context may have.
-    pub(crate) fn ambiguous(&self) -> bool {
-        self.ambiguous
-    }
-
     /// Whether a request of `size` bytes gets a block of its own.
-    fn large(&mut self, size: usize) -> bool {
-        self.ambiguous |= size > self.floor && size <= self.limit;
+    fn large(&self, size: usize) -> bool {
         size > self.limit
     }
 
@@ -1398,24 +1389,11 @@ pub(crate) struct HashAggMemory {
     spilled: bool,
 }
 
-/// Why a hash aggregate's memory cannot be modelled: the chunk limit of a
-/// context it allocates in is not known.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum UnknownChunkLimit {
-    /// The meta context may be one aset.c recycled from an earlier hash
-    /// aggregate's work context.
-    Meta,
-    /// The transition values' context may be fresh, with the chunk limit
-    /// `work_mem` gives it, or recycled with another's.
-    Transition,
-}
-
 impl HashAggMemory {
-    /// The contexts once `build_hash_table` made the table; `None` past
-    /// the grouping columns the model covers.
-    pub(crate) fn new(sizing: HashAggSizing) -> Option<Self> {
-        let rest = *META_REST.get(sizing.columns.checked_sub(1)?)?;
-        let reused = crate::sql::guc::reused_context_chunk_limit() as usize;
+    /// The contexts once `build_hash_table` made the table. Every context
+    /// is a fresh one: aset.c may recycle an earlier aggregate's work
+    /// context with its chunk limit, which pos3ql does not replay.
+    pub(crate) fn new(sizing: HashAggSizing) -> Self {
         let work_block = work_mem_block();
         let mut memory = Self {
             sizing,
@@ -1425,22 +1403,17 @@ impl HashAggMemory {
             entry_free: DEFAULT_INIT_BLOCK - BUMP_CONTEXT - BUMP_BLOCK_HEADER,
             entry_next_block: DEFAULT_INIT_BLOCK,
             entry_max_block: work_block,
-            meta: AllocSet::new(DEFAULT_MAX_BLOCK, ALLOC_CHUNK_LIMIT, reused),
-            // A fresh work context's limit follows `work_mem`; one recycled
-            // keeps the default limit or an earlier work context's.
-            transition: AllocSet::new(
-                work_block,
-                ALLOC_CHUNK_LIMIT,
-                alloc_chunk_limit(work_block).min(reused),
-            ),
+            meta: AllocSet::new(DEFAULT_MAX_BLOCK, ALLOC_CHUNK_LIMIT),
+            // A fresh work context's limit follows `work_mem`.
+            transition: AllocSet::new(work_block, alloc_chunk_limit(work_block)),
             spilled: false,
         };
         memory.meta.take(META_HEADERS);
         let buckets = simplehash_size(sizing.buckets);
         memory.meta.alloc(buckets * TUPLE_HASH_ENTRY);
         memory.buckets = buckets;
-        memory.meta.take(rest);
-        Some(memory)
+        memory.meta.take(meta_rest(sizing.columns));
+        memory
     }
 
     /// `SH_GROW`: the doubled bucket array is allocated, then the old one
@@ -1539,18 +1512,6 @@ impl HashAggMemory {
         self.transition.allocated()
     }
 
-    /// A context whose chunk limit is not known took a request the limit
-    /// decides for.
-    pub(crate) fn unknown_chunk_limit(&self) -> Option<UnknownChunkLimit> {
-        if self.meta.ambiguous() {
-            Some(UnknownChunkLimit::Meta)
-        } else if self.transition.ambiguous() {
-            Some(UnknownChunkLimit::Transition)
-        } else {
-            None
-        }
-    }
-
     /// Whether the aggregate spilled (`hash_agg_enter_spill_mode`).
     pub(crate) fn spilled(&self) -> bool {
         self.spilled
@@ -1635,7 +1596,7 @@ mod tests {
 
     #[test]
     fn allocsets_reuse_freed_chunks_and_carve_their_blocks() {
-        let mut set = AllocSet::new(DEFAULT_MAX_BLOCK, ALLOC_CHUNK_LIMIT, ALLOC_CHUNK_LIMIT);
+        let mut set = AllocSet::new(DEFAULT_MAX_BLOCK, ALLOC_CHUNK_LIMIT);
         // 7952 bytes fit 198 chunks of 32 bytes and their headers; the
         // next takes a second block of 8192 bytes after the 32 bytes left
         // were carved into a 16-byte chunk.
@@ -1660,16 +1621,8 @@ mod tests {
         assert_eq!(set.allocated(), 16_384 + 20_000 + 48);
         set.free(20_000);
         assert_eq!(set.allocated(), 16_384);
-        assert!(!set.ambiguous());
-        // Under a recycled context's possibly lower limit a request between
-        // the two limits is ambiguous.
-        let mut set = AllocSet::new(8192, ALLOC_CHUNK_LIMIT, alloc_chunk_limit(8192));
         assert_eq!(alloc_chunk_limit(8192), 1024);
         assert_eq!(alloc_chunk_limit(65_536), 8192);
-        set.alloc(1024);
-        assert!(!set.ambiguous());
-        set.alloc(1025);
-        assert!(set.ambiguous());
     }
 
     #[test]

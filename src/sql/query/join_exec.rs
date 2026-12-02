@@ -568,11 +568,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             return match self.evaluate(row, self.model.expressions[id].expression) {
                 Ok(value) => value,
                 Err(error) => {
-                    if let Some(first) = self.failed.take() {
-                        self.failed.set(Some(first));
-                    } else {
-                        self.failed.set(Some(error));
-                    }
+                    self.fail(error);
                     Datum::Null
                 }
             };
@@ -841,7 +837,9 @@ impl<'r, 'a> JoinContext<'r, 'a> {
                 }
                 continue;
             }
-            let one = datum_hash(&value).ok_or_else(|| {
+            // An enum, array, range, record or `jsonb` key hashes as its
+            // type's hash support function does.
+            let one = key_hash(&value, self.storage, self.txid, self.arena)?.ok_or_else(|| {
                 crate::sql_err!(
                     crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
                     "a hash join over keys of this type is not supported"
@@ -892,11 +890,9 @@ impl<'r, 'a> JoinContext<'r, 'a> {
         table.enable_skew(length, length as usize * 8 + count * 4);
         for index in 0..count {
             let value = distribution.mcv_value(index, ctype)?;
-            let Some(hash) = datum_hash(&value) else {
-                return Err(crate::sql_err!(
-                    crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                    "a hash join over keys of this type is not supported"
-                ));
+            // A value without a ported hash function keeps no skew bucket.
+            let Some(hash) = key_hash(&value, self.storage, self.txid, self.arena)? else {
+                continue;
             };
             // Open addressing in the skew array; a repeated hash is skipped.
             let mut bucket = hash & (length - 1);
@@ -1734,7 +1730,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
                 if value.is_null() {
                     continue;
                 }
-                hash ^= datum_hash(value).ok_or_else(|| {
+                hash ^= key_hash(value, self.storage, self.txid, self.arena)?.ok_or_else(|| {
                     crate::sql_err!(
                         crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
                         "a hashed unique-ified relation over keys of this type is not supported"
@@ -1768,9 +1764,8 @@ impl<'r, 'a> JoinContext<'r, 'a> {
         let sizing = super::index_paths::plain_hash_sizing(width, groups, members.len())
             .ok_or_else(|| {
                 crate::sql_err!(
-                    crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                    "a hashed unique-ified relation over {} columns is not supported",
-                    members.len()
+                    crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                    "a hashed unique-ified relation without key columns"
                 )
             })?;
         let hashes = workspace

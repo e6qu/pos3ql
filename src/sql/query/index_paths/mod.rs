@@ -926,10 +926,6 @@ pub(crate) struct ScanPath<'a> {
     /// A unique index's equalities reach at most one row, whose order
     /// nothing else decides.
     pub(crate) single_row: bool,
-    /// An index scan searches an array or bridges a key column with a skip
-    /// array over an index of several leaf pages, so its descents depend on
-    /// the leaf pages its keys fall on.
-    pub(crate) searches_unmodeled: bool,
     /// The startup and total cost of the sort above the scan.
     pub(crate) sort_cost: Option<(f64, f64)>,
     /// The startup and total cost and the rows of the `Limit` above it.

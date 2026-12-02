@@ -1861,8 +1861,7 @@ pub(super) use function_execution::{FunctionOutput, SuspendedFunction};
 pub(super) use procedure_execution::SuspendedProcedure;
 pub(super) use sql_function_execution::execute_sql_function;
 pub(crate) use sql_function_execution::{
-    check_inlined_polymorphic_result, check_polymorphic_sql_result, sql_function_body_inlinable,
-    sql_function_inlining,
+    check_inlined_polymorphic_result, check_polymorphic_sql_result, sql_function_inlining,
 };
 mod engine_triggers;
 mod plpgsql_conditions;
@@ -9689,7 +9688,6 @@ where
         rowid,
         &existing[..def.n_columns],
         &new_values[..def.n_columns],
-        &carried,
         arena,
     )?;
     let new_image = storage.heap.append_image(new_bytes)?;
@@ -89347,7 +89345,6 @@ fn merge_target<'a>(
                                         target_ids[j],
                                         pair_physical,
                                         &persisted[..new_definition.n_columns],
-                                        &carried,
                                         arena,
                                     )
                                 } else {
@@ -89356,7 +89353,6 @@ fn merge_target<'a>(
                                         txn.txid,
                                         updated_table,
                                         &persisted[..new_definition.n_columns],
-                                        &carried,
                                         arena,
                                     )
                                 };
@@ -91015,7 +91011,6 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
                 txn.txid,
                 row_target.table(),
                 &row_arr[..def.n_columns],
-                &carried,
                 arena,
             )?;
             store_row(
@@ -91449,7 +91444,6 @@ where
                 txn.txid,
                 row_target.table(),
                 &values[..definition.n_columns],
-                carried,
                 arena,
             )
             .and_then(|()| {

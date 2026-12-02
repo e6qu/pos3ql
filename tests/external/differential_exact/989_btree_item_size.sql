@@ -3,13 +3,14 @@
 -- _bt_check_third_page does, naming the heap tuple the row takes. A
 -- compressible value is indexed compressed; a short one takes a one-byte
 -- header; a NULL adds the null bitmap; INCLUDE columns count; a name key
--- is stored as a cstring.
+-- is stored as a cstring. Where a heap tuple lands is pos3ql's own, so each
+-- rejected row is its table's first, at (0,1) in both servers.
 CREATE TABLE bt (id int, t text);
 CREATE INDEX bt_t ON bt (t);
+INSERT INTO bt VALUES (2, (SELECT string_agg(md5(i::text), '') FROM generate_series(1, 90) i));
 INSERT INTO bt VALUES (1, 'x');
 INSERT INTO bt VALUES (3, (SELECT string_agg(md5(i::text), '') FROM generate_series(1, 84) i));
 INSERT INTO bt VALUES (4, repeat('a', 100000));
-INSERT INTO bt VALUES (2, (SELECT string_agg(md5(i::text), '') FROM generate_series(1, 90) i));
 SELECT id, length(t) FROM bt ORDER BY id;
 DROP TABLE bt;
 CREATE TABLE bu (id int, t text UNIQUE);
@@ -24,7 +25,7 @@ INSERT INTO bn VALUES ((SELECT string_agg(md5(i::text), '') FROM generate_series
 INSERT INTO bn VALUES (repeat('z', 2000), 1, (SELECT string_agg(md5(i::text), '') FROM generate_series(1, 30) i));
 DROP TABLE bn;
 CREATE TABLE bc (id int, t text);
-INSERT INTO bc SELECT i, CASE WHEN i = 37 THEN (SELECT string_agg(md5(j::text), '') FROM generate_series(1, 100) j) ELSE repeat('r', i * 20) END FROM generate_series(1, 60) i;
+INSERT INTO bc SELECT i, CASE WHEN i = 37 THEN (SELECT string_agg(md5(j::text), '') FROM generate_series(1, 100) j) ELSE repeat('r', i * 20) END FROM generate_series(1, 60) i ORDER BY i <> 37, i;
 CREATE INDEX bc_t ON bc (t);
 CREATE INDEX bc_l ON bc (lower(t));
 CREATE INDEX bc_h ON bc USING hash (t);

@@ -22218,8 +22218,8 @@ impl Engine {
                 options,
                 persistence,
             } => exec::create_table_as(
-                &mut self.storage,
-                &mut self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 columns,
@@ -22236,8 +22236,8 @@ impl Engine {
                 responder,
             ),
             Stmt::RefreshMaterializedView { name } => exec::refresh_materialized_view(
-                &mut self.storage,
-                &mut self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 guc.seq_session(),

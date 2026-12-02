@@ -245,6 +245,7 @@ impl workers::BatchStep for DispatchStep<'_> {
         engine.select_query_workspace(dispatch.workspace);
         engine.bind_query_connection(conn.id());
         crate::wal::begin_thread_commits();
+        crate::sql::lock::begin_step(engine.lock_generation());
         let response = match dispatch.kind {
             QueryDispatchKind::Readable => {
                 Some(conn.on_readable(engine, self.cancel_key, self.auth, self.tls_config))
@@ -273,6 +274,7 @@ impl workers::BatchStep for DispatchStep<'_> {
         if exclusive {
             conn.note_exclusive_step();
         }
+        crate::sql::lock::end_step();
         conn.leave_thread();
         engine.finish_step();
         unsafe { *self.outcomes.add(index) = outcome };
@@ -5787,8 +5789,10 @@ mod tests {
     /// second inserter of a key waits for the first and then fails with
     /// 23505, an update waits behind `FOR UPDATE` and re-checks the new row
     /// version in READ COMMITTED, REPEATABLE READ fails with 40001, crossed
-    /// row locks end in 40P01 for one of the two, and concurrent increments
-    /// of one row are all kept.
+    /// row locks end in 40P01 for one of the two, a foreign key's parent
+    /// delete and child insert wait for each other and end in 23503, and
+    /// concurrent writes, commits, foreign-key checks and a trigger's insert
+    /// are all kept without an exclusive step.
     #[test]
     fn writers_on_several_workers_wait_recheck_and_detect_deadlocks() {
         let (server, address, operations) = start_four_worker_server("writer-conflicts");
@@ -5797,13 +5801,26 @@ mod tests {
             .query("CREATE TABLE accounts (id int PRIMARY KEY, v int)")
             .unwrap();
         control
-            .query("INSERT INTO accounts SELECT g, 0 FROM generate_series(1, 8) g")
+            .query("INSERT INTO accounts SELECT g, 0 FROM generate_series(1, 11) g")
             .unwrap();
         control
             .query("CREATE TABLE keys (k int PRIMARY KEY)")
             .unwrap();
         control
             .query("CREATE TABLE events (id serial PRIMARY KEY, writer int)")
+            .unwrap();
+        control.query("CREATE TABLE audit (event int)").unwrap();
+        control
+            .query(
+                "CREATE FUNCTION audit_event() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$BEGIN INSERT INTO audit VALUES (NEW.id); RETURN NEW; END$$",
+            )
+            .unwrap();
+        control
+            .query(
+                "CREATE TRIGGER events_audit AFTER INSERT ON events \
+                 FOR EACH ROW EXECUTE FUNCTION audit_event()",
+            )
             .unwrap();
         control
             .query("CREATE TABLE ledger (n int, account int REFERENCES accounts)")
@@ -5895,21 +5912,23 @@ mod tests {
         });
         await_lock_waiters(&mut control, 1);
         let other = second.query("UPDATE accounts SET v = v + 1 WHERE id = 3");
-        match other {
+        let mut first = match other {
             Err((state, _)) => {
                 assert_eq!(state, "40P01");
                 second.query("ROLLBACK").unwrap();
                 let (mut first, outcome) = crossing.join().unwrap();
                 outcome.unwrap();
                 first.query("COMMIT").unwrap();
+                first
             }
             Ok(_) => {
                 let (mut first, outcome) = crossing.join().unwrap();
                 assert_eq!(outcome.unwrap_err().0, "40P01");
                 first.query("ROLLBACK").unwrap();
                 second.query("COMMIT").unwrap();
+                first
             }
-        }
+        };
         // The survivor changed both rows once; the victim changed neither.
         assert_eq!(
             control.value(
@@ -5918,33 +5937,120 @@ mod tests {
             "1,1"
         );
 
+        // A child row's foreign-key check holds a key share lock on its
+        // parent: the parent's delete waits, then fails with 23503 once the
+        // child commits, and succeeds once it rolls back.
+        let parent_delete = |control: &mut TestClient,
+                             first: &mut TestClient,
+                             second: TestClient,
+                             account: u32,
+                             commit: bool| {
+            first.query("BEGIN").unwrap();
+            first
+                .query(&format!("INSERT INTO ledger VALUES (0, {account})"))
+                .unwrap();
+            let waiter = std::thread::spawn(move || {
+                let mut second = second;
+                let outcome = second.query(&format!("DELETE FROM accounts WHERE id = {account}"));
+                (second, outcome)
+            });
+            await_lock_waiters(control, 1);
+            first
+                .query(if commit { "COMMIT" } else { "ROLLBACK" })
+                .unwrap();
+            waiter.join().unwrap()
+        };
+        let (second, outcome) = parent_delete(&mut control, &mut first, second, 9, true);
+        assert_eq!(
+            outcome.unwrap_err(),
+            (
+                "23503".to_owned(),
+                "update or delete on table \"accounts\" violates foreign key constraint \
+                 \"ledger_account_fkey\" on table \"ledger\""
+                    .to_owned()
+            )
+        );
+        let (second, outcome) = parent_delete(&mut control, &mut first, second, 10, false);
+        outcome.unwrap();
+        // A child insert waits for the parent's uncommitted delete, then
+        // fails with 23503 once it commits, and succeeds once it rolls back.
+        let child_insert = |control: &mut TestClient,
+                            first: &mut TestClient,
+                            second: TestClient,
+                            account: u32,
+                            commit: bool| {
+            first.query("BEGIN").unwrap();
+            first
+                .query(&format!("DELETE FROM ledger WHERE account = {account}"))
+                .unwrap();
+            first
+                .query(&format!("DELETE FROM accounts WHERE id = {account}"))
+                .unwrap();
+            let waiter = std::thread::spawn(move || {
+                let mut second = second;
+                let outcome = second.query(&format!("INSERT INTO ledger VALUES (0, {account})"));
+                (second, outcome)
+            });
+            await_lock_waiters(control, 1);
+            first
+                .query(if commit { "COMMIT" } else { "ROLLBACK" })
+                .unwrap();
+            waiter.join().unwrap()
+        };
+        let (second, outcome) = child_insert(&mut control, &mut first, second, 9, true);
+        assert_eq!(
+            outcome.unwrap_err(),
+            (
+                "23503".to_owned(),
+                "insert or update on table \"ledger\" violates foreign key constraint \
+                 \"ledger_account_fkey\""
+                    .to_owned()
+            )
+        );
+        let (second, outcome) = child_insert(&mut control, &mut first, second, 11, false);
+        outcome.unwrap();
+        assert_eq!(
+            control.value(
+                "SELECT (SELECT string_agg(id::text, ',') FROM accounts WHERE id > 8) || ' ' || \
+                 (SELECT string_agg(account::text, ',') FROM ledger)"
+            ),
+            "11 11"
+        );
+        drop((first, second));
+
         // Concurrent increments of one row and of separate rows, in
-        // autocommit and in transaction blocks, are all kept, and the
-        // writing statements run in shared steps beside each other.
-        let shared_steps = || -> f64 {
+        // autocommit and in transaction blocks, serial keys, foreign-key
+        // checks and a trigger's insert are all kept, and the writing
+        // statements, their checks, triggers and commits run in shared steps
+        // beside each other: none takes an exclusive step.
+        let worker_steps = |name: &str| -> f64 {
             let metrics = fetch_metrics(operations);
             (0..4)
                 .map(|worker| {
                     metric(
                         &metrics,
-                        &format!("pos3ql_sql_worker_shared_steps_total{{worker=\"{worker}\"}}"),
+                        &format!("pos3ql_sql_worker_{name}_total{{worker=\"{worker}\"}}"),
                     )
                 })
                 .sum()
         };
-        let shared_before = shared_steps();
         const WRITERS: usize = 4;
         const ROUNDS: usize = 25;
-        let writers: Vec<_> = (0..WRITERS)
-            .map(|writer| {
+        let connections: Vec<_> = (0..WRITERS).map(|_| TestClient::connect(address)).collect();
+        let shared_before = worker_steps("shared_steps");
+        let steps_before = worker_steps("steps");
+        let writers: Vec<_> = connections
+            .into_iter()
+            .enumerate()
+            .map(|(writer, mut connection)| {
                 std::thread::spawn(move || {
-                    let mut connection = TestClient::connect(address);
                     for round in 0..ROUNDS {
                         connection
                             .query("UPDATE accounts SET v = v + 1 WHERE id = 5")
                             .unwrap();
-                        // A serial key takes its value beside other writers; a
-                        // foreign key's check resumes in an exclusive step.
+                        // A serial key takes its value beside other writers, a
+                        // trigger inserts an audit row, and a foreign key's
+                        // check locks its parent row, all in shared steps.
                         connection
                             .query(&format!("INSERT INTO events (writer) VALUES ({writer})"))
                             .unwrap();
@@ -5966,12 +6072,22 @@ mod tests {
                             .unwrap();
                         connection.query("COMMIT").unwrap();
                     }
+                    connection
                 })
             })
             .collect();
-        for writer in writers {
-            writer.join().unwrap();
-        }
+        let connections: Vec<_> = writers
+            .into_iter()
+            .map(|writer| writer.join().unwrap())
+            .collect();
+        // Each round's seven statements and their commits ran shared.
+        let shared = worker_steps("shared_steps") - shared_before;
+        let exclusive = worker_steps("steps") - steps_before - shared;
+        assert!(
+            shared >= (WRITERS * ROUNDS * 7) as f64 && exclusive == 0.0,
+            "writers ran {shared} shared and {exclusive} exclusive steps"
+        );
+        drop(connections);
         assert_eq!(
             control.value("SELECT v FROM accounts WHERE id = 5"),
             (WRITERS * ROUNDS).to_string()
@@ -5989,8 +6105,12 @@ mod tests {
             format!("{0} {0}", WRITERS * ROUNDS)
         );
         assert_eq!(
-            control.value("SELECT count(*) FROM ledger"),
+            control.value("SELECT count(*) FROM ledger WHERE account = 5"),
             (WRITERS * ROUNDS).to_string()
+        );
+        assert_eq!(
+            control.value("SELECT count(DISTINCT event) || ' ' || max(event) FROM audit"),
+            format!("{0} {0}", WRITERS * ROUNDS)
         );
         assert_eq!(
             control
@@ -5998,12 +6118,6 @@ mod tests {
                 .unwrap_err()
                 .0,
             "23503"
-        );
-        // Each round's autocommit UPDATE, BEGIN, UPDATE and INSERT run shared.
-        let shared = shared_steps() - shared_before;
-        assert!(
-            shared >= (WRITERS * ROUNDS * 4) as f64,
-            "writers ran {shared} shared steps"
         );
         drop(control);
         super::on_signal(libc::SIGTERM);

@@ -68,20 +68,21 @@ set operations, `SHOW`, `EXPLAIN` of a read), writes
 a simple query or through the extended protocol. Everything else is
 exclusive: DDL, `COPY`, `CALL`, `DO`, `SET`, savepoints, `LOCK TABLE`,
 two-phase commit, cursors, the rest of a transaction block once one of its
-steps ran exclusively, the commit of a transaction that changed rows,
-replication, and any step of a connection that is not between messages.
-With one active worker every step is exclusive.
+steps ran exclusively (and so its commit), the commit of a serializable
+transaction that changed rows, replication, and any step of a connection
+that is not between messages. With one active worker every step is
+exclusive.
 
 **Example:** with `sql_workers = 4`, four clients each running `INSERT INTO
-orders ...` write their rows at the same time; each insert then commits in
-a short exclusive step. A client running `ALTER TABLE` waits until the
-running steps finish and then runs alone.
+orders ...` write their rows, check their foreign keys, fire their triggers
+and commit at the same time; only the commits themselves take turns, under
+a short commit lock. A client running `ALTER TABLE` waits until the running
+steps finish and then runs alone.
 
 A shared step that reaches something only an exclusive step may do (a
-volatile function other than a sequence function, a user routine body, a
-trigger or foreign-key check queued by its rows, a statement other than
-those above, or a protocol message other than a query message) stops
-before it. A read reruns exclusively, as it would after a storage wait: it
+volatile function other than a sequence function, a routine the statement
+calls, a utility command in a trigger body, a statement other than those
+above, or a protocol message other than a query message) stops before it. A read reruns exclusively, as it would after a storage wait: it
 has had no effect, writes nothing to the client until it ends, and every
 effect asserts it runs exclusively or in a writing statement. A writing
 statement instead parks where it stopped, as after a row-lock wait, and
@@ -105,18 +106,30 @@ Writers beside each other stay correct at their own choke points:
   holder's transaction and crossed waits end in `40P01`.
 - **Sequences** reserve or set values in one hold of the sequence
   catalog's lock.
-- **Foreign keys, triggers and commits** of transactions that changed rows
-  run in an exclusive step: the statement's rows are written in parallel,
-  then it resumes alone at its end-of-statement trigger boundary and at
-  commit.
+- **Foreign keys** fire in the writing statement's own step and lock the
+  parent row `FOR KEY SHARE` in the lock table, as PostgreSQL's check query
+  does: a parent's delete waits for an uncommitted child insert, and a
+  child insert waits for an uncommitted parent delete, then fails with
+  `23503` or proceeds.
+- **Triggers** fire in the same step; a body's or referential action's
+  `INSERT`, `UPDATE` and `DELETE` are the statement's own writes. A body
+  that reaches anything else only an exclusive step may do parks and
+  resumes exclusively.
+- **Lock waits** report the lock generation their step began with, so a
+  waiter whose blocker finished while it was registering is retried rather
+  than left waiting.
 
-A transaction whose every step was shared and that changed nothing commits
-or rolls back in its shared step under the engine's **commit lock**, which
-serializes commits and rollbacks among themselves but not with other steps;
-its commit sweep (sequence advances, statistics, index counts) stages
-revisions, so counters other steps move meanwhile stay dirty for the next
-commit. A transaction that changed only rows may roll back in a shared step
-under the same lock. The journal accepts records only from an exclusive
+A transaction whose every step was shared changed only rows it owns. It
+commits or rolls back in its shared step under the engine's **commit
+lock**, which serializes commits and rollbacks among themselves but not
+with other steps. Other writers cannot touch its rows, which are pending
+and row-locked; its key and generation preparations are its own; its commit
+sweep (sequence advances, statistics, index counts) stages revisions, so
+counters other steps move meanwhile stay dirty for the next commit; and new
+statements wait at the admission fence while it installs. It publishes each
+row under its table's key claim, so a concurrent unique check sees the row
+either pending or committed. A queued commit that must install alone stops
+a shared step that reaches it, which resumes exclusively. The journal accepts records only from an exclusive
 step, the commit lock's holder, or a writing statement staging its own
 transaction's records.
 

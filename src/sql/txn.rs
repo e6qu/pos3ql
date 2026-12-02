@@ -1797,19 +1797,24 @@ impl TxnState {
     }
 
     /// Whether only an exclusive step may continue this transaction: one
-    /// worked in it, or the commit under way carries changes.
+    /// worked in it, or the commit under way must run alone.
     pub(crate) fn needs_exclusive_step(&self) -> bool {
         self.is_active() && self.exclusive_work
             || (self.staged_commit.is_some()
                 || self.commit_admission.is_some()
                 || self.commit_preparation.is_some())
-                && !self.changed_nothing()
+                && !self.commits_shared()
     }
 
-    /// Every step of the transaction was shared and it wrote no rows or
-    /// trigger events: it may commit in a shared step under the commit lock.
-    pub(crate) fn changed_nothing(&self) -> bool {
-        self.changed_only_rows() && self.touched.is_empty() && self.trigger_queue_is_empty()
+    /// Every step of the transaction was shared, so it changed at most rows
+    /// it owns, and no trigger event waits for the commit: it commits in a
+    /// shared step under the commit lock. A serializable transaction that
+    /// wrote rows commits exclusively, since its conflict validation and its
+    /// publication are not atomic against the conflicts other steps record.
+    pub(crate) fn commits_shared(&self) -> bool {
+        self.changed_only_rows()
+            && self.trigger_queue_is_empty()
+            && (self.touched.is_empty() || self.isolation != TransactionIsolation::Serializable)
     }
 
     /// Every step of the transaction was shared, so it changed at most rows

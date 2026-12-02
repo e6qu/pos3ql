@@ -60,22 +60,22 @@ whichever active worker is free.
 **Current behavior:** with more than one active worker, reads and writes
 run side by side: `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE` and
 `SELECT ... FOR UPDATE`, in autocommit or in a `BEGIN` ... `COMMIT` block.
-A read-only transaction also commits beside other work. The commit of a
-transaction that changed rows, its foreign-key checks and triggers, volatile
-function calls other than `nextval`/`setval`, and every DDL statement,
-`COPY`, `SET`, savepoint and replication step still run alone, one at a
-time, and so does the rest of a transaction block after its first such
+Their foreign-key checks and triggers run beside other work too, and so do
+their commits, which take turns only under a short commit lock. Volatile
+function calls other than `nextval`/`setval`, every DDL statement, `COPY`,
+`SET`, savepoint, two-phase commit and replication step, and the commit of a
+serializable transaction that changed rows still run alone, one at a time,
+and so does the rest of a transaction block after its first such
 statement ([shared and exclusive steps](architecture.md#execution-model);
 [PLAN.md](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). Results
 are the same as running alone: a read that reaches `random()` reruns alone
-before the call, and a write that reaches a trigger resumes alone where it
+before the call, and a write whose trigger calls one resumes alone where it
 stopped.
 
 **Example:** two clients each run `INSERT INTO orders ...` while a third
 runs `SELECT count(*) FROM orders`. With `sql_workers = 3` or more, the two
-inserts and the count run at the same time; each insert's commit then runs
-alone for a moment, and an `ALTER TABLE orders ...` waits until the running
-steps finish.
+inserts and the count run at the same time, and so do the inserts'
+commits; an `ALTER TABLE orders ...` waits until the running steps finish.
 
 **Example:** start with
 

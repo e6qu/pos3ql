@@ -41453,27 +41453,37 @@ impl Storage {
         commit_lsn: u64,
         rewritten: bool,
     ) -> Result<(), SqlError> {
-        let Some((head, ready)) = self.selected_prepared_row_keys(table, rowid, transaction) else {
-            return Ok(());
-        };
-        let keys = ready.ok_or_else(|| {
-            sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "row index keys were not prepared before WAL durability"
+        // A commit in a shared step publishes each row under its table's key
+        // claim: a writer's unique check, which holds the claim across its
+        // committed and pending passes, sees the row either pending or
+        // committed, never between the two.
+        self.claim_table_keys(table)?;
+        let published = (|| {
+            let Some((head, ready)) = self.selected_prepared_row_keys(table, rowid, transaction)
+            else {
+                return Ok(());
+            };
+            let keys = ready.ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "row index keys were not prepared before WAL durability"
+                )
+            })?;
+            self.publish_prepared_row(
+                commit_lsn,
+                key_preparation::PreparedCommittedRow {
+                    origin: self.catalog_sources.origin(),
+                    table,
+                    rowid,
+                    transaction,
+                    head,
+                    keys,
+                    rewritten,
+                },
             )
-        })?;
-        self.publish_prepared_row(
-            commit_lsn,
-            key_preparation::PreparedCommittedRow {
-                origin: self.catalog_sources.origin(),
-                table,
-                rowid,
-                transaction,
-                head,
-                keys,
-                rewritten,
-            },
-        )
+        })();
+        self.release_table_keys(table);
+        published
     }
 
     fn publish_prepared_row(

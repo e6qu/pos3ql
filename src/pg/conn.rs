@@ -2482,10 +2482,10 @@ impl Conn {
                 wire::FMSG_SYNC
                     if self.txn.is_implicit()
                         && crate::sql::step_gate::in_shared_step()
-                        && !self.txn.changed_nothing() =>
+                        && !self.txn.commits_shared() =>
                 {
-                    // A transaction with changes commits in an exclusive step;
-                    // the Sync waits, unread, for one.
+                    // A commit that must run alone waits, unread, for an
+                    // exclusive step.
                     self.park(crate::sql::StatementWait::ExclusiveStep, 0);
                     Step::Parked
                 }

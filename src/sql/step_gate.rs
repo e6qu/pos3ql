@@ -15,11 +15,12 @@
 //! ([`assert_effect_owner`]), so a missed stop fails loudly instead of
 //! racing.
 //!
-//! A transaction whose every step was shared and changed nothing commits
-//! or rolls back in a shared step under the engine's commit lock
+//! A transaction whose every step was shared changed at most rows it owns.
+//! It commits or rolls back in a shared step under the engine's commit lock
 //! ([`CommitLock`]), which serializes commits and rollbacks with each other
-//! but not with other steps. Journal commits assert they run exclusively or
-//! under that lock.
+//! but not with other steps: its rows are locked against other writers, and
+//! each is published under its table's key claim. Journal commits assert
+//! they run exclusively or under that lock.
 
 use core::cell::Cell;
 
@@ -124,12 +125,17 @@ pub(crate) fn in_writer_statement() -> bool {
 /// Holds the engine's commit lock on the calling thread until dropped.
 /// Nested guards on one thread share the outermost acquisition, since a
 /// commit's error path rolls back under the same lock.
+///
+/// A commit takes key claims while it holds this lock, so the thread first
+/// gives up its own: a commit or rollback ends the checks they guarded, and
+/// no claim holder then waits for this lock.
 pub(crate) struct CommitLock<'lock> {
     _guard: Option<crate::mem::mutex::MutexGuard<'lock, ()>>,
 }
 
 impl<'lock> CommitLock<'lock> {
     pub(crate) fn enter(lock: &'lock crate::mem::mutex::Mutex<()>) -> Self {
+        crate::storage::key_claims::release_all();
         let depth = COMMIT_DEPTH.with(Cell::get);
         let guard = (depth == 0).then(|| lock.lock().expect("commit lock poisoned"));
         COMMIT_DEPTH.with(|held| held.set(depth + 1));

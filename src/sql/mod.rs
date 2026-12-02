@@ -7679,8 +7679,8 @@ impl Engine {
     ) -> Result<(), SqlError> {
         assert!(
             !step_gate::in_shared_step()
-                || txn.changed_nothing() && !matches!(target, txn::CommitTarget::Prepare { .. }),
-            "a commit with changes reached a shared step"
+                || txn.commits_shared() && matches!(target, txn::CommitTarget::Ordinary),
+            "a commit that must run alone reached a shared step"
         );
         let shared = std::sync::Arc::clone(&self.shared);
         let _commit = step_gate::CommitLock::enter(&shared.commit_lock);
@@ -9400,6 +9400,18 @@ impl Engine {
             let Some(ticket) = ready else {
                 break;
             };
+            // Commits install in journal order; a shared step stops at one
+            // that must install alone and resumes exclusively.
+            if step_gate::in_shared_step()
+                && !self
+                    .publisher()
+                    .commit_queue
+                    .as_mut()
+                    .expect("ready commit queue")
+                    .commits_shared(ticket)
+            {
+                step_gate::require_exclusive()?;
+            }
             let mut work = self
                 .publisher()
                 .commit_queue
@@ -10889,16 +10901,15 @@ impl Engine {
         responder: &mut Responder,
         boundary: exec::TriggerQueueBoundary,
     ) -> Result<(), SqlError> {
-        // A shared read queues no trigger events; a writing statement's
-        // events fire in an exclusive step.
-        if step_gate::in_shared_step() {
-            if txn.trigger_queue_is_empty() {
-                return Ok(());
-            }
-            // The statement's rows are written; its queued triggers and
-            // foreign-key checks resume in an exclusive step.
-            return Err(SqlError::exclusive_step_lock_wait());
+        if step_gate::in_shared_step() && txn.trigger_queue_is_empty() {
+            return Ok(());
         }
+        // A shared read queues no trigger events, so queued ones belong to a
+        // writing statement of this transaction, whose rows are written: its
+        // triggers and foreign-key checks fire in its shared step as part of
+        // it, locking and writing rows of its transaction, and what in them
+        // only an exclusive step may do parks there and resumes exclusively.
+        let _writer = step_gate::in_shared_step().then(step_gate::WriterStatement::enter);
         let _atomic_reads = self.atomic_block_read_scope();
         let _settings = guc::enter_settings_scope(guc);
         exec::fire_constraint_triggers(
@@ -14641,12 +14652,12 @@ impl Engine {
                 }
                 return Ok(ExecutionStatus::Complete);
             }
-            // A shared step commits only a transaction that changed nothing;
-            // one with changes resumes after its last statement exclusively.
+            // A shared step commits a transaction that changed only its own
+            // rows; any other resumes after its last statement exclusively.
             if txn.is_implicit()
                 && self.pending_copy.is_none()
                 && step_gate::in_shared_step()
-                && !txn.changed_nothing()
+                && !txn.commits_shared()
             {
                 return Ok(ExecutionStatus::Blocked {
                     completed_statements: statement_count,
@@ -24301,12 +24312,11 @@ impl Engine {
     ) -> Result<Result<(), SqlError>, WireFull> {
         // Only reads, transaction control and writing statements run in a
         // shared step; anything else stops here, before it starts, for an
-        // exclusive step, and so does the commit of a transaction that
-        // changed rows.
+        // exclusive step, and so does a commit that must run alone.
         let writer = shared_writer_statement(statement);
         let shared = writer
             || shared_read_statement(statement)
-                && !(matches!(statement, Stmt::Commit) && !txn.changed_nothing());
+                && !(matches!(statement, Stmt::Commit) && !txn.commits_shared());
         if !shared && let Err(error) = step_gate::require_exclusive() {
             return Ok(Err(error));
         }

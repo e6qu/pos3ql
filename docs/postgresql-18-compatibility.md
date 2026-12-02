@@ -1458,9 +1458,10 @@ queries while it waits for storage, and never removes data active readers,
 prepared transactions or backups need. At 85% heap use eligible writes can wait
 (`Extension`/`CacheCapacity`) for space; reads and commits keep running.
 A statement that ran beside others on the [SQL workers](operations.md#sql-workers)
-and reaches what must run alone (a volatile call, a trigger, a foreign-key
-check, a commit with changes, DDL) briefly waits (`Extension`/`ExclusiveStep`)
-to rerun or resume alone; its results are unchanged.
+and reaches what must run alone (a volatile call, a utility command in a
+trigger body, DDL, a serializable commit with changes) briefly waits
+(`Extension`/`ExclusiveStep`) to rerun or resume alone; its results are
+unchanged.
 Journal positions and internal counters never wrap: running out of journal
 positions returns `54000` (`WAL LSN space exhausted`) and catalog reservation
 errors name the exhausted OID range; the [durable format guide](durable-format.md)

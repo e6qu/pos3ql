@@ -13,9 +13,11 @@ return explicit errors; the [compatibility guide](docs/postgresql-18-compatibili
 lists the limits.
 
 SQL runs on a pool of CPU worker threads (`max_sql_workers`, with
-`sql_workers` of them active and changeable by configuration reload), but
-statement steps still take turns, one at a time; running them side by side
-is [planned](PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers). Object-store requests overlap, and transactions can share one
+`sql_workers` of them active and changeable by configuration reload). Reads
+and `INSERT`, `UPDATE`, `DELETE` and `MERGE`, with their foreign-key checks,
+triggers and commits, run side by side; DDL, `COPY`, `SET` and savepoints
+still take turns, one at a time
+([plan](PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). Object-store requests overlap, and transactions can share one
 durable upload. For example, a cached invoice can be read while another
 connection waits for storage. Speed and cost on separate machines have not
 been measured yet; that

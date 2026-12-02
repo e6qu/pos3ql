@@ -308,6 +308,15 @@ impl Queue {
             .map(|(_, ticket)| ticket)
     }
 
+    /// Whether the staged commit `ticket` may install in a shared step.
+    pub(super) fn commits_shared(&mut self, ticket: Ticket) -> bool {
+        let slot = self.slot(ticket).expect("ready commit ticket");
+        let Phase::Staged(work) = &slot.phase else {
+            panic!("a ready commit is staged");
+        };
+        work.transaction.commits_shared()
+    }
+
     pub(super) fn take_work(&mut self, ticket: Ticket) -> Work {
         let slot = self.slot(ticket).expect("ready commit ticket");
         let Phase::Staged(work) = core::mem::replace(&mut slot.phase, Phase::Working) else {

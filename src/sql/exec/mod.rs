@@ -16,7 +16,6 @@ use crate::pg::{
 };
 use crate::sql_err;
 use crate::stack_format;
-use crate::storage::StoredForm;
 use crate::storage::rowenc;
 use crate::storage::{
     CHECK_SQL_MAX, ColumnMeta, ColumnSet, IndexDef, MAX_COLUMNS, MAX_ROUTINE_ARGUMENTS,
@@ -1124,16 +1123,6 @@ struct ViewCheckContext<'storage, 'arena, 'params, 'sequence> {
 }
 
 impl<'v> ColumnLookup<'v> for RowCtx<'_, 'v, '_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // This row does not keep its values' stored forms.
-        Ok(crate::sql::toast::unknown_form(
-            &self.lookup(qualifier, name)?,
-        ))
-    }
 
     fn column_type_mod(&self, qualifier: Option<&str>, name: &str) -> i32 {
         describe::AliasedDefCols {
@@ -1221,7 +1210,6 @@ impl<'v> ColumnLookup<'v> for RowCtx<'_, 'v, '_> {
         }
         let cols = self.def.columns();
         let mut fields = [super::types::RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -1340,7 +1328,6 @@ impl<'v> ReturningLookup<'_, 'v> {
         arena: &'v Arena,
     ) -> Result<&'v [super::types::RecordField<'v>], SqlError> {
         let mut fields = [super::types::RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -1366,16 +1353,6 @@ impl<'v> ReturningLookup<'_, 'v> {
 }
 
 impl<'v> ColumnLookup<'v> for ReturningLookup<'_, 'v> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // This row does not keep its values' stored forms.
-        Ok(crate::sql::toast::unknown_form(
-            &self.lookup(qualifier, name)?,
-        ))
-    }
 
     fn whole_row_field_metadata(
         &self,
@@ -1554,16 +1531,6 @@ impl<'v> JoinedReturningLookup<'_, '_, 'v> {
 }
 
 impl<'v> ColumnLookup<'v> for JoinedReturningLookup<'_, '_, 'v> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // This row does not keep its values' stored forms.
-        Ok(crate::sql::toast::unknown_form(
-            &self.lookup(qualifier, name)?,
-        ))
-    }
 
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'v>, SqlError> {
         // The target's `tableoid` is the changed row's table, which the
@@ -1845,8 +1812,6 @@ mod control_flow;
 mod diagnostics;
 mod execution_frame;
 mod local_values;
-use crate::sql::toast::DatumForm;
-pub(crate) use local_values::LocalSlot;
 mod loop_rows;
 mod numeric_loops;
 mod set_rows;
@@ -1895,12 +1860,9 @@ use numeric_loops::NumericLoopFrames;
 pub(crate) use projected::{
     PROJECTED_TEXT_TAG, ProjectedValue, compare_projected_key, compare_projected_prefix,
     compare_projected_rows, compare_projected_values, decode_projected_row_into,
-    encode_projected_by_into, encode_projected_formed, encode_projected_formed_into,
-    encode_projected_held, encode_projected_held_into, encode_projected_into,
-    encode_projected_persistent_pub, pack_projected_rows, projected_datum_form, projected_row_len,
-    projected_row_len_by, projected_row_len_formed, projected_row_len_held, projected_row_width,
-    projected_stored_form, projected_stored_form_at, projected_stored_forms, projected_value_size,
-    try_each_record_field, unpack_projected_rows,
+    encode_projected_by_into, encode_projected_into, encode_projected_persistent_pub,
+    pack_projected_rows, projected_row_len, projected_row_len_by, projected_row_width,
+    projected_value_size, try_each_record_field, unpack_projected_rows,
 };
 pub use projected::{
     decode_projected_col_record, decode_projected_pub, decode_projected_value,
@@ -9003,16 +8965,6 @@ impl<'o, 's, 'e, 'x, 'v, 'd> ColumnLookup<'v> for ExcludedCtx<'o, 's, 'e, 'x, 'v
 where
     's: 'v,
 {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // This row does not keep its values' stored forms.
-        Ok(crate::sql::toast::unknown_form(
-            &self.lookup(qualifier, name)?,
-        ))
-    }
 
     fn column_type_oid(&self, qualifier: Option<&str>, name: &str) -> Option<i32> {
         self.outer?.column_type_oid(qualifier, name)
@@ -24317,24 +24269,7 @@ impl<'d, 's, 'stored, 'value> ColumnLookup<'value> for TriggerTransition<'d, 's,
 where
     'stored: 'value,
 {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        let value = self.lookup(qualifier, name)?;
-        Ok(match self.column_form(qualifier, name) {
-            Some(form) => form.stored(&value),
-            // A record of another structure does not keep its values'
-            // stored forms.
-            None => crate::sql::toast::unknown_form(&value),
-        })
-    }
 
-    fn datum_header(&self, qualifier: Option<&str>, name: &str) -> crate::sql::toast::DatumHeader {
-        self.column_form(qualifier, name)
-            .map_or(crate::sql::toast::DatumHeader::Tuple, DatumForm::header)
-    }
 
     fn whole_row_field_metadata(
         &self,
@@ -24696,13 +24631,6 @@ impl<'v> TriggerDmlScope<'_, '_, 'v, '_> {
 }
 
 impl<'v> ColumnLookup<'v> for TriggerDmlScope<'_, '_, 'v, '_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        dml_column_stored_form(self.row, self.outer, qualifier, name)
-    }
 
     fn whole_row_type(&self, table: &str) -> Option<ColType> {
         self.whole_row_owner(table).whole_row_type(table)
@@ -24833,13 +24761,6 @@ where
     'rv: 'value,
     'v: 'value,
 {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, SqlError> {
-        dml_column_stored_form(self.row, self.outer, qualifier, name)
-    }
 
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'value>, SqlError> {
         if dml_column_uses_outer(self.row, self.outer, qualifier, name)? {
@@ -30168,7 +30089,7 @@ fn seed_routine_parameters<'a>(
     parameters: &[RoutineParameterDef],
     inputs: &[Datum<'a>],
     forms: &[DatumForm],
-    values: &mut [LocalSlot<'a>],
+    values: &mut [Datum<'a>],
 ) -> Result<usize, SqlError> {
     let mismatch = || {
         sql_err!(
@@ -30180,7 +30101,7 @@ fn seed_routine_parameters<'a>(
         return Err(mismatch());
     }
     let count = parameter_variable_count(parameters);
-    values[..count].fill(LocalSlot::NULL);
+    values[..count].fill(Datum::Null);
     let mut input_index = 0usize;
     for (value, parameter) in values.iter_mut().zip(parameters) {
         if parameter.mode.is_input() {
@@ -31916,10 +31837,10 @@ fn procedure_seeded_values<'a>(
     inputs: &'a [Datum<'a>],
     forms: &[DatumForm],
     arena: &'a Arena,
-) -> Result<&'a [LocalSlot<'a>], SqlError> {
+) -> Result<&'a [Datum<'a>], SqlError> {
     let seeded = arena
         .alloc_slice_with(parameter_variable_count(routine.parameters()), |_| {
-            LocalSlot::NULL
+            Datum::Null
         })
         .map_err(|_| super::query::arena_full_pub())?;
     seed_routine_parameters(routine.parameters(), inputs, forms, seeded)?;
@@ -31939,7 +31860,7 @@ fn procedure_output_values<'a>(
             continue;
         }
         let slot = parameter_slot(&execution.locals, index, parameter)
-            .map_or(LocalSlot::NULL, |slot| execution.values[slot]);
+            .map_or(Datum::Null, |slot| execution.values[slot]);
         outputs.values[output_count] = slot.value;
         outputs.forms[output_count] = slot.form;
         output_count += 1;
@@ -32569,7 +32490,7 @@ impl<'a> PlpgsqlVariable<'a> {
 /// `record` has none until it is assigned.
 fn plpgsql_row_variable(
     locals: &[TriggerLocalDecl],
-    values: &[LocalSlot<'_>],
+    values: &[Datum<'_>],
     name: &str,
 ) -> Option<crate::sql::eval::RowVariable> {
     use crate::sql::eval::RowVariable;
@@ -32593,7 +32514,7 @@ fn plpgsql_row_variable(
 
 fn plpgsql_variable<'a>(
     locals: &[TriggerLocalDecl],
-    values: &[LocalSlot<'a>],
+    values: &[Datum<'a>],
     invocation: TriggerInvocation<'a>,
     found: Option<bool>,
     name: &str,
@@ -32674,7 +32595,7 @@ fn plpgsql_record_index(locals: &[TriggerLocalDecl], qualifier: &str) -> Option<
 
 fn plpgsql_labeled_variable<'a>(
     locals: &[TriggerLocalDecl],
-    values: &[LocalSlot<'a>],
+    values: &[Datum<'a>],
     invocation: TriggerInvocation<'a>,
     found: Option<bool>,
     qualifier: &str,
@@ -32700,7 +32621,7 @@ fn plpgsql_labeled_variable<'a>(
 
 struct TriggerLocalScope<'t, 'a> {
     locals: &'t [TriggerLocalDecl],
-    values: &'t [LocalSlot<'a>],
+    values: &'t [Datum<'a>],
     found: Option<bool>,
     invocation: TriggerInvocation<'a>,
     transition: &'t TriggerTransition<'t, 't, 'a>,
@@ -32876,42 +32797,7 @@ impl<'t, 'stored, 'value> ColumnLookup<'value> for TriggerLocalScope<'t, 'stored
 where
     'stored: 'value,
 {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        let canonical = qualifier.map(|qualifier| self.canonical(qualifier));
-        // `NEW` and `OLD` hold their columns as the firing gave them.
-        if self.names_trigger_record(canonical) {
-            return self.transition.stored_form(canonical, name);
-        }
-        if let Some(variable) = self.named(qualifier, name) {
-            return Ok(variable.form.stored(&variable.value));
-        }
-        // A record variable holds its fields as the row it was given did.
-        if let Some(index) = self.record_index(canonical, name)
-            && let Datum::Record(fields) | Datum::Composite { fields, .. } =
-                self.values[index].value
-            && let Some(field) = fields.iter().find(|field| field.name == name)
-        {
-            return Ok(Some(field.form));
-        }
-        Ok(crate::sql::toast::unknown_form(
-            &self.lookup(qualifier, name)?,
-        ))
-    }
 
-    fn datum_header(&self, qualifier: Option<&str>, name: &str) -> crate::sql::toast::DatumHeader {
-        let canonical = qualifier.map(|qualifier| self.canonical(qualifier));
-        if self.names_trigger_record(canonical) {
-            return self.transition.datum_header(canonical, name);
-        }
-        self.named(qualifier, name)
-            .map_or(crate::sql::toast::DatumHeader::Tuple, |variable| {
-                variable.form.header()
-            })
-    }
 
     fn procedural_variable(
         &self,
@@ -33371,7 +33257,7 @@ fn detached_trigger_datum<'a>(value: Datum<'_>, arena: &'a Arena) -> Result<Datu
 pub(crate) struct TriggerDmlSnapshot<'a> {
     definition: crate::storage::RelationDefinition<'a>,
     locals: &'a [TriggerLocalDecl],
-    values: &'a [LocalSlot<'a>],
+    values: &'a [Datum<'a>],
     invocation: TriggerInvocation<'a>,
     found: Option<bool>,
     old: TriggerRecordValue<'a, 'a>,
@@ -33404,26 +33290,7 @@ impl<'stored, 'value> ColumnLookup<'value> for TriggerDmlSnapshot<'stored>
 where
     'stored: 'value,
 {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        match self.named(qualifier, name) {
-            Some(variable) => Ok(variable.form.stored(&variable.value)),
-            // A record field or a trigger row's column.
-            None => Ok(crate::sql::toast::unknown_form(
-                &self.lookup(qualifier, name)?,
-            )),
-        }
-    }
 
-    fn datum_header(&self, qualifier: Option<&str>, name: &str) -> crate::sql::toast::DatumHeader {
-        self.named(qualifier, name)
-            .map_or(crate::sql::toast::DatumHeader::Tuple, |variable| {
-                variable.form.header()
-            })
-    }
 
     fn column_type_oid(&self, qualifier: Option<&str>, name: &str) -> Option<i32> {
         if matches!(qualifier, Some("old" | "new")) || self.named(qualifier, name).is_some() {
@@ -33537,7 +33404,7 @@ fn snapshot_trigger_dml_scope<'a>(
         .alloc_slice_copy(scope.locals)
         .map_err(|_| super::query::arena_full_pub())?;
     let values = arena
-        .alloc_slice_with(scope.values.len(), |_| LocalSlot::NULL)
+        .alloc_slice_with(scope.values.len(), |_| Datum::Null)
         .map_err(|_| super::query::arena_full_pub())?;
     // A copy of a variable's datum keeps how the variable holds it.
     for (index, value) in values.iter_mut().enumerate() {
@@ -37727,7 +37594,6 @@ fn static_write_locals<'a>(
         let values = record.row();
         let fields = arena
             .alloc_slice_with(columns.len(), |_| RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "",
                 type_oid: 0,
                 type_mod: -1,
@@ -37783,7 +37649,7 @@ fn execute_static_rewritten_write<'a>(
     captured: &'a [super::cursor::CursorLocal<'a>],
     transition_relations: Option<&'a [(&'a str, &'a crate::sql::ast::MaterializedCte<'a>)]>,
     locals: &[TriggerLocalDecl],
-    local_values: &mut [LocalSlot<'a>],
+    local_values: &mut [Datum<'a>],
     into: Option<PlpgsqlInto<'a>>,
     status: &mut TriggerExecutionStatus<'a>,
     mut progress: Option<&mut RowProgress>,
@@ -38296,11 +38162,11 @@ fn trigger_exception_matches(condition: TriggerExceptionCondition, error: &SqlEr
 fn allocate_plpgsql_local_values<'a>(
     pool: &std::sync::Arc<LeasePool>,
     count: usize,
-) -> Result<MutableSlice<local_values::LocalSlot<'a>>, SqlError> {
+) -> Result<MutableSlice<Datum<'a>>, SqlError> {
     let mut values = pool.lease(count).map_err(control_flow::execution_full)?;
     for _ in 0..count {
         values
-            .push_reserved(local_values::LocalSlot::NULL)
+            .push_reserved(Datum::Null)
             .map_err(control_flow::execution_full)?;
     }
     Ok(values)
@@ -38472,7 +38338,6 @@ fn fit_plpgsql_row<'a>(
     };
     let fitted = arena
         .alloc_slice_with(target_oids.len(), |index| RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: target_oids[index],
             type_mod: -1,
@@ -38562,7 +38427,6 @@ fn coerce_plpgsql_table_rowtype<'a>(
         ));
     }
     let mut coerced = [RecordField {
-        form: crate::storage::StoredForm::Inline,
         name: "",
         type_oid: 0,
         type_mod: -1,
@@ -38734,7 +38598,7 @@ fn field_path_expression<'a>(
 fn plpgsql_field_path_assignment<'a>(
     context: &TriggerExecContext<'_, 'a, '_>,
     locals: &[TriggerLocalDecl],
-    values: &[LocalSlot<'a>],
+    values: &[Datum<'a>],
     assignment: TriggerLocalAssignment<'a>,
 ) -> Result<TriggerLocalAssignment<'a>, SqlError> {
     let name = assignment.name;
@@ -38966,14 +38830,14 @@ fn assigned_local_form(
 /// it in `form`: SPI's result tuple packs a short value and keeps the TOAST
 /// form of a longer one, which is `Unmodelled` where the row does not carry
 /// it ([`crate::sql::toast::uncarried_form`]).
-fn result_tuple_slot(value: Datum<'_>, form: crate::storage::StoredForm) -> LocalSlot<'_> {
+fn result_tuple_slot(value: Datum<'_>, form: crate::storage::StoredForm) -> Datum<'_> {
     LocalSlot {
         value,
         form: DatumForm::Stored(form),
     }
 }
 
-impl<'a> LocalSlot<'a> {
+impl<'a> Datum<'a> {
     /// This slot after converting its value to `converted`.
     fn converted(self, converted: Datum<'a>) -> Self {
         Self {
@@ -38986,9 +38850,9 @@ impl<'a> LocalSlot<'a> {
 fn assign_trigger_local<'a>(
     context: &TriggerExecContext<'_, 'a, '_>,
     locals: &[TriggerLocalDecl],
-    values: &mut [LocalSlot<'a>],
+    values: &mut [Datum<'a>],
     target: PlpgsqlVariableName,
-    assigned: LocalSlot<'a>,
+    assigned: Datum<'a>,
 ) -> Result<(), SqlError> {
     let value = assigned.value;
     let index = match trigger_local_index(locals, target) {
@@ -39193,10 +39057,10 @@ fn assign_plpgsql_into_target<'a>(
     definition: crate::storage::RelationDefinition<'_>,
     records: &mut TriggerRows<'_, 'a>,
     locals: &[TriggerLocalDecl],
-    values: &mut [LocalSlot<'a>],
+    values: &mut [Datum<'a>],
     target: PlpgsqlVariableName,
     resolved: PlpgsqlIntoTarget,
-    assigned: LocalSlot<'a>,
+    assigned: Datum<'a>,
 ) -> Result<(), SqlError> {
     let value = assigned.value;
     let (record, column) = match resolved {
@@ -39286,7 +39150,7 @@ fn assign_trigger_record_column<'a>(
     definition: crate::storage::RelationDefinition<'_>,
     records: &mut TriggerRows<'_, 'a>,
     locals: &[TriggerLocalDecl],
-    local_values: &[LocalSlot<'a>],
+    local_values: &[Datum<'a>],
     found: Option<bool>,
     invocation: TriggerInvocation<'a>,
     record: TriggerRecordName,
@@ -39742,7 +39606,7 @@ pub(super) fn trigger_record_row<'a>(
 fn assign_trigger_record_field<'a>(
     context: &TriggerExecContext<'_, 'a, '_>,
     locals: &[TriggerLocalDecl],
-    values: &mut [LocalSlot<'a>],
+    values: &mut [Datum<'a>],
     record: usize,
     field: SqlName,
     value: Datum<'a>,
@@ -39760,7 +39624,6 @@ fn assign_trigger_record_field<'a>(
     let arena = context.arena;
     let declared = |names: &mut dyn Iterator<Item = (&str, i32)>| {
         let mut fields = [RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -39769,7 +39632,6 @@ fn assign_trigger_record_field<'a>(
         let mut count = 0;
         for (slot, (name, type_oid)) in fields.iter_mut().zip(names) {
             *slot = RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: arena
                     .alloc_str(name)
                     .map_err(|_| super::query::arena_full_pub())?,
@@ -39857,7 +39719,6 @@ fn assign_trigger_record_field<'a>(
     {
         let sequences = crate::sql::sequence::SeqEval::new(storage, context.seq_session(), txid);
         RecordField {
-            form: crate::storage::StoredForm::Inline,
             value: coerce_routine_argument(
                 plpgsql_conversion_input(value, Some(old.type_oid), storage, txid, arena)?,
                 crate::storage::RoutineArgumentDef {
@@ -39874,7 +39735,6 @@ fn assign_trigger_record_field<'a>(
         }
     } else {
         RecordField {
-            form: crate::storage::StoredForm::Inline,
             type_oid: value.type_oid(),
             value,
             ..old
@@ -39885,7 +39745,7 @@ fn assign_trigger_record_field<'a>(
         locals,
         values,
         PlpgsqlVariableName::qualified(local.label, local.name),
-        LocalSlot::formed(Datum::Record(&*fields)),
+        Datum::Record(&*fields),
     )
 }
 
@@ -40037,7 +39897,7 @@ fn trigger_condition<'a>(
     old: TriggerRecordValue<'_, 'a>,
     new: TriggerRecordValue<'_, 'a>,
     locals: &[TriggerLocalDecl],
-    values: &[LocalSlot<'a>],
+    values: &[Datum<'a>],
     found: Option<bool>,
     continuation: Option<&mut Option<super::query::RoutineInvocationState>>,
 ) -> Result<bool, SqlError> {
@@ -40246,7 +40106,6 @@ fn materialize_plpgsql_dynamic_for_query<'a>(
             }
             let value = if record_target {
                 let mut row_fields = [RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "",
                     type_oid: 0,
                     type_mod: -1,
@@ -40276,7 +40135,6 @@ fn materialize_plpgsql_dynamic_for_query<'a>(
         let empty = if record_target && rows.as_slice().is_empty() {
             let fields = arena
                 .alloc_slice_with(width, |index| RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: fields[index].0,
                     type_oid: fields[index].1,
                     type_mod: fields[index].2,
@@ -40431,7 +40289,6 @@ fn for_dml_rows<'a>(
         )?;
         let fields = arena
             .alloc_slice_with(width, |index| RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "",
                 type_oid: columns[index].type_oid,
                 type_mod: columns[index].type_mod,
@@ -40563,7 +40420,6 @@ where
                 ));
             }
             let mut fields = [RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "",
                 type_oid: 0,
                 type_mod: -1,
@@ -40590,7 +40446,6 @@ where
     let empty = if rows.as_slice().is_empty() {
         let fields = result_arena
             .alloc_slice_with(width, |index| RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "",
                 type_oid: columns[index].type_oid,
                 type_mod: columns[index].type_mod,
@@ -40953,7 +40808,7 @@ fn execute_trigger_step<'a>(
     records: &mut TriggerRows<'_, 'a>,
     transition_relations: Option<&'a [(&'a str, &'a crate::sql::ast::MaterializedCte<'a>)]>,
     locals: &[TriggerLocalDecl],
-    local_values: &mut [LocalSlot<'a>],
+    local_values: &mut [Datum<'a>],
     statement: TriggerStatement<'a>,
     child_scope: PlpgsqlScope,
     status: &mut TriggerExecutionStatus<'a>,
@@ -41100,7 +40955,7 @@ fn execute_trigger_step_in<'a>(
     records: &mut TriggerRows<'_, 'a>,
     transition_relations: Option<&'a [(&'a str, &'a crate::sql::ast::MaterializedCte<'a>)]>,
     locals: &[TriggerLocalDecl],
-    local_values: &mut [LocalSlot<'a>],
+    local_values: &mut [Datum<'a>],
     statement: TriggerStatement<'a>,
     child_scope: PlpgsqlScope,
     status: &mut TriggerExecutionStatus<'a>,
@@ -42103,7 +41958,7 @@ fn execute_trigger_step_in<'a>(
                                 locals,
                                 local_values,
                                 statement.variable,
-                                LocalSlot::formed(Datum::Text(name)),
+                                Datum::Text(name),
                             )?;
                         }
 
@@ -42351,7 +42206,6 @@ fn execute_trigger_step_in<'a>(
                             }
                             if record_target {
                                 let mut fields = [RecordField {
-                                    form: crate::storage::StoredForm::Inline,
                                     name: "",
                                     type_oid: 0,
                                     type_mod: -1,
@@ -42594,7 +42448,6 @@ fn execute_trigger_step_in<'a>(
                                     source_width = values.len();
                                     if record_target {
                                         let mut row_fields = [RecordField {
-                                            form: crate::storage::StoredForm::Inline,
                                             name: "",
                                             type_oid: 0,
                                             type_mod: -1,
@@ -42636,7 +42489,6 @@ fn execute_trigger_step_in<'a>(
                         if record_target && row_count == 0 && !statement.strict {
                             let empty = arena
                                 .alloc_slice_with(record_width, |index| RecordField {
-                                    form: crate::storage::StoredForm::Inline,
                                     name: fields[index].0,
                                     type_oid: fields[index].1,
                                     type_mod: fields[index].2,
@@ -42844,7 +42696,6 @@ fn execute_trigger_step_in<'a>(
                             if record_target && !found && !statement.strict {
                                 let fields = arena
                                     .alloc_slice_with(record_width, |index| RecordField {
-                                        form: crate::storage::StoredForm::Inline,
                                         name: "",
                                         type_oid: record_type_oids[index],
                                         type_mod: record_type_mods[index],
@@ -42873,7 +42724,6 @@ fn execute_trigger_step_in<'a>(
                             source_width = values.len();
                             if record_target {
                                 let mut fields = [RecordField {
-                                    form: crate::storage::StoredForm::Inline,
                                     name: "",
                                     type_oid: 0,
                                     type_mod: -1,
@@ -43606,7 +43456,7 @@ fn execute_trigger_step_in<'a>(
                         locals,
                         local_values,
                         assignment.target,
-                        LocalSlot::formed(value),
+                        value,
                     )?;
                 }
 
@@ -43651,7 +43501,7 @@ fn execute_trigger_step_in<'a>(
                         locals,
                         local_values,
                         assignment.target,
-                        LocalSlot::formed(value),
+                        value,
                     )?;
                 }
 
@@ -45191,12 +45041,12 @@ fn cursor_statement_effect<'s, 'a, 'b>(
     invocation: &TriggerInvocation<'a>,
     operation: CursorReceiptOperation,
     changed: &[CursorOutputSlot],
-    local_values: &mut [LocalSlot<'a>],
+    local_values: &mut [Datum<'a>],
     records: &mut TriggerRows<'_, 'a>,
     status: &mut TriggerExecutionStatus<'a>,
     execute: impl FnOnce(
         &mut TriggerExecContext<'s, 'a, 'b>,
-        &mut [LocalSlot<'a>],
+        &mut [Datum<'a>],
         &mut TriggerRows<'_, 'a>,
         &mut TriggerExecutionStatus<'a>,
         &mut bool,
@@ -45420,7 +45270,7 @@ impl CursorOutputSlot {
 
     fn read<'a>(
         self,
-        local_values: &[LocalSlot<'a>],
+        local_values: &[Datum<'a>],
         records: &mut TriggerRows<'_, 'a>,
     ) -> Result<(Datum<'a>, DatumForm), SqlError> {
         match self {
@@ -45449,7 +45299,7 @@ impl CursorOutputSlot {
 
     fn write<'a>(
         self,
-        local_values: &mut [LocalSlot<'a>],
+        local_values: &mut [Datum<'a>],
         records: &mut TriggerRows<'_, 'a>,
         value: Datum<'a>,
         form: DatumForm,
@@ -45561,7 +45411,7 @@ fn finish_dynamic_into<'a>(
     context: &mut TriggerExecContext<'_, 'a, '_>,
     new_row: NewRowTarget<'_, '_, '_, 'a>,
     locals: &[TriggerLocalDecl],
-    local_values: &mut [LocalSlot<'a>],
+    local_values: &mut [Datum<'a>],
     statement: PlpgsqlDynamicSelectInto<'a>,
     arguments: &[Datum<'a>],
     selected: &[Datum<'a>],
@@ -45749,7 +45599,6 @@ impl<'a> StaticReturning<'a> {
                 Some(fields) => {
                     let row = arena
                         .alloc_slice_with(fields.len(), |index| RecordField {
-                            form: crate::storage::StoredForm::Inline,
                             name: fields[index].0,
                             type_oid: fields[index].1,
                             type_mod: fields[index].2,
@@ -45783,7 +45632,6 @@ impl<'a> StaticReturning<'a> {
         {
             let row = arena
                 .alloc_slice_with(fields.len(), |index| RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: fields[index].0,
                     type_oid: fields[index].1,
                     type_mod: fields[index].2,
@@ -45832,7 +45680,7 @@ fn finish_static_returning<'a>(
     context: &mut TriggerExecContext<'_, 'a, '_>,
     targets: NewRowTarget<'_, '_, '_, 'a>,
     locals: &[TriggerLocalDecl],
-    local_values: &mut [LocalSlot<'a>],
+    local_values: &mut [Datum<'a>],
     into: Option<PlpgsqlInto<'a>>,
     returns: bool,
     selected: &[Datum<'a>],
@@ -45866,7 +45714,7 @@ fn store_static_returning<'a>(
     context: &mut TriggerExecContext<'_, 'a, '_>,
     targets: NewRowTarget<'_, '_, '_, 'a>,
     locals: &[TriggerLocalDecl],
-    local_values: &mut [LocalSlot<'a>],
+    local_values: &mut [Datum<'a>],
     into: Option<PlpgsqlInto<'a>>,
     returns: bool,
     selected: &[Datum<'a>],
@@ -45936,7 +45784,7 @@ fn finish_resumed_static_write<'a>(
     context: &mut TriggerExecContext<'_, 'a, '_>,
     targets: NewRowTarget<'_, '_, '_, 'a>,
     locals: &[TriggerLocalDecl],
-    local_values: &mut [LocalSlot<'a>],
+    local_values: &mut [Datum<'a>],
     into: Option<PlpgsqlInto<'a>>,
     returns: bool,
     rows: u64,
@@ -45978,7 +45826,7 @@ fn finish_resumed_static_write<'a>(
 enum StrictParameters<'s, 'a> {
     Variables {
         locals: &'s [TriggerLocalDecl],
-        values: &'s [LocalSlot<'a>],
+        values: &'s [Datum<'a>],
     },
     Arguments(&'s [Datum<'a>]),
 }
@@ -60846,16 +60694,6 @@ impl RuleConditionColumns<'_> {
 }
 
 impl<'value> ColumnLookup<'value> for RuleConditionColumns<'_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // This row does not keep its values' stored forms.
-        Ok(crate::sql::toast::unknown_form(
-            &self.lookup(qualifier, name)?,
-        ))
-    }
 
     fn suggest_columns(
         &self,
@@ -67571,7 +67409,6 @@ fn validate_stored_domain_value(
             storage,
             crate::storage::TypeDefinitionTarget::Slot(crate::storage::NamedTypeSlot::Domain(leaf)),
             value,
-            crate::sql::toast::DatumForm::Unknown,
             crate::sql::eval::DomainCoercion::Assignment,
             txid,
             arena,
@@ -67602,7 +67439,6 @@ fn validate_stored_domain_value(
                 &target_domain,
                 check,
                 value,
-                crate::sql::toast::DatumForm::Unknown,
                 arena,
                 crate::sql::eval::NO_PARAMS,
                 sequences,
@@ -76511,11 +76347,7 @@ fn pack_stored_rows(
         storage.with_row_bytes(table_index, rowid, home, |bytes| {
             let mut values = [Datum::Null; MAX_COLUMNS];
             rowenc::decode(bytes, schema, &mut values)?;
-            packing.add(crate::storage::heap_layout::stored_tuple_length(
-                bytes,
-                &values[..schema.len()],
-                schema,
-            )?);
+            packing.add(crate::storage::heap_layout::tuple_length(&values[..schema.len()], schema));
             rows += 1;
             Ok(())
         })?;
@@ -76553,21 +76385,7 @@ pub(crate) fn new_row_heap_position(
         let mut schema = [ColType::Bool; MAX_COLUMNS];
         definition.schema(&mut schema);
         let schema = &schema[..definition.n_columns];
-        let mut forms = [crate::storage::StoredForm::Inline; MAX_COLUMNS];
-        crate::sql::toast::row_forms(
-            storage,
-            table_index,
-            txid,
-            values,
-            &crate::sql::toast::CarriedForms::NONE,
-            &mut forms,
-            arena,
-        )?;
-        packing.add(crate::storage::heap_layout::tuple_length_in_forms(
-            values,
-            schema,
-            &forms[..values.len()],
-        ));
+        packing.add(crate::storage::heap_layout::tuple_length(values, schema));
         Ok(Some(packing.position()))
     })();
     // SAFETY: the scan and the row's forms are consumed before returning.
@@ -76618,9 +76436,7 @@ fn scan_index_rows(
         let mut packing = crate::storage::heap_layout::HeapPacking::new();
         let mut pack = |bytes: &[u8], values: &[Datum]| -> Result<(u64, usize), SqlError> {
             let schema = &schema[..definition.n_columns];
-            packing.add(crate::storage::heap_layout::stored_tuple_length(
-                bytes, values, schema,
-            )?);
+            packing.add(crate::storage::heap_layout::tuple_length(values, schema));
             Ok(packing.position())
         };
         // A sequential scan's order: saved rows, then resident rows.
@@ -83745,7 +83561,6 @@ pub(crate) fn decode_binary_input<'a>(
                 storage,
                 slot,
                 value,
-                crate::sql::toast::DatumForm::Unknown,
                 crate::sql::eval::DomainCoercion::Input,
                 txid,
                 arena,
@@ -83888,7 +83703,6 @@ pub(crate) fn decode_text_input<'a>(
             storage,
             slot,
             decode_builtin(base)?,
-            crate::sql::toast::DatumForm::Unknown,
             coercion,
             txid,
             arena,
@@ -83922,7 +83736,6 @@ pub(crate) fn coerce_binary_input_null<'a>(
             storage,
             slot,
             Datum::Null,
-            crate::sql::toast::DatumForm::Unknown,
             crate::sql::eval::DomainCoercion::Input,
             txid,
             arena,
@@ -84140,7 +83953,6 @@ fn decode_binary_record<'a>(
     }
     let fields = arena
         .alloc_slice_with(field_count as usize, |_| super::types::RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -84380,7 +84192,6 @@ fn decode_binary_array<'a>(
                         })?,
                     )?,
                     value,
-                    crate::sql::toast::DatumForm::Unknown,
                     crate::sql::eval::DomainCoercion::Input,
                     txid,
                     arena,
@@ -85657,22 +85468,6 @@ struct ProceduralMergeScope<'s, 'o, R> {
 }
 
 impl<'o: 'v, 'v, R: ColumnLookup<'v>> ColumnLookup<'v> for ProceduralMergeScope<'_, 'o, R> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        if let Some(outer) = self.variable(qualifier, name) {
-            return outer.stored_form(qualifier, name);
-        }
-        if let Some((values, forms)) = self.source_forms
-            && let Some(form) =
-                crate::sql::toast::form_among(&self.row.lookup(qualifier, name)?, values, forms)
-        {
-            return Ok(Some(form));
-        }
-        self.row.stored_form(qualifier, name)
-    }
 
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'v>, SqlError> {
         match self.variable(qualifier, name) {
@@ -85815,20 +85610,6 @@ struct MergeLookup<'d, 'v> {
 }
 
 impl<'v> ColumnLookup<'v> for MergeLookup<'_, 'v> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A source datum keeps its form; the target's do not here.
-        let value = self.lookup(qualifier, name)?;
-        if let (Some(source), Some(forms)) = (self.source, self.source_forms)
-            && let Some(form) = crate::sql::toast::form_among(&value, source, forms)
-        {
-            return Ok(Some(form));
-        }
-        Ok(crate::sql::toast::unknown_form(&value))
-    }
 
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'v>, SqlError> {
         match self.table_oid(qualifier, name) {
@@ -85985,7 +85766,6 @@ impl<'v> ColumnLookup<'v> for MergeLookup<'_, 'v> {
         let first = columns.start;
         let fields = arena
             .alloc_slice_with(columns.len(), |index| RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "",
                 type_oid: self.source_def.columns()[first + index].ctype.oid(),
                 type_mod: self.source_def.columns()[first + index].type_mod,
@@ -86034,7 +85814,6 @@ fn merge_row_fields<'v>(
 ) -> Result<&'v [RecordField<'v>], SqlError> {
     let fields = arena
         .alloc_slice_with(definition.n_columns, |index| RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: definition.columns()[index].ctype.oid(),
             type_mod: definition.columns()[index].type_mod,
@@ -111799,7 +111578,6 @@ pub(crate) fn coerce<'a>(
                 col.type_mod,
                 v,
                 // The value assigned reaches here without how it is held.
-                crate::sql::toast::DatumForm::Unknown,
                 crate::sql::eval::DefinedCastContext::Assignment,
                 crate::sql::ast::Collation::None,
                 arena,
@@ -112590,7 +112368,6 @@ fn coerce_assignment<'a>(
                 &catalog,
                 cast,
                 value,
-                crate::sql::toast::DatumForm::Unknown,
                 column.type_mod,
                 cast_input_collation,
                 arena,
@@ -112777,7 +112554,6 @@ pub(crate) fn coerce_routine_argument<'a>(
             storage,
             target,
             value,
-            crate::sql::toast::DatumForm::Unknown,
             crate::sql::eval::DomainCoercion::Assignment,
             txid,
             arena,
@@ -112894,18 +112670,9 @@ fn composite_persistent_value<'a>(
     })
 }
 
-/// The text of a composite member of an array a composite holds, which
-/// spells no field forms.
-fn array_member_spelling(
-    spelling: crate::sql::types::CompositeSpelling<'_>,
-) -> Result<Datum<'_>, SqlError> {
-    if spelling.has_forms() {
-        return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "storing a composite holding an array of composites with compressed fields is not supported"
-        ));
-    }
-    Ok(Datum::Text(spelling.text()))
+/// The text of a composite member of an array a composite holds.
+fn array_member_spelling(spelling: &str) -> Result<Datum<'_>, SqlError> {
+    Ok(Datum::Text(spelling))
 }
 
 fn decode_composite_stored_field<'a>(
@@ -112955,7 +112722,7 @@ fn decode_composite_stored_field<'a>(
             )
         }
         ColType::Composite(slot) => decode_stored_composite_text(
-            crate::sql::types::CompositeSpelling::plain(text),
+            text,
             crate::storage::TypeCreation::require(slot)?,
             crate::storage::MAX_COMPOSITE_FIELDS as u16
                 | if encoding == CompositeEncoding::Members {
@@ -113070,7 +112837,7 @@ fn composite_storage_text<'a>(
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
-) -> Result<crate::sql::types::CompositeSpelling<'a>, SqlError> {
+) -> Result<&'a str, SqlError> {
     let Datum::Composite { fields: active, .. } = value else {
         return Err(sql_err!(
             sqlstate::INTERNAL_ERROR,
@@ -113080,7 +112847,6 @@ fn composite_storage_text<'a>(
     let definition = storage.require_row_type_definition(slot, txid)?;
     let physical = arena
         .alloc_slice_with(definition.physical_field_count(), |_| RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -113105,7 +112871,7 @@ fn composite_storage_text<'a>(
         })?;
         *out = *source;
         out.value = match out.value {
-            // A nested composite keeps its spelling, forms included.
+            // A nested composite keeps its spelling.
             Datum::Composite { slot, .. } => Datum::CompositeText {
                 slot,
                 physical_fields: stored_physical_fields(slot, storage, txid)?,
@@ -113140,16 +112906,17 @@ fn composite_storage_text<'a>(
             "composite has more active values than its catalog definition"
         ));
     }
-    let raw = arena
-        .alloc_str_display(SpelledComposite { slot, physical })
+    arena
+        .alloc_str_display(Datum::Composite {
+            slot,
+            fields: physical,
+        })
         .map_err(|_| {
             sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "composite exceeds statement arena"
             )
-        })?;
-    Ok(crate::sql::types::CompositeSpelling::parse(raw)
-        .expect("a composite spells well-formed form entries"))
+        })
 }
 
 /// The physical field count a composite of type `slot` stores, its enum
@@ -113163,71 +112930,6 @@ pub(crate) fn stored_physical_fields(
         .require_row_type_definition(slot, txid)?
         .physical_field_count() as u16)
         | COMPOSITE_MEMBER_IDENTITIES)
-}
-
-/// A [`crate::sql::types::CompositeSpelling`] of the composite whose
-/// physical fields are `physical`, nested composites as spellings.
-struct SpelledComposite<'v> {
-    slot: crate::storage::TypeCreation,
-    physical: &'v [RecordField<'v>],
-}
-
-impl core::fmt::Display for SpelledComposite<'_> {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        use crate::storage::StoredForm;
-        write!(
-            f,
-            "{}",
-            Datum::Composite {
-                slot: self.slot,
-                fields: self.physical,
-            }
-        )?;
-        let mut separated = false;
-        let mut separate = |f: &mut core::fmt::Formatter<'_>| {
-            if core::mem::replace(&mut separated, true) {
-                Ok(())
-            } else {
-                f.write_str("\0")
-            }
-        };
-        for (index, field) in self.physical.iter().enumerate() {
-            match field.form {
-                StoredForm::Inline => {}
-                StoredForm::Compressed(size) => {
-                    separate(f)?;
-                    write!(f, "{index}:c{size};")?;
-                }
-                StoredForm::External {
-                    saved,
-                    compressed: false,
-                } => {
-                    separate(f)?;
-                    write!(f, "{index}:x{saved};")?;
-                }
-                StoredForm::External {
-                    saved,
-                    compressed: true,
-                } => {
-                    separate(f)?;
-                    write!(f, "{index}:X{saved};")?;
-                }
-                StoredForm::Unmodelled => {
-                    separate(f)?;
-                    write!(f, "{index}:u;")?;
-                }
-            }
-            if let Datum::CompositeText { text, .. } = field.value
-                && let Some((_, entries)) = text.raw().split_once('\0')
-            {
-                for entry in entries.split_terminator(';') {
-                    separate(f)?;
-                    write!(f, "{index}.{entry};")?;
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 /// Converts an anonymous row constructor into one catalog-defined composite.
@@ -113349,7 +113051,6 @@ fn coerce_composite_value_inner<'a>(
     }
     let fields = arena
         .alloc_slice_with(input.len(), |_| RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -113424,7 +113125,6 @@ fn coerce_composite_value_inner<'a>(
                     storage,
                     domain,
                     value,
-                    crate::sql::toast::DatumForm::Unknown,
                     if encoding == CompositeEncoding::ExplicitCast {
                         crate::sql::eval::DomainCoercion::Explicit
                     } else {
@@ -113470,7 +113170,7 @@ fn coerce_composite_value_inner<'a>(
 /// Decodes a retained composite spelling: with a physical field count, it
 /// lists fields by attribute number, else the type's active fields.
 fn decode_retained_composite_text<'a>(
-    text: crate::sql::types::CompositeSpelling<'a>,
+    text: &'a str,
     slot: crate::storage::TypeCreation,
     physical_fields: u16,
     storage: &Storage,
@@ -113478,8 +113178,8 @@ fn decode_retained_composite_text<'a>(
     arena: &'a Arena,
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
 ) -> Result<Datum<'a>, SqlError> {
-    let mut value = decode_composite_text_inner(
-        text.text(),
+    decode_composite_text_inner(
+        text,
         slot,
         CompositeTextSource::Retained {
             physical_fields: (physical_fields != 0).then_some(physical_fields as usize),
@@ -113488,11 +113188,7 @@ fn decode_retained_composite_text<'a>(
         txid,
         arena,
         sequences,
-    )?;
-    for (path, form) in text.forms() {
-        value = with_field_form(value, path, form, storage, txid, arena)?;
-    }
-    Ok(value)
+    )
 }
 
 pub(crate) fn decode_composite_text<'a>(
@@ -113631,7 +113327,7 @@ fn parse_record_literal<'a>(
 }
 
 pub(crate) fn decode_stored_composite_text<'a>(
-    text: crate::sql::types::CompositeSpelling<'a>,
+    text: &'a str,
     slot: crate::storage::TypeCreation,
     physical_fields: u16,
     storage: &Storage,
@@ -113645,7 +113341,7 @@ pub(crate) fn decode_stored_composite_text<'a>(
 /// attribute's included as the tuple keeps it: what the datum's stored size
 /// counts. A spelling without a physical layout lists the active fields.
 pub(crate) fn stored_composite_physical_fields<'a>(
-    text: crate::sql::types::CompositeSpelling<'a>,
+    text: &'a str,
     slot: crate::storage::TypeCreation,
     physical_fields: u16,
     storage: &Storage,
@@ -113674,7 +113370,6 @@ pub(crate) fn stored_composite_physical_fields<'a>(
     let count = parse_record_literal(text.text(), stored, true, &mut raw_values, arena)?;
     let fields = arena
         .alloc_slice_with(count, |_| RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -113726,60 +113421,6 @@ fn dropped_attribute_placeholder(
     }
 }
 
-/// `value`, a composite, with the field at `path` held in `form`. A field
-/// dropped since the composite was stored has no value to hold it.
-fn with_field_form<'a>(
-    value: Datum<'a>,
-    path: crate::sql::types::CompositeFieldPath<'_>,
-    form: crate::storage::StoredForm,
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<Datum<'a>, SqlError> {
-    let (slot, fields) = match value {
-        Datum::Composite { slot, fields } => (slot, fields),
-        Datum::CompositeText {
-            slot,
-            physical_fields,
-            text,
-        } => {
-            let decoded =
-                decode_stored_composite_text(text, slot, physical_fields, storage, txid, arena)?;
-            return with_field_form(decoded, path, form, storage, txid, arena);
-        }
-        _ => {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "a stored composite field form names a field that is not a composite"
-            ));
-        }
-    };
-    let (physical, nested) = path.split_first();
-    let Some(active) = storage
-        .require_row_type_definition(slot, txid)?
-        .active_fields()
-        .position(|field| usize::from(field.attribute_number) == physical + 1)
-    else {
-        return Ok(value);
-    };
-    let fields = arena
-        .alloc_slice_copy(fields)
-        .map_err(|_| super::query::arena_full_pub())?;
-    let field = fields.get_mut(active).ok_or_else(|| {
-        sql_err!(
-            sqlstate::INTERNAL_ERROR,
-            "composite active layout does not match its catalog definition"
-        )
-    })?;
-    match nested {
-        None => field.form = form,
-        Some(nested) => {
-            field.value = with_field_form(field.value, nested, form, storage, txid, arena)?;
-        }
-    }
-    Ok(Datum::Composite { slot, fields })
-}
-
 /// Where composite text comes from: a client literal names exactly the
 /// type's fields; retained text may predate fields added since and, with a
 /// physical field count, lists them by attribute number.
@@ -113820,7 +113461,6 @@ fn decode_composite_text_inner<'a>(
     let count = parse_record_literal(text, expected, retained, &mut raw_values, arena)?;
     let values = arena
         .alloc_slice_with(definition.active_field_count(), |_| RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -113947,7 +113587,6 @@ pub(crate) fn coerce_user_type_array_element<'a>(
                     })?,
                 )?,
                 value,
-                crate::sql::toast::DatumForm::Unknown,
                 coercion,
                 txid,
                 arena,

@@ -15,8 +15,8 @@ fn local_slot_owners_preserve_values_on_failed_admission_and_return_capacity_on_
     .unwrap();
     crate::mem::guard::forbid_alloc(|| {
         let mut values = allocate_plpgsql_local_values(&pool, 3).unwrap();
-        values[0] = LocalSlot::formed(Datum::Text(source.alloc_str("selected value").unwrap()));
-        values[1] = LocalSlot::formed(Datum::Int4(73));
+        values[0] = Datum::Text(source.alloc_str("selected value").unwrap());
+        values[1] = Datum::Int4(73);
         assert!(values[2].value.is_null());
         let held = pool.lease::<u8>(64).unwrap();
         let error = allocate_plpgsql_local_values(&pool, 1).err().unwrap();
@@ -56,14 +56,12 @@ fn saved_values_keep_typed_nested_data_after_sources_and_owners_are_recycled() {
         let fields = source
             .alloc_slice_copy(&[
                 RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: source.alloc_str("payload").unwrap(),
                     type_oid: 25,
                     type_mod: -1,
                     value: Datum::Text(text),
                 },
                 RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: source.alloc_str("elements").unwrap(),
                     type_oid: 1007,
                     type_mod: -1,
@@ -73,7 +71,6 @@ fn saved_values_keep_typed_nested_data_after_sources_and_owners_are_recycled() {
                     },
                 },
                 RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "missing",
                     type_oid: 23,
                     type_mod: -1,
@@ -172,7 +169,6 @@ fn saved_values_reuse_capacity_and_preserve_prior_values_after_failed_changes() 
         assert_eq!(kept.read(0, &tiny).unwrap_err().sqlstate, "54000");
         let invalid_name = source.alloc_slice_with(1 << 16, |_| b'x').unwrap();
         let fields = [RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: core::str::from_utf8(invalid_name).unwrap(),
             type_oid: 23,
             type_mod: -1,
@@ -273,8 +269,8 @@ fn suspended_local_slots_drop_source_borrows_and_preserve_images_after_failed_re
     .unwrap();
     crate::mem::guard::forbid_alloc(|| {
         let mut values = LocalValues::new(&controls, &rows, 3).unwrap();
-        values[0] = LocalSlot::formed(Datum::Text(source.alloc_str("before waiting").unwrap()));
-        values[1] = LocalSlot::formed(Datum::Bytea(source.alloc_slice_copy(&[3, 5, 7]).unwrap()));
+        values[0] = Datum::Text(source.alloc_str("before waiting").unwrap());
+        values[1] = Datum::Bytea(source.alloc_slice_copy(&[3, 5, 7]).unwrap());
         let address = values.slots.as_ptr() as usize;
         let slot = values.slots.slot();
         values.capture().unwrap();

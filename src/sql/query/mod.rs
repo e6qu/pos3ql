@@ -2013,7 +2013,6 @@ impl<'a> RoutineResultShape<'a> {
         }
         let fields = arena
             .alloc_slice_with(columns.len(), |_| super::types::RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "",
                 type_oid: super::types::oid::UNKNOWN,
                 type_mod: -1,
@@ -2082,7 +2081,6 @@ impl<'a> RoutineResultShape<'a> {
             Self::Composite { .. } => {
                 let fields = arena
                     .alloc_slice_with(values.len(), |index| super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "",
                         type_oid: if values[index].is_null() {
                             super::types::oid::UNKNOWN
@@ -3214,7 +3212,6 @@ impl RoutineInvocationState {
             index_key_calls::KeyCall::Kept(value) => {
                 return Ok(Some((
                     value.scalar(statement_arena, query_arena)?,
-                    crate::sql::toast::DatumForm::Unknown,
                 )));
             }
             index_key_calls::KeyCall::Placeholder => {
@@ -5106,7 +5103,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 let field_oid = field_type_oid(column.ctype, column.user_type)?;
                 columns
                     .push(super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name,
                         type_oid: field_oid,
                         type_mod: -1,
@@ -5131,7 +5127,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
             let name = arena.alloc_str(column.name).map_err(|_| arena_full())?;
             columns
                 .push(super::types::RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name,
                     type_oid: column.type_oid,
                     type_mod: column.type_mod,
@@ -5454,7 +5449,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 Some(super::eval::OperatorEvaluation {
                     value,
                     first_argument: builtin_arguments[0],
-                    form: crate::sql::toast::DatumForm::Formed,
                 })
             });
         }
@@ -5541,7 +5535,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
             return Ok(Some(super::eval::OperatorEvaluation {
                 value: Datum::Null,
                 first_argument: coerced[0],
-                form: crate::sql::toast::DatumForm::Formed,
             }));
         }
         self.execute_routine(
@@ -6694,7 +6687,7 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
         &self,
         slot: crate::storage::TypeCreation,
         physical_fields: u16,
-        text: crate::sql::types::CompositeSpelling<'a>,
+        text: &'a str,
         arena: &'a Arena,
     ) -> Result<Datum<'a>, SqlError> {
         super::exec::decode_stored_composite_text(
@@ -6711,7 +6704,7 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
         &self,
         slot: crate::storage::TypeCreation,
         physical_fields: u16,
-        text: crate::sql::types::CompositeSpelling<'a>,
+        text: &'a str,
         arena: &'a Arena,
     ) -> Result<&'a [super::types::RecordField<'a>], SqlError> {
         super::exec::stored_composite_physical_fields(
@@ -6782,7 +6775,6 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
         let fields = arena
             .alloc_slice_with(definition.active_field_count(), |_| {
                 super::types::RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "",
                     type_oid: super::types::oid::UNKNOWN,
                     type_mod: -1,

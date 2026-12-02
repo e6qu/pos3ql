@@ -95,16 +95,6 @@ struct GroupRow<'g, 's, 'd, 'a> {
 }
 
 impl<'a> ColumnLookup<'a> for GroupRow<'_, '_, '_, 'a> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // This row does not keep its values' stored forms.
-        Ok(crate::sql::toast::unknown_form(
-            &self.lookup(qualifier, name)?,
-        ))
-    }
 
     fn outer_aggregate(&self, call: *const Expr<'_>) -> Option<Datum<'a>> {
         self.aggregates

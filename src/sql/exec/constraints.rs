@@ -408,13 +408,6 @@ struct ValueLookup<'v> {
 }
 
 impl<'v> ColumnLookup<'v> for ValueLookup<'v> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        Ok(self.form.stored(&self.lookup(qualifier, name)?))
-    }
 
     fn col_type(&self, qualifier: Option<&str>, name: &str) -> Option<crate::sql::types::ColType> {
         (qualifier.is_none() && name.eq_ignore_ascii_case("value")).then_some(self.ctype)
@@ -430,13 +423,6 @@ impl<'v> ColumnLookup<'v> for ValueLookup<'v> {
 
     // `VALUE` is the datum the coercion holds (`CoerceToDomain` passes its
     // input datum on to the check).
-    fn datum_header(
-        &self,
-        _qualifier: Option<&str>,
-        _name: &str,
-    ) -> crate::sql::toast::DatumHeader {
-        self.form.header()
-    }
 
     fn lookup(&self, _qualifier: Option<&str>, name: &str) -> Result<Datum<'v>, SqlError> {
         if name.eq_ignore_ascii_case("value") {
@@ -817,7 +803,6 @@ pub(crate) fn check_domain_constraints(
             storage,
             slot,
             value,
-            crate::sql::toast::DatumForm::Unknown,
             crate::sql::eval::DomainCoercion::Assignment,
             txid,
             arena,

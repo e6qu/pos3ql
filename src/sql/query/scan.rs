@@ -671,15 +671,6 @@ pub(crate) fn row_security_passes<'a>(
 }
 
 impl<'a> ColumnLookup<'a> for NoColumns {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
 
     fn is_empty_scope(&self) -> bool {
         true
@@ -865,16 +856,6 @@ mod tests {
         use crate::sql::types::Datum;
         struct Unknown;
         impl<'a> ColumnLookup<'a> for Unknown {
-            fn stored_form(
-                &self,
-                qualifier: Option<&str>,
-                name: &str,
-            ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError>
-            {
-                // A lookup of names and types, with no stored values.
-                let _ = (qualifier, name);
-                Ok(None)
-            }
 
             fn lookup(&self, _: Option<&str>, _: &str) -> Result<Datum<'a>, SqlError> {
                 panic!("scope classification must not read values");
@@ -920,16 +901,6 @@ mod tests {
         use crate::sql::types::{ColType, Datum};
         struct Scope(bool);
         impl<'a> ColumnLookup<'a> for Scope {
-            fn stored_form(
-                &self,
-                qualifier: Option<&str>,
-                name: &str,
-            ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError>
-            {
-                // A lookup of names and types, with no stored values.
-                let _ = (qualifier, name);
-                Ok(None)
-            }
 
             fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
                 if self.col_type(qualifier, name).is_some() {
@@ -951,16 +922,6 @@ mod tests {
         }
         struct Hidden;
         impl<'a> ColumnLookup<'a> for Hidden {
-            fn stored_form(
-                &self,
-                qualifier: Option<&str>,
-                name: &str,
-            ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError>
-            {
-                // A lookup of names and types, with no stored values.
-                let _ = (qualifier, name);
-                Ok(None)
-            }
 
             fn lookup(&self, _: Option<&str>, _: &str) -> Result<Datum<'a>, SqlError> {
                 panic!("column typing must not read values");
@@ -5456,29 +5417,6 @@ impl<'v> ColumnLookup<'v> for JoinRow<'_, 'v, '_> {
         }
     }
 
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, SqlError> {
-        match self.visible_column(qualifier, name)? {
-            ResolvedColumn::Table(table, column) => self.column_form(table, column),
-            // A merged `USING` column is its first non-null side's datum.
-            ResolvedColumn::Merged(merged) => {
-                for &(table, column) in self.scope.merged[merged].parts {
-                    let present = self
-                        .table_values(table)
-                        .and_then(|values| values.get(column))
-                        .is_some_and(|value| !value.is_null());
-                    if present {
-                        return self.column_form(table, column);
-                    }
-                }
-                Ok(None)
-            }
-            ResolvedColumn::TableOid(_) => Ok(None),
-        }
-    }
 
     fn recursive_state(&self, qualifier: &str, index: usize) -> Result<Datum<'v>, SqlError> {
         let table = self.scope.source(qualifier)?.table;
@@ -5576,7 +5514,6 @@ impl<'v> ColumnLookup<'v> for JoinRow<'_, 'v, '_> {
     ) -> Result<Option<&'v [crate::sql::types::RecordField<'v>]>, SqlError> {
         if let Some(alias) = self.scope.using_alias(table) {
             let mut fields = [crate::sql::types::RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "",
                 type_oid: 0,
                 type_mod: -1,
@@ -5605,7 +5542,6 @@ impl<'v> ColumnLookup<'v> for JoinRow<'_, 'v, '_> {
         // catalog (its lifetime is unrelated to the row's `'v`).
         let cols = self.scope.source_columns(source);
         let mut fields = [crate::sql::types::RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -5637,7 +5573,6 @@ impl<'v> ColumnLookup<'v> for JoinRow<'_, 'v, '_> {
         let columns = self.scope.source_columns(source);
         let fields = arena
             .alloc_slice_with(source.n_columns, |index| crate::sql::types::RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "",
                 type_oid: columns[index].ctype.oid(),
                 type_mod: columns[index].type_mod,
@@ -5874,26 +5809,6 @@ impl<'a> ColumnLookup<'a> for Chained<'_, 'a> {
             .map_err(|error| self.suggested(q, name, error))
     }
 
-    fn stored_form(
-        &self,
-        q: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, SqlError> {
-        let saved = crate::sql::error_position::save_pending();
-        let inner = self.inner.lookup_unsuggested(q, name).is_ok();
-        crate::sql::error_position::restore_pending(saved);
-        if inner {
-            if self.inner_column_wins(q, name) {
-                return self.inner.stored_form(q, name);
-            }
-        } else if q.is_some_and(|qualifier| self.inner.whole_row_type(qualifier).is_some()) {
-            return Ok(None);
-        }
-        match self.outer {
-            Some(outer) => outer.stored_form(q, name),
-            None => Ok(None),
-        }
-    }
 
     fn lookup_unsuggested(&self, q: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
         let saved = crate::sql::error_position::save_pending();
@@ -9399,9 +9314,7 @@ pub(super) fn heap_pages_of_rows<'a>(
     let mut packing = crate::storage::heap_layout::HeapPacking::new();
     let mut filled = 0usize;
     let mut place = |rowid: u64, bytes: &[u8], values: &[Datum<'_>]| -> Result<(), SqlError> {
-        let page = packing.add(crate::storage::heap_layout::stored_tuple_length(
-            bytes, values, schema,
-        )?);
+        let page = packing.add(crate::storage::heap_layout::tuple_length(values, schema));
         if filled < pages.len() {
             pages[filled] = (rowid, page);
             free[page as usize] = u16::try_from(packing.free()).unwrap_or(u16::MAX);

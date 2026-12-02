@@ -515,8 +515,8 @@ fn numeric_positions_restore_parent_values_and_release_all_scope_references() {
             TriggerExecutionStatus::new(&arena, &code, &locals, 0, &pool, &pool).unwrap();
         drop(status.control_frames.take().unwrap());
         let mut values = [
-            LocalSlot::formed(Datum::Text("outside")),
-            LocalSlot::formed(Datum::Int4(0)),
+            Datum::Text("outside"),
+            Datum::Int4(0),
         ];
         for success in [false, true] {
             // Calls share the reusable numeric workspace, while each call has
@@ -565,7 +565,7 @@ fn numeric_positions_restore_parent_values_and_release_all_scope_references() {
             assert_eq!(scope.len(), 4);
             assert_eq!(scope[3].name.as_str(), "j");
             assert_eq!(scope[3].scope, PlpgsqlScope::frame(3));
-            current[1] = LocalSlot::formed(Datum::Int4(41));
+            current[1] = Datum::Int4(41);
             status.set_found(false);
             let inner = frames.pop();
             frames.finish(inner, &locals, &mut values, &mut status, success);
@@ -635,8 +635,8 @@ fn active_numeric_positions_and_values_rebind_after_syntax_storage_is_replaced()
         let mut retained = status.control_frames.take().unwrap();
 
         let mut values = [
-            LocalSlot::formed(Datum::Text("outside counter")),
-            LocalSlot::formed(Datum::Text("before")),
+            Datum::Text("outside counter"),
+            Datum::Text("before"),
         ];
         {
             let mut frames = retained.execution(&workspace, &code).unwrap();
@@ -660,9 +660,9 @@ fn active_numeric_positions_and_values_rebind_after_syntax_storage_is_replaced()
             };
             frames.enter(entry);
             let (_, current, _) = frames.scope(&locals, &mut values);
-            current[1] = LocalSlot::formed(Datum::Text(
+            current[1] = Datum::Text(
                 workspace.alloc_str("changed once before waiting").unwrap(),
-            ));
+            );
             let TriggerStatement::While(program) = program.block.statements[0] else {
                 panic!("while loop")
             };
@@ -1348,10 +1348,10 @@ fn lexical_variable_values_types_and_domains_select_one_binding() {
         SqlName::parse("state_domain").unwrap(),
     ));
     let values = [
-        LocalSlot::formed(Datum::Int4(1)),
-        LocalSlot::formed(Datum::Int4(42)),
-        LocalSlot::formed(Datum::Int4(7)),
-        LocalSlot::formed(Datum::Int4(8)),
+        Datum::Int4(1),
+        Datum::Int4(42),
+        Datum::Int4(7),
+        Datum::Int4(8),
     ];
     crate::mem::guard::forbid_alloc(|| {
         for (index, local) in locals.iter().enumerate() {
@@ -1421,8 +1421,8 @@ fn lexical_variable_values_types_and_domains_select_one_binding() {
         let selected = plpgsql_variable(
             &declarations,
             &[
-                LocalSlot::formed(Datum::Int4(7)),
-                LocalSlot::formed(Datum::Text("body local")),
+                Datum::Int4(7),
+                Datum::Text("body local"),
             ],
             invocation,
             Some(false),
@@ -1622,9 +1622,9 @@ fn suspended_execution_preserves_scopes_and_failed_restore_after_workspace_destr
             ExecutionFrame::new(&workspace, &code, &locals, 1, &controls, &rows).unwrap();
         execution.status.set_output_locals(&[0], locals.len());
         execution.values[0] =
-            LocalSlot::formed(Datum::Text(workspace.alloc_str("outside counter").unwrap()));
+            Datum::Text(workspace.alloc_str("outside counter").unwrap());
         let large = workspace.alloc_slice_with(4096, |_| b'z').unwrap();
-        execution.values[1] = LocalSlot::formed(Datum::Text(core::str::from_utf8(large).unwrap()));
+        execution.values[1] = Datum::Text(core::str::from_utf8(large).unwrap());
         execution.status.found = Some(true);
         execution.status.row_count = 37;
         execution.initialization = execution_frame::Initialization::Complete;
@@ -1655,7 +1655,7 @@ fn suspended_execution_preserves_scopes_and_failed_restore_after_workspace_destr
             };
             let (locals, values, _) = frames.scope(&execution.locals, &mut execution.values);
             let changed = workspace.alloc_slice_with(128, |_| b'a').unwrap();
-            values[1] = LocalSlot::formed(Datum::Text(core::str::from_utf8(changed).unwrap()));
+            values[1] = Datum::Text(core::str::from_utf8(changed).unwrap());
             let Step::Enter(entry) = start_numeric_loop(
                 inner,
                 1,
@@ -1673,7 +1673,7 @@ fn suspended_execution_preserves_scopes_and_failed_restore_after_workspace_destr
             frames.enter(entry);
             let (_, values, _) = frames.scope(&execution.locals, &mut execution.values);
             let changed = workspace.alloc_slice_with(256, |_| b'b').unwrap();
-            values[1] = LocalSlot::formed(Datum::Text(core::str::from_utf8(changed).unwrap()));
+            values[1] = Datum::Text(core::str::from_utf8(changed).unwrap());
             frames.last_mut().next = 1;
         }
         execution.status.control_frames = Some(retained);
@@ -1832,8 +1832,8 @@ fn failed_frame_capture_preserves_live_scopes_and_drop_returns_paused_capacity()
         ];
         let mut execution =
             ExecutionFrame::new(&workspace, &code, &locals, 0, &controls, &rows).unwrap();
-        execution.values[0] = LocalSlot::formed(Datum::Text("outside counter"));
-        execution.values[1] = LocalSlot::formed(Datum::Text("ordinary value"));
+        execution.values[0] = Datum::Text("outside counter");
+        execution.values[1] = Datum::Text("ordinary value");
         execution.initialization = execution_frame::Initialization::Complete;
         let mut retained = execution.status.control_frames.take().unwrap();
         {
@@ -1859,7 +1859,7 @@ fn failed_frame_capture_preserves_live_scopes_and_drop_returns_paused_capacity()
             frames.enter(entry);
             let (_, values, _) = frames.scope(&execution.locals, &mut execution.values);
             let marker = workspace.alloc_slice_with(512, |_| b'q').unwrap();
-            values[1] = LocalSlot::formed(Datum::Text(core::str::from_utf8(marker).unwrap()));
+            values[1] = Datum::Text(core::str::from_utf8(marker).unwrap());
         }
         execution.status.control_frames = Some(retained);
         let held = rows.lease::<u8>(1536).unwrap();
@@ -1929,7 +1929,7 @@ fn declaration_capture_is_failure_preserving_and_repeated_pauses_share_metadata(
         let mut execution =
             ExecutionFrame::new(&workspace, &code, &declarations, 0, &controls, &rows).unwrap();
         execution.values[0] =
-            LocalSlot::formed(Datum::Text(workspace.alloc_str("live value").unwrap()));
+            Datum::Text(workspace.alloc_str("live value").unwrap());
         execution.initialization = execution_frame::Initialization::Coerce(0);
         let free = controls.lease::<u8>(4096).err().unwrap().free_bytes;
         let held = controls.lease::<u8>(free).unwrap();

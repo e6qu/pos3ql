@@ -9,7 +9,7 @@ use super::*;
 /// Maps a resumed procedure's saved inputs, held as their forms say, to its
 /// parameters' variables.
 type SeedParameters<'s, 'a> =
-    dyn Fn(&'a [Datum<'a>], &[DatumForm]) -> Result<&'a [LocalSlot<'a>], SqlError> + 's;
+    dyn Fn(&'a [Datum<'a>], &[DatumForm]) -> Result<&'a [Datum<'a>], SqlError> + 's;
 use crate::mem::lease_pool::MutableSlice;
 use call_environment::SavedCallEnvironment;
 
@@ -82,7 +82,7 @@ pub(super) struct ProcedureBody<'r, 'a> {
     pub(super) identity: ProcedureIdentity,
     pub(super) code: &'r CompiledProgram<'a>,
     pub(super) invocation: TriggerInvocation<'a>,
-    pub(super) seeded: &'r [LocalSlot<'a>],
+    pub(super) seeded: &'r [Datum<'a>],
 }
 
 /// Runs a body whose frame `execution` was just created. On a wait it moves

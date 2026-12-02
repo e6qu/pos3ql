@@ -834,10 +834,10 @@ impl<'syntax, 'a> FrameExecution<'_, 'syntax, 'a> {
     fn scope<'s>(
         &'s mut self,
         locals: &'s [TriggerLocalDecl],
-        values: &'s mut [LocalSlot<'a>],
+        values: &'s mut [Datum<'a>],
     ) -> (
         &'s [TriggerLocalDecl],
-        &'s mut [LocalSlot<'a>],
+        &'s mut [Datum<'a>],
         Option<CaughtDiagnostic<'s>>,
     ) {
         let diagnostic = self.state.diagnostics.current();
@@ -899,7 +899,7 @@ impl<'syntax, 'a> FrameExecution<'_, 'syntax, 'a> {
         context: &mut TriggerExecContext<'_, 'a, '_>,
         frame: Frame<FrameResource<'a>>,
         locals: &[TriggerLocalDecl],
-        values: &mut [LocalSlot<'a>],
+        values: &mut [Datum<'a>],
         status: &mut TriggerExecutionStatus<'a>,
         success: bool,
     ) {
@@ -908,7 +908,7 @@ impl<'syntax, 'a> FrameExecution<'_, 'syntax, 'a> {
             FrameResource::Numeric { workspace },
             PlpgsqlExecHost::Routine { cursors, .. },
         ) = (frame.continuation, &frame.resource, &mut context.host)
-            && let Datum::Text(portal) = workspace.values[scope.portal].value
+            && let Datum::Text(portal) = workspace.values[scope.portal]
         {
             cursors.close_pinned(portal);
         }
@@ -919,7 +919,7 @@ impl<'syntax, 'a> FrameExecution<'_, 'syntax, 'a> {
         &mut self,
         frame: Frame<FrameResource<'a>>,
         locals: &[TriggerLocalDecl],
-        values: &mut [LocalSlot<'a>],
+        values: &mut [Datum<'a>],
         status: &mut TriggerExecutionStatus<'a>,
         success: bool,
     ) {
@@ -945,7 +945,7 @@ impl<'syntax, 'a> FrameExecution<'_, 'syntax, 'a> {
                             open.variable.names(local)
                         })
                 {
-                    parent_values[variable] = LocalSlot::NULL;
+                    parent_values[variable] = Datum::Null;
                 }
                 status.numeric_frames.restore(workspace);
                 if success {
@@ -999,7 +999,7 @@ pub(super) fn start_numeric_loop<'syntax, 'a>(
     reverse: bool,
     counter_scope: PlpgsqlScope,
     locals: &[TriggerLocalDecl],
-    values: &[LocalSlot<'a>],
+    values: &[Datum<'a>],
     status: &mut TriggerExecutionStatus<'a>,
 ) -> Result<Step<'syntax, 'a>, SqlError> {
     if if reverse {
@@ -1028,7 +1028,7 @@ pub(super) fn start_numeric_loop<'syntax, 'a>(
         ..empty_plpgsql_local()
     };
     workspace.values[..target].copy_from_slice(&values[..target]);
-    workspace.values[target] = LocalSlot::formed(Datum::Int4(lower));
+    workspace.values[target] = Datum::Int4(lower);
     Ok(Step::Enter(FrameEntry::new(
         program.block,
         EntryState::Numeric {
@@ -1051,7 +1051,7 @@ pub(super) fn start_scope_block<'syntax, 'a>(
     program: TriggerNestedBlock<'syntax>,
     scope: PlpgsqlScope,
     locals: &[TriggerLocalDecl],
-    values: &[LocalSlot<'a>],
+    values: &[Datum<'a>],
     storage: &Storage,
     txid: u32,
     status: &mut TriggerExecutionStatus<'a>,
@@ -1077,7 +1077,7 @@ pub(super) fn start_scope_block<'syntax, 'a>(
         }
     }
     workspace.values[..base].copy_from_slice(values);
-    workspace.values[base..count].fill(LocalSlot::NULL);
+    workspace.values[base..count].fill(Datum::Null);
     Ok(Step::Enter(FrameEntry::new(
         program.block,
         EntryState::Scope {
@@ -1099,7 +1099,7 @@ pub(super) fn start_row_loop<'syntax, 'a>(
     rows: super::loop_rows::LoopRows,
     query_source: bool,
     locals: &[TriggerLocalDecl],
-    values: &mut [LocalSlot<'a>],
+    values: &mut [Datum<'a>],
     status: &mut TriggerExecutionStatus<'a>,
 ) -> Result<Step<'syntax, 'a>, SqlError> {
     if rows.is_empty() {
@@ -1114,7 +1114,6 @@ pub(super) fn start_row_loop<'syntax, 'a>(
                 values,
                 program,
                 empty,
-                crate::storage::StoredForm::Inline,
                 None,
             )?;
         }
@@ -1128,7 +1127,6 @@ pub(super) fn start_row_loop<'syntax, 'a>(
         values,
         program,
         value,
-        rows.form(0),
         query_source.then_some(rows.width()),
     )?;
     Ok(Step::Enter(FrameEntry::new(
@@ -1143,16 +1141,14 @@ pub(super) fn start_row_loop<'syntax, 'a>(
 
 /// Assigns one row of a `FOR` loop to its variable, or its columns to a
 /// list of variables in order: missing columns are NULL and extra ones are
-/// ignored, as PostgreSQL's `exec_move_row` assigns them. A scalar `value`
-/// holds its datum in `form`. A query's row, `width` columns wide, takes the
+/// ignored, as PostgreSQL's `exec_move_row` assigns them. A query's row, `width` columns wide, takes the
 /// `strict_multi_assignment` check.
 fn assign_loop_row<'a>(
     context: &mut TriggerExecContext<'_, 'a, '_>,
     locals: &[TriggerLocalDecl],
-    values: &mut [LocalSlot<'a>],
+    values: &mut [Datum<'a>],
     program: TriggerFor<'_>,
     value: Datum<'a>,
-    form: crate::storage::StoredForm,
     width: Option<usize>,
 ) -> Result<(), SqlError> {
     if program.row_targets.is_empty() {
@@ -1164,8 +1160,7 @@ fn assign_loop_row<'a>(
                 check_multi_assignment(context.responder, 1, width)
             })?;
         }
-        let assigned = super::result_tuple_slot(value, form);
-        return assign_trigger_local(context, locals, values, program.target, assigned);
+        return assign_trigger_local(context, locals, values, program.target, value);
     }
     let value = match value {
         Datum::CompositeText {
@@ -1197,9 +1192,7 @@ fn assign_loop_row<'a>(
         })?;
     }
     for (index, target) in program.row_targets.iter().enumerate() {
-        let field = fields.get(index).map_or(LocalSlot::NULL, |field| {
-            super::result_tuple_slot(field.value, field.form)
-        });
+        let field = fields.get(index).map_or(Datum::Null, |field| field.value);
         assign_trigger_local(context, locals, values, *target, field)?;
     }
     Ok(())
@@ -1211,7 +1204,7 @@ pub(super) fn start_cursor_loop<'syntax, 'a>(
     program: TriggerFor<'syntax>,
     loop_scope: PlpgsqlScope,
     locals: &[TriggerLocalDecl],
-    values: &[LocalSlot<'a>],
+    values: &[Datum<'a>],
     status: &mut TriggerExecutionStatus<'a>,
 ) -> Result<Step<'syntax, 'a>, SqlError> {
     // The record is a new variable even when it shadows one of the same
@@ -1245,7 +1238,7 @@ pub(super) fn start_cursor_loop<'syntax, 'a>(
             locals[index]
         };
     }
-    workspace.values[..count].fill(LocalSlot::NULL);
+    workspace.values[..count].fill(Datum::Null);
     workspace.values[..locals.len()].copy_from_slice(&values[..locals.len()]);
     Ok(Step::Enter(FrameEntry::new(
         program.block,
@@ -1303,7 +1296,7 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
         invocation: TriggerInvocation<'a>,
         transition: TriggerTransition<'_, '_, 'a>,
         program: &CompiledProgram<'a>,
-        seeded: &[LocalSlot<'a>],
+        seeded: &[Datum<'a>],
     ) -> Result<(), SqlError> {
         if self.initialization == execution_frame::Initialization::Complete {
             return Ok(());
@@ -1327,7 +1320,7 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
         invocation: TriggerInvocation<'a>,
         transition: TriggerTransition<'_, '_, 'a>,
         program: &CompiledProgram<'a>,
-        seeded: &[LocalSlot<'a>],
+        seeded: &[Datum<'a>],
     ) -> Result<(), SqlError> {
         use execution_frame::Initialization;
         let frames = self
@@ -1367,7 +1360,7 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                 let value = if let Some(value) = seeded.get(index).copied() {
                     Some(value)
                 } else {
-                    self.values[index] = LocalSlot::NULL;
+                    self.values[index] = Datum::Null;
                     if index < declaration_start {
                         None
                     } else if let Some(initial) =
@@ -1387,14 +1380,11 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                                 eval_procedural_expression(context, initial, &scope, continuation)
                             },
                         )?;
-                        Some(LocalSlot {
-                            value,
-                            form: super::assigned_local_form(initial, &scope, &value)?,
-                        })
+                        Some(value)
                     } else {
                         // A declared domain can reject its implicit NULL just
                         // as it rejects an explicitly supplied initial value.
-                        Some(LocalSlot::NULL)
+                        Some(Datum::Null)
                     }
                 };
                 let Some(value) = value else {
@@ -1406,8 +1396,7 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                 self.values[index] = value;
                 self.initialization = Initialization::Coerce(index);
             }
-            let slot = self.values[index];
-            let value = slot.value;
+            let value = self.values[index];
             let converted =
                 initialize_phase(&mut self.status, context, |context, continuation| {
                     let txid = context.txn.txid;
@@ -1416,7 +1405,7 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                         coerce_plpgsql_local(local, value, storage, txid, arena, sequences)
                     })
                 })?;
-            self.values[index] = slot.converted(converted);
+            self.values[index] = converted;
             self.initialization = Initialization::Value(index + 1);
         }
     }
@@ -1673,12 +1662,9 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                                             continuation,
                                         )
                                     })?;
-                                LocalSlot {
-                                    value,
-                                    form: super::assigned_local_form(initial, &scope, &value)?,
-                                }
+                                value
                             }
-                            None => LocalSlot::NULL,
+                            None => Datum::Null,
                         };
                         workspace.values[index] = value;
                         position.converting = true;
@@ -1690,7 +1676,7 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                         unreachable!("scope frame resource")
                     };
                     let (local, slot) = (workspace.locals[index], workspace.values[index]);
-                    let value = slot.value;
+                    let value = slot;
                     let converted = initialize_phase(status, context, |context, continuation| {
                         let txid = context.txn.txid;
                         let arena = context.arena;
@@ -1703,7 +1689,7 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                             },
                         )
                     })?;
-                    workspace.values[index] = slot.converted(converted);
+                    workspace.values[index] = converted;
                     position.converting = false;
                     position.initialized += 1;
                     frames.last_mut().continuation = Continuation::Scope(position);
@@ -1810,7 +1796,7 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                             else {
                                 unreachable!("numeric frame resource")
                             };
-                            workspace.values[target] = LocalSlot::formed(Datum::Int4(next));
+                            workspace.values[target] = Datum::Int4(next);
                         } else {
                             let frame = frames.pop();
                             frames.finish_in(context, frame, locals, values, status, true);
@@ -1878,7 +1864,7 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                             )?;
                             let (scope, scope_values, exception) = frames.scope(locals, values);
                             let variable = trigger_local_index(scope, open.variable)?;
-                            let reset = scope_values[variable].value.is_null();
+                            let reset = scope_values[variable].is_null();
                             execute_trigger_step(
                                 context,
                                 definition,
@@ -1892,7 +1878,7 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                                 status,
                                 exception,
                             )?;
-                            let Datum::Text(portal) = scope_values[variable].value else {
+                            let Datum::Text(portal) = scope_values[variable] else {
                                 return Err(sql_err!(
                                     sqlstate::INTERNAL_ERROR,
                                     "cursor FOR loop opened no portal"
@@ -1901,7 +1887,7 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                             if let PlpgsqlExecHost::Routine { cursors, .. } = &mut context.host {
                                 cursors.pin(portal)?;
                             }
-                            scope_values[state.portal] = LocalSlot::formed(Datum::Text(portal));
+                            scope_values[state.portal] = Datum::Text(portal);
                             let Continuation::Cursor(state) = &mut frames.last_mut().continuation
                             else {
                                 unreachable!("cursor loop frame")

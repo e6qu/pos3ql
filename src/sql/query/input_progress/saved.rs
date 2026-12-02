@@ -297,7 +297,6 @@ mod ownership_tests {
                         },
                         state: InputState::Value {
                             value: InputValue::Evaluated(&datum),
-                            form: crate::sql::toast::DatumForm::Formed,
                             next_input: 7,
                             next_invocation: 3,
                             next_call: 9,
@@ -327,7 +326,6 @@ mod ownership_tests {
                     );
                     let InputState::Value {
                         value: InputValue::Retained(bytes),
-                        form: crate::sql::toast::DatumForm::Formed,
                         next_input,
                         next_invocation,
                         next_call,

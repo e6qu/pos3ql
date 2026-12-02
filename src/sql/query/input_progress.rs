@@ -1474,7 +1474,6 @@ mod tests {
                     let field = scratch.alloc_str("payload").unwrap();
                     let fields = scratch
                         .alloc_slice_copy(&[crate::sql::types::RecordField {
-                            form: crate::storage::StoredForm::Inline,
                             name: field,
                             type_oid: crate::sql::types::oid::TEXT,
                             type_mod: -1,
@@ -1493,7 +1492,6 @@ mod tests {
                             },
                             state: InputState::Value {
                                 value: InputValue::Evaluated(datum),
-                                form: crate::sql::toast::DatumForm::Formed,
                                 next_input: 8,
                                 next_invocation: 9,
                                 next_call: 10,
@@ -1577,7 +1575,6 @@ mod tests {
                 ));
                 let InputState::Value {
                     value: InputValue::Retained(handle),
-                    form: crate::sql::toast::DatumForm::Formed,
                     next_input: 8,
                     next_invocation: 9,
                     next_call: 10,
@@ -1692,7 +1689,6 @@ mod tests {
                         site: InputSite::Expression(InputNode::Value),
                         state: InputState::Value {
                             value: InputValue::Evaluated(&datum),
-                            form: crate::sql::toast::DatumForm::Formed,
                             next_input: 1,
                             next_invocation: 0,
                             next_call: 0,

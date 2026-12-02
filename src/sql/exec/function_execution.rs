@@ -102,7 +102,7 @@ impl ReturnBinding {
                 Self::OutputValue(local),
                 None | Some(TriggerFlow::Return(TriggerReturnValue::Void)),
             ) => {
-                let slot = local.map_or(LocalSlot::NULL, |index| execution.values[index]);
+                let slot = local.map_or(Datum::Null, |index| execution.values[index]);
                 Ok(FunctionOutput::Scalar(slot.value, slot.form))
             }
             (
@@ -111,7 +111,6 @@ impl ReturnBinding {
             ) => {
                 let fields = arena
                     .alloc_slice_with(outputs.len(), |_| RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "",
                         type_oid: 0,
                         type_mod: -1,
@@ -120,7 +119,6 @@ impl ReturnBinding {
                     .map_err(|_| super::super::query::arena_full_pub())?;
                 for (field, output) in fields.iter_mut().zip(outputs.iter()) {
                     *field = RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: arena
                             .alloc_str(output.name.as_str())
                             .map_err(|_| super::super::query::arena_full_pub())?,
@@ -683,7 +681,7 @@ fn run_body<'a>(
     code: &CompiledProgram<'a>,
     invocation: TriggerInvocation<'a>,
     context: &mut TriggerExecContext<'_, 'a, '_>,
-    seeded: &[LocalSlot<'a>],
+    seeded: &[Datum<'a>],
     boundary: super::super::txn::StatementMark,
     retained: bool,
 ) -> Result<Option<TriggerFlow<'a>>, SqlError> {
@@ -729,9 +727,9 @@ fn seeded_arguments<'a>(
     inputs: &[Datum<'a>],
     forms: &[DatumForm],
     arena: &'a Arena,
-) -> Result<&'a [LocalSlot<'a>], SqlError> {
+) -> Result<&'a [Datum<'a>], SqlError> {
     let seeded = arena
-        .alloc_slice_with(parameter_variable_count(parameters), |_| LocalSlot::NULL)
+        .alloc_slice_with(parameter_variable_count(parameters), |_| Datum::Null)
         .map_err(|_| super::super::query::arena_full_pub())?;
     seed_routine_parameters(parameters, inputs, forms, seeded)?;
     Ok(seeded)

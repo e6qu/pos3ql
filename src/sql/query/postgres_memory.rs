@@ -243,7 +243,7 @@ pub(crate) fn varlena_payload(sizing: Option<&Sizing<'_>>, value: &Datum<'_>) ->
             text,
         } => {
             let sizing = sizing?;
-            let text = text.alloc_in(sizing.scratch).ok()?;
+            let text = sizing.scratch.alloc_str(text).ok()?;
             // The datum keeps a dropped attribute's value as stored.
             let fields = sizing
                 .catalog?
@@ -266,41 +266,12 @@ pub(crate) fn varlena_payload(sizing: Option<&Sizing<'_>>, value: &Datum<'_>) ->
             composite_length(
                 fields
                     .iter()
-                    .map(|field| (!field.value.is_null()).then(|| field_stored(sizing, field))),
+                    .map(|field| (!field.value.is_null())
+                        .then(|| stored(sizing, Some(field.type_oid), &field.value))),
             ) - 4
         }
         _ => return None,
     })
-}
-
-/// The stored form of a composite datum's non-null `field` in the TOAST
-/// form it holds it in: a compressed varlena is stored whole with its
-/// four-byte header, a TOAST pointer with its one-byte header, and a form
-/// the model does not size as formed.
-fn field_stored(sizing: Option<&Sizing<'_>>, field: &crate::sql::types::RecordField<'_>) -> Stored {
-    use crate::storage::StoredForm;
-    let formed = stored(sizing, Some(field.type_oid), &field.value);
-    let unpacked = |layout: crate::sql::type_layouts::PhysicalLayout| {
-        crate::sql::type_layouts::PhysicalLayout {
-            storage: b'p',
-            ..layout
-        }
-    };
-    match field.form {
-        StoredForm::Inline | StoredForm::Unmodelled => formed,
-        StoredForm::Compressed(size) => Stored {
-            layout: unpacked(formed.layout),
-            payload: size as usize - 4,
-        },
-        StoredForm::External { .. } => Stored {
-            layout: crate::sql::type_layouts::PhysicalLayout {
-                alignment: b'c',
-                storage: b'x',
-                ..formed.layout
-            },
-            payload: crate::sql::toast::TOAST_POINTER_SIZE - 1,
-        },
-    }
 }
 
 /// The stored form of a non-null `value`; `hint` is its type's OID when the
@@ -424,42 +395,6 @@ fn stored_projected_sized(
     at: usize,
     hint: Option<i32>,
 ) -> (Option<Stored>, usize) {
-    // A value passed on from a stored row is the stored datum: a compressed
-    // varlena with its four-byte header, or an 18-byte TOAST pointer.
-    let size = || crate::sql::exec::projected_value_size(row, tag, at);
-    match crate::sql::exec::projected_stored_form_at(row, at - 1) {
-        crate::storage::rowenc::StoredForm::Inline => {}
-        crate::storage::rowenc::StoredForm::Compressed(compressed) => {
-            return (
-                Some(Stored {
-                    layout: crate::sql::type_layouts::PhysicalLayout {
-                        length: -1,
-                        by_value: false,
-                        alignment: b'i',
-                        storage: b'p',
-                    },
-                    payload: compressed as usize - 4,
-                }),
-                size(),
-            );
-        }
-        crate::storage::rowenc::StoredForm::External { .. } => {
-            return (
-                Some(Stored {
-                    layout: crate::sql::type_layouts::PhysicalLayout {
-                        length: crate::sql::toast::TOAST_POINTER_SIZE as i16,
-                        by_value: false,
-                        alignment: b'c',
-                        storage: b'p',
-                    },
-                    payload: crate::sql::toast::TOAST_POINTER_SIZE,
-                }),
-                size(),
-            );
-        }
-        // A form the model does not size is sized as formed, below.
-        crate::storage::rowenc::StoredForm::Unmodelled => {}
-    }
     if matches!(tag, 19 | 51 | 202 | 204) {
         let size = crate::sql::exec::projected_value_size(row, tag, at);
         let mut tuple = TupleData::default();

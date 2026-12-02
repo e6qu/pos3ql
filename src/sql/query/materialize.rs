@@ -38,39 +38,6 @@ struct EncodedRawRow<'s, 'd, 'a> {
 }
 
 impl<'a> ColumnLookup<'a> for EncodedRawRow<'_, '_, 'a> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        let flat_of = |t: usize, c: usize| -> usize {
-            (0..t).map(|i| self.scope.stored_width(i)).sum::<usize>() + c
-        };
-        let form_at = |t: usize, c: usize| {
-            let form =
-                crate::sql::exec::projected_stored_form(self.bytes, self.raw_at + flat_of(t, c));
-            (form != crate::storage::StoredForm::Inline).then_some(form)
-        };
-        Ok(match self.scope.find_column_unsuggested(qualifier, name)? {
-            ResolvedColumn::Table(t, c) => form_at(t, c),
-            ResolvedColumn::Merged(m) => {
-                let mut form = None;
-                for &(t, c) in self.scope.merged[m].parts {
-                    let value = crate::sql::exec::decode_projected_col_record(
-                        self.bytes,
-                        self.raw_at + flat_of(t, c),
-                        self.arena,
-                    )?;
-                    if !value.is_null() {
-                        form = form_at(t, c);
-                        break;
-                    }
-                }
-                form
-            }
-            ResolvedColumn::TableOid(_) => None,
-        })
-    }
 
     fn whole_row_field_metadata(
         &self,
@@ -257,7 +224,6 @@ impl<'a> ColumnLookup<'a> for EncodedRawRow<'_, '_, 'a> {
         let width = self.scope.qualified_star_columns(table)?;
         let fields = arena
             .alloc_slice_with(width, |_| crate::sql::types::RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "",
                 type_oid: 0,
                 type_mod: -1,
@@ -1276,15 +1242,6 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
 /// and bare ungrouped references remain the same error.
 pub(crate) struct ScopeSchema<'s, 'd>(pub(crate) &'s QueryScope<'d>);
 impl<'a> ColumnLookup<'a> for ScopeSchema<'_, '_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
 
     fn suggest_columns(
         &self,
@@ -1439,15 +1396,6 @@ impl ScopePrefix<'_, '_> {
 }
 
 impl<'a> ColumnLookup<'a> for ScopePrefix<'_, '_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
 
     fn column_type_mod(&self, qualifier: Option<&str>, name: &str) -> i32 {
         if self.whole() {

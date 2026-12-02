@@ -10,8 +10,6 @@
 //! An instant resolves by binary search over the transition history, with the
 //! file's POSIX footer rule covering instants past the last transition.
 
-use core::cell::RefCell;
-
 use super::timezone::Abbreviation;
 use crate::util::StackStr;
 
@@ -80,24 +78,10 @@ struct Zones {
     zones: Box<[ZoneData]>,
 }
 
-std::thread_local! {
-    // Boxed, not inline: glibc places static TLS inside each thread's stack
-    // allocation. The table is allocated in `init_catalog`, before the
-    // allocator freezes, on the thread that runs SQL.
-    static ZONES: RefCell<Option<Zones>> = const { RefCell::new(None) };
-}
-
-/// This thread's zone table, which moves with the engine between SQL threads
-/// (see `crate::sql::thread_carry`).
-pub(crate) struct ThreadCarry(Option<Zones>);
-
-pub(crate) fn take_thread_carry() -> ThreadCarry {
-    ThreadCarry(ZONES.with(|slot| slot.borrow_mut().take()))
-}
-
-pub(crate) fn put_thread_carry(ThreadCarry(zones): ThreadCarry) {
-    ZONES.with(|slot| *slot.borrow_mut() = zones);
-}
+/// The pinned zones are the same for every engine, read-only once parsed, and
+/// shared by every thread that runs SQL. `init_catalog` parses them before
+/// the allocator freezes.
+static ZONES: std::sync::OnceLock<Zones> = std::sync::OnceLock::new();
 
 /// Why the built-in zone data cannot be served.
 #[derive(Debug)]
@@ -141,7 +125,7 @@ impl std::error::Error for ZoneDatabaseError {}
 /// Parses every zone PostgreSQL 18.6 installs. Startup only, on the thread
 /// that runs SQL, before the allocator freezes.
 pub fn init_catalog() -> Result<(), ZoneDatabaseError> {
-    if ZONES.with(|zones| zones.borrow().is_some()) {
+    if ZONES.get().is_some() {
         return Ok(());
     }
     if data_checksum().as_str() != super::timezone_data::SHA256 {
@@ -158,21 +142,18 @@ pub fn init_catalog() -> Result<(), ZoneDatabaseError> {
             return Err(ZoneDatabaseError::Unfit { zone: name });
         }
     }
-    ZONES.with(|slot| {
-        *slot.borrow_mut() = Some(Zones {
-            zones: zones.into_boxed_slice(),
-        })
+    // Another engine may have parsed the same pinned zones first.
+    let _ = ZONES.set(Zones {
+        zones: zones.into_boxed_slice(),
     });
     Ok(())
 }
 
 /// The zone named `name`, matched case-insensitively against PostgreSQL's
-/// zone names. `None` when PostgreSQL has no such zone, or on a thread whose
-/// engine loaded no zones.
+/// zone names. `None` when PostgreSQL has no such zone, or before the
+/// zones are loaded.
 pub fn load(name: &str) -> Option<TzifSlot> {
-    if ZONES.with(|zones| zones.borrow().is_none()) {
-        return None;
-    }
+    ZONES.get()?;
     super::timezone_data::NAMES
         .iter()
         .position(|candidate| candidate.eq_ignore_ascii_case(name))
@@ -193,13 +174,8 @@ pub fn name(slot: TzifSlot) -> &'static str {
 
 /// The callback cannot retain a reference beyond ownership of the cache.
 fn with_zone<T>(slot: TzifSlot, read: impl FnOnce(&ZoneData) -> T) -> T {
-    ZONES.with(|zones| {
-        let zones = zones.borrow();
-        let zones = zones
-            .as_ref()
-            .expect("a TZif slot requires the loaded zones");
-        read(&zones.zones[usize::from(slot.0)])
-    })
+    let zones = ZONES.get().expect("a TZif slot requires the loaded zones");
+    read(&zones.zones[usize::from(slot.0)])
 }
 
 pub(crate) fn resolve_info(slot: TzifSlot, utc_micros: i64) -> (i32, Abbreviation, bool) {
@@ -314,23 +290,20 @@ pub(crate) fn visit_abbreviations(
     });
 }
 
-/// Visits every zone at one instant, in name order; false on a thread whose
-/// engine loaded no zones.
+/// Visits every zone at one instant, in name order; false before the zones
+/// are loaded.
 pub(crate) fn visit_current(
     utc_micros: i64,
     mut visitor: impl FnMut(&str, i32, Abbreviation, bool),
 ) -> bool {
-    ZONES.with(|zones| {
-        let zones = zones.borrow();
-        let Some(zones) = zones.as_ref() else {
-            return false;
-        };
-        for (zone, &name) in zones.zones.iter().zip(super::timezone_data::NAMES) {
-            let (offset, abbreviation, is_dst) = resolve_zone(zone, utc_micros);
-            visitor(name, offset, abbreviation, is_dst);
-        }
-        true
-    })
+    let Some(zones) = ZONES.get() else {
+        return false;
+    };
+    for (zone, &name) in zones.zones.iter().zip(super::timezone_data::NAMES) {
+        let (offset, abbreviation, is_dst) = resolve_zone(zone, utc_micros);
+        visitor(name, offset, abbreviation, is_dst);
+    }
+    true
 }
 
 fn resolve_zone(zone: &ZoneData, utc_micros: i64) -> (i32, Abbreviation, bool) {

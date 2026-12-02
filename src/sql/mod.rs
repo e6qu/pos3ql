@@ -4078,12 +4078,12 @@ impl Engine {
     /// changes; an uncertain outcome requires recovery rather than rollback.
     fn finish_atomic_journal<T>(
         &mut self,
-        apply: impl FnOnce(&mut Storage) -> Result<T, SqlError>,
+        apply: impl FnOnce(&Storage) -> Result<T, SqlError>,
     ) -> Result<T, SqlError> {
         self.check_writer_fence()?;
         self.wal.commit();
         if self.wal_upload && self.commit_progress == CommitProgressMode::Reactor {
-            let result = self.commit_wal().and_then(|()| apply(&mut self.storage));
+            let result = self.commit_wal().and_then(|()| apply(&self.storage));
             if let Err(error) = &result {
                 crate::logging::error_args(
                     "atomic_commit_requires_recovery",
@@ -4100,7 +4100,7 @@ impl Engine {
             }
             result
         } else {
-            apply(&mut self.storage)
+            apply(&self.storage)
         }
     }
 
@@ -4651,16 +4651,15 @@ impl Engine {
         let trigger_context =
             &mut exec::ReplicationTriggerContext::new(session, self.work.row_cursor_buffers());
         let result = exec::apply_replication_insert(
-            &mut self.storage,
+            &self.storage,
             txn,
             binding,
             tuple,
             arena,
             trigger_context,
         );
-        result.and_then(|()| {
-            exec::finish_replication_row(&mut self.storage, txn, arena, trigger_context)
-        })
+        result
+            .and_then(|()| exec::finish_replication_row(&self.storage, txn, arena, trigger_context))
     }
 
     pub(crate) fn apply_subscription_delete(
@@ -4678,16 +4677,15 @@ impl Engine {
         let trigger_context =
             &mut exec::ReplicationTriggerContext::new(session, self.work.row_cursor_buffers());
         let result = exec::apply_replication_delete(
-            &mut self.storage,
+            &self.storage,
             txn,
             binding,
             old,
             arena,
             trigger_context,
         );
-        result.and_then(|()| {
-            exec::finish_replication_row(&mut self.storage, txn, arena, trigger_context)
-        })
+        result
+            .and_then(|()| exec::finish_replication_row(&self.storage, txn, arena, trigger_context))
     }
 
     pub(crate) fn apply_subscription_update(
@@ -4705,16 +4703,15 @@ impl Engine {
         let trigger_context =
             &mut exec::ReplicationTriggerContext::new(session, self.work.row_cursor_buffers());
         let result = exec::apply_replication_update(
-            &mut self.storage,
+            &self.storage,
             txn,
             binding,
             update,
             arena,
             trigger_context,
         );
-        result.and_then(|()| {
-            exec::finish_replication_row(&mut self.storage, txn, arena, trigger_context)
-        })
+        result
+            .and_then(|()| exec::finish_replication_row(&self.storage, txn, arena, trigger_context))
     }
 
     pub(crate) fn begin_subscription_subtransaction(
@@ -4819,7 +4816,7 @@ impl Engine {
             self.subscription_apply_role(stream, table, txn.txid)?;
         }
         exec::apply_replication_truncate(
-            &mut self.storage,
+            &self.storage,
             txn,
             &targets[..count],
             cascade,
@@ -10021,7 +10018,7 @@ impl Engine {
         let _atomic_reads = self.atomic_block_read_scope();
         let _settings = guc::enter_settings_scope(guc);
         exec::fire_constraint_triggers(
-            &mut self.storage,
+            &self.storage,
             txn,
             arena,
             &mut exec::TriggerServices::new(
@@ -10086,7 +10083,7 @@ impl Engine {
     /// savepoint rollback share this choke point so new DDL cannot accidentally
     /// acquire different rollback semantics on the two paths.
     fn rollback_ddl(&mut self, undo: DdlUndo, txid: u32) {
-        rollback_catalog_change(&mut self.storage, undo, txid);
+        rollback_catalog_change(&self.storage, undo, txid);
     }
 
     /// Discards every uncommitted change and journal byte of the
@@ -10115,7 +10112,7 @@ impl Engine {
             self.storage.wake_transaction_waiters(txn.txid);
         }
         foreign::abort_session(&self.storage, txn.txid);
-        rollback_transaction_overlays(&mut self.storage, txn);
+        rollback_transaction_overlays(&self.storage, txn);
         #[cfg(test)]
         self.observe_publication(commit::PublicationPoint::RollbackRestored)
             .expect("rollback observation cannot fail");
@@ -10125,7 +10122,7 @@ impl Engine {
         } else {
             TransactionIdentityRelease::Immediate
         };
-        finish_transaction_cleanup(&mut self.storage, txn, committed, release);
+        finish_transaction_cleanup(&self.storage, txn, committed, release);
     }
 
     pub fn rollback_txn(&mut self, txn: &mut TxnState, guc: &GucState) {
@@ -10821,7 +10818,7 @@ impl Engine {
                     );
                     total_rows = total_rows.saturating_add(statistics.rows);
                     exec::analyze_extended_statistics(
-                        &mut self.storage,
+                        &self.storage,
                         txn,
                         slot,
                         &[],
@@ -10909,7 +10906,7 @@ impl Engine {
                 );
                 total_rows = total_rows.saturating_add(statistics.rows);
                 exec::analyze_extended_statistics(
-                    &mut self.storage,
+                    &self.storage,
                     txn,
                     slot,
                     &selected[..selected_count],
@@ -12418,8 +12415,8 @@ impl Engine {
         ) {
             let outcome = responder.without_command_complete(|responder| {
                 exec::drop_schema(
-                    &mut self.storage,
-                    &mut self.wal,
+                    &self.storage,
+                    &self.wal,
                     txn,
                     &mut self.dml_scratch,
                     exec::SchemaDropTarget::TemporaryObjects,
@@ -12513,7 +12510,7 @@ impl Engine {
         // state machine cannot be rewound as a client statement can.
         let checkpoint = {
             let _atomic_reads = ckpt.atomic_block_read_scope();
-            ckpt.checkpoint(&mut self.storage)
+            ckpt.checkpoint(&self.storage)
         };
         match checkpoint? {
             Some(lsn) => {
@@ -13023,7 +13020,7 @@ impl Engine {
         self.check_writer_fence()?;
         let _atomic_reads = self.atomic_block_read_scope();
         exec::copy_row(
-            &mut self.storage,
+            &self.storage,
             context.txn,
             &mut exec::TriggerServices::new(
                 context.guc.seq_session(),
@@ -13065,7 +13062,7 @@ impl Engine {
         self.check_writer_fence()?;
         let _atomic_reads = self.atomic_block_read_scope();
         exec::copy_row_binary(
-            &mut self.storage,
+            &self.storage,
             context.txn,
             &mut exec::TriggerServices::new(
                 context.guc.seq_session(),
@@ -13093,7 +13090,7 @@ impl Engine {
         let _settings = self.enter_copy_session(setup, txn, guc, responder)?;
         let _atomic_reads = self.atomic_block_read_scope();
         exec::copy_statement_begin(
-            &mut self.storage,
+            &self.storage,
             txn,
             setup,
             &mut exec::TriggerServices::new(
@@ -13152,7 +13149,7 @@ impl Engine {
         let result = {
             let (work, row_buffers) = self.work.cursor_parts();
             Self::finish_copy_statement(
-                &mut self.storage,
+                &self.storage,
                 work,
                 setup,
                 txn,
@@ -13207,7 +13204,7 @@ impl Engine {
             exec::TriggerQueueBoundary::Statement
         };
         Self::finish_copy_statement(
-            &mut self.storage,
+            &self.storage,
             workspace.arena,
             setup,
             txn,
@@ -13229,7 +13226,7 @@ impl Engine {
         reason = "COPY completion binds its statement state and caller-owned fixed scratch"
     )]
     fn finish_copy_statement(
-        storage: &mut Storage,
+        storage: &Storage,
         arena: &Arena,
         setup: &exec::CopySetup,
         txn: &mut TxnState,
@@ -13449,7 +13446,7 @@ impl Engine {
                     }
                 };
             }
-            return match checkpointer.advance_manifest_publication(&mut self.storage) {
+            return match checkpointer.advance_manifest_publication(&self.storage) {
                 Ok(CheckpointStep::Published { lsn }) => {
                     self.begin_checkpoint_cleanup(lsn);
                     CheckpointBeat::Durable
@@ -13634,7 +13631,7 @@ impl Engine {
         let temporary_map_full = self.storage.temporary_map_pressure();
         if (heap_full || history_full || temporary_map_full)
             && let Some(spiller) = self.temporary_spiller.as_mut()
-            && let Some(slot) = match spiller.spill_step(&mut self.storage, &mut self.scratch) {
+            && let Some(slot) = match spiller.spill_step(&self.storage, &mut self.scratch) {
                 Ok(slot) => slot,
                 Err(error) => {
                     self.remember_checkpoint_failure(&error);
@@ -13691,7 +13688,7 @@ impl Engine {
         } else {
             crate::checkpoint::CapturePriority::Ordinary
         };
-        let checkpoint = ckpt.checkpoint_step(&mut self.storage, priority);
+        let checkpoint = ckpt.checkpoint_step(&self.storage, priority);
         let remote_maintenance_finished =
             remote_maintenance_was_pending && !ckpt.published_maintenance_pending();
         match checkpoint {
@@ -15284,7 +15281,7 @@ impl Engine {
                 if large_object::is_mutating(function_oid) {
                     self.storage.assign_transaction_identity(txn.txid);
                 }
-                large_object::execute(function_oid, arguments, &mut self.storage, txn, arena)
+                large_object::execute(function_oid, arguments, &self.storage, txn, arena)
             };
             let result = result.and_then(|value| {
                 query::check_timeout()?;
@@ -16498,7 +16495,7 @@ impl Engine {
                     let connection_id = self.work.connection_id();
                     let (work, row_buffers) = self.work.cursor_parts();
                     Self::execute_dml_cte(
-                        &mut self.storage,
+                        &self.storage,
                         &mut self.dml_scratch,
                         work,
                         connection_id,
@@ -16569,7 +16566,7 @@ impl Engine {
     /// `RETURNING` rows, projected-encoded in `arena`.
     #[allow(clippy::too_many_arguments)]
     fn execute_dml_cte<'a, 'e>(
-        storage: &mut Storage,
+        storage: &Storage,
         dml_scratch: &mut exec::DmlScratch,
         executor: &'e Arena,
         connection_id: i32,
@@ -17089,7 +17086,7 @@ impl Engine {
         let connection_id = self.work.connection_id();
         let (work, row_buffers) = self.work.cursor_parts();
         Self::execute_write_step(
-            &mut self.storage,
+            &self.storage,
             &mut self.dml_scratch,
             work,
             connection_id,
@@ -17110,7 +17107,7 @@ impl Engine {
     /// projected-encoded in `arena`, beside its outcome.
     #[allow(clippy::too_many_arguments)]
     fn execute_write_step<'a, 'e>(
-        storage: &mut Storage,
+        storage: &Storage,
         dml_scratch: &mut exec::DmlScratch,
         executor: &'e Arena,
         connection_id: i32,
@@ -17217,7 +17214,7 @@ impl Engine {
                 let connection_id = self.work.connection_id();
                 let (work, row_buffers) = self.work.cursor_parts();
                 Self::execute_dml_cte(
-                    &mut self.storage,
+                    &self.storage,
                     &mut self.dml_scratch,
                     work,
                     connection_id,
@@ -17243,7 +17240,7 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn execute_data_modification<'a, 'capture>(
-        storage: &mut Storage,
+        storage: &Storage,
         scratch: &mut exec::DmlScratch,
         arena: &'a Arena,
         statement: &'a Stmt<'a>,
@@ -17283,7 +17280,7 @@ impl Engine {
     /// target view's columns.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn execute_data_modification_within<'a, 'capture>(
-        storage: &mut Storage,
+        storage: &Storage,
         scratch: &mut exec::DmlScratch,
         arena: &'a Arena,
         statement: &'a Stmt<'a>,
@@ -18281,7 +18278,7 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn execute_rule_action<'a, 'capture>(
-        storage: &mut Storage,
+        storage: &Storage,
         scratch: &mut exec::DmlScratch,
         arena: &'a Arena,
         action: &'a Stmt<'a>,
@@ -18424,7 +18421,7 @@ impl Engine {
     /// CTE and a main DML statement have exactly the same target semantics.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn execute_data_modification_unrewritten<'a, 'capture>(
-        storage: &mut Storage,
+        storage: &Storage,
         scratch: &mut exec::DmlScratch,
         arena: &'a Arena,
         statement: &'a Stmt<'a>,
@@ -18586,7 +18583,7 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments)]
     fn execute_merge<'a, 'capture>(
-        storage: &mut Storage,
+        storage: &Storage,
         arena: &'a Arena,
         statement: &'a Stmt<'a>,
         txn: &mut TxnState,
@@ -18625,7 +18622,7 @@ impl Engine {
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn execute_data_modification_inner<'a, 'capture>(
-        storage: &mut Storage,
+        storage: &Storage,
         scratch: &mut exec::DmlScratch,
         arena: &'a Arena,
         statement: &'a Stmt<'a>,
@@ -19892,7 +19889,7 @@ impl Engine {
                                 let connection_id = self.work.connection_id();
                                 let (work, row_buffers) = self.work.cursor_parts();
                                 Self::execute_data_modification(
-                                    &mut self.storage,
+                                    &self.storage,
                                     &mut self.dml_scratch,
                                     work,
                                     statement,
@@ -19909,7 +19906,7 @@ impl Engine {
                                 )
                             }?,
                             Stmt::Merge(_) => Self::execute_merge(
-                                &mut self.storage,
+                                &self.storage,
                                 arena,
                                 statement,
                                 txn,
@@ -20274,7 +20271,7 @@ impl Engine {
                             }
                             Ok(Datum::Bool(unlocked))
                         } else {
-                            large_object::execute(oid, arguments, &mut self.storage, txn, scratch)
+                            large_object::execute(oid, arguments, &self.storage, txn, scratch)
                         }?;
                         exec::encode_projected_pub(&[value], scratch)
                     });
@@ -21092,8 +21089,8 @@ impl Engine {
         let output_mark = responder.mark();
         let mut created = None;
         let outcome = exec::create_routine(
-            &mut self.storage,
-            &mut self.wal,
+            &self.storage,
+            &self.wal,
             txn,
             routine,
             declaration,
@@ -22383,7 +22380,7 @@ impl Engine {
         };
         match statement {
             Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => Self::execute_data_modification(
-                &mut self.storage,
+                &self.storage,
                 &mut self.dml_scratch,
                 work,
                 statement,
@@ -22399,7 +22396,7 @@ impl Engine {
                 connection_id,
             ),
             Stmt::Merge(_) => Self::execute_merge(
-                &mut self.storage,
+                &self.storage,
                 work,
                 statement,
                 txn,
@@ -23902,8 +23899,8 @@ impl Engine {
         if matches!(outcome, Ok(Ok(())))
             && event_tag.is_some()
             && let Err(error) = exec::reconcile_foreign_key_clones(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 event_ddl_mark,
                 event_catalog_stamp,
@@ -24898,11 +24895,11 @@ impl Engine {
                 Err(error) => Ok(Err(error)),
             },
             Stmt::CreateTable(c) => {
-                exec::create_table(&mut self.storage, &mut self.wal, txn, c, arena, responder)
+                exec::create_table(&self.storage, &self.wal, txn, c, arena, responder)
             }
             Stmt::DropTable(d) => exec::drop_table(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 d,
@@ -24921,8 +24918,8 @@ impl Engine {
                 option_order,
                 sql,
             } => exec::create_view(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::CreateViewCommand {
                     name,
@@ -24946,8 +24943,8 @@ impl Engine {
                 if_exists,
                 action,
             } => exec::alter_view(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::AlterViewCommand {
                     name: *name,
@@ -24962,8 +24959,8 @@ impl Engine {
                 if_exists,
                 action,
             } => exec::alter_materialized_view(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 *name,
@@ -24974,8 +24971,8 @@ impl Engine {
                 responder,
             ),
             Stmt::CreateRule(rule) => exec::create_rule(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 rule,
                 guc.search_path().as_str(),
@@ -24987,38 +24984,28 @@ impl Engine {
                 table,
                 new_name,
             } => exec::alter_rule(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 *table,
                 new_name,
                 responder,
             ),
-            Stmt::DropRule(rule) => exec::drop_rule(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                *rule,
-                arena,
-                responder,
-            ),
+            Stmt::DropRule(rule) => {
+                exec::drop_rule(&self.storage, &self.wal, txn, *rule, arena, responder)
+            }
             Stmt::CreateRoutine(routine) => {
                 self.execute_create_routine(routine, arena, txn, sqlprep, cursors, guc, responder)
             }
-            Stmt::CreateAggregate(aggregate) => exec::create_aggregate(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                aggregate,
-                arena,
-                responder,
-            ),
+            Stmt::CreateAggregate(aggregate) => {
+                exec::create_aggregate(&self.storage, &self.wal, txn, aggregate, arena, responder)
+            }
             Stmt::CreateCast(cast) => {
-                exec::create_cast(&mut self.storage, &mut self.wal, txn, cast, responder)
+                exec::create_cast(&self.storage, &self.wal, txn, cast, responder)
             }
             Stmt::DropCast(cast) => {
-                exec::drop_cast(&mut self.storage, &mut self.wal, txn, *cast, responder)
+                exec::drop_cast(&self.storage, &self.wal, txn, *cast, responder)
             }
             Stmt::CreateTransform(_) | Stmt::DropTransform(_) => Ok(Err(sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -25033,23 +25020,18 @@ impl Engine {
                 "SECURITY LABEL requires a native security label provider, which pos3ql does not host"
             ))),
             Stmt::CreateOperator(operator) => {
-                exec::create_operator(&mut self.storage, &mut self.wal, txn, operator, responder)
+                exec::create_operator(&self.storage, &self.wal, txn, operator, responder)
             }
-            Stmt::AlterOperator { identity, action } => exec::alter_operator(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                *identity,
-                *action,
-                responder,
-            ),
+            Stmt::AlterOperator { identity, action } => {
+                exec::alter_operator(&self.storage, &self.wal, txn, *identity, *action, responder)
+            }
             Stmt::DropOperator {
                 identities,
                 if_exists,
                 cascade,
             } => exec::drop_operators(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25059,16 +25041,12 @@ impl Engine {
                 arena,
                 responder,
             ),
-            Stmt::CreateOperatorFamily { name, .. } => exec::create_operator_family(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                *name,
-                responder,
-            ),
+            Stmt::CreateOperatorFamily { name, .. } => {
+                exec::create_operator_family(&self.storage, &self.wal, txn, *name, responder)
+            }
             Stmt::AlterOperatorFamily { name, action, .. } => exec::alter_operator_family(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 *name,
                 *action,
@@ -25080,8 +25058,8 @@ impl Engine {
                 cascade,
                 ..
             } => exec::drop_operator_families(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 names,
                 *if_exists,
@@ -25089,24 +25067,19 @@ impl Engine {
                 responder,
             ),
             Stmt::CreateOperatorClass(class) => {
-                exec::create_operator_class(&mut self.storage, &mut self.wal, txn, class, responder)
+                exec::create_operator_class(&self.storage, &self.wal, txn, class, responder)
             }
-            Stmt::AlterOperatorClass { name, action, .. } => exec::alter_operator_class(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                *name,
-                *action,
-                responder,
-            ),
+            Stmt::AlterOperatorClass { name, action, .. } => {
+                exec::alter_operator_class(&self.storage, &self.wal, txn, *name, *action, responder)
+            }
             Stmt::DropOperatorClass {
                 names,
                 if_exists,
                 cascade,
                 ..
             } => exec::drop_operator_classes(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25164,13 +25137,8 @@ impl Engine {
             ),
             Stmt::AlterExtension { name, action } => match action {
                 ast::AlterExtensionAction::Member { add, object } => {
-                    match exec::alter_extension_membership(
-                        &mut self.storage,
-                        txn,
-                        name,
-                        *add,
-                        *object,
-                    ) {
+                    match exec::alter_extension_membership(&self.storage, txn, name, *add, *object)
+                    {
                         Ok(()) => {
                             responder.command_complete("ALTER EXTENSION")?;
                             Ok(Ok(()))
@@ -25183,15 +25151,11 @@ impl Engine {
                 ),
                 ast::AlterExtensionAction::Update { version } => {
                     let owner = guc.current_role();
-                    let plan = match exec::prepare_update_extension(
-                        &mut self.storage,
-                        txn,
-                        name,
-                        *version,
-                    ) {
-                        Ok(plan) => plan,
-                        Err(error) => return Ok(Err(error)),
-                    };
+                    let plan =
+                        match exec::prepare_update_extension(&self.storage, txn, name, *version) {
+                            Ok(plan) => plan,
+                            Err(error) => return Ok(Err(error)),
+                        };
                     let final_package = match self.execute_extension_plan(
                         plan,
                         owner.as_str(),
@@ -25209,8 +25173,8 @@ impl Engine {
                     if !final_package.comment.as_str().is_empty() {
                         let outcome = responder.without_command_complete(|responder| {
                             exec::comment(
-                                &mut self.storage,
-                                &mut self.wal,
+                                &self.storage,
+                                &self.wal,
                                 txn,
                                 &ast::CommentTarget::Extension(name),
                                 Some(final_package.comment.as_str()),
@@ -25238,7 +25202,7 @@ impl Engine {
                 extension,
                 enabled,
             } => exec::alter_materialized_view_extension_dependency(
-                &mut self.storage,
+                &self.storage,
                 txn,
                 name,
                 extension,
@@ -25315,8 +25279,8 @@ impl Engine {
                 routine,
                 actions,
             } => exec::alter_routine(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::AlterRoutineCommand {
                     kind: *kind,
@@ -25328,8 +25292,8 @@ impl Engine {
                 responder,
             ),
             Stmt::AlterAggregate { aggregate, action } => exec::alter_aggregate(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 aggregate,
                 *action,
@@ -25341,8 +25305,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_routine(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25360,8 +25324,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_routine(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25379,8 +25343,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_routine(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25398,8 +25362,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_aggregate(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25414,8 +25378,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_view(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 names,
@@ -25426,23 +25390,18 @@ impl Engine {
                 responder,
             ),
             Stmt::CreateCollation(command) => {
-                exec::create_collation(&mut self.storage, &mut self.wal, txn, command, responder)
+                exec::create_collation(&self.storage, &self.wal, txn, command, responder)
             }
-            Stmt::AlterCollation { name, action } => exec::alter_collation(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                name,
-                *action,
-                responder,
-            ),
+            Stmt::AlterCollation { name, action } => {
+                exec::alter_collation(&self.storage, &self.wal, txn, name, *action, responder)
+            }
             Stmt::DropCollation {
                 name,
                 if_exists,
                 cascade,
             } => exec::drop_collation(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 name,
@@ -25453,57 +25412,39 @@ impl Engine {
                 responder,
             ),
             Stmt::CreateConversion(command) => {
-                exec::create_conversion(&mut self.storage, &mut self.wal, txn, command, responder)
+                exec::create_conversion(&self.storage, &self.wal, txn, command, responder)
             }
-            Stmt::AlterConversion { name, action } => exec::alter_conversion(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                name,
-                *action,
-                responder,
-            ),
+            Stmt::AlterConversion { name, action } => {
+                exec::alter_conversion(&self.storage, &self.wal, txn, name, *action, responder)
+            }
             Stmt::DropConversion {
                 name,
                 if_exists,
                 cascade,
             } => exec::drop_conversion(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 *if_exists,
                 *cascade,
                 responder,
             ),
-            Stmt::CreateForeignDataWrapper(command) => exec::create_foreign_data_wrapper(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                command,
-                responder,
-            ),
-            Stmt::CreateForeignServer(command) => exec::create_foreign_server(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                command,
-                responder,
-            ),
-            Stmt::CreateUserMapping(command) => {
-                exec::create_user_mapping(&mut self.storage, &mut self.wal, txn, command, responder)
+            Stmt::CreateForeignDataWrapper(command) => {
+                exec::create_foreign_data_wrapper(&self.storage, &self.wal, txn, command, responder)
             }
-            Stmt::CreateForeignTable(command) => exec::create_foreign_table(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                command,
-                arena,
-                responder,
-            ),
+            Stmt::CreateForeignServer(command) => {
+                exec::create_foreign_server(&self.storage, &self.wal, txn, command, responder)
+            }
+            Stmt::CreateUserMapping(command) => {
+                exec::create_user_mapping(&self.storage, &self.wal, txn, command, responder)
+            }
+            Stmt::CreateForeignTable(command) => {
+                exec::create_foreign_table(&self.storage, &self.wal, txn, command, arena, responder)
+            }
             Stmt::AlterForeignDataWrapper { name, action } => exec::alter_foreign_data_wrapper(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 *action,
@@ -25514,8 +25455,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_foreign_data_wrapper(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25525,21 +25466,16 @@ impl Engine {
                 arena,
                 responder,
             ),
-            Stmt::AlterForeignServer { name, action } => exec::alter_foreign_server(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                name,
-                *action,
-                responder,
-            ),
+            Stmt::AlterForeignServer { name, action } => {
+                exec::alter_foreign_server(&self.storage, &self.wal, txn, name, *action, responder)
+            }
             Stmt::DropForeignServer {
                 names,
                 if_exists,
                 cascade,
             } => exec::drop_foreign_server(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25550,14 +25486,14 @@ impl Engine {
                 responder,
             ),
             Stmt::AlterUserMapping(command) => {
-                exec::alter_user_mapping(&mut self.storage, &mut self.wal, txn, command, responder)
+                exec::alter_user_mapping(&self.storage, &self.wal, txn, command, responder)
             }
             Stmt::DropUserMapping(command) => {
-                exec::drop_user_mapping(&mut self.storage, &mut self.wal, txn, command, responder)
+                exec::drop_user_mapping(&self.storage, &self.wal, txn, command, responder)
             }
             Stmt::DropForeignTable(command) => exec::drop_foreign_table(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 command,
@@ -25566,16 +25502,16 @@ impl Engine {
                 responder,
             ),
             Stmt::ImportForeignSchema(command) => exec::import_foreign_schema(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 command,
                 arena,
                 responder,
             ),
             Stmt::AlterForeignTable(command) => exec::alter_foreign_table(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 command,
                 exec::ForeignTableAlterRuntime {
@@ -25585,37 +25521,29 @@ impl Engine {
                 },
                 responder,
             ),
-            Stmt::CreateTextSearchParser(command) => exec::create_text_search_parser(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                command,
-                responder,
-            ),
-            Stmt::CreateTextSearchTemplate(command) => exec::create_text_search_template(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                command,
-                responder,
-            ),
+            Stmt::CreateTextSearchParser(command) => {
+                exec::create_text_search_parser(&self.storage, &self.wal, txn, command, responder)
+            }
+            Stmt::CreateTextSearchTemplate(command) => {
+                exec::create_text_search_template(&self.storage, &self.wal, txn, command, responder)
+            }
             Stmt::CreateTextSearchDictionary(command) => exec::create_text_search_dictionary(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 command,
                 responder,
             ),
             Stmt::CreateTextSearchConfiguration(command) => exec::create_text_search_configuration(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 command,
                 responder,
             ),
             Stmt::AlterTextSearch { kind, name, action } => exec::alter_text_search(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 *kind,
                 name,
@@ -25628,8 +25556,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_text_search(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25640,28 +25568,19 @@ impl Engine {
                 arena,
                 responder,
             ),
-            Stmt::CreateEventTrigger(command) => exec::create_event_trigger(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                command,
-                responder,
-            ),
-            Stmt::AlterEventTrigger { name, action } => exec::alter_event_trigger(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                name,
-                *action,
-                responder,
-            ),
+            Stmt::CreateEventTrigger(command) => {
+                exec::create_event_trigger(&self.storage, &self.wal, txn, command, responder)
+            }
+            Stmt::AlterEventTrigger { name, action } => {
+                exec::alter_event_trigger(&self.storage, &self.wal, txn, name, *action, responder)
+            }
             Stmt::DropEventTrigger {
                 name,
                 if_exists,
                 cascade,
             } => exec::drop_event_trigger(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 *if_exists,
@@ -25677,8 +25596,8 @@ impl Engine {
                 publish_via_partition_root,
                 publish_generated_columns,
             } => exec::create_publication(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 *all_tables,
@@ -25691,30 +25610,25 @@ impl Engine {
                 arena,
             ),
             Stmt::AlterPublication { name, action } => exec::alter_publication(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 *action,
                 responder,
                 arena,
             ),
-            Stmt::DropPublication { names, if_exists } => exec::drop_publication(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                names,
-                *if_exists,
-                responder,
-            ),
+            Stmt::DropPublication { names, if_exists } => {
+                exec::drop_publication(&self.storage, &self.wal, txn, names, *if_exists, responder)
+            }
             Stmt::CreateSubscription {
                 name,
                 connection,
                 publications,
                 options,
             } => exec::create_subscription(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::CreateSubscriptionCommand {
                     name,
@@ -25729,17 +25643,12 @@ impl Engine {
                 },
                 responder,
             ),
-            Stmt::AlterSubscription { name, action } => exec::alter_subscription(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                name,
-                *action,
-                responder,
-            ),
+            Stmt::AlterSubscription { name, action } => {
+                exec::alter_subscription(&self.storage, &self.wal, txn, name, *action, responder)
+            }
             Stmt::DropSubscription { name, if_exists } => exec::drop_subscription(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 *if_exists,
@@ -25750,87 +25659,57 @@ impl Engine {
                 },
                 responder,
             ),
-            Stmt::CreateTrigger(trigger) => exec::create_trigger(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                trigger,
-                arena,
-                responder,
-            ),
+            Stmt::CreateTrigger(trigger) => {
+                exec::create_trigger(&self.storage, &self.wal, txn, trigger, arena, responder)
+            }
             Stmt::DropTrigger {
                 trigger,
                 if_exists,
                 cascade,
             } => exec::drop_trigger(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 trigger,
                 *if_exists,
                 *cascade,
                 responder,
             ),
-            Stmt::AlterTrigger { trigger, action } => exec::alter_trigger(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                trigger,
-                *action,
-                responder,
-            ),
-            Stmt::CreatePolicy(policy) => exec::create_policy(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                policy,
-                arena,
-                responder,
-            ),
-            Stmt::AlterPolicy(policy) => exec::alter_policy(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                policy,
-                arena,
-                responder,
-            ),
+            Stmt::AlterTrigger { trigger, action } => {
+                exec::alter_trigger(&self.storage, &self.wal, txn, trigger, *action, responder)
+            }
+            Stmt::CreatePolicy(policy) => {
+                exec::create_policy(&self.storage, &self.wal, txn, policy, arena, responder)
+            }
+            Stmt::AlterPolicy(policy) => {
+                exec::alter_policy(&self.storage, &self.wal, txn, policy, arena, responder)
+            }
             Stmt::DropPolicy {
                 policy,
                 if_exists,
                 cascade,
             } => exec::drop_policy(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 policy,
                 *if_exists,
                 *cascade,
                 responder,
             ),
-            Stmt::CreateStatistics(statistics) => exec::create_statistics(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                statistics,
-                arena,
-                responder,
-            ),
-            Stmt::AlterStatistics { name, action } => exec::alter_statistics(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                name,
-                *action,
-                responder,
-            ),
+            Stmt::CreateStatistics(statistics) => {
+                exec::create_statistics(&self.storage, &self.wal, txn, statistics, arena, responder)
+            }
+            Stmt::AlterStatistics { name, action } => {
+                exec::alter_statistics(&self.storage, &self.wal, txn, name, *action, responder)
+            }
             Stmt::DropStatistics {
                 names,
                 if_exists,
                 cascade,
             } => exec::drop_statistics(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 names,
                 *if_exists,
@@ -25847,8 +25726,8 @@ impl Engine {
                 options,
                 persistence,
             } => exec::create_table_as(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 columns,
@@ -25865,8 +25744,8 @@ impl Engine {
                 responder,
             ),
             Stmt::RefreshMaterializedView { name } => exec::refresh_materialized_view(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 guc.seq_session(),
@@ -25879,8 +25758,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_materialized_view(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 names,
@@ -25896,8 +25775,8 @@ impl Engine {
                 options,
                 persistence,
             } => exec::create_sequence(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::CreateSequenceCommand {
                     name,
@@ -25912,8 +25791,8 @@ impl Engine {
                 if_exists,
                 action,
             } => exec::alter_sequence(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::AlterSequenceCommand {
                     name,
@@ -25929,8 +25808,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_sequence(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25941,11 +25820,11 @@ impl Engine {
                 responder,
             ),
             Stmt::CreateDomain(d) => {
-                exec::create_domain(&mut self.storage, &mut self.wal, txn, d, arena, responder)
+                exec::create_domain(&self.storage, &self.wal, txn, d, arena, responder)
             }
             Stmt::AlterDomain { name, action } => exec::alter_domain(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 action,
@@ -25957,8 +25836,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_domain(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 names,
@@ -25969,25 +25848,20 @@ impl Engine {
                 responder,
             ),
             Stmt::CreateEnum { name, labels } => exec::create_enum(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 labels,
                 arena,
                 responder,
             ),
-            Stmt::CreateComposite { name, fields } => exec::create_composite(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                name,
-                fields,
-                responder,
-            ),
+            Stmt::CreateComposite { name, fields } => {
+                exec::create_composite(&self.storage, &self.wal, txn, name, fields, responder)
+            }
             Stmt::AlterType { name, action } => exec::alter_type(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 action,
@@ -25999,8 +25873,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_type(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 names,
@@ -26042,8 +25916,8 @@ impl Engine {
             } => {
                 let default_tablespace = guc.default_tablespace();
                 exec::create_index(
-                    &mut self.storage,
-                    &mut self.wal,
+                    &self.storage,
+                    &self.wal,
                     txn,
                     exec::CreateIndexCommand {
                         name: *name,
@@ -26073,8 +25947,8 @@ impl Engine {
                 if_exists,
                 action,
             } => exec::alter_index(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 *if_exists,
@@ -26088,8 +25962,8 @@ impl Engine {
                 target,
                 nowait,
             } => exec::alter_indexes_tablespace(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::AlterIndexesTablespaceCommand {
                     source,
@@ -26105,8 +25979,8 @@ impl Engine {
                 target,
                 nowait,
             } => exec::alter_tables_tablespace(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::AlterTablesTablespaceCommand {
                     source,
@@ -26123,8 +25997,8 @@ impl Engine {
                 build,
                 cascade,
             } => exec::drop_index(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::DropIndexCommand {
                     names,
@@ -26147,8 +26021,8 @@ impl Engine {
                 name,
                 options,
             } => exec::reindex(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::ReindexCommand {
                     target: *target,
@@ -26159,8 +26033,8 @@ impl Engine {
                 responder,
             ),
             Stmt::Cluster { target, verbose } => exec::cluster(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 *target,
                 *verbose,
@@ -26173,8 +26047,8 @@ impl Engine {
                 location,
                 options,
             } => exec::create_tablespace(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::CreateTablespaceCommand {
                     name,
@@ -26184,29 +26058,19 @@ impl Engine {
                 },
                 responder,
             ),
-            Stmt::AlterTablespace { name, action } => exec::alter_tablespace(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                name,
-                *action,
-                responder,
-            ),
-            Stmt::DropTablespace { name, if_exists } => exec::drop_tablespace(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                name,
-                *if_exists,
-                responder,
-            ),
+            Stmt::AlterTablespace { name, action } => {
+                exec::alter_tablespace(&self.storage, &self.wal, txn, name, *action, responder)
+            }
+            Stmt::DropTablespace { name, if_exists } => {
+                exec::drop_tablespace(&self.storage, &self.wal, txn, name, *if_exists, responder)
+            }
             Stmt::CreateAccessMethod {
                 name,
                 method_type,
                 handler,
             } => exec::create_access_method(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 *method_type,
@@ -26218,8 +26082,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_access_method(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -26242,8 +26106,8 @@ impl Engine {
                     connections = connections.saturating_sub(1);
                 }
                 exec::create_database(
-                    &mut self.storage,
-                    &mut self.wal,
+                    &self.storage,
+                    &self.wal,
                     txn,
                     name,
                     *options,
@@ -26254,8 +26118,8 @@ impl Engine {
             Stmt::AlterDatabase { name, action } => {
                 let connections = self.database_connection_count(name, txn.txid);
                 exec::alter_database(
-                    &mut self.storage,
-                    &mut self.wal,
+                    &self.storage,
+                    &self.wal,
                     txn,
                     exec::AlterDatabaseCommand {
                         name,
@@ -26276,8 +26140,8 @@ impl Engine {
             } => {
                 let connections = self.database_connection_count(name, txn.txid);
                 exec::drop_database(
-                    &mut self.storage,
-                    &mut self.wal,
+                    &self.storage,
+                    &self.wal,
                     txn,
                     exec::DropDatabaseCommand {
                         name,
@@ -26311,7 +26175,7 @@ impl Engine {
                 let connection_id = self.work.connection_id();
                 let (work, row_buffers) = self.work.cursor_parts();
                 Self::execute_data_modification(
-                    &mut self.storage,
+                    &self.storage,
                     &mut self.dml_scratch,
                     work,
                     statement,
@@ -26328,7 +26192,7 @@ impl Engine {
                 )
             }
             Stmt::Merge(_) => Self::execute_merge(
-                &mut self.storage,
+                &self.storage,
                 arena,
                 statement,
                 txn,
@@ -26341,8 +26205,8 @@ impl Engine {
                 None,
             ),
             Stmt::Comment { target, text } => exec::comment(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 target,
                 *text,
@@ -26354,7 +26218,7 @@ impl Engine {
                 restart_identity,
                 cascade,
             } => exec::truncate(
-                &mut self.storage,
+                &self.storage,
                 txn,
                 arena,
                 &mut exec::TriggerServices::new(
@@ -26385,8 +26249,8 @@ impl Engine {
                     };
                     let name = resolved.name.as_str();
                     let out = exec::create_schema(
-                        &mut self.storage,
-                        &mut self.wal,
+                        &self.storage,
+                        &self.wal,
                         txn,
                         name,
                         resolved.authorization.as_ref().map(|role| role.as_str()),
@@ -26440,8 +26304,8 @@ impl Engine {
                                         .compute_path(schema_path, role.as_str(), txn.txid);
                                 let old_path = self.storage.swap_path(path);
                                 let result = exec::create_view(
-                                    &mut self.storage,
-                                    &mut self.wal,
+                                    &self.storage,
+                                    &self.wal,
                                     txn,
                                     exec::CreateViewCommand {
                                         name,
@@ -26499,8 +26363,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_schema(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 exec::SchemaDropTarget::Named {
@@ -26513,8 +26377,8 @@ impl Engine {
                 responder,
             ),
             Stmt::AlterSchema { name, action } => exec::alter_schema(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 *action,
@@ -26526,25 +26390,17 @@ impl Engine {
                 name,
                 role,
                 if_exists,
-            } => exec::alter_owner(
-                &mut self.storage,
-                txn,
-                *kind,
-                name,
-                role,
-                *if_exists,
-                responder,
-            ),
+            } => exec::alter_owner(&self.storage, txn, *kind, name, role, *if_exists, responder),
             Stmt::AlterLargeObjectOwner { oid, role } => {
-                exec::alter_large_object_owner(&mut self.storage, txn, *oid, role, responder)
+                exec::alter_large_object_owner(&self.storage, txn, *oid, role, responder)
             }
             Stmt::CreateRole {
                 name,
                 options,
                 memberships,
             } => exec::create_role(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::CreateRoleRequest {
                     name,
@@ -26555,29 +26411,24 @@ impl Engine {
                 responder,
             ),
             Stmt::AlterRole { role, options } => exec::alter_role(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 *role,
                 options,
                 guc,
                 responder,
             ),
-            Stmt::AlterRoleRename { role, new_name } => exec::rename_role(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                *role,
-                new_name,
-                responder,
-            ),
+            Stmt::AlterRoleRename { role, new_name } => {
+                exec::rename_role(&self.storage, &self.wal, txn, *role, new_name, responder)
+            }
             Stmt::AlterRoleSetting {
                 role,
                 database,
                 action,
             } => exec::alter_role_setting(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 *role,
                 *database,
@@ -26586,8 +26437,8 @@ impl Engine {
                 responder,
             ),
             Stmt::DropRole { names, if_exists } => exec::drop_role(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 guc,
                 names,
@@ -26616,8 +26467,8 @@ impl Engine {
                 options,
                 grantor,
             } => exec::grant_role(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::GrantRoleRequest {
                     syntax: *syntax,
@@ -26637,8 +26488,8 @@ impl Engine {
                 grantor,
                 cascade,
             } => exec::revoke_role(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 exec::RevokeRoleRequest {
                     syntax: *syntax,
@@ -26658,7 +26509,7 @@ impl Engine {
                 grant_option,
                 grantor,
             } => exec::grant_privileges(
-                &mut self.storage,
+                &self.storage,
                 txn,
                 arena,
                 privileges,
@@ -26676,7 +26527,7 @@ impl Engine {
                 grantor,
                 cascade,
             } => exec::revoke_privileges(
-                &mut self.storage,
+                &self.storage,
                 txn,
                 arena,
                 *grant_option_only,
@@ -26694,7 +26545,7 @@ impl Engine {
                 grant_option,
                 grantor,
             } => exec::grant_parameter_privileges(
-                &mut self.storage,
+                &self.storage,
                 txn,
                 exec::ParameterGrantCommand {
                     target: exec::ParameterPrivilegeTarget {
@@ -26715,7 +26566,7 @@ impl Engine {
                 grantor,
                 cascade,
             } => exec::revoke_parameter_privileges(
-                &mut self.storage,
+                &self.storage,
                 txn,
                 arena,
                 exec::ParameterRevokeCommand {
@@ -26735,7 +26586,7 @@ impl Engine {
                 schemas,
                 action,
             } => exec::alter_default_privileges(
-                &mut self.storage,
+                &self.storage,
                 txn,
                 roles,
                 schemas,
@@ -26744,8 +26595,8 @@ impl Engine {
                 responder,
             ),
             Stmt::ReassignOwned { roles, new_owner } => exec::reassign_owned(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 roles,
                 new_owner,
@@ -26753,8 +26604,8 @@ impl Engine {
                 responder,
             ),
             Stmt::DropOwned { roles, cascade } => exec::drop_owned(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 roles,
@@ -26981,15 +26832,9 @@ impl Engine {
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "current database cannot be changed"
             ))),
-            Stmt::AlterSystem { name, value } => exec::alter_system(
-                &mut self.storage,
-                &mut self.wal,
-                txn,
-                *name,
-                *value,
-                guc,
-                responder,
-            ),
+            Stmt::AlterSystem { name, value } => {
+                exec::alter_system(&self.storage, &self.wal, txn, *name, *value, guc, responder)
+            }
             Stmt::Reset(name) => self.execute_reset_statement(*name, txn, guc, responder),
             Stmt::SetTransaction {
                 target,
@@ -27164,8 +27009,8 @@ impl Engine {
                 self.execute_notify_statement(channel, *payload, txn, responder)
             }
             Stmt::AlterTable(a) => exec::alter_table(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 &mut self.dml_scratch,
                 a,
@@ -27334,8 +27179,8 @@ impl Engine {
         if matches!(outcome, Ok(Ok(())))
             && event_tag.is_some()
             && let Err(error) = exec::reconcile_foreign_key_clones(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 event_ddl_mark,
                 event_catalog_stamp,
@@ -27599,7 +27444,7 @@ impl Engine {
                 ));
             }
         };
-        exec::set_extension_config(&mut self.storage, txn, extension, relation, condition)
+        exec::set_extension_config(&self.storage, txn, extension, relation, condition)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -27802,7 +27647,7 @@ impl Engine {
             for index in ddl_start..ddl_end {
                 if let Some(object) = created_access_object(txn.ddl()[index].clone())
                     && let Err(error) =
-                        exec::record_extension_member(&mut self.storage, txn, extension, object)
+                        exec::record_extension_member(&self.storage, txn, extension, object)
                 {
                     let _ = guc.set_config("search_path", Some(old_path.as_str()), true);
                     return Ok(Err(error));
@@ -27883,7 +27728,7 @@ impl Engine {
                 continue;
             }
             exec::set_extension_dependency(
-                &mut self.storage,
+                &self.storage,
                 txn,
                 required.as_str(),
                 object,
@@ -28151,7 +27996,7 @@ impl Engine {
                 return Ok(Err(error));
             }
         }
-        match exec::set_extension_schema(&mut self.storage, txn, name, new_schema) {
+        match exec::set_extension_schema(&self.storage, txn, name, new_schema) {
             Ok(()) => {
                 responder.command_complete("ALTER EXTENSION")?;
                 Ok(Ok(()))
@@ -28559,14 +28404,14 @@ impl Engine {
                 }
             }
             if let Err(error) =
-                exec::drop_extension_catalog(&mut self.storage, txn, name, false, cascade)
+                exec::drop_extension_catalog(&self.storage, txn, name, false, cascade)
             {
                 return Ok(Err(error));
             }
         }
         if let Err(error) = exec::drop_dangling_table_expressions(
-            &mut self.storage,
-            &mut self.wal,
+            &self.storage,
+            &self.wal,
             txn,
             &mut self.dml_scratch,
             guc.seq_session(),
@@ -28750,8 +28595,8 @@ impl Engine {
         {
             let outcome = responder.without_command_complete(|responder| {
                 exec::create_schema(
-                    &mut self.storage,
-                    &mut self.wal,
+                    &self.storage,
+                    &self.wal,
                     txn,
                     fixed_schema.as_str(),
                     None,
@@ -28765,7 +28610,7 @@ impl Engine {
         }
         let owner = guc.current_role();
         let plan = match exec::prepare_create_extension(
-            &mut self.storage,
+            &self.storage,
             txn,
             name,
             if_not_exists,
@@ -28794,7 +28639,7 @@ impl Engine {
                 txn.txid,
             )
             && let Err(error) =
-                exec::record_extension_member(&mut self.storage, txn, plan.extension, schema_object)
+                exec::record_extension_member(&self.storage, txn, plan.extension, schema_object)
         {
             return Ok(Err(error));
         }
@@ -28878,8 +28723,8 @@ impl Engine {
         if !package.comment.as_str().is_empty() {
             let outcome = responder.without_command_complete(|responder| {
                 exec::comment(
-                    &mut self.storage,
-                    &mut self.wal,
+                    &self.storage,
+                    &self.wal,
                     txn,
                     &ast::CommentTarget::Extension(name),
                     Some(package.comment.as_str()),
@@ -31011,7 +30856,7 @@ fn decode_wal_routine_signature(
 
 // Live rollback, savepoints, and recovered prepared resolution share the
 // exhaustive catalog undo boundary.
-fn rollback_catalog_change(storage: &mut Storage, undo: DdlUndo, txid: u32) {
+fn rollback_catalog_change(storage: &Storage, undo: DdlUndo, txid: u32) {
     match undo {
         DdlUndo::Created(slot) => storage.rollback_create(slot as usize),
         DdlUndo::Dropped(undo) => {
@@ -31346,7 +31191,7 @@ fn rollback_catalog_change(storage: &mut Storage, undo: DdlUndo, txid: u32) {
     }
 }
 
-fn rollback_transaction_overlays(storage: &mut Storage, txn: &TxnState) {
+fn rollback_transaction_overlays(storage: &Storage, txn: &TxnState) {
     storage.end_transaction_snapshots(txn.txid, crate::storage::SnapshotCleanup::Schedule);
     // Reverse-replay every write to its prior image (newest first), so a
     // row written multiple times unwinds to its pre-transaction state.
@@ -31394,7 +31239,7 @@ fn send_held_command_complete(
 }
 
 fn finish_transaction_cleanup(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     committed: bool,
     release: TransactionIdentityRelease,
@@ -31416,7 +31261,7 @@ struct PreparedTableRewrite {
 
 #[inline(never)]
 fn apply_prepared_table_wal_payload(
-    storage: &mut Storage,
+    storage: &Storage,
     prepared: &mut two_phase::PreparedTransactions,
     prepared_slot: usize,
     transaction_id: u32,
@@ -32548,7 +32393,7 @@ fn apply_table_wal_payload(storage: &mut Storage, payload: &[u8]) -> Result<(), 
 
 #[inline(never)]
 fn apply_routine_wal_payload(
-    storage: &mut Storage,
+    storage: &Storage,
     payload: &[u8],
     wide_results: bool,
 ) -> Result<(), SqlError> {
@@ -32570,7 +32415,7 @@ fn apply_routine_wal_payload(
 
 #[inline(never)]
 fn apply_composite_wal_payload(
-    storage: &mut Storage,
+    storage: &Storage,
     payload: &[u8],
     wide_fields: bool,
 ) -> Result<(), SqlError> {
@@ -32585,7 +32430,7 @@ fn apply_composite_wal_payload(
 }
 
 fn apply_composite_wal_definition(
-    storage: &mut Storage,
+    storage: &Storage,
     slot: usize,
     def: crate::storage::CompositeDef,
 ) -> Result<(), SqlError> {

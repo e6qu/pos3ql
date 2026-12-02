@@ -4851,7 +4851,7 @@ mod tests {
     fn sequence_schema_and_rows_fit_actual_columns_in_small_arena() {
         let config = config();
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let change = storage
             .create_sequence(
                 crate::storage::SequenceCreateSpec {
@@ -4921,7 +4921,7 @@ mod tests {
     fn query_definition_ownership_preserves_images_across_storage_lifecycle() {
         let config = config();
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage.create_table(definition("original", 1)).unwrap();
         let images = storage.table_definition_images();
         let image = images.retain_table(&storage, table, 0).unwrap();
@@ -4995,7 +4995,7 @@ mod tests {
         let mut config = config();
         config.definition_image_slots = 3;
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(definition(
                 "wide_source",
@@ -5049,7 +5049,7 @@ mod tests {
         let mut config = config();
         config.definition_image_slots = 4;
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage.create_table(definition("source", 2)).unwrap();
         let mut arena_budget = Budget::new(256 << 10);
         let arena = Arena::new(&mut arena_budget, "nested schema columns", 256 << 10).unwrap();
@@ -5154,7 +5154,7 @@ mod tests {
         let mut config = config();
         config.definition_image_slots = 2;
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage.create_table(definition("left_source", 1)).unwrap();
         storage.create_table(definition("right_source", 1)).unwrap();
         for sql in [
@@ -5186,7 +5186,7 @@ mod tests {
     fn query_definition_ownership_keeps_transaction_visible_shapes() {
         let config = config();
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage.create_table(definition("source", 1)).unwrap();
         storage
             .write_table_def(
@@ -5222,7 +5222,7 @@ mod tests {
         let mut config = config();
         config.definition_image_slots = 3;
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage.create_table(definition("first", 1)).unwrap();
         storage.create_table(definition("second", 1)).unwrap();
         let capacity = config.definition_image_slots;
@@ -5279,7 +5279,7 @@ mod tests {
     fn query_definition_ownership_rejects_aliases_and_using_without_leaks() {
         let config = config();
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage.create_table(definition("source", 1)).unwrap();
         let mut arena_budget = Budget::new(1 << 22);
         let arena = Arena::new(&mut arena_budget, "query errors", 1 << 22).unwrap();

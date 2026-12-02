@@ -1135,7 +1135,7 @@ fn value_cache_owners_survive_replacement_and_storage_removal() {
     let mut config = test_config();
     config.max_value_indexes = 2;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let mut definition = make_def("owned_cache", &[("id", ColType::Int4, true)]);
     definition.columns[0].unique = true;
     let table = storage.create_table(definition).unwrap();
@@ -1164,7 +1164,7 @@ fn value_cache_owners_failed_candidate_releases_capacity_and_publishes_no_prefix
     let mut config = test_config();
     config.max_value_indexes = 2;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let mut definition = make_def(
         "cache_candidate",
         &[("id", ColType::Int4, true), ("other", ColType::Int4, true)],
@@ -1217,7 +1217,7 @@ fn cluster_metadata_failed_table_creation_releases_identity_and_value_bindings()
     let mut config = test_config();
     config.max_value_indexes = 2;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let mut retained = make_def("retained", &[("id", ColType::Int4, true)]);
     retained.columns[0].unique = true;
     let retained_slot = storage.create_table(retained.clone()).unwrap();
@@ -1537,7 +1537,7 @@ fn assert_missing_creation_actor<T>(result: Result<T, SqlError>) {
 fn catalog_creation_missing_actor_preserves_catalogs_and_identifiers() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let wrapper = storage
         .create_foreign_wrapper(
             foreign::ForeignDataWrapperDefinition {
@@ -2356,7 +2356,7 @@ fn database_retirement_and_failed_clone_clear_complete_images() {
     config.max_databases = 4;
     config.max_schemas = 5;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     crate::mem::guard::forbid_alloc(|| {
         for committed in [false, true] {
             let slot = storage
@@ -2485,7 +2485,7 @@ fn index_catalog_is_synchronized_and_startup_bounded() {
     let mut config = test_config();
     config.max_indexes = WORKERS;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     storage
         .create_table(make_def("index_target", &[("id", ColType::Int4, false)]))
         .unwrap();
@@ -2574,7 +2574,7 @@ fn index_slot_retirement_clears_complete_images() {
     let mut config = test_config();
     config.max_indexes = 1;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     storage
         .create_table(make_def("index_target", &[("id", ColType::Int4, false)]))
         .unwrap();
@@ -2641,7 +2641,7 @@ fn index_slot_retirement_clears_complete_images() {
 fn index_rename_checks_only_its_database() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     storage
         .create_table(make_def("index_target", &[("id", ColType::Int4, false)]))
         .unwrap();
@@ -2886,7 +2886,7 @@ fn failed_rule_creation_preserves_capacity_and_dependency_images() {
     config.max_rules = 1;
     config.max_stored_query_dependencies_per_object = 1;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage.create_table(make_def("rule_target", &[])).unwrap();
     let definition = RuleDefinition {
         name: SqlName::parse("test_rule").unwrap(),
@@ -2950,7 +2950,7 @@ fn failed_policy_edits_preserve_roles_definitions_and_pending_capacity() {
     config.max_catalog_versions_per_object = 1;
     config.max_stored_query_dependencies_per_object = 1;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage
         .create_table(make_def("policy_target", &[]))
         .unwrap();
@@ -3085,7 +3085,7 @@ fn failed_view_creation_and_replacement_leave_both_catalogs_unchanged() {
     config.max_stored_query_dependencies_per_object = 1;
     config.max_catalog_versions_per_object = 1;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage.create_table(make_def("view_source", &[])).unwrap();
     let schema = SqlName::parse("public").unwrap();
     let name = SqlName::parse("test_view").unwrap();
@@ -3226,7 +3226,7 @@ fn checkpoint_duplicate_view_rejection_preserves_existing_view_and_rule() {
     config.max_views = 3;
     config.max_rules = 3;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let schema = SqlName::parse("public").unwrap();
     let name = SqlName::parse("test_view").unwrap();
     storage
@@ -3421,7 +3421,7 @@ fn database_removal_clears_view_rules_and_pending_dependency_chains() {
     config.max_views = 2;
     config.max_rules = 2;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let schema = SqlName::parse("public").unwrap();
     let name = SqlName::parse("test_view").unwrap();
     let publication_slot = storage
@@ -3473,7 +3473,7 @@ fn database_removal_clears_view_rules_and_pending_dependency_chains() {
     });
 }
 
-fn create_native_sequence(storage: &mut Storage, name: &str, spec: SeqSpec) -> usize {
+fn create_native_sequence(storage: &Storage, name: &str, spec: SeqSpec) -> usize {
     let change = storage
         .create_sequence(
             SequenceCreateSpec {
@@ -3508,8 +3508,8 @@ fn native_sequence_spec() -> SeqSpec {
 fn sequence_values_concurrent_advances_are_unique_and_allocation_free() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
-    let sequence = create_native_sequence(&mut storage, "serial_counter", native_sequence_spec());
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let sequence = create_native_sequence(&storage, "serial_counter", native_sequence_spec());
     let barrier = crate::mem::mutex::Barrier::new(4);
     let seen: [std::sync::atomic::AtomicBool; 256] =
         core::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false));
@@ -3545,8 +3545,8 @@ fn sequence_values_concurrent_advances_are_unique_and_allocation_free() {
 fn sequence_values_staging_preserves_other_publishers_and_later_advances() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
-    let sequence = create_native_sequence(&mut storage, "serial_staging", native_sequence_spec());
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let sequence = create_native_sequence(&storage, "serial_staging", native_sequence_spec());
     crate::mem::guard::forbid_alloc(|| {
         assert!(!storage.sequence_value_image_for(sequence, 0).3);
         storage.set_sequence_value(sequence, 0, 7, true).unwrap();
@@ -3581,7 +3581,7 @@ fn sequence_values_slot_reuse_and_replay_reject_stale_creation_and_receipts() {
     config.max_sequences = 1;
     let mut budget = test_budget(&config);
     let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
-    let sequence = create_native_sequence(&mut storage, "old_serial", native_sequence_spec());
+    let sequence = create_native_sequence(&storage, "old_serial", native_sequence_spec());
     crate::mem::guard::forbid_alloc(|| {
         storage.set_sequence_value(sequence, 0, 91, true).unwrap();
         let old_position = storage.sequence_position(sequence);
@@ -3593,7 +3593,7 @@ fn sequence_values_slot_reuse_and_replay_reject_stale_creation_and_receipts() {
             .unwrap();
         storage.finish_sequence_change(dropped, CatalogDdlDecision::Commit);
         let replacement =
-            create_native_sequence(&mut storage, "new_serial", native_sequence_spec());
+            create_native_sequence(&storage, "new_serial", native_sequence_spec());
         assert_eq!(replacement, sequence);
         assert_eq!(storage.sequence_value_for(replacement, 0), (1, false));
         assert!(!storage.sequence_value_image_for(replacement, 0).3);
@@ -3623,7 +3623,7 @@ fn sequence_values_range_and_generation_exhaustion_do_not_change_values_or_recei
     let mut config = test_config();
     config.max_sequences = 1;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     crate::mem::guard::forbid_alloc(|| {
         for (data_type, minimum, maximum) in [
             (SeqType::Smallint, i64::from(i16::MIN), i64::from(i16::MAX)),
@@ -3632,7 +3632,7 @@ fn sequence_values_range_and_generation_exhaustion_do_not_change_values_or_recei
         ] {
             for (value, increment) in [(minimum, -1), (maximum, 1)] {
                 let sequence = create_native_sequence(
-                    &mut storage,
+                    &storage,
                     "serial_limits",
                     SeqSpec {
                         data_type,
@@ -3667,7 +3667,7 @@ fn sequence_values_range_and_generation_exhaustion_do_not_change_values_or_recei
             }
         }
         let sequence =
-            create_native_sequence(&mut storage, "serial_generation", native_sequence_spec());
+            create_native_sequence(&storage, "serial_generation", native_sequence_spec());
         storage.sequence_catalog().values[sequence]
             .committed
             .generation = u64::MAX;
@@ -3694,7 +3694,7 @@ fn sequence_values_range_and_generation_exhaustion_do_not_change_values_or_recei
 fn table_definition_images_survive_publication_rollback_and_slot_reuse() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage
         .create_table(make_def("original", &[("id", ColType::Int8, true)]))
         .unwrap();
@@ -3790,8 +3790,8 @@ fn table_definition_images_reject_a_different_storage_owner() {
     let config = test_config();
     let mut first_budget = test_budget(&config);
     let mut second_budget = test_budget(&config);
-    let mut first = Storage::new(&config, &mut first_budget, 0).unwrap();
-    let mut second = Storage::new(&config, &mut second_budget, 0).unwrap();
+    let first = Storage::new(&config, &mut first_budget, 0).unwrap();
+    let second = Storage::new(&config, &mut second_budget, 0).unwrap();
     let table = first
         .create_table(make_def("first", &[("id", ColType::Int8, true)]))
         .unwrap();
@@ -3816,7 +3816,7 @@ fn table_definition_images_reject_a_different_storage_owner() {
 fn table_definition_images_keep_their_pool_alive_after_storage_drops() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage
         .create_table(make_def("retained", &[("id", ColType::Int8, true)]))
         .unwrap();
@@ -3834,7 +3834,7 @@ fn table_definition_images_exhaustion_preserves_readers_and_releases_capacity() 
     let mut config = test_config();
     config.definition_image_slots = 4;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage
         .create_table(make_def("bounded", &[("id", ColType::Int8, true)]))
         .unwrap();
@@ -3868,7 +3868,7 @@ fn table_definition_images_exhaustion_preserves_readers_and_releases_capacity() 
 fn table_definition_images_concurrent_owners_reuse_cells_without_allocation() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage
         .create_table(make_def("shared", &[("id", ColType::Int8, true)]))
         .unwrap();
@@ -4435,7 +4435,7 @@ fn relation_publication_recovered_identity_never_belongs_to_a_connection() {
 fn relation_publication_rule_history_rejects_foreign_owners_and_restores_savepoints() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage.create_table(make_def("rule_history", &[])).unwrap();
     let target = RuleTarget::Table(table as u16);
     let first = RuleDefinition {
@@ -4619,7 +4619,7 @@ fn relation_publication_prepared_view_locks_round_trip_and_reject_corruption() {
     use crate::sql::ast::TableLockMode;
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage.create_table(make_def("lock_table", &[])).unwrap();
     let publication_view = storage
         .create_view(
@@ -4921,7 +4921,7 @@ fn cursor_read_statistics_survive_nested_savepoints_without_double_counting() {
             for commit in [false, true] {
                 let config = test_config();
                 let mut budget = test_budget(&config);
-                let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+                let storage = Storage::new(&config, &mut budget, 0).unwrap();
                 let mut definition = make_def("cursor_statistics", &[("id", ColType::Int4, true)]);
                 definition.columns[0].primary = true;
                 let table = storage.create_table(definition).unwrap();
@@ -4993,7 +4993,7 @@ fn cursor_read_statistics_survive_nested_savepoints_without_double_counting() {
 fn cursor_read_statistics_never_follow_a_reused_table_slot() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let old = storage
         .create_table(make_def("old_statistics", &[("id", ColType::Int4, true)]))
         .unwrap();
@@ -5031,7 +5031,7 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
     let mut config = test_config();
     config.index_statistics_slots = 3;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let mut definition = make_def("identity_statistics", &[("id", ColType::Int4, true)]);
     definition.columns[0].primary = true;
     let table = storage.create_table(definition).unwrap();
@@ -5267,7 +5267,7 @@ fn index_statistics_admission_exhaustion_preserves_catalogs_and_active_readers()
     let mut config = test_config();
     config.index_statistics_slots = 2;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let mut definition = make_def(
         "counter_slots",
         &[("id", ColType::Int4, true), ("extra", ColType::Int4, false)],
@@ -5407,7 +5407,7 @@ fn index_statistics_source_pins_survive_table_slot_reuse_without_cross_database_
     let mut config = test_config();
     config.index_statistics_slots = 3;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let mut definition = make_def("old_counter_source", &[("id", ColType::Int4, true)]);
     definition.columns[0].primary = true;
     let old = storage.create_table(definition).unwrap();
@@ -5498,7 +5498,7 @@ fn index_statistics_source_pins_survive_table_slot_reuse_without_cross_database_
 fn relation_identity_recovery_accepts_only_matching_inline_backing_relations() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let mut definition = make_def(
         "inline_recovery_rows",
         &[
@@ -5596,7 +5596,7 @@ fn relation_identity_recovery_accepts_only_matching_inline_backing_relations() {
 fn relation_identity_recovery_rejects_cross_catalog_aliases_without_mutation() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     storage.validate_restored_relation_identities(0).unwrap();
     let mut definition = make_def("identity_orders", &[("id", ColType::Int4, true)]);
     definition.columns[0].primary = true;
@@ -6206,7 +6206,7 @@ fn routine_catalog_is_synchronized_and_startup_bounded() {
     let mut config = test_config();
     config.max_routines = WORKERS;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
 
     std::thread::scope(|scope| {
         for worker in 0..WORKERS {
@@ -6290,7 +6290,7 @@ fn cast_catalog_is_synchronized_and_startup_bounded() {
     let mut config = test_config();
     config.max_casts = WORKERS;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
 
     std::thread::scope(|scope| {
         for worker in 0..WORKERS {
@@ -6360,7 +6360,7 @@ fn event_trigger_catalog_is_synchronized_and_startup_bounded() {
     let mut config = test_config();
     config.max_event_triggers = WORKERS;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     {
         let mut routines = storage
             .routines
@@ -6466,7 +6466,7 @@ fn trigger_catalog_is_synchronized_and_startup_bounded() {
     config.max_triggers = WORKERS;
     let max_tables = config.max_tables;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
 
     std::thread::scope(|scope| {
         for worker in 0..WORKERS {
@@ -6578,7 +6578,7 @@ fn extended_statistics_catalog_is_synchronized_and_startup_bounded() {
     config.max_connections = WORKERS as u32;
     config.max_extended_statistics = WORKERS;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage
         .create_table(make_def(
             "statistics_table",
@@ -6736,7 +6736,7 @@ fn publication_catalog_is_synchronized_and_startup_bounded() {
     config.max_connections = WORKERS as u32;
     config.max_publications = WORKERS;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
 
     std::thread::scope(|scope| {
         for worker in 0..WORKERS {
@@ -6844,7 +6844,7 @@ fn replication_slot_catalog_is_synchronized_and_startup_bounded() {
     config.max_connections = WORKERS as u32;
     config.max_replication_slots = WORKERS;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
 
     std::thread::scope(|scope| {
         for worker in 0..WORKERS {
@@ -6948,7 +6948,7 @@ fn subscription_catalog_is_synchronized_and_startup_bounded() {
     config.max_subscriptions = WORKERS;
     config.subscription_relation_capacity = 1;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let connection =
         SubscriptionConnInfo::parse("host=127.0.0.1 port=1 user=test dbname=test sslmode=disable")
             .unwrap();
@@ -7121,7 +7121,7 @@ fn text_catalog_is_synchronized_and_startup_bounded() {
     config.max_conversions = WORKERS;
     config.max_text_search_objects = BUILTINS + WORKERS;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
 
     std::thread::scope(|scope| {
         for worker in 0..WORKERS {
@@ -8291,7 +8291,7 @@ fn sequence_catalog_is_synchronized_and_startup_bounded() {
 
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let sequence = storage
         .create_sequence(
             SequenceCreateSpec {
@@ -8362,7 +8362,7 @@ fn tablespace_catalog_is_synchronized_and_startup_bounded() {
     let mut config = test_config();
     config.max_tablespaces = 2 + WORKERS;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
 
     std::thread::scope(|scope| {
         for (worker, worker_name) in names.iter().copied().enumerate() {
@@ -8522,7 +8522,7 @@ fn schema_catalog_is_synchronized_and_startup_bounded() {
     let mut config = test_config();
     config.max_schemas = 3 + WORKERS;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
 
     std::thread::scope(|scope| {
         for worker_name in names.iter().copied() {
@@ -8683,7 +8683,7 @@ fn extension_catalog_is_synchronized_and_startup_bounded() {
     ];
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let namespace = storage.find_schema("public").unwrap();
     let sequences: [usize; WORKERS] = std::array::from_fn(|worker| {
         let slot = storage
@@ -9318,7 +9318,7 @@ fn policy_catalog_is_synchronized_and_startup_bounded() {
     let mut config = test_config();
     config.max_policies = WORKERS;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let target = storage
         .create_table(make_def("policy_target", &[]))
         .unwrap();
@@ -9434,7 +9434,7 @@ fn materialized_view_catalog_is_synchronized_and_startup_bounded() {
     let mut config = test_config();
     config.max_materialized_views = WORKERS;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     for name in [
         "materialized_a",
         "materialized_b",
@@ -9705,7 +9705,7 @@ fn user_type_identity_is_atomic() {
 fn create_find_drop_reuse() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut s = Storage::new(&config, &mut budget, 0).unwrap();
+    let s = Storage::new(&config, &mut budget, 0).unwrap();
     let def = make_def("t1", &[("id", ColType::Int4, true)]);
     let index = s.create_table(def.clone()).unwrap();
     assert_eq!(s.find_table("public", "t1"), Some(index));
@@ -10015,7 +10015,7 @@ fn shared_table_creation_skips_retiring_slots_and_retries_capacity_after_release
     let mut config = test_config();
     config.max_tables = 2;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let old = storage
         .create_table(make_def("retired_creation", &[]))
         .unwrap();
@@ -10092,7 +10092,7 @@ fn shared_table_creation_failure_releases_name_slot_lifecycle_and_index_claims()
 fn table_retirement_waits_for_its_definition_without_reserving_unrelated_tables() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let first = storage.create_table(make_def("held_cleanup", &[])).unwrap();
     let second = storage
         .create_table(make_def("other_cleanup", &[]))
@@ -11042,7 +11042,7 @@ fn replication_slots_are_bounded_and_have_resume_positions() {
     let mut config = test_config();
     config.max_replication_slots = 1;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     storage
         .create_replication_slot(
             ReplicationSlotName::parse("changes").unwrap(),
@@ -11153,7 +11153,7 @@ fn prepare_rechecks_waiters_without_detaching_session_advisory_holders() {
     config.max_connections = 3;
     config.transaction_mode = crate::config::TransactionMode::Mvcc;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage
         .create_table(make_def("phase_prepare", &[("id", ColType::Int4, false)]))
         .unwrap();
@@ -11293,7 +11293,7 @@ fn index_ready_transitions_publish_and_rollback_owned_binding_roots() {
     let mut config = test_config();
     config.transaction_mode = crate::config::TransactionMode::Mvcc;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage
         .create_table(make_def("phase_rows", &[("id", ColType::Int4, false)]))
         .unwrap();
@@ -11394,7 +11394,7 @@ fn session_table_leases_keep_exact_lifetimes_across_transaction_cleanup() {
     let mut config = test_config();
     config.transaction_mode = crate::config::TransactionMode::Mvcc;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage
         .create_table(make_def("phase_lock", &[("id", ColType::Int4, false)]))
         .unwrap();
@@ -11480,7 +11480,7 @@ fn session_table_leases_keep_exact_lifetimes_across_transaction_cleanup() {
 fn session_table_lease_acquisition_exhaustion_does_not_recycle_an_owner() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let table = storage
         .create_table(make_def(
             "phase_exhaustion",

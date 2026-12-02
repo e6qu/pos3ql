@@ -1064,16 +1064,17 @@ impl Server {
                 .push(None)
                 .expect("sized to query_workspace_slots");
         }
+        let mut block_read_fds = FixedVec::new(budget, "block_read_fds", block_read_slots)?;
+        let mut background_io_fds =
+            FixedVec::new(budget, "background_io_fds", background_io_slots)?;
+        let engine = Engine::new(config, budget)?;
         let workers = workers::SqlWorkers::start(
             budget,
             config.max_sql_workers,
             config.sql_workers,
             crate::sql::exec::QUERY_STACK_BYTES,
+            &crate::sql::thread_carry::ThreadInstall::capture(),
         )?;
-        let mut block_read_fds = FixedVec::new(budget, "block_read_fds", block_read_slots)?;
-        let mut background_io_fds =
-            FixedVec::new(budget, "background_io_fds", background_io_slots)?;
-        let engine = Engine::new(config, budget)?;
         let mut subscriptions =
             FixedVec::new(budget, "subscription_workers", config.max_subscriptions)?;
         let mut operations_slots =

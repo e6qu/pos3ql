@@ -1442,7 +1442,7 @@ impl super::Storage {
     /// A template copy creates new type objects in another database. Redeclare
     /// copied links deliberately, then bind them after the whole copy exists.
     pub(super) fn redeclare_template_source_types(
-        &mut self,
+        &self,
         source: DatabaseOid,
         target: DatabaseOid,
     ) -> Result<(), SqlError> {
@@ -1546,7 +1546,7 @@ impl super::Storage {
     }
 
     pub(super) fn redeclare_template_contract_types(
-        &mut self,
+        &self,
         source: DatabaseOid,
         target: DatabaseOid,
     ) -> Result<(), SqlError> {
@@ -1664,7 +1664,7 @@ impl super::Storage {
     /// Recovery creates a complete object under exclusive access, then installs
     /// its recorded slot and lifetime before any dependent declaration binds.
     pub(crate) fn restore_type_identity(
-        &mut self,
+        &self,
         allocated: NamedTypeSlot,
         target: NamedTypeSlot,
         created_at: u64,
@@ -1776,7 +1776,7 @@ impl super::Storage {
 }
 
 impl super::Storage {
-    pub(crate) fn finish_recovered_type_sources(&mut self) -> Result<(), SqlError> {
+    pub(crate) fn finish_recovered_type_sources(&self) -> Result<(), SqlError> {
         let selected = self.current_database_oid();
         let result = (|| {
             for slot in 0..self.database_count() {

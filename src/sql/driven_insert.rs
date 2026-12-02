@@ -642,7 +642,7 @@ impl Engine {
         });
         let (work, row_buffers) = self.work.cursor_parts();
         let outcome = exec::insert(
-            &mut self.storage,
+            &self.storage,
             txn,
             insert,
             exec::DmlAuthorization::Invoker,

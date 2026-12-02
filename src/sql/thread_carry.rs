@@ -1,8 +1,7 @@
 //! Thread-local SQL state that moves with the engine between threads.
 //!
-//! The engine keeps some state in thread-locals: resources installed at
-//! startup (the error text pool, zone table and record shape registry),
-//! values a step publishes and the reactor's later engine calls read (the
+//! The engine keeps some state in thread-locals: the record shape registry
+//! built at startup, values a step publishes and the reactor's later engine calls read (the
 //! execution identity, search path, clocks, pending diagnostics), and
 //! counters and memos that later steps compare against (effect epochs,
 //! remembered write scan orders, call-result forms, UUIDv7 time). When one
@@ -13,17 +12,17 @@
 //! each thread sees what the single SQL thread saw. Moving copies or swaps
 //! fixed-size values and pointers; it never allocates.
 //!
-//! Thread-locals a scope sets and restores within one call are not carried:
+//! The engine's error text pool is installed on every SQL thread at startup
+//! instead ([`ThreadInstall`]). Thread-locals a scope sets and restores
+//! within one call are not carried:
 //! no scope spans a handoff, which happens only between steps.
 
-use crate::sql::{error_position, error_text, eval, exec, guc, query, tzif};
+use crate::sql::{error_position, error_text, eval, exec, guc, query};
 
 /// The carried values while no thread holds them.
 pub(crate) struct ThreadState {
     execution: crate::sql::ThreadCarry,
     storage: crate::storage::ThreadCarry,
-    error_text: error_text::ThreadCarry,
-    zones: tzif::ThreadCarry,
     record_shapes: exec::describe::ThreadCarry,
     session: eval::funcs::system::ThreadCarry,
     timezone: crate::sql::timezone::ThreadCarry,
@@ -36,6 +35,29 @@ pub(crate) struct ThreadState {
     cache: crate::store::cache::ThreadCarry,
     query: query::ThreadCarry,
     write_orders: exec::ThreadCarry,
+}
+
+/// Process resources every SQL thread installs once at startup instead of
+/// receiving them with the engine: the engine's error text pool.
+#[derive(Clone)]
+pub(crate) struct ThreadInstall {
+    error_text: Option<std::sync::Arc<crate::mem::lease_pool::LeasePool>>,
+}
+
+impl ThreadInstall {
+    /// The resources installed on the calling thread, which built the engine.
+    pub(crate) fn capture() -> Self {
+        Self {
+            error_text: error_text::current_pool(),
+        }
+    }
+
+    /// Installs the resources on the calling SQL worker. Startup only.
+    pub(crate) fn install(self) {
+        if let Some(pool) = self.error_text {
+            error_text::install(pool);
+        }
+    }
 }
 
 // SAFETY: the raw pointers inside are record shape fields in the startup
@@ -53,8 +75,6 @@ impl ThreadState {
         Self {
             execution: crate::sql::take_thread_carry(),
             storage: crate::storage::take_thread_carry(),
-            error_text: error_text::take_thread_carry(),
-            zones: tzif::take_thread_carry(),
             record_shapes: exec::describe::take_thread_carry(),
             session: eval::funcs::system::take_thread_carry(),
             timezone: crate::sql::timezone::take_thread_carry(),
@@ -74,8 +94,6 @@ impl ThreadState {
     pub(crate) fn enter(self) {
         crate::sql::put_thread_carry(self.execution);
         crate::storage::put_thread_carry(self.storage);
-        error_text::put_thread_carry(self.error_text);
-        tzif::put_thread_carry(self.zones);
         exec::describe::put_thread_carry(self.record_shapes);
         eval::funcs::system::put_thread_carry(self.session);
         crate::sql::timezone::put_thread_carry(self.timezone);

@@ -89,14 +89,15 @@ impl SqlWorkers {
 
     /// Starts `max_sql_workers` threads, `active` of them taking steps.
     /// Returns once every thread runs. Call before freezing the allocator:
-    /// starting threads allocates their handles. A worker needs no setup of
-    /// its own: the engine's thread-local state moves to whichever thread
-    /// runs a step.
+    /// starting threads allocates their handles. Each worker first installs
+    /// `install`, the engine's process resources; the rest of the engine's
+    /// thread-local state moves to whichever thread runs a step.
     pub(super) fn start(
         budget: &mut Budget,
         max_sql_workers: usize,
         active: usize,
         stack_bytes: usize,
+        install: &crate::sql::thread_carry::ThreadInstall,
     ) -> Result<Self, super::ServerSetupError> {
         assert!((1..=max_sql_workers).contains(&active));
         let mut workers = FixedVec::new(budget, "sql_workers", max_sql_workers)?;
@@ -128,10 +129,14 @@ impl SqlWorkers {
         }));
         let mut pool = Self { shared, threads };
         for index in 0..max_sql_workers {
+            let install = install.clone();
             let handle = std::thread::Builder::new()
                 .name(format!("pos3ql-sql-{index}"))
                 .stack_size(stack_bytes)
-                .spawn(move || work(shared, index))
+                .spawn(move || {
+                    install.install();
+                    work(shared, index)
+                })
                 .map_err(|error| super::ServerSetupError::Io("start SQL worker", error))?;
             let _ = shared.workers[index].thread.set(handle.thread().clone());
             pool.threads
@@ -351,7 +356,8 @@ mod tests {
 
     fn start(max: usize, active: usize) -> (SqlWorkers, Budget) {
         let mut budget = Budget::new(SqlWorkers::budget_bytes(max));
-        let workers = SqlWorkers::start(&mut budget, max, active, 1 << 20).unwrap();
+        let install = crate::sql::thread_carry::ThreadInstall::capture();
+        let workers = SqlWorkers::start(&mut budget, max, active, 1 << 20, &install).unwrap();
         assert_eq!(budget.remaining(), 0, "worker memory is charged exactly");
         (workers, budget)
     }

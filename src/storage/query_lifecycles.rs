@@ -149,7 +149,7 @@ impl Storage {
     }
 
     pub(crate) fn replay_view(
-        &mut self,
+        &self,
         identity: ViewCatalogIdentity,
         schema: super::SqlName,
         name: super::SqlName,
@@ -486,7 +486,7 @@ impl Storage {
     }
 
     pub(crate) fn finish_rule_publication(
-        &mut self,
+        &self,
         publication: RulePublication,
         prior_table_rule_txid: Option<u32>,
         decision: CatalogDdlDecision,
@@ -1108,7 +1108,7 @@ impl Storage {
         .then_some(slot)
     }
 
-    pub(crate) fn commit_view_drop(&mut self, undo: CatalogDdlUndo) {
+    pub(crate) fn commit_view_drop(&self, undo: CatalogDdlUndo) {
         let selected = self.matches_view_drop(&self.view_rule_catalog(), undo);
         if selected.is_some() {
             self.retire_view_source(undo.source);
@@ -1925,7 +1925,7 @@ mod tests {
 
     #[test]
     fn stored_creation_paths_are_rejected_before_catalog_publication() {
-        let mut storage = fixture(3);
+        let storage = fixture(3);
         let backing = storage
             .create_table(crate::storage::TableDefBuilder {
                 schema: name("public"),
@@ -1997,7 +1997,7 @@ mod tests {
 
     #[test]
     fn query_lifecycle_replay_preserves_positions_and_rejects_reused_identities() {
-        let mut storage = fixture(3);
+        let storage = fixture(3);
         let identity = ViewCatalogIdentity::new(2, 7, 2, 8).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             assert_eq!(
@@ -2134,7 +2134,7 @@ mod tests {
 
     #[test]
     fn query_lifecycle_view_drop_undo_cannot_finalize_a_later_drop() {
-        let mut storage = fixture(1);
+        let storage = fixture(1);
         let created = create(&storage, "original_view", 7);
         let created_slot = created.slot();
         storage.finish_view_publication(created, CatalogDdlDecision::Commit);
@@ -2172,7 +2172,7 @@ mod tests {
         let _filler = create(&first, "filler_view", 7);
         let selected = create(&first, "selected_view", 9);
         let target = first.prepare_view_edit(selected.slot(), 9).unwrap();
-        let mut second = fixture(1);
+        let second = fixture(1);
         let replacement = create(&second, "replacement_view", 11);
         crate::mem::guard::forbid_alloc(|| {
             second.finish_view_publication(selected.clone(), CatalogDdlDecision::Commit);
@@ -2197,7 +2197,7 @@ mod tests {
 
     #[test]
     fn query_lifecycle_rule_edits_and_finalizers_reject_replaced_sources() {
-        let mut storage = fixture(2);
+        let storage = fixture(2);
         let view = create(&storage, "rule_parent", 7);
         let view_slot = view.slot();
         storage.finish_view_publication(view, CatalogDdlDecision::Commit);

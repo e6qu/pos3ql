@@ -4,7 +4,7 @@ use super::*;
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn prepare_move<'arena>(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     selected: PhysicalRow,
     old_target: crate::storage::TableDefinitionTarget,
@@ -108,7 +108,7 @@ pub(super) fn prepare_move<'arena>(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn fire_after_move<'arena>(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     old_table: usize,
     old_definition: &TableDef,

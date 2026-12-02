@@ -997,7 +997,7 @@ mod tests {
 
     #[test]
     fn shared_committed_publication_rebuilt_cache_retains_deletion_boundary() {
-        let (mut storage, table) = checkpoint_fixture();
+        let (storage, table) = checkpoint_fixture();
         storage.register_snapshot(99, 7).unwrap();
         storage.set_commit_snapshot(7);
         crate::mem::guard::forbid_alloc(|| {

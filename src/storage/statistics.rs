@@ -1254,7 +1254,7 @@ mod tests {
 
     #[test]
     fn catalog_snapshot_relation_index_hints_preserve_receipts_and_table_lifetimes() {
-        let (mut storage, mut budget, table) = fixture();
+        let (storage, mut budget, table) = fixture();
         let config = super::super::tests::test_config();
         let receipts = StatisticsReceiptPool::new(&config, &mut budget).unwrap();
         crate::mem::guard::forbid_alloc(|| {
@@ -1359,7 +1359,7 @@ mod tests {
     fn fixture() -> (Storage, Budget, usize) {
         let config = super::super::tests::test_config();
         let mut budget = super::super::tests::test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(super::super::tests::make_def(
                 "statistics_owner",
@@ -1434,7 +1434,7 @@ mod tests {
 
     #[test]
     fn statistics_ownership_old_acknowledgements_preserve_newer_and_reused_images() {
-        let (mut storage, mut budget, table) = fixture();
+        let (storage, mut budget, table) = fixture();
         let config = super::super::tests::test_config();
         let pool = StatisticsReceiptPool::new(&config, &mut budget).unwrap();
         crate::mem::guard::forbid_alloc(|| {
@@ -1532,7 +1532,7 @@ mod tests {
         let mut config = super::super::tests::test_config();
         config.max_catalog_versions_per_object = 2;
         let mut budget = super::super::tests::test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(super::super::tests::make_def(
                 "statistics_limits",
@@ -1676,7 +1676,7 @@ mod tests {
 
     #[test]
     fn statistics_ownership_journaling_keeps_other_databases_pending() {
-        let (mut storage, _, table) = fixture();
+        let (storage, _, table) = fixture();
         let foreign = DatabaseOid::parse(16_385).unwrap();
         storage.tables[table].identity_mut().database = foreign;
         crate::mem::guard::forbid_alloc(|| {
@@ -1747,7 +1747,7 @@ mod tests {
         config.statistics_bytes = 128;
         config.statistics_leases = 2;
         let mut budget = super::super::tests::test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(super::super::tests::make_def(
                 "statistics_pins",
@@ -1801,7 +1801,7 @@ mod tests {
         config.statistics_bytes = 256;
         config.statistics_leases = 3;
         let mut budget = super::super::tests::test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(super::super::tests::make_def(
                 "statistics_definition",

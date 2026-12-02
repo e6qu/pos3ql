@@ -3645,7 +3645,7 @@ mod tests {
         let mut config = test_config();
         config.max_spill_generations_per_table = 3;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("coherent", &[("id", ColType::Int4, true)]))
             .unwrap();
@@ -3765,7 +3765,7 @@ mod tests {
         use crate::storage::SpilledRowRepresentation;
         use crate::storage::row_scans::cursor::{RowCursor, RowCursorBuffers};
         let PointFixture {
-            mut storage,
+            storage,
             table,
             roots,
             mut arena,
@@ -3856,7 +3856,7 @@ mod tests {
     #[test]
     fn statement_files_keep_real_scan_roots_after_walks_and_arena_are_released() {
         let PointFixture {
-            mut storage,
+            storage,
             table,
             roots,
             mut arena,
@@ -3897,7 +3897,7 @@ mod tests {
     #[test]
     fn statement_files_release_after_source_error_replacement_and_storage_retirement() {
         let PointFixture {
-            mut storage,
+            storage,
             table,
             roots,
             arena,
@@ -4566,7 +4566,7 @@ mod tests {
         assert_send_sync::<super::super::row_walks::ImmutableRowScan<'static>>();
         for statement in [false, true] {
             let PointFixture {
-                mut storage,
+                storage,
                 table,
                 roots,
                 arena,
@@ -4653,7 +4653,7 @@ mod tests {
     #[test]
     fn owned_immutable_scan_callbacks_release_contexts_and_keep_admission() {
         let PointFixture {
-            mut storage,
+            storage,
             table,
             roots,
             arena,
@@ -4790,7 +4790,7 @@ mod tests {
     fn owned_ordered_rows_keep_saved_versions_without_live_metadata() {
         for statement in [false, true] {
             let PointFixture {
-                mut storage,
+                storage,
                 table,
                 roots,
                 arena,
@@ -4979,7 +4979,7 @@ mod tests {
         let mut config = test_config();
         config.max_spill_generations_per_table = 2;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("receipt", &[("id", ColType::Int4, true)]))
             .unwrap();
@@ -5475,7 +5475,7 @@ mod tests {
     #[test]
     fn retained_object_rows_keep_versions_schema_and_deletions_after_retirement() {
         let PointFixture {
-            mut storage,
+            storage,
             table,
             roots,
             arena,
@@ -5593,7 +5593,7 @@ mod tests {
             }
         }
         let PointFixture {
-            mut storage,
+            storage,
             table,
             roots,
             path,
@@ -5699,7 +5699,7 @@ mod tests {
         config.query_workspace_slots = 1;
         config.max_spill_generations_per_table = 1;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("query_roots", &[("id", ColType::Int4, true)]))
             .unwrap();
@@ -5745,7 +5745,7 @@ mod tests {
     fn retained_object_rows_preserve_scan_capacity_and_reuse_only_after_last_reader() {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("source_capacity", &[("id", ColType::Int4, true)]))
             .unwrap();
@@ -5821,7 +5821,7 @@ mod tests {
         let mut config = test_config();
         config.max_spill_generations_per_table = 2;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def(
                 "query_root_failure",
@@ -6124,7 +6124,7 @@ mod tests {
         let mut config = test_config();
         config.max_spill_generations_per_table = 1;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("retained_sst", &[("id", ColType::Int4, true)]))
             .unwrap();

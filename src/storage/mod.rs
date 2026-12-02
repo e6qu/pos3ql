@@ -6038,8 +6038,8 @@ impl Table {
         self.definition.read().identity
     }
 
-    fn identity_mut(&mut self) -> table_names::IdentityWrite<'_> {
-        self.definition.identity_mut()
+    fn identity_mut(&self) -> table_names::IdentityWrite<'_> {
+        self.definition.identity_write()
     }
 
     pub(crate) fn database(&self) -> DatabaseOid {
@@ -6050,8 +6050,8 @@ impl Table {
         self.identity().ownership
     }
 
-    fn ownership_mut(&mut self) -> &mut Ownership {
-        self.definition.ownership_mut()
+    fn with_ownership<R>(&self, change: impl FnOnce(&mut Ownership) -> R) -> R {
+        self.definition.with_ownership(change)
     }
 
     pub fn created_at(&self) -> u64 {
@@ -6072,10 +6072,10 @@ impl Table {
     }
 
     pub(crate) fn definition_mut(
-        &mut self,
+        &self,
         revision: TableDefinitionRevision,
     ) -> table_definitions::CommittedDefinitionWrite<'_> {
-        self.definition.committed_mut(revision)
+        self.definition.committed_write(revision)
     }
 
     fn pending_definition_transaction(&self) -> Option<u32> {
@@ -18647,7 +18647,7 @@ pub struct Storage {
     catalog_history: std::sync::Arc<CatalogHistory>,
     pub(crate) heap: RowHeap,
     tables: FixedVec<Table>,
-    file_alias_revision: u64,
+    file_alias_revision: core::sync::atomic::AtomicU64,
     /// Serializes table-name checks and empty-slot initialization, never row I/O.
     table_creation: Mutex<()>,
     table_definition_images: std::sync::Arc<definition_images::TableDefinitionImagePool>,
@@ -18699,7 +18699,7 @@ pub struct Storage {
     publications: Mutex<FixedVec<PublicationDef>>,
     replication_slots: Mutex<FixedVec<ReplicationSlotDef>>,
     /// Counts slot releases, which wake `DROP_REPLICATION_SLOT ... WAIT`.
-    replication_slot_releases: u64,
+    replication_slot_releases: core::sync::atomic::AtomicU64,
     subscription_catalog: Mutex<SubscriptionCatalog>,
     foreign: Mutex<foreign::ForeignCatalog>,
     foreign_sessions: ForeignSessionPool,
@@ -22311,7 +22311,7 @@ impl Storage {
                 || self.is_current_temporary_schema(self.table_def(table, txid).schema.as_str()))
     }
 
-    pub(crate) fn drop_connection_temporary_relations(&mut self, connection_id: i32) {
+    pub(crate) fn drop_connection_temporary_relations(&self, connection_id: i32) {
         crate::sql::set_execution_connection_id(connection_id);
         let Ok(schema) = self.temporary_schema() else {
             return;
@@ -22379,7 +22379,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn apply_temporary_on_commit(&mut self) -> Result<(), SqlError> {
+    pub(crate) fn apply_temporary_on_commit(&self) -> Result<(), SqlError> {
         let Ok(schema) = self.temporary_schema() else {
             return Ok(());
         };
@@ -22441,7 +22441,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn reset_unlogged_relations(&mut self) -> Result<(), SqlError> {
+    pub(crate) fn reset_unlogged_relations(&self) -> Result<(), SqlError> {
         for slot in 0..self.table_count() {
             if !self.tables[slot].live() || {
                 let definition = self.tables[slot].definition();
@@ -23764,7 +23764,7 @@ impl Storage {
     }
 
     fn rebind_stored_query_dependency_image(
-        &mut self,
+        &self,
         image: usize,
         txid: u32,
         template_source: Option<DatabaseOid>,
@@ -23809,15 +23809,12 @@ impl Storage {
         Ok(())
     }
 
-    pub fn rebind_all_stored_query_dependencies(
-        &mut self,
-        transaction: u32,
-    ) -> Result<(), SqlError> {
+    pub fn rebind_all_stored_query_dependencies(&self, transaction: u32) -> Result<(), SqlError> {
         self.rebind_all_stored_query_dependencies_to(transaction, None)
     }
 
     fn rebind_all_stored_query_dependencies_to(
-        &mut self,
+        &self,
         txid: u32,
         template_source: Option<DatabaseOid>,
     ) -> Result<(), SqlError> {
@@ -25171,7 +25168,7 @@ impl Storage {
             catalog_capture_cross_check: config.catalog_capture_cross_check,
             heap,
             tables,
-            file_alias_revision: 0,
+            file_alias_revision: core::sync::atomic::AtomicU64::new(0),
             table_creation: Mutex::new(()),
             table_definition_images,
             max_row_versions_per_row: config.max_row_versions_per_row,
@@ -25243,7 +25240,7 @@ impl Storage {
             }),
             publications: Mutex::new(publications),
             replication_slots: Mutex::new(replication_slots),
-            replication_slot_releases: 0,
+            replication_slot_releases: core::sync::atomic::AtomicU64::new(0),
             subscription_catalog: Mutex::new(SubscriptionCatalog {
                 definitions: subscriptions,
                 relations: subscription_relations,
@@ -26660,7 +26657,7 @@ impl Storage {
         self.database(slot).definition_for(txid)
     }
 
-    pub(crate) fn select_database(&mut self, database: DatabaseOid) -> Result<(), SqlError> {
+    pub(crate) fn select_database(&self, database: DatabaseOid) -> Result<(), SqlError> {
         if self.database_slot_by_oid(database, 0).is_none() {
             return Err(sql_err!(
                 sqlstate::INVALID_CATALOG_NAME,
@@ -26685,7 +26682,7 @@ impl Storage {
     }
 
     pub(crate) fn select_database_for_recovery(
-        &mut self,
+        &self,
         database: DatabaseOid,
     ) -> Result<(), SqlError> {
         if self.database_slot_by_oid(database, 0).is_none() {
@@ -26718,7 +26715,7 @@ impl Storage {
     }
 
     pub(crate) fn create_database(
-        &mut self,
+        &self,
         requested_oid: Option<DatabaseOid>,
         template: DatabaseOid,
         allocation: DatabaseCloneAllocation<'_>,
@@ -26869,7 +26866,7 @@ impl Storage {
     /// clone diverge without copying provider objects or aliasing mutable
     /// catalog state.
     fn clone_database_catalog(
-        &mut self,
+        &self,
         source: DatabaseOid,
         target: DatabaseOid,
         allocation: DatabaseCloneAllocation<'_>,
@@ -26877,7 +26874,8 @@ impl Storage {
     ) -> Result<(), SqlError> {
         // An installed root can gain an owner in a slot traversed already by
         // a paused garbage collection pass.
-        self.file_alias_revision = self.file_alias_revision.wrapping_add(1);
+        self.file_alias_revision
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         let prior_database = current_database();
         crate::sql::set_execution_database_oid(target);
         let result = (|| {
@@ -27166,7 +27164,7 @@ impl Storage {
                     None,
                 )?;
                 {
-                    let target_table = &mut self.tables[target_slot];
+                    let target_table = &self.tables[target_slot];
                     target_table.identity_mut().ownership = ownership;
                     target_table.statistics.set_image(statistics, None, false);
                     target_table
@@ -27207,35 +27205,37 @@ impl Storage {
                 }
             }
 
-            let sequence_catalog = self
-                .sequence_catalog
-                .get_mut()
-                .expect("sequence catalog lock poisoned");
-            for source_slot in 0..sequence_catalog.definitions.len() {
-                let source_definition = sequence_catalog.definitions[source_slot];
-                if source_definition.database != source
-                    || source_definition.ddl_state != CatalogDdlState::Present
-                    || source_definition.persistence == RelationPersistence::Temporary
-                {
-                    continue;
+            {
+                let mut sequence_catalog = self
+                    .sequence_catalog
+                    .lock()
+                    .expect("sequence catalog lock poisoned");
+                for source_slot in 0..sequence_catalog.definitions.len() {
+                    let source_definition = sequence_catalog.definitions[source_slot];
+                    if source_definition.database != source
+                        || source_definition.ddl_state != CatalogDdlState::Present
+                        || source_definition.persistence == RelationPersistence::Temporary
+                    {
+                        continue;
+                    }
+                    let mut definition = source_definition;
+                    let target_slot = allocation.select(
+                        DatabaseCloneKind::Sequence,
+                        definition.created_at,
+                        sequence_catalog.definitions.iter().enumerate().filter_map(
+                            |(slot, candidate)| {
+                                (candidate.ddl_state == CatalogDdlState::Absent).then_some(slot)
+                            },
+                        ),
+                    )?;
+                    definition.database = target;
+                    definition.ownership = definition.ownership.committed();
+                    definition.pending_definition = None;
+                    definition.ddl_state = CatalogDdlState::PendingCreate { txid };
+                    sequence_catalog.definitions[target_slot] = definition;
+                    sequence_catalog.values[target_slot] = sequence_catalog.values[source_slot];
+                    sequence_catalog.values[target_slot].pending.dirty = false;
                 }
-                let mut definition = source_definition;
-                let target_slot = allocation.select(
-                    DatabaseCloneKind::Sequence,
-                    definition.created_at,
-                    sequence_catalog.definitions.iter().enumerate().filter_map(
-                        |(slot, candidate)| {
-                            (candidate.ddl_state == CatalogDdlState::Absent).then_some(slot)
-                        },
-                    ),
-                )?;
-                definition.database = target;
-                definition.ownership = definition.ownership.committed();
-                definition.pending_definition = None;
-                definition.ddl_state = CatalogDdlState::PendingCreate { txid };
-                sequence_catalog.definitions[target_slot] = definition;
-                sequence_catalog.values[target_slot] = sequence_catalog.values[source_slot];
-                sequence_catalog.values[target_slot].pending.dirty = false;
             }
 
             {
@@ -28379,7 +28379,7 @@ impl Storage {
         }))
     }
 
-    fn clear_database_catalog(&mut self, database: DatabaseOid) {
+    fn clear_database_catalog(&self, database: DatabaseOid) {
         {
             let mut statistics = self.cumulative_statistics();
             for entry in statistics.indexes.iter_mut() {
@@ -28862,7 +28862,7 @@ impl Storage {
         catalog.definitions[slot].ddl_state = catalog.definitions[slot].ddl_state.drop_by(txid);
     }
 
-    pub(crate) fn commit_database_create(&mut self, slot: usize) {
+    pub(crate) fn commit_database_create(&self, slot: usize) {
         let image = self.database(slot);
         let database = image.oid;
         let txid = image
@@ -28883,7 +28883,7 @@ impl Storage {
                 schema.ddl_state = schema.ddl_state.commit_create();
             }
         }
-        for table in self.tables.iter_mut() {
+        for table in self.tables.iter() {
             if table.database() == database
                 && table.existence() == (CatalogDdlState::PendingCreate { txid })
             {
@@ -29198,7 +29198,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn commit_database_drop(&mut self, slot: usize) {
+    pub(crate) fn commit_database_drop(&self, slot: usize) {
         let image = self.database(slot);
         let oid = image.oid;
         let name = image.definition.name;
@@ -29222,20 +29222,20 @@ impl Storage {
         self.retire_database(slot, false);
     }
 
-    pub(crate) fn rollback_database_create(&mut self, slot: usize) {
+    pub(crate) fn rollback_database_create(&self, slot: usize) {
         self.clear_database_catalog(self.database(slot).oid);
         self.retire_database(slot, true);
     }
 
     pub(crate) fn rollback_database_alter(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingDatabaseDefinition>,
     ) {
         self.database_catalog().definitions[slot].pending = prior;
     }
 
-    pub(crate) fn rollback_database_drop(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn rollback_database_drop(&self, slot: usize, txid: u32) {
         let mut catalog = self.database_catalog();
         catalog.definitions[slot].ddl_state =
             catalog.definitions[slot].ddl_state.rollback_drop(txid);
@@ -29415,10 +29415,16 @@ impl Storage {
         }
     }
 
-    fn ownership_mut(&mut self, object: AccessObject) -> &mut Ownership {
+    /// Changes the ownership of a table, the one class whose ownership is
+    /// kept in its definition rather than a catalog of its own.
+    fn with_ownership<R>(
+        &self,
+        object: AccessObject,
+        change: impl FnOnce(&mut Ownership) -> R,
+    ) -> R {
         let slot = object.slot as usize;
         match object.class {
-            AccessClass::Table => self.tables[slot].ownership_mut(),
+            AccessClass::Table => self.tables[slot].with_ownership(change),
             AccessClass::View => {
                 unreachable!("view ownership is synchronized separately")
             }
@@ -29575,7 +29581,7 @@ impl Storage {
     }
 
     pub(crate) fn create_large_object(
-        &mut self,
+        &self,
         creation: CatalogCreation,
         requested: Option<LargeObjectOid>,
         txid: u32,
@@ -29702,7 +29708,7 @@ impl Storage {
         catalog.definitions[slot].ddl_state = catalog.definitions[slot].ddl_state.rollback_create();
     }
 
-    pub(crate) fn commit_large_object_drop(&mut self, slot: usize) {
+    pub(crate) fn commit_large_object_drop(&self, slot: usize) {
         let oid = self.large_object(slot).oid;
         self.drop_object_comments(
             CommentClass::LargeObject,
@@ -29770,10 +29776,11 @@ impl Storage {
 
     pub(crate) fn file_alias_revision(&self) -> u64 {
         self.file_alias_revision
+            .load(core::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn restore_large_object(
-        &mut self,
+        &self,
         oid: LargeObjectOid,
         created_at: u64,
         allocated: bool,
@@ -30823,7 +30830,7 @@ impl Storage {
     }
 
     pub(crate) fn set_object_owner(
-        &mut self,
+        &self,
         object: AccessObject,
         owner: usize,
         txid: u32,
@@ -31054,21 +31061,22 @@ impl Storage {
             }
             return prior;
         }
-        let ownership = self.ownership_mut(object);
-        let prior = ownership.pending;
-        if txid == 0 {
-            ownership.owner = owner as u16;
-            ownership.pending = None;
-        } else {
-            ownership.pending = Some(PendingOwnership {
-                txid,
-                owner: owner as u16,
-            });
-        }
-        prior
+        self.with_ownership(object, |ownership| {
+            let prior = ownership.pending;
+            if txid == 0 {
+                ownership.owner = owner as u16;
+                ownership.pending = None;
+            } else {
+                ownership.pending = Some(PendingOwnership {
+                    txid,
+                    owner: owner as u16,
+                });
+            }
+            prior
+        })
     }
 
-    pub(crate) fn commit_object_owner(&mut self, object: AccessObject, txid: u32) {
+    pub(crate) fn commit_object_owner(&self, object: AccessObject, txid: u32) {
         if object.class == AccessClass::BuiltinRoutine {
             self.builtin_routine_ownership_mut(usize::from(object.slot), |ownership| {
                 if let Some(pending) = ownership.pending
@@ -31273,17 +31281,18 @@ impl Storage {
             }
             return;
         }
-        let ownership = self.ownership_mut(object);
-        if let Some(pending) = ownership.pending
-            && pending.txid == txid
-        {
-            ownership.owner = pending.owner;
-            ownership.pending = None;
-        }
+        self.with_ownership(object, |ownership| {
+            if let Some(pending) = ownership.pending
+                && pending.txid == txid
+            {
+                ownership.owner = pending.owner;
+                ownership.pending = None;
+            }
+        });
     }
 
     pub(crate) fn restore_object_owner(
-        &mut self,
+        &self,
         object: AccessObject,
         prior: Option<PendingOwnership>,
     ) {
@@ -31417,7 +31426,7 @@ impl Storage {
             }
             return;
         }
-        self.ownership_mut(object).pending = prior;
+        self.with_ownership(object, |ownership| ownership.pending = prior);
     }
 
     fn acl_visible(entry: &AclEntry, txid: u32) -> (bool, u16, u16, PrivilegeSet, PrivilegeSet) {
@@ -35088,7 +35097,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_table(
-        &mut self,
+        &self,
         position: CatalogPosition,
         mut definition: TableDefBuilder,
         creation: TableCreation,
@@ -35277,7 +35286,7 @@ impl Storage {
     /// Rename one namespace and every durable identity that names it. Catalog
     /// slots remain stable; no old-name alias survives the transition.
     pub(crate) fn rename_schema(
-        &mut self,
+        &self,
         slot: usize,
         name: SqlName,
         arena: &crate::mem::arena::Arena,
@@ -39341,7 +39350,7 @@ impl Storage {
         reason = "the analyzed relation is explicit"
     )]
     pub(crate) fn analyze_table<'w>(
-        &mut self,
+        &self,
         table_slot: usize,
         txid: u32,
         selected_columns: &[usize],
@@ -40348,7 +40357,7 @@ impl Storage {
 
     #[cfg(test)]
     pub(crate) fn collapse_spill(
-        &mut self,
+        &self,
         slot: usize,
         handle: crate::store::SstHandle,
     ) -> Result<(), SqlError> {
@@ -40493,13 +40502,13 @@ impl Storage {
     }
 
     /// Installs a validated cold-start list without allocating or partial publication.
-    pub(crate) fn set_spill_list(&mut self, slot: usize, handles: &[crate::store::SstHandle]) {
+    pub(crate) fn set_spill_list(&self, slot: usize, handles: &[crate::store::SstHandle]) {
         self.set_spill_list_from_iter(slot, handles.len(), handles.iter().copied())
             .expect("validated spill list fits configured capacity");
     }
 
     pub(crate) fn set_spill_list_from_iter(
-        &mut self,
+        &self,
         slot: usize,
         len: usize,
         handles: impl Iterator<Item = crate::store::SstHandle>,
@@ -43040,12 +43049,12 @@ impl Storage {
     /// Invalidates every durable value generation after a committed row-set
     /// replacement that bypasses [`Self::commit_row`] (replay, rewrite,
     /// truncation, or explicit REINDEX maintenance).
-    pub(crate) fn mark_value_bindings_dirty(&mut self, table_index: usize) {
+    pub(crate) fn mark_value_bindings_dirty(&self, table_index: usize) {
         let dirty_lsn = self.lsn().saturating_add(1);
         self.mark_value_bindings_rebuild_at(table_index, dirty_lsn);
     }
 
-    pub(crate) fn mark_value_bindings_changed_at(&mut self, table_index: usize, dirty_lsn: u64) {
+    pub(crate) fn mark_value_bindings_changed_at(&self, table_index: usize, dirty_lsn: u64) {
         let mut publication = self.tables[table_index].publication();
         for state in publication.enforcer_state.as_mut_slice() {
             state.durable_dirty = true;
@@ -43053,7 +43062,7 @@ impl Storage {
         }
     }
 
-    fn mark_value_bindings_rebuild_at(&mut self, table_index: usize, dirty_lsn: u64) {
+    fn mark_value_bindings_rebuild_at(&self, table_index: usize, dirty_lsn: u64) {
         self.mark_value_bindings_changed_at(table_index, dirty_lsn);
         let mut publication = self.tables[table_index].publication();
         for state in publication.enforcer_state.as_mut_slice() {
@@ -43123,7 +43132,7 @@ impl Storage {
     }
 
     pub(crate) fn install_value_binding(
-        &mut self,
+        &self,
         table_index: usize,
         columns: &[u16],
         index_created_at: Option<u64>,
@@ -43583,7 +43592,7 @@ impl Storage {
     /// Recovered prepared DDL admits roots from its retained index lifetime,
     /// including a pending drop whose entry is hidden from ordinary queries.
     pub(crate) fn prepare_index_definition_enforcers(
-        &mut self,
+        &self,
         slot: usize,
         transaction: u32,
         operation: IndexBindingOperation,
@@ -43722,7 +43731,7 @@ impl Storage {
     /// rows. Called once at startup after journal replay (whose row installs
     /// bypass the per-row commit maintenance), so the indexes reflect the
     /// recovered committed state before any query runs.
-    pub fn rebuild_recovered_enforcers(&mut self) -> Result<(), SqlError> {
+    pub fn rebuild_recovered_enforcers(&self) -> Result<(), SqlError> {
         let prior_database = current_database();
         let result = (|| {
             for i in 0..self.tables.len() {
@@ -43755,13 +43764,13 @@ impl Storage {
     /// — call it whenever the definition, the index set, or the committed rows
     /// change outside the per-row [`Self::commit_row`] maintenance (ALTER, a
     /// committed CREATE, CREATE/DROP INDEX, cold-start replay).
-    pub fn refresh_enforcers(&mut self, table_index: usize) -> Result<(), SqlError> {
+    pub fn refresh_enforcers(&self, table_index: usize) -> Result<(), SqlError> {
         self.rebuild_value_caches(table_index, ValueCacheRebuild::Committed)
     }
 
     /// Admits the pending index's cache before its WAL becomes durable.
     pub(crate) fn prepare_index_enforcers(
-        &mut self,
+        &self,
         table_index: usize,
         txid: u32,
         change: BindingChange,
@@ -44767,7 +44776,7 @@ impl Storage {
             .publish_table(self, table_publication::DefinitionSource::Pending(change))
     }
 
-    pub fn finish_table_def_commit(&mut self, index: usize, rewrote_rows: bool) {
+    pub fn finish_table_def_commit(&self, index: usize, rewrote_rows: bool) {
         if rewrote_rows {
             self.set_spill_list(index, &[]);
             let mut publication = self.tables[index].publication();
@@ -44799,7 +44808,7 @@ impl Storage {
     }
 
     /// Journal replay installs a committed table under exclusive storage access.
-    pub fn create_table(&mut self, mut def: TableDefBuilder) -> Result<usize, SqlError> {
+    pub fn create_table(&self, mut def: TableDefBuilder) -> Result<usize, SqlError> {
         if def.n_columns > MAX_RELATION_COLUMNS {
             return Err(sql_err!(
                 sqlstate::TOO_MANY_COLUMNS,
@@ -45472,7 +45481,7 @@ impl Storage {
             .owner_to(txid)
     }
 
-    pub(crate) fn restore_publication_owner(&mut self, slot: usize, owner: u16) {
+    pub(crate) fn restore_publication_owner(&self, slot: usize, owner: u16) {
         self.publications
             .lock()
             .expect("publication catalog lock poisoned")[slot]
@@ -45483,7 +45492,7 @@ impl Storage {
     }
 
     pub(crate) fn set_publication_owner(
-        &mut self,
+        &self,
         slot: usize,
         owner: usize,
         txid: u32,
@@ -45509,7 +45518,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_publication_owner_pending(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingOwnership>,
     ) {
@@ -45521,7 +45530,7 @@ impl Storage {
     }
 
     pub(crate) fn rename_publication(
-        &mut self,
+        &self,
         slot: usize,
         name: SqlName,
         txid: u32,
@@ -45581,7 +45590,7 @@ impl Storage {
         Ok(prior)
     }
 
-    pub(crate) fn commit_publication_rename(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_publication_rename(&self, slot: usize, txid: u32) {
         let mut publications = self
             .publications
             .lock()
@@ -45596,7 +45605,7 @@ impl Storage {
     }
 
     pub(crate) fn rollback_publication_rename(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingPublicationName>,
     ) {
@@ -45701,7 +45710,7 @@ impl Storage {
     }
 
     pub(crate) fn create_replication_slot(
-        &mut self,
+        &self,
         name: ReplicationSlotName,
         restart_lsn: u64,
         behavior: ReplicationSlotBehavior,
@@ -45721,7 +45730,7 @@ impl Storage {
     }
 
     pub(crate) fn alter_replication_slot(
-        &mut self,
+        &self,
         name: ReplicationSlotName,
         behavior: ReplicationSlotBehavior,
     ) -> Result<(), SqlError> {
@@ -45774,7 +45783,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_replication_slot(
-        &mut self,
+        &self,
         name: ReplicationSlotName,
         restart_lsn: u64,
         confirmed_flush_lsn: u64,
@@ -45790,7 +45799,7 @@ impl Storage {
             .map(|_| ())
     }
 
-    pub(crate) fn drop_replication_slot(&mut self, name: &str) -> Result<(), SqlError> {
+    pub(crate) fn drop_replication_slot(&self, name: &str) -> Result<(), SqlError> {
         let mut replication_slots = self
             .replication_slots
             .lock()
@@ -45847,7 +45856,7 @@ impl Storage {
         })
     }
 
-    pub(crate) fn apply_replication_slot_advance(&mut self, advance: ReplicationSlotAdvance) {
+    pub(crate) fn apply_replication_slot_advance(&self, advance: ReplicationSlotAdvance) {
         let mut replication_slots = self
             .replication_slots
             .lock()
@@ -45863,7 +45872,7 @@ impl Storage {
     }
 
     pub(crate) fn activate_replication_slot(
-        &mut self,
+        &self,
         name: &str,
         backend_pid: i32,
     ) -> Result<u64, SqlError> {
@@ -45892,7 +45901,7 @@ impl Storage {
     }
 
     pub(crate) fn record_replication_slot_transaction(
-        &mut self,
+        &self,
         name: &str,
         sent_lsn: u64,
         bytes: usize,
@@ -45914,7 +45923,7 @@ impl Storage {
     }
 
     pub(crate) fn reset_replication_slot_statistics(
-        &mut self,
+        &self,
         name: Option<&str>,
         reset_at: i64,
     ) -> Result<(), SqlError> {
@@ -45945,7 +45954,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn deactivate_replication_slot(&mut self, name: &str) {
+    pub(crate) fn deactivate_replication_slot(&self, name: &str) {
         let mut replication_slots = self
             .replication_slots
             .lock()
@@ -45954,12 +45963,14 @@ impl Storage {
             slot.database == current_database() && slot.live && slot.name.as_str() == name
         }) {
             slot.active_pid = None;
-            self.replication_slot_releases += 1;
+            self.replication_slot_releases
+                .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
         }
     }
 
     pub(crate) fn replication_slot_releases(&self) -> u64 {
         self.replication_slot_releases
+            .load(core::sync::atomic::Ordering::Acquire)
     }
 
     pub(crate) fn subscriptions_with_slots_visible_to(
@@ -45978,7 +45989,7 @@ impl Storage {
     }
 
     pub(crate) fn reset_subscription_statistics(
-        &mut self,
+        &self,
         slot: Option<usize>,
         txid: u32,
         reset_at: i64,
@@ -46012,7 +46023,7 @@ impl Storage {
     }
 
     pub(crate) fn create_subscription(
-        &mut self,
+        &self,
         spec: SubscriptionSpec<'_>,
         txid: u32,
     ) -> Result<usize, SqlError> {
@@ -46140,7 +46151,7 @@ impl Storage {
     }
 
     pub(crate) fn drop_subscription(
-        &mut self,
+        &self,
         name: &str,
         txid: u32,
     ) -> Result<Option<usize>, SqlError> {
@@ -46198,7 +46209,7 @@ impl Storage {
         ))
     }
 
-    pub(crate) fn commit_subscription_create(&mut self, slot: usize) {
+    pub(crate) fn commit_subscription_create(&self, slot: usize) {
         let mut catalog = self
             .subscription_catalog
             .lock()
@@ -46207,7 +46218,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_subscription_stream_identity(
-        &mut self,
+        &self,
         slot: usize,
         created_at: u64,
         definition_generation: u64,
@@ -46251,7 +46262,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_subscription_owner(
-        &mut self,
+        &self,
         slot: usize,
         owner: u16,
         reference_transaction: u32,
@@ -46269,7 +46280,7 @@ impl Storage {
     }
 
     pub(crate) fn set_subscription_owner(
-        &mut self,
+        &self,
         slot: usize,
         owner: usize,
         txid: u32,
@@ -46294,7 +46305,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_subscription_owner_pending(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingOwnership>,
     ) {
@@ -46306,7 +46317,7 @@ impl Storage {
             .pending = prior;
     }
 
-    pub(crate) fn commit_subscription_owner(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_subscription_owner(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .subscription_catalog
             .lock()
@@ -46321,7 +46332,7 @@ impl Storage {
     }
 
     pub(crate) fn rename_subscription(
-        &mut self,
+        &self,
         slot: usize,
         name: SqlName,
         txid: u32,
@@ -46378,7 +46389,7 @@ impl Storage {
         Ok(prior)
     }
 
-    pub(crate) fn commit_subscription_rename(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_subscription_rename(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .subscription_catalog
             .lock()
@@ -46409,7 +46420,7 @@ impl Storage {
     }
 
     pub(crate) fn rollback_subscription_rename(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingSubscriptionName>,
     ) {
@@ -46420,7 +46431,7 @@ impl Storage {
             .pending_name = prior;
     }
 
-    pub(crate) fn commit_subscription_drop(&mut self, slot: usize) {
+    pub(crate) fn commit_subscription_drop(&self, slot: usize) {
         let mut catalog = self
             .subscription_catalog
             .lock()
@@ -46765,7 +46776,7 @@ impl Storage {
     /// Records the publisher tables CREATE SUBSCRIPTION found as the new
     /// subscription's relations in `state`, pending until `txid` commits.
     pub(crate) fn add_created_subscription_relations(
-        &mut self,
+        &self,
         slot: usize,
         tables: &[usize],
         state: SubscriptionRelationState,
@@ -46850,7 +46861,7 @@ impl Storage {
         };
     }
 
-    pub(crate) fn rollback_subscription_create(&mut self, slot: usize) {
+    pub(crate) fn rollback_subscription_create(&self, slot: usize) {
         let mut catalog = self
             .subscription_catalog
             .lock()
@@ -46862,7 +46873,7 @@ impl Storage {
         catalog.definitions[slot] = SubscriptionDef::EMPTY;
     }
 
-    pub(crate) fn rollback_subscription_drop(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn rollback_subscription_drop(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .subscription_catalog
             .lock()
@@ -46875,7 +46886,7 @@ impl Storage {
     /// operation owns this subscription.  `None` is a real no-op, not an
     /// alternative execution path: the requested visible state already holds.
     pub(crate) fn set_subscription_enabled(
-        &mut self,
+        &self,
         slot: usize,
         enabled: bool,
         txid: u32,
@@ -46930,7 +46941,7 @@ impl Storage {
         })
     }
 
-    pub(crate) fn commit_subscription_enabled(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_subscription_enabled(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .subscription_catalog
             .lock()
@@ -46948,7 +46959,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_subscription_enabled(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingSubscriptionEnabled>,
     ) {
@@ -46960,7 +46971,7 @@ impl Storage {
     }
 
     pub(crate) fn set_subscription_bootstrap(
-        &mut self,
+        &self,
         slot: usize,
         bootstrap: SubscriptionBootstrap,
         txid: u32,
@@ -46983,7 +46994,7 @@ impl Storage {
         Ok(SubscriptionBootstrapChange::Changed { prior })
     }
 
-    pub(crate) fn commit_subscription_bootstrap(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_subscription_bootstrap(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .subscription_catalog
             .lock()
@@ -46999,7 +47010,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_subscription_bootstrap(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingSubscriptionBootstrap>,
     ) {
@@ -47011,7 +47022,7 @@ impl Storage {
     }
 
     pub(crate) fn set_subscription_definition(
-        &mut self,
+        &self,
         slot: usize,
         definition: SubscriptionDefinition,
         txid: u32,
@@ -47067,7 +47078,7 @@ impl Storage {
             .definition_to(txid)
     }
 
-    pub(crate) fn commit_subscription_definition(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_subscription_definition(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .subscription_catalog
             .lock()
@@ -47147,7 +47158,7 @@ impl Storage {
     }
 
     pub(crate) fn fail_subscription(
-        &mut self,
+        &self,
         stream: SubscriptionStream,
         failure: SubscriptionFailure,
     ) -> Result<(), SqlError> {
@@ -47170,7 +47181,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_subscription_definition(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingSubscriptionDefinition>,
     ) {
@@ -47239,11 +47250,7 @@ impl Storage {
         }))
     }
 
-    pub(crate) fn apply_subscription_advance(
-        &mut self,
-        advance: SubscriptionAdvance,
-        origin_lsn: u64,
-    ) {
+    pub(crate) fn apply_subscription_advance(&self, advance: SubscriptionAdvance, origin_lsn: u64) {
         let mut catalog = self
             .subscription_catalog
             .lock()
@@ -47278,7 +47285,7 @@ impl Storage {
     }
 
     pub(crate) fn begin_subscription_relation_refresh(
-        &mut self,
+        &self,
         stream: SubscriptionStream,
         txid: u32,
     ) -> Result<(), SqlError> {
@@ -47320,7 +47327,7 @@ impl Storage {
     }
 
     pub(crate) fn stage_subscription_relation(
-        &mut self,
+        &self,
         stream: SubscriptionStream,
         schema: &str,
         table: &str,
@@ -47403,7 +47410,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_subscription_relation(
-        &mut self,
+        &self,
         stream: SubscriptionStream,
         schema: &str,
         table: &str,
@@ -47458,7 +47465,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn commit_subscription_relation_refresh(&mut self, txid: u32) {
+    pub(crate) fn commit_subscription_relation_refresh(&self, txid: u32) {
         let mut catalog = self
             .subscription_catalog
             .lock()
@@ -47481,7 +47488,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn rollback_subscription_relation_refresh(&mut self, txid: u32) {
+    pub(crate) fn rollback_subscription_relation_refresh(&self, txid: u32) {
         let mut catalog = self
             .subscription_catalog
             .lock()
@@ -47546,7 +47553,7 @@ impl Storage {
     }
 
     pub fn create_publication(
-        &mut self,
+        &self,
         spec: PublicationSpec<'_>,
         txid: u32,
     ) -> Result<usize, SqlError> {
@@ -47665,7 +47672,7 @@ impl Storage {
         Ok(slot)
     }
 
-    pub fn drop_publication(&mut self, name: &str, txid: u32) -> Result<Option<usize>, SqlError> {
+    pub fn drop_publication(&self, name: &str, txid: u32) -> Result<Option<usize>, SqlError> {
         let mut publications = self
             .publications
             .lock()
@@ -47687,14 +47694,14 @@ impl Storage {
         Ok(Some(slot))
     }
 
-    pub fn commit_publication_create(&mut self, slot: usize) {
+    pub fn commit_publication_create(&self, slot: usize) {
         let mut publications = self
             .publications
             .lock()
             .expect("publication catalog lock poisoned");
         publications[slot].ddl_state = publications[slot].ddl_state.commit_create();
     }
-    pub(crate) fn commit_publication_owner(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_publication_owner(&self, slot: usize, txid: u32) {
         let mut publications = self
             .publications
             .lock()
@@ -47707,7 +47714,7 @@ impl Storage {
             ownership.pending = None;
         }
     }
-    pub fn commit_publication_drop(&mut self, slot: usize) {
+    pub fn commit_publication_drop(&self, slot: usize) {
         let mut publications = self
             .publications
             .lock()
@@ -47721,7 +47728,7 @@ impl Storage {
     }
 
     pub(crate) fn alter_publication(
-        &mut self,
+        &self,
         name: &str,
         definition: PublicationDefinition,
         txid: u32,
@@ -47765,7 +47772,7 @@ impl Storage {
         Ok((slot, PublicationAlteration::Committed(prior)))
     }
 
-    pub(crate) fn commit_publication_alter(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_publication_alter(&self, slot: usize, txid: u32) {
         let mut publications = self
             .publications
             .lock()
@@ -47780,7 +47787,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn rollback_publication_alter(&mut self, slot: usize, prior: PublicationAlteration) {
+    pub(crate) fn rollback_publication_alter(&self, slot: usize, prior: PublicationAlteration) {
         let mut publications = self
             .publications
             .lock()
@@ -47791,7 +47798,7 @@ impl Storage {
             PublicationAlteration::Created(prior) => publication.set_definition(prior),
         }
     }
-    pub fn rollback_publication_create(&mut self, slot: usize) {
+    pub fn rollback_publication_create(&self, slot: usize) {
         let mut publications = self
             .publications
             .lock()
@@ -47800,7 +47807,7 @@ impl Storage {
             publications[slot] = PublicationDef::EMPTY;
         }
     }
-    pub fn rollback_publication_drop(&mut self, slot: usize, txid: u32) {
+    pub fn rollback_publication_drop(&self, slot: usize, txid: u32) {
         let mut publications = self
             .publications
             .lock()
@@ -48671,7 +48678,7 @@ impl Storage {
     /// Manifest loading is the sole phase allowed to defer a named base-type
     /// slot until every catalog record has been parsed.
     pub(crate) fn create_domain_from_manifest(
-        &mut self,
+        &self,
         schema: SqlName,
         name: SqlName,
         spec: DomainSpec,
@@ -48690,7 +48697,7 @@ impl Storage {
     }
 
     pub(crate) fn create_domain_from_journal(
-        &mut self,
+        &self,
         schema: SqlName,
         name: SqlName,
         spec: DomainSpec,
@@ -48826,11 +48833,11 @@ impl Storage {
 
     /// Finishes manifest-time user-type binding once every catalog definition
     /// has been installed. Startup never exposes the interim unresolved slot.
-    pub(crate) fn rebind_domain_base_types(&mut self) -> Result<(), SqlError> {
+    pub(crate) fn rebind_domain_base_types(&self) -> Result<(), SqlError> {
         self.rebind_domain_base_types_to(0)
     }
 
-    fn rebind_domain_base_types_to(&mut self, txid: u32) -> Result<(), SqlError> {
+    fn rebind_domain_base_types_to(&self, txid: u32) -> Result<(), SqlError> {
         let current_database = current_database();
         let mut catalog = self
             .type_catalog
@@ -48953,11 +48960,11 @@ impl Storage {
 
     /// Completes checkpoint-time binding for every table and composite field.
     /// No recovered declaration is exposed with an unresolved user-type slot.
-    pub(crate) fn rebind_user_type_declarations(&mut self) -> Result<(), SqlError> {
+    pub(crate) fn rebind_user_type_declarations(&self) -> Result<(), SqlError> {
         self.rebind_user_type_declarations_to(0)
     }
 
-    fn rebind_user_type_declarations_to(&mut self, txid: u32) -> Result<(), SqlError> {
+    fn rebind_user_type_declarations_to(&self, txid: u32) -> Result<(), SqlError> {
         let revision = self.reserve_table_definition_revision()?;
         for table in 0..self.tables.len() {
             if self.tables[table].database() != current_database()
@@ -49017,11 +49024,11 @@ impl Storage {
     /// Rebind routine declaration representations from their durable type
     /// names after a manifest rebuild.  Routine slots are deliberately never
     /// used as identities: a dropped type may free its slot before recovery.
-    pub(crate) fn rebind_routine_types(&mut self) -> Result<(), SqlError> {
+    pub(crate) fn rebind_routine_types(&self) -> Result<(), SqlError> {
         self.rebind_routine_types_to(0)
     }
 
-    fn rebind_routine_types_to(&mut self, txid: u32) -> Result<(), SqlError> {
+    fn rebind_routine_types_to(&self, txid: u32) -> Result<(), SqlError> {
         for slot in 0..self.routine_count() {
             let mut routine = self.routine(slot);
             if routine.database != current_database() || !routine.visible_to(txid) {
@@ -49450,7 +49457,7 @@ impl Storage {
     }
 
     pub(crate) fn finish_enum_replay(
-        &mut self,
+        &self,
         schema: SqlName,
         name: SqlName,
         count: usize,
@@ -49973,7 +49980,7 @@ impl Storage {
     }
 
     pub(crate) fn replay_enum_identity(
-        &mut self,
+        &self,
         slot: usize,
         schema: SqlName,
         name: SqlName,
@@ -50380,7 +50387,7 @@ impl Storage {
     }
 
     pub(crate) fn create_composite_from_manifest(
-        &mut self,
+        &self,
         schema: SqlName,
         name: SqlName,
         spec: CompositeSpec,
@@ -50485,7 +50492,7 @@ impl Storage {
     /// slot explicitly, so restart cannot rebind existing rows to whichever
     /// free slot happens to be allocated first.
     pub(crate) fn create_composite_at(
-        &mut self,
+        &self,
         slot: usize,
         schema: SqlName,
         name: SqlName,
@@ -50691,7 +50698,7 @@ impl Storage {
 
     /// Overlays a pending DROP on a slot: the owner's own pending-create
     /// simply evaporates (never committed, nothing to keep).
-    fn pending_drop_view(&mut self, slot: usize, txid: u32) {
+    fn pending_drop_view(&self, slot: usize, txid: u32) {
         let mut catalog = self.view_rule_catalog();
         catalog.views[slot].ddl_state = catalog.views[slot].ddl_state.drop_by(txid);
         for rule in catalog.rules.iter_mut().filter(|rule| {
@@ -50705,7 +50712,7 @@ impl Storage {
     }
 
     /// Promotes an uncommitted DROP VIEW into the committed catalog.
-    fn retire_view_source(&mut self, source: catalog_sources::CatalogObjectIdentity) {
+    fn retire_view_source(&self, source: catalog_sources::CatalogObjectIdentity) {
         let Some(slot) = source.view_slot() else {
             return;
         };
@@ -52583,7 +52590,7 @@ impl Storage {
         Ok(prior)
     }
 
-    pub(crate) fn drop_policy(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn drop_policy(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .policy_catalog
             .lock()
@@ -52591,7 +52598,7 @@ impl Storage {
         catalog.definitions[slot].ddl_state = catalog.definitions[slot].ddl_state.drop_by(txid);
     }
 
-    pub(crate) fn commit_policy_create(&mut self, slot: usize) {
+    pub(crate) fn commit_policy_create(&self, slot: usize) {
         let mut catalog = self
             .policy_catalog
             .lock()
@@ -52599,7 +52606,7 @@ impl Storage {
         catalog.definitions[slot].ddl_state = catalog.definitions[slot].ddl_state.commit_create();
     }
 
-    pub(crate) fn rollback_policy_create(&mut self, slot: usize) {
+    pub(crate) fn rollback_policy_create(&self, slot: usize) {
         let mut catalog = self
             .policy_catalog
             .lock()
@@ -52609,7 +52616,7 @@ impl Storage {
         self.clear_committed_dependencies(StoredQueryDependencyOwner::Policy(slot as u16));
     }
 
-    pub(crate) fn commit_policy_alter(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_policy_alter(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .policy_catalog
             .lock()
@@ -52633,7 +52640,7 @@ impl Storage {
     }
 
     pub(crate) fn rollback_policy_alter(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingPolicyDefinition>,
     ) {
@@ -52650,7 +52657,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn commit_policy_drop(&mut self, slot: usize) {
+    pub(crate) fn commit_policy_drop(&self, slot: usize) {
         let (oid, pending) = {
             let mut catalog = self
                 .policy_catalog
@@ -52670,7 +52677,7 @@ impl Storage {
         self.drop_comments_by_subid(CommentClass::Policy, oid);
     }
 
-    pub(crate) fn rollback_policy_drop(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn rollback_policy_drop(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .policy_catalog
             .lock()
@@ -52706,7 +52713,7 @@ impl Storage {
     }
 
     pub(crate) fn replay_set_policy<'a>(
-        &mut self,
+        &self,
         identity: CatalogPosition,
         spec: RecoveredPolicySpec,
         roles: impl ExactSizeIterator<Item = &'a str>,
@@ -52998,11 +53005,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn create_trigger(
-        &mut self,
-        spec: TriggerSpec,
-        txid: u32,
-    ) -> Result<usize, SqlError> {
+    pub(crate) fn create_trigger(&self, spec: TriggerSpec, txid: u32) -> Result<usize, SqlError> {
         if !spec.is_valid() {
             return Err(sql_err!(
                 sqlstate::INTERNAL_ERROR,
@@ -53083,7 +53086,7 @@ impl Storage {
         Ok(slot)
     }
 
-    pub(crate) fn drop_trigger(&mut self, slot: usize, txid: u32) -> Result<(), SqlError> {
+    pub(crate) fn drop_trigger(&self, slot: usize, txid: u32) -> Result<(), SqlError> {
         let mut catalog = self
             .trigger_catalog
             .lock()
@@ -53103,7 +53106,7 @@ impl Storage {
     }
 
     pub(crate) fn alter_trigger(
-        &mut self,
+        &self,
         slot: usize,
         name: SqlName,
         enabled: TriggerEnabled,
@@ -53187,7 +53190,7 @@ impl Storage {
     /// Stages a rewritten `WHEN` condition (a renamed column or schema it
     /// names), keeping every other part of the trigger.
     pub(crate) fn alter_trigger_when(
-        &mut self,
+        &self,
         slot: usize,
         when: Option<StackStr<TRIGGER_WHEN_MAX>>,
         txid: u32,
@@ -53218,7 +53221,7 @@ impl Storage {
     }
 
     pub(crate) fn replace_trigger(
-        &mut self,
+        &self,
         slot: usize,
         spec: TriggerSpec,
         txid: u32,
@@ -53271,7 +53274,7 @@ impl Storage {
         Ok(TriggerAlter::Changed { prior })
     }
 
-    pub(crate) fn commit_trigger_alter(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_trigger_alter(&self, slot: usize, txid: u32) {
         let changed = {
             let mut catalog = self
                 .trigger_catalog
@@ -53309,7 +53312,7 @@ impl Storage {
     }
 
     pub(crate) fn rollback_trigger_alter(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingTriggerDefinition>,
     ) {
@@ -53349,7 +53352,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn commit_trigger_create(&mut self, slot: usize) {
+    pub(crate) fn commit_trigger_create(&self, slot: usize) {
         let mut catalog = self
             .trigger_catalog
             .lock()
@@ -53358,7 +53361,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_trigger(
-        &mut self,
+        &self,
         identity: CatalogPosition,
         spec: TriggerSpec,
         enabled: TriggerEnabled,
@@ -53430,7 +53433,7 @@ impl Storage {
         Ok(slot)
     }
 
-    pub(crate) fn rollback_trigger_create(&mut self, slot: usize) {
+    pub(crate) fn rollback_trigger_create(&self, slot: usize) {
         let mut catalog = self
             .trigger_catalog
             .lock()
@@ -53441,7 +53444,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn commit_trigger_drop(&mut self, slot: usize) {
+    pub(crate) fn commit_trigger_drop(&self, slot: usize) {
         let trigger = self.trigger(slot);
         assert_eq!(trigger.ddl_state.commit_drop(), CatalogDdlState::Absent);
         self.clear_trigger_slot(slot);
@@ -53515,7 +53518,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn commit_triggers_for_view(&mut self, view: usize) {
+    pub(crate) fn commit_triggers_for_view(&self, view: usize) {
         let target = TriggerTarget::View(view as u16);
         self.drop_trigger_comments_for_target(target);
         let capacity = self.trigger_capacity();
@@ -53533,7 +53536,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn rollback_trigger_drop(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn rollback_trigger_drop(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .trigger_catalog
             .lock()
@@ -53543,7 +53546,7 @@ impl Storage {
     }
 
     pub(crate) fn replay_routine_definition(
-        &mut self,
+        &self,
         position: CatalogPosition,
         definition: RoutineDef,
         dependencies: StoredQueryDependencies,
@@ -53725,7 +53728,7 @@ impl Storage {
     }
 
     pub(crate) fn create_extended_statistics(
-        &mut self,
+        &self,
         spec: ExtendedStatisticsSpec,
         txid: u32,
     ) -> Result<usize, SqlError> {
@@ -53819,7 +53822,7 @@ impl Storage {
     }
 
     pub(crate) fn alter_extended_statistics(
-        &mut self,
+        &self,
         slot: usize,
         definition: ExtendedStatisticsMutableDefinition,
         txid: u32,
@@ -53876,7 +53879,7 @@ impl Storage {
     }
 
     pub(crate) fn alter_extended_statistics_keys(
-        &mut self,
+        &self,
         slot: usize,
         keys: [ExtendedStatisticsKey; MAX_EXTENDED_STATISTICS_KEYS],
         txid: u32,
@@ -53897,7 +53900,7 @@ impl Storage {
         Ok(prior)
     }
 
-    pub(crate) fn commit_extended_statistics_create(&mut self, slot: usize) {
+    pub(crate) fn commit_extended_statistics_create(&self, slot: usize) {
         let mut catalog = self
             .extended_statistics_catalog
             .lock()
@@ -53905,7 +53908,7 @@ impl Storage {
         catalog.definitions[slot].ddl_state = catalog.definitions[slot].ddl_state.commit_create();
     }
 
-    pub(crate) fn rollback_extended_statistics_create(&mut self, slot: usize) {
+    pub(crate) fn rollback_extended_statistics_create(&self, slot: usize) {
         let mut catalog = self
             .extended_statistics_catalog
             .lock()
@@ -53918,7 +53921,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn commit_extended_statistics_alter(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_extended_statistics_alter(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .extended_statistics_catalog
             .lock()
@@ -53939,7 +53942,7 @@ impl Storage {
     }
 
     pub(crate) fn rollback_extended_statistics_alter(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingExtendedStatisticsDefinition>,
     ) {
@@ -53951,7 +53954,7 @@ impl Storage {
     }
 
     pub(crate) fn rollback_extended_statistics_keys(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingExtendedStatisticsKeys>,
     ) {
@@ -53962,11 +53965,7 @@ impl Storage {
             .pending_keys = prior;
     }
 
-    pub(crate) fn drop_extended_statistics(
-        &mut self,
-        slot: usize,
-        txid: u32,
-    ) -> Result<(), SqlError> {
+    pub(crate) fn drop_extended_statistics(&self, slot: usize, txid: u32) -> Result<(), SqlError> {
         let mut catalog = self
             .extended_statistics_catalog
             .lock()
@@ -53985,7 +53984,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn commit_extended_statistics_drop(&mut self, slot: usize) {
+    pub(crate) fn commit_extended_statistics_drop(&self, slot: usize) {
         assert!(matches!(
             self.extended_statistics(slot).ddl_state,
             CatalogDdlState::PendingDrop { .. }
@@ -54022,7 +54021,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn rollback_extended_statistics_drop(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn rollback_extended_statistics_drop(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .extended_statistics_catalog
             .lock()
@@ -54069,7 +54068,7 @@ impl Storage {
     }
 
     pub(crate) fn write_extended_statistics_data(
-        &mut self,
+        &self,
         slot: usize,
         txid: u32,
         data: ExtendedStatisticsData,
@@ -54135,7 +54134,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn rollback_extended_statistics_data(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn rollback_extended_statistics_data(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .extended_statistics_catalog
             .lock()
@@ -54169,7 +54168,7 @@ impl Storage {
         catalog.definitions[slot].pending_data_txid = None;
     }
 
-    pub(crate) fn commit_extended_statistics_data(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_extended_statistics_data(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .extended_statistics_catalog
             .lock()
@@ -54187,7 +54186,7 @@ impl Storage {
     }
 
     pub(crate) fn install_extended_statistics_data(
-        &mut self,
+        &self,
         slot: usize,
         data: ExtendedStatisticsData,
     ) {
@@ -54200,7 +54199,7 @@ impl Storage {
     }
 
     pub(crate) fn replay_extended_statistics(
-        &mut self,
+        &self,
         spec: ExtendedStatisticsSpec,
     ) -> Result<usize, SqlError> {
         let CatalogCreation::Restore(identity) = spec.creation else {
@@ -54262,7 +54261,7 @@ impl Storage {
     }
 
     pub(crate) fn replay_drop_extended_statistics(
-        &mut self,
+        &self,
         schema: &str,
         name: &str,
     ) -> Result<(), SqlError> {
@@ -54364,7 +54363,7 @@ impl Storage {
     }
 
     pub(crate) fn rename_index(
-        &mut self,
+        &self,
         slot: usize,
         name: SqlName,
         txid: u32,
@@ -54446,16 +54445,16 @@ impl Storage {
         Ok(prior)
     }
 
-    pub(crate) fn commit_index_rename(&mut self, slot: usize, txid: u32) -> Result<(), SqlError> {
+    pub(crate) fn commit_index_rename(&self, slot: usize, txid: u32) -> Result<(), SqlError> {
         self.install_index_rename(slot, txid, None)
     }
 
-    pub(crate) fn publish_index_rename(&mut self, slot: usize, txid: u32) -> Result<(), SqlError> {
+    pub(crate) fn publish_index_rename(&self, slot: usize, txid: u32) -> Result<(), SqlError> {
         self.install_index_rename(slot, txid, Some(txid))
     }
 
     fn install_index_rename(
-        &mut self,
+        &self,
         slot: usize,
         txid: u32,
         admitted: Option<u32>,
@@ -54508,7 +54507,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn rollback_index_rename(&mut self, slot: usize, prior: Option<PendingIndexName>) {
+    pub(crate) fn rollback_index_rename(&self, slot: usize, prior: Option<PendingIndexName>) {
         let mut comments = self.comment_catalog();
         let mut indexes = self.index_catalog();
         let before = indexes[slot];
@@ -54957,7 +54956,7 @@ impl Storage {
     }
 
     pub(crate) fn alter_index_definition(
-        &mut self,
+        &self,
         slot: usize,
         definition: IndexMutableDefinition,
         txid: u32,
@@ -55132,12 +55131,12 @@ impl Storage {
         Ok(prior)
     }
 
-    pub(crate) fn commit_index_definition(&mut self, slot: usize) -> Result<(), SqlError> {
+    pub(crate) fn commit_index_definition(&self, slot: usize) -> Result<(), SqlError> {
         self.install_index_definition(slot, 0, None)
     }
 
     pub(crate) fn publish_index_definition(
-        &mut self,
+        &self,
         slot: usize,
         transaction: u32,
     ) -> Result<(), SqlError> {
@@ -55145,7 +55144,7 @@ impl Storage {
     }
 
     fn install_index_definition(
-        &mut self,
+        &self,
         slot: usize,
         transaction: u32,
         admitted: Option<u32>,
@@ -55203,7 +55202,7 @@ impl Storage {
     /// (PostgreSQL drops a table's indexes when the table itself is dropped).
     /// Commit finalizes via [`Self::commit_indexes_for`]; rollback reverts via
     /// [`Self::rollback_indexes_for`].
-    pub fn drop_indexes_for(&mut self, table: usize, txid: u32) {
+    pub fn drop_indexes_for(&self, table: usize, txid: u32) {
         let identity = self.tables[table].identity();
         let source = self.catalog_object_identity(
             catalog_sources::CatalogObjectSlot::Table(table),
@@ -55225,7 +55224,7 @@ impl Storage {
 
     /// Promotes this transaction's pending index drops on a table (cascaded
     /// from its DROP TABLE) into the committed catalog.
-    pub fn commit_indexes_for(&mut self, table: usize, txid: u32) -> Result<(), SqlError> {
+    pub fn commit_indexes_for(&self, table: usize, txid: u32) -> Result<(), SqlError> {
         let identity = self.tables[table].identity();
         let source = self.catalog_object_identity(
             catalog_sources::CatalogObjectSlot::Table(table),
@@ -55249,7 +55248,7 @@ impl Storage {
     /// Discards this transaction's pending index drops on a table (a rolled
     /// back DROP TABLE). Earlier explicit DROP INDEX operations retain their
     /// own undo ownership, including when only the table drop is rolled back.
-    pub fn rollback_indexes_for(&mut self, table: usize, txid: u32) {
+    pub fn rollback_indexes_for(&self, table: usize, txid: u32) {
         let identity = self.tables[table].identity();
         let source = self.catalog_object_identity(
             catalog_sources::CatalogObjectSlot::Table(table),
@@ -55273,7 +55272,7 @@ impl Storage {
     /// (for undo). None if absent. Errors if another transaction's uncommitted
     /// DDL holds the name.
     pub fn drop_index(
-        &mut self,
+        &self,
         schema: &str,
         name: &str,
         txid: u32,
@@ -55306,19 +55305,19 @@ impl Storage {
     }
 
     /// Promotes an uncommitted CREATE INDEX into the committed catalog.
-    pub fn commit_index_create(&mut self, slot: usize) -> Result<(), SqlError> {
+    pub fn commit_index_create(&self, slot: usize) -> Result<(), SqlError> {
         self.install_index_create(slot, None)
     }
 
     pub(crate) fn publish_index_create(
-        &mut self,
+        &self,
         slot: usize,
         transaction: u32,
     ) -> Result<(), SqlError> {
         self.install_index_create(slot, Some(transaction))
     }
 
-    fn install_index_create(&mut self, slot: usize, admitted: Option<u32>) -> Result<(), SqlError> {
+    fn install_index_create(&self, slot: usize, admitted: Option<u32>) -> Result<(), SqlError> {
         let table = matches!(self.index(slot).relation, IndexRelationSource::Table)
             .then(|| self.index_table_slot(slot))
             .flatten();
@@ -55339,19 +55338,15 @@ impl Storage {
     }
 
     /// Promotes an uncommitted DROP INDEX into the committed catalog.
-    pub fn commit_index_drop(&mut self, slot: usize) -> Result<(), SqlError> {
+    pub fn commit_index_drop(&self, slot: usize) -> Result<(), SqlError> {
         self.install_index_drop(slot, None)
     }
 
-    pub(crate) fn publish_index_drop(
-        &mut self,
-        slot: usize,
-        transaction: u32,
-    ) -> Result<(), SqlError> {
+    pub(crate) fn publish_index_drop(&self, slot: usize, transaction: u32) -> Result<(), SqlError> {
         self.install_index_drop(slot, Some(transaction))
     }
 
-    fn install_index_drop(&mut self, slot: usize, admitted: Option<u32>) -> Result<(), SqlError> {
+    fn install_index_drop(&self, slot: usize, admitted: Option<u32>) -> Result<(), SqlError> {
         let index = self.index(slot);
         let table = matches!(self.index(slot).relation, IndexRelationSource::Table)
             .then(|| self.index_table_slot(slot))
@@ -55444,7 +55439,7 @@ impl Storage {
 
     /// Discards an uncommitted DROP INDEX (rollback); a same-transaction
     /// pending-create reverts to pending-create.
-    pub fn rollback_index_drop(&mut self, slot: usize, txid: u32) {
+    pub fn rollback_index_drop(&self, slot: usize, txid: u32) {
         let index = self.index(slot);
         if let Some(table) = self.index_binding_table(index, txid) {
             self.rollback_binding_change(
@@ -58479,7 +58474,7 @@ impl Storage {
     }
 
     pub(crate) fn create_cast(
-        &mut self,
+        &self,
         source: RoutineResult,
         target: RoutineResult,
         method: CastMethod,
@@ -58551,7 +58546,7 @@ impl Storage {
     }
 
     pub(crate) fn create_cast_from_image(
-        &mut self,
+        &self,
         identity: CatalogPosition,
         mut definition: CastDef,
     ) -> Result<usize, SqlError> {
@@ -58602,7 +58597,7 @@ impl Storage {
     }
 
     pub(crate) fn drop_cast(
-        &mut self,
+        &self,
         source: RoutineResult,
         target: RoutineResult,
         txid: u32,
@@ -58630,18 +58625,18 @@ impl Storage {
         Ok(Some(slot))
     }
 
-    pub(crate) fn commit_cast_create(&mut self, slot: usize) {
+    pub(crate) fn commit_cast_create(&self, slot: usize) {
         let mut casts = self.casts.lock().expect("cast catalog lock poisoned");
         casts[slot].ddl_state = casts[slot].ddl_state.commit_create();
     }
 
-    pub(crate) fn rollback_cast_create(&mut self, slot: usize) {
+    pub(crate) fn rollback_cast_create(&self, slot: usize) {
         let mut casts = self.casts.lock().expect("cast catalog lock poisoned");
         casts[slot].ddl_state = casts[slot].ddl_state.rollback_create();
         casts[slot] = CastDef::EMPTY;
     }
 
-    pub(crate) fn commit_cast_drop(&mut self, slot: usize) {
+    pub(crate) fn commit_cast_drop(&self, slot: usize) {
         let oid = {
             let mut casts = self.casts.lock().expect("cast catalog lock poisoned");
             let oid = casts[slot].oid() as u32;
@@ -58652,7 +58647,7 @@ impl Storage {
         self.drop_comments_by_subid(CommentClass::Cast, oid);
     }
 
-    pub(crate) fn rollback_cast_drop(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn rollback_cast_drop(&self, slot: usize, txid: u32) {
         let mut casts = self.casts.lock().expect("cast catalog lock poisoned");
         casts[slot].ddl_state = casts[slot].ddl_state.rollback_drop(txid);
     }
@@ -59009,7 +59004,7 @@ impl Storage {
     }
 
     pub(crate) fn create_collation(
-        &mut self,
+        &self,
         definition: CollationDefinition,
         txid: u32,
     ) -> Result<usize, SqlError> {
@@ -59073,7 +59068,7 @@ impl Storage {
     }
 
     pub(crate) fn create_conversion(
-        &mut self,
+        &self,
         definition: ConversionDefinition,
         txid: u32,
     ) -> Result<usize, SqlError> {
@@ -59143,7 +59138,7 @@ impl Storage {
     }
 
     pub(crate) fn create_text_search_object(
-        &mut self,
+        &self,
         mut definition: TextSearchDefinition,
         txid: u32,
     ) -> Result<usize, SqlError> {
@@ -59205,7 +59200,7 @@ impl Storage {
     }
 
     pub(crate) fn alter_text_search_object(
-        &mut self,
+        &self,
         slot: usize,
         definition: TextSearchDefinition,
         txid: u32,
@@ -59278,7 +59273,7 @@ impl Storage {
         Ok(prior)
     }
 
-    pub(crate) fn drop_text_search_object(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn drop_text_search_object(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59287,7 +59282,7 @@ impl Storage {
             catalog.text_search_objects[slot].ddl_state.drop_by(txid);
     }
 
-    pub(crate) fn commit_text_search_create(&mut self, slot: usize) {
+    pub(crate) fn commit_text_search_create(&self, slot: usize) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59296,7 +59291,7 @@ impl Storage {
             catalog.text_search_objects[slot].ddl_state.commit_create();
     }
 
-    pub(crate) fn rollback_text_search_create(&mut self, slot: usize) {
+    pub(crate) fn rollback_text_search_create(&self, slot: usize) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59306,7 +59301,7 @@ impl Storage {
             .rollback_create();
     }
 
-    pub(crate) fn commit_text_search_alter(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_text_search_alter(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59345,7 +59340,7 @@ impl Storage {
     }
 
     pub(crate) fn rollback_text_search_alter(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingTextSearchDefinition>,
     ) {
@@ -59370,7 +59365,7 @@ impl Storage {
         );
     }
 
-    pub(crate) fn commit_text_search_drop(&mut self, slot: usize) {
+    pub(crate) fn commit_text_search_drop(&self, slot: usize) {
         let definition = self.text_search_object(slot).definition;
         self.drop_object_comments(
             text_search_comment_class(definition.kind()),
@@ -59386,7 +59381,7 @@ impl Storage {
             catalog.text_search_objects[slot].ddl_state.commit_drop();
     }
 
-    pub(crate) fn rollback_text_search_drop(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn rollback_text_search_drop(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59397,7 +59392,7 @@ impl Storage {
     }
 
     pub(crate) fn replay_text_search_object(
-        &mut self,
+        &self,
         slot: usize,
         created_at: u64,
         definition: TextSearchDefinition,
@@ -59472,7 +59467,7 @@ impl Storage {
     }
 
     pub(crate) fn replay_drop_text_search_object(
-        &mut self,
+        &self,
         kind: crate::sql::ast::TextSearchObjectKind,
         schema: &str,
         name: &str,
@@ -59498,7 +59493,7 @@ impl Storage {
     }
 
     pub(crate) fn alter_collation(
-        &mut self,
+        &self,
         slot: usize,
         definition: CollationDefinition,
         txid: u32,
@@ -59557,7 +59552,7 @@ impl Storage {
     }
 
     pub(crate) fn alter_conversion(
-        &mut self,
+        &self,
         slot: usize,
         definition: ConversionDefinition,
         txid: u32,
@@ -59642,7 +59637,7 @@ impl Storage {
         Ok(prior)
     }
 
-    pub(crate) fn drop_collation(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn drop_collation(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59650,7 +59645,7 @@ impl Storage {
         catalog.collations[slot].ddl_state = catalog.collations[slot].ddl_state.drop_by(txid);
     }
 
-    pub(crate) fn drop_conversion(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn drop_conversion(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59658,7 +59653,7 @@ impl Storage {
         catalog.conversions[slot].ddl_state = catalog.conversions[slot].ddl_state.drop_by(txid);
     }
 
-    pub(crate) fn commit_collation_create(&mut self, slot: usize) {
+    pub(crate) fn commit_collation_create(&self, slot: usize) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59666,7 +59661,7 @@ impl Storage {
         catalog.collations[slot].ddl_state = catalog.collations[slot].ddl_state.commit_create();
     }
 
-    pub(crate) fn rollback_collation_create(&mut self, slot: usize) {
+    pub(crate) fn rollback_collation_create(&self, slot: usize) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59674,7 +59669,7 @@ impl Storage {
         catalog.collations[slot].ddl_state = catalog.collations[slot].ddl_state.rollback_create();
     }
 
-    pub(crate) fn commit_collation_alter(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_collation_alter(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59709,7 +59704,7 @@ impl Storage {
     }
 
     pub(crate) fn rollback_collation_alter(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingCollationDefinition>,
     ) {
@@ -59734,7 +59729,7 @@ impl Storage {
         );
     }
 
-    pub(crate) fn commit_collation_drop(&mut self, slot: usize) {
+    pub(crate) fn commit_collation_drop(&self, slot: usize) {
         let definition = self.collation(slot).definition;
         self.drop_object_comments(
             CommentClass::Collation,
@@ -59749,7 +59744,7 @@ impl Storage {
         catalog.collations[slot].ddl_state = catalog.collations[slot].ddl_state.commit_drop();
     }
 
-    pub(crate) fn rollback_collation_drop(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn rollback_collation_drop(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59757,7 +59752,7 @@ impl Storage {
         catalog.collations[slot].ddl_state = catalog.collations[slot].ddl_state.rollback_drop(txid);
     }
 
-    pub(crate) fn commit_conversion_create(&mut self, slot: usize) {
+    pub(crate) fn commit_conversion_create(&self, slot: usize) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59765,7 +59760,7 @@ impl Storage {
         catalog.conversions[slot].ddl_state = catalog.conversions[slot].ddl_state.commit_create();
     }
 
-    pub(crate) fn rollback_conversion_create(&mut self, slot: usize) {
+    pub(crate) fn rollback_conversion_create(&self, slot: usize) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59773,7 +59768,7 @@ impl Storage {
         catalog.conversions[slot].ddl_state = catalog.conversions[slot].ddl_state.rollback_create();
     }
 
-    pub(crate) fn commit_conversion_alter(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_conversion_alter(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59800,7 +59795,7 @@ impl Storage {
     }
 
     pub(crate) fn rollback_conversion_alter(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingConversionDefinition>,
     ) {
@@ -59825,7 +59820,7 @@ impl Storage {
         );
     }
 
-    pub(crate) fn commit_conversion_drop(&mut self, slot: usize) {
+    pub(crate) fn commit_conversion_drop(&self, slot: usize) {
         let definition = self.conversion(slot).definition;
         self.drop_object_comments(
             CommentClass::Conversion,
@@ -59840,7 +59835,7 @@ impl Storage {
         catalog.conversions[slot].ddl_state = catalog.conversions[slot].ddl_state.commit_drop();
     }
 
-    pub(crate) fn rollback_conversion_drop(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn rollback_conversion_drop(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59850,7 +59845,7 @@ impl Storage {
     }
 
     pub(crate) fn replay_collation(
-        &mut self,
+        &self,
         slot: usize,
         created_at: u64,
         definition: CollationDefinition,
@@ -59933,7 +59928,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn replay_drop_collation(&mut self, schema: &str, name: &str) {
+    pub(crate) fn replay_drop_collation(&self, schema: &str, name: &str) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -59955,7 +59950,7 @@ impl Storage {
     }
 
     pub(crate) fn replay_conversion(
-        &mut self,
+        &self,
         slot: usize,
         created_at: u64,
         definition: ConversionDefinition,
@@ -60012,7 +60007,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn replay_drop_conversion(&mut self, schema: &str, name: &str) {
+    pub(crate) fn replay_drop_conversion(&self, schema: &str, name: &str) {
         let mut catalog = self
             .text_catalog
             .lock()
@@ -60761,7 +60756,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn replay_drop_rule(&mut self, target: RuleTarget, name: &str) {
+    pub(crate) fn replay_drop_rule(&self, target: RuleTarget, name: &str) {
         if let Some(slot) = self.rule_slot(target, name, 0) {
             let subid = target.comment_subid();
             for comment in self.comment_catalog().entries.iter_mut() {
@@ -60780,7 +60775,7 @@ impl Storage {
     }
 
     pub(crate) fn create_event_trigger(
-        &mut self,
+        &self,
         definition: EventTriggerDefinition,
         txid: u32,
     ) -> Result<usize, SqlError> {
@@ -60832,7 +60827,7 @@ impl Storage {
     }
 
     pub(crate) fn alter_event_trigger(
-        &mut self,
+        &self,
         slot: usize,
         definition: EventTriggerDefinition,
         txid: u32,
@@ -60890,7 +60885,7 @@ impl Storage {
         Ok(prior)
     }
 
-    pub(crate) fn drop_event_trigger(&mut self, slot: usize, txid: u32) -> Result<(), SqlError> {
+    pub(crate) fn drop_event_trigger(&self, slot: usize, txid: u32) -> Result<(), SqlError> {
         let mut event_triggers = self
             .event_triggers
             .lock()
@@ -60913,7 +60908,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn commit_event_trigger_create(&mut self, slot: usize) {
+    pub(crate) fn commit_event_trigger_create(&self, slot: usize) {
         let mut event_triggers = self
             .event_triggers
             .lock()
@@ -60921,7 +60916,7 @@ impl Storage {
         event_triggers[slot].ddl_state = event_triggers[slot].ddl_state.commit_create();
     }
 
-    pub(crate) fn rollback_event_trigger_create(&mut self, slot: usize) {
+    pub(crate) fn rollback_event_trigger_create(&self, slot: usize) {
         let mut event_triggers = self
             .event_triggers
             .lock()
@@ -60932,7 +60927,7 @@ impl Storage {
         }
     }
 
-    pub(crate) fn commit_event_trigger_alter(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_event_trigger_alter(&self, slot: usize, txid: u32) {
         let old = {
             let mut event_triggers = self
                 .event_triggers
@@ -60961,7 +60956,7 @@ impl Storage {
     }
 
     pub(crate) fn rollback_event_trigger_alter(
-        &mut self,
+        &self,
         slot: usize,
         prior: Option<PendingEventTriggerDefinition>,
     ) {
@@ -60987,7 +60982,7 @@ impl Storage {
         );
     }
 
-    pub(crate) fn commit_event_trigger_drop(&mut self, slot: usize) {
+    pub(crate) fn commit_event_trigger_drop(&self, slot: usize) {
         let name = {
             let mut event_triggers = self
                 .event_triggers
@@ -61007,7 +61002,7 @@ impl Storage {
         });
     }
 
-    pub(crate) fn rollback_event_trigger_drop(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn rollback_event_trigger_drop(&self, slot: usize, txid: u32) {
         let mut event_triggers = self
             .event_triggers
             .lock()
@@ -61016,7 +61011,7 @@ impl Storage {
     }
 
     pub(crate) fn replay_event_trigger(
-        &mut self,
+        &self,
         slot: usize,
         created_at: u64,
         definition: EventTriggerDefinition,
@@ -61056,7 +61051,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn replay_drop_event_trigger(&mut self, name: &str) {
+    pub(crate) fn replay_drop_event_trigger(&self, name: &str) {
         let removed = {
             let mut event_triggers = self
                 .event_triggers
@@ -61661,7 +61656,7 @@ impl Storage {
         catalog.operators[slot].ddl_state = catalog.operators[slot].ddl_state.rollback_create();
     }
 
-    pub(crate) fn commit_operator_alter(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_operator_alter(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .operator_catalog
             .lock()
@@ -62775,7 +62770,7 @@ impl Storage {
     }
 
     #[cfg(test)]
-    pub(crate) fn replace_catalog_sequence_for_test(&mut self, value: u64) -> u64 {
+    pub(crate) fn replace_catalog_sequence_for_test(&self, value: u64) -> u64 {
         self.catalog_sequence
             .0
             .swap(value, std::sync::atomic::Ordering::Relaxed)

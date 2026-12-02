@@ -1275,7 +1275,7 @@ mod tests {
 
     #[test]
     fn sliced_heap_cleanup_recovered_roots_do_not_invent_eviction_coverage() {
-        let (mut storage, table, original) = fixture();
+        let (storage, table, original) = fixture();
         crate::mem::guard::forbid_alloc(|| {
             storage.set_spill_list(table, &[saved_handle(1)]);
             storage.finish_row_cleanup(
@@ -1317,7 +1317,7 @@ mod tests {
 
     #[test]
     fn sliced_heap_cleanup_history_releases_only_published_versions() {
-        let (mut storage, table, _) = fixture();
+        let (storage, table, _) = fixture();
         crate::mem::guard::forbid_alloc(|| {
             storage.register_snapshot(99, 7).unwrap();
             for (id, txid, lsn) in [(20, 8, 9), (30, 10, 11)] {
@@ -1775,7 +1775,7 @@ mod tests {
     #[test]
     fn sliced_heap_capture_busy_owners_preserve_work_and_release_acquired_prefixes() {
         for stage in 0..3 {
-            let (mut storage, table, _) = fixture();
+            let (storage, table, _) = fixture();
             let other = storage
                 .create_table(make_def(
                     "capture_unrelated",
@@ -2452,7 +2452,7 @@ mod tests {
 
     #[test]
     fn shared_heap_relocation_private_copy_allows_readers_and_unrelated_writes() {
-        let (mut storage, table, original) = fixture();
+        let (storage, table, original) = fixture();
         let other = storage
             .create_table(make_def(
                 "heap_job_other",
@@ -2816,7 +2816,7 @@ mod tests {
 
     #[test]
     fn shared_heap_relocation_does_not_wait_for_definition_owners() {
-        let (mut storage, table, _) = fixture();
+        let (storage, table, _) = fixture();
         let other = storage
             .create_table(make_def(
                 "heap_definition_other",

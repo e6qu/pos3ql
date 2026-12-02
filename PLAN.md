@@ -319,6 +319,10 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [x] PL/pgSQL `ROW_COUNT` after `CREATE TABLE AS` or `CREATE MATERIALIZED
   VIEW`, static or dynamic, is the rows it stored (0 for `WITH NO DATA` and
   `REFRESH MATERIALIZED VIEW`).
+- [x] A static `CREATE TABLE AS` in a PL/pgSQL or SQL routine reads the
+  routine's parameters (`$1` included) and variables, as PostgreSQL binds them
+  as parameters; a materialized view reading one fails with "materialized
+  views may not be defined using bound parameters".
 - [x] `CREATE TABLE AS` with fewer column names than the query renames the
   first columns; too many raise PostgreSQL's "too many column names were
   specified".

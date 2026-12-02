@@ -11564,14 +11564,15 @@ pub fn validate_view_columns(columns: &[ColDesc<'_>]) -> Result<(), SqlError> {
 /// Resolves a query's output columns (name / type OID / typmod) without running
 /// it — for CREATE VIEW validation and for building a CREATE TABLE AS backing
 /// table. Returns the column count written into `out`.
-pub fn describe_query<'a>(
+pub(crate) fn describe_query<'a>(
     sql: &'a str,
+    variables: &'a [super::parser::NamedParameter<'a>],
     storage: &'a Storage,
     txid: u32,
     arena: &'a Arena,
     out: &mut [ColDesc<'a>],
 ) -> Result<usize, SqlError> {
-    let sel = super::parser::parse_query(sql, arena)?;
+    let (sel, _) = super::parser::parse_query_with_parameters(sql, variables, arena)?;
     let sel = expand_ctes(sel, storage, txid, arena)?;
     describe_select(
         sel,

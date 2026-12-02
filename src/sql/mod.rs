@@ -22225,7 +22225,10 @@ impl Engine {
                 sql, execute: None, ..
             } => self.create_table_as_writing(
                 statement,
-                exec::TableAsQuery::Text(sql),
+                exec::TableAsQuery::Text {
+                    sql,
+                    variables: &[],
+                },
                 exec::TableAsSource::Query,
                 arena,
                 params,
@@ -24911,7 +24914,10 @@ impl Engine {
                         exec::with_bound_parameter_types(parameter_oids, || {
                             self.create_table_as_writing(
                                 statement,
-                                exec::TableAsQuery::Text(text),
+                                exec::TableAsQuery::Text {
+                                    sql: text,
+                                    variables: &[],
+                                },
                                 exec::TableAsSource::Prepared,
                                 arena,
                                 values,
@@ -26491,7 +26497,10 @@ impl Engine {
                 sql, execute: None, ..
             } => self.create_table_as_writing(
                 statement,
-                exec::TableAsQuery::Text(sql),
+                exec::TableAsQuery::Text {
+                    sql,
+                    variables: &[],
+                },
                 exec::TableAsSource::Query,
                 arena,
                 params,
@@ -37675,6 +37684,13 @@ fn analyzed_members<'a>(
     Ok(&members[..count])
 }
 
+/// A query's `WITH` list, its reader, and the data-modifying queries run.
+type TableAsWith<'a> = (
+    &'a [ast::Cte<'a>],
+    query::CteReader<'a>,
+    &'a [(&'a str, &'a ast::MaterializedCte<'a>)],
+);
+
 /// The engine's runs of a `CREATE TABLE AS` query's writes, kept so that the
 /// statement finishes them once the table is filled.
 struct EngineTableAsWrites<'e, 'a> {
@@ -37684,11 +37700,7 @@ struct EngineTableAsWrites<'e, 'a> {
     guc: &'e GucState,
     cursors: &'e mut cursor::CursorPool,
     /// The `WITH` list, its reader and the queries `bind` or `write` ran.
-    bound: Option<(
-        &'a [ast::Cte<'a>],
-        query::CteReader<'a>,
-        &'a [(&'a str, &'a ast::MaterializedCte<'a>)],
-    )>,
+    bound: Option<TableAsWith<'a>>,
     /// The trigger depth and command of the write `write` ran, whose
     /// statement-level AFTER events wait for the statement's end.
     wrote: Option<(u16, u32)>,
@@ -37872,8 +37884,8 @@ impl Engine {
         if outcome.is_err() {
             return Ok(outcome);
         }
-        if let Some((with, reader, written)) = bound {
-            if let Err(error) = self.finish_dml_ctes(
+        if let Some((with, reader, written)) = bound
+            && let Err(error) = self.finish_dml_ctes(
                 with,
                 reader,
                 written,
@@ -37884,9 +37896,9 @@ impl Engine {
                 guc,
                 (&mut *sqlprep, &mut *cursors),
                 responder,
-            ) {
-                return Ok(Err(error));
-            }
+            )
+        {
+            return Ok(Err(error));
         }
         if let Some(written) = wrote {
             return Ok(exec::fire_statement_after_events(

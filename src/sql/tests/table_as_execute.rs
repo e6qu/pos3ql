@@ -676,3 +676,56 @@ PREPARE upd AS UPDATE src SET b = 'x' RETURNING a;",
         "0A000: cannot perform UPDATE RETURNING on relation \"src\""
     );
 }
+
+#[test]
+fn routine_create_table_as_reads_routine_parameters() {
+    let (mut session, mut engine) = setup("routine-parameters");
+    session.success_script(
+        &mut engine,
+        "CREATE FUNCTION pf(x int) RETURNS bigint LANGUAGE plpgsql AS $$ \
+DECLARE n bigint; BEGIN CREATE TABLE pft AS SELECT $1 AS v, x AS w; \
+GET DIAGNOSTICS n = ROW_COUNT; RETURN n; END $$;
+CREATE FUNCTION sf(int) RETURNS void LANGUAGE sql AS 'CREATE TABLE sft AS SELECT $1 AS v';",
+        true,
+    );
+    assert_eq!(rows(&mut session, &mut engine, "SELECT pf(5)"), ["1"]);
+    assert_eq!(
+        rows(&mut session, &mut engine, "SELECT * FROM pft"),
+        ["5|5"]
+    );
+    session.success(&mut engine, "SELECT sf(6)", true);
+    assert_eq!(rows(&mut session, &mut engine, "SELECT * FROM sft"), ["6"]);
+    // Variables keep their types; a `$n` past the routine's parameters, and
+    // a materialized view reading a variable, fail as in PostgreSQL.
+    session.success_script(
+        &mut engine,
+        "CREATE FUNCTION pf4(x int) RETURNS void LANGUAGE plpgsql AS $$ \
+DECLARE t text := 'hi'; BEGIN CREATE TABLE pf4t AS SELECT t, x + 1 AS y; END $$;
+CREATE FUNCTION pf3(x int) RETURNS void LANGUAGE plpgsql AS $$ \
+BEGIN CREATE TABLE pf3t AS SELECT $2 AS v; END $$;
+CREATE FUNCTION mf(x int) RETURNS void LANGUAGE plpgsql AS $$ \
+BEGIN CREATE MATERIALIZED VIEW mfv AS SELECT x AS v; END $$;
+CREATE FUNCTION mf2(x int) RETURNS void LANGUAGE plpgsql AS $$ \
+BEGIN CREATE MATERIALIZED VIEW mfv2 AS SELECT 1 AS v; END $$;",
+        true,
+    );
+    session.success(&mut engine, "SELECT pf4(1)", true);
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            "SELECT t, y, pg_typeof(t), pg_typeof(y) FROM pf4t"
+        ),
+        ["hi|2|text|integer"]
+    );
+    assert_eq!(
+        error(&mut session, &mut engine, "SELECT pf3(1)"),
+        "42P02: there is no parameter $2"
+    );
+    assert_eq!(
+        error(&mut session, &mut engine, "SELECT mf(1)"),
+        "0A000: materialized views may not be defined using bound parameters"
+    );
+    session.success(&mut engine, "SELECT mf2(1)", true);
+    assert_eq!(rows(&mut session, &mut engine, "SELECT * FROM mfv2"), ["1"]);
+}

@@ -1664,7 +1664,8 @@ SET b = b || '!' RETURNING a, b`, then `EXPLAIN ANALYZE CREATE TABLE changed
 AS EXECUTE upd`); without it, the write runs and no table is created. A
 PL/pgSQL dynamic `EXECUTE 'CREATE TABLE r AS EXECUTE q(1)'` works too, and
 `GET DIAGNOSTICS n = ROW_COUNT` after it, or after any `CREATE TABLE AS`, is
-the number of rows stored.
+the number of rows stored. Inside a function, `CREATE TABLE t AS SELECT x, $1`
+reads the function's variable `x` and first parameter.
 
 Index names describe SQL behavior, not PostgreSQL's page layout; native index
 callbacks are not available. MVCC visibility and SQL rechecks decide every

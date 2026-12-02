@@ -378,6 +378,7 @@ impl Engine {
                 let mut columns = [types::ColDesc::new("", 0, 0); MAX_PROJ];
                 let count = query::describe_query(
                     text,
+                    &[],
                     &self.shared.storage,
                     txid,
                     &self.work,

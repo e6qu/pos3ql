@@ -23477,6 +23477,9 @@ struct BoundPlpgsqlCommand<'a> {
     owner: super::type_input_plans::Owner,
     source: &'a str,
     statement: &'a Stmt<'a>,
+    /// The routine's variables a static command reads as parameters, each
+    /// numbered after the positional ones: `arguments` holds their values.
+    variables: &'a [super::parser::NamedParameter<'a>],
     arguments: &'a [Datum<'a>],
     /// How each argument holds its datum: `USING` passes on the datum its
     /// expression gives.
@@ -34646,6 +34649,7 @@ fn bind_plpgsql_dynamic_query<'a>(
     Ok(BoundPlpgsqlCommand {
         owner: prepared.map_or(owner, |prepared| prepared.owner),
         source: command,
+        variables: &[],
         statement,
         arguments: &*arguments,
         parameter_types,
@@ -34733,6 +34737,7 @@ fn resolve_plpgsql_dynamic_prepared<'a>(
     Ok(BoundPlpgsqlCommand {
         owner,
         source: text,
+        variables: &[],
         statement: engine.prepared_statement(
             name,
             args.len(),
@@ -35515,6 +35520,7 @@ fn execute_bound_plpgsql_utility<'a>(
                                 BoundPlpgsqlCommand {
                                     owner: context.plan_owner()?,
                                     source: "",
+                                    variables: &[],
                                     statement: requalified,
                                     arguments: &[],
                                     parameter_types: &[],
@@ -36750,7 +36756,10 @@ fn execute_bound_plpgsql_utility<'a>(
                     sql, execute: None, ..
                 } => engine.create_table_as_writing(
                     query.statement,
-                    super::exec::TableAsQuery::Text(sql),
+                    super::exec::TableAsQuery::Text {
+                        sql,
+                        variables: query.variables,
+                    },
                     super::exec::TableAsSource::Query,
                     context.arena,
                     query.arguments,
@@ -37690,6 +37699,7 @@ fn execute_plpgsql_dynamic_explain(
         BoundPlpgsqlCommand {
             owner: context.plan_owner()?,
             source: "",
+            variables: &[],
             statement,
             inputs: &[],
             arguments,
@@ -42837,21 +42847,47 @@ fn execute_trigger_step_in<'a>(
                     crate::sql::error_position::set_internal_copies(source, copies);
                 }
                 context.responder.take_affected_rows();
-                execute_bound_plpgsql_utility(
-                    context,
-                    BoundPlpgsqlCommand {
-                        owner: context.plan_owner()?,
-                        source,
-                        statement,
-                        inputs: super::type_inputs::bindings_for_active_source(
-                            source,
+                // `CREATE TABLE AS` reads the routine's variables as
+                // parameters, as PostgreSQL's PL/pgSQL parser hook binds them.
+                let (arguments, parameter_types, variables) =
+                    if let Stmt::CreateTableAs { execute: None, .. } = statement {
+                        let transition = records.transition(definition);
+                        let scope = TriggerLocalScope {
+                            locals,
+                            values: &local_values[..locals.len()],
+                            found: status.found,
+                            invocation,
+                            transition: &transition,
+                        };
+                        let captured = static_write_locals(
+                            &scope,
+                            context.storage(),
+                            context.txn.txid,
                             context.arena,
-                        )?
+                        )?;
+                        super::cursor::bind_locals(
+                            context.arena,
+                            context.params,
+                            captured,
+                            static_write_arena_full,
+                        )
+                        .map(|bound| (bound.parameters, bound.parameter_types, bound.bindings))?
+                    } else {
+                        (&[][..], &[][..], &[][..])
+                    };
+                let command = BoundPlpgsqlCommand {
+                    owner: context.plan_owner()?,
+                    source,
+                    variables,
+                    statement,
+                    inputs: super::type_inputs::bindings_for_active_source(source, context.arena)?
                         .unwrap_or(&[]),
-                        arguments: &[],
-                        parameter_types: &[],
-                    },
-                )?;
+                    arguments,
+                    parameter_types,
+                };
+                with_bound_parameter_types(parameter_types, || {
+                    execute_bound_plpgsql_utility(context, command)
+                })?;
                 let row_count = context.responder.take_affected_rows().unwrap_or(0);
                 status.set_row_count(row_count)?;
                 Ok(None)
@@ -58103,7 +58139,7 @@ pub fn create_view(
         query_origin,
     } = command;
     // A view's query is analysed without parameters.
-    if let Err(error) = crate::sql::parser::reject_query_parameters(sql, arena) {
+    if let Err(error) = crate::sql::parser::reject_query_parameters(sql, &[], arena) {
         return sql_fail(error);
     }
     let literal_inputs = match super::type_inputs::bindings_for_active_source(sql, arena) {
@@ -62731,7 +62767,8 @@ fn require_static_catalog_comment_superuser(storage: &Storage, txid: u32) -> Res
 fn create_table_as_rows<'a>(
     storage: &Storage,
     txid: u32,
-    sql: &str,
+    sql: &'a str,
+    variables: &'a [crate::sql::parser::NamedParameter<'a>],
     materialized: Option<(
         crate::storage::PathContext,
         crate::storage::StoredQueryDependencyView<'_>,
@@ -62741,7 +62778,7 @@ fn create_table_as_rows<'a>(
     params: &[Datum],
     written: &[(&'a str, &'a crate::sql::ast::MaterializedCte<'a>)],
 ) -> Result<&'a [&'a [u8]], SqlError> {
-    let sel = crate::sql::parser::parse_query(sql, arena)?;
+    let (sel, _) = crate::sql::parser::parse_query_with_parameters(sql, variables, arena)?;
     let live_sequence = crate::sql::sequence::SeqEval::new(storage, seq_session, txid);
     let (sel, _maintenance) = match materialized {
         Some((path, dependencies)) => (
@@ -62796,9 +62833,13 @@ pub enum TableAsSource {
 
 /// The query whose rows fill a `CREATE TABLE AS` table.
 #[derive(Clone, Copy)]
-pub enum TableAsQuery<'q> {
-    /// A query's text (`SELECT`, `VALUES`, a set query).
-    Text(&'q str),
+pub(crate) enum TableAsQuery<'q> {
+    /// A query's text (`SELECT`, `VALUES`, a set query), and the routine
+    /// variables a static PL/pgSQL statement's query reads as parameters.
+    Text {
+        sql: &'q str,
+        variables: &'q [crate::sql::parser::NamedParameter<'q>],
+    },
     /// A data-modifying statement whose `RETURNING` rows fill the table, as
     /// `EXPLAIN ANALYZE` of `CREATE TABLE ... AS EXECUTE` runs a prepared
     /// write.
@@ -62852,14 +62893,15 @@ pub(crate) fn create_table_as<'a>(
     writes: Option<&mut dyn TableAsWrites<'a>>,
     responder: &mut Responder,
 ) -> Outcome {
-    let sql = match query {
-        TableAsQuery::Text(sql) => sql,
-        TableAsQuery::Write(_) => "",
+    let (sql, variables) = match query {
+        TableAsQuery::Text { sql, variables } => (sql, variables),
+        TableAsQuery::Write(_) => ("", &[][..]),
     };
-    // A query given no parameters is analysed without any.
-    if params.is_empty()
-        && let TableAsQuery::Text(sql) = query
-        && let Err(error) = crate::sql::parser::reject_query_parameters(sql, arena)
+    // A query given no parameters is analysed without any; one reading a
+    // routine's variables has only those.
+    if (params.is_empty() || !variables.is_empty())
+        && let TableAsQuery::Text { sql, variables } = query
+        && let Err(error) = crate::sql::parser::reject_query_parameters(sql, variables, arena)
     {
         return sql_fail(error);
     }
@@ -62868,11 +62910,11 @@ pub(crate) fn create_table_as<'a>(
     let materialized = kind == crate::sql::ast::CreateTableAsKind::MaterializedView;
     // PostgreSQL's analysis of a materialized view's query.
     if materialized {
-        let (query, parameters) = match crate::sql::parser::parse_query_with_parameters(sql, arena)
-        {
-            Ok(parsed) => parsed,
-            Err(error) => return sql_fail(error),
-        };
+        let (query, parameters) =
+            match crate::sql::parser::parse_query_with_parameters(sql, variables, arena) {
+                Ok(parsed) => parsed,
+                Err(error) => return sql_fail(error),
+            };
         if query.with.iter().any(|cte| cte.dml.is_some()) {
             return sql_fail(sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -62921,8 +62963,8 @@ pub(crate) fn create_table_as<'a>(
     // Resolve the query's output columns without running it.
     let mut columns = [crate::sql::types::ColDesc::new("", 0, 0); MAX_PROJ];
     let n_cols = match query {
-        TableAsQuery::Text(sql) => {
-            super::query::describe_query(sql, storage, txn.txid, arena, &mut columns)
+        TableAsQuery::Text { sql, variables } => {
+            super::query::describe_query(sql, variables, storage, txn.txid, arena, &mut columns)
         }
         TableAsQuery::Write(write) => describe_data_modification_columns(
             storage,
@@ -63108,16 +63150,19 @@ pub(crate) fn create_table_as<'a>(
                 sqlstate::INTERNAL_ERROR,
                 "CREATE TABLE AS of a write runs without the engine"
             )),
-            (TableAsQuery::Text(sql), writes) => {
+            (TableAsQuery::Text { sql, variables }, writes) => {
                 // The data-modifying WITH queries the query reads run first.
                 let written = match writes {
-                    Some(writes) => crate::sql::parser::parse_query(sql, arena).and_then(|query| {
-                        if query.with.iter().any(|cte| cte.dml.is_some()) {
-                            writes.bind(query, txn, responder)
-                        } else {
-                            Ok(&[][..])
-                        }
-                    }),
+                    Some(writes) => {
+                        crate::sql::parser::parse_query_with_parameters(sql, variables, arena)
+                            .and_then(|(query, _)| {
+                                if query.with.iter().any(|cte| cte.dml.is_some()) {
+                                    writes.bind(query, txn, responder)
+                                } else {
+                                    Ok(&[][..])
+                                }
+                            })
+                    }
                     None => Ok(&[][..]),
                 };
                 written.and_then(|written| {
@@ -63125,6 +63170,7 @@ pub(crate) fn create_table_as<'a>(
                         storage,
                         txn.txid,
                         sql,
+                        variables,
                         None,
                         seq_session,
                         arena,
@@ -63196,6 +63242,7 @@ pub(crate) fn create_table_as<'a>(
             storage,
             txn.txid,
             sql,
+            &[],
             Some((path, dependencies.view())),
             seq_session,
             arena,
@@ -84248,7 +84295,7 @@ fn copy_out_rows(
         wire_to_sql(crate::pg::wire::WireFull)
     };
     let mut columns = [crate::sql::types::ColDesc::new("", 0, 0); MAX_PROJ];
-    let n = super::query::describe_query(sql, storage, txid, arena, &mut columns)?;
+    let n = super::query::describe_query(sql, &[], storage, txid, arena, &mut columns)?;
     let mut names = [""; MAX_PROJ];
     for (i, c) in columns[..n].iter().enumerate() {
         names[i] = c.name;

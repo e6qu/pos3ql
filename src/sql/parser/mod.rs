@@ -896,9 +896,11 @@ pub(crate) fn parse_query_with_type_inputs<'a>(
 /// A query and the highest `$n` it references.
 pub(crate) fn parse_query_with_parameters<'a>(
     sql: &'a str,
+    variables: &'a [NamedParameter<'a>],
     arena: &'a Arena,
 ) -> Result<(&'a Select<'a>, u32), super::eval::SqlError> {
     let mut parser = Parser::new(sql, arena).map_err(|error| super::parse_error_to_sql(&error))?;
+    parser.named_parameters = variables;
     let select = parser
         .query_select()
         .map_err(|error| super::parse_error_to_sql(&error))?;
@@ -911,14 +913,16 @@ pub(crate) fn parse_query_with_parameters<'a>(
 /// PostgreSQL's 42P02 for the first `$n` in `sql`, a query that statement
 /// analyses without parameters (`CREATE VIEW`, or `CREATE TABLE AS` given
 /// none), positioned at the `$` when `sql` lies in the statement's text.
-pub(crate) fn reject_query_parameters(
-    sql: &str,
-    arena: &Arena,
+pub(crate) fn reject_query_parameters<'a>(
+    sql: &'a str,
+    variables: &'a [NamedParameter<'a>],
+    arena: &'a Arena,
 ) -> Result<(), super::eval::SqlError> {
     let mark = arena.mark();
     let first = Parser::new(sql, arena)
         .map_err(|error| super::parse_error_to_sql(&error))
         .and_then(|mut parser| {
+            parser.named_parameters = variables;
             parser
                 .query_select()
                 .map_err(|error| super::parse_error_to_sql(&error))?;

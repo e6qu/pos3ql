@@ -88,7 +88,13 @@ fn read_all(
             }
         }
     }
-    engine.ckpt.as_mut().unwrap().cancel_read_owner(owner);
+    engine
+        .test_publisher()
+        .ckpt
+        .as_mut()
+        .unwrap()
+        .block_reads()
+        .cancel_read_owner(owner);
     (ids, waits)
 }
 
@@ -166,7 +172,7 @@ fn candidate_cursor_resumes_waits_mid_scan() {
     );
     assert_eq!(saved, expected);
     assert!(waits > 0, "the scan must wait after returning a prefix");
-    assert!(!engine.block_reads_pending());
+    assert!(!engine.test_maintenance().block_reads_pending());
     replace_uncached_blocks(&mut engine, &config);
     drop(engine);
     std::fs::remove_dir_all(&config.data_dir).unwrap();

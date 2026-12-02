@@ -543,7 +543,7 @@ fn commit_admission_waits_preserve_defaults_triggers_and_command_responses() {
                 assert!(writer.transaction.commit_admission().is_none());
                 assert!(
                     engine
-                        .prepared_transactions
+                        .test_prepared_transactions()
                         .find(ast::PreparedTransactionId::parse("admission").unwrap())
                         .is_none()
                 );
@@ -750,13 +750,14 @@ fn commit_admission_rewinds_generated_wal_after_repeated_cold_row_waits() {
         config.max_spill_generations_per_table,
         Some(Arc::clone(&blocks)),
         engine
+            .test_publisher()
             .temporary_spiller
             .as_ref()
             .map(TemporarySpiller::block_store),
     )
     .unwrap();
-    engine.storage.attach_spill(reader);
-    engine.ckpt = Some(checkpoint);
+    engine.test_storage_mut().attach_spill(reader);
+    engine.test_install_checkpointer(Some(checkpoint));
     // The setup write reads synchronously; only commit admission is cold.
     session.success(
         &mut engine,
@@ -775,12 +776,13 @@ fn commit_admission_rewinds_generated_wal_after_repeated_cold_row_waits() {
         config.max_spill_generations_per_table,
         Some(Arc::clone(&blocks)),
         engine
+            .test_publisher()
             .temporary_spiller
             .as_ref()
             .map(TemporarySpiller::block_store),
     )
     .unwrap();
-    engine.storage.attach_spill(reader);
+    engine.test_storage_mut().attach_spill(reader);
     let rowid = session.transaction.touched()[0].1;
     assert!(matches!(
         engine
@@ -833,7 +835,10 @@ fn commit_admission_rewinds_generated_wal_after_repeated_cold_row_waits() {
         if attempt == 0 {
             let deadline = crate::test_wait::deadline();
             while server.requests.load(Ordering::Acquire) == requests_before {
-                let _ = engine.advance_pending_block_read(0).unwrap();
+                let _ = engine
+                    .test_maintenance()
+                    .advance_pending_block_read(0)
+                    .unwrap();
                 assert!(Instant::now() < deadline, "cold old-row GET was not issued");
                 std::thread::yield_now();
             }
@@ -843,7 +848,10 @@ fn commit_admission_rewinds_generated_wal_after_repeated_cold_row_waits() {
     server.hold_response.store(false, Ordering::Release);
     let deadline = crate::test_wait::deadline();
     loop {
-        let _ = engine.advance_pending_block_read(0).unwrap();
+        let _ = engine
+            .test_maintenance()
+            .advance_pending_block_read(0)
+            .unwrap();
         match crate::mem::guard::forbid_alloc(|| {
             engine.finish_txn(
                 &mut session.transaction,
@@ -878,8 +886,12 @@ fn commit_admission_rewinds_generated_wal_after_repeated_cold_row_waits() {
         output_mark.truncate_unsent(&mut session.send);
         engine.bind_query_connection(session.connection_id);
         status = crate::mem::guard::forbid_alloc(|| {
-            for slot in 0..engine.block_read_slots() {
-                engine.advance_pending_block_read(slot).unwrap();
+            let slots = engine.test_maintenance().block_read_slots();
+            for slot in 0..slots {
+                engine
+                    .test_maintenance()
+                    .advance_pending_block_read(slot)
+                    .unwrap();
             }
             engine
                 .execute_simple_from(
@@ -901,11 +913,12 @@ fn commit_admission_rewinds_generated_wal_after_repeated_cold_row_waits() {
     assert_eq!(status, ExecutionStatus::Complete);
     assert!(error_sqlstates(session.send.readable()).is_empty());
     assert_eq!(data_rows(session.send.readable()), ["2"]);
-    assert!(!engine.block_reads_pending());
+    assert!(!engine.test_maintenance().block_reads_pending());
     let mut truncates = 0;
     let mut updates = 0;
     // Inspect the complete journal after the final engine operation.
     engine
+        .test_shared_mut()
         .wal
         .replay(0, |_, record| {
             match crate::wal::decode_record(record).unwrap() {

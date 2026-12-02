@@ -67,12 +67,24 @@ journal buffer has one lock that keeps commit order, and each transaction's
 journal stage has its own. Only recovery replay and heap compaction need
 exclusive access.
 
+The engine is one shared part and one handle per SQL worker, plus the
+reactor's. The shared part holds storage, the journal and the query
+workspace pool; the publisher's state (commit queue, publication, the
+checkpointer and maintenance scratch) is behind one lock that only an
+exclusive borrow of a handle can take, so no engine call takes a lock its
+caller already holds. A handle holds what one step produces for its
+connection (a pending `COPY`, a result stream hand-off) and the query
+workspace the step selected, which returns to the pool when the step ends.
+Each thread's block reads carry that thread's read owner and atomic read
+scopes, so steps on different workers keep their own.
+
 The pinned time zone table is one read-only process table, and each SQL
 worker installs the engine's error text pool when it starts. Other engine
 state lives in thread-locals: the record shape registry, the published
 execution identity, clocks and diagnostics, and counters and memos that a
 later step compares against (statement effect epochs, remembered write scan
-orders, call-result forms, UUIDv7 time). It moves with the engine:
+orders, UUIDv7 time). It moves with the engine:
+
 the thread that gives up the engine moves these values out and the next one
 moves them in (`src/sql/thread_carry.rs`), so each step sees what one SQL
 thread would have seen. Running steps side by side needs owners for this

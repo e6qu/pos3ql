@@ -466,14 +466,22 @@ server under load and checks recovery.
   the durable buffer, which keeps the single commit order, and a lock per
   transaction stage, claimed by compare-and-swap on its transaction id (lock
   order: stage, then journal).
-- [ ] Split the engine into a shared part and one handle per step. `Engine`
-  still holds per-step outputs (pending `COPY`, result stream hand-off),
-  workspace selection, the read owner, and publisher state (commit queue,
-  publication state, durable position, in-flight publication, checkpoint
-  drive, maintenance scratch) behind `&mut self`; 108 `Engine` methods and
-  232 functions take `&mut Engine`. Publisher state belongs behind one lock
-  the reactor drives, counters and generations become atomics, and outputs
-  move to the step's handle.
+- [x] Split the engine into a shared part and one handle per worker.
+  `EngineShared` (storage, journal, configuration, workspace pool, block
+  reads) is `Send + Sync`, checked at compile time; its counters and
+  generations are atomics, the prepared transactions, notifications and
+  connection counts have their own locks, and the publisher state (commit
+  queue, publication state, in-flight publication, checkpointer, local
+  cleanup, temporary spills, failures, maintenance scratch) is one
+  `Mutex<Publisher>`. Only `&mut Engine` accessors (`publisher`,
+  `maintenance`, `prepared_transactions`, `notify`) lock them, and the guard
+  keeps the handle borrowed, so no engine call can take a lock its caller
+  holds (lock order: publisher, then prepared transactions). Each SQL
+  worker runs its steps on its own `Engine` handle, which holds the step's
+  outputs (pending `COPY`, result stream hand-off, protocol reset) and the
+  query workspace it selected; a workspace moves from the shared pool into
+  the handle and back at the end of the step, so it has one owner at a
+  time.
 - [ ] Run steps side by side. Reads first: a step takes the gate shared
   until its first write or effect, where it waits for the gate exclusively
   before the effect (a restart is free there; see
@@ -486,14 +494,17 @@ server under load and checks recovery.
   counter, and effect-epoch bumps take process-unique values, so marks from
   different connections never compare equal. Left: move the per-session and
   per-statement values (published identity, search path and visibility,
-  clocks, diagnostics, effect epochs, write-order memos, call-result forms,
+  clocks, diagnostics, effect epochs, write-order memos,
   `EXPLAIN (BUFFERS)` misses, UUIDv7 time) into the connection between its
   steps, and give the record shape registry, whose statement-local shapes a
   resumed statement still reads, an owner per connection or a shared lock.
   Storage's single-worker scratch (spill readers, scan and cursor contexts,
   value scratch, index and comparison arenas, collation scratch) needs one
-  copy per worker, and the block store's read owner must be per step
-  instead of global.
+  copy per worker. Done: the block store's read owner and atomic read
+  scopes belong to the calling thread, so each step's reads carry its own
+  owner and mode; whether yielding reads are on at all stays one store
+  setting.
+
 - [ ] Let the reactor serve sockets while steps run, instead of waiting for
   each batch; cancellation, settings changes, termination and notifications
   for a running connection then wait in a per-connection mailbox, and a

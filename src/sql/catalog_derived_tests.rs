@@ -5,7 +5,7 @@ fn schema_name_sequence_arguments_accept_object_identifiers_and_reject_wrong_ari
     let config = test_config("schema-sequence-argument-types");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -71,7 +71,7 @@ fn schema_name_regclass_lookup_preserves_quotes_and_respects_the_search_path() {
     let config = test_config("schema-regclass-search-path");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -143,7 +143,7 @@ fn schema_name_composite_lookup_preserves_private_names_and_layouts() {
     let config = test_config("schema-composite-name-lookup");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut writer = ConfiguredTransactionSession::new(&config, &mut budget);
     let mut reader = ConfiguredTransactionSession::new(&config, &mut budget);
     writer.success(
@@ -184,7 +184,7 @@ fn schema_name_regclass_inquiry_preserves_permission_errors() {
     let config = test_config("schema-regclass-lookup-permissions");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -263,7 +263,7 @@ fn schema_name_sequence_oid_requires_sequence_privilege_without_namespace_lookup
     let config = test_config("schema-sequence-oid-permissions");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -325,7 +325,7 @@ fn schema_rename_preserves_typed_reference_literals_and_leaves_text_unchanged() 
     let config = test_config("schema-typed-reference-literals");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(&mut engine, r#"
         CREATE SCHEMA typed_before;
@@ -385,7 +385,7 @@ fn schema_name_sql_literals_preserve_unicode_quotes_and_long_identifiers() {
     let config = test_config("schema-unicode-sequence-literals");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -421,7 +421,7 @@ fn schema_rename_preserves_bound_sequence_literals_through_commit_and_rollback()
     let config = test_config("schema-sequence-literals");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -594,11 +594,11 @@ fn schema_rename_prepared_owners_remain_reserved_after_empty_disk_recovery() {
                 ["postgres", "t"]
             );
             let prepared = cold
-                .prepared_transactions
+                .test_prepared_transactions()
                 .find(ast::PreparedTransactionId::parse("schema_owner").unwrap())
                 .unwrap();
             let transaction = cold
-                .prepared_transactions
+                .test_prepared_transactions()
                 .slot(prepared)
                 .metadata()
                 .transaction_id;
@@ -750,7 +750,7 @@ fn schema_rename_preserves_public_identity_and_a_replacement_gets_its_own_identi
     let config = test_config("public-schema-identity");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -844,7 +844,7 @@ fn schema_rename_preserves_aliases_and_distinguishes_quoted_schema_names() {
     let config = test_config("bound-schema-qualifiers");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -898,7 +898,7 @@ fn schema_rename_preserves_quoted_search_paths_and_unqualified_bound_queries() {
     let config = test_config("quoted-schema-paths");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -1049,7 +1049,7 @@ fn schema_rename_rewrites_private_materialized_queries_and_index_expressions() {
     let config = test_config("private-schema-query-text");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut writer = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
     let mut reader = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(2);
     writer.success(
@@ -1159,7 +1159,7 @@ fn schema_rename_keeps_names_and_dependent_definitions_private_until_commit() {
         config.transaction_mode = mode;
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut writer =
             ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
         let mut reader =
@@ -1220,7 +1220,7 @@ fn catalog_snapshot_privilege_reports_preserve_selected_grants_and_public_role_r
         let config = test_config("snapshot-grant-reports");
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut writer =
             ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
         let mut reader =
@@ -1283,7 +1283,7 @@ fn catalog_snapshot_column_grants_union_before_calculating_owner_grant_options()
     let config = test_config("snapshot-column-grants");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -1324,7 +1324,7 @@ fn catalog_snapshot_usage_reports_include_domains_collations_and_sequence_acl_ro
     let config = test_config("snapshot-usage-grants");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -1378,7 +1378,7 @@ fn catalog_snapshot_role_reports_join_selected_memberships_and_database_owners()
         let config = test_config("snapshot-role-membership-reports");
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut writer =
             ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
         let mut reader =
@@ -1442,7 +1442,7 @@ fn catalog_snapshot_account_reports_join_selected_roles_memberships_and_settings
         let config = test_config("snapshot-account-reports");
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut writer =
             ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
         let mut reader =
@@ -1518,7 +1518,7 @@ fn catalog_snapshot_schemata_joins_selected_owner_names_and_current_permissions(
     let config = test_config("snapshot-schema-reports");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut writer = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
     let mut reader = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(2);
     writer.success(
@@ -1605,7 +1605,7 @@ fn catalog_snapshot_routine_reports_preserve_definitions_and_check_current_execu
         let config = test_config("snapshot-routine-reports");
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut writer =
             ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
         let mut reader =
@@ -1731,7 +1731,7 @@ fn catalog_snapshot_derived_reports_preserve_rows_without_freezing_current_value
         let config = test_config("derived-catalog-reports");
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut writer =
             ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
         let mut reader =
@@ -1779,7 +1779,7 @@ fn catalog_snapshot_derived_reports_keep_private_edits_and_savepoint_rollback() 
         config.transaction_mode = mode;
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut owner =
             ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
         let mut observer =
@@ -1802,7 +1802,7 @@ fn catalog_snapshot_derived_usage_is_distinct_and_checks_referenced_ownership() 
     let config = test_config("derived-catalog-privileges");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -1918,7 +1918,7 @@ fn catalog_snapshot_privilege_lists_accept_any_grant_and_validate_every_item() {
     let config = test_config("catalog-privilege-lists");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -1965,7 +1965,7 @@ fn catalog_snapshot_derived_permissions_keep_oid_identity_outside_the_search_pat
     let config = test_config("catalog-permission-identities");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -2061,7 +2061,7 @@ fn catalog_snapshot_definition_text_retains_rule_rows_while_view_execution_is_cu
         let config = test_config("catalog-definition-rows");
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut writer =
             ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
         let mut reader =
@@ -2190,7 +2190,7 @@ fn catalog_snapshot_index_hints_follow_existing_or_private_catalog_tuples() {
             config.transaction_mode = mode;
             let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
             let mut engine = Engine::new(&config, &mut budget).unwrap();
-            engine.commit_progress = CommitProgressMode::Reactor;
+            engine.set_commit_progress(CommitProgressMode::Reactor);
             let mut owner =
                 ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
             let mut observer =

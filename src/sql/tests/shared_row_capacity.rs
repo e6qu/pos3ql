@@ -266,7 +266,7 @@ fn global_overlay_pressure_starts_the_first_immutable_generation() {
     assert!(!engine.storage.history_pressure());
     assert!(engine.storage.heap.used() * 100 < engine.storage.heap.capacity() * 65);
     assert!(engine.wal.used_bytes() * 100 < engine.wal.capacity_bytes() * 50);
-    assert!(engine.checkpoint_work_pending());
+    assert!(engine.test_maintenance().checkpoint_work_pending());
     for _ in 0..256 {
         engine
             .advance_wal_publication(
@@ -286,7 +286,7 @@ fn global_overlay_pressure_starts_the_first_immutable_generation() {
         }
     }
     assert_eq!(engine.storage.spill_generation_count(table), 1);
-    engine.finish_local_cleanup().unwrap();
+    engine.test_maintenance().finish_local_cleanup().unwrap();
     assert!(engine.storage.table(table).rows.is_empty());
     session.success(
         &mut engine,

@@ -389,7 +389,7 @@ fn sequence_advances_from_another_transaction_survive_cold_commit_retries() {
     );
     // Keep the writer authority acquired by Engine::new for both checkpoints.
     // Only the row decoder is replaced below to make commit admission cold.
-    let blocks = engine.ckpt.as_ref().unwrap().block_stack();
+    let blocks = engine.test_publisher().ckpt.as_ref().unwrap().block_stack();
     // The setup write reads synchronously; only commit admission is cold.
     session.success(
         &mut engine,
@@ -408,12 +408,13 @@ fn sequence_advances_from_another_transaction_survive_cold_commit_retries() {
         config.max_spill_generations_per_table,
         Some(Arc::clone(&blocks)),
         engine
+            .test_publisher()
             .temporary_spiller
             .as_ref()
             .map(TemporarySpiller::block_store),
     )
     .unwrap();
-    engine.storage.attach_spill(reader);
+    engine.test_storage_mut().attach_spill(reader);
     let rowid = session.transaction.touched()[0].1;
     assert!(matches!(
         engine
@@ -444,7 +445,7 @@ fn sequence_advances_from_another_transaction_survive_cold_commit_retries() {
         })
         .unwrap_err();
         assert_eq!(error.sqlstate, sqlstate::INTERNAL_IO_WAIT);
-        assert!(engine.block_reads_pending());
+        assert!(engine.test_maintenance().block_reads_pending());
         let staged = engine.wal.staged_bytes_for_tests(session.transaction.txid);
         let mut offset = 0;
         let mut scopes = 0;
@@ -472,7 +473,10 @@ fn sequence_advances_from_another_transaction_survive_cold_commit_retries() {
         if attempt == 0 {
             let deadline = crate::test_wait::deadline();
             while server.requests.load(Ordering::Acquire) == requests_before {
-                let _ = engine.advance_pending_block_read(0).unwrap();
+                let _ = engine
+                    .test_maintenance()
+                    .advance_pending_block_read(0)
+                    .unwrap();
                 assert!(Instant::now() < deadline, "cold old-row GET was not issued");
                 std::thread::yield_now();
             }
@@ -493,7 +497,10 @@ fn sequence_advances_from_another_transaction_survive_cold_commit_retries() {
     let deadline = crate::test_wait::deadline();
     loop {
         engine.bind_query_connection(session.connection_id);
-        let _ = engine.advance_pending_block_read(0).unwrap();
+        let _ = engine
+            .test_maintenance()
+            .advance_pending_block_read(0)
+            .unwrap();
         match crate::mem::guard::forbid_alloc(|| {
             engine.finish_txn(
                 &mut session.transaction,
@@ -514,7 +521,7 @@ fn sequence_advances_from_another_transaction_survive_cold_commit_retries() {
         }
     }
     assert!(session.transaction.commit_admission().is_none());
-    assert!(!engine.block_reads_pending());
+    assert!(!engine.test_maintenance().block_reads_pending());
     let query = "SELECT id FROM cold_commit_rows";
     let mut status = session.execute_status(&mut engine, query, true);
     let deadline = crate::test_wait::deadline();
@@ -529,8 +536,12 @@ fn sequence_advances_from_another_transaction_survive_cold_commit_retries() {
         output_mark.truncate_unsent(&mut session.send);
         engine.bind_query_connection(session.connection_id);
         status = crate::mem::guard::forbid_alloc(|| {
-            for slot in 0..engine.block_read_slots() {
-                engine.advance_pending_block_read(slot).unwrap();
+            let slots = engine.test_maintenance().block_read_slots();
+            for slot in 0..slots {
+                engine
+                    .test_maintenance()
+                    .advance_pending_block_read(slot)
+                    .unwrap();
             }
             engine
                 .execute_simple_from(
@@ -557,6 +568,7 @@ fn sequence_advances_from_another_transaction_survive_cold_commit_retries() {
     let mut sequence_advances = 0;
     // Inspect the complete journal after the final engine operation.
     engine
+        .test_shared_mut()
         .wal
         .replay(0, |_, record| {
             match crate::wal::decode_record(record).unwrap() {
@@ -583,7 +595,7 @@ fn sequence_advances_from_another_transaction_survive_cold_commit_retries() {
         .unwrap();
     assert_eq!((truncates, updates, sequence_advances), (1, 1, 1));
     // Embedded command completion releases unused read-ahead before maintenance.
-    assert!(!engine.block_reads_pending());
+    assert!(!engine.test_maintenance().block_reads_pending());
     assert!(crate::mem::guard::forbid_alloc(|| engine.checkpoint()).unwrap());
     drop((session, publisher, engine, blocks));
     std::fs::remove_dir_all(&config.data_dir).unwrap();

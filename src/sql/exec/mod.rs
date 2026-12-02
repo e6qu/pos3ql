@@ -31296,7 +31296,7 @@ pub(crate) fn execute_anonymous_plpgsql<'a>(
         source,
         PlpgsqlProgramKind::Anonymous,
         0,
-        &engine.storage,
+        &engine.shared.storage,
         txn.txid,
         arena,
         &|_| None,
@@ -31372,7 +31372,7 @@ pub(crate) fn execute_event_trigger<'a>(
         routine.body.as_str(),
         PlpgsqlProgramKind::EventTrigger,
         0,
-        &engine.storage,
+        &engine.shared.storage,
         txn.txid,
         arena,
         &|name| routine_parameter_type(routine, name),
@@ -33319,14 +33319,14 @@ impl PlpgsqlExecHost<'_> {
     fn storage(&self) -> &Storage {
         match self {
             Self::Atomic { storage, .. } => storage,
-            Self::Routine { engine, .. } => &engine.storage,
+            Self::Routine { engine, .. } => &engine.shared.storage,
         }
     }
 
     fn storage_mut(&mut self) -> &Storage {
         match self {
             Self::Atomic { storage, .. } => storage,
-            Self::Routine { engine, .. } => &engine.storage,
+            Self::Routine { engine, .. } => &engine.shared.storage,
         }
     }
 
@@ -33434,8 +33434,10 @@ impl PlpgsqlExecHost<'_> {
         drop(engine.begin_command_snapshot(txn, true, false, false, false)?);
         if retained {
             txn.write_completion_boundary = Some(super::txn::WriteCompletionBoundary {
-                mark: txn
-                    .statement_mark(engine.wal.stage_mark(txn.txid), engine.storage.lock_mark()),
+                mark: txn.statement_mark(
+                    engine.shared.wal.stage_mark(txn.txid),
+                    engine.shared.storage.lock_mark(),
+                ),
                 command: txn.command_id(),
                 depth: txn.trigger_depth(),
                 retained: true,
@@ -33459,7 +33461,7 @@ impl<'s, 'a, 'b> TriggerExecContext<'s, 'a, 'b> {
     /// Loads PL/pgSQL into the session before a trigger function compiles.
     fn load_plpgsql(&mut self) -> Result<(), SqlError> {
         let storage = match &self.host {
-            PlpgsqlExecHost::Routine { engine, .. } => &engine.storage,
+            PlpgsqlExecHost::Routine { engine, .. } => &engine.shared.storage,
             PlpgsqlExecHost::Atomic { storage, .. } => &**storage,
         };
         let txid = self.txn.txid;
@@ -33481,8 +33483,8 @@ impl<'s, 'a, 'b> TriggerExecContext<'s, 'a, 'b> {
         };
         Some((
             self.txn.statement_mark(
-                engine.wal.stage_mark(self.txn.txid),
-                engine.storage.lock_mark(),
+                engine.shared.wal.stage_mark(self.txn.txid),
+                engine.shared.storage.lock_mark(),
             ),
             retained,
         ))
@@ -33542,7 +33544,7 @@ impl<'s, 'a, 'b> TriggerExecContext<'s, 'a, 'b> {
                 cursors,
                 ..
             } => (
-                &engine.storage,
+                &engine.shared.storage,
                 TriggerServices::new(guc.seq_session(), cursors, engine.work.row_cursor_buffers()),
             ),
         };
@@ -33632,7 +33634,7 @@ fn execute_procedural_query<T>(
             let snapshot = if fresh_snapshot {
                 crate::storage::SNAPSHOT_ALL
             } else {
-                engine.storage.read_snapshot()
+                engine.shared.storage.read_snapshot()
             };
             let arena = context.arena;
             engine
@@ -34416,7 +34418,9 @@ fn eval_procedural_expression_in<'a>(
                     site.text,
                     prepared.bindings,
                     arena,
-                    |parser| super::type_inputs::validate_restored(parser, &engine.storage, txid),
+                    |parser| {
+                        super::type_inputs::validate_restored(parser, &engine.shared.storage, txid)
+                    },
                 )
             })?
         }
@@ -34428,7 +34432,7 @@ fn eval_procedural_expression_in<'a>(
         Some(relations) => super::query::bind_materialized_expression(
             expression,
             relations,
-            &engine.storage,
+            &engine.shared.storage,
             txid,
             arena,
         )?,
@@ -34437,7 +34441,7 @@ fn eval_procedural_expression_in<'a>(
     let snapshot = if row.invocation.fresh_snapshots {
         crate::storage::SNAPSHOT_ALL
     } else {
-        engine.storage.read_snapshot()
+        engine.shared.storage.read_snapshot()
     };
     let mut execute = || {
         engine
@@ -35383,8 +35387,8 @@ fn execute_bound_plpgsql_utility<'a>(
                             responder,
                             |engine, txn, _, _, _, responder| {
                                 super::exec::create_schema(
-                                    &engine.storage,
-                                    &engine.wal,
+                                    &engine.shared.storage,
+                                    &engine.shared.wal,
                                     txn,
                                     name,
                                     authorization,
@@ -35454,12 +35458,12 @@ fn execute_bound_plpgsql_utility<'a>(
                                 let schema_path =
                                     crate::sql::eval::quote_ident_str(name, context.arena)?;
                                 let role = guc.current_role();
-                                let path = engine.storage.compute_path(
+                                let path = engine.shared.storage.compute_path(
                                     schema_path,
                                     role.as_str(),
                                     context.txn.txid,
                                 );
-                                let old_path = engine.storage.swap_path(path);
+                                let old_path = engine.shared.storage.swap_path(path);
                                 let outcome = context.responder.without_query_output(|responder| {
                                     engine.execute_routine_utility(
                                         requalified,
@@ -35471,8 +35475,8 @@ fn execute_bound_plpgsql_utility<'a>(
                                         responder,
                                         |engine, txn, _, _, _, responder| {
                                             super::exec::create_view(
-                                                &engine.storage,
-                                                &engine.wal,
+                                                &engine.shared.storage,
+                                                &engine.shared.wal,
                                                 txn,
                                                 super::exec::CreateViewCommand {
                                                     name: view_name,
@@ -35495,7 +35499,7 @@ fn execute_bound_plpgsql_utility<'a>(
                                         },
                                     )
                                 });
-                                engine.storage.swap_path(old_path);
+                                engine.shared.storage.swap_path(old_path);
                                 outcome
                             };
                             routine_utility_outcome(outcome)?;
@@ -35548,16 +35552,16 @@ fn execute_bound_plpgsql_utility<'a>(
             responder,
             |engine, txn, sqlprep, cursors, guc, responder| match query.statement {
                 Stmt::CreateTable(command) => super::exec::create_table(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     context.arena,
                     responder,
                 ),
                 Stmt::DropTable(command) => super::exec::drop_table(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     command,
@@ -35570,8 +35574,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_schema(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     super::exec::SchemaDropTarget::Named {
@@ -35584,8 +35588,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::AlterSchema { name, action } => super::exec::alter_schema(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *action,
@@ -35598,7 +35602,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     role,
                     if_exists,
                 } => super::exec::alter_owner(
-                    &engine.storage,
+                    &engine.shared.storage,
                     txn,
                     *kind,
                     name,
@@ -35607,15 +35611,15 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::AlterLargeObjectOwner { oid, role } => super::exec::alter_large_object_owner(
-                    &engine.storage,
+                    &engine.shared.storage,
                     txn,
                     *oid,
                     role,
                     responder,
                 ),
                 Stmt::AlterTable(command) => super::exec::alter_table(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     command,
@@ -35629,8 +35633,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     location,
                     options,
                 } => super::exec::create_tablespace(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::CreateTablespaceCommand {
                         name,
@@ -35641,16 +35645,16 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::AlterTablespace { name, action } => super::exec::alter_tablespace(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *action,
                     responder,
                 ),
                 Stmt::DropTablespace { name, if_exists } => super::exec::drop_tablespace(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *if_exists,
@@ -35661,8 +35665,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     method_type,
                     handler,
                 } => super::exec::create_access_method(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *method_type,
@@ -35674,8 +35678,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_access_method(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -35689,18 +35693,18 @@ fn execute_bound_plpgsql_utility<'a>(
                     let template = options.template.unwrap_or("template1");
                     let mut connections = engine.database_connection_count(template, txn.txid);
                     if engine
-                        .storage
+                        .shared.storage
                         .database_slot(template, txn.txid)
                         .is_some_and(|slot| {
-                            engine.storage.database(slot).oid
-                                == engine.storage.current_database_oid()
+                            engine.shared.storage.database(slot).oid
+                                == engine.shared.storage.current_database_oid()
                         })
                     {
                         connections = connections.saturating_sub(1);
                     }
                     super::exec::create_database(
-                        &engine.storage,
-                        &engine.wal,
+                        &engine.shared.storage,
+                        &engine.shared.wal,
                         txn,
                         name,
                         *options,
@@ -35711,8 +35715,8 @@ fn execute_bound_plpgsql_utility<'a>(
                 Stmt::AlterDatabase { name, action } => {
                     let connections = engine.database_connection_count(name, txn.txid);
                     super::exec::alter_database(
-                        &engine.storage,
-                        &engine.wal,
+                        &engine.shared.storage,
+                        &engine.shared.wal,
                         txn,
                         super::exec::AlterDatabaseCommand {
                             name,
@@ -35733,8 +35737,8 @@ fn execute_bound_plpgsql_utility<'a>(
                 } => {
                     let connections = engine.database_connection_count(name, txn.txid);
                     super::exec::drop_database(
-                        &engine.storage,
-                        &engine.wal,
+                        &engine.shared.storage,
+                        &engine.shared.wal,
                         txn,
                         super::exec::DropDatabaseCommand {
                             name,
@@ -35759,8 +35763,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     option_order,
                     sql,
                 } => super::exec::create_view(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::CreateViewCommand {
                         name,
@@ -35784,8 +35788,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     action,
                 } => super::exec::alter_view(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::AlterViewCommand {
                         name: *name,
@@ -35800,8 +35804,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     action,
                 } => super::exec::alter_materialized_view(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     *name,
@@ -35812,8 +35816,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateRule(rule) => super::exec::create_rule(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     rule,
                     guc.search_path().as_str(),
@@ -35825,8 +35829,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     table,
                     new_name,
                 } => super::exec::alter_rule(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *table,
@@ -35834,37 +35838,37 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::DropRule(rule) => super::exec::drop_rule(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     *rule,
                     context.arena,
                     responder,
                 ),
                 Stmt::CreateCast(cast) => super::exec::create_cast(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     cast,
                     responder,
                 ),
                 Stmt::DropCast(cast) => super::exec::drop_cast(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     *cast,
                     responder,
                 ),
                 Stmt::CreateOperator(operator) => super::exec::create_operator(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     operator,
                     responder,
                 ),
                 Stmt::AlterOperator { identity, action } => super::exec::alter_operator(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     *identity,
                     *action,
@@ -35875,8 +35879,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_operators(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -35887,16 +35891,16 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateOperatorFamily { name, .. } => super::exec::create_operator_family(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     *name,
                     responder,
                 ),
                 Stmt::AlterOperatorFamily { name, action, .. } => {
                     super::exec::alter_operator_family(
-                        &engine.storage,
-                        &engine.wal,
+                        &engine.shared.storage,
+                        &engine.shared.wal,
                         txn,
                         *name,
                         *action,
@@ -35909,8 +35913,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                     ..
                 } => super::exec::drop_operator_families(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     names,
                     *if_exists,
@@ -35918,15 +35922,15 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateOperatorClass(class) => super::exec::create_operator_class(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     class,
                     responder,
                 ),
                 Stmt::AlterOperatorClass { name, action, .. } => super::exec::alter_operator_class(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     *name,
                     *action,
@@ -35938,8 +35942,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                     ..
                 } => super::exec::drop_operator_classes(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -35953,8 +35957,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     routine, context.arena, txn, sqlprep, cursors, guc, responder,
                 ),
                 Stmt::CreateAggregate(aggregate) => super::exec::create_aggregate(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     aggregate,
                     context.arena,
@@ -35965,8 +35969,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     routine,
                     actions,
                 } => super::exec::alter_routine(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::AlterRoutineCommand {
                         kind: *kind,
@@ -35978,8 +35982,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::AlterAggregate { aggregate, action } => super::exec::alter_aggregate(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     aggregate,
                     *action,
@@ -35991,8 +35995,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_routine(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36010,8 +36014,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_routine(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36029,8 +36033,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_routine(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36048,8 +36052,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_aggregate(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36064,8 +36068,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     options,
                     memberships,
                 } => super::exec::create_role(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::CreateRoleRequest {
                         name,
@@ -36076,8 +36080,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::AlterRole { role, options } => super::exec::alter_role(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     *role,
                     options,
@@ -36085,8 +36089,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::AlterRoleRename { role, new_name } => super::exec::rename_role(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     *role,
                     new_name,
@@ -36097,8 +36101,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     database,
                     action,
                 } => super::exec::alter_role_setting(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     *role,
                     *database,
@@ -36107,8 +36111,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::DropRole { names, if_exists } => super::exec::drop_role(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     guc,
                     names,
@@ -36123,8 +36127,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     options,
                     grantor,
                 } => super::exec::grant_role(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::GrantRoleRequest {
                         syntax: *syntax,
@@ -36144,8 +36148,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     grantor,
                     cascade,
                 } => super::exec::revoke_role(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::RevokeRoleRequest {
                         syntax: *syntax,
@@ -36165,7 +36169,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     grant_option,
                     grantor,
                 } => super::exec::grant_privileges(
-                    &engine.storage,
+                    &engine.shared.storage,
                     txn,
                     context.arena,
                     privileges,
@@ -36183,7 +36187,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     grantor,
                     cascade,
                 } => super::exec::revoke_privileges(
-                    &engine.storage,
+                    &engine.shared.storage,
                     txn,
                     context.arena,
                     *grant_option_only,
@@ -36201,7 +36205,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     grant_option,
                     grantor,
                 } => super::exec::grant_parameter_privileges(
-                    &engine.storage,
+                    &engine.shared.storage,
                     txn,
                     super::exec::ParameterGrantCommand {
                         target: super::exec::ParameterPrivilegeTarget {
@@ -36222,7 +36226,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     grantor,
                     cascade,
                 } => super::exec::revoke_parameter_privileges(
-                    &engine.storage,
+                    &engine.shared.storage,
                     txn,
                     context.arena,
                     super::exec::ParameterRevokeCommand {
@@ -36242,7 +36246,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     schemas,
                     action,
                 } => super::exec::alter_default_privileges(
-                    &engine.storage,
+                    &engine.shared.storage,
                     txn,
                     roles,
                     schemas,
@@ -36251,8 +36255,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::ReassignOwned { roles, new_owner } => super::exec::reassign_owned(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     roles,
                     new_owner,
@@ -36260,8 +36264,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::DropOwned { roles, cascade } => super::exec::drop_owned(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     roles,
@@ -36275,8 +36279,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_view(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     names,
@@ -36287,15 +36291,15 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateCollation(command) => super::exec::create_collation(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::AlterCollation { name, action } => super::exec::alter_collation(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *action,
@@ -36306,8 +36310,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_collation(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     name,
@@ -36318,15 +36322,15 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateConversion(command) => super::exec::create_conversion(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::AlterConversion { name, action } => super::exec::alter_conversion(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *action,
@@ -36337,8 +36341,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_conversion(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *if_exists,
@@ -36346,16 +36350,16 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateTrigger(trigger) => super::exec::create_trigger(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     trigger,
                     context.arena,
                     responder,
                 ),
                 Stmt::AlterTrigger { trigger, action } => super::exec::alter_trigger(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     trigger,
                     *action,
@@ -36366,8 +36370,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_trigger(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     trigger,
                     *if_exists,
@@ -36375,16 +36379,16 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreatePolicy(policy) => super::exec::create_policy(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     policy,
                     context.arena,
                     responder,
                 ),
                 Stmt::AlterPolicy(policy) => super::exec::alter_policy(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     policy,
                     context.arena,
@@ -36395,8 +36399,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_policy(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     policy,
                     *if_exists,
@@ -36404,16 +36408,16 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateStatistics(statistics) => super::exec::create_statistics(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     statistics,
                     context.arena,
                     responder,
                 ),
                 Stmt::AlterStatistics { name, action } => super::exec::alter_statistics(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *action,
@@ -36424,8 +36428,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_statistics(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     names,
                     *if_exists,
@@ -36441,8 +36445,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     publish_via_partition_root,
                     publish_generated_columns,
                 } => super::exec::create_publication(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *all_tables,
@@ -36455,8 +36459,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     context.arena,
                 ),
                 Stmt::AlterPublication { name, action } => super::exec::alter_publication(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *action,
@@ -36464,8 +36468,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     context.arena,
                 ),
                 Stmt::DropPublication { names, if_exists } => super::exec::drop_publication(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     names,
                     *if_exists,
@@ -36477,8 +36481,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     publications,
                     options,
                 } => super::exec::create_subscription(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::CreateSubscriptionCommand {
                         name,
@@ -36490,16 +36494,16 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::AlterSubscription { name, action } => super::exec::alter_subscription(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *action,
                     responder,
                 ),
                 Stmt::DropSubscription { name, if_exists } => super::exec::drop_subscription(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *if_exists,
@@ -36507,16 +36511,16 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateTextSearchParser(command) => super::exec::create_text_search_parser(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::CreateTextSearchTemplate(command) => {
                     super::exec::create_text_search_template(
-                        &engine.storage,
-                        &engine.wal,
+                        &engine.shared.storage,
+                        &engine.shared.wal,
                         txn,
                         command,
                         responder,
@@ -36524,8 +36528,8 @@ fn execute_bound_plpgsql_utility<'a>(
                 }
                 Stmt::CreateTextSearchDictionary(command) => {
                     super::exec::create_text_search_dictionary(
-                        &engine.storage,
-                        &engine.wal,
+                        &engine.shared.storage,
+                        &engine.shared.wal,
                         txn,
                         command,
                         responder,
@@ -36533,16 +36537,16 @@ fn execute_bound_plpgsql_utility<'a>(
                 }
                 Stmt::CreateTextSearchConfiguration(command) => {
                     super::exec::create_text_search_configuration(
-                        &engine.storage,
-                        &engine.wal,
+                        &engine.shared.storage,
+                        &engine.shared.wal,
                         txn,
                         command,
                         responder,
                     )
                 }
                 Stmt::AlterTextSearch { kind, name, action } => super::exec::alter_text_search(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     *kind,
                     name,
@@ -36555,8 +36559,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_text_search(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36568,15 +36572,15 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateEventTrigger(command) => super::exec::create_event_trigger(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::AlterEventTrigger { name, action } => super::exec::alter_event_trigger(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *action,
@@ -36587,8 +36591,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_event_trigger(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *if_exists,
@@ -36597,8 +36601,8 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateForeignDataWrapper(command) => {
                     super::exec::create_foreign_data_wrapper(
-                        &engine.storage,
-                        &engine.wal,
+                        &engine.shared.storage,
+                        &engine.shared.wal,
                         txn,
                         command,
                         responder,
@@ -36606,8 +36610,8 @@ fn execute_bound_plpgsql_utility<'a>(
                 }
                 Stmt::AlterForeignDataWrapper { name, action } => {
                     super::exec::alter_foreign_data_wrapper(
-                        &engine.storage,
-                        &engine.wal,
+                        &engine.shared.storage,
+                        &engine.shared.wal,
                         txn,
                         name,
                         *action,
@@ -36619,8 +36623,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_foreign_data_wrapper(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36631,15 +36635,15 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateForeignServer(command) => super::exec::create_foreign_server(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::AlterForeignServer { name, action } => super::exec::alter_foreign_server(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *action,
@@ -36650,8 +36654,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_foreign_server(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36662,37 +36666,37 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateUserMapping(command) => super::exec::create_user_mapping(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::AlterUserMapping(command) => super::exec::alter_user_mapping(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::DropUserMapping(command) => super::exec::drop_user_mapping(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::CreateForeignTable(command) => super::exec::create_foreign_table(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     context.arena,
                     responder,
                 ),
                 Stmt::DropForeignTable(command) => super::exec::drop_foreign_table(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     command,
@@ -36701,8 +36705,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::AlterForeignTable(command) => super::exec::alter_foreign_table(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     super::exec::ForeignTableAlterRuntime {
@@ -36713,8 +36717,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::ImportForeignSchema(command) => super::exec::import_foreign_schema(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     context.arena,
@@ -36730,8 +36734,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     options,
                     persistence,
                 } => super::exec::create_table_as(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     columns,
@@ -36748,8 +36752,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::RefreshMaterializedView { name } => super::exec::refresh_materialized_view(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     guc.seq_session(),
@@ -36762,8 +36766,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_materialized_view(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     names,
@@ -36779,8 +36783,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     options,
                     persistence,
                 } => super::exec::create_sequence(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::CreateSequenceCommand {
                         name,
@@ -36795,8 +36799,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     action,
                 } => super::exec::alter_sequence(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::AlterSequenceCommand {
                         name,
@@ -36812,8 +36816,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_sequence(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36824,16 +36828,16 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateDomain(command) => super::exec::create_domain(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     command,
                     context.arena,
                     responder,
                 ),
                 Stmt::AlterDomain { name, action } => super::exec::alter_domain(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     action,
@@ -36845,8 +36849,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_domain(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     names,
@@ -36857,8 +36861,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateEnum { name, labels } => super::exec::create_enum(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     labels,
@@ -36866,16 +36870,16 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateComposite { name, fields } => super::exec::create_composite(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     fields,
                     responder,
                 ),
                 Stmt::AlterType { name, action } => super::exec::alter_type(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     action,
@@ -36887,8 +36891,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     cascade,
                 } => super::exec::drop_type(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     &mut engine.dml_scratch,
                     names,
@@ -36916,8 +36920,8 @@ fn execute_bound_plpgsql_utility<'a>(
                 } => {
                     let default_tablespace = guc.default_tablespace();
                     super::exec::create_index(
-                        &engine.storage,
-                        &engine.wal,
+                        &engine.shared.storage,
+                        &engine.shared.wal,
                         txn,
                         super::exec::CreateIndexCommand {
                             name: *name,
@@ -36947,8 +36951,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     if_exists,
                     action,
                 } => super::exec::alter_index(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     name,
                     *if_exists,
@@ -36962,8 +36966,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     target,
                     nowait,
                 } => super::exec::alter_indexes_tablespace(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::AlterIndexesTablespaceCommand {
                         source,
@@ -36979,8 +36983,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     target,
                     nowait,
                 } => super::exec::alter_tables_tablespace(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::AlterTablesTablespaceCommand {
                         source,
@@ -36997,8 +37001,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     build,
                     cascade,
                 } => super::exec::drop_index(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::DropIndexCommand {
                         names,
@@ -37014,8 +37018,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     name,
                     options,
                 } => super::exec::reindex(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     super::exec::ReindexCommand {
                         target: *target,
@@ -37026,8 +37030,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::Cluster { target, verbose } => super::exec::cluster(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     *target,
                     *verbose,
@@ -37039,7 +37043,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     restart_identity,
                     cascade,
                 } => super::exec::truncate(
-                    &engine.storage,
+                    &engine.shared.storage,
                     txn,
                     context.arena,
                     &mut TriggerServices::new(
@@ -37053,7 +37057,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::SetRole { role, local, reset } => super::exec::set_role(
-                    &engine.storage,
+                    &engine.shared.storage,
                     txn,
                     guc,
                     *role,
@@ -37063,7 +37067,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::SetSessionAuthorization { role, local, reset } => {
                     super::exec::set_session_authorization(
-                        &engine.storage,
+                        &engine.shared.storage,
                         txn,
                         guc,
                         *role,
@@ -37109,7 +37113,7 @@ fn execute_bound_plpgsql_utility<'a>(
                         responder.command_complete("SET")?;
                         Ok(Ok(()))
                     } else {
-                        match super::apply_current_transaction_setting(&engine.storage, txn, *characteristics) {
+                        match super::apply_current_transaction_setting(&engine.shared.storage, txn, *characteristics) {
                             Ok(()) => {
                                 responder.command_complete("SET")?;
                                 Ok(Ok(()))
@@ -37119,8 +37123,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     }
                 }
                 Stmt::AlterSystem { name, value } => super::exec::alter_system(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     *name,
                     *value,
@@ -37210,8 +37214,8 @@ fn execute_bound_plpgsql_utility<'a>(
                     },
                 ),
                 Stmt::Comment { target, text } => super::exec::comment(
-                    &engine.storage,
-                    &engine.wal,
+                    &engine.shared.storage,
+                    &engine.shared.wal,
                     txn,
                     target,
                     *text,
@@ -37577,8 +37581,12 @@ fn execute_rewritten_nested_write<'a>(
         )));
     };
     let engine = &mut **engine;
-    let mut command =
-        enter_write_command(context.txn, &engine.storage, progress.as_deref_mut(), false)?;
+    let mut command = enter_write_command(
+        context.txn,
+        &engine.shared.storage,
+        progress.as_deref_mut(),
+        false,
+    )?;
     let txn = &mut *command;
     let parent_boundary = txn.write_completion_boundary;
     txn.write_completion_boundary =
@@ -37596,7 +37604,7 @@ fn execute_rewritten_nested_write<'a>(
     let row_buffers = engine.work.row_cursor_buffers();
     let outcome = responder.without_query_output(|responder| {
         super::Engine::execute_data_modification(
-            &engine.storage,
+            &engine.shared.storage,
             &mut engine.dml_scratch,
             arena,
             statement,
@@ -37731,9 +37739,9 @@ fn execute_plpgsql_dynamic_explain(
             };
             // The analyzed statement runs as a new command of the routine,
             // seeing the changes of the commands before it.
-            let mut command = txn.enter_trigger_sql(&engine.storage)?;
+            let mut command = txn.enter_trigger_sql(&engine.shared.storage)?;
             let txn = &mut *command;
-            let (before_wal_records, before_wal_bytes) = engine.wal.stage_stats(txn.txid);
+            let (before_wal_records, before_wal_bytes) = engine.shared.wal.stage_stats(txn.txid);
             let touched_mark = txn.touched().len();
             let started = std::time::Instant::now();
             responder.begin_discard_query_output(options.serialize);
@@ -37771,7 +37779,7 @@ fn execute_plpgsql_dynamic_explain(
                 Ok(Ok(())) => {}
             }
             let elapsed_micros = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            let (after_wal_records, after_wal_bytes) = engine.wal.stage_stats(txn.txid);
+            let (after_wal_records, after_wal_bytes) = engine.shared.wal.stage_stats(txn.txid);
             let (row_wal_records, row_wal_bytes) =
                 engine.explained_row_wal_stats(txn, touched_mark)?;
             Some(super::explain::ExplainActual {
@@ -37828,9 +37836,9 @@ fn begin_trigger_subtransaction(
             cursors,
             ..
         } => {
-            let wal = engine.wal.stage_mark(context.txn.txid);
+            let wal = engine.shared.wal.stage_mark(context.txn.txid);
             super::txn::establish_savepoint(
-                &engine.storage,
+                &engine.shared.storage,
                 context.txn,
                 guc,
                 "__trigger_exception__",
@@ -37858,7 +37866,7 @@ fn release_trigger_subtransaction(
 ) -> Result<(), SqlError> {
     match &mut context.host {
         PlpgsqlExecHost::Routine { engine, guc, .. } => {
-            super::txn::release_savepoint(&engine.storage, context.txn, guc, boundary.index)
+            super::txn::release_savepoint(&engine.shared.storage, context.txn, guc, boundary.index)
         }
         PlpgsqlExecHost::Atomic { storage, .. } => super::guc::with_active_state(|guc| {
             super::txn::release_savepoint(storage, context.txn, guc, boundary.index)
@@ -37884,7 +37892,9 @@ fn rollback_trigger_subtransaction(
     } = &mut context.host
     {
         engine.rollback_to_savepoint(context.txn, boundary.index, guc, Some(cursors))?;
-        let identity = boundary.identity.refresh(&engine.storage, context.txn.txid);
+        let identity = boundary
+            .identity
+            .refresh(&engine.shared.storage, context.txn.txid);
         super::eval::funcs::system::set_current_user(identity);
         engine.publish_session_context(guc, context.txn, identity.as_str())?;
     } else {
@@ -40318,7 +40328,7 @@ fn prepare_static_plpgsql_statement<'a>(
                     |parser| {
                         super::type_inputs::validate_restored(
                             parser,
-                            &engine.storage,
+                            &engine.shared.storage,
                             context.txn.txid,
                         )
                     },
@@ -40344,7 +40354,7 @@ fn prepare_static_plpgsql_statement<'a>(
                 site.text,
                 site.positionals,
                 prepared.bindings,
-                &engine.storage,
+                &engine.shared.storage,
                 context.txn.txid,
                 context.arena,
             )?,
@@ -40357,7 +40367,7 @@ fn prepare_static_plpgsql_statement<'a>(
                 site.text,
                 site.positionals,
                 prepared.bindings,
-                &engine.storage,
+                &engine.shared.storage,
                 context.txn.txid,
                 context.arena,
             )?,
@@ -40373,7 +40383,7 @@ fn prepare_static_plpgsql_statement<'a>(
                 site.text,
                 site.positionals,
                 prepared.bindings,
-                &engine.storage,
+                &engine.shared.storage,
                 context.txn.txid,
                 context.arena,
             )?;

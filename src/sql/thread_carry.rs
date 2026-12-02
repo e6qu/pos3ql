@@ -4,7 +4,7 @@
 //! built at startup, values a step publishes and the reactor's later engine calls read (the
 //! execution identity, search path, clocks, pending diagnostics), and
 //! counters and memos that later steps compare against (effect epochs,
-//! remembered write scan orders, call-result forms, UUIDv7 time). When one
+//! remembered write scan orders, UUIDv7 time). When one
 //! thread ran every step these were simply that thread's. With SQL workers,
 //! the thread that holds the engine changes: the reactor between batches, a
 //! worker during a step. [`ThreadState::leave`] moves the values out of the

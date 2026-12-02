@@ -3592,8 +3592,7 @@ fn sequence_values_slot_reuse_and_replay_reject_stale_creation_and_receipts() {
             .unwrap()
             .unwrap();
         storage.finish_sequence_change(dropped, CatalogDdlDecision::Commit);
-        let replacement =
-            create_native_sequence(&storage, "new_serial", native_sequence_spec());
+        let replacement = create_native_sequence(&storage, "new_serial", native_sequence_spec());
         assert_eq!(replacement, sequence);
         assert_eq!(storage.sequence_value_for(replacement, 0), (1, false));
         assert!(!storage.sequence_value_image_for(replacement, 0).3);
@@ -8097,14 +8096,17 @@ fn atomic_block_reads_scratch_reuses_two_sources_and_preserves_live_leases() {
         let mut lease = try_source_scratch(&reader.local().scratch, "row scratch", second).unwrap();
         lease.index_buf[0] = 22;
         drop(lease);
-        let first_lease = try_source_scratch(&reader.local().scratch, "row scratch", first).unwrap();
+        let first_lease =
+            try_source_scratch(&reader.local().scratch, "row scratch", first).unwrap();
         assert_eq!(first_lease.index_buf[0], 11);
-        let second_lease = try_source_scratch(&reader.local().scratch, "row scratch", second).unwrap();
+        let second_lease =
+            try_source_scratch(&reader.local().scratch, "row scratch", second).unwrap();
         assert_eq!(second_lease.index_buf[0], 22);
         assert!(try_source_scratch(&reader.local().scratch, "row scratch", first).is_none());
         assert!(try_source_scratch(&reader.local().scratch, "row scratch", None).is_none());
         drop(first_lease);
-        let mut available = try_source_scratch(&reader.local().scratch, "row scratch", None).unwrap();
+        let mut available =
+            try_source_scratch(&reader.local().scratch, "row scratch", None).unwrap();
         available.index_buf[0] = 33;
         assert_eq!(second_lease.index_buf[0], 22);
     });

@@ -2135,8 +2135,8 @@ pub(crate) struct RoutineInvocationState {
     reads_writes: Cell<bool>,
     inputs: input_progress::RoutineInputs,
     /// Where each uncorrelated subquery the statement keeps the value of
-    /// (PostgreSQL's initPlan) first ran, keyed by its expression's address
-    /// and the count of earlier evaluations of that expression in the same
+    /// (PostgreSQL's initPlan) first ran, keyed by its expression's identity
+    /// across attempts and the count of earlier evaluations of that expression in the same
     /// attempt (a `BETWEEN` operand keeps one value per copy).
     initplans: RefCell<crate::mem::arena::RetainedList<InitPlanStart>>,
     /// Each kept subquery's evaluations so far in the current attempt.
@@ -2344,7 +2344,7 @@ pub(crate) fn kept_foreign_row(
 /// started.
 #[derive(Clone, Copy)]
 pub(super) struct InitPlanStart {
-    node: usize,
+    node: crate::sql::NodeIdentity,
     occurrence: u32,
     position: InvocationPosition,
     replay: Option<super::sequence::StatementReplayStart>,
@@ -2352,7 +2352,7 @@ pub(super) struct InitPlanStart {
 
 #[derive(Clone, Copy)]
 pub(super) struct InitPlanCount {
-    node: usize,
+    node: crate::sql::NodeIdentity,
     attempt: u64,
     count: u32,
 }
@@ -2471,7 +2471,7 @@ pub(crate) fn evaluate_initplan<T>(
             return evaluate();
         };
         invocations.require_arena(arena)?;
-        let key = node as usize;
+        let key = crate::sql::NodeIdentity::of(node);
         let here = invocations.position();
         let attempt = invocations.attempt.get();
         let occurrence = {
@@ -2556,7 +2556,7 @@ pub(crate) fn evaluate_initplan<T>(
 
 /// Forgets where the active log's kept subqueries first ran, when a write
 /// step that evaluated them finished and the next step's expressions may
-/// reuse their addresses.
+/// reuse their identities.
 pub(crate) fn forget_initplans() {
     with_active_routine_invocations(|context| {
         if let Some((invocations, _)) = context {

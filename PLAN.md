@@ -575,7 +575,10 @@ server under load and checks recovery.
   between batches, when no step runs, and returns it cleared before the next
   batch. A panic on any server thread aborts the process after printing its
   report, whatever the build's panic strategy, so a dead worker cannot
-  leave the server hung.
+  leave the server hung. A parked statement may resume in another workspace,
+  where it is analysed again at other addresses, so the routine invocation
+  log knows each kept uncorrelated subquery (initPlan) by its offset in the
+  workspace's arenas (`NodeIdentity`) and replays it where it first ran.
 - [x] Run reads side by side. A step picks its gate mode before it starts:
   shared for a read (`SELECT`, set operation, `SHOW`, `EXPLAIN` without
   row locks or a data-modifying `WITH`) of a connection between messages

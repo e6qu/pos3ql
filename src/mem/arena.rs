@@ -144,6 +144,11 @@ impl std::error::Error for ArenaFull {}
 const ARENA_ALIGN: usize = 16;
 
 impl Arena {
+    /// The addresses this arena allocates from: its first byte and length.
+    pub(crate) fn span(&self) -> (usize, usize) {
+        (self.base as usize, self.capacity)
+    }
+
     pub(crate) const fn identity(&self) -> ArenaIdentity {
         ArenaIdentity(self.retention_identity)
     }

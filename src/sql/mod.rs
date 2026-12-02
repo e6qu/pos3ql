@@ -148,16 +148,23 @@ std::thread_local! {
         const { core::cell::Cell::new(crate::storage::DatabaseOid::POSTGRES) };
     static EXECUTION_QUERY_WORKSPACE: core::cell::Cell<usize> =
         const { core::cell::Cell::new(0) };
+    static EXECUTION_WORKSPACE_ARENAS: core::cell::Cell<WorkspaceArenas> =
+        const { core::cell::Cell::new(WorkspaceArenas::NONE) };
 }
 
 /// This thread's execution identity and selected query workspace, which moves with the engine between SQL threads
 /// (see `crate::sql::thread_carry`).
 #[derive(Clone, Copy)]
-pub(crate) struct ThreadCarry(i32, crate::storage::DatabaseOid, usize);
+pub(crate) struct ThreadCarry(i32, crate::storage::DatabaseOid, usize, WorkspaceArenas);
 
 /// The values a thread that never ran SQL holds: a new connection's.
 pub(crate) fn fresh_thread_carry() -> ThreadCarry {
-    ThreadCarry(0, crate::storage::DatabaseOid::POSTGRES, 0)
+    ThreadCarry(
+        0,
+        crate::storage::DatabaseOid::POSTGRES,
+        0,
+        WorkspaceArenas::NONE,
+    )
 }
 
 pub(crate) fn take_thread_carry() -> ThreadCarry {
@@ -165,13 +172,60 @@ pub(crate) fn take_thread_carry() -> ThreadCarry {
         EXECUTION_CONNECTION_ID.with(core::cell::Cell::get),
         EXECUTION_DATABASE_OID.with(core::cell::Cell::get),
         EXECUTION_QUERY_WORKSPACE.with(core::cell::Cell::get),
+        EXECUTION_WORKSPACE_ARENAS.with(core::cell::Cell::get),
     )
 }
 
-pub(crate) fn put_thread_carry(ThreadCarry(connection, database, workspace): ThreadCarry) {
+pub(crate) fn put_thread_carry(ThreadCarry(connection, database, workspace, arenas): ThreadCarry) {
     EXECUTION_CONNECTION_ID.with(|cell| cell.set(connection));
     EXECUTION_DATABASE_OID.with(|cell| cell.set(database));
     EXECUTION_QUERY_WORKSPACE.with(|cell| cell.set(workspace));
+    EXECUTION_WORKSPACE_ARENAS.with(|cell| cell.set(arenas));
+}
+
+/// The address spans of the selected query workspace's arenas.
+#[derive(Clone, Copy)]
+struct WorkspaceArenas {
+    statement: (usize, usize),
+    catalog_images: (usize, usize),
+}
+
+impl WorkspaceArenas {
+    const NONE: Self = Self {
+        statement: (0, 0),
+        catalog_images: (0, 0),
+    };
+}
+
+/// A statement's syntax node, identified the same way in every attempt of
+/// the statement. A statement that stops and resumes is analysed again in
+/// the query workspace its next step leases, which may be another one, so a
+/// node in a workspace's arenas is known by its offset there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NodeIdentity {
+    /// An offset in the workspace's statement arena.
+    Statement(usize),
+    /// An offset in the workspace's catalog image arena.
+    CatalogImage(usize),
+    /// An address outside the workspace, which no step moves.
+    Fixed(usize),
+}
+
+impl NodeIdentity {
+    pub(crate) fn of(node: *const ()) -> Self {
+        let address = node as usize;
+        let arenas = EXECUTION_WORKSPACE_ARENAS.with(core::cell::Cell::get);
+        let within = |(base, length): (usize, usize)| {
+            address.checked_sub(base).filter(|offset| *offset < length)
+        };
+        if let Some(offset) = within(arenas.statement) {
+            Self::Statement(offset)
+        } else if let Some(offset) = within(arenas.catalog_images) {
+            Self::CatalogImage(offset)
+        } else {
+            Self::Fixed(address)
+        }
+    }
 }
 
 pub(crate) fn set_execution_connection_id(connection_id: i32) {
@@ -601,6 +655,12 @@ impl QueryWorkspaces {
     fn publish(&self) {
         let (id, workspace) = self.held.as_ref().expect("a query workspace is selected");
         set_execution_query_workspace(*id);
+        EXECUTION_WORKSPACE_ARENAS.with(|arenas| {
+            arenas.set(WorkspaceArenas {
+                statement: workspace.arena.span(),
+                catalog_images: workspace.catalog_images.span(),
+            });
+        });
         set_execution_connection_id(workspace.connection_id);
         set_execution_database_oid(workspace.database_oid);
     }

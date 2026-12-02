@@ -11,7 +11,6 @@ use crate::pg::respond::{Responder, ResultFmt};
 use crate::pg::wire::WireFull;
 use crate::sql_err;
 use crate::stack_format;
-use crate::storage::StoredForm;
 use crate::storage::{ColumnMeta, Storage, TableDef};
 
 use super::ast::{
@@ -1705,20 +1704,12 @@ pub(crate) fn read_write_query<'a>(
 }
 
 impl PendingRoutineInvocation {
-    /// Saves a call's arguments with how each holds its value (`forms`),
-    /// which the routine's parameters keep.
+    /// Saves a call's arguments.
     fn capture_arguments(
         values: &[Datum<'_>],
-        forms: &[crate::sql::toast::DatumForm],
         arena: &Arena,
     ) -> Result<crate::mem::arena::FrozenArenaSliceHandle<u8>, SqlError> {
-        let forms = forms.get(..values.len()).ok_or_else(|| {
-            sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "pending routine arguments lost their forms"
-            )
-        })?;
-        let length = super::exec::projected_row_len_held(values, forms)?;
+        let length = super::exec::projected_row_len(values)?;
         let handle = arena.retain_slice_with(length, |_| 0u8).map_err(|_| {
             sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -1728,7 +1719,7 @@ impl PendingRoutineInvocation {
         let mut bytes = arena
             .retained_slice_mut(handle)
             .map_err(|_| inactive_pending_call())?;
-        super::exec::encode_projected_held_into(values, forms, &mut bytes)?;
+        super::exec::encode_projected_into(values, &mut bytes)?;
         drop(bytes);
         arena
             .freeze_retained_slice(handle)
@@ -2895,7 +2886,7 @@ impl RoutineInvocationState {
                     block: source.block,
                     row,
                 }),
-                arguments: PendingRoutineInvocation::capture_arguments(&[], &[], statement_arena)?,
+                arguments: PendingRoutineInvocation::capture_arguments(&[], statement_arena)?,
                 argument_count: 0,
             }));
             Ok::<_, SqlError>(())
@@ -3173,13 +3164,12 @@ impl RoutineInvocationState {
         &self,
         routine: &crate::storage::RoutineDef,
         arguments: &[Datum],
-        forms: &[crate::sql::toast::DatumForm],
         statement_arena: &Arena,
         query_arena: &'query Arena,
         source_position: Option<InvocationSite>,
         input_collation: super::ast::Collation,
         access: super::eval::RoutineCallAccess,
-    ) -> Result<Option<(Datum<'query>, crate::sql::toast::DatumForm)>, SqlError> {
+    ) -> Result<Option<Datum<'query>>, SqlError> {
         self.require_arena(statement_arena)?;
         let pending = || -> Result<PendingRoutineInvocation, SqlError> {
             Ok(PendingRoutineInvocation {
@@ -3200,7 +3190,6 @@ impl RoutineInvocationState {
                 ),
                 arguments: PendingRoutineInvocation::capture_arguments(
                     arguments,
-                    forms,
                     statement_arena,
                 )?,
                 argument_count: arguments.len(),
@@ -3208,14 +3197,11 @@ impl RoutineInvocationState {
         };
         match self.key_call(statement_arena, pending)? {
             index_key_calls::KeyCall::Unkeyed => {}
-            // An index key's call result is kept without its form.
             index_key_calls::KeyCall::Kept(value) => {
-                return Ok(Some((
-                    value.scalar(statement_arena, query_arena)?,
-                )));
+                return Ok(Some(value.scalar(statement_arena, query_arena)?));
             }
             index_key_calls::KeyCall::Placeholder => {
-                return Ok(Some((Datum::Null, crate::sql::toast::DatumForm::Formed)));
+                return Ok(Some(Datum::Null));
             }
         }
         let ordinal = self.next.get();
@@ -3233,7 +3219,7 @@ impl RoutineInvocationState {
                 saved.replay,
                 super::sequence::ReplayInputPosition::KeepConsumed,
             )?;
-            return value.held_scalar(statement_arena, query_arena).map(Some);
+            return value.scalar(statement_arena, query_arena).map(Some);
         }
         self.pending_replay
             .set(super::sequence::begin_replay_cursor()?);
@@ -3280,7 +3266,6 @@ impl RoutineInvocationState {
             target: PendingRoutineTarget::Intrinsic(oid),
             arguments: PendingRoutineInvocation::capture_arguments(
                 arguments,
-                &crate::sql::toast::UNRECORDED_ARGUMENTS,
                 statement_arena,
             )?,
             argument_count: arguments.len(),
@@ -3328,7 +3313,6 @@ impl RoutineInvocationState {
         &self,
         firing: DeferredFiring,
         arguments: &[Datum],
-        forms: &[crate::sql::toast::DatumForm],
         statement_arena: &Arena,
     ) -> SqlError {
         let deferred = (|| {
@@ -3356,7 +3340,6 @@ impl RoutineInvocationState {
                 constant_arguments: false,
                 arguments: PendingRoutineInvocation::capture_arguments(
                     arguments,
-                    forms,
                     statement_arena,
                 )?,
                 argument_count: arguments.len(),
@@ -3454,7 +3437,6 @@ impl RoutineInvocationState {
         &self,
         routine: &crate::storage::RoutineDef,
         arguments: &[Datum],
-        forms: &[crate::sql::toast::DatumForm],
         statement_arena: &Arena,
         source_position: Option<usize>,
         input_collation: super::ast::Collation,
@@ -3497,7 +3479,6 @@ impl RoutineInvocationState {
             ),
             arguments: PendingRoutineInvocation::capture_arguments(
                 arguments,
-                forms,
                 statement_arena,
             )?,
             argument_count: arguments.len(),
@@ -4370,14 +4351,11 @@ pub(crate) fn execute_operator_function<'a>(
             slot,
             &storage.routine_for(slot, txid),
             &[left, right],
-            // An operator's operands reach it evaluated, without their forms.
-            &crate::sql::toast::UNRECORDED_ARGUMENTS,
             collation,
             super::eval::RoutineCallAccess::Caller,
             input_progress::invocation_site(),
             arena,
         )?
-        .map(|(value, _)| value)
         .ok_or_else(|| {
             sql_err!(
                 sqlstate::INVALID_FUNCTION_DEFINITION,
@@ -4408,13 +4386,11 @@ pub(crate) fn execute_index_comparison<'a>(
             slot,
             &storage.routine_for(slot, txid),
             &[left, right],
-            &crate::sql::toast::UNRECORDED_ARGUMENTS,
             super::ast::Collation::None,
             super::eval::RoutineCallAccess::Caller,
             input_progress::invocation_site(),
             arena,
         )?
-        .map(|(value, _)| value)
         .ok_or_else(|| {
             sql_err!(
                 sqlstate::INVALID_FUNCTION_DEFINITION,
@@ -4509,33 +4485,7 @@ pub(super) struct RoutineCallInputs<'call, 'expression> {
 
 pub(super) struct CompletedRoutineInputs<'a> {
     pub values: &'a [Datum<'a>],
-    /// How each input holds its value.
-    pub forms: &'a [crate::sql::toast::DatumForm],
     pub input_collation: super::ast::Collation,
-}
-
-/// How an input holding its value as `form`, of type `source`, holds it
-/// once converted to its parameter's type `expected`: a binary-coercible
-/// conversion relabels the datum, a cast function or type I/O forms a new
-/// one, and a literal of unknown type is formed by the type's input. A
-/// user-defined cast's function or a domain's conversion may return either,
-/// which is not modelled.
-fn coerced_input_form(
-    form: crate::sql::toast::DatumForm,
-    source: i32,
-    expected: i32,
-) -> crate::sql::toast::DatumForm {
-    use crate::sql::toast::DatumForm;
-    if source == expected || super::catalog::builtin_binary_cast(source, expected) {
-        form
-    } else if source == super::types::oid::UNKNOWN
-        || super::catalog::builtin_cast_context(source, expected).is_some()
-        || super::catalog::builtin_io_cast(source, expected)
-    {
-        DatumForm::Formed
-    } else {
-        DatumForm::Unknown
-    }
 }
 
 impl StorageCatalog<'_, '_, '_, '_> {
@@ -4550,8 +4500,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
         inputs: RoutineCallInputs<'_, 'a>,
         evaluate: &mut dyn FnMut(
             &'a Expr<'a>,
-        )
-            -> Result<(Datum<'a>, crate::sql::toast::DatumForm), SqlError>,
+        ) -> Result<Datum<'a>, SqlError>,
         arena: &'a Arena,
     ) -> Result<Option<CompletedRoutineInputs<'a>>, SqlError> {
         use super::eval::CatalogAccess as _;
@@ -4777,7 +4726,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 })?;
             Ok((argument, expected))
         };
-        let coerce_input = |(value, form): (Datum<'a>, crate::sql::toast::DatumForm),
+        let coerce_input = |value: Datum<'a>,
                             source,
                             argument: crate::storage::RoutineArgumentDef,
                             expected,
@@ -4788,7 +4737,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
                     expected,
                     -1,
                     value,
-                    form,
                     super::eval::DefinedCastContext::Implicit,
                     input_collation,
                     arena,
@@ -4797,13 +4745,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
             {
                 return Ok(cast);
             }
-            // A domain holds its base type's datum as it was given.
-            let base = |oid| {
-                self.storage
-                    .domain_base_type_for_oid(oid, self.txid)
-                    .map_or(oid, |base| base.oid())
-            };
-            let form = coerced_input_form(form, base(source), base(expected));
             super::exec::coerce_routine_argument(
                 value,
                 argument,
@@ -4812,7 +4753,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 arena,
                 None,
             )
-            .map(|value| (value, form))
         };
         let classify_input = |expression: &Expr<'_>, source, expected| -> Result<bool, SqlError> {
             // CALL evaluates ordinary expressions at execution time. Unknown
@@ -4882,7 +4822,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 }
                 let source = argument_type_oids[call_index];
                 if constant_input(expression, source, expected, input_index, Some(call_index))? {
-                    let value = input_progress::held_value(
+                    let value = input_progress::value(
                         input_progress::InputSite::Argument {
                             routine: crate::storage::routine_oid(routine),
                             parameter: input_index,
@@ -4906,14 +4846,14 @@ impl StorageCatalog<'_, '_, '_, '_> {
                     )?;
                     constant_values[call_index] = Some(value);
                     // A null array member does not make the array null.
-                    constant_null |= !expanded_variadic && value.0.is_null();
+                    constant_null |= !expanded_variadic && value.is_null();
                 }
             }
             if let Some(expression) = default_expressions[input_index] {
                 let (argument, expected) = input_contract(input_index, false)?;
                 let source = input_type_oids[input_index];
                 if constant_input(expression, source, expected, input_index, None)? {
-                    let value = input_progress::held_value(
+                    let value = input_progress::value(
                         input_progress::InputSite::Argument {
                             routine: crate::storage::routine_oid(routine),
                             parameter: input_index,
@@ -4936,7 +4876,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
                         },
                     )?;
                     constant_defaults[input_index] = Some(value);
-                    constant_null |= value.0.is_null();
+                    constant_null |= value.is_null();
                 }
             }
         }
@@ -4947,11 +4887,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
         }
         let completed = arena
             .alloc_slice_with(declared.argument_count, |_| Datum::Null)
-            .map_err(|_| arena_full())?;
-        let completed_forms = arena
-            .alloc_slice_with(declared.argument_count, |_| {
-                crate::sql::toast::DatumForm::Formed
-            })
             .map_err(|_| arena_full())?;
         let mut variadic_values = [Datum::Null; crate::storage::MAX_ROUTINE_ARGUMENTS];
         // PostgreSQL orders named inputs and inserted defaults by the declared
@@ -4975,7 +4910,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 }
                 let value = match constant_values[call_index] {
                     Some(value) => value,
-                    None => input_progress::held_value(
+                    None => input_progress::value(
                         input_progress::InputSite::Argument {
                             routine: crate::storage::routine_oid(routine),
                             parameter: input_index,
@@ -5000,10 +4935,10 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 };
                 supplied = true;
                 if expanded_variadic {
-                    variadic_values[variadic_count] = value.0;
+                    variadic_values[variadic_count] = value;
                     variadic_count += 1;
                 } else {
-                    (completed[input_index], completed_forms[input_index]) = value;
+                    completed[input_index] = value;
                 }
             }
             if expanded_variadic && supplied {
@@ -5018,14 +4953,13 @@ impl StorageCatalog<'_, '_, '_, '_> {
                     element,
                     raw: super::array::build(&variadic_values[..variadic_count], arena)?,
                 };
-                completed_forms[input_index] = crate::sql::toast::DatumForm::Formed;
             } else if supplied {
                 continue;
             } else if let Some(expression) = default_expressions[input_index] {
-                (completed[input_index], completed_forms[input_index]) =
+                completed[input_index] =
                     match constant_defaults[input_index] {
                         Some(value) => value,
-                        None => input_progress::held_value(
+                        None => input_progress::value(
                             input_progress::InputSite::Argument {
                                 routine: crate::storage::routine_oid(routine),
                                 parameter: input_index,
@@ -5060,7 +4994,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
         }
         Ok(Some(CompletedRoutineInputs {
             values: completed,
-            forms: completed_forms,
             input_collation: call_collation.map_or(
                 super::ast::Collation::None,
                 super::eval::DerivedCollation::input_collation,
@@ -5163,19 +5096,18 @@ impl StorageCatalog<'_, '_, '_, '_> {
         reason = "cast execution preserves target type modifier and input collation"
     )]
     /// Runs the user-defined cast from `source_oid` to `target_oid` on
-    /// `value`, held as `form`: the converted value and how it is held.
+    /// `value`.
     fn execute_defined_cast<'a>(
         &self,
         source_oid: i32,
         target_oid: i32,
         target_type_mod: i32,
         value: Datum<'a>,
-        form: crate::sql::toast::DatumForm,
         context: super::eval::DefinedCastContext,
         input_collation: super::ast::Collation,
         arena: &'a Arena,
         sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
-    ) -> Result<Option<(Datum<'a>, crate::sql::toast::DatumForm)>, SqlError> {
+    ) -> Result<Option<Datum<'a>>, SqlError> {
         let Some(cast) = self.bind_defined_cast(source_oid, target_oid, context)? else {
             return Ok(None);
         };
@@ -5185,7 +5117,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
             cast.target_oid,
             target_type_mod,
             value,
-            form,
             input_collation,
             arena,
             sequences,
@@ -5204,12 +5135,10 @@ impl StorageCatalog<'_, '_, '_, '_> {
         target_oid: i32,
         target_type_mod: i32,
         value: Datum<'a>,
-        form: crate::sql::toast::DatumForm,
         input_collation: super::ast::Collation,
         arena: &'a Arena,
         sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
-    ) -> Result<(Datum<'a>, crate::sql::toast::DatumForm), SqlError> {
-        use crate::sql::toast::DatumForm;
+    ) -> Result<Datum<'a>, SqlError> {
         let source_base = self
             .storage
             .domain_base_type_for_oid(source_oid, self.txid)
@@ -5235,13 +5164,12 @@ impl StorageCatalog<'_, '_, '_, '_> {
             _ => None,
         };
         if source_base.is_some() || target_base.is_some() {
-            let (value, form) = self.execute_cast_path(
+            let value = self.execute_cast_path(
                 selected,
                 source_base.unwrap_or(source_oid),
                 target_base.map_or(target_oid, |(oid, _)| oid),
                 target_base.map_or(target_type_mod, |(_, type_mod)| type_mod),
                 value,
-                form,
                 input_collation,
                 arena,
                 sequences,
@@ -5256,10 +5184,9 @@ impl StorageCatalog<'_, '_, '_, '_> {
                             "cast target type is unavailable"
                         )
                     })?;
-                let converted = self.coerce_result(value, target, arena, sequences)?;
-                Ok((converted, form.converted(&value, &converted)))
+                self.coerce_result(value, target, arena, sequences)
             } else {
-                Ok((value, form))
+                Ok(value)
             };
         }
         if source_oid != selected.leaf_source_oid || target_oid != selected.leaf_target_oid {
@@ -5277,7 +5204,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
             ) = (source, target)
             {
                 let (raw, stored_element) = match value {
-                    Datum::Null => return Ok((Datum::Null, DatumForm::Formed)),
+                    Datum::Null => return Ok(Datum::Null),
                     Datum::Array { element, raw } => (raw, element),
                     _ => {
                         return Err(sql_err!(
@@ -5292,28 +5219,21 @@ impl StorageCatalog<'_, '_, '_, '_> {
                     .iter_mut()
                     .zip(crate::sql::array::elements(raw, stored_element))
                 {
-                    // An array element is passed on as the array holds it.
-                    *out = self
-                        .execute_cast_path(
-                            selected,
-                            source.element_oid(),
-                            target.element_oid(),
-                            target_type_mod,
-                            input,
-                            DatumForm::Stored(StoredForm::Inline),
-                            input_collation,
-                            arena,
-                            sequences,
-                        )?
-                        .0;
+                    *out = self.execute_cast_path(
+                        selected,
+                        source.element_oid(),
+                        target.element_oid(),
+                        target_type_mod,
+                        input,
+                        input_collation,
+                        arena,
+                        sequences,
+                    )?;
                 }
-                return Ok((
-                    Datum::Array {
-                        element: target,
-                        raw: crate::sql::array::build_shaped(items, shape, arena)?,
-                    },
-                    DatumForm::Formed,
-                ));
+                return Ok(Datum::Array {
+                    element: target,
+                    raw: crate::sql::array::build_shaped(items, shape, arena)?,
+                });
             }
             return Err(sql_err!(
                 sqlstate::INTERNAL_ERROR,
@@ -5322,17 +5242,12 @@ impl StorageCatalog<'_, '_, '_, '_> {
         }
         let cast = selected.definition;
         let context = selected.context;
-        let (result, result_form) = match cast.method {
-            crate::storage::CastMethod::Binary => (value, form),
-            crate::storage::CastMethod::InOut if value.is_null() => {
-                (Datum::Null, DatumForm::Formed)
-            }
+        let result = match cast.method {
+            crate::storage::CastMethod::Binary => value,
+            crate::storage::CastMethod::InOut if value.is_null() => Datum::Null,
             crate::storage::CastMethod::InOut => {
                 let text = super::eval::datum_to_text(value, arena)?;
-                (
-                    self.coerce_result(Datum::Text(text), cast.target, arena, sequences)?,
-                    DatumForm::Formed,
-                )
+                self.coerce_result(Datum::Text(text), cast.target, arena, sequences)?
             }
             crate::storage::CastMethod::Function(slot) => {
                 let slot = self
@@ -5345,9 +5260,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 let mut routine = self.storage.routine_for(slot, self.txid);
                 routine.attributes.strict = selected.strict;
                 let mut arguments = [Datum::Null; crate::storage::MAX_ROUTINE_ARGUMENTS];
-                let mut forms = [DatumForm::Formed; crate::storage::MAX_ROUTINE_ARGUMENTS];
                 arguments[0] = value;
-                forms[0] = form;
                 if routine.argument_count >= 2 {
                     arguments[1] = Datum::Int4(target_type_mod);
                 }
@@ -5359,17 +5272,15 @@ impl StorageCatalog<'_, '_, '_, '_> {
                     slot,
                     &routine,
                     &arguments[..routine.argument_count],
-                    &forms[..routine.argument_count],
                     input_collation,
                     super::eval::RoutineCallAccess::Caller,
                     input_progress::invocation_site(),
                     arena,
                 )?
-                .unwrap_or((Datum::Null, DatumForm::Formed))
+                .unwrap_or(Datum::Null)
             }
         };
-        let converted = self.coerce_result(result, cast.target, arena, sequences)?;
-        Ok((converted, result_form.converted(&result, &converted)))
+        self.coerce_result(result, cast.target, arena, sequences)
     }
 
     #[expect(
@@ -5381,7 +5292,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
         schema: Option<&str>,
         name: &str,
         arguments: &[Datum<'a>],
-        argument_forms: &[crate::sql::toast::DatumForm],
         argument_type_oids: &[i32],
         input_collation: super::ast::Collation,
         argument_collations: &[super::ast::Collation],
@@ -5390,7 +5300,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
     ) -> Result<Option<super::eval::OperatorEvaluation<'a>>, SqlError> {
         if arguments.len() != argument_type_oids.len()
             || arguments.len() != argument_collations.len()
-            || arguments.len() != argument_forms.len()
             || !(1..=2).contains(&arguments.len())
         {
             return Err(sql_err!(
@@ -5480,7 +5389,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
             ));
         }
         let mut coerced = [Datum::Null; 2];
-        let mut coerced_forms = [crate::sql::toast::DatumForm::Unknown; 2];
         for index in 0..expected_count {
             let expected_oid = self
                 .storage
@@ -5491,16 +5399,13 @@ impl StorageCatalog<'_, '_, '_, '_> {
                         "operator argument type identity is unavailable"
                     )
                 })?;
-            let form = argument_forms[index];
-            (coerced[index], coerced_forms[index]) = if argument_type_oids[index] == expected_oid {
-                let value = self.coerce_result(arguments[index], expected[index], arena, None)?;
-                (value, form.converted(&arguments[index], &value))
+            coerced[index] = if argument_type_oids[index] == expected_oid {
+                self.coerce_result(arguments[index], expected[index], arena, None)?
             } else if let Some(cast) = self.execute_defined_cast(
                 argument_type_oids[index],
                 expected_oid,
                 -1,
                 arguments[index],
-                form,
                 super::eval::DefinedCastContext::Implicit,
                 argument_collations[index],
                 arena,
@@ -5508,11 +5413,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
             )? {
                 cast
             } else {
-                let value = self.coerce_result(arguments[index], expected[index], arena, None)?;
-                (
-                    value,
-                    coerced_input_form(form, argument_type_oids[index], expected_oid),
-                )
+                self.coerce_result(arguments[index], expected[index], arena, None)?
             };
         }
         let function_oid = operator
@@ -5541,7 +5442,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
             function,
             &self.storage.routine_for(function, self.txid),
             &coerced[..expected_count],
-            &coerced_forms[..expected_count],
             input_collation,
             super::eval::RoutineCallAccess::Caller,
             input_progress::invocation_site(),
@@ -5553,11 +5453,10 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 "operator function produced no scalar result"
             )
         })
-        .map(|(value, form)| {
+        .map(|value| {
             Some(super::eval::OperatorEvaluation {
                 value,
                 first_argument: coerced[0],
-                form,
             })
         })
     }
@@ -5571,28 +5470,19 @@ impl StorageCatalog<'_, '_, '_, '_> {
         slot: usize,
         routine: &crate::storage::RoutineDef,
         arguments: &[Datum<'a>],
-        forms: &[crate::sql::toast::DatumForm],
         input_collation: super::ast::Collation,
         access: super::eval::RoutineCallAccess,
         source_position: Option<InvocationSite>,
         arena: &'a Arena,
-    ) -> Result<Option<(Datum<'a>, crate::sql::toast::DatumForm)>, SqlError> {
-        use crate::sql::toast::DatumForm;
+    ) -> Result<Option<Datum<'a>>, SqlError> {
         super::exec::reject_native_routine_call(routine, self.txid)?;
         if routine.attributes.strict && arguments.iter().any(Datum::is_null) {
-            return Ok(Some((Datum::Null, DatumForm::Formed)));
+            return Ok(Some(Datum::Null));
         }
         if let crate::storage::RoutineLanguage::Native(native) = routine.language {
             return super::foreign::call_native(self.storage, self.txid, native, arguments)
-                .map(|value| Some((value, DatumForm::Formed)));
+                .map(Some);
         }
-        // An immutable call of constants is folded while planning, and
-        // `makeConst` detoasts the datum it keeps into a new one.
-        let folded = routine.attributes.volatility == crate::storage::RoutineVolatility::Immutable
-            && call_arguments_constant();
-        let held = |result: Option<(Datum<'a>, DatumForm)>| {
-            result.map(|(value, form)| (value, if folded { DatumForm::Formed } else { form }))
-        };
         let _input_body = input_progress::enter_body();
         let owner = crate::storage::SessionIdentity::bound(
             self.storage
@@ -5639,15 +5529,13 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 .resolve(
                     routine,
                     arguments,
-                    forms,
                     self.statement_arena
                         .expect("routine invocation state has statement arena"),
                     arena,
                     source_position,
                     input_collation,
                     access,
-                )
-                .map(held);
+                );
         }
         if let Some(result) = with_active_routine_invocations(|context| {
             context
@@ -5656,7 +5544,6 @@ impl StorageCatalog<'_, '_, '_, '_> {
                     invocations.resolve(
                         routine,
                         arguments,
-                        forms,
                         statement_arena,
                         arena,
                         source_position,
@@ -5665,7 +5552,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
                     )
                 })
         }) {
-            return result.map(held);
+            return result;
         }
         if routine.language == crate::storage::RoutineLanguage::PlPgSql {
             return Err(sql_err!(
@@ -5816,7 +5703,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
                         &parameters[..arguments.len()],
                         true,
                         sequences,
-                        &mut |_, _| Ok(()),
+                        &mut |_| Ok(()),
                     )?;
                 }
                 frame.statement.set(function_program.preceding.len() + 1);
@@ -5852,15 +5739,15 @@ impl StorageCatalog<'_, '_, '_, '_> {
                             &parameters[..arguments.len()],
                             true,
                             sequences,
-                            &mut |_, _| Ok(()),
+                            &mut |_| Ok(()),
                         )?;
-                        return Ok(Some((Datum::Text(""), DatumForm::Formed)));
+                        return Ok(Some(Datum::Text("")));
                     }
                     RoutineFunctionResult::Forbidden(statement) => {
                         return Err(routine_forbidden_statement_error(statement));
                     }
                     RoutineFunctionResult::Empty => {
-                        return Ok(Some((Datum::Text(""), DatumForm::Formed)));
+                        return Ok(Some(Datum::Text("")));
                     }
                 };
                 execute_bound_routine_query(
@@ -5873,9 +5760,9 @@ impl StorageCatalog<'_, '_, '_, '_> {
                     &parameters[..arguments.len()],
                     true,
                     sequences,
-                    &mut |values, row_forms| {
+                    &mut |values| {
                         if result.is_none() {
-                            result = Some((
+                            result = Some(
                                 result_shape.capture(
                                     values,
                                     || {
@@ -5889,16 +5776,14 @@ impl StorageCatalog<'_, '_, '_, '_> {
                                     },
                                     arena,
                                 )?,
-                                row_forms.first().copied(),
-                            ));
+                            );
                         }
                         Ok(())
                     },
                 )?;
-                let (result, row_form) = result.unwrap_or((Datum::Null, None));
-                let form = sql_function_result_form(frame.inlining, result_query, row_form, forms);
+                let result = result.unwrap_or(Datum::Null);
                 let Some(result_contract) = result_contract else {
-                    return Ok(Some((result, form)));
+                    return Ok(Some(result));
                 };
                 let converted = if result_contract.polymorphic_type().is_some() {
                     result
@@ -5907,7 +5792,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 } else {
                     super::eval::cast_to(result, result_type, arena)?
                 };
-                Ok(Some((converted, form.converted(&result, &converted))))
+                Ok(Some(converted))
             })
         });
         if let Some((total, own)) = timed.finish()
@@ -5921,42 +5806,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 self.routine_workspace,
             )?;
         }
-        output.map(held)
-    }
-}
-
-/// How a SQL function holds the datum it returns. An inlined body is its
-/// expression in the caller: a parameter it gives is the caller's datum,
-/// any other value is formed. An executed body returns its last query's
-/// first row as SQL function results keep it, a tuple that packs a short
-/// value and keeps a stored datum's TOAST form. A body passing a
-/// parameter on is planned with that parameter as a constant (detoasted)
-/// or as a parameter (unchanged) depending on the plan cache's choice, so
-/// its form is not known.
-pub(crate) fn sql_function_result_form(
-    inlining: crate::sql::error_context::SqlFunctionInlining,
-    result: &RoutineQuery<'_>,
-    row_form: Option<StoredForm>,
-    argument_forms: &[crate::sql::toast::DatumForm],
-) -> crate::sql::toast::DatumForm {
-    use crate::sql::toast::DatumForm;
-    let item = match result {
-        RoutineQuery::Select(select) => match select.items {
-            [super::ast::SelectItem::Expr { expression, .. }] => Some(*expression),
-            _ => None,
-        },
-        RoutineQuery::Set(_) => None,
-    };
-    let inlined = inlining == crate::sql::error_context::SqlFunctionInlining::Inlined;
-    match item {
-        Some(Expr::Param(number)) if inlined => argument_forms
-            .get(*number as usize - 1)
-            .copied()
-            .unwrap_or(DatumForm::Unknown),
-        Some(expression) if crate::sql::toast::passes_parameter(expression) => DatumForm::Unknown,
-        Some(_) if inlined => DatumForm::Formed,
-        None if inlined => DatumForm::Unknown,
-        _ => row_form.map_or(DatumForm::Stored(StoredForm::Inline), DatumForm::Stored),
+        output
     }
 }
 
@@ -6436,7 +6286,7 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
             arena,
             &[],
             false,
-            &mut |row, _| {
+            &mut |row| {
                 // PostgreSQL checks the result description after executing
                 // the query, including when it returns no rows.
                 if !valid || row.iter().any(Datum::is_null) {
@@ -7251,12 +7101,9 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
             &'a Expr<'a>,
         )
             -> Result<Option<super::eval::DerivedCollation>, SqlError>,
-        evaluate: &mut dyn FnMut(
-            &'a Expr<'a>,
-        )
-            -> Result<(Datum<'a>, crate::sql::toast::DatumForm), SqlError>,
+        evaluate: &mut dyn FnMut(&'a Expr<'a>) -> Result<Datum<'a>, SqlError>,
         arena: &'a Arena,
-    ) -> Result<(Datum<'a>, crate::sql::toast::DatumForm), SqlError> {
+    ) -> Result<Datum<'a>, SqlError> {
         with_call_arguments(
             arguments
                 .iter()
@@ -7299,25 +7146,21 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
                         let values = arena
                             .alloc_slice_with(arguments.len(), |_| Datum::Null)
                             .map_err(|_| arena_full())?;
-                        let mut forms = [crate::sql::toast::DatumForm::Unknown; 2];
-                        for ((value, form), expression) in
-                            values.iter_mut().zip(forms.iter_mut()).zip(arguments)
-                        {
-                            (*value, *form) = evaluate(expression)?;
+                        for (value, expression) in values.iter_mut().zip(arguments) {
+                            *value = evaluate(expression)?;
                         }
                         return self
                             .execute_catalog_operator(
                                 schema,
                                 name,
                                 values,
-                                &forms[..arguments.len().min(forms.len())],
                                 argument_type_oids,
                                 input_collation,
                                 collations,
                                 super::eval::OperatorNulls::RoutineStrictness,
                                 arena,
                             )?
-                            .map(|evaluation| (evaluation.value, evaluation.form))
+                            .map(|evaluation| evaluation.value)
                             .ok_or_else(|| {
                                 sql_err!(
                                     sqlstate::UNDEFINED_FUNCTION,
@@ -7356,14 +7199,13 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
                     arena,
                 )?
                 else {
-                    return Ok((Datum::Null, crate::sql::toast::DatumForm::Formed));
+                    return Ok(Datum::Null);
                 };
                 let routine = &declared;
                 self.execute_routine(
                     slot,
                     routine,
                     &completed.values[..declared.argument_count],
-                    &completed.forms[..declared.argument_count],
                     completed.input_collation,
                     super::eval::RoutineCallAccess::Caller,
                     input_progress::invocation_site(),
@@ -7383,12 +7225,11 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
         &self,
         oid: i32,
         arguments: &[Datum<'a>],
-        argument_forms: &[crate::sql::toast::DatumForm],
         argument_type_oids: &[i32],
         input_collation: super::ast::Collation,
         access: super::eval::RoutineCallAccess,
         arena: &'a Arena,
-    ) -> Result<Option<(Datum<'a>, crate::sql::toast::DatumForm)>, SqlError> {
+    ) -> Result<Option<Datum<'a>>, SqlError> {
         require_routine_call_access(self.storage, oid, self.txid, access)?;
         let Some(slot) = self.storage.routine_slot_by_oid(oid, self.txid) else {
             let declaration = super::catalog::builtin_callable_by_oid(oid).ok_or_else(|| {
@@ -7401,7 +7242,6 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
             if declaration.kind != b'f'
                 || declaration.returns_set
                 || arguments.len() != argument_type_oids.len()
-                || arguments.len() != argument_forms.len()
             {
                 return Err(sql_err!(
                     sqlstate::INTERNAL_ERROR,
@@ -7433,12 +7273,11 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
                         )
                     })?;
                 *output = if source != target
-                    && let Some((value, _)) = self.execute_defined_cast(
+                    && let Some(value) = self.execute_defined_cast(
                         source,
                         target,
                         -1,
                         arguments[index],
-                        argument_forms[index],
                         super::eval::DefinedCastContext::Implicit,
                         input_collation,
                         arena,
@@ -7450,7 +7289,7 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
                 };
             }
             if declaration.catalog.strict && values.iter().any(|value| value.is_null()) {
-                return Ok(Some((Datum::Null, crate::sql::toast::DatumForm::Formed)));
+                return Ok(Some(Datum::Null));
             }
             let hooks = EvalHooks {
                 catalog: Some(self),
@@ -7463,19 +7302,11 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
                 arena,
                 &hooks,
             )?;
-            // A built-in function returns an argument's datum as it was
-            // given, or a datum it formed.
-            let form = arguments
-                .iter()
-                .zip(argument_forms)
-                .find(|(argument, _)| crate::sql::toast::same_datum_identity(argument, &result))
-                .map_or(crate::sql::toast::DatumForm::Formed, |(_, form)| *form);
-            return Ok(Some((result, form)));
+            return Ok(Some(result));
         };
         let routine = self.storage.routine_for(slot, self.txid);
         if arguments.len() != routine.argument_count
             || argument_type_oids.len() != arguments.len()
-            || argument_forms.len() != arguments.len()
         {
             return Err(sql_err!(
                 sqlstate::INTERNAL_ERROR,
@@ -7495,7 +7326,6 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
             slot,
             &routine,
             arguments,
-            argument_forms,
             input_collation,
             access,
             input_progress::invocation_site(),
@@ -7602,7 +7432,6 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
         &self,
         cast: &super::eval::BoundCast,
         value: Datum<'a>,
-        form: crate::sql::toast::DatumForm,
         target_type_mod: i32,
         input_collation: super::ast::Collation,
         arena: &'a Arena,
@@ -7614,12 +7443,10 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
             cast.target_oid,
             target_type_mod,
             value,
-            form,
             input_collation,
             arena,
             sequences,
         )
-        .map(|(value, _)| value)
     }
 
     fn cast_defined<'a>(
@@ -7628,18 +7455,16 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
         target_oid: i32,
         target_type_mod: i32,
         value: Datum<'a>,
-        form: crate::sql::toast::DatumForm,
         context: super::eval::DefinedCastContext,
         input_collation: super::ast::Collation,
         arena: &'a Arena,
         sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
-    ) -> Result<Option<(Datum<'a>, crate::sql::toast::DatumForm)>, SqlError> {
+    ) -> Result<Option<Datum<'a>>, SqlError> {
         self.execute_defined_cast(
             source_oid,
             target_oid,
             target_type_mod,
             value,
-            form,
             context,
             input_collation,
             arena,
@@ -7667,7 +7492,6 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
         &self,
         name: &str,
         arguments: [Datum<'a>; 2],
-        argument_forms: [crate::sql::toast::DatumForm; 2],
         argument_type_oids: [i32; 2],
         input_collation: super::ast::Collation,
         argument_collations: [super::ast::Collation; 2],
@@ -7678,7 +7502,6 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
             None,
             name,
             &arguments,
-            &argument_forms,
             &argument_type_oids,
             input_collation,
             &argument_collations,
@@ -9146,7 +8969,6 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
         coercion: super::eval::DomainCoercion,
         arena: &'a Arena,
         sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
-        form: crate::sql::toast::DatumForm,
     ) -> Result<Option<Datum<'a>>, SqlError> {
         if let Some((domain, array)) =
             super::information_schema_domains::InformationSchemaDomain::from_name(
@@ -9277,7 +9099,6 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
                     slot,
                 )),
                 value,
-                form,
                 coercion,
                 self.txid,
                 arena,
@@ -9719,16 +9540,13 @@ fn sql_fail(e: SqlError) -> Outcome {
 
 /// The sole query-result wire boundary. Composite values are stored in rows as
 /// canonical text, so binary output materializes them before the retryable
-/// responder writes the PostgreSQL send representation. `forms` holds the
-/// TOAST forms the producer carries for `values` (empty when it carries
-/// none); a SQL cursor keeps them with its rows for `FETCH ... INTO`.
+/// responder writes the PostgreSQL send representation.
 pub(crate) fn emit_data_row(
     storage: &Storage,
     txid: u32,
     arena: &Arena,
     responder: &mut Responder,
     values: &[Datum],
-    forms: &[StoredForm],
 ) -> Outcome {
     let rows = match responder.cursor_row_output() {
         crate::pg::respond::CursorRowOutput::Wire => None,
@@ -9745,15 +9563,8 @@ pub(crate) fn emit_data_row(
         ));
     }
     if let Some(rows) = rows {
-        let form_at = |index: usize| {
-            let value = values[index];
-            let form = forms
-                .get(index)
-                .copied()
-                .unwrap_or_else(|| crate::sql::toast::uncarried_form(&value));
-            Ok((value, form))
-        };
-        let len = match super::exec::projected_row_len_by(values.len(), form_at) {
+        let value_at = |index: usize| Ok(values[index]);
+        let len = match super::exec::projected_row_len_by(values.len(), value_at) {
             Ok(len) => len,
             Err(error) => return sql_fail(error),
         };
@@ -9769,7 +9580,7 @@ pub(crate) fn emit_data_row(
         }
         // Publish the row boundary only after every typed value is encoded.
         if let Err(error) =
-            super::exec::encode_projected_by_into(values.len(), form_at, &mut out[4..total])
+            super::exec::encode_projected_by_into(values.len(), value_at, &mut out[4..total])
         {
             return sql_fail(error);
         }
@@ -12445,7 +12256,6 @@ fn window_row<'r, 'a>(
         values: scan::JoinRowValues::Flat {
             values: flat,
             offsets: offs,
-            forms: None,
         },
         rowids: &[],
         visible: scope.n,
@@ -15702,7 +15512,6 @@ pub(crate) fn select_query_resumable<'a>(
                         row_hooks
                     };
                     let mut projected = [Datum::Null; MAX_PROJ];
-                    let mut forms = [StoredForm::Inline; MAX_PROJ];
                     let n = project_row(
                         statement.items,
                         &scope,
@@ -15711,7 +15520,6 @@ pub(crate) fn select_query_resumable<'a>(
                         params,
                         use_hooks,
                         &mut projected,
-                        &mut forms,
                         None,
                     )?;
                     match emit_data_row(
@@ -15720,7 +15528,6 @@ pub(crate) fn select_query_resumable<'a>(
                         arena,
                         responder,
                         &projected[..n],
-                        &forms[..n],
                     ) {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => return Err(error),
@@ -16370,7 +16177,6 @@ pub(crate) fn constant_select_resumable<'a>(
                 arena,
                 responder,
                 &vals[..statement.items.len()],
-                &[],
             ) {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => return sql_fail(error),
@@ -16702,8 +16508,7 @@ pub(crate) fn constant_select_resumable<'a>(
                 Err(error) => return sql_fail(error),
             };
         }
-        // A FROM-less select's rows do not carry their values' forms.
-        match emit_data_row(storage, txid, arena, responder, &values[..width], &[]) {
+        match emit_data_row(storage, txid, arena, responder, &values[..width]) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return sql_fail(error),
             Err(wire) => return Err(wire),
@@ -16716,14 +16521,13 @@ pub(crate) fn constant_select_resumable<'a>(
     sql_ok()
 }
 
-/// A consumer of result rows: each row's values and the stored form each
-/// keeps.
+/// A consumer of result rows: each row's values.
 pub(crate) type RowSink<'s> =
-    dyn for<'row> FnMut(&[Datum<'row>], &[StoredForm]) -> Result<(), SqlError> + 's;
+    dyn for<'row> FnMut(&[Datum<'row>]) -> Result<(), SqlError> + 's;
 
 /// [`RowSink`] that answers whether to keep reading rows.
 pub(crate) type RowEmitter<'s> =
-    dyn for<'row> FnMut(&[Datum<'row>], &[StoredForm]) -> Result<bool, SqlError> + 's;
+    dyn for<'row> FnMut(&[Datum<'row>]) -> Result<bool, SqlError> + 's;
 
 /// Stop the producer immediately after the requested number of completed
 /// rows. The local flag identifies this consumer's private completion only.
@@ -16734,8 +16538,8 @@ pub(crate) fn consume_query_rows(
 ) -> Result<(), SqlError> {
     let mut remaining = limit.get();
     let mut completed = false;
-    let result = evaluate(&mut |values, forms| {
-        emit(values, forms)?;
+    let result = evaluate(&mut |values| {
+        emit(values)?;
         remaining -= 1;
         if remaining == 0 {
             completed = true;
@@ -16992,17 +16796,15 @@ fn select_into_rows_mode<'a>(
             }
         }
         let mut vals = [Datum::Null; MAX_PROJ];
-        let mut forms = [StoredForm::Inline; MAX_PROJ];
         let below_limit = stages.below_limit();
         below_limit.rows(start as u64);
         for row in &rows[start..end] {
             below_limit.row();
             stages.limit.row();
-            for (c, (slot, form)) in vals[..n].iter_mut().zip(forms.iter_mut()).enumerate() {
+            for (c, slot) in vals[..n].iter_mut().enumerate() {
                 *slot = super::exec::decode_projected_col_record(row, c, arena)?;
-                *form = super::exec::projected_stored_form(row, c);
             }
-            emit(&vals[..n], &forms[..n])?;
+            emit(&vals[..n])?;
         }
         return Ok(());
     }
@@ -17163,18 +16965,11 @@ fn select_into_rows_mode<'a>(
                 return Ok(());
             }
             let mut vals = [Datum::Null; MAX_PROJ];
-            let mut forms = [StoredForm::Inline; MAX_PROJ];
             let mut n = 0;
             for item in statement.items {
                 match item {
                     SelectItem::Expr { expression, .. } => {
                         vals[n] = eval_full(expression, arena, params, &row, &agg_hooks)?;
-                        forms[n] = crate::sql::toast::passed_form(
-                            expression,
-                            &row,
-                            agg_hooks.catalog,
-                            &vals[n],
-                        )?;
                         n += 1;
                     }
                     SelectItem::RecordStar(base) => {
@@ -17194,7 +16989,7 @@ fn select_into_rows_mode<'a>(
                 }
             }
             stages.limit.row();
-            emit(&vals[..n], &forms[..n])?;
+            emit(&vals[..n])?;
             return Ok(());
         };
         let scope = QueryScope::resolve_exec_outer(
@@ -17290,9 +17085,7 @@ fn select_into_rows_mode<'a>(
             for (i, slot) in out.iter_mut().take(width).enumerate() {
                 *slot = super::exec::decode_projected_col_record(row, i, arena)?;
             }
-            let mut forms = [StoredForm::Inline; MAX_PROJ];
-            grouped_forms(statement.items, &out[..width], &mut forms)?;
-            emit(&out[..width], &forms[..width])?;
+            emit(&out[..width])?;
         }
         return Ok(());
     }
@@ -17387,18 +17180,11 @@ fn select_into_rows_mode<'a>(
                 hooks
             };
             let mut vals = [Datum::Null; MAX_PROJ];
-            let mut forms = [StoredForm::Inline; MAX_PROJ];
             let mut n = 0;
             for item in statement.items {
                 match item {
                     SelectItem::Expr { expression, .. } => {
                         vals[n] = eval_full(expression, arena, params, &cols, &khooks)?;
-                        forms[n] = crate::sql::toast::passed_form(
-                            expression,
-                            &cols,
-                            khooks.catalog,
-                            &vals[n],
-                        )?;
                         n += 1;
                     }
                     SelectItem::RecordStar(base) => {
@@ -17419,7 +17205,7 @@ fn select_into_rows_mode<'a>(
             }
             if produced >= offset {
                 stages.limit.row();
-                emit(&vals[..n], &forms[..n])?;
+                emit(&vals[..n])?;
             }
             produced = produced.saturating_add(1);
             if produced >= offset.saturating_add(limit) {
@@ -17613,8 +17399,8 @@ fn select_into_rows_mode<'a>(
                 outer,
                 limit,
                 offset,
-                &mut |values, forms| {
-                    emit(values, forms)?;
+                &mut |values| {
+                    emit(values)?;
                     Ok(true)
                 },
             )?;
@@ -17626,7 +17412,6 @@ fn select_into_rows_mode<'a>(
             rows = rows.distinct(storage, txid, arena)?;
         }
         let proj_rows = rows.rows;
-        let proj_forms = rows.forms;
         let count = proj_rows.len();
         let order = rows.ordered(
             storage,
@@ -17640,7 +17425,7 @@ fn select_into_rows_mode<'a>(
         let start = (offset as usize).min(count);
         let n = ((count - start) as u64).min(limit) as usize;
         for &i in &order[start..start + n] {
-            emit(proj_rows[i], proj_forms[i])?;
+            emit(proj_rows[i])?;
         }
         return Ok(());
     }
@@ -17666,8 +17451,8 @@ fn select_into_rows_mode<'a>(
                 outer,
                 limit,
                 offset,
-                &mut |values, forms, _rowids| {
-                    emit(values, forms)?;
+                &mut |values, _rowids| {
+                    emit(values)?;
                     Ok(true)
                 },
             )?;
@@ -17715,8 +17500,8 @@ fn select_into_rows_mode<'a>(
             limit,
             offset,
             &stages,
-            &mut |values, forms| {
-                emit(values, forms)?;
+            &mut |values| {
+                emit(values)?;
                 Ok(true)
             },
         )?;
@@ -17769,7 +17554,6 @@ fn select_into_rows_mode<'a>(
             srf::ProjectSet::single()
         };
         if !project_set.any && srf_call.is_none() {
-            let mut forms = [StoredForm::Inline; MAX_PROJ];
             let n = project_row(
                 statement.items,
                 &scope,
@@ -17778,12 +17562,11 @@ fn select_into_rows_mode<'a>(
                 params,
                 row_hooks,
                 &mut projected,
-                &mut forms,
                 outer,
             )?;
             if produced >= offset {
                 stages.limit.row();
-                emit(&projected[..n], &forms[..n])?;
+                emit(&projected[..n])?;
             }
             produced = produced.saturating_add(1);
         } else {
@@ -17793,7 +17576,6 @@ fn select_into_rows_mode<'a>(
                     project_sets: Some(project_set.values),
                     ..*row_hooks
                 };
-                let mut forms = [StoredForm::Inline; MAX_PROJ];
                 let n = project_row(
                     statement.items,
                     &scope,
@@ -17802,12 +17584,11 @@ fn select_into_rows_mode<'a>(
                     params,
                     &srf_hooks,
                     &mut projected,
-                    &mut forms,
                     outer,
                 )?;
                 if produced >= offset {
                     stages.limit.row();
-                    emit(&projected[..n], &forms[..n])?;
+                    emit(&projected[..n])?;
                 }
                 produced = produced.saturating_add(1);
                 if produced >= stop_after {
@@ -17886,14 +17667,12 @@ fn project_row<'a>(
     params: &[Datum<'a>],
     hooks: &EvalHooks<'_, 'a>,
     out: &mut [Datum<'a>; MAX_PROJ],
-    // The TOAST form each output keeps (`toast::passed_form`).
-    forms: &mut [StoredForm; MAX_PROJ],
     // Enclosing query's row when this is a correlated subquery's body, so an
     // outer column in the select list resolves after this row's own.
     outer: Option<&dyn ColumnLookup<'a>>,
 ) -> Result<usize, SqlError> {
     project_row_skipping(
-        items, None, scope, row, arena, params, hooks, out, forms, outer,
+        items, None, scope, row, arena, params, hooks, out, outer,
     )
 }
 
@@ -17909,7 +17688,6 @@ fn project_row_skipping<'a>(
     params: &[Datum<'a>],
     hooks: &EvalHooks<'_, 'a>,
     out: &mut [Datum<'a>; MAX_PROJ],
-    forms: &mut [StoredForm; MAX_PROJ],
     outer: Option<&dyn ColumnLookup<'a>>,
 ) -> Result<usize, SqlError> {
     // Star expansion reads this query's tables directly; only expressions may
@@ -17926,7 +17704,6 @@ fn project_row_skipping<'a>(
                 ));
             }
             out[n] = Datum::Null;
-            forms[n] = StoredForm::Inline;
             n += 1;
             continue;
         }
@@ -17939,8 +17716,7 @@ fn project_row_skipping<'a>(
                             "target lists can have at most 1664 entries"
                         ));
                     }
-                    (out[n], forms[n]) =
-                        star_value(scope, row, scope.qualified_star_entry(q, index)?)?;
+                    out[n] = star_value(scope, row, scope.qualified_star_entry(q, index)?)?;
                     n += 1;
                 }
             }
@@ -17956,12 +17732,8 @@ fn project_row_skipping<'a>(
                         let vals = row.table_values(t).expect("bound");
                         if vals.is_empty() {
                             out[n..n + columns].fill(Datum::Null);
-                            forms[n..n + columns].fill(StoredForm::Inline);
                         } else {
                             out[n..n + columns].copy_from_slice(&vals[..columns]);
-                            for (c, form) in forms[n..n + columns].iter_mut().enumerate() {
-                                *form = row.column_form(t, c)?.unwrap_or(StoredForm::Inline);
-                            }
                         }
                         n += columns;
                     }
@@ -17974,7 +17746,7 @@ fn project_row_skipping<'a>(
                             "target lists can have at most 1664 entries"
                         ));
                     }
-                    (out[n], forms[n]) = star_value(scope, row, entry)?;
+                    out[n] = star_value(scope, row, entry)?;
                     n += 1;
                 }
             }
@@ -17988,8 +17760,6 @@ fn project_row_skipping<'a>(
                         ));
                     }
                     out[n] = field.value;
-                    // A record's fields are formed with the record.
-                    forms[n] = StoredForm::Inline;
                     n += 1;
                 }
             }
@@ -18001,8 +17771,6 @@ fn project_row_skipping<'a>(
                     ));
                 }
                 out[n] = eval_full(expression, arena, params, &chained, hooks)?;
-                forms[n] =
-                    crate::sql::toast::passed_form(expression, &chained, hooks.catalog, &out[n])?;
                 n += 1;
             }
         }
@@ -18011,69 +17779,33 @@ fn project_row_skipping<'a>(
     Ok(n)
 }
 
-/// The stored forms a grouped query's output row `values` keeps, into
-/// `forms` ([`crate::sql::toast::grouped_form`]).
-fn grouped_forms(
-    items: &[SelectItem<'_>],
-    values: &[Datum<'_>],
-    forms: &mut [StoredForm; MAX_PROJ],
-) -> Result<(), SqlError> {
-    let mut at = 0;
-    for item in items {
-        if at >= values.len() {
-            break;
-        }
-        if let SelectItem::Expr { expression, .. } = item {
-            forms[at] = crate::sql::toast::grouped_form(expression, &values[at])?;
-            at += 1;
-            continue;
-        }
-        // A star or record expansion reads whole grouping keys.
-        let width = match item {
-            SelectItem::Expr { .. } => unreachable!("handled above"),
-            _ => values.len() - at,
-        };
-        for value in &values[at..at + width] {
-            forms[at] = crate::sql::toast::unknown_form(value).unwrap_or(StoredForm::Inline);
-            at += 1;
-        }
-    }
-    Ok(())
-}
-
-/// A star's column `entry` of `row` and the stored form it keeps. A merged
+/// A star's column `entry` of `row`. A merged
 /// `USING` column is its first non-null side; a star never expands to a
 /// system column.
 fn star_value<'a>(
     scope: &QueryScope,
     row: &JoinRow<'_, 'a, '_>,
     entry: ResolvedColumn,
-) -> Result<(Datum<'a>, StoredForm), SqlError> {
-    let value_of = |table: usize, column: usize| -> Result<(Datum<'a>, StoredForm), SqlError> {
+) -> Result<Datum<'a>, SqlError> {
+    let value_of = |table: usize, column: usize| -> Result<Datum<'a>, SqlError> {
         let values = row.table_values(table).expect("bound");
         if values.is_empty() {
-            return Ok((Datum::Null, StoredForm::Inline));
+            return Ok(Datum::Null);
         }
-        let form = row
-            .column_form(table, column)?
-            .unwrap_or(StoredForm::Inline);
-        Ok((values[column], form))
+        Ok(values[column])
     };
     match entry {
         ResolvedColumn::Table(table, column) => value_of(table, column),
         ResolvedColumn::Merged(merged) => {
             for &(table, column) in scope.merged[merged].parts {
-                let (value, form) = value_of(table, column)?;
+                let value = value_of(table, column)?;
                 if !value.is_null() {
-                    return Ok((value, form));
+                    return Ok(value);
                 }
             }
-            Ok((Datum::Null, StoredForm::Inline))
+            Ok(Datum::Null)
         }
-        ResolvedColumn::TableOid(table) => Ok((
-            row.table_oid(table).unwrap_or(Datum::Null),
-            StoredForm::Inline,
-        )),
+        ResolvedColumn::TableOid(table) => Ok(row.table_oid(table).unwrap_or(Datum::Null)),
     }
 }
 
@@ -20613,7 +20345,6 @@ impl<'a> ReturningJoin<'a> {
             values: scan::JoinRowValues::Flat {
                 values,
                 offsets: self.offsets,
-                forms: None,
             },
             rowids: self.rowids,
             visible: self.scope.n,

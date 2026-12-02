@@ -8552,7 +8552,7 @@ fn eval_full_inner<'a>(
                 row,
                 hooks.catalog,
                 table,
-                whole_row_formed_fields(row, table, fields, arena)?,
+                fields,
             )),
             None => Ok(Datum::Null), // outer-join null row
         },
@@ -8586,7 +8586,7 @@ fn eval_full_inner<'a>(
                         row,
                         hooks.catalog,
                         name,
-                        whole_row_formed_fields(row, name, fields, arena)?,
+                        fields,
                     )),
                     Ok(None) => Ok(Datum::Null),
                     Err(_) => Err(crate::sql::error_position::column_reference(
@@ -13943,7 +13943,7 @@ pub fn record_star_expand<'a>(
 ) -> Result<&'a [super::types::RecordField<'a>], SqlError> {
     if let Expr::WholeRow(table) = base {
         let fields = row.whole_row_expansion_fields(table, arena)?;
-        return whole_row_formed_fields(row, table, fields, arena);
+        return Ok(fields);
     }
     if let Expr::Column {
         qualifier: None,
@@ -13954,7 +13954,7 @@ pub fn record_star_expand<'a>(
             .is_err_and(|error| error.sqlstate == sqlstate::UNDEFINED_COLUMN)
     {
         let fields = row.whole_row_expansion_fields(name, arena)?;
-        return whole_row_formed_fields(row, name, fields, arena);
+        return Ok(fields);
     }
     match eval_full(base, arena, params, row, hooks)? {
         Datum::Record(fields) | Datum::Composite { fields, .. } => Ok(fields),

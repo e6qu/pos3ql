@@ -7529,14 +7529,14 @@ fn external_recursive_tree(
         arena,
         params,
         sequences,
-        &mut |values, forms| {
+        &mut |values| {
             storage
                 .with_block_store(|blocks| {
                     sorter.push_projected_by(
                         storage,
                         blocks,
                         values.len(),
-                        |column| Ok((values[column], forms[column])),
+                        |column| Ok(values[column]),
                         &mut compare,
                     )
                 })

@@ -14,7 +14,6 @@ use crate::sql::eval::{ColumnLookup, EvalHooks, SqlError, eval_full, sqlstate};
 use crate::sql::types::{ColType, Datum};
 use crate::sql_err;
 use crate::stack_format;
-use crate::storage::StoredForm;
 
 use crate::sql::exec::MAX_PROJ;
 
@@ -320,7 +319,6 @@ pub(super) fn groups_for_mask<'a>(
                             blocks,
                             sorted_width + 1,
                             |i| {
-                                // Grouped rows read back without their forms.
                                 let value = if i < n_keys {
                                     key_vals[i]
                                 } else if i < sorted_width {
@@ -328,7 +326,7 @@ pub(super) fn groups_for_mask<'a>(
                                 } else {
                                     Datum::Int4(row_idx as i32)
                                 };
-                                Ok((value, StoredForm::Inline))
+                                Ok(value)
                             },
                             &mut compare,
                         )
@@ -2682,8 +2680,7 @@ pub(super) fn grouped_select<'a>(
                 Err(error) => return sql_fail(error),
             };
         }
-        // Grouped output rows do not carry their keys' forms.
-        match super::emit_data_row(storage, txid, arena, responder, &out[..width], &[]) {
+        match super::emit_data_row(storage, txid, arena, responder, &out[..width]) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return sql_fail(error),
             Err(wire) => return Err(wire),

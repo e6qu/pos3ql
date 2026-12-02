@@ -40018,7 +40018,7 @@ impl Storage {
             let elements = match ctype {
                 ColType::Array(element) if element.to_coltype().has_builtin_ordering() => {
                     statistics::elements::compute(
-                        &mut |row| value_at(row).map(|(value, _)| value),
+                        &mut |row| value_at(row),
                         sampled,
                         target,
                         element,
@@ -40115,7 +40115,7 @@ impl Storage {
             // `compute_tsvector_stats`: the most common lexemes.
             if ctype == ColType::TsVector
                 && let Some(set) = statistics::elements::compute_lexemes(
-                    &mut |row| value_at(row).map(|(value, _)| value),
+                    &mut |row| value_at(row),
                     sampled,
                     target,
                     arena,

@@ -68,7 +68,6 @@ definitions keep technical text consistent.
 - **snapshot**: the read position and transaction context that decide which row versions a read sees.
 - **SQL worker**: a thread that runs SQL CPU work. `max_sql_workers` are reserved at startup; `sql_workers` of them take work, and a configuration reload changes that number (planned; one worker today).
 - **SST**: sorted string table: an immutable object of versioned rows with index, filter and roster blocks. Writes create replacement objects instead of editing published ones.
-- **stored form**: how PostgreSQL's TOAST stored a value (compressed, out of line, or as formed); a value passed on keeps it, and `pg_column_size` reports it. Not part of the public interface.
 - **value slot**: one typed SQL value entry; large values refer to bytes stored elsewhere, which the slot does not own.
 - **VOPR**: deterministic simulation that injects faults from a reproducible seed.
 - **WAL**: the checksummed journal encoding used for recovery and logical replication; not PostgreSQL's physical WAL format.

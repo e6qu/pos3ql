@@ -6353,8 +6353,8 @@ fn row_trigger_when_passes<'a>(
     context: &TriggerExecContext<'_, 'a, '_>,
     trigger: &crate::storage::TriggerDef,
     definition: crate::storage::RelationDefinition<'_>,
-    old: Option<trigger_firing::TriggerRow<'_, 'a>>,
-    new: Option<trigger_firing::TriggerRow<'_, 'a>>,
+    old: Option<&[Datum<'a>]>,
+    new: Option<&[Datum<'a>]>,
 ) -> Result<bool, SqlError> {
     let Some(when) = trigger.when else {
         return Ok(true);
@@ -6479,7 +6479,6 @@ fn execute_row_trigger_body<'a, Definition0: crate::storage::DefinitionBacking>(
     before: bool,
     old: Option<&[Datum<'a>]>,
     new: &mut Option<&mut [Datum<'a>]>,
-    forms: trigger_firing::FiringForms<'_>,
     transition_rows: Option<TransitionRows<'a>>,
 ) -> Result<bool, SqlError> {
     if let crate::storage::TriggerFunction::Builtin(builtin) = trigger.function {
@@ -6492,7 +6491,7 @@ fn execute_row_trigger_body<'a, Definition0: crate::storage::DefinitionBacking>(
         target,
         event,
     });
-    engine_triggers::fire(context, movable, old, new, forms, |context, new| {
+    engine_triggers::fire(context, movable, old, new, |context, new| {
         execute_row_trigger_body_here(
             context,
             trigger,
@@ -6502,7 +6501,6 @@ fn execute_row_trigger_body<'a, Definition0: crate::storage::DefinitionBacking>(
             before,
             old,
             new,
-            forms,
             transition_rows,
         )
     })
@@ -6521,7 +6519,6 @@ fn execute_row_trigger_body_here<'a, Definition0: crate::storage::DefinitionBack
     before: bool,
     old: Option<&[Datum<'a>]>,
     new: &mut Option<&mut [Datum<'a>]>,
-    forms: trigger_firing::FiringForms<'_>,
     transition_rows: Option<TransitionRows<'a>>,
 ) -> Result<bool, SqlError> {
     let mut firing_context = context.for_trigger();
@@ -6548,7 +6545,6 @@ fn execute_row_trigger_body_here<'a, Definition0: crate::storage::DefinitionBack
         before,
         old,
         new.as_deref_mut(),
-        forms,
         transition_rows,
     )?;
     // A trigger body's effects cannot be repeated by a restart, so the
@@ -6571,7 +6567,6 @@ fn prepare_trigger_firing<'values, 'schema, 'rows>(
     before: bool,
     old: Option<&'rows [Datum<'values>]>,
     new: Option<&'rows mut [Datum<'values>]>,
-    forms: trigger_firing::FiringForms<'_>,
     transition_rows: Option<TransitionRows<'values>>,
 ) -> Result<trigger_firing::TriggerFiring<'values, 'schema, 'rows>, SqlError> {
     let crate::storage::TriggerFunction::Routine(function) = trigger.function else {
@@ -6692,13 +6687,6 @@ fn prepare_trigger_firing<'values, 'schema, 'rows>(
             (row, assigned, false)
         }
     };
-    let local_forms = |forms: &[DatumForm]| {
-        arena.alloc_slice_with(width, |column| {
-            forms.get(column).copied().unwrap_or(DatumForm::Unknown)
-        })
-    };
-    let old_forms = local_forms(forms.old).map_err(|_| super::query::arena_full_pub())?;
-    let new_forms = local_forms(forms.new).map_err(|_| super::query::arena_full_pub())?;
     trigger_firing::TriggerFiring::new(
         context,
         code,
@@ -6707,8 +6695,8 @@ fn prepare_trigger_firing<'values, 'schema, 'rows>(
             invocation,
             definition,
             rows: trigger_firing::TriggerRows {
-                old: trigger_firing::TriggerRecord::new(old, old_forms, old_assigned),
-                new: trigger_firing::TriggerRecord::new(new, new_forms, new_assigned),
+                old: trigger_firing::TriggerRecord::new(old, old_assigned),
+                new: trigger_firing::TriggerRecord::new(new, new_assigned),
                 before: before && trigger.level == TriggerLevel::Row,
             },
             caller_new,
@@ -9511,13 +9499,6 @@ where
     };
     let generated = parse_generated(def, arena, storage, txn.txid)?;
     // The updated row keeps the stored datums it passes on.
-    let carried = crate::sql::toast::CarriedForms::of_stored_row(
-        conflict.bytes,
-        schema,
-        &existing[..def.n_columns],
-        true,
-    )?;
-    let old_forms = stored_row_forms(conflict.bytes, schema, arena)?;
     if !fire_partition_row_triggers(
         storage,
         txn,
@@ -9532,7 +9513,6 @@ where
         updated_columns,
         Some(&existing[..def.n_columns]),
         Some(&mut new_values[..def.n_columns]),
-        trigger_firing::ImageForms::update(old_forms, &carried),
     )? {
         return Ok(ConflictOutcome::Skip);
     }
@@ -9631,7 +9611,6 @@ where
         table_index,
         txn.txid,
         &new_values[..def.n_columns],
-        &carried,
         arena,
     )?;
     crate::sql::query::write_buffers::row_updated(
@@ -9641,7 +9620,6 @@ where
         rowid,
         &existing[..def.n_columns],
         &new_values[..def.n_columns],
-        &carried,
         arena,
     )?;
     let new_image = storage.heap.append_image(new_bytes)?;
@@ -9686,10 +9664,6 @@ where
         updated_columns,
         Some(&existing[..def.n_columns]),
         Some(&mut new_values[..def.n_columns]),
-        trigger_firing::ImageForms {
-            old: trigger_firing::RowForms::Stored(old_forms),
-            new: trigger_firing::RowForms::Stored(stored_row_forms(new_bytes, schema, arena)?),
-        },
     )?;
     if let Some(transition_capture) = transition_capture {
         let logical_old = partition_insert::logical_insert_values(
@@ -22558,8 +22532,7 @@ enum TriggerReturnValue<'a> {
     Old,
     Null,
     Void,
-    /// A returned value and how the function holds it.
-    Value(Datum<'a>, DatumForm),
+    Value(Datum<'a>),
 }
 
 /// The PL/pgSQL execution boundary determines which runtime-only names and
@@ -23506,7 +23479,6 @@ struct BoundPlpgsqlCommand<'a> {
     arguments: &'a [Datum<'a>],
     /// How each argument holds its datum: `USING` passes on the datum its
     /// expression gives.
-    argument_forms: &'a [DatumForm],
     parameter_types: &'a [i32],
     inputs: &'a [super::type_inputs::Binding<'a>],
 }
@@ -23707,7 +23679,7 @@ pub(crate) enum InsertSource<'a> {
     /// `None` completes the statement after the last row.
     Produced {
         index: usize,
-        row: Option<SourceRow<'a>>,
+        row: Option<&'a [Datum<'a>]>,
     },
     MaterializedSelect {
         rows: &'a [&'a [u8]],
@@ -24172,28 +24144,19 @@ impl<'s, 'v> TriggerTransition<'_, 's, 'v> {
 
     fn record_fields<'value>(
         &self,
-        row: Option<trigger_firing::TriggerRow<'_, 'v>>,
+        row: Option<&[Datum<'v>]>,
         arena: &'value Arena,
     ) -> Result<&'value [RecordField<'value>], SqlError>
     where
         'v: 'value,
     {
         let columns = self.definition.columns();
-        // A whole-row datum is a tuple formed of the record's values, which
-        // keeps each stored datum's TOAST form.
         let fields = arena
-            .alloc_slice_with(columns.len(), |index| {
-                let value = row.map_or(Datum::Null, |row| row.values[index]);
-                RecordField {
-                    form: row
-                        .and_then(|row| row.forms.get(index))
-                        .and_then(|form| form.stored(&value))
-                        .unwrap_or(crate::storage::StoredForm::Inline),
-                    name: "",
-                    type_oid: columns[index].ctype.oid(),
-                    type_mod: columns[index].type_mod,
-                    value,
-                }
+            .alloc_slice_with(columns.len(), |index| RecordField {
+                name: "",
+                type_oid: columns[index].ctype.oid(),
+                type_mod: columns[index].type_mod,
+                value: row.map_or(Datum::Null, |row| row[index]),
             })
             .map_err(|_| super::query::arena_full_pub())?;
         for (field, column) in fields.iter_mut().zip(columns) {
@@ -24228,12 +24191,6 @@ impl<'s, 'v> TriggerTransition<'_, 's, 'v> {
             TriggerRecordValue::Foreign(value) => Ok(Self::foreign_fields(value)),
             TriggerRecordValue::Unassigned => Err(unassigned_record(name)),
         }
-    }
-
-    /// How the relation-shaped record `qualifier` holds its column `name`.
-    fn column_form(&self, qualifier: Option<&str>, name: &str) -> Option<DatumForm> {
-        let record = self.record(qualifier?).ok()?;
-        record.form(self.definition.column_index(name)?)
     }
 
     /// The type of `record.name` when the record does not have the
@@ -24585,34 +24542,6 @@ fn dml_column_uses_outer(
     )?)
 }
 
-fn dml_column_stored_form(
-    row: &dyn ColumnLookup<'_>,
-    outer: &dyn ColumnLookup<'_>,
-    qualifier: Option<&str>,
-    name: &str,
-) -> Result<Option<crate::storage::StoredForm>, SqlError> {
-    if dml_column_uses_outer(row, outer, qualifier, name)? {
-        if outer.procedural_variable(qualifier, name).is_some() {
-            match super::guc::active_plan_cache_mode() {
-                super::guc::PlanCacheMode::ForceCustomPlan => {
-                    // Folding a parameter into a constant detoasts its value.
-                    return Ok(None);
-                }
-                super::guc::PlanCacheMode::ForceGenericPlan => {
-                    return outer.stored_form(qualifier, name);
-                }
-                super::guc::PlanCacheMode::Auto => {}
-            }
-        }
-        return Ok(crate::sql::toast::unknown_form(
-            &outer.lookup(qualifier, name)?,
-        ));
-    }
-    Ok(crate::sql::toast::unknown_form(
-        &row.lookup(qualifier, name)?,
-    ))
-}
-
 struct TriggerDmlScope<'t, 'r, 'v, 'd> {
     row: &'r RowCtx<'r, 'v, 'd>,
     outer: &'t dyn ColumnLookup<'v>,
@@ -24881,7 +24810,6 @@ fn execute_plpgsql_dynamic_call<'a>(
                     *variadic,
                     arena,
                     query.arguments,
-                    query.argument_forms,
                     context.txn,
                     sqlprep,
                     cursors,
@@ -24956,11 +24884,8 @@ fn execute_plpgsql_call<'a>(
     // function calls evaluate as in any other statement of the block.
     // A resumed call reads its finished arguments back instead of running
     // their routine calls again.
-    let mut forms = [DatumForm::Formed; crate::storage::MAX_ROUTINE_ARGUMENTS];
     for (index, argument) in arguments.iter().enumerate() {
         values[index] = expressions.eval(context, argument, scope)?;
-        // The procedure's parameter keeps the datum the argument gives.
-        forms[index] = crate::sql::toast::held_form(argument, scope, None, &values[index])?;
     }
     {
         let catalog = super::query::storage_catalog(context.storage(), arena, context.txn.txid);
@@ -25013,7 +24938,6 @@ fn execute_plpgsql_call<'a>(
             argument_names,
             *variadic,
             &values[..arguments.len()],
-            &forms[..arguments.len()],
             &types[..arguments.len()],
             &mut outputs,
         )?;
@@ -25031,7 +24955,6 @@ fn execute_plpgsql_call<'a>(
             *variadic,
             arena,
             &values[..arguments.len()],
-            &forms[..arguments.len()],
             context.txn,
             sqlprep,
             cursors,
@@ -25064,7 +24987,6 @@ fn execute_atomic_procedure_call<'a>(
     argument_names: &[Option<&str>],
     variadic: bool,
     values: &[Datum<'a>],
-    forms: &[DatumForm],
     types: &[i32],
     outputs: &mut ProcedureOutputs<'a>,
 ) -> Result<(), SqlError> {
@@ -25160,9 +25082,7 @@ fn execute_atomic_procedure_call<'a>(
                     context: super::query::RoutineInputContext::Procedure,
                 },
                 &mut |argument| {
-                    crate::sql::eval::routine_argument(
-                        argument, arena, values, forms, &NoColumns, &hooks,
-                    )
+                    crate::sql::eval::eval_full(argument, arena, values, &NoColumns, &hooks)
                 },
                 arena,
             )?
@@ -25220,7 +25140,6 @@ fn execute_atomic_procedure_call<'a>(
         run_plpgsql_procedure(
             &mut procedure_context,
             routine,
-            &completed.forms[..routine.argument_count],
             completed.input_collation,
             &mut output_values,
             super::guc::active_plpgsql_settings()?,
@@ -25238,7 +25157,6 @@ fn execute_atomic_procedure_call<'a>(
     outputs.record(
         routine,
         &output_values.values[..output_count],
-        &output_values.forms[..output_count],
         context.storage(),
         txid,
         arena,
@@ -25389,7 +25307,7 @@ fn run_atomic_sql_procedure<'a>(
                 inputs,
                 false,
                 Some(&sequences),
-                &mut |values, _| {
+                &mut |values| {
                     if final_output {
                         store_output(values)
                     } else {
@@ -25525,7 +25443,6 @@ fn run_atomic_sql_procedure_call<'a>(
     }
     let arena = context.arena;
     let mut values = [Datum::Null; crate::storage::MAX_ROUTINE_ARGUMENTS];
-    let mut forms = [DatumForm::Formed; crate::storage::MAX_ROUTINE_ARGUMENTS];
     let mut types = [crate::sql::types::oid::UNKNOWN; crate::storage::MAX_ROUTINE_ARGUMENTS];
     {
         let catalog = super::query::storage_catalog(context.storage(), arena, context.txn.txid);
@@ -25543,12 +25460,10 @@ fn run_atomic_sql_procedure_call<'a>(
             types[index] =
                 crate::sql::eval::expression_type_identity(argument, &NoColumns, &hooks)?
                     .routine_argument_oid();
-            // The body's parameters reach it without their forms.
-            (values[index], forms[index]) = crate::sql::eval::routine_argument(
+            values[index] = crate::sql::eval::eval_full(
                 argument,
                 arena,
                 context.params,
-                &crate::sql::toast::UNRECORDED_ARGUMENTS[..context.params.len()],
                 &NoColumns,
                 &hooks,
             )?;
@@ -25573,7 +25488,6 @@ fn run_atomic_sql_procedure_call<'a>(
         argument_names,
         variadic,
         values,
-        &forms[..arguments.len()],
         &types[..arguments.len()],
         &mut outputs,
     )
@@ -25671,8 +25585,6 @@ pub(crate) struct ProcedureOutputs<'a> {
     /// The output ordinal each written argument receives, if any.
     pub assigned: [Option<u8>; crate::storage::MAX_ROUTINE_ARGUMENTS],
     pub values: [Datum<'a>; crate::storage::MAX_ROUTINE_ARGUMENTS],
-    /// How the procedure held each output value.
-    pub forms: [DatumForm; crate::storage::MAX_ROUTINE_ARGUMENTS],
     /// Each output parameter's name and type, the columns of the row the
     /// call returns.
     pub names: [SqlName; crate::storage::MAX_ROUTINE_ARGUMENTS],
@@ -25686,7 +25598,6 @@ impl<'a> ProcedureOutputs<'a> {
             writable,
             assigned: [None; crate::storage::MAX_ROUTINE_ARGUMENTS],
             values: [Datum::Null; crate::storage::MAX_ROUTINE_ARGUMENTS],
-            forms: [DatumForm::Unknown; crate::storage::MAX_ROUTINE_ARGUMENTS],
             names: [SqlName::EMPTY; crate::storage::MAX_ROUTINE_ARGUMENTS],
             type_oids: [0; crate::storage::MAX_ROUTINE_ARGUMENTS],
             count: 0,
@@ -25735,32 +25646,24 @@ impl<'a> ProcedureOutputs<'a> {
         Ok(())
     }
 
-    /// Records the finished call's outputs, held as `forms` says,
-    /// converted to their declared types.
+    /// Records the finished call's outputs, converted to their declared
+    /// types.
     pub(crate) fn record(
         &mut self,
         routine: &crate::storage::RoutineDef,
         values: &[Datum<'_>],
-        forms: &[DatumForm],
         storage: &Storage,
         txid: u32,
         arena: &'a Arena,
     ) -> Result<(), SqlError> {
-        if forms.len() != values.len() {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "procedure output forms do not match its outputs"
-            ));
-        }
         let outputs = routine
             .parameters()
             .iter()
             .filter(|parameter| parameter.mode.is_output());
-        for (index, (((slot, held), (value, form)), parameter)) in self
+        for (index, ((slot, value), parameter)) in self
             .values
             .iter_mut()
-            .zip(self.forms.iter_mut())
-            .zip(values.iter().zip(forms))
+            .zip(values)
             .zip(outputs)
             .enumerate()
         {
@@ -25786,21 +25689,9 @@ impl<'a> ProcedureOutputs<'a> {
                 arena,
                 None,
             )?;
-            *held = form.converted(&detached, slot);
         }
         self.count = values.len();
         Ok(())
-    }
-
-    /// The form output `index` has in the row a procedure returns its
-    /// outputs in: tuple forming packs a value formed anew and keeps a
-    /// stored datum's TOAST form.
-    pub(crate) fn tuple_form(&self, index: usize) -> crate::storage::StoredForm {
-        match self.forms[index] {
-            DatumForm::Stored(form) => form,
-            DatumForm::Formed => crate::storage::StoredForm::Inline,
-            DatumForm::Unknown => crate::sql::toast::uncarried_form(&self.values[index]),
-        }
     }
 }
 
@@ -30088,7 +29979,6 @@ fn declare_routine_parameters(
 fn seed_routine_parameters<'a>(
     parameters: &[RoutineParameterDef],
     inputs: &[Datum<'a>],
-    forms: &[DatumForm],
     values: &mut [Datum<'a>],
 ) -> Result<usize, SqlError> {
     let mismatch = || {
@@ -30097,18 +29987,12 @@ fn seed_routine_parameters<'a>(
             "routine inputs do not match its parameters"
         )
     };
-    if inputs.len() != forms.len() {
-        return Err(mismatch());
-    }
     let count = parameter_variable_count(parameters);
     values[..count].fill(Datum::Null);
     let mut input_index = 0usize;
     for (value, parameter) in values.iter_mut().zip(parameters) {
         if parameter.mode.is_input() {
-            *value = LocalSlot {
-                value: inputs.get(input_index).copied().ok_or_else(mismatch)?,
-                form: forms[input_index],
-            };
+            *value = inputs.get(input_index).copied().ok_or_else(mismatch)?;
             input_index += 1;
         }
     }
@@ -31592,7 +31476,6 @@ pub(in crate::sql) fn execute_plpgsql_procedure<'a>(
     routine: &crate::storage::RoutineDef,
     input_collation: crate::sql::ast::Collation,
     inputs: &'a [Datum<'a>],
-    forms: &'a [DatumForm],
     arena: &'a Arena,
     responder: &mut Responder<'_>,
     outputs: &mut ProcedureOutputValues<'a>,
@@ -31624,7 +31507,6 @@ pub(in crate::sql) fn execute_plpgsql_procedure<'a>(
         let count = run_plpgsql_procedure(
             &mut context,
             routine,
-            forms,
             input_collation,
             outputs,
             compiled_conflict,
@@ -31657,14 +31539,14 @@ pub(in crate::sql) fn execute_plpgsql_procedure<'a>(
                         .with_input_sites(sites),
                 )
             },
-            &|inputs, forms| procedure_seeded_values(routine, inputs, forms, arena),
+            &|inputs| procedure_seeded_values(routine, inputs, arena),
             retention,
             &mut finish,
         )?,
         (None, Some(timing)) => {
             let (program, code) = compile_plpgsql_procedure(&context, routine, arena)?;
             let locals = procedure_declarations(routine, program.locals, arena)?;
-            let seeded = procedure_seeded_values(routine, inputs, forms, arena)?;
+            let seeded = procedure_seeded_values(routine, inputs, arena)?;
             let invocation = TriggerInvocation::procedure(
                 routine,
                 input_collation,
@@ -31690,7 +31572,6 @@ pub(in crate::sql) fn execute_plpgsql_procedure<'a>(
                     seeded,
                 },
                 inputs,
-                forms,
                 environment,
                 timing,
                 retention,
@@ -31753,7 +31634,7 @@ pub(in crate::sql) fn execute_retained_anonymous_plpgsql<'a>(
             &mut context,
             identity,
             &|sites, settings| Ok(TriggerInvocation::anonymous(settings)?.with_input_sites(sites)),
-            &|_, _| Ok(&[]),
+            &|_| Ok(&[]),
             retention,
             &mut finish,
         );
@@ -31787,7 +31668,6 @@ pub(in crate::sql) fn execute_retained_anonymous_plpgsql<'a>(
             invocation,
             seeded: &[],
         },
-        &[],
         &[],
         &environment,
         super::statistics::begin_function_timing(false)?,
@@ -31831,11 +31711,10 @@ fn procedure_declarations<'a>(
     Ok(declarations)
 }
 
-/// Initial values of the parameters' variables, held as `forms` says.
+/// Initial values of the parameters' variables.
 fn procedure_seeded_values<'a>(
     routine: &crate::storage::RoutineDef,
     inputs: &'a [Datum<'a>],
-    forms: &[DatumForm],
     arena: &'a Arena,
 ) -> Result<&'a [Datum<'a>], SqlError> {
     let seeded = arena
@@ -31843,12 +31722,11 @@ fn procedure_seeded_values<'a>(
             Datum::Null
         })
         .map_err(|_| super::query::arena_full_pub())?;
-    seed_routine_parameters(routine.parameters(), inputs, forms, seeded)?;
+    seed_routine_parameters(routine.parameters(), inputs, seeded)?;
     Ok(seeded)
 }
 
-/// Copies each OUT and INOUT parameter's final value, by name, with how
-/// its variable holds it.
+/// Copies each OUT and INOUT parameter's final value, by name.
 fn procedure_output_values<'a>(
     routine: &crate::storage::RoutineDef,
     execution: &execution_frame::ExecutionFrame<'_, 'a>,
@@ -31861,36 +31739,30 @@ fn procedure_output_values<'a>(
         }
         let slot = parameter_slot(&execution.locals, index, parameter)
             .map_or(Datum::Null, |slot| execution.values[slot]);
-        outputs.values[output_count] = slot.value;
-        outputs.forms[output_count] = slot.form;
+        outputs.values[output_count] = slot;
         output_count += 1;
     }
     output_count
 }
 
-/// The output values a procedure body finishes with and how it holds each.
+/// The output values a procedure body finishes with.
 pub(crate) struct ProcedureOutputValues<'a> {
     pub(crate) values: [Datum<'a>; crate::storage::MAX_ROUTINE_ARGUMENTS],
-    pub(crate) forms: [DatumForm; crate::storage::MAX_ROUTINE_ARGUMENTS],
 }
 
 impl ProcedureOutputValues<'_> {
     pub(crate) const fn new() -> Self {
         Self {
             values: [Datum::Null; crate::storage::MAX_ROUTINE_ARGUMENTS],
-            // A SQL procedure's output row does not carry its forms.
-            forms: [DatumForm::Unknown; crate::storage::MAX_ROUTINE_ARGUMENTS],
         }
     }
 }
 
 /// Runs a PL/pgSQL procedure body on `context`'s host with `context.params`
-/// as its inputs, held as `forms` says, returning the number of output
-/// values written.
+/// as its inputs, returning the number of output values written.
 fn run_plpgsql_procedure<'a>(
     context: &mut TriggerExecContext<'_, 'a, '_>,
     routine: &crate::storage::RoutineDef,
-    forms: &[DatumForm],
     input_collation: crate::sql::ast::Collation,
     outputs: &mut ProcedureOutputValues<'a>,
     compiled_conflict: super::guc::PlpgsqlSettings,
@@ -31927,7 +31799,7 @@ fn run_plpgsql_procedure<'a>(
         parameter_variable_count(routine.parameters()),
     )?;
     let mut declaration_count = declare_routine_parameters(routine, declarations)?;
-    seed_routine_parameters(routine.parameters(), inputs, forms, &mut seeded)?;
+    seed_routine_parameters(routine.parameters(), inputs, &mut seeded)?;
     let seeded_count = declaration_count;
     for local in program.locals {
         declarations[declaration_count] = *local;
@@ -32471,9 +32343,6 @@ struct PlpgsqlVariable<'a> {
     value: Datum<'a>,
     ctype: ColType,
     user_type: Option<crate::storage::UserTypeName>,
-    /// How the variable holds its datum; a special variable PL/pgSQL forms
-    /// (`FOUND`, `TG_*`, `SQLSTATE`, `SQLERRM`) holds it as formed.
-    form: DatumForm,
 }
 
 impl<'a> PlpgsqlVariable<'a> {
@@ -32496,7 +32365,7 @@ fn plpgsql_row_variable(
     use crate::sql::eval::RowVariable;
     let index = plpgsql_slot(locals, |local| local.name.as_str() == name)?;
     let local = locals[index];
-    match values[index].value {
+    match values[index] {
         Datum::Null => match (local.record_shape, local.ctype) {
             (Some(PlpgsqlRecordShape::Table { row_type, .. }), _) => {
                 Some(RowVariable::Declared(row_type))
@@ -32532,15 +32401,13 @@ fn plpgsql_variable<'a>(
             }),
             ctype: ColType::Text,
             user_type: None,
-            form: DatumForm::Formed,
         });
     }
     if let Some(index) = local {
         return Some(PlpgsqlVariable {
-            value: values[index].value,
+            value: values[index],
             ctype: locals[index].ctype,
             user_type: locals[index].user_type,
-            form: values[index].form,
         });
     }
     if let Some(field) = plpgsql_context_field(invocation.program_kind, name) {
@@ -32548,14 +32415,12 @@ fn plpgsql_variable<'a>(
             value: invocation.value(field),
             ctype: field.ctype(),
             user_type: None,
-            form: DatumForm::Formed,
         });
     }
     TriggerStatusVariable::parse(name).map(|_| PlpgsqlVariable {
         value: found.map(Datum::Bool).unwrap_or(Datum::Null),
         ctype: ColType::Bool,
         user_type: None,
-        form: DatumForm::Formed,
     })
 }
 
@@ -32603,10 +32468,9 @@ fn plpgsql_labeled_variable<'a>(
 ) -> Option<PlpgsqlVariable<'a>> {
     if let Some(index) = plpgsql_labeled_index(locals, qualifier, name) {
         return Some(PlpgsqlVariable {
-            value: values[index].value,
+            value: values[index],
             ctype: locals[index].ctype,
             user_type: locals[index].user_type,
-            form: values[index].form,
         });
     }
     // The routine's label also names FOUND and its context variables.
@@ -32808,7 +32672,7 @@ where
         let answers = self.named(qualifier, name).is_some()
             || self
                 .record_index(qualifier, name)
-                .and_then(|index| match self.values[index].value {
+                .and_then(|index| match self.values[index] {
                     Datum::Record(fields) | Datum::Composite { fields, .. } => Some(fields),
                     _ => None,
                 })
@@ -32902,10 +32766,9 @@ where
         let qualifier = qualifier.map(|qualifier| self.canonical(qualifier));
         let index = self.record_index(qualifier, name)?;
         PlpgsqlVariable {
-            value: self.values[index].value,
+            value: self.values[index],
             ctype: self.locals[index].ctype,
             user_type: self.locals[index].user_type,
-            form: self.values[index].form,
         }
         .record_field(name)
         .map(|field| field.type_oid)
@@ -32922,7 +32785,7 @@ where
         let Some(index) = self.record_index(Some(qualifier), name) else {
             return Ok(());
         };
-        if !self.values[index].value.is_null() {
+        if !self.values[index].is_null() {
             return Ok(());
         }
         let local = self.locals[index];
@@ -32991,7 +32854,7 @@ where
         if let Some(qualifier) = qualifier
             && let Some(index) = self.record_index(Some(qualifier), name)
         {
-            let fields = match self.values[index].value {
+            let fields = match self.values[index] {
                 Datum::Record(fields) | Datum::Composite { fields, .. } => fields,
                 // A row-typed variable that was never assigned reads its
                 // fields as NULL; `check_unassigned_row_field` checks the
@@ -33070,7 +32933,7 @@ where
             })
             .or_else(|| {
                 self.record_index(qualifier, name).and_then(|index| {
-                    match self.values[index].value {
+                    match self.values[index] {
                         Datum::Record(fields) | Datum::Composite { fields, .. } => fields
                             .iter()
                             .find(|field| field.name == name)
@@ -33202,10 +33065,10 @@ where
         execution.params,
         scope,
         Some(&live),
-        &mut |source, forms| {
+        &mut |source| {
             if deferred {
                 // Converted with the calls' results as each row is written.
-                let encoded = encode_projected_persistent_pub(source, forms, result_arena)?;
+                let encoded = encode_projected_persistent_pub(source, result_arena)?;
                 return rows
                     .push(encoded)
                     .map_err(|_| super::query::arena_full_pub());
@@ -33222,9 +33085,8 @@ where
                 query_arena,
                 Some(&live),
             )?;
-            let kept = crate::sql::toast::converted_forms(source, values, forms);
             let encoded =
-                encode_projected_persistent_pub(values, &kept[..values.len()], result_arena)?;
+                encode_projected_persistent_pub(values, result_arena)?;
             rows.push(encoded)
                 .map_err(|_| super::query::arena_full_pub())?;
             Ok(())
@@ -33406,30 +33268,20 @@ fn snapshot_trigger_dml_scope<'a>(
     let values = arena
         .alloc_slice_with(scope.values.len(), |_| Datum::Null)
         .map_err(|_| super::query::arena_full_pub())?;
-    // A copy of a variable's datum keeps how the variable holds it.
     for (index, value) in values.iter_mut().enumerate() {
-        *value = LocalSlot {
-            value: detached_trigger_datum(scope.values[index].value, arena)?,
-            form: scope.values[index].form,
-        };
+        *value = detached_trigger_datum(scope.values[index], arena)?;
     }
     let copy_record =
         |record: TriggerRecordValue<'_, 'a>| -> Result<TriggerRecordValue<'a, 'a>, SqlError> {
             Ok(match record {
                 TriggerRecordValue::Row(record) => {
                     let copy = arena
-                        .alloc_slice_with(record.values.len(), |_| Datum::Null)
+                        .alloc_slice_with(record.len(), |_| Datum::Null)
                         .map_err(|_| super::query::arena_full_pub())?;
                     for (index, value) in copy.iter_mut().enumerate() {
-                        *value = detached_trigger_datum(record.values[index], arena)?;
+                        *value = detached_trigger_datum(record[index], arena)?;
                     }
-                    let forms = arena
-                        .alloc_slice_copy(record.forms)
-                        .map_err(|_| super::query::arena_full_pub())?;
-                    TriggerRecordValue::Row(trigger_firing::TriggerRow {
-                        values: &*copy,
-                        forms: &*forms,
-                    })
+                    TriggerRecordValue::Row(&*copy)
                 }
                 TriggerRecordValue::Foreign(value) => {
                     TriggerRecordValue::Foreign(detached_trigger_datum(value, arena)?)
@@ -34713,14 +34565,8 @@ fn bind_plpgsql_dynamic_query<'a>(
                 };
         }
     }
-    let argument_forms = context
-        .arena
-        .alloc_slice_with(query.arguments.len(), |_| DatumForm::Unknown)
-        .map_err(|_| super::query::arena_full_pub())?;
     for (index, expression) in query.arguments.iter().copied().enumerate() {
         let value = expressions.eval(context, expression, scope)?;
-        // `exec_eval_using_params` copies the datum as it is held.
-        argument_forms[index] = crate::sql::toast::held_form(expression, scope, None, &value)?;
         arguments[index] = detached_trigger_datum(value, context.arena)?;
     }
     crate::sql::error_context::begin_dynamic_query(command);
@@ -34817,7 +34663,6 @@ fn bind_plpgsql_dynamic_query<'a>(
         source: command,
         statement,
         arguments: &*arguments,
-        argument_forms: &*argument_forms,
         parameter_types,
         inputs,
     })
@@ -34911,11 +34756,6 @@ fn resolve_plpgsql_dynamic_prepared<'a>(
             context.txn.txid,
         )?,
         arguments: &*values,
-        // `EXECUTE name(...)` passes values its arguments formed or read.
-        argument_forms: context
-            .arena
-            .alloc_slice_with(values.len(), |_| DatumForm::Unknown)
-            .map_err(|_| super::query::arena_full_pub())?,
         parameter_types,
         inputs,
     })
@@ -34933,7 +34773,7 @@ fn execute_bound_plpgsql_dynamic_query<'a>(
             *options,
             statement,
             query.arguments,
-            &mut |line| emit(&[Datum::Text(line)], &[StoredForm::Inline]),
+            &mut |line| emit(&[Datum::Text(line)]),
         );
     }
     let query = resolve_plpgsql_dynamic_prepared(context, query)?;
@@ -34945,8 +34785,8 @@ fn execute_bound_plpgsql_dynamic_query<'a>(
                fresh_snapshot: bool| {
         execute_procedural_query(context, fresh_snapshot, None, |storage, sequence| {
             let mut rows = ArenaList::new(arena);
-            let mut capture = |values: &[Datum], forms: &[StoredForm]| {
-                rows.push(encode_projected_formed(values, forms, arena)?)
+            let mut capture = |values: &[Datum]| {
+                rows.push(encode_projected_pub(values, arena)?)
                     .map_err(|_| super::query::arena_full_pub())
             };
             let result = match statement {
@@ -35014,11 +34854,7 @@ fn execute_bound_plpgsql_dynamic_query<'a>(
     for row in rows.rows {
         let mut values = [Datum::Null; MAX_PROJ];
         let width = decode_projected_row_into(row, arena, &mut values)?;
-        let mut forms = [StoredForm::Inline; MAX_PROJ];
-        for (column, form) in forms.iter_mut().enumerate().take(width) {
-            *form = projected_stored_form(row, column);
-        }
-        emit(&values[..width], &forms[..width])?;
+        emit(&values[..width])?;
     }
     rows.terminal_error.map_or(Ok(()), Err)
 }
@@ -35164,7 +35000,7 @@ fn execute_nested_write<'a>(
                     arguments,
                     None,
                     Some(sequence),
-                    &mut |_, _| Ok(()),
+                    &mut |_| Ok(()),
                 )
             })?;
             return Ok(0);
@@ -35700,7 +35536,6 @@ fn execute_bound_plpgsql_utility<'a>(
                                     source: "",
                                     statement: requalified,
                                     arguments: &[],
-                                    argument_forms: &[],
                                     parameter_types: &[],
                                     inputs: &[],
                                 },
@@ -37511,7 +37346,7 @@ fn run_pg_settings_rule<'a>(
             crate::sql::eval::NO_PARAMS,
             Some(scope),
             Some(sequence),
-            &mut |_, _| Ok(()),
+            &mut |_| Ok(()),
         )
     })
 }
@@ -37614,11 +37449,6 @@ fn static_write_locals<'a>(
                     )
                 })?;
             field.value = values.map_or(Datum::Null, |values| values[index]);
-            // The row holds its values as the firing gave them.
-            field.form = record
-                .form(index)
-                .and_then(|form| form.stored(&field.value))
-                .unwrap_or(crate::storage::StoredForm::Inline);
         }
         *slot = super::cursor::CursorLocal {
             name: SqlName::parse(name).expect("static transition name"),
@@ -37876,10 +37706,6 @@ fn execute_plpgsql_dynamic_explain(
             statement,
             inputs: &[],
             arguments,
-            argument_forms: context
-                .arena
-                .alloc_slice_with(arguments.len(), |_| DatumForm::Unknown)
-                .map_err(|_| super::query::arena_full_pub())?,
             parameter_types: context
                 .arena
                 .alloc_slice_with(arguments.len(), |index| {
@@ -38347,8 +38173,6 @@ fn fit_plpgsql_row<'a>(
     for ((out, &target), source) in fitted.iter_mut().zip(target_oids).zip(fields) {
         let converted = plpgsql_conversion_input(source.value, Some(target), storage, txid, arena)?;
         *out = RecordField {
-            // A field the conversion leaves as it was keeps its datum.
-            form: crate::sql::toast::converted_form(&source.value, &converted, source.form),
             name: source.name,
             type_oid: if matches!(converted, Datum::Text(_))
                 && !matches!(source.value, Datum::Text(_))
@@ -38448,8 +38272,6 @@ fn coerce_plpgsql_table_rowtype<'a>(
             Some(sequences),
         )?;
         coerced[index] = RecordField {
-            // A field the coercion leaves as it was keeps its datum.
-            form: crate::sql::toast::converted_form(&source.value, &value, source.form),
             name: arena
                 .alloc_str(column.name.as_str())
                 .map_err(|_| super::query::arena_full_pub())?,
@@ -38674,7 +38496,7 @@ fn plpgsql_field_path_assignment<'a>(
     let storage = context.storage();
     let txid = context.txn.txid;
     let catalog = super::query::storage_catalog(storage, arena, txid);
-    let record_fields = match (values[record].value, local.ctype) {
+    let record_fields = match (values[record], local.ctype) {
         (Datum::Record(fields) | Datum::Composite { fields, .. }, _) => Some(fields),
         (Datum::Null, ColType::Composite(Some(_))) => {
             let type_oid = storage
@@ -38809,44 +38631,6 @@ fn trigger_record_path_assignment<'a>(
     }))
 }
 
-/// How a variable assigned `value`, the result of `expression` over
-/// `scope`, holds it: a simple expression's result as the expression gave
-/// it, and an expression with a subquery, which PL/pgSQL runs as a query,
-/// as its result tuple holds it.
-fn assigned_local_form(
-    expression: &Expr<'_>,
-    scope: &dyn ColumnLookup<'_>,
-    value: &Datum<'_>,
-) -> Result<DatumForm, SqlError> {
-    if expression.contains_subquery() {
-        return Ok(DatumForm::Stored(crate::sql::toast::passed_form(
-            expression, scope, None, value,
-        )?));
-    }
-    crate::sql::toast::held_form(expression, scope, None, value)
-}
-
-/// A variable assigned `value`, a column of a query's result row holding
-/// it in `form`: SPI's result tuple packs a short value and keeps the TOAST
-/// form of a longer one, which is `Unmodelled` where the row does not carry
-/// it ([`crate::sql::toast::uncarried_form`]).
-fn result_tuple_slot(value: Datum<'_>, form: crate::storage::StoredForm) -> Datum<'_> {
-    LocalSlot {
-        value,
-        form: DatumForm::Stored(form),
-    }
-}
-
-impl<'a> Datum<'a> {
-    /// This slot after converting its value to `converted`.
-    fn converted(self, converted: Datum<'a>) -> Self {
-        Self {
-            value: converted,
-            form: self.form.converted(&self.value, &converted),
-        }
-    }
-}
-
 fn assign_trigger_local<'a>(
     context: &TriggerExecContext<'_, 'a, '_>,
     locals: &[TriggerLocalDecl],
@@ -38854,7 +38638,7 @@ fn assign_trigger_local<'a>(
     target: PlpgsqlVariableName,
     assigned: Datum<'a>,
 ) -> Result<(), SqlError> {
-    let value = assigned.value;
+    let value = assigned;
     let index = match trigger_local_index(locals, target) {
         Ok(index) => index,
         // `r.f := ...` names field `f` of row variable `r` when no block
@@ -38888,14 +38672,14 @@ fn assign_trigger_local<'a>(
         context.seq_session(),
         context.txn.txid,
     );
-    values[index] = assigned.converted(coerce_plpgsql_local(
+    values[index] = coerce_plpgsql_local(
         locals[index],
         value,
         context.storage(),
         context.txn.txid,
         context.arena,
         &sequences,
-    )?);
+    )?;
     Ok(())
 }
 
@@ -39062,7 +38846,7 @@ fn assign_plpgsql_into_target<'a>(
     resolved: PlpgsqlIntoTarget,
     assigned: Datum<'a>,
 ) -> Result<(), SqlError> {
-    let value = assigned.value;
+    let value = assigned;
     let (record, column) = match resolved {
         PlpgsqlIntoTarget::Local(_) => {
             return assign_trigger_local(context, locals, values, target, assigned);
@@ -39116,8 +38900,7 @@ fn assign_plpgsql_into_target<'a>(
         context.arena,
         &sequences,
     )?;
-    let form = assigned.form.converted(&assigned.value, &value);
-    records.record_mut(record).set_field(column, value, form);
+    records.record_mut(record).set_field(column, value);
     Ok(())
 }
 
@@ -39245,7 +39028,6 @@ fn assign_trigger_record_column<'a>(
     let input_collation =
         super::eval::coercion_input_collation(assignment.expression, &scope, hooks.catalog)?;
     let value = eval_procedural_expression(context, assignment.expression, &scope, continuation)?;
-    let form = assigned_local_form(assignment.expression, &scope, &value)?;
     let coerced = coerce_assignment(
         value,
         &definition.columns()[column],
@@ -39263,7 +39045,6 @@ fn assign_trigger_record_column<'a>(
             context.txn.txid,
         )),
     );
-    let uncoerced = value;
     let value = match coerced {
         Ok(value) => value,
         // PostgreSQL plans the field's conversion into the assignment's
@@ -39338,8 +39119,7 @@ fn assign_trigger_record_column<'a>(
             };
         }
     };
-    let form = form.converted(&uncoerced, &value);
-    records.record_mut(record).set_field(column, value, form);
+    records.record_mut(record).set_field(column, value);
 
     Ok(())
 }
@@ -39486,7 +39266,7 @@ pub(super) fn trigger_record_row<'a>(
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
-) -> Result<Option<trigger_firing::TriggerRow<'a, 'a>>, SqlError> {
+) -> Result<Option<&'a [Datum<'a>]>, SqlError> {
     // A named composite's fields keep their declared type modifiers and a
     // record's fields their own, which PostgreSQL compares too.
     let mut field_mods = [-1; crate::storage::MAX_COMPOSITE_FIELDS];
@@ -39590,14 +39370,7 @@ pub(super) fn trigger_record_row<'a>(
     let row = arena
         .alloc_slice_with(columns.len(), |index| fields[index].value)
         .map_err(|_| super::query::arena_full_pub())?;
-    // A row's fields are held as its tuple holds them.
-    let forms = arena
-        .alloc_slice_with(columns.len(), |index| DatumForm::Stored(fields[index].form))
-        .map_err(|_| super::query::arena_full_pub())?;
-    Ok(Some(trigger_firing::TriggerRow {
-        values: &*row,
-        forms: &*forms,
-    }))
+    Ok(Some(&*row))
 }
 
 /// Replaces one field of a row or record variable and stores the row through
@@ -39646,7 +39419,7 @@ fn assign_trigger_record_field<'a>(
             .map(|fields| &*fields)
             .map_err(|_| super::query::arena_full_pub())
     };
-    let current: &[RecordField<'a>] = match (values[record].value, local.record_shape, local.ctype)
+    let current: &[RecordField<'a>] = match (values[record], local.record_shape, local.ctype)
     {
         (Datum::Record(fields) | Datum::Composite { fields, .. }, _, _) => fields,
         (Datum::Null, Some(PlpgsqlRecordShape::Table { slot, .. }), _) => {
@@ -39952,46 +39725,10 @@ fn trigger_loop_integer(value: Datum<'_>, arena: &Arena, bound: &str) -> Result<
 
 struct TriggerForRows<'a> {
     values: &'a [Datum<'a>],
-    /// How each value holds its datum.
-    forms: ForRowForms<'a>,
     empty: Datum<'a>,
     /// How many columns a scalar variable's query returns: it takes the
     /// first, and `strict_multi_assignment` reports a mismatch.
     width: usize,
-}
-
-/// The form a query's result row carries for its column `index`, holding
-/// `value`: a row that carries no forms leaves it uncarried.
-fn form_at(
-    carried: &[crate::storage::StoredForm],
-    index: usize,
-    value: &Datum<'_>,
-) -> crate::storage::StoredForm {
-    carried
-        .get(index)
-        .copied()
-        .unwrap_or_else(|| crate::sql::toast::uncarried_form(value))
-}
-
-/// The TOAST forms of a `FOR` loop's scalar values.
-#[derive(Clone, Copy)]
-enum ForRowForms<'a> {
-    /// The form of each value, read from a query's result tuple.
-    Carried(&'a [crate::storage::StoredForm]),
-    /// Values whose source does not carry their forms: record rows, which
-    /// keep their fields' forms, array elements and returned rows.
-    NotCarried,
-}
-
-impl ForRowForms<'_> {
-    /// The form row `index`'s `value` holds; a value whose source does not
-    /// carry it, which TOAST may have stored otherwise, is unmodelled.
-    fn get(self, index: usize, value: &Datum<'_>) -> crate::storage::StoredForm {
-        match self {
-            Self::Carried(forms) => forms[index],
-            Self::NotCarried => crate::sql::toast::uncarried_form(value),
-        }
-    }
 }
 
 #[expect(
@@ -40012,7 +39749,6 @@ where
     'result: 'query,
 {
     let mut rows = ArenaList::new(result_arena);
-    let mut forms = ArenaList::new(result_arena);
     let mut width = 1;
     super::query::select_into_rows(
         storage,
@@ -40022,7 +39758,7 @@ where
         params,
         Some(scope),
         Some(sequence),
-        &mut |values, carried| {
+        &mut |values| {
             // PostgreSQL assigns the first column; others are left over.
             width = values.len();
             let value = detached_trigger_datum(
@@ -40030,15 +39766,11 @@ where
                 result_arena,
             )?;
             rows.push(value)
-                .map_err(|_| super::query::arena_full_pub())?;
-            forms
-                .push(form_at(carried, 0, &value))
                 .map_err(|_| super::query::arena_full_pub())
         },
     )?;
     Ok(TriggerForRows {
         values: rows.as_slice(),
-        forms: ForRowForms::Carried(forms.as_slice()),
         empty: Datum::Null,
         width,
     })
@@ -40096,8 +39828,7 @@ fn materialize_plpgsql_dynamic_for_query<'a>(
             ));
         }
         let mut rows = ArenaList::new(arena);
-        let mut row_forms = ArenaList::new(arena);
-        execute_bound_plpgsql_dynamic_query(context, query, &mut |values, carried| {
+        execute_bound_plpgsql_dynamic_query(context, query, &mut |values| {
             if values.len() != width {
                 return Err(sql_err!(
                     sqlstate::INTERNAL_ERROR,
@@ -40113,7 +39844,6 @@ fn materialize_plpgsql_dynamic_for_query<'a>(
                 }; MAX_PROJ];
                 for index in 0..width {
                     row_fields[index] = RecordField {
-                        form: form_at(carried, index, &values[index]),
                         name: fields[index].0,
                         type_oid: fields[index].1,
                         type_mod: fields[index].2,
@@ -40127,9 +39857,6 @@ fn materialize_plpgsql_dynamic_for_query<'a>(
             } else {
                 detached_trigger_datum(values[0], arena)?
             };
-            row_forms
-                .push(form_at(carried, 0, values.first().unwrap_or(&Datum::Null)))
-                .map_err(|_| super::query::arena_full_pub())?;
             rows.push(value).map_err(|_| super::query::arena_full_pub())
         })?;
         let empty = if record_target && rows.as_slice().is_empty() {
@@ -40147,7 +39874,6 @@ fn materialize_plpgsql_dynamic_for_query<'a>(
         };
         Ok(TriggerForRows {
             values: rows.as_slice(),
-            forms: ForRowForms::Carried(row_forms.as_slice()),
             empty,
             width: if record_target { 1 } else { width },
         })
@@ -40249,7 +39975,6 @@ fn resume_for_dml_rows<'a>(
     }
     Ok(TriggerForRows {
         values,
-        forms: ForRowForms::NotCarried,
         empty: *empty,
         width: 1,
     })
@@ -40369,7 +40094,6 @@ fn for_dml_rows<'a>(
         }
         Ok(TriggerForRows {
             values: rows.as_slice(),
-            forms: ForRowForms::NotCarried,
             empty,
             width: 1,
         })
@@ -40412,7 +40136,7 @@ where
         params,
         Some(scope),
         Some(sequence),
-        &mut |values, carried| {
+        &mut |values| {
             if values.len() != width {
                 return Err(sql_err!(
                     sqlstate::INTERNAL_ERROR,
@@ -40427,7 +40151,6 @@ where
             }; MAX_PROJ];
             for index in 0..width {
                 fields[index] = RecordField {
-                    form: form_at(carried, index, &values[index]),
                     name: result_arena
                         .alloc_str(columns[index].name)
                         .map_err(|_| super::query::arena_full_pub())?,
@@ -40463,7 +40186,6 @@ where
     };
     Ok(TriggerForRows {
         values: rows.as_slice(),
-        forms: ForRowForms::NotCarried,
         empty,
         width: 1,
     })
@@ -40818,7 +40540,7 @@ fn execute_trigger_step<'a>(
     // `exec_stmt_open` and `exec_stmt_forc` do.
     if let TriggerStatement::CursorOpen(open) = statement
         && let Ok(local) = trigger_local_index(locals, open.variable)
-        && let Datum::Text(name) = local_values[local].value
+        && let Datum::Text(name) = local_values[local]
         && let PlpgsqlExecHost::Routine { cursors, .. } = &context.host
         && cursors.exists(name)
     {
@@ -41063,8 +40785,6 @@ fn execute_trigger_step_in<'a>(
                     statement,
                     arguments,
                     selected,
-                    // RETURNING rows do not carry their values' forms.
-                    &[],
                     source_width,
                     rows,
                     status,
@@ -41215,7 +40935,7 @@ fn execute_trigger_step_in<'a>(
                                     .map_err(|_| super::query::arena_full_pub())?;
                                 for (value, output) in values.iter_mut().zip(status.outputs.iter())
                                 {
-                                    *value = local_values[output.local].value;
+                                    *value = local_values[output.local];
                                 }
                                 values
                             }
@@ -41282,7 +41002,7 @@ fn execute_trigger_step_in<'a>(
                             params,
                             Some(&scope),
                             Some(sequence),
-                            &mut |values, _| {
+                            &mut |values| {
                                 if values.len() > MAX_ROUTINE_OUTPUT_COLUMNS {
                                     return Err(sql_err!(
                                         sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -41330,7 +41050,7 @@ fn execute_trigger_step_in<'a>(
                     ),
                 )?;
                 let arena = context.arena;
-                execute_bound_plpgsql_dynamic_query(context, query, &mut |values, _| {
+                execute_bound_plpgsql_dynamic_query(context, query, &mut |values| {
                     if values.len() > MAX_ROUTINE_OUTPUT_COLUMNS {
                         return Err(sql_err!(
                             sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -41383,10 +41103,7 @@ fn execute_trigger_step_in<'a>(
                                 "cannot return non-composite value from function returning composite type"
                             ));
                         }
-                        // The function returns the datum as PL/pgSQL holds
-                        // the expression's result (`exec_stmt_return`).
-                        let form = assigned_local_form(expression, &scope, &value)?;
-                        TriggerReturnValue::Value(value, form)
+                        TriggerReturnValue::Value(value)
                     }
                 };
                 Ok(Some(TriggerFlow::Return(result)))
@@ -41528,10 +41245,7 @@ fn execute_trigger_step_in<'a>(
                                 },
                             )?
                         };
-                        let assigned = LocalSlot {
-                            value,
-                            form: assigned_local_form(assignment.expression, &scope, &value)?,
-                        };
+                        let assigned = value;
                         in_procedural_query(
                             statement,
                             crate::sql::error_context::QueryMode::Assignment,
@@ -41591,10 +41305,7 @@ fn execute_trigger_step_in<'a>(
                         &scope,
                         retained_parent.then_some(&mut status.pending_query),
                     )?;
-                    let assigned = LocalSlot {
-                        value,
-                        form: assigned_local_form(assignment.expression, &scope, &value)?,
-                    };
+                    let assigned = value;
                     if locals.iter().any(|local| assignment.name.names(local)) {
                         if let Datum::Record(fields) | Datum::Composite { fields, .. } = value
                             && let Ok(index) = trigger_local_index(locals, assignment.name)
@@ -41676,7 +41387,7 @@ fn execute_trigger_step_in<'a>(
                                 statement.variable.name.as_str()
                             ));
                         }
-                        let assign_name = local_values[local].value.is_null();
+                        let assign_name = local_values[local].is_null();
                         if assign_name && locals[local].constant {
                             return Err(sql_err!(
                                 sqlstate::ERROR_IN_ASSIGNMENT,
@@ -41685,7 +41396,7 @@ fn execute_trigger_step_in<'a>(
                             ));
                         }
                         let generated;
-                        let name = match local_values[local].value {
+                        let name = match local_values[local] {
                             Datum::Text(name) => {
                                 if context.host.cursors().exists(name) {
                                     return Err(sql_err!(
@@ -42066,7 +41777,7 @@ fn execute_trigger_step_in<'a>(
                                 statement.variable.name.as_str()
                             ));
                         }
-                        let Datum::Text(name) = local_values[local].value else {
+                        let Datum::Text(name) = local_values[local] else {
                             return Err(sql_err!(
                                 sqlstate::NULL_VALUE_NOT_ALLOWED,
                                 "cursor variable \"{}\" is null",
@@ -42176,11 +41887,9 @@ fn execute_trigger_step_in<'a>(
                             };
                             let mut values = [Datum::Null; MAX_COLUMNS];
                             let mut decoded = [Datum::Null; MAX_COLUMNS];
-                            let mut forms = [crate::storage::StoredForm::Inline; MAX_COLUMNS];
                             if let Some(row) = rows.first().copied() {
                                 let width = {
                                     let cursors = context.host.cursors();
-                                    cursors.row_forms(name, row, &mut forms)?;
                                     cursors.copy_row(name, row, arena, &mut decoded)?
                                 };
                                 if width != column_count {
@@ -42222,11 +41931,6 @@ fn execute_trigger_step_in<'a>(
                                         None => decoded,
                                     };
                                     fields[index] = RecordField {
-                                        form: crate::sql::toast::converted_form(
-                                            &decoded,
-                                            &value,
-                                            forms[index],
-                                        ),
                                         name: column_names[index]
                                             .expect("cursor description name initialized"),
                                         type_oid: column_type_oids[index],
@@ -42248,7 +41952,7 @@ fn execute_trigger_step_in<'a>(
                                     local_values,
                                     target,
                                     targets[index],
-                                    result_tuple_slot(values[index], forms[index]),
+                                    values[index],
                                 )?;
                             }
                         }
@@ -42280,7 +41984,7 @@ fn execute_trigger_step_in<'a>(
                                     variable.name.as_str()
                                 ));
                             }
-                            let Datum::Text(name) = local_values[local].value else {
+                            let Datum::Text(name) = local_values[local] else {
                                 return Err(sql_err!(
                                     sqlstate::NULL_VALUE_NOT_ALLOWED,
                                     "cursor variable \"{}\" is null",
@@ -42405,7 +42109,7 @@ fn execute_trigger_step_in<'a>(
                     super::guc::PlpgsqlExtraCheck::TooManyRows,
                 )?;
                 let mut source_width = 0usize;
-                let (selected, selected_forms, row_count) = execute_procedural_query(
+                let (selected, row_count) = execute_procedural_query(
                     context,
                     // The main query reads the snapshot its WITH writes ran
                     // under, so it does not see their changes.
@@ -42413,7 +42117,6 @@ fn execute_trigger_step_in<'a>(
                     continuation,
                     |storage, sequence| {
                         let mut selected = [Datum::Null; MAX_COLUMNS];
-                        let mut selected_forms = [crate::storage::StoredForm::Inline; MAX_COLUMNS];
                         let mut found = false;
                         let mut row_count = 0usize;
                         super::query::consume_query_rows(
@@ -42437,7 +42140,7 @@ fn execute_trigger_step_in<'a>(
                                     emit,
                                 )
                             },
-                            &mut |values, forms| {
+                            &mut |values| {
                                 if record_target && values.len() != record_width {
                                     return Err(sql_err!(
                                         sqlstate::INTERNAL_ERROR,
@@ -42456,7 +42159,6 @@ fn execute_trigger_step_in<'a>(
                                             MAX_PROJ];
                                         for (index, value) in values.iter().copied().enumerate() {
                                             row_fields[index] = RecordField {
-                                                form: form_at(forms, index, &value),
                                                 name: fields[index].0,
                                                 type_oid: fields[index].1,
                                                 type_mod: fields[index].2,
@@ -42470,14 +42172,11 @@ fn execute_trigger_step_in<'a>(
                                     } else {
                                         // Extra columns are ignored and missing
                                         // ones leave their targets NULL.
-                                        for (index, (slot, value)) in selected
-                                            [..statement.targets.len()]
+                                        for (slot, value) in selected[..statement.targets.len()]
                                             .iter_mut()
                                             .zip(values.iter().copied())
-                                            .enumerate()
                                         {
                                             *slot = detached_trigger_datum(value, arena)?;
-                                            selected_forms[index] = form_at(forms, index, &value);
                                         }
                                     }
                                     found = true;
@@ -42497,7 +42196,7 @@ fn execute_trigger_step_in<'a>(
                                 .map_err(|_| super::query::arena_full_pub())?;
                             selected[0] = Datum::Record(empty);
                         }
-                        Ok((selected, selected_forms, row_count))
+                        Ok((selected, row_count))
                     },
                 )?;
                 finish_plpgsql_dml_ctes(context, written, dml_ctes)?;
@@ -42548,7 +42247,7 @@ fn execute_trigger_step_in<'a>(
                             local_values,
                             statement.targets[index],
                             *resolved,
-                            result_tuple_slot(selected[index], selected_forms[index]),
+                            selected[index],
                         )?;
                     }
                     Ok(())
@@ -42570,7 +42269,6 @@ fn execute_trigger_step_in<'a>(
                     transition: &transition,
                 };
                 let mut selected = [Datum::Null; MAX_COLUMNS];
-                let mut selected_forms = [crate::storage::StoredForm::Inline; MAX_COLUMNS];
                 let mut found = false;
                 let mut row_count = 0usize;
                 let mut source_width = 0usize;
@@ -42713,7 +42411,7 @@ fn execute_trigger_step_in<'a>(
                             }
                             Ok(())
                         };
-                    let mut capture = |values: &[Datum], forms: &[StoredForm]| {
+                    let mut capture = |values: &[Datum]| {
                         if record_target && record_width != 0 && values.len() != record_width {
                             return Err(sql_err!(
                                 sqlstate::INTERNAL_ERROR,
@@ -42731,7 +42429,6 @@ fn execute_trigger_step_in<'a>(
                                 }; MAX_PROJ];
                                 for (index, value) in values.iter().copied().enumerate() {
                                     fields[index] = RecordField {
-                                        form: form_at(forms, index, &value),
                                         name: arena
                                             .alloc_str(record_names[index].as_str())
                                             .map_err(|_| super::query::arena_full_pub())?,
@@ -42747,13 +42444,11 @@ fn execute_trigger_step_in<'a>(
                             } else {
                                 // Extra columns are ignored and missing ones
                                 // leave their targets NULL.
-                                for (index, (slot, value)) in selected[..statement.targets.len()]
+                                for (slot, value) in selected[..statement.targets.len()]
                                     .iter_mut()
                                     .zip(values.iter().copied())
-                                    .enumerate()
                                 {
                                     *slot = detached_trigger_datum(value, arena)?;
-                                    selected_forms[index] = form_at(forms, index, &value);
                                 }
                             }
                             found = true;
@@ -42778,7 +42473,7 @@ fn execute_trigger_step_in<'a>(
                                     let line = arena
                                         .alloc_str(line)
                                         .map_err(|_| super::query::arena_full_pub())?;
-                                    capture(&[Datum::Text(line)], &[StoredForm::Inline])
+                                    capture(&[Datum::Text(line)])
                                 },
                             )?;
                         }
@@ -42797,7 +42492,7 @@ fn execute_trigger_step_in<'a>(
                                 .arena
                                 .alloc_str(value.as_str())
                                 .map_err(|_| super::query::arena_full_pub())?;
-                            capture(&[Datum::Text(value)], &[StoredForm::Inline])?;
+                            capture(&[Datum::Text(value)])?;
                         }
                         Stmt::ShowAll => {
                             let PlpgsqlExecHost::Routine { engine, guc, .. } = &context.host else {
@@ -42815,10 +42510,7 @@ fn execute_trigger_step_in<'a>(
                                     .arena
                                     .alloc_str(value)
                                     .map_err(|_| super::query::arena_full_pub())?;
-                                capture(
-                                    &[Datum::Text(name), Datum::Text(value), Datum::Text("")],
-                                    &[],
-                                )
+                                capture(&[Datum::Text(name), Datum::Text(value), Datum::Text("")])
                             })?;
                         }
                         Stmt::FetchCursor {
@@ -42879,13 +42571,11 @@ fn execute_trigger_step_in<'a>(
                             };
                             for row in rows.iter().copied() {
                                 let mut values = [Datum::Null; MAX_COLUMNS];
-                                let mut forms = [StoredForm::Inline; MAX_COLUMNS];
                                 let width = {
                                     let cursors = context.host.cursors();
-                                    cursors.row_forms(name, row, &mut forms)?;
                                     cursors.copy_row(name, row, arena, &mut values)?
                                 };
-                                capture(&values[..width], &forms[..width])?;
+                                capture(&values[..width])?;
                             }
                         }
                         Stmt::Select(_) | Stmt::SetQuery(_) => {
@@ -42901,7 +42591,7 @@ fn execute_trigger_step_in<'a>(
                                  _: u32,
                                  _: &dyn crate::sql::eval::SequenceAccess,
                                  values: &[Datum]| {
-                                    capture(values, &[])
+                                    capture(values)
                                 };
                             let result = execute_procedural_write(
                                 context,
@@ -42971,12 +42661,7 @@ fn execute_trigger_step_in<'a>(
                                     "INTO used with a command that cannot return data"
                                 ));
                             }
-                            let mut forms = [crate::storage::StoredForm::Inline;
-                                crate::storage::MAX_ROUTINE_ARGUMENTS];
-                            for (index, form) in forms[..outputs.count].iter_mut().enumerate() {
-                                *form = outputs.tuple_form(index);
-                            }
-                            capture(&outputs.values[..outputs.count], &forms[..outputs.count])?;
+                            capture(&outputs.values[..outputs.count])?;
                             // The row's columns are the output parameters.
                             if record_target && let Datum::Record(fields) = selected[0] {
                                 let named = arena
@@ -43010,7 +42695,6 @@ fn execute_trigger_step_in<'a>(
                         statement,
                         query.arguments,
                         &selected[..statement.targets.len()],
-                        &selected_forms[..statement.targets.len()],
                         source_width,
                         row_count as u64,
                         status,
@@ -43045,7 +42729,7 @@ fn execute_trigger_step_in<'a>(
                     let row_count = match query.statement {
                         Stmt::Select(_) | Stmt::SetQuery(_) => {
                             let mut rows = 0u64;
-                            execute_bound_plpgsql_dynamic_query(context, query, &mut |_, _| {
+                            execute_bound_plpgsql_dynamic_query(context, query, &mut |_| {
                                 rows = rows.checked_add(1).ok_or_else(|| {
                                     sql_err!(
                                         sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -43140,11 +42824,7 @@ fn execute_trigger_step_in<'a>(
                             locals,
                             local_values,
                             PlpgsqlVariableName::plain(*name),
-                            // A procedure's outputs come back as a tuple.
-                            result_tuple_slot(
-                                outputs.outputs.values[output],
-                                outputs.outputs.tuple_form(output),
-                            ),
+                            outputs.outputs.values[output],
                         )?;
                     }
                 }
@@ -43171,7 +42851,6 @@ fn execute_trigger_step_in<'a>(
                         )?
                         .unwrap_or(&[]),
                         arguments: &[],
-                        argument_forms: &[],
                         parameter_types: &[],
                     },
                 )?;
@@ -43232,7 +42911,7 @@ fn execute_trigger_step_in<'a>(
                                 params,
                                 Some(&scope),
                                 Some(sequence),
-                                &mut |_, _| {
+                                &mut |_| {
                                     row_count = row_count.checked_add(1).ok_or_else(|| {
                                         sql_err!(
                                             sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -44728,7 +44407,6 @@ fn execute_trigger_step_in<'a>(
                                     }
                                     TriggerForRows {
                                         values: &*values,
-                                        forms: ForRowForms::NotCarried,
                                         empty: Datum::Null,
                                         width: 1,
                                     }
@@ -45169,7 +44847,7 @@ fn cursor_statement_effect<'s, 'a, 'b>(
                 }
                 let count = changed
                     .len()
-                    .checked_mul(3)
+                    .checked_mul(2)
                     .and_then(|count| count.checked_add(6))
                     .ok_or_else(super::query::arena_full_pub)?;
                 let output = arena
@@ -45181,10 +44859,8 @@ fn cursor_statement_effect<'s, 'a, 'b>(
                 output[4] = status.found.map_or(Datum::Null, Datum::Bool);
                 output[5] = Datum::Int8(status.row_count);
                 for (at, slot) in changed.iter().copied().enumerate() {
-                    let (value, form) = slot.read(local_values, records)?;
-                    output[6 + at * 3] = Datum::Int4(slot.code()?);
-                    output[7 + at * 3] = value;
-                    output[8 + at * 3] = Datum::Int8(form.code());
+                    output[6 + at * 2] = Datum::Int4(slot.code()?);
+                    output[7 + at * 2] = slot.read(local_values, records)?;
                 }
                 Ok(&*output)
             })();
@@ -45194,7 +44870,7 @@ fn cursor_statement_effect<'s, 'a, 'b>(
             }
         },
     )?;
-    if result.len() != changed.len() * 3 + 6 {
+    if result.len() != changed.len() * 2 + 6 {
         return Err(sql_err!(
             sqlstate::SERIALIZATION_FAILURE,
             "cursor output changed while waiting"
@@ -45218,23 +44894,13 @@ fn cursor_statement_effect<'s, 'a, 'b>(
     };
     status.row_count = row_count;
     for (at, slot) in changed.iter().copied().enumerate() {
-        if !matches!(result[6 + at * 3], Datum::Int4(code) if code == slot.code()?) {
+        if !matches!(result[6 + at * 2], Datum::Int4(code) if code == slot.code()?) {
             return Err(sql_err!(
                 sqlstate::SERIALIZATION_FAILURE,
                 "cursor output target changed while waiting"
             ));
         }
-        let form = match result[8 + at * 3] {
-            Datum::Int8(code) => DatumForm::from_code(code),
-            _ => None,
-        }
-        .ok_or_else(|| {
-            sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "cursor replay has an invalid value form"
-            )
-        })?;
-        slot.write(local_values, records, result[7 + at * 3], form)?;
+        slot.write(local_values, records, result[7 + at * 2])?;
     }
     cursor_effect_result(result)?;
     Ok(None)
@@ -45272,28 +44938,23 @@ impl CursorOutputSlot {
         self,
         local_values: &[Datum<'a>],
         records: &mut TriggerRows<'_, 'a>,
-    ) -> Result<(Datum<'a>, DatumForm), SqlError> {
+    ) -> Result<Datum<'a>, SqlError> {
         match self {
             Self::Local(index) => local_values
                 .get(index)
-                .map(|slot| (slot.value, slot.form))
+                .copied()
                 .ok_or_else(|| {
                     sql_err!(
                         sqlstate::INTERNAL_ERROR,
                         "cursor output local is unavailable"
                     )
                 }),
-            Self::Assigned(name) => Ok((
-                Datum::Bool(records.record_mut(name).row().is_some()),
-                DatumForm::Formed,
-            )),
-            Self::Field(name, column) => {
-                let record = records.record_mut(name).value();
-                Ok((
-                    record.row().map_or(Datum::Null, |row| row[column]),
-                    record.form(column).unwrap_or(DatumForm::Unknown),
-                ))
-            }
+            Self::Assigned(name) => Ok(Datum::Bool(records.record_mut(name).row().is_some())),
+            Self::Field(name, column) => Ok(records
+                .record_mut(name)
+                .value()
+                .row()
+                .map_or(Datum::Null, |row| row[column])),
         }
     }
 
@@ -45302,15 +44963,13 @@ impl CursorOutputSlot {
         local_values: &mut [Datum<'a>],
         records: &mut TriggerRows<'_, 'a>,
         value: Datum<'a>,
-        form: DatumForm,
     ) -> Result<(), SqlError> {
         match (self, value) {
-            // A local keeps the form the cursor statement gave it.
-            (Self::Local(index), value) => local_values[index] = LocalSlot { value, form },
+            (Self::Local(index), value) => local_values[index] = value,
             (Self::Assigned(_), Datum::Bool(true)) => {}
             (Self::Assigned(name), Datum::Bool(false)) => records.record_mut(name).set_row(None),
             (Self::Field(name, column), value) => {
-                records.record_mut(name).set_field(column, value, form);
+                records.record_mut(name).set_field(column, value);
             }
             (Self::Assigned(_), _) => {
                 return Err(sql_err!(
@@ -45415,7 +45074,6 @@ fn finish_dynamic_into<'a>(
     statement: PlpgsqlDynamicSelectInto<'a>,
     arguments: &[Datum<'a>],
     selected: &[Datum<'a>],
-    forms: &[crate::storage::StoredForm],
     source_width: usize,
     rows: u64,
     status: &mut TriggerExecutionStatus<'a>,
@@ -45458,12 +45116,11 @@ fn finish_dynamic_into<'a>(
         {
             check_multi_assignment(context.responder, target_width, source_width)?;
         }
-        for (index, (target, value)) in statement
+        for (target, value) in statement
             .targets
             .iter()
             .copied()
             .zip(selected.iter().copied())
-            .enumerate()
         {
             let resolved = plpgsql_into_target(locals, new_row.definition, target)?;
             assign_plpgsql_into_target(
@@ -45474,7 +45131,7 @@ fn finish_dynamic_into<'a>(
                 local_values,
                 target,
                 resolved,
-                result_tuple_slot(value, form_at(forms, index, &value)),
+                value,
             )?;
         }
         Ok(())
@@ -45767,8 +45424,7 @@ fn store_static_returning<'a>(
             local_values,
             target,
             resolved,
-            // RETURNING rows do not carry their values' forms.
-            result_tuple_slot(value, crate::sql::toast::uncarried_form(&value)),
+            value,
         )?;
     }
     Ok(())
@@ -46051,7 +45707,7 @@ fn strict_parameters_detail(
                             item(
                                 &mut detail,
                                 format_args!("{}", local.name.as_str()),
-                                values[index].value,
+                                values[index],
                             )?;
                         }
                     }
@@ -46214,7 +45870,6 @@ fn fire_row_trigger_slot<'a, Definition0: crate::storage::DefinitionBacking>(
     updated_columns: ColumnSet,
     old: Option<&[Datum<'a>]>,
     new: Option<&mut [Datum<'a>]>,
-    forms: trigger_firing::ImageForms<'_>,
 ) -> Result<Option<bool>, SqlError> {
     let mut new = new;
     let trigger = context
@@ -46269,50 +45924,29 @@ fn fire_row_trigger_slot<'a, Definition0: crate::storage::DefinitionBacking>(
     {
         return Ok(None);
     }
-    // A WHEN condition reads the new row as the write formed it, before
-    // TOAST stores it, even for an AFTER trigger, whose body reads the row
-    // as stored.
-    let firing_forms =
-        resolve_firing_forms(&context, definition, before, old, new.as_deref(), forms)?;
-    let when_forms = if before || trigger.when.is_none() {
-        firing_forms
-    } else {
-        resolve_firing_forms(&context, definition, true, old, new.as_deref(), forms)?
-    };
     if !row_trigger_when_passes(
         &context,
         &trigger,
         crate::storage::RelationDefinition::from_definition(definition),
-        old.map(|values| trigger_firing::TriggerRow {
-            values,
-            forms: when_forms.old,
-        }),
-        new.as_deref().map(|values| trigger_firing::TriggerRow {
-            values,
-            forms: when_forms.new,
-        }),
+        old,
+        new.as_deref(),
     )? {
         return Ok(None);
     }
-    // A queued event keeps each value's form with its row.
-    let encode =
-        |values: Option<&[Datum<'a>]>, forms: &[DatumForm]| -> Result<Option<&'a [u8]>, SqlError> {
-            let Some(values) = values else {
-                return Ok(None);
-            };
-            let mut stored = [crate::storage::StoredForm::Inline; MAX_COLUMNS];
-            let stored = &mut stored[..values.len()];
-            trigger_firing::event_forms(values, forms, stored);
-            let encoded = context
-                .arena
-                .alloc_slice_with(rowenc::encoded_len_with_forms(values, stored), |_| 0u8)
-                .map_err(|_| super::query::arena_full_pub())?;
-            rowenc::encode_with_forms(values, stored, encoded);
-            Ok(Some(&*encoded))
+    let encode = |values: Option<&[Datum<'a>]>| -> Result<Option<&'a [u8]>, SqlError> {
+        let Some(values) = values else {
+            return Ok(None);
         };
+        let encoded = context
+            .arena
+            .alloc_slice_with(rowenc::encoded_len(values), |_| 0u8)
+            .map_err(|_| super::query::arena_full_pub())?;
+        rowenc::encode(values, encoded);
+        Ok(Some(&*encoded))
+    };
     if matches!(trigger.kind, crate::storage::TriggerKind::Constraint { .. }) {
-        let old_bytes = encode(old, firing_forms.old)?;
-        let new_bytes = encode(new.as_deref(), firing_forms.new)?;
+        let old_bytes = encode(old)?;
+        let new_bytes = encode(new.as_deref())?;
         context.txn.queue_constraint_trigger(
             crate::sql::txn::ConstraintIdentity::Trigger {
                 table: match target {
@@ -46345,8 +45979,8 @@ fn fire_row_trigger_slot<'a, Definition0: crate::storage::DefinitionBacking>(
             effective_table,
             event,
             updated_columns,
-            encode(old, firing_forms.old)?,
-            encode(new.as_deref(), firing_forms.new)?,
+            encode(old)?,
+            encode(new.as_deref())?,
         )?;
         return Ok(Some(true));
     }
@@ -46360,7 +45994,6 @@ fn fire_row_trigger_slot<'a, Definition0: crate::storage::DefinitionBacking>(
         before,
         old,
         &mut new,
-        firing_forms,
         None,
     )? {
         return Ok(Some(false));
@@ -46383,71 +46016,6 @@ fn fire_row_trigger_slot<'a, Definition0: crate::storage::DefinitionBacking>(
     Ok(Some(true))
 }
 
-/// The TOAST forms of the stored row `bytes` of types `schema`, by column.
-fn stored_row_forms<'a>(
-    bytes: &[u8],
-    schema: &[ColType],
-    arena: &'a Arena,
-) -> Result<&'a [crate::storage::StoredForm], SqlError> {
-    let forms = arena
-        .alloc_slice_with(schema.len(), |_| crate::storage::StoredForm::Inline)
-        .map_err(|_| super::query::arena_full_pub())?;
-    rowenc::stored_forms(bytes, schema, forms)?;
-    Ok(&*forms)
-}
-
-/// [`stored_row_forms`] of a stored row of `definition`.
-fn definition_row_forms<'a, Definition0: crate::storage::DefinitionBacking>(
-    bytes: &[u8],
-    definition: &crate::storage::TableDefinition<Definition0>,
-    arena: &'a Arena,
-) -> Result<&'a [crate::storage::StoredForm], SqlError> {
-    let mut schema = [ColType::Bool; MAX_COLUMNS];
-    definition.schema(&mut schema);
-    stored_row_forms(bytes, &schema[..definition.n_columns], arena)
-}
-
-/// How a row firing's `OLD` and `NEW` rows of `definition` hold their
-/// values, by column, as `forms` describes them.
-fn resolve_firing_forms<'a, Definition0: crate::storage::DefinitionBacking>(
-    context: &TriggerExecContext<'_, 'a, '_>,
-    definition: &crate::storage::TableDefinition<Definition0>,
-    before: bool,
-    old: Option<&[Datum<'a>]>,
-    new: Option<&[Datum<'a>]>,
-    forms: trigger_firing::ImageForms<'_>,
-) -> Result<trigger_firing::FiringForms<'a>, SqlError> {
-    let arena = context.arena;
-    let catalog = super::query::storage_catalog(context.storage(), arena, context.txn.txid);
-    let sizing = crate::sql::query::postgres_memory::Sizing {
-        catalog: Some(&catalog),
-        scratch: arena,
-    };
-    let resolve = |values: Option<&[Datum<'a>]>,
-                   forms: trigger_firing::RowForms<'_>|
-     -> Result<&'a [DatumForm], SqlError> {
-        let Some(values) = values else {
-            return Ok(&[]);
-        };
-        let resolved = arena
-            .alloc_slice_with(values.len(), |_| DatumForm::Unknown)
-            .map_err(|_| super::query::arena_full_pub())?;
-        forms.resolve(
-            values,
-            definition.columns(),
-            definition.has_toast,
-            before,
-            &sizing,
-            resolved,
-        )?;
-        Ok(&*resolved)
-    };
-    Ok(trigger_firing::FiringForms {
-        old: resolve(old, forms.old)?,
-        new: resolve(new, forms.new)?,
-    })
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "row-transition dispatch carries the complete typed firing context"
@@ -46466,7 +46034,6 @@ fn fire_row_triggers<
     updated_columns: ColumnSet,
     old: Option<&[Datum<'a>]>,
     mut new: Option<&mut [Datum<'a>]>,
-    forms: trigger_firing::ImageForms<'_>,
 ) -> Result<bool, SqlError> {
     let target = target.into();
     let mut last_name: Option<SqlName> = None;
@@ -46502,7 +46069,6 @@ fn fire_row_triggers<
                 updated_columns,
                 old,
                 new.as_deref_mut(),
-                forms,
             )?,
             Some(false)
         ) {
@@ -46566,7 +46132,6 @@ fn execute_queued_firing<'a>(
         false,
         None,
         None,
-        trigger_firing::FiringForms::NONE,
         rows,
     )?;
     super::query::protect_replayable_effect();
@@ -46597,23 +46162,13 @@ fn execute_deferred_trigger_event<'a>(
     definition.schema(&mut schema);
     let mut old_values = [Datum::Null; MAX_COLUMNS];
     let mut new_values = [Datum::Null; MAX_COLUMNS];
-    // An event's row keeps the forms its values were stored in.
     let schema = &schema[..definition.n_columns];
-    let event_row =
-        |bytes: Option<&'a [u8]>, values: &mut [Datum<'a>]| -> Result<&'a [DatumForm], SqlError> {
-            let Some(bytes) = bytes else {
-                return Ok(&[]);
-            };
-            rowenc::decode(bytes, schema, values)?;
-            let mut stored = [crate::storage::StoredForm::Inline; MAX_COLUMNS];
-            rowenc::stored_forms(bytes, schema, &mut stored)?;
-            arena
-                .alloc_slice_with(schema.len(), |column| DatumForm::Stored(stored[column]))
-                .map(|forms| &*forms)
-                .map_err(|_| super::query::arena_full_pub())
-        };
-    let old_forms = event_row(old_bytes, &mut old_values)?;
-    let new_forms = event_row(new_bytes, &mut new_values)?;
+    if let Some(bytes) = old_bytes {
+        rowenc::decode(bytes, schema, &mut old_values)?;
+    }
+    if let Some(bytes) = new_bytes {
+        rowenc::decode(bytes, schema, &mut new_values)?;
+    }
     let trigger = context.storage().trigger(usize::from(trigger_slot));
     let old = old_bytes.map(|_| &old_values[..definition.n_columns]);
     let mut new = new_bytes.map(|_| &mut new_values[..definition.n_columns]);
@@ -46630,10 +46185,6 @@ fn execute_deferred_trigger_event<'a>(
         false,
         old,
         &mut new,
-        trigger_firing::FiringForms {
-            old: old_forms,
-            new: new_forms,
-        },
         transition_rows,
     )?;
     Ok(())
@@ -46918,7 +46469,6 @@ fn fire_partition_row_triggers<'a, Definition0: crate::storage::DefinitionBackin
     updated_columns: ColumnSet,
     old: Option<&[Datum<'a>]>,
     mut new: Option<&mut [Datum<'a>]>,
-    forms: trigger_firing::ImageForms<'_>,
 ) -> Result<bool, SqlError> {
     let mut root = leaf;
     while let Some(attachment) = storage.table_def(root, txn.txid).partition.attachment {
@@ -46993,7 +46543,6 @@ fn fire_partition_row_triggers<'a, Definition0: crate::storage::DefinitionBackin
                 updated_columns,
                 old,
                 new.as_deref_mut(),
-                forms,
             )?,
             Some(false)
         ) {
@@ -47160,7 +46709,6 @@ fn execute_statement_trigger<'a>(
         movable,
         None,
         &mut None,
-        trigger_firing::FiringForms::NONE,
         |context, _| {
             execute_statement_trigger_here(
                 context, trigger, target, definition, event, before, rows,
@@ -47197,7 +46745,6 @@ fn execute_statement_trigger_here<'a>(
         before,
         None,
         None,
-        trigger_firing::FiringForms::NONE,
         rows,
     )?;
     // A trigger body's effects cannot be repeated by a restart, so the
@@ -63245,8 +62792,8 @@ fn create_table_as_rows<'a>(
         params,
         None,
         Some(&live_sequence),
-        &mut |vals, forms| {
-            let encoded = encode_projected_formed(vals, forms, arena)?;
+        &mut |vals| {
+            let encoded = encode_projected_pub(vals, arena)?;
             rows.push(encoded).map_err(|_| {
                 sql_err!(
                     sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -63589,17 +63136,12 @@ pub fn create_table_as(
                     Err(e) => return sql_fail(e),
                 }
             }
-            let carried = match crate::sql::toast::CarriedForms::of_projected(bytes) {
-                Ok(carried) => carried,
-                Err(error) => return sql_fail(error),
-            };
             if let Err(e) = store_row(
                 storage,
                 txn,
                 write_target,
                 None,
                 &values[..n_cols],
-                &carried,
                 arena,
             ) {
                 return sql_fail(e);
@@ -63809,8 +63351,8 @@ pub fn refresh_materialized_view(
         params,
         None,
         Some(&live_sequence),
-        &mut |values, forms| {
-            let encoded = encode_projected_formed(values, forms, arena)?;
+        &mut |values| {
+            let encoded = encode_projected_pub(values, arena)?;
             captured.push(encoded).map_err(|_| {
                 sql_err!(
                     sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -63888,17 +63430,12 @@ pub fn refresh_materialized_view(
                 Err(e) => return sql_fail(e),
             }
         }
-        let carried = match crate::sql::toast::CarriedForms::of_projected(bytes) {
-            Ok(carried) => carried,
-            Err(error) => return sql_fail(error),
-        };
         if let Err(e) = store_row(
             storage,
             txn,
             write_target,
             None,
             &values[..n_cols],
-            &carried,
             arena,
         ) {
             return sql_fail(e);
@@ -74202,7 +73739,7 @@ pub(crate) fn analyze_extended_statistics(
             crate::sql::eval::NO_PARAMS,
             None,
             None,
-            &mut |_, _| {
+            &mut |_| {
                 total += 1;
                 Ok(())
             },
@@ -74239,7 +73776,7 @@ pub(crate) fn analyze_extended_statistics(
             crate::sql::eval::NO_PARAMS,
             None,
             None,
-            &mut |values, _| {
+            &mut |values| {
                 let this = position;
                 position += 1;
                 if next < sampled && positions[next] == this {
@@ -74341,12 +73878,7 @@ pub(crate) fn analyze_extended_statistics(
                 sampled,
                 total,
                 true,
-                &mut |row| {
-                    Ok((
-                        values[row * n_keys + index],
-                        crate::storage::StoredForm::Inline,
-                    ))
-                },
+                &mut |row| Ok(values[row * n_keys + index]),
                 arena,
             )?;
             data.expression_statistics[usize::from(position)] = column;
@@ -82276,7 +81808,6 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
                 ColumnSet::EMPTY,
                 None,
                 Some(&mut values[..physical.n_columns]),
-                trigger_firing::ImageForms::insert(&crate::sql::toast::CarriedForms::NONE),
             )? {
                 return Ok(CopyRowOutcome::Filtered);
             }
@@ -82383,7 +81914,6 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
                     row_target,
                     row.stored(),
                     &values[..physical.n_columns],
-                    &crate::sql::toast::CarriedForms::NONE,
                     arena,
                 )?;
             }
@@ -82417,7 +81947,6 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
                 ColumnSet::EMPTY,
                 None,
                 Some(&mut values[..physical.n_columns]),
-                trigger_firing::ImageForms::insert(&crate::sql::toast::CarriedForms::NONE),
             )?;
             Ok(CopyRowOutcome::Stored)
         },
@@ -82545,7 +82074,6 @@ fn apply_replication_insert_values<'arena, Definition0: crate::storage::Definiti
                 ColumnSet::EMPTY,
                 None,
                 Some(&mut values[..definition.n_columns]),
-                trigger_firing::ImageForms::insert(&crate::sql::toast::CarriedForms::NONE),
             )? {
                 return Ok(());
             }
@@ -82594,7 +82122,6 @@ fn apply_replication_insert_values<'arena, Definition0: crate::storage::Definiti
                 row_target,
                 Some(rowid),
                 &values[..definition.n_columns],
-                &crate::sql::toast::CarriedForms::NONE,
                 arena,
             )?;
             fire_partition_row_triggers(
@@ -82611,7 +82138,6 @@ fn apply_replication_insert_values<'arena, Definition0: crate::storage::Definiti
                 ColumnSet::EMPTY,
                 None,
                 Some(&mut values[..definition.n_columns]),
-                trigger_firing::ImageForms::insert(&crate::sql::toast::CarriedForms::NONE),
             )?;
             Ok(())
         },
@@ -82969,11 +82495,6 @@ fn apply_replication_delete_row(
         ColumnSet::EMPTY,
         Some(&old_values[..definition.n_columns]),
         None,
-        trigger_firing::ImageForms::delete(stored_row_forms(
-            bytes,
-            &schema[..definition.n_columns],
-            arena,
-        )?),
     )? {
         return Ok(());
     }
@@ -83017,11 +82538,6 @@ fn apply_replication_delete_row(
         ColumnSet::EMPTY,
         Some(&old_values[..definition.n_columns]),
         None,
-        trigger_firing::ImageForms::delete(stored_row_forms(
-            bytes,
-            &schema[..definition.n_columns],
-            arena,
-        )?),
     )?;
     Ok(())
 }
@@ -83165,14 +82681,6 @@ pub(crate) fn apply_replication_update(
     let checks = parse_checks(definition, storage, txn.txid, arena)?;
     let generated = parse_generated(definition, arena, storage, txn.txid)?;
     // An unchanged value is the stored datum, kept in place.
-    let carried = crate::sql::toast::CarriedForms::of_stored_row(
-        row.bytes(),
-        &schema[..definition.n_columns],
-        &old_values[..definition.n_columns],
-        true,
-    )?;
-    let old_forms = stored_row_forms(row.bytes(), &schema[..definition.n_columns], arena)?;
-    let forms = trigger_firing::ImageForms::update(old_forms, &carried);
     if !fire_partition_row_triggers(
         storage,
         txn,
@@ -83187,7 +82695,6 @@ pub(crate) fn apply_replication_update(
         ColumnSet::EMPTY,
         Some(&old_values[..definition.n_columns]),
         Some(&mut new_values[..definition.n_columns]),
-        forms,
     )? {
         return Ok(());
     }
@@ -83240,7 +82747,6 @@ pub(crate) fn apply_replication_update(
         row_target,
         Some(row.rowid()),
         &new_values[..definition.n_columns],
-        &carried,
         arena,
     )?;
     if referenced_key_changed(
@@ -83275,7 +82781,6 @@ pub(crate) fn apply_replication_update(
         ColumnSet::EMPTY,
         Some(&old_values[..definition.n_columns]),
         Some(&mut new_values[..definition.n_columns]),
-        forms,
     )?;
     Ok(())
 }
@@ -84695,7 +84200,7 @@ fn copy_out_rows(
         params,
         None,
         seq,
-        &mut |vals, _| {
+        &mut |vals| {
             emit_copy_row(storage, txid, fmt, arena, responder, &vals[..n])
                 .map_err(&mut wire)??;
             count += 1;
@@ -85462,9 +84967,6 @@ impl MergeSourceMembers<'_> {
 struct ProceduralMergeScope<'s, 'o, R> {
     row: &'s R,
     outer: Option<&'s dyn ColumnLookup<'o>>,
-    /// The source row's values and the stored forms they keep, when `row`
-    /// reads a source row that keeps them.
-    source_forms: Option<(&'s [Datum<'s>], &'s [StoredForm])>,
 }
 
 impl<'o: 'v, 'v, R: ColumnLookup<'v>> ColumnLookup<'v> for ProceduralMergeScope<'_, 'o, R> {
@@ -85597,8 +85099,6 @@ struct MergeLookup<'d, 'v> {
     /// PostgreSQL-visible: referring to the source there is a missing
     /// FROM-clause entry, not a NULL-valued row.
     source: Option<&'v [Datum<'v>]>,
-    /// The stored forms of `source`'s values, when its rows keep them.
-    source_forms: Option<&'v [crate::storage::StoredForm]>,
     /// RETURNING is typed against the complete source/target output scope;
     /// the absent half of a target-only candidate is a NULL row there.
     source_namespace_when_absent: bool,
@@ -86981,8 +86481,8 @@ fn merge_source_rows<'a>(
             .as_ref()
             .map(|row| row as &dyn ColumnLookup<'_>),
         Some(&source_sequences),
-        &mut |values, forms| {
-            let encoded = encode_projected_formed(values, forms, arena)?;
+        &mut |values| {
+            let encoded = encode_projected_pub(values, arena)?;
             if n_source == source_capacity {
                 let next_capacity = if source_capacity == 0 {
                     8
@@ -87460,7 +86960,6 @@ fn merge_target<'a>(
                     &ProceduralMergeScope {
                         row: &scope,
                         outer,
-                        source_forms: None,
                     },
                     None,
                 ) {
@@ -87737,7 +87236,6 @@ fn merge_target<'a>(
                 source_members,
                 source: None,
                 source_namespace_when_absent: false,
-                source_forms: None,
                 old_name: None,
                 old: None,
                 new_name: None,
@@ -87753,7 +87251,6 @@ fn merge_target<'a>(
                 &ProceduralMergeScope {
                     row: &lookup,
                     outer,
-                    source_forms: None,
                 },
                 None,
             ) {
@@ -88044,23 +87541,18 @@ fn merge_target<'a>(
             };
             let by_source = source_row.is_none();
             let mut sv = [Datum::Null; MAX_COLUMNS];
-            let mut sf = [StoredForm::Inline; MAX_COLUMNS];
             let n_src_cols = match source_row {
                 None => source_def.n_columns,
                 Some(source_index) => {
                     let sbytes = source_rows[source_index];
                     let width = projected_row_width(sbytes);
-                    for (c, (slot, form)) in
-                        sv.iter_mut().zip(sf.iter_mut()).enumerate().take(width)
-                    {
+                    for (c, slot) in sv.iter_mut().enumerate().take(width) {
                         *slot = decode_projected_pub(sbytes, c);
-                        *form = projected_stored_form(sbytes, c);
                     }
                     width
                 }
             };
             let sv = &sv[..source_def.n_columns.min(n_src_cols)];
-            let sf = &sf[..sv.len()];
             // A source row runs its NOT MATCHED [BY TARGET] stage when it
             // matched nothing, and right after each pair a concurrent change
             // took away, as PostgreSQL's ExecMerge does. A deleted NOT
@@ -88141,7 +87633,6 @@ fn merge_target<'a>(
                                 &ProceduralMergeScope {
                                     row: &source_ctx,
                                     outer,
-                                    source_forms: None,
                                 },
                             ) {
                                 Ok(true) => {}
@@ -88169,7 +87660,6 @@ fn merge_target<'a>(
                                         &ProceduralMergeScope {
                                             row: &source_ctx,
                                             outer,
-                                            source_forms: Some((sv, sf)),
                                         },
                                         &generated,
                                         &defaults,
@@ -88336,7 +87826,6 @@ fn merge_target<'a>(
                     source_members,
                     source: (!by_source).then_some(sv),
                     source_namespace_when_absent: false,
-                    source_forms: (!by_source).then_some(sf),
                     old_name: None,
                     old: None,
                     new_name: None,
@@ -88357,7 +87846,6 @@ fn merge_target<'a>(
                                 &ProceduralMergeScope {
                                     row: &lookup,
                                     outer,
-                                    source_forms: None,
                                 },
                                 None,
                             )
@@ -88411,7 +87899,6 @@ fn merge_target<'a>(
                         source_members,
                         source: (!by_source).then_some(sv),
                         source_namespace_when_absent: false,
-                        source_forms: (!by_source).then_some(sf),
                         old_name: None,
                         old: None,
                         new_name: None,
@@ -88450,7 +87937,6 @@ fn merge_target<'a>(
                                             &ProceduralMergeScope {
                                                 row: &latest,
                                                 outer,
-                                                source_forms: None,
                                             },
                                             None,
                                         ) {
@@ -88524,7 +88010,6 @@ fn merge_target<'a>(
                             &ProceduralMergeScope {
                                 row: &lookup,
                                 outer,
-                                source_forms: None,
                             },
                         ) {
                             Ok(true) => {}
@@ -88556,11 +88041,6 @@ fn merge_target<'a>(
                                     arena,
                                 );
                                 merge_lock_outcome!(lock);
-                                let pair_forms =
-                                    match definition_row_forms(pair_bytes, row_definition, arena) {
-                                        Ok(forms) => forms,
-                                        Err(error) => return sql_fail(error),
-                                    };
                                 if !match fire_partition_row_triggers(
                                     storage,
                                     txn,
@@ -88575,7 +88055,6 @@ fn merge_target<'a>(
                                     ColumnSet::EMPTY,
                                     Some(pair_physical),
                                     None,
-                                    trigger_firing::ImageForms::delete(pair_forms),
                                 ) {
                                     Ok(run) => run,
                                     Err(error) => return sql_fail(error),
@@ -88646,7 +88125,6 @@ fn merge_target<'a>(
                                     ColumnSet::EMPTY,
                                     Some(physical_deleted),
                                     None,
-                                    trigger_firing::ImageForms::delete(pair_forms),
                                 ) {
                                     return sql_fail(error);
                                 }
@@ -88705,8 +88183,6 @@ fn merge_target<'a>(
                                 }
                                 let mut new_values = [Datum::Null; MAX_COLUMNS];
                                 new_values[..def.n_columns].copy_from_slice(pair_target);
-                                // The stored datums the assignments pass on.
-                                let mut assigned = crate::sql::toast::CarriedForms::NONE;
                                 let mut action_update_columns = ColumnSet::EMPTY;
                                 let mut action_targets = [0usize; MAX_COLUMNS];
                                 for (name, _) in assignments {
@@ -88784,7 +88260,6 @@ fn merge_target<'a>(
                                         let scope = ProceduralMergeScope {
                                             row: &lookup,
                                             outer,
-                                            source_forms: None,
                                         };
                                         let value = match eval_merge_expression(
                                             expression,
@@ -88810,19 +88285,8 @@ fn merge_target<'a>(
                                             Ok(value) => value,
                                             Err(error) => return sql_fail(error),
                                         };
-                                        // A source datum keeps its stored form.
                                         let catalog =
                                             super::query::storage_catalog(storage, arena, txn.txid);
-                                        if let Err(error) = crate::sql::toast::passed_form(
-                                            expression,
-                                            &scope,
-                                            Some(&catalog),
-                                            &value,
-                                        )
-                                        .and_then(|form| assigned.carry(&value, form, None))
-                                        {
-                                            return sql_fail(error);
-                                        }
                                         value
                                     };
                                     new_values[ci] = value;
@@ -88834,27 +88298,6 @@ fn merge_target<'a>(
                                 let mut pair_schema = [ColType::Bool; MAX_COLUMNS];
                                 row_definition.schema(&mut pair_schema);
                                 let pair_schema = &pair_schema[..row_definition.n_columns];
-                                let (pair_forms, pair_carried) = match stored_row_forms(
-                                    pair_bytes,
-                                    pair_schema,
-                                    arena,
-                                )
-                                .and_then(|forms| {
-                                    crate::sql::toast::CarriedForms::of_stored_row(
-                                        pair_bytes,
-                                        pair_schema,
-                                        pair_physical,
-                                        true,
-                                    )
-                                    .and_then(|carried| {
-                                        let values = &physical_new[..row_definition.n_columns];
-                                        carried.rebased(values, values, Some(&assigned))
-                                    })
-                                    .map(|carried| (forms, carried))
-                                }) {
-                                    Ok(forms) => forms,
-                                    Err(error) => return sql_fail(error),
-                                };
                                 if !match fire_partition_row_triggers(
                                     storage,
                                     txn,
@@ -88869,7 +88312,6 @@ fn merge_target<'a>(
                                     row_layout.column_set(action_update_columns),
                                     Some(pair_physical),
                                     Some(&mut physical_new[..row_definition.n_columns]),
-                                    trigger_firing::ImageForms::update(pair_forms, &pair_carried),
                                 ) {
                                     Ok(run) => run,
                                     Err(error) => return sql_fail(error),
@@ -88931,10 +88373,6 @@ fn merge_target<'a>(
                                         new_definition,
                                         new_layout.generated,
                                         &mut persisted[..new_definition.n_columns],
-                                        trigger_firing::ImageForms::update(
-                                            pair_forms,
-                                            &pair_carried.moved(),
-                                        ),
                                         arena,
                                         services,
                                         responder,
@@ -89094,25 +88532,11 @@ fn merge_target<'a>(
                                 // passes on; a row moving to another
                                 // partition is inserted there.
                                 let in_place = updated_table == target_tables[j];
-                                let carried = match crate::sql::toast::CarriedForms::of_stored_row(
-                                    pair_bytes,
-                                    pair_schema,
-                                    pair_physical,
-                                    in_place,
-                                )
-                                .and_then(|carried| {
-                                    let values = &persisted[..new_definition.n_columns];
-                                    carried.rebased(values, values, Some(&assigned))
-                                }) {
-                                    Ok(carried) => carried,
-                                    Err(error) => return sql_fail(error),
-                                };
                                 let out = match encode_table_row(
                                     storage,
                                     updated_table,
                                     txn.txid,
                                     &persisted[..new_definition.n_columns],
-                                    &carried,
                                     arena,
                                 ) {
                                     Ok(out) => out,
@@ -89126,7 +88550,6 @@ fn merge_target<'a>(
                                         target_ids[j],
                                         pair_physical,
                                         &persisted[..new_definition.n_columns],
-                                        &carried,
                                         arena,
                                     )
                                 } else {
@@ -89135,7 +88558,6 @@ fn merge_target<'a>(
                                         txn.txid,
                                         updated_table,
                                         &persisted[..new_definition.n_columns],
-                                        &carried,
                                         arena,
                                     )
                                 };
@@ -89211,7 +88633,6 @@ fn merge_target<'a>(
                                         updated_table,
                                         new_definition,
                                         &mut persisted[..new_definition.n_columns],
-                                        trigger_firing::ImageForms::update(pair_forms, &carried),
                                         arena,
                                         services,
                                         responder,
@@ -89231,7 +88652,6 @@ fn merge_target<'a>(
                                         new_layout.column_set(action_update_columns),
                                         Some(pair_physical),
                                         Some(&mut persisted[..new_definition.n_columns]),
-                                        trigger_firing::ImageForms::update(pair_forms, &carried),
                                     )
                                     .map(|_| ())
                                 };
@@ -90524,7 +89944,6 @@ fn merge_insert_values<
     seq_session: &crate::sql::guc::SeqSession,
     arena: &'a Arena,
     params: &[Datum<'a>],
-    carried: &mut crate::sql::toast::CarriedForms,
 ) -> Result<([Datum<'a>; MAX_COLUMNS], [bool; MAX_COLUMNS]), SqlError> {
     // Target columns for the supplied values: the named list, or all columns.
     let mut targets = [0usize; MAX_COLUMNS];
@@ -90583,14 +90002,6 @@ fn merge_insert_values<
                 source_ctx,
                 &hooks,
             )?;
-            // A source column's datum keeps its stored form.
-            let form = crate::sql::toast::passed_form(
-                expression,
-                source_ctx,
-                hooks.catalog,
-                &row[targets[i]],
-            )?;
-            carried.carry(&row[targets[i]], form, None)?;
             explicit[targets[i]] = true;
         }
     }
@@ -90629,7 +90040,6 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
         table: table_index,
         written,
     };
-    let mut carried = crate::sql::toast::CarriedForms::NONE;
     let (mut row, explicit) = merge_insert_values(
         def,
         columns,
@@ -90643,7 +90053,6 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
         seq_session,
         arena,
         params,
-        &mut carried,
     )?;
     // Defaults + auto-increment + generated for the unset columns.
     {
@@ -90719,7 +90128,6 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
                 ColumnSet::EMPTY,
                 None,
                 Some(&mut row_arr[..def.n_columns]),
-                trigger_firing::ImageForms::insert(&carried),
             )? {
                 return Ok(None);
             }
@@ -90794,7 +90202,6 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
                 txn.txid,
                 row_target.table(),
                 &row_arr[..def.n_columns],
-                &carried,
                 arena,
             )?;
             store_row(
@@ -90803,7 +90210,6 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
                 row_target,
                 row.stored(),
                 &row_arr[..def.n_columns],
-                &carried,
                 arena,
             )?;
             if view.is_some() {
@@ -90841,7 +90247,6 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
                 ColumnSet::EMPTY,
                 None,
                 Some(&mut row_arr[..def.n_columns]),
-                trigger_firing::ImageForms::insert(&carried),
             )?;
             let logical_values = partition_insert::logical_insert_values(
                 mapping,
@@ -90889,7 +90294,6 @@ fn finish_insert_row<'a, 'outer, 'snapshot, Definition0: crate::storage::Definit
     batches: &mut crate::sql::foreign::ForeignInsertBatches<'a>,
     written_columns: ColumnSet,
     // The stored datums the row passes on, which keep their forms.
-    carried: &crate::sql::toast::CarriedForms,
 ) -> Result<Result<bool, SqlError>, WireFull>
 where
     'snapshot: 'a,
@@ -90962,7 +90366,6 @@ where
                 ColumnSet::EMPTY,
                 None,
                 Some(&mut values[..definition.n_columns]),
-                trigger_firing::ImageForms::insert(carried),
             ) {
                 Ok(run) => run,
                 Err(error) => return Ok(Err(error)),
@@ -91228,7 +90631,6 @@ where
                 txn.txid,
                 row_target.table(),
                 &values[..definition.n_columns],
-                carried,
                 arena,
             )
             .and_then(|()| {
@@ -91238,7 +90640,6 @@ where
                     row_target,
                     row.stored(),
                     &values[..definition.n_columns],
-                    carried,
                     arena,
                 )
             }) {
@@ -91258,7 +90659,6 @@ where
                 ColumnSet::EMPTY,
                 None,
                 Some(&mut values[..definition.n_columns]),
-                trigger_firing::ImageForms::insert(carried),
             ) {
                 return Ok(Err(error));
             }
@@ -92040,7 +91440,7 @@ pub(crate) fn instead_of_view_dml<'a>(
                         seq_session,
                         txn.txid,
                     )),
-                    &mut |source, forms| {
+                    &mut |source| {
                         let values = coerce_insert_projection(
                             source,
                             !insert.values_defaults.is_empty(),
@@ -92057,8 +91457,7 @@ pub(crate) fn instead_of_view_dml<'a>(
                                 coercion_txid,
                             )),
                         )?;
-                        let kept = crate::sql::toast::converted_forms(source, values, forms);
-                        let bytes = encode_projected_formed(values, &kept[..values.len()], arena)?;
+                        let bytes = encode_projected_pub(values, arena)?;
                         rows.push(bytes).map_err(|error| {
                             sql_err!(
                                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -92134,10 +91533,6 @@ pub(crate) fn instead_of_view_dml<'a>(
                                 Err(error) => return sql_fail(error),
                             };
                         // The source row's stored datums keep their forms.
-                        let carried = match crate::sql::toast::CarriedForms::of_projected(bytes) {
-                            Ok(carried) => carried,
-                            Err(error) => return sql_fail(error),
-                        };
                         let mut values = [Datum::Null; MAX_COLUMNS];
                         let mut explicit = [false; MAX_COLUMNS];
                         for (source, column) in
@@ -92186,7 +91581,6 @@ pub(crate) fn instead_of_view_dml<'a>(
                             },
                             checks,
                             view_description,
-                            &carried,
                         ) {
                             Ok(Ok(true)) => {}
                             Ok(Ok(false)) => continue,
@@ -92265,7 +91659,6 @@ pub(crate) fn instead_of_view_dml<'a>(
                         }
                         let mut values = [Datum::Null; MAX_COLUMNS];
                         let mut explicit = [false; MAX_COLUMNS];
-                        let mut carried = crate::sql::toast::CarriedForms::NONE;
                         {
                             let sequences =
                                 crate::sql::sequence::SeqEval::new(storage, seq_session, txn.txid);
@@ -92298,16 +91691,6 @@ pub(crate) fn instead_of_view_dml<'a>(
                                     Ok(value) => value,
                                     Err(error) => return sql_fail(error),
                                 };
-                                if let Err(error) = crate::sql::toast::passed_form(
-                                    expression,
-                                    &NoColumns,
-                                    Some(&catalog),
-                                    &values[column],
-                                )
-                                .and_then(|form| carried.carry(&values[column], form, None))
-                                {
-                                    return sql_fail(error);
-                                }
                                 explicit[column] = true;
                             }
                         }
@@ -92348,7 +91731,6 @@ pub(crate) fn instead_of_view_dml<'a>(
                             },
                             checks,
                             view_description,
-                            &carried,
                         ) {
                             Ok(Ok(true)) => {}
                             Ok(Ok(false)) => continue,
@@ -92456,8 +91838,6 @@ pub(crate) fn instead_of_view_dml<'a>(
                         alias: update.alias,
                     };
                     let mut new = old;
-                    // The stored datums the assignments pass on.
-                    let mut assigned = crate::sql::toast::CarriedForms::NONE;
                     if let Some(from) = update.from {
                         let mut expressions = [&Expr::Null; MAX_COLUMNS];
                         for (index, (_, expression)) in update.assignments.iter().enumerate() {
@@ -92500,13 +91880,6 @@ pub(crate) fn instead_of_view_dml<'a>(
                                         &combined,
                                         &hooks,
                                     )?;
-                                    let form = crate::sql::toast::passed_form(
-                                        expression,
-                                        combined,
-                                        Some(&catalog),
-                                        &new[column],
-                                    )?;
-                                    assigned.carry(&new[column], form, None)?;
                                 }
                                 Ok(())
                             },
@@ -92578,26 +91951,12 @@ pub(crate) fn instead_of_view_dml<'a>(
                                 Ok(value) => value,
                                 Err(error) => return sql_fail(error),
                             };
-                            if let Err(error) = crate::sql::toast::passed_form(
-                                expression,
-                                &context,
-                                Some(&catalog),
-                                &new[column],
-                            )
-                            .and_then(|form| assigned.carry(&new[column], form, None))
-                            {
-                                return sql_fail(error);
-                            }
                         }
                     }
                     // A joined source can expose storage-backed datums. Detach the
                     // completed NEW image before the trigger body mutates storage.
                     let detached = match detached_values(&new[..def.n_columns], arena) {
                         Ok(values) => values,
-                        Err(error) => return sql_fail(error),
-                    };
-                    let assigned = match assigned.rebased(&new[..def.n_columns], detached, None) {
-                        Ok(assigned) => assigned,
                         Err(error) => return sql_fail(error),
                     };
                     let new = detached;
@@ -92612,7 +91971,6 @@ pub(crate) fn instead_of_view_dml<'a>(
                         event,
                         Some(&old[..def.n_columns]),
                         Some(new),
-                        trigger_firing::ImageForms::instead_of(&assigned),
                     ) {
                         Ok(true) => {}
                         Ok(false) => continue,
@@ -92841,9 +92199,6 @@ pub(crate) fn instead_of_view_dml<'a>(
                         event,
                         Some(&old[..def.n_columns]),
                         None,
-                        trigger_firing::ImageForms::instead_of(
-                            &crate::sql::toast::CarriedForms::NONE,
-                        ),
                     ) {
                         Ok(true) => {}
                         Ok(false) => continue,
@@ -93024,7 +92379,7 @@ fn select_view_rows<'a>(
             execution.seq_session,
             txid,
         )),
-        &mut |values, _| {
+        &mut |values| {
             if values.len() != selection.definition.n_columns {
                 return Err(sql_err!(
                     sqlstate::INTERNAL_ERROR,
@@ -93053,7 +92408,6 @@ fn fire_view_row_trigger<'a, Definition0: crate::storage::DefinitionBacking>(
     event: u8,
     old: Option<&[Datum<'a>]>,
     new: Option<&mut [Datum<'a>]>,
-    forms: trigger_firing::ImageForms<'_>,
 ) -> Result<bool, SqlError> {
     fire_row_triggers(
         TriggerExecContext {
@@ -93074,7 +92428,6 @@ fn fire_view_row_trigger<'a, Definition0: crate::storage::DefinitionBacking>(
         ColumnSet::EMPTY,
         old,
         new,
-        forms,
     )
 }
 
@@ -93097,7 +92450,6 @@ fn finish_instead_of_view_new_row<'a, Definition0: crate::storage::DefinitionBac
     position: ChangedRow,
     checks: Option<ViewCheck<'a>>,
     description: constraints::RowDescription,
-    carried: &crate::sql::toast::CarriedForms,
 ) -> Result<Result<bool, SqlError>, WireFull> {
     let seq_session = services.seq_session;
     let fired = match fire_view_row_trigger(
@@ -93111,7 +92463,6 @@ fn finish_instead_of_view_new_row<'a, Definition0: crate::storage::DefinitionBac
         event,
         None,
         Some(values),
-        trigger_firing::ImageForms::insert(carried),
     ) {
         Ok(fired) => fired,
         Err(error) => return Ok(Err(error)),
@@ -93252,7 +92603,7 @@ fn next_streamed_row<'a>(
     params: &[Datum<'a>],
     evaluate: bool,
     sequences: &dyn super::eval::SequenceAccess,
-) -> Result<Option<Option<SourceRow<'a>>>, SqlError> {
+) -> Result<Option<Option<&'a [Datum<'a>]>>, SqlError> {
     let _snapshot = storage.dml_expression_snapshot(command);
     let reader = &mut stream.reader;
     loop {
@@ -93282,9 +92633,8 @@ fn next_streamed_row<'a>(
         let values = if evaluate {
             let calls = super::query::active_invocation_position();
             let mut projected = crate::mem::arena::ArenaList::new(arena);
-            let mut forms = crate::mem::arena::ArenaList::new(arena);
             for index in 0..reader.statement_items_len() {
-                let (values, item_forms) = super::query::without_routine_invocations(|| {
+                let values = super::query::without_routine_invocations(|| {
                     reader.evaluate_statement_item(
                         index,
                         storage,
@@ -93296,11 +92646,10 @@ fn next_streamed_row<'a>(
                         arena,
                     )
                 })?;
-                for (value, form) in values.iter().zip(item_forms) {
+                for value in values {
                     projected
                         .push(*value)
                         .map_err(|_| super::eval::arena_full())?;
-                    forms.push(*form).map_err(|_| super::eval::arena_full())?;
                 }
             }
             if super::query::active_invocation_position() != calls {
@@ -93310,24 +92659,13 @@ fn next_streamed_row<'a>(
                     "a streamed INSERT source called a routine"
                 ));
             }
-            Some(SourceRow {
-                values: projected.as_slice(),
-                forms: forms.as_slice(),
-            })
+            Some(projected.as_slice())
         } else {
             None
         };
         reader.finish_statement_row(stream.block, true);
         return Ok(Some(values));
     }
-}
-
-/// A row of an `INSERT` source the engine reads row by row: its values and
-/// the forms of the stored datums it passes on.
-#[derive(Clone, Copy)]
-pub(crate) struct SourceRow<'a> {
-    pub(crate) values: &'a [Datum<'a>],
-    pub(crate) forms: &'a [StoredForm],
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
@@ -93867,10 +93205,10 @@ where
             let sel = deferred.as_ref().map_or(sel, |deferred| deferred.select);
             let keep_raw = deferred.is_some();
             let mut rows = crate::mem::arena::ArenaList::new_persistent(arena);
-            let mut fill = |vals: &[Datum], forms: &[StoredForm]| -> Result<(), SqlError> {
+            let mut fill = |vals: &[Datum]| -> Result<(), SqlError> {
                 if keep_raw {
                     // Converted with the calls' results as each row is written.
-                    let encoded = encode_projected_persistent_pub(vals, forms, arena)?;
+                    let encoded = encode_projected_persistent_pub(vals, arena)?;
                     rows.push(encoded).map_err(|_| super::eval::arena_full())?;
                     return Ok(());
                 }
@@ -93891,8 +93229,7 @@ where
                         coercion_txid,
                     )),
                 )?;
-                let kept = crate::sql::toast::converted_forms(source, vals, forms);
-                let encoded = encode_projected_persistent_pub(vals, &kept[..vals.len()], arena)?;
+                let encoded = encode_projected_persistent_pub(vals, arena)?;
                 rows.push(encoded).map_err(|_| super::eval::arena_full())?;
                 Ok(())
             };
@@ -94016,7 +93353,7 @@ where
                              index: usize,
                              bytes: &'a [u8],
                              mut stream: Option<&mut StreamedSource<'a>>,
-                             given: Option<SourceRow<'a>>,
+                             given: Option<&'a [Datum<'a>]>,
                              capture: &mut Option<&mut super::ReturningCapture<'_>>,
                              inserted: &mut u64|
          -> Outcome {
@@ -94026,7 +93363,7 @@ where
                     |storage: &Storage,
                      services: &mut TriggerServices<'_>,
                      evaluate: bool|
-                     -> Result<Option<Option<SourceRow<'a>>>, SqlError> {
+                     -> Result<Option<Option<&'a [Datum<'a>]>>, SqlError> {
                         let Some(stream) = stream.as_deref_mut() else {
                             return Ok(None);
                         };
@@ -94145,16 +93482,6 @@ where
                 } else {
                     given
                 };
-                // The stored datums the source row passes on keep their
-                // forms: a streamed row's are listed, a saved row's encoded.
-                let carried = match streamed {
-                    Some(row) => crate::sql::toast::CarriedForms::of_values(row.values, row.forms),
-                    None => crate::sql::toast::CarriedForms::of_projected(bytes),
-                };
-                let carried = match carried {
-                    Ok(carried) => carried,
-                    Err(error) => return sql_fail(error),
-                };
                 // A streamed row converts here, inside its row: an
                 // assignment cast that calls a routine resumes at the row.
                 let converted = match (streamed, &deferred) {
@@ -94172,7 +93499,7 @@ where
                                         params,
                                     )
                                 },
-                                |row| Ok(row.values),
+                                |row| Ok(row),
                             )
                             .and_then(|row| {
                                 coerce_insert_projection(
@@ -94308,7 +93635,6 @@ where
                     (index, *inserted),
                     &mut batches,
                     written_columns,
-                    &carried,
                 )? {
                     Ok(true) => *inserted += 1,
                     Ok(false) => {}
@@ -94669,7 +93995,6 @@ where
             // waste a `nextval`). The datums borrow `def`, which outlives the row.
             let mut values = [Datum::Null; MAX_COLUMNS];
             let mut explicit = [false; MAX_COLUMNS];
-            let mut carried = crate::sql::toast::CarriedForms::NONE;
             // `ignore[i]` marks a supplied value that OVERRIDING USER VALUE discards
             // in favor of the identity sequence.
             let mut ignore = [false; MAX_COLUMNS];
@@ -94740,14 +94065,6 @@ where
                         &hooks,
                     )
                     .and_then(|value| {
-                        // A stored datum the row reads keeps its form.
-                        let form = crate::sql::toast::passed_form(
-                            expression,
-                            &value_scope,
-                            hooks.catalog,
-                            &value,
-                        )?;
-                        carried.carry(&value, form, None)?;
                         Ok(value)
                     }) {
                         Ok(v) => values[targets[i]] = v,
@@ -94813,7 +94130,6 @@ where
                 (index, inserted),
                 &mut batches,
                 written_columns,
-                &carried,
             )? {
                 Ok(true) => inserted += 1,
                 Ok(false) => {}
@@ -95243,14 +94559,12 @@ fn emit_projected<Definition0: crate::storage::DefinitionBacking>(
             return Ok(Err(e));
         }
     } else {
-        // RETURNING rows do not carry their values' forms.
         match crate::sql::query::emit_data_row(
             storage,
             txid,
             arena,
             responder,
             &projected[..n],
-            &[],
         ) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Ok(Err(error)),
@@ -95295,7 +94609,6 @@ fn emit_merge_returning<'a, Definition0: crate::storage::DefinitionBacking>(
         source_members,
         source,
         source_namespace_when_absent: true,
-        source_forms: None,
         old_name: Some(returning.old_name()),
         old,
         new_name: Some(returning.new_name()),
@@ -95449,14 +94762,12 @@ fn emit_merge_returning<'a, Definition0: crate::storage::DefinitionBacking>(
             Err(error) => Ok(Err(error)),
         }
     } else {
-        // RETURNING rows do not carry their values' forms.
         match crate::sql::query::emit_data_row(
             storage,
             txid,
             arena,
             responder,
             &projected[..n],
-            &[],
         ) {
             Ok(Ok(())) => Ok(Ok(())),
             Ok(Err(error)) => Ok(Err(error)),
@@ -97044,8 +96355,6 @@ pub(crate) fn update<'a>(
                 let mut values = [Datum::Null; MAX_COLUMNS];
                 row_layout.project(&physical_old, &mut values);
                 let mut logical_new = values;
-                // The stored datums the assignments pass on.
-                let mut assigned = crate::sql::toast::CarriedForms::NONE;
                 let context = RowCtx {
                     table_oid: Some(crate::sql::catalog::user_table_oid(storage, row_table) as u32),
                     def: crate::storage::RelationDefinition::from_definition(def),
@@ -97172,14 +96481,6 @@ pub(crate) fn update<'a>(
                                             &combined,
                                             &hooks,
                                         )?;
-                                        // A FROM row's datum keeps its stored form.
-                                        let form = crate::sql::toast::passed_form(
-                                            expression,
-                                            combined,
-                                            Some(&catalog),
-                                            &value,
-                                        )?;
-                                        assigned.carry(&value, form, None)?;
                                         logical_new[targets[a]] = value;
                                     }
                                 }
@@ -97287,17 +96588,7 @@ pub(crate) fn update<'a>(
                             params,
                             &row,
                             &hooks,
-                        )
-                        .and_then(|value| {
-                            let form = crate::sql::toast::passed_form(
-                                expression,
-                                row,
-                                Some(&catalog),
-                                &value,
-                            )?;
-                            assigned.carry(&value, form, None)?;
-                            Ok(value)
-                        });
+                        );
                         match value {
                             Ok(value) => logical_new[targets[a]] = value,
                             Err(error) => return sql_fail(error),
@@ -97319,26 +96610,6 @@ pub(crate) fn update<'a>(
                     };
                 // The new row version keeps the stored datums it passes on
                 // through the trigger's detached copy.
-                let carried = match crate::sql::toast::CarriedForms::of_stored_row(
-                    row_bytes,
-                    row_layout.schema,
-                    &physical_old[..row_definition.n_columns],
-                    true,
-                )
-                .and_then(|carried| {
-                    carried.rebased(
-                        &physical_new[..row_definition.n_columns],
-                        new_physical,
-                        Some(&assigned),
-                    )
-                }) {
-                    Ok(carried) => carried,
-                    Err(error) => return sql_fail(error),
-                };
-                let old_forms = match stored_row_forms(row_bytes, row_layout.schema, arena) {
-                    Ok(forms) => forms,
-                    Err(error) => return sql_fail(error),
-                };
                 if !match fire_partition_row_triggers(
                     storage,
                     txn,
@@ -97353,7 +96624,6 @@ pub(crate) fn update<'a>(
                     row_layout.column_set(updated_columns),
                     Some(old_transition),
                     Some(new_physical),
-                    trigger_firing::ImageForms::update(old_forms, &carried),
                 ) {
                     Ok(run) => run,
                     Err(error) => return sql_fail(error),
@@ -97416,7 +96686,6 @@ pub(crate) fn update<'a>(
                         new_definition,
                         new_layout.generated,
                         &mut persisted[..new_definition.n_columns],
-                        trigger_firing::ImageForms::update(old_forms, &carried.clone().moved()),
                         arena,
                         services,
                         responder,
@@ -97546,14 +96815,7 @@ pub(crate) fn update<'a>(
                 ) {
                     return sql_fail(error);
                 }
-                // A row moving to another partition is inserted there.
-                let carried = if target_table == row_table {
-                    carried
-                } else {
-                    carried.moved()
-                };
-                match encode_table_row(storage, target_table, txn.txid, persisted, &carried, arena)
-                {
+                match encode_table_row(storage, target_table, txn.txid, persisted, arena) {
                     Ok(bytes) => bytes,
                     Err(error) => return sql_fail(error),
                 }
@@ -97633,7 +96895,6 @@ pub(crate) fn update<'a>(
                     updated_columns,
                     Some(&old_transition[..def.n_columns]),
                     Some(&mut new_values[..def.n_columns]),
-                    trigger_firing::ImageForms::FOREIGN,
                 ) {
                     return sql_fail(error);
                 }
@@ -97804,18 +97065,6 @@ pub(crate) fn update<'a>(
             }
             let mut logical_new = [Datum::Null; MAX_COLUMNS];
             new_layout.project(&new_physical, &mut logical_new);
-            // The AFTER triggers read both rows as they are stored.
-            let stored_forms =
-                match stored_row_forms(row_bytes, row_layout.schema, arena).and_then(|old| {
-                    stored_row_forms(new_bytes, new_layout.schema, arena).map(|new| (old, new))
-                }) {
-                    Ok(forms) => forms,
-                    Err(error) => return sql_fail(error),
-                };
-            let stored_forms = trigger_firing::ImageForms {
-                old: trigger_firing::RowForms::Stored(stored_forms.0),
-                new: trigger_firing::RowForms::Stored(stored_forms.1),
-            };
             let after = if target_table != row_table {
                 partition_update::fire_after_move(
                     storage,
@@ -97826,7 +97075,6 @@ pub(crate) fn update<'a>(
                     target_table,
                     new_definition,
                     &mut new_physical[..new_definition.n_columns],
-                    stored_forms,
                     arena,
                     services,
                     responder,
@@ -97846,7 +97094,6 @@ pub(crate) fn update<'a>(
                     new_layout.column_set(updated_columns),
                     Some(&physical_old[..row_definition.n_columns]),
                     Some(&mut new_physical[..new_definition.n_columns]),
-                    stored_forms,
                 )
                 .map(|_| ())
             };
@@ -98901,7 +98148,6 @@ pub(crate) fn delete<'a>(
                     ColumnSet::EMPTY,
                     Some(&old_values[..def.n_columns]),
                     None,
-                    trigger_firing::ImageForms::FOREIGN,
                 ) {
                     Ok(run) => run,
                     Err(error) => return sql_fail(error),
@@ -98978,7 +98224,6 @@ pub(crate) fn delete<'a>(
                     ColumnSet::EMPTY,
                     Some(&old_transition[..def.n_columns]),
                     None,
-                    trigger_firing::ImageForms::FOREIGN,
                 ) {
                     return sql_fail(error);
                 }
@@ -99059,7 +98304,6 @@ pub(crate) fn delete<'a>(
                     .next()
                     .is_some();
             let mut old_physical = [Datum::Null; MAX_COLUMNS];
-            let mut old_forms: &[crate::storage::StoredForm] = &[];
             if !statement.returning.is_empty() || row_referenced || row_has_triggers {
                 let bytes = match retained_rows.bytes(row_table, rowid) {
                     Ok(bytes) => bytes,
@@ -99068,10 +98312,6 @@ pub(crate) fn delete<'a>(
                 if let Err(error) = rowenc::decode(bytes, layout.schema, &mut old_physical) {
                     return sql_fail(error);
                 }
-                old_forms = match stored_row_forms(bytes, layout.schema, arena) {
-                    Ok(forms) => forms,
-                    Err(error) => return sql_fail(error),
-                };
                 if !match fire_partition_row_triggers(
                     storage,
                     txn,
@@ -99086,7 +98326,6 @@ pub(crate) fn delete<'a>(
                     ColumnSet::EMPTY,
                     Some(&old_physical[..row_definition.n_columns]),
                     None,
-                    trigger_firing::ImageForms::delete(old_forms),
                 ) {
                     Ok(run) => run,
                     Err(error) => return sql_fail(error),
@@ -99143,7 +98382,6 @@ pub(crate) fn delete<'a>(
                     ColumnSet::EMPTY,
                     Some(&old_physical[..row_definition.n_columns]),
                     None,
-                    trigger_firing::ImageForms::delete(old_forms),
                 )
             {
                 return sql_fail(error);
@@ -107439,22 +106677,8 @@ fn alter_table_relation(
                 ) {
                     return sql_fail(e);
                 }
-                // A kept column's value is the stored datum, inserted into the
-                // rewritten relation as `ATRewriteTable` does.
-                let mut old_forms = [crate::storage::rowenc::StoredForm::Inline; MAX_COLUMNS];
-                if let Err(error) = rowenc::stored_forms(old_bytes, old_schema, &mut old_forms) {
-                    return sql_fail(error);
-                }
-                let mut carried = crate::sql::toast::CarriedForms::NONE;
-                for (value, column) in values.iter().zip(&source[..new_def.n_columns]) {
-                    if let ColSource::Keep(orig) = *column
-                        && let Err(error) = carried.carry(value, old_forms[orig], None)
-                    {
-                        return sql_fail(error);
-                    }
-                }
                 // The rewritten table's columns, not yet installed, decide
-                // the stored forms.
+                // whether the row fits.
                 let catalog = crate::sql::query::storage_catalog(&*storage, arena, txn.txid);
                 let sizing = crate::sql::query::postgres_memory::Sizing {
                     catalog: Some(&catalog),
@@ -107465,7 +106689,6 @@ fn alter_table_relation(
                     new_def.has_toast,
                     &sizing,
                     values,
-                    &carried,
                     arena,
                 ) {
                     Ok(bytes) => bytes,
@@ -111453,15 +110676,13 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
     images.finish()
 }
 
-/// Encodes a row of the table in slot `table` in the arena, with the forms
-/// TOAST stores its values in ([`crate::sql::toast::row_forms`]), the
-/// datums in `carried` keeping theirs.
+/// Encodes a row of the table in slot `table` in the arena after checking it
+/// fits a heap tuple ([`crate::sql::toast::check_row_size`]).
 pub(crate) fn encode_table_row<'a>(
     storage: &Storage,
     table: usize,
     txid: u32,
     values: &[Datum<'_>],
-    carried: &crate::sql::toast::CarriedForms,
     arena: &'a Arena,
 ) -> Result<&'a [u8], SqlError> {
     let definition = storage.table_def(table, txid);
@@ -111473,7 +110694,6 @@ pub(crate) fn encode_table_row<'a>(
             scratch: arena,
         },
         values,
-        carried,
         arena,
     )
 }
@@ -111485,54 +110705,35 @@ fn encode_row_as<'a>(
     has_toast: bool,
     sizing: &crate::sql::query::postgres_memory::Sizing<'_>,
     values: &[Datum<'_>],
-    carried: &crate::sql::toast::CarriedForms,
     arena: &'a Arena,
 ) -> Result<&'a [u8], SqlError> {
-    let mut forms = [crate::storage::rowenc::StoredForm::Inline; MAX_COLUMNS];
-    let forms = forms
-        .get_mut(..values.len())
-        .ok_or_else(|| sql_err!(sqlstate::TOO_MANY_COLUMNS, "row has too many columns"))?;
-    crate::sql::toast::row_forms_as(metas, has_toast, sizing, values, carried, forms)?;
-    let len = rowenc::encoded_len_with_forms(values, forms);
+    crate::sql::toast::check_row_size_as(metas, has_toast, sizing, values)?;
+    let len = rowenc::encoded_len(values);
     let out = arena.alloc_slice_with(len, |_| 0u8).map_err(|_| {
         sql_err!(
             sqlstate::PROGRAM_LIMIT_EXCEEDED,
             "written row exceeds the statement arena"
         )
     })?;
-    rowenc::encode_with_forms(values, forms, out);
+    rowenc::encode(values, out);
     Ok(out)
 }
 
-/// Inserts `values` as a new row of `target`, the datums in `carried`
-/// keeping their stored forms.
+/// Inserts `values` as a new row of `target`.
 fn store_row(
     storage: &mut Storage,
     txn: &mut TxnState,
     target: crate::storage::TableDefinitionTarget,
     rowid: Option<u64>,
     values: &[Datum],
-    carried: &crate::sql::toast::CarriedForms,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     let rowid = match rowid {
         Some(rowid) => rowid,
         None => storage.next_rowid()?,
     };
-    let mut forms = [crate::storage::rowenc::StoredForm::Inline; MAX_COLUMNS];
-    let forms = forms
-        .get_mut(..values.len())
-        .ok_or_else(|| sql_err!(sqlstate::TOO_MANY_COLUMNS, "row has too many columns"))?;
-    crate::sql::toast::row_forms(
-        storage,
-        target.table(),
-        txn.txid,
-        values,
-        carried,
-        forms,
-        arena,
-    )?;
-    let image = storage.heap.append_table_row_image(values, forms)?;
+    crate::sql::toast::check_row_size(storage, target.table(), txn.txid, values, arena)?;
+    let image = storage.heap.append_row_image(values)?;
     txn.write_row(
         storage,
         target,
@@ -111577,13 +110778,12 @@ pub(crate) fn coerce<'a>(
                 target_oid,
                 col.type_mod,
                 v,
-                // The value assigned reaches here without how it is held.
                 crate::sql::eval::DefinedCastContext::Assignment,
                 crate::sql::ast::Collation::None,
                 arena,
                 sequences,
             )? {
-                v = cast.0;
+                v = cast;
             }
         }
     }
@@ -113147,9 +112347,6 @@ fn coerce_composite_value_inner<'a>(
                 arena,
             )?
         };
-        // A field coerced without change keeps its datum and so its form.
-        out.form =
-            crate::sql::toast::converted_form(&input[index].value, &out.value, input[index].form);
         if field.not_null && matches!(out.value, Datum::Null) {
             return Err(sql_err!(
                 sqlstate::NOT_NULL_VIOLATION,
@@ -113367,7 +112564,7 @@ pub(crate) fn stored_composite_physical_fields<'a>(
         CompositeEncoding::Legacy
     };
     let mut raw_values = [None; crate::storage::MAX_COMPOSITE_FIELDS];
-    let count = parse_record_literal(text.text(), stored, true, &mut raw_values, arena)?;
+    let count = parse_record_literal(text, stored, true, &mut raw_values, arena)?;
     let fields = arena
         .alloc_slice_with(count, |_| RecordField {
             name: "",
@@ -113393,9 +112590,6 @@ pub(crate) fn stored_composite_physical_fields<'a>(
                     arena,
                 )?,
             };
-            if let Some((_, form)) = text.forms().find(|(path, _)| path.is(&[index])) {
-                out.form = form;
-            }
         } else if let Some(field) = active.next() {
             *out = *field;
         }

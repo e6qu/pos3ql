@@ -3623,9 +3623,8 @@ impl TriggerCursorRead<'_, '_> {
             return Ok(true);
         }
         let mut projected = crate::mem::arena::ArenaList::new(arena);
-        let mut projected_forms = crate::mem::arena::ArenaList::new(arena);
         for index in 0..query.items_len() {
-            let (values, forms) = query.evaluate_item(
+            let values = query.evaluate_item(
                 index,
                 storage,
                 txid,
@@ -3642,11 +3641,6 @@ impl TriggerCursorRead<'_, '_> {
                     ));
                 }
                 projected.push(*value).map_err(|_| eval::arena_full())?;
-            }
-            for form in forms {
-                projected_forms
-                    .push(*form)
-                    .map_err(|_| eval::arena_full())?;
             }
         }
         if self.cursors.plan_owner(self.at)? != self.owner {
@@ -3672,7 +3666,6 @@ impl TriggerCursorRead<'_, '_> {
             arena,
             &mut capture,
             projected.as_slice(),
-            projected_forms.as_slice(),
         )
         .map_err(|_| cursor_result_too_large())??;
         Ok(true)
@@ -19551,7 +19544,6 @@ impl Engine {
                 }
                 let skipped = source.skip_statement_row();
                 let mut projected = crate::mem::arena::ArenaList::new(frame);
-                let mut projected_forms = crate::mem::arena::ArenaList::new(frame);
                 for index in 0..source.statement_items_len() {
                     let values = self.execute_retained_expression(
                         frame,
@@ -19580,7 +19572,7 @@ impl Engine {
                         Ok(values) => values,
                         Err(error) => return Ok(Err(error)),
                     };
-                    for value in values.0 {
+                    for value in values {
                         if projected.len() == MAX_PROJ {
                             return Ok(Err(sql_err!(
                                 sqlstate::TOO_MANY_COLUMNS,
@@ -19588,11 +19580,6 @@ impl Engine {
                             )));
                         }
                         if projected.push(*value).is_err() {
-                            return Ok(Err(eval::arena_full()));
-                        }
-                    }
-                    for form in values.1 {
-                        if projected_forms.push(*form).is_err() {
                             return Ok(Err(eval::arena_full()));
                         }
                     }
@@ -19607,7 +19594,6 @@ impl Engine {
                     frame,
                     responder,
                     projected.as_slice(),
-                    projected_forms.as_slice(),
                 )? {
                     Ok(()) => Ok(Ok(true)),
                     Err(error) => Ok(Err(error)),
@@ -20328,8 +20314,8 @@ impl Engine {
                     .map_err(BodyError::Wire)?
                     .map_err(BodyError::Sql)?;
                 match output {
-                    exec::FunctionOutput::Scalar(value, form) => {
-                        exec::encode_projected_held(&[value], &[form], scratch)
+                    exec::FunctionOutput::Scalar(value) => {
+                        exec::encode_projected_pub(&[value], scratch)
                     }
                     exec::FunctionOutput::Rows(rows) => exec::pack_projected_rows(rows, scratch),
                 }
@@ -20443,8 +20429,8 @@ impl Engine {
                     scratch,
                     responder,
                 )? {
-                    exec::FunctionOutput::Scalar(value, form) => {
-                        exec::encode_projected_held(&[value], &[form], scratch)
+                    exec::FunctionOutput::Scalar(value) => {
+                        exec::encode_projected_pub(&[value], scratch)
                     }
                     exec::FunctionOutput::Rows(rows) => exec::pack_projected_rows(rows, scratch),
                 }
@@ -21866,12 +21852,6 @@ impl Engine {
             Ok(arguments) => arguments,
             Err(_) => return Ok(Err(query::arena_full_pub())),
         };
-        let forms = match arena.alloc_slice_with(pending.argument_count, |index| {
-            exec::projected_datum_form(encoded_arguments, index)
-        }) {
-            Ok(forms) => forms,
-            Err(_) => return Ok(Err(query::arena_full_pub())),
-        };
         for (index, argument) in arguments
             .iter_mut()
             .enumerate()
@@ -21906,7 +21886,6 @@ impl Engine {
                     routine,
                     pending.input_collation,
                     arguments,
-                    forms,
                     arena,
                     responder,
                     &environment,
@@ -22580,7 +22559,6 @@ impl Engine {
         variadic: bool,
         arena: &'a Arena,
         params: &[Datum],
-        param_forms: &[crate::sql::toast::DatumForm],
         txn: &mut TxnState,
         sqlprep: &mut SqlPreparedPool,
         cursors: &mut cursor::CursorPool,
@@ -22654,9 +22632,7 @@ impl Engine {
                     variadic,
                     context: query::RoutineInputContext::Procedure,
                 },
-                &mut |argument| {
-                    eval::routine_argument(argument, arena, params, param_forms, &NoColumns, &hooks)
-                },
+                &mut |argument| eval::eval_full(argument, arena, params, &NoColumns, &hooks),
                 arena,
             ) {
                 Ok(Some(values)) => values,
@@ -22669,7 +22645,6 @@ impl Engine {
                 Err(error) => return Ok(Err(error)),
             };
             let input_collation = completed.input_collation;
-            let completed_forms = completed.forms;
             let completed = completed.values;
             let routine = &declared;
             let owner = match self
@@ -22754,7 +22729,6 @@ impl Engine {
                             routine,
                             input_collation,
                             &completed[..declared.argument_count],
-                            &completed_forms[..declared.argument_count],
                             arena,
                             responder,
                             &mut output_values,
@@ -22775,7 +22749,6 @@ impl Engine {
                         if let Err(error) = capture.record(
                             routine,
                             &output_values.values[..output_count],
-                            &output_values.forms[..output_count],
                             &self.storage,
                             txn.txid,
                             arena,
@@ -23034,7 +23007,7 @@ impl Engine {
                                         &completed[..declared.argument_count],
                                         false,
                                         Some(&sequence),
-                                        &mut |values, _| store_output(values),
+                                        &mut |values| store_output(values),
                                     )
                                 }) {
                                     return Ok(Err(error));
@@ -23082,12 +23055,9 @@ impl Engine {
                             )));
                         }
                         if let Some(capture) = capture.as_deref_mut() {
-                            // A SQL procedure's output row does not carry
-                            // its values' forms.
                             if let Err(error) = capture.record(
                                 routine,
                                 &output_values[..output_count],
-                                &crate::sql::toast::UNRECORDED_ARGUMENTS[..output_count],
                                 &self.storage,
                                 txn.txid,
                                 arena,
@@ -25257,7 +25227,6 @@ impl Engine {
                     *variadic,
                     arena,
                     params,
-                    &[],
                     txn,
                     sqlprep,
                     cursors,
@@ -29478,7 +29447,6 @@ impl Engine {
                 }
                 let count = cursors.execution_parts(at).0.items_len();
                 let mut projected = crate::mem::arena::ArenaList::new(frame);
-                let mut projected_forms = crate::mem::arena::ArenaList::new(frame);
                 for index in 0..count {
                     let values = self.execute_retained_expression(
                         frame,
@@ -29506,15 +29474,10 @@ impl Engine {
                             )
                         },
                     )?;
-                    let (values, forms) = match values {
+                    let values = match values {
                         Ok(values) => values,
                         Err(error) => return Ok(Err(error)),
                     };
-                    for form in forms {
-                        if projected_forms.push(*form).is_err() {
-                            return Ok(Err(eval::arena_full()));
-                        }
-                    }
                     for value in values {
                         if projected.len() == MAX_PROJ {
                             return Ok(Err(sql_err!(
@@ -29542,7 +29505,6 @@ impl Engine {
                         frame,
                         responder,
                         projected.as_slice(),
-                        projected_forms.as_slice(),
                     ) {
                         Ok(Ok(())) => Ok(Ok(true)),
                         Ok(Err(error)) => Ok(Err(error)),
@@ -29571,7 +29533,6 @@ impl Engine {
                     frame,
                     &mut capture,
                     projected.as_slice(),
-                    projected_forms.as_slice(),
                 )? {
                     Ok(()) => Ok(Ok(true)),
                     Err(error) => Ok(Err(error)),
@@ -30125,15 +30086,12 @@ impl Engine {
                             let result = {
                                 let mut values = [Datum::Null; crate::pg::respond::MAX_RESULT_COLS];
                                 match cursors.copy_row(name, row, arena, &mut values) {
-                                    // A fetched row goes to the client, which
-                                    // never sees forms.
                                     Ok(width) => query::emit_data_row(
                                         &self.storage,
                                         txn.txid,
                                         arena,
                                         responder,
                                         &values[..width],
-                                        &[],
                                     ),
                                     Err(error) => Ok(Err(error)),
                                 }

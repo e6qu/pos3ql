@@ -5639,7 +5639,7 @@ impl fmt::Display for Datum<'_> {
                 }
                 f.write_char(')')
             }
-            Datum::CompositeText { text, .. } => f.write_str(text.text()),
+            Datum::CompositeText { text, .. } => f.write_str(text),
         }
     }
 }

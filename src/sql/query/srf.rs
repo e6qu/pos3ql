@@ -4814,12 +4814,10 @@ struct TableFunctionRows<'a> {
 
 /// A scalar call in FROM produces one row, even for a null result. Anonymous
 /// OUT records expose their fields here; named composites are expanded later.
-/// The one row a scalar function in `FROM` gives: its tuple holds the datum
-/// the function returned as it was held, in a TOAST form it kept.
+/// The one row a scalar function in `FROM` gives.
 fn scalar_function_row<'a>(
     routine: &RoutineDef,
     value: Datum<'a>,
-    form: crate::sql::toast::DatumForm,
     arena: &'a Arena,
 ) -> Result<&'a [&'a [u8]], SqlError> {
     let encoded = if let Some(columns) = routine.record_result_columns() {
@@ -4848,12 +4846,7 @@ fn scalar_function_row<'a>(
         }
         crate::sql::exec::encode_projected_pub(values, arena)?
     } else {
-        let stored = match form {
-            crate::sql::toast::DatumForm::Stored(stored) => stored,
-            crate::sql::toast::DatumForm::Formed => crate::storage::StoredForm::Inline,
-            crate::sql::toast::DatumForm::Unknown => crate::storage::StoredForm::Unmodelled,
-        };
-        crate::sql::exec::encode_projected_formed(&[value], &[stored], arena)?
+        crate::sql::exec::encode_projected_pub(&[value], arena)?
     };
     arena
         .alloc_slice_copy(&[encoded])
@@ -5529,7 +5522,7 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                     arena,
                     &[],
                     false,
-                    &mut |row, _| {
+                    &mut |row| {
                         if row.len() != 1 {
                             return Err(sql_err!(
                                 sqlstate::DATATYPE_MISMATCH,
@@ -6512,36 +6505,21 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                     context: super::RoutineInputContext::Table,
                 },
                 &mut |argument| {
-                    let (value, form) = crate::sql::eval::routine_argument(
-                        argument,
-                        arena,
-                        params,
-                        &[],
-                        columns,
-                        &hooks,
-                    )?;
+                    let value =
+                        crate::sql::eval::eval_full(argument, arena, params, columns, &hooks)?;
                     let encoded = crate::sql::exec::encode_projected_pub(&[value], arena)?;
-                    Ok((
-                        crate::sql::exec::decode_projected_col_record(encoded, 0, arena)?,
-                        form,
-                    ))
+                    crate::sql::exec::decode_projected_col_record(encoded, 0, arena)
                 },
                 arena,
             )?
             else {
                 if !routine.kind.is_set_returning() {
                     composite = routine_composite_result(routine, storage, txid)?;
-                    return scalar_function_row(
-                        routine,
-                        Datum::Null,
-                        crate::sql::toast::DatumForm::Formed,
-                        arena,
-                    );
+                    return scalar_function_row(routine, Datum::Null, arena);
                 }
                 return Ok(&[]);
             };
             let input_collation = routine_params.input_collation;
-            let routine_forms = routine_params.forms;
             let routine_params = routine_params.values;
             composite = routine_composite_result(routine, storage, txid)?;
             if let crate::storage::RoutineLanguage::Native(native) = routine.language
@@ -6556,12 +6534,11 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                 );
             }
             if !routine.kind.is_set_returning() {
-                let (value, form) = catalog
+                let value = catalog
                     .execute_routine(
                         routine_slot,
                         routine,
                         &routine_params[..routine.argument_count],
-                        &routine_forms[..routine.argument_count],
                         input_collation,
                         crate::sql::eval::RoutineCallAccess::Caller,
                         tref.func_source_position
@@ -6575,7 +6552,7 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                             "scalar function produced no result"
                         )
                     })?;
-                return scalar_function_row(routine, value, form, arena);
+                return scalar_function_row(routine, value, arena);
             }
             let _input_body = super::input_progress::enter_body();
             let table_columns = routine.table_columns();
@@ -6607,7 +6584,6 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                         .resolve_rows(
                             routine,
                             &routine_params[..routine.argument_count],
-                            &routine_forms[..routine.argument_count],
                             statement_arena,
                             tref.func_source_position.get(),
                             input_collation,
@@ -6694,7 +6670,6 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                         .resolve_rows(
                             routine,
                             &routine_params[..routine.argument_count],
-                            &routine_forms[..routine.argument_count],
                             statement_arena,
                             tref.func_source_position.get(),
                             input_collation,
@@ -6756,7 +6731,7 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                     &routine_params[..routine.argument_count],
                     false,
                     sequences,
-                    &mut |_, _| Ok(()),
+                    &mut |_| Ok(()),
                 )?;
             }
             let result_query = match program.result {
@@ -6784,7 +6759,7 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                     &routine_params[..routine.argument_count],
                     false,
                     sequences,
-                    &mut |_, _| Ok(()),
+                    &mut |_| Ok(()),
                 )?;
                 return Ok(&[]);
             }
@@ -6803,7 +6778,7 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                 false,
                 sequences,
                 // A routine's detached results are formed anew.
-                &mut |values, _| {
+                &mut |values| {
                     let expected_columns = table_columns.map_or(1, <[_]>::len);
                     if values.len() != expected_columns {
                         return Err(super::routine_result_width_mismatch(

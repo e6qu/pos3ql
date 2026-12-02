@@ -54,6 +54,7 @@ impl<'s, 'v> TriggerRecordValue<'s, 'v> {
             _ => None,
         }
     }
+}
 
 impl<'r, 'a> TriggerRecord<'r, 'a> {
     pub(super) fn new(values: &'r mut [Datum<'a>], assigned: bool) -> Self {
@@ -191,8 +192,8 @@ pub(super) struct TriggerRows<'r, 'a> {
 impl<'r, 'a> TriggerRows<'r, 'a> {
     pub(super) fn none() -> Self {
         Self {
-            old: TriggerRecord::new(&mut [], &mut [], false),
-            new: TriggerRecord::new(&mut [], &mut [], false),
+            old: TriggerRecord::new(&mut [], false),
+            new: TriggerRecord::new(&mut [], false),
             before: false,
         }
     }

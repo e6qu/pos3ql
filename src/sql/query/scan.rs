@@ -20,7 +20,7 @@ use crate::sql::eval::{
 use crate::sql::types::{ColType, Datum};
 use crate::sql_err;
 use crate::storage::{
-    ColumnSet, MAX_COLUMNS, MAX_INDEX_COLS, PolicyCommandKind, Storage, StoredForm, TableDef,
+    ColumnSet, MAX_COLUMNS, MAX_INDEX_COLS, PolicyCommandKind, Storage, TableDef,
     rowenc,
 };
 use crate::util::StackStr;
@@ -716,14 +716,7 @@ pub(super) fn latest_locked_source<'a>(
     let mapping = crate::storage::RelationColumnMap::new(logical, physical, arena)?;
     mapping.project(&physical_values[..physical.n_columns], values);
     refresh_catalog_object_names(storage, txid, values, arena)?;
-    let forms = member_forms(
-        &schema[..physical.n_columns],
-        mapping,
-        Some(bytes),
-        logical.n_columns,
-        arena,
-    )?;
-    Ok(Some(BoundRow::Values { values, forms }))
+    Ok(Some(BoundRow::Values { values }))
 }
 
 /// The SELECT row-security policy a stored source's scan applies.
@@ -1228,32 +1221,12 @@ impl<'a> IndexedCandidates<'a> {
 #[derive(Clone, Copy)]
 pub(crate) enum BoundRow<'a> {
     Encoded(&'a [u8]),
-    /// Decoded columns and where their stored forms come from.
-    Values {
-        values: &'a [Datum<'a>],
-        forms: RowForms<'a>,
-    },
+    /// Decoded columns.
+    Values { values: &'a [Datum<'a>] },
 }
 
 /// A partition tree's row: its values and its stored bytes.
 type TreeRow<'a> = (&'a mut [Datum<'a>], &'a [u8]);
-
-/// Where the TOAST forms of a bound row's decoded values come from.
-#[derive(Clone, Copy)]
-pub(crate) enum RowForms<'a> {
-    /// Values the statement formed, or a source that stores no rows: no
-    /// value has a stored form.
-    Fresh,
-    /// The table encoding of the row's leading columns, which records each
-    /// stored value's form.
-    Encoded(&'a [u8]),
-    /// Each value's form, aligned with the values.
-    Listed(&'a [crate::storage::StoredForm]),
-    /// A stored row read through a path that does not keep its forms, such
-    /// as an index-only scan: a value TOAST may have stored compressed or
-    /// out of line has a form the model does not know.
-    Unknown,
-}
 
 /// Fixed physical-column demand for every base table in one source scan.
 ///
@@ -5080,9 +5053,6 @@ pub(crate) enum JoinRowValues<'s, 'v> {
     Flat {
         values: &'s [Datum<'v>],
         offsets: &'s [usize],
-        /// Each value's stored form, aligned with `values`; `None` when the
-        /// row's producer does not keep them, as [`RowForms::Unknown`].
-        forms: Option<&'s [crate::storage::StoredForm]>,
     },
 }
 
@@ -5181,79 +5151,6 @@ impl<'s, 'v> JoinRow<'s, 'v, '_> {
 }
 
 impl<'v> JoinRow<'_, 'v, '_> {
-    /// The TOAST form column `column` of FROM item `table` holds in this
-    /// row: `None` for a value the statement formed, or a NULL.
-    pub(crate) fn column_form(
-        &self,
-        table: usize,
-        column: usize,
-    ) -> Result<Option<crate::storage::StoredForm>, SqlError> {
-        let Some(value) = self
-            .table_values(table)
-            .and_then(|values| values.get(column).copied())
-        else {
-            return Ok(None);
-        };
-        if !rowenc::carries_stored_form(&value) {
-            return Ok(None);
-        }
-        let unknown = || {
-            if crate::sql::toast::may_be_toasted(&value) {
-                StoredForm::Unmodelled
-            } else {
-                StoredForm::Inline
-            }
-        };
-        let form = match self.values {
-            JoinRowValues::Flat {
-                offsets,
-                forms: Some(forms),
-                ..
-            } => offsets
-                .get(table)
-                .and_then(|offset| forms.get(offset + column).copied())
-                .unwrap_or(StoredForm::Inline),
-            JoinRowValues::Flat { forms: None, .. } => unknown(),
-            JoinRowValues::Bound { bound, .. } => match bound[table] {
-                None => StoredForm::Inline,
-                Some(BoundRow::Encoded(bytes)) if self.scope.derived[table].is_some() => {
-                    crate::sql::exec::projected_stored_form(bytes, column)
-                }
-                Some(BoundRow::Encoded(bytes)) => self.encoded_form(table, bytes, column)?,
-                Some(BoundRow::Values { forms, .. }) => match forms {
-                    RowForms::Fresh => StoredForm::Inline,
-                    RowForms::Encoded(bytes) => self.encoded_form(table, bytes, column)?,
-                    RowForms::Listed(forms) => {
-                        forms.get(column).copied().unwrap_or(StoredForm::Inline)
-                    }
-                    RowForms::Unknown => unknown(),
-                },
-            },
-        };
-        Ok((form != StoredForm::Inline).then_some(form))
-    }
-
-    /// The form column `column` holds in `bytes`, the table encoding of the
-    /// leading columns of stored FROM item `table`.
-    fn encoded_form(
-        &self,
-        table: usize,
-        bytes: &[u8],
-        column: usize,
-    ) -> Result<crate::storage::StoredForm, SqlError> {
-        let definition = self.scope.defs.get(table).expect("resolved");
-        let mut schema = [ColType::Bool; MAX_COLUMNS];
-        definition.schema(&mut schema);
-        let width = rowenc::encoded_column_count(bytes)?.min(definition.n_columns);
-        if column >= width {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "a stored row's encoding lacks a column the query reads"
-            ));
-        }
-        rowenc::stored_form(bytes, &schema[..width], column)
-    }
-
     /// The `tableoid` of a stored table's current row: the leaf of an
     /// inheritance tree it was read from, or the table itself. Null for an
     /// outer join's null-extended row.
@@ -5979,8 +5876,8 @@ fn materialize_lateral<'a, C: ColumnLookup<'a>>(
             params,
             Some(outer),
             base_hooks.sequences,
-            &mut |vals, forms| {
-                let enc = crate::sql::exec::encode_projected_formed(vals, forms, arena)?;
+            &mut |vals| {
+                let enc = crate::sql::exec::encode_projected_pub(vals, arena)?;
                 if len == cap {
                     let new_cap = if cap == 0 { 8 } else { cap * 2 };
                     let fresh: &mut [&[u8]] = arena
@@ -6116,7 +6013,7 @@ fn external_lateral_function_run<'a, C: ColumnLookup<'a>>(
                             storage,
                             blocks,
                             width,
-                            |column| Ok((values[column], StoredForm::Inline)),
+                            |column| Ok(values[column]),
                             &mut compare,
                         )
                     })
@@ -6197,7 +6094,7 @@ fn external_lateral_function_run<'a, C: ColumnLookup<'a>>(
                             storage,
                             blocks,
                             width,
-                            |column| Ok((values[column], StoredForm::Inline)),
+                            |column| Ok(values[column]),
                             &mut compare,
                         )
                     })
@@ -6296,14 +6193,14 @@ fn materialize_lateral_source<'a, C: ColumnLookup<'a>>(
         params,
         Some(outer),
         base_hooks.sequences,
-        &mut |values, forms| {
+        &mut |values| {
             storage
                 .with_block_store(|blocks| {
                     sorter.push_projected_by(
                         storage,
                         blocks,
                         values.len(),
-                        |column| Ok((values[column], forms[column])),
+                        |column| Ok(values[column]),
                         &mut compare,
                     )
                 })
@@ -6479,14 +6376,11 @@ fn record_external_match(
                 blocks,
                 2,
                 |column| {
-                    Ok((
-                        if column == 0 {
-                            Datum::Int4(depth as i32)
-                        } else {
-                            Datum::Int8((index ^ (1u64 << 63)) as i64)
-                        },
-                        StoredForm::Inline,
-                    ))
+                    Ok(if column == 0 {
+                        Datum::Int4(depth as i32)
+                    } else {
+                        Datum::Int8((index ^ (1u64 << 63)) as i64)
+                    })
                 },
                 &mut compare,
             )
@@ -9177,7 +9071,7 @@ fn index_key_permutation<'a>(
                     arena,
                 )?;
             }
-            crate::sql::exec::encode_projected_formed(&keys[..width], &[], arena)
+            crate::sql::exec::encode_projected_pub(&keys[..width], arena)
         })();
         let pushed = keys.and_then(|keys| {
             let end = encoded.len() + keys.len();
@@ -9944,7 +9838,6 @@ fn scan_source_mode<'a>(
                                         Some(spilled.rowid),
                                         BoundRow::Values {
                                             values,
-                                            forms: RowForms::Encoded(encoded),
                                         },
                                         values,
                                     )?;
@@ -10060,7 +9953,6 @@ fn scan_source_mode<'a>(
                                 &crate::storage::SpilledValues { values, encoded },
                             ) => BoundRow::Values {
                                 values,
-                                forms: RowForms::Encoded(encoded),
                             },
                             crate::storage::SpilledRowRepresentation::Encoded(bytes) => {
                                 BoundRow::Encoded(bytes)
@@ -10345,7 +10237,6 @@ fn scan_source_mode<'a>(
                             &crate::storage::SpilledValues { values, encoded },
                         ) => BoundRow::Values {
                             values,
-                            forms: RowForms::Encoded(encoded),
                         },
                         crate::storage::SpilledRowRepresentation::Encoded(bytes) => {
                             let mut decoded = [Datum::Null; MAX_COLUMNS];
@@ -10354,9 +10245,6 @@ fn scan_source_mode<'a>(
                                 values: &*arena
                                     .alloc_slice_copy(&decoded[..probe_schema.len()])
                                     .map_err(|_| arena_full())?,
-                                forms: RowForms::Encoded(
-                                    &*arena.alloc_slice_copy(bytes).map_err(|_| arena_full())?,
-                                ),
                             }
                         }
                     };
@@ -11022,7 +10910,6 @@ fn scan_source_mode<'a>(
                                                 &crate::storage::SpilledValues { values, encoded },
                                             ) => BoundRow::Values {
                                                 values,
-                                                forms: RowForms::Encoded(encoded),
                                             },
                                         },
                                         Some(spilled.rowid)
@@ -11552,13 +11439,6 @@ fn scan_source_mode<'a>(
                                     let Some((values, bytes)) = scan.row(&member, rowid)? else {
                                         return Ok(true);
                                     };
-                                    let forms = member_forms(
-                                        member.schema,
-                                        member.mapping,
-                                        Some(bytes),
-                                        logical.n_columns,
-                                        arena,
-                                    )?;
                                     refresh_catalog_object_names(
                                         storage,
                                         txid,
@@ -11567,7 +11447,7 @@ fn scan_source_mode<'a>(
                                     )?;
                                     visit_candidate!(
                                         this,
-                                        BoundRow::Values { values, forms },
+                                        BoundRow::Values { values },
                                         Some(rowid)
                                     )
                                 })?
@@ -11707,14 +11587,7 @@ fn scan_source_mode<'a>(
                                     &mut values[..logical.n_columns],
                                     arena,
                                 )?;
-                                let forms = member_forms(
-                                    physical_schema,
-                                    mapping,
-                                    encoded,
-                                    logical.n_columns,
-                                    arena,
-                                )?;
-                                visit_candidate!(this, BoundRow::Values { values, forms }, rowid)
+                                visit_candidate!(this, BoundRow::Values { values }, rowid)
                             })
                         };
                         // A foreign member ships the restrictions it can to
@@ -11938,7 +11811,6 @@ fn scan_source_mode<'a>(
                                 this,
                                 BoundRow::Values {
                                     values,
-                                    forms: RowForms::Unknown,
                                 },
                                 Some(candidate.rowid)
                             )
@@ -12766,14 +12638,7 @@ fn scan_source_mode<'a>(
                                     &mut values[..logical.n_columns],
                                     arena,
                                 )?;
-                                let forms = member_forms(
-                                    physical_schema,
-                                    mapping,
-                                    encoded,
-                                    logical.n_columns,
-                                    arena,
-                                )?;
-                                emit_unmatched(BoundRow::Values { values, forms }, rowid, f)
+                                emit_unmatched(BoundRow::Values { values }, rowid, f)
                             })
                         },
                     )?;
@@ -12900,7 +12765,6 @@ fn scan_source_mode<'a>(
                                             &crate::storage::SpilledValues { values, encoded },
                                         ) => BoundRow::Values {
                                             values,
-                                            forms: RowForms::Encoded(encoded),
                                         },
                                     },
                                     Some(spilled.rowid),
@@ -12977,35 +12841,6 @@ fn scan_source_mode<'a>(
         }
     }
     Ok(())
-}
-
-/// The stored forms of a stored row's logical columns: its physical table
-/// encoding `encoded`, which records them, mapped through `mapping`. A
-/// foreign member's row (no encoding) holds values its server formed.
-fn member_forms<'a>(
-    schema: &[ColType],
-    mapping: crate::storage::RelationColumnMap<'_>,
-    encoded: Option<&[u8]>,
-    logical_columns: usize,
-    arena: &'a Arena,
-) -> Result<RowForms<'a>, SqlError> {
-    let Some(bytes) = encoded else {
-        return Ok(RowForms::Fresh);
-    };
-    let mut physical_forms = [crate::storage::StoredForm::Inline; MAX_COLUMNS];
-    let physical_forms = &mut physical_forms[..schema.len()];
-    rowenc::stored_forms(bytes, schema, physical_forms)?;
-    if physical_forms
-        .iter()
-        .all(|form| *form == crate::storage::StoredForm::Inline)
-    {
-        return Ok(RowForms::Fresh);
-    }
-    let forms = arena
-        .alloc_slice_with(logical_columns, |_| crate::storage::StoredForm::Inline)
-        .map_err(|_| arena_full())?;
-    mapping.project(physical_forms, forms);
-    Ok(RowForms::Listed(forms))
 }
 
 /// A member row's visitor: its identity, values and the table encoding that

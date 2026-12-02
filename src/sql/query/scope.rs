@@ -2751,14 +2751,14 @@ impl<'d> QueryScope<'d> {
             let mut compare = |_left: &[u8], _right: &[u8]| Ok(core::cmp::Ordering::Equal);
             let mut sorter = storage.external_sorter()?;
             sorter.reset();
-            select_rows(&mut |values, forms| {
+            select_rows(&mut |values| {
                 storage
                     .with_block_store(|blocks| {
                         sorter.push_projected_by(
                             storage,
                             blocks,
                             values.len(),
-                            |column| Ok((values[column], forms[column])),
+                            |column| Ok(values[column]),
                             &mut compare,
                         )
                     })
@@ -2775,8 +2775,8 @@ impl<'d> QueryScope<'d> {
             let mut store: *mut &[u8] = core::ptr::null_mut();
             let mut len = 0usize;
             let mut cap = 0usize;
-            select_rows(&mut |values, forms| {
-                let encoded = crate::sql::exec::encode_projected_formed(values, forms, arena)?;
+            select_rows(&mut |values| {
+                let encoded = crate::sql::exec::encode_projected_pub(values, arena)?;
                 if len == cap {
                     let new_cap = if cap == 0 { 8 } else { cap * 2 };
                     let fresh: &mut [&[u8]] = arena

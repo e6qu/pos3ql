@@ -17,7 +17,6 @@ use crate::sql::types::{ColType, Datum, RecordField};
 use crate::sql_err;
 use crate::stack_format;
 use crate::storage::Storage;
-use crate::storage::StoredForm;
 
 use super::{
     AggState, CatalogScopeCols, Chained, QueryScope, SUBQUERY_DEPTH, ScopeCols, ScopeSchema,
@@ -467,7 +466,7 @@ fn external_list_subquery<'a>(
         params,
         outer,
         sequences,
-        &mut |values, _| {
+        &mut |values| {
             if values.len() != projected_columns {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -507,7 +506,7 @@ fn external_list_subquery<'a>(
                         storage,
                         blocks,
                         1,
-                        |_| Ok((value, StoredForm::Inline)),
+                        |_| Ok(value),
                         &mut compare,
                     )
                 })
@@ -643,7 +642,7 @@ fn streaming_scalar_subquery<'a>(
         params,
         outer,
         sequences,
-        &mut |values, _| {
+        &mut |values| {
             if values.len() != 1 {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -669,7 +668,7 @@ fn streaming_scalar_subquery<'a>(
                         storage,
                         blocks,
                         1,
-                        |_| Ok((value, StoredForm::Inline)),
+                        |_| Ok(value),
                         &mut compare,
                     )
                 })
@@ -727,7 +726,7 @@ fn streaming_array_subquery<'a>(
         params,
         outer,
         sequences,
-        &mut |values, _| {
+        &mut |values| {
             if values.len() != 1 {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -741,7 +740,7 @@ fn streaming_array_subquery<'a>(
                         storage,
                         blocks,
                         1,
-                        |_| Ok((values[0], StoredForm::Inline)),
+                        |_| Ok(values[0]),
                         &mut compare,
                     )
                 })
@@ -2163,7 +2162,7 @@ fn subquery_exists<'a>(
             params,
             outer,
             sequences,
-            &mut |_, _| {
+            &mut |_| {
                 found = true;
                 Ok(())
             },
@@ -4250,7 +4249,7 @@ fn run_scalar_record_subquery<'a>(
         params,
         outer,
         sequences,
-        &mut |row, _| {
+        &mut |row| {
             if row.len() != row_arity {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -4336,7 +4335,7 @@ fn run_record_subquery<'a>(
         params,
         outer,
         sequences,
-        &mut |values, _| {
+        &mut |values| {
             if values.len() != row_arity {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -4518,7 +4517,7 @@ fn run_subquery<'a>(
             params,
             outer,
             sequences,
-            &mut |vals, _| {
+            &mut |vals| {
                 if vals.len() != 1 {
                     return Err(sql_err!(
                         sqlstate::SYNTAX_ERROR,
@@ -5123,7 +5122,7 @@ fn set_record_rows<'a>(
     }
     let record = |values: &mut dyn FnMut(usize) -> Result<Datum<'a>, SqlError>|
      -> Result<Datum<'a>, SqlError> {
-        let mut fields = [RecordField { form: crate::storage::StoredForm::Inline,
+        let mut fields = [RecordField {
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -5131,7 +5130,7 @@ fn set_record_rows<'a>(
         }; MAX_PROJ];
         for (column, field) in fields[..target.len()].iter_mut().enumerate() {
             let value = values(column)?;
-            *field = RecordField { form: crate::storage::StoredForm::Inline,
+            *field = RecordField {
                 name: names[column],
                 type_oid: target[column].oid(),
                 type_mod: -1,

@@ -444,7 +444,7 @@ enum ExecutionProgress<'a> {
 impl ExecutionProgress<'_> {
     fn return_value(&self) -> Option<Datum<'_>> {
         match self {
-            Self::Flow(TriggerFlow::Return(TriggerReturnValue::Value(value, _))) => Some(*value),
+            Self::Flow(TriggerFlow::Return(TriggerReturnValue::Value(value))) => Some(*value),
             _ => None,
         }
     }
@@ -461,8 +461,8 @@ impl ExecutionProgress<'_> {
                     TriggerReturnValue::Old => TriggerReturnValue::Old,
                     TriggerReturnValue::Null => TriggerReturnValue::Null,
                     TriggerReturnValue::Void => TriggerReturnValue::Void,
-                    TriggerReturnValue::Value(_, form) => {
-                        TriggerReturnValue::Value(Datum::Null, form)
+                    TriggerReturnValue::Value(_) => {
+                        TriggerReturnValue::Value(Datum::Null)
                     }
                 }),
             }),
@@ -648,7 +648,7 @@ impl SuspendedControlFrames {
                     return Err((saved, error));
                 }
             };
-            let ExecutionProgress::Flow(TriggerFlow::Return(TriggerReturnValue::Value(slot, _))) =
+            let ExecutionProgress::Flow(TriggerFlow::Return(TriggerReturnValue::Value(slot))) =
                 &mut frames.progress
             else {
                 unreachable!("saved return value belongs to its unfinished return")
@@ -1810,7 +1810,6 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                         };
                         if index + 1 < rows.len() {
                             let value = rows.value(index + 1, context.arena)?;
-                            let form = rows.form(index + 1);
                             let width = rows.width();
                             let TriggerStatement::For(program) =
                                 frames.source_statement(frames.last().source)
@@ -1825,7 +1824,6 @@ impl<'declarations, 'a> execution_frame::ExecutionFrame<'declarations, 'a> {
                                 scope_values,
                                 program,
                                 value,
-                                form,
                                 matches!(
                                     program.source,
                                     TriggerForSource::Query(_)

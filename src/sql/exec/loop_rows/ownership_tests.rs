@@ -36,7 +36,6 @@ fn loop_values_keep_names_types_arrays_and_null_rows_after_source_reset() {
                         raw,
                     },
                 ],
-                forms: ForRowForms::NotCarried,
                 empty: Datum::Record(fields),
                 width: 1,
             },
@@ -97,7 +96,6 @@ fn loop_value_capacity_errors_name_the_shared_pool_and_release_reservations() {
                 values: &[Datum::Text(
                     "a value which cannot fit inside the sixty-four byte pool",
                 )],
-                forms: ForRowForms::NotCarried,
                 empty: Datum::Null,
                 width: 1,
             },
@@ -127,7 +125,6 @@ fn loop_values_keep_the_forms_their_query_carried() {
             &pool,
             TriggerForRows {
                 values: &[Datum::Text(long), Datum::Text(long)],
-                forms: ForRowForms::Carried(&forms),
                 empty: Datum::Null,
                 width: 1,
             },

@@ -203,58 +203,21 @@ fn count(
     Ok(())
 }
 
-/// The heap tuple length of the row `values` of the table in `slot`, the
-/// datums in `carried` keeping their stored forms. The pages of a TOAST
-/// relation are outside the model, so a row TOAST compresses or moves out of
-/// line is not counted.
+/// The heap tuple length of the row `values` of the table in `slot`, formed
+/// without TOAST: pos3ql does not model the pages of a TOAST relation.
 fn row_length(
     storage: &Storage,
     txid: u32,
     slot: usize,
     values: &[Datum<'_>],
-    carried: &crate::sql::toast::CarriedForms,
-    arena: &Arena,
-) -> Result<usize, SqlError> {
+) -> usize {
     let mut schema = [ColType::Bool; MAX_COLUMNS];
     let n_columns = storage.table_def(slot, txid).schema(&mut schema);
     let n_columns = n_columns.min(values.len());
-    let mut forms = [crate::storage::StoredForm::Inline; MAX_COLUMNS];
-    crate::sql::toast::row_forms(
-        storage,
-        slot,
-        txid,
-        &values[..n_columns],
-        carried,
-        &mut forms[..n_columns],
-        arena,
-    )?;
-    inline_row_length(
-        &values[..n_columns],
-        &schema[..n_columns],
-        &forms[..n_columns],
-    )
+    tuple_length(&values[..n_columns], &schema[..n_columns])
 }
 
-/// The heap tuple length of the row `values` whose columns TOAST stores in
-/// `forms`.
-fn inline_row_length(
-    values: &[Datum<'_>],
-    schema: &[ColType],
-    forms: &[crate::storage::StoredForm],
-) -> Result<usize, SqlError> {
-    if forms
-        .iter()
-        .any(|form| *form != crate::storage::StoredForm::Inline)
-    {
-        return Err(crate::sql_err!(
-            crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-            "EXPLAIN (ANALYZE, BUFFERS) of writing a row TOAST compresses or moves out of line is not supported"
-        ));
-    }
-    Ok(tuple_length(values, schema))
-}
-
-/// [`row_length`] of the stored row `bytes`, which records its forms.
+/// [`row_length`] of the stored row `bytes`.
 fn encoded_row_length<'v>(
     storage: &Storage,
     txid: u32,
@@ -265,10 +228,8 @@ fn encoded_row_length<'v>(
     let mut schema = [ColType::Bool; MAX_COLUMNS];
     let n_columns = storage.table_def(slot, txid).schema(&mut schema);
     crate::storage::rowenc::decode(bytes, &schema[..n_columns], values)?;
-    let mut forms = [crate::storage::StoredForm::Inline; MAX_COLUMNS];
-    crate::storage::rowenc::stored_forms(bytes, &schema[..n_columns], &mut forms[..n_columns])?;
     let values = &values[..n_columns];
-    let length = inline_row_length(values, &schema[..n_columns], &forms[..n_columns])?;
+    let length = tuple_length(values, &schema[..n_columns]);
     Ok((length, values))
 }
 
@@ -278,13 +239,12 @@ pub(crate) fn row_inserted(
     txid: u32,
     slot: usize,
     values: &[Datum<'_>],
-    carried: &crate::sql::toast::CarriedForms,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     if !instrument::buffers_counted() {
         return Ok(());
     }
-    let length = row_length(storage, txid, slot, values, carried, arena)?;
+    let length = row_length(storage, txid, slot, values);
     count(storage, txid, slot, arena, |held, indexes| {
         Some(append(held, length).plus(indexes.insert(None)))
     })
@@ -300,13 +260,12 @@ pub(crate) fn row_updated(
     rowid: u64,
     old: &[Datum<'_>],
     new: &[Datum<'_>],
-    carried: &crate::sql::toast::CarriedForms,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     if !instrument::buffers_counted() {
         return Ok(());
     }
-    let length = row_length(storage, txid, slot, new, carried, arena)?;
+    let length = row_length(storage, txid, slot, new);
     updated_to_length(storage, txid, slot, rowid, old, new, length, arena)
 }
 

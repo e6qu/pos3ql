@@ -19,7 +19,6 @@ use crate::sql::eval::{
 use crate::sql::exec::MAX_PROJ;
 use crate::sql::types::Datum;
 use crate::storage::Storage;
-use crate::storage::StoredForm;
 use crate::{sql_err, stack_format};
 
 use super::group::row_passes_correlated_where;
@@ -2559,9 +2558,6 @@ pub(crate) fn project_window_rows<'a>(
     let proj_rows: &mut [&[Datum]] = arena
         .alloc_slice_with(count, |_| empty)
         .map_err(|_| arena_full())?;
-    let form_rows: &mut [&[StoredForm]] = arena
-        .alloc_slice_with(count, |_| &[][..])
-        .map_err(|_| arena_full())?;
     let sort_keys: &mut [&[Datum]] = arena
         .alloc_slice_with(count, |_| empty)
         .map_err(|_| arena_full())?;
@@ -2590,7 +2586,6 @@ pub(crate) fn project_window_rows<'a>(
             merge_action: hooks.merge_action,
         };
         let mut projected = [Datum::Null; MAX_PROJ];
-        let mut forms = [StoredForm::Inline; MAX_PROJ];
         let np = project_row(
             statement.items,
             scope,
@@ -2599,14 +2594,10 @@ pub(crate) fn project_window_rows<'a>(
             params,
             &win_hooks,
             &mut projected,
-            &mut forms,
             outer,
         )?;
         proj_rows[out] = &*arena
             .alloc_slice_copy(&projected[..np])
-            .map_err(|_| arena_full())?;
-        form_rows[out] = &*arena
-            .alloc_slice_copy(&forms[..np])
             .map_err(|_| arena_full())?;
         let keys: &mut [Datum] = arena
             .alloc_slice_with(n_order, |_| Datum::Null)
@@ -2638,7 +2629,6 @@ pub(crate) fn project_window_rows<'a>(
         .map_err(|_| arena_full())?;
     Ok(Some(WindowRows {
         rows: proj_rows,
-        forms: form_rows,
         sort_keys,
         collations,
         tuple_columns,
@@ -2659,8 +2649,6 @@ struct ModeledRows<'a> {
 
 pub(crate) struct WindowRows<'a> {
     pub(crate) rows: &'a [&'a [Datum<'a>]],
-    /// The stored form each value of `rows` keeps.
-    pub(crate) forms: &'a [&'a [StoredForm]],
     sort_keys: &'a [&'a [Datum<'a>]],
     collations: &'a [Collation],
     /// The columns of the tuple PostgreSQL's sort holds: the output columns
@@ -2712,15 +2700,11 @@ impl<'a> WindowRows<'a> {
         let rows = arena
             .alloc_slice_with(unique, |k| self.rows[index[k]])
             .map_err(|_| arena_full())?;
-        let forms = arena
-            .alloc_slice_with(unique, |k| self.forms[index[k]])
-            .map_err(|_| arena_full())?;
         let sort_keys = arena
             .alloc_slice_with(unique, |k| self.sort_keys[index[k]])
             .map_err(|_| arena_full())?;
         Ok(Self {
             rows,
-            forms,
             sort_keys,
             collations: self.collations,
             tuple_columns: self.tuple_columns,
@@ -3362,9 +3346,8 @@ pub(crate) fn external_window_into<'a>(
                             blocks,
                             n_keys + total + scope.n + 1,
                             |index| {
-                                // Window rows read back without their forms.
                                 if index < n_keys {
-                                    Ok((key_vals[index], StoredForm::Inline))
+                                    Ok(key_vals[index])
                                 } else if index < n_keys + total {
                                     let flat = index - n_keys;
                                     for (t, offset) in offs.iter().enumerate().take(scope.n) {
@@ -3376,14 +3359,14 @@ pub(crate) fn external_window_into<'a>(
                                             } else {
                                                 vals[flat - offset]
                                             };
-                                            return Ok((value, StoredForm::Inline));
+                                            return Ok(value);
                                         }
                                     }
                                     unreachable!("flat window column is in scope")
                                 } else if index < n_keys + total + scope.n {
-                                    Ok((oids[index - n_keys - total], StoredForm::Inline))
+                                    Ok(oids[index - n_keys - total])
                                 } else {
-                                    Ok((Datum::Int8(row_position), StoredForm::Inline))
+                                    Ok(Datum::Int8(row_position))
                                 }
                             },
                             &mut spec_compare,
@@ -3443,8 +3426,7 @@ pub(crate) fn external_window_into<'a>(
                                         2 => out[r],
                                         _ => Datum::Int8(rank_of[r]),
                                     };
-                                    // `passed_form` decides the form of a window value.
-                                    Ok((value, StoredForm::Inline))
+                                    Ok(value)
                                 },
                                 &mut win_compare,
                             )
@@ -3709,7 +3691,6 @@ pub(crate) fn external_window_into<'a>(
                 merge_action: hooks.merge_action,
             };
             let mut projected = [Datum::Null; MAX_PROJ];
-            let mut forms = [StoredForm::Inline; MAX_PROJ];
             let np = project_row(
                 statement.items,
                 scope,
@@ -3718,7 +3699,6 @@ pub(crate) fn external_window_into<'a>(
                 params,
                 &win_hooks,
                 &mut projected,
-                &mut forms,
                 outer,
             )?;
             debug_assert_eq!(np, width);
@@ -3744,16 +3724,11 @@ pub(crate) fn external_window_into<'a>(
                         width + n_order + chain.len(),
                         |index| {
                             Ok(if index < width {
-                                (projected[index], forms[index])
+                                projected[index]
                             } else if index < width + n_order {
-                                (keys[index - width], StoredForm::Inline)
+                                keys[index - width]
                             } else {
-                                (
-                                    Datum::Int8(
-                                        ranks[chain[chain.len() - 1 - (index - width - n_order)]],
-                                    ),
-                                    StoredForm::Inline,
-                                )
+                                Datum::Int8(ranks[chain[chain.len() - 1 - (index - width - n_order)]])
                             })
                         },
                         &mut out_compare,
@@ -3825,13 +3800,11 @@ pub(crate) fn external_window_into<'a>(
                 below_limit.row();
                 stages.limit.row();
                 let mut output = [Datum::Null; MAX_PROJ];
-                let mut forms = [StoredForm::Inline; MAX_PROJ];
                 for column in 0..width {
                     output[column] =
                         crate::sql::exec::decode_projected_col_record(row, column, arena)?;
-                    forms[column] = crate::sql::exec::projected_stored_form(row, column);
                 }
-                if !emit(&output[..width], &forms[..width])? {
+                if !emit(&output[..width])? {
                     false
                 } else {
                     emitted += 1;
@@ -3916,8 +3889,8 @@ pub(crate) fn window_select<'a>(
                 None,
                 limit,
                 offset,
-                &mut |values, forms| match super::emit_data_row(
-                    storage, txid, arena, responder, values, forms,
+                &mut |values| match super::emit_data_row(
+                    storage, txid, arena, responder, values,
                 ) {
                     Ok(Ok(())) => Ok(true),
                     Ok(Err(error)) => Err(error),
@@ -3953,7 +3926,6 @@ pub(crate) fn window_select<'a>(
         rows
     };
     let proj_rows = rows.rows;
-    let form_rows = rows.forms;
     let order = match rows.ordered(
         storage,
         txid,
@@ -3987,7 +3959,7 @@ pub(crate) fn window_select<'a>(
             continue;
         }
         stages.limit.row();
-        match super::emit_data_row(storage, txid, arena, responder, proj_rows[i], form_rows[i]) {
+        match super::emit_data_row(storage, txid, arena, responder, proj_rows[i]) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return sql_fail(error),
             Err(wire) => return Err(wire),

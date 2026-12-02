@@ -170,7 +170,7 @@ impl<'a> MaterialStore<'a> {
                 continue;
             }
             let mark = cx.arena.mark();
-            let pushed = crate::sql::exec::encode_projected_formed(row.values, row.forms, cx.arena)
+            let pushed = crate::sql::exec::encode_projected_pub(row.values, cx.arena)
                 .and_then(|encoded| self.push_bytes(encoded));
             // SAFETY: the encoding was copied into the store.
             unsafe { cx.arena.rewind_to(mark) };
@@ -244,21 +244,8 @@ impl<'a> MaterialStore<'a> {
             for (column, value) in values.iter_mut().enumerate() {
                 *value = crate::sql::exec::decode_projected_col_record(bytes, column, cx.arena)?;
             }
-            // The stored forms the row's values carried, kept with them.
-            let width = cx.scope.stored_width(table);
-            let forms = cx
-                .arena
-                .alloc_slice_with(width, |_| StoredForm::Inline)
-                .map_err(|_| arena_full())?;
-            crate::sql::exec::projected_stored_forms(bytes, forms);
-            let forms: &[StoredForm] = if forms.iter().all(|&form| form == StoredForm::Inline) {
-                &[]
-            } else {
-                forms
-            };
             bound[table] = Some(BaseRow {
                 values,
-                forms,
                 rowid: rel.rowid,
             });
         }
@@ -316,7 +303,7 @@ impl<'a> MaterialStore<'a> {
     ) -> Result<u32, SqlError> {
         let first = self.next_entry()?;
         let mark = cx.arena.mark();
-        let pushed = crate::sql::exec::encode_projected_formed(values, &[], cx.arena)
+        let pushed = crate::sql::exec::encode_projected_pub(values, cx.arena)
             .and_then(|encoded| self.push_bytes(encoded));
         if self.releases() {
             // SAFETY: the encoding was copied into the store's lease.
@@ -944,9 +931,6 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
                             param: scan.param,
                             outer: arena
                                 .alloc_slice_with(layout.width, |_| Datum::Null)
-                                .map_err(|_| arena_full())?,
-                            outer_forms: arena
-                                .alloc_slice_with(layout.width, |_| StoredForm::Inline)
                                 .map_err(|_| arena_full())?,
                         },
                         mark: None,
@@ -1732,13 +1716,12 @@ impl<'a> Step<'_, '_, 'a> {
             unreachable!("a LATERAL scan's record");
         };
         if !*filled {
-            let (values, offsets, forms) = cx.outer_values(self.bound, lateral.relids)?;
+            let (values, offsets) = cx.outer_values(self.bound, lateral.relids)?;
             let outer_row = JoinRow {
                 scope: cx.scope,
                 values: JoinRowValues::Flat {
                     values,
                     offsets,
-                    forms: Some(forms),
                 },
                 rowids: &[],
                 visible: cx.scope.n,
@@ -1752,9 +1735,9 @@ impl<'a> Step<'_, '_, 'a> {
                 cx.params,
                 Some(&outer_row),
                 cx.hooks.sequences,
-                &mut |values, forms| {
+                &mut |values| {
                     let mark = cx.arena.mark();
-                    let pushed = crate::sql::exec::encode_projected_formed(values, forms, cx.arena)
+                    let pushed = crate::sql::exec::encode_projected_pub(values, cx.arena)
                         .and_then(|encoded| store.push_bytes(encoded));
                     if store.releases() {
                         // SAFETY: the encoding was copied into the store.
@@ -1789,15 +1772,8 @@ impl<'a> Step<'_, '_, 'a> {
         for (column, value) in values.iter_mut().take(columns).enumerate() {
             *value = crate::sql::exec::decode_projected_col_record(encoded, column, cx.arena)?;
         }
-        let forms = cx
-            .arena
-            .alloc_slice_with(columns, |column| {
-                crate::sql::exec::projected_stored_form(encoded, column)
-            })
-            .map_err(|_| arena_full())?;
         self.bound[rel] = Some(BaseRow {
             values,
-            forms,
             rowid: None,
         });
         Ok(true)
@@ -1820,18 +1796,16 @@ impl<'a> Step<'_, '_, 'a> {
             node,
             param,
             outer: outer_values,
-            outer_forms,
         } = record;
         // The bound rows of the relations the scan's join clauses read.
         let outer_row;
         let outer: Option<&dyn ColumnLookup<'a>> = if *param != Relids::EMPTY {
-            cx.fill_parameter_row(self.bound, *param, outer_values, outer_forms);
+            cx.fill_parameter_row(self.bound, *param, outer_values);
             outer_row = JoinRow {
                 scope: cx.scope,
                 values: JoinRowValues::Flat {
                     values: outer_values,
                     offsets: cx.offsets,
-                    forms: Some(outer_forms),
                 },
                 rowids: &[],
                 visible: cx.scope.n,
@@ -1878,7 +1852,6 @@ impl<'a> Step<'_, '_, 'a> {
             }
             Ok(BaseRow {
                 values,
-                forms: node.stored_forms(cx.arena)?,
                 rowid: node.rowid(),
             })
         })();

@@ -14,7 +14,6 @@ use crate::sql::exec::{self, MAX_PROJ};
 use crate::sql::external::ExternalRun;
 use crate::sql::types::{ColDesc, ColType, CollationDerivation, Datum};
 use crate::storage::Storage;
-use crate::storage::StoredForm;
 use crate::{sql_err, stack_format};
 
 use super::{
@@ -196,15 +195,12 @@ pub fn set_query<'a>(
                 Err(error) => return sql_fail(error),
             };
         }
-        let mut forms = [StoredForm::Inline; MAX_PROJ];
-        exec::projected_stored_forms(row, &mut forms[..n_cols]);
         match super::emit_data_row(
             storage,
             txid,
             arena,
             responder,
             &out[..n_cols],
-            &forms[..n_cols],
         ) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return sql_fail(error),
@@ -332,25 +328,21 @@ pub(crate) fn set_query_into_rows<'a>(
     }
     for row in &rows[start..end] {
         let mut values = [Datum::Null; MAX_PROJ];
-        let mut forms = [StoredForm::Inline; MAX_PROJ];
-        decode_set_row(row, column_count, arena, &mut values, &mut forms)?;
-        emit(&values[..column_count], &forms[..column_count])?;
+        decode_set_row(row, column_count, arena, &mut values)?;
+        emit(&values[..column_count])?;
     }
     Ok(())
 }
 
-/// Decodes the first `width` columns of the set operation row `row` and the
-/// stored form each keeps.
+/// Decodes the first `width` columns of the set operation row `row`.
 fn decode_set_row<'a>(
     row: &'a [u8],
     width: usize,
     arena: &'a Arena,
     values: &mut [Datum<'a>; MAX_PROJ],
-    forms: &mut [StoredForm; MAX_PROJ],
 ) -> Result<(), SqlError> {
     for column in 0..width {
         values[column] = exec::decode_projected_col_record(row, column, arena)?;
-        forms[column] = exec::projected_stored_form(row, column);
     }
     Ok(())
 }
@@ -561,7 +553,7 @@ fn external_set_leaf<'a>(
         context.params,
         context.outer,
         context.sequences,
-        &mut |values, forms| {
+        &mut |values| {
             if values.len() != target.len() {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -572,7 +564,6 @@ fn external_set_leaf<'a>(
             for column in 0..target.len() {
                 coerced[column] = coerce_set_value(values[column], target[column], context.arena)?;
             }
-            let kept = crate::sql::toast::converted_forms(values, &coerced[..target.len()], forms);
             context
                 .storage
                 .with_block_store(|blocks| {
@@ -580,7 +571,7 @@ fn external_set_leaf<'a>(
                         context.storage,
                         blocks,
                         target.len(),
-                        |column| Ok((coerced[column], kept[column])),
+                        |column| Ok(coerced[column]),
                         &mut compare,
                     )
                 })
@@ -986,9 +977,8 @@ pub(crate) fn external_set_body_into<'a>(
         if logical >= offset {
             stages.limit.row();
             let mut values = [Datum::Null; MAX_PROJ];
-            let mut forms = [StoredForm::Inline; MAX_PROJ];
-            decode_set_row(context.row, column_count, arena, &mut values, &mut forms)?;
-            emit(&values[..column_count], &forms[..column_count])?;
+            decode_set_row(context.row, column_count, arena, &mut values)?;
+            emit(&values[..column_count])?;
         }
         if with_ties && limit > 0 && logical + 1 == window {
             context.boundary[..context.row.len()].copy_from_slice(context.row);
@@ -1159,15 +1149,12 @@ fn external_set_query<'a>(
                             Err(error) => return sql_fail(error),
                         };
                     }
-                    let mut forms = [StoredForm::Inline; MAX_PROJ];
-                    exec::projected_stored_forms(context.row, &mut forms[..target.len()]);
                     match super::emit_data_row(
                         storage,
                         txid,
                         arena,
                         responder,
                         &values[..target.len()],
-                        &forms[..target.len()],
                     ) {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => return sql_fail(error),
@@ -2309,7 +2296,7 @@ fn stream_set_tree<'a>(
                 params,
                 outer,
                 sequences,
-                &mut |vals, forms| {
+                &mut |vals| {
                     if vals.len() != n {
                         return Err(sql_err!(
                             sqlstate::SYNTAX_ERROR,
@@ -2320,12 +2307,7 @@ fn stream_set_tree<'a>(
                     for c in 0..n {
                         coerced[c] = coerce_set_value(vals[c], target[c], arena)?;
                     }
-                    let kept = crate::sql::toast::converted_forms(vals, &coerced[..n], forms);
-                    emit(exec::encode_projected_persistent_pub(
-                        &coerced[..n],
-                        &kept[..n],
-                        arena,
-                    )?)
+                    emit(exec::encode_projected_persistent_pub(&coerced[..n], arena)?)
                 },
             )
         }
@@ -2441,7 +2423,7 @@ fn eval_set_leaf<'a>(
         params,
         outer,
         sequences,
-        &mut |vals, forms| {
+        &mut |vals| {
             if vals.len() != n {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -2452,8 +2434,7 @@ fn eval_set_leaf<'a>(
             for c in 0..n {
                 coerced[c] = coerce_set_value(vals[c], target[c], arena)?;
             }
-            let kept = crate::sql::toast::converted_forms(vals, &coerced[..n], forms);
-            let encoded = exec::encode_projected_persistent_pub(&coerced[..n], &kept[..n], arena)?;
+            let encoded = exec::encode_projected_persistent_pub(&coerced[..n], arena)?;
             rows.push(encoded).map_err(|_| arena_full())?;
             Ok(())
         },

@@ -67,7 +67,7 @@ fn bounded_consumer_stops_before_another_row_effect_and_keeps_unowned_errors() {
                 |emit| {
                     for value in 0..4 {
                         evaluated += 1;
-                        emit(&[Datum::Int4(value)], &[StoredForm::Inline])?;
+                        emit(&[Datum::Int4(value)])?;
                     }
                     Ok(())
                 },

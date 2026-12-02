@@ -16,7 +16,6 @@ use crate::sql::eval::{ColumnLookup, EvalHooks, SqlError, SubqueryValues, eval_f
 use crate::sql::exec::{MAX_PROJ, ProjectedValue};
 use crate::sql::types::{ColType, Datum};
 use crate::storage::Storage;
-use crate::storage::StoredForm;
 use crate::{sql_err, stack_format};
 
 use super::{
@@ -245,7 +244,6 @@ impl<'a> ColumnLookup<'a> for EncodedRawRow<'_, '_, 'a> {
 /// a row reads only the prefix it wrote.
 pub(super) struct ProjectionBuffers<'a> {
     projected: [Datum<'a>; MAX_PROJ],
-    forms: [StoredForm; MAX_PROJ],
     keys: [Datum<'a>; MAX_PROJ],
 }
 
@@ -253,7 +251,6 @@ impl ProjectionBuffers<'_> {
     pub(super) fn new() -> Self {
         Self {
             projected: [Datum::Null; MAX_PROJ],
-            forms: [StoredForm::Inline; MAX_PROJ],
             keys: [Datum::Null; MAX_PROJ],
         }
     }
@@ -282,7 +279,6 @@ fn for_each_materialized_projection<'a>(
     consume: &mut impl FnMut(
         &JoinRow<'_, 'a, '_>,
         &[Datum<'a>],
-        &[StoredForm],
         &[Datum<'a>],
     ) -> Result<(), SqlError>,
 ) -> Result<(), SqlError> {
@@ -329,7 +325,6 @@ fn for_each_materialized_projection<'a>(
         };
         let ProjectionBuffers {
             projected,
-            forms,
             keys,
         } = &mut *buffers;
         let width = project_row_skipping(
@@ -341,7 +336,6 @@ fn for_each_materialized_projection<'a>(
             params,
             use_hooks,
             projected,
-            forms,
             outer,
         )?;
         let chained_row = Chained { inner: row, outer };
@@ -353,20 +347,18 @@ fn for_each_materialized_projection<'a>(
             )?;
             keys[key] = value;
         }
-        consume(row, &projected[..width], &forms[..width], &keys[..n_keys])?;
+        consume(row, &projected[..width], &keys[..n_keys])?;
     }
     Ok(())
 }
 
 #[expect(clippy::too_many_arguments, reason = "materialized row layout")]
-/// Column `index` of a materialized row and the stored form it keeps: the
-/// outputs `projected` (in `forms`), the sort keys, the source columns as
+/// Column `index` of a materialized row: the outputs `projected`, the sort keys, the source columns as
 /// read, then each source's presence and identity.
 fn materialized_value_at<'a>(
     scope: &QueryScope<'a>,
     row: &JoinRow<'_, 'a, '_>,
     projected: &[Datum<'a>],
-    forms: &[StoredForm],
     keys: &[Datum<'a>],
     width: usize,
     n_keys: usize,
@@ -374,10 +366,10 @@ fn materialized_value_at<'a>(
     raw_columns: Option<&super::scan::PaxReadDemand>,
     source_columns: usize,
     index: usize,
-) -> Result<(Datum<'a>, StoredForm), SqlError> {
-    let fresh = |value| Ok((value, StoredForm::Inline));
+) -> Result<Datum<'a>, SqlError> {
+    let fresh = |value| Ok(value);
     if index < width {
-        return Ok((projected[index], forms[index]));
+        return Ok(projected[index]);
     }
     if index < width + n_keys {
         return fresh(keys[index - width]);
@@ -412,10 +404,7 @@ fn materialized_value_at<'a>(
             if values.is_empty() {
                 return fresh(Datum::Null);
             }
-            let form = row
-                .column_form(table, raw_index)?
-                .unwrap_or(StoredForm::Inline);
-            return Ok((values[raw_index], form));
+            return Ok(values[raw_index]);
         }
         raw_index -= column_count;
     }
@@ -483,12 +472,11 @@ fn encode_materialized_row<'a>(
     scope: &QueryScope<'a>,
     row: &JoinRow<'_, 'a, '_>,
     projected: &[Datum<'a>],
-    forms: &[StoredForm],
     keys: &[Datum<'a>],
     layout: &MaterializedLayout<'_>,
     arena: &'a Arena,
 ) -> Result<&'a [u8], SqlError> {
-    encode_materialized_row_in(scope, row, projected, forms, keys, layout, true, arena)
+    encode_materialized_row_in(scope, row, projected, keys, layout, true, arena)
 }
 
 /// [`encode_materialized_row`] into the persistent tail, or the arena's
@@ -498,7 +486,6 @@ fn encode_materialized_row_in<'a>(
     scope: &QueryScope<'a>,
     row: &JoinRow<'_, 'a, '_>,
     projected: &[Datum<'a>],
-    forms: &[StoredForm],
     keys: &[Datum<'a>],
     layout: &MaterializedLayout<'_>,
     persistent: bool,
@@ -509,7 +496,6 @@ fn encode_materialized_row_in<'a>(
             scope,
             row,
             projected,
-            forms,
             keys,
             layout.width,
             layout.n_keys,
@@ -944,14 +930,8 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
                         arena,
                     )?;
                 }
-                let forms = arena
-                    .alloc_slice_with(n_columns, |column| {
-                        crate::sql::exec::projected_stored_form(row, column_at + column)
-                    })
-                    .map_err(|_| arena_full())?;
                 read[table] = Some(BoundRow::Values {
                     values,
-                    forms: super::scan::RowForms::Listed(forms),
                 });
             }
             column_at += n_columns;
@@ -1001,7 +981,6 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
                                 super::joined_from::LateralRowRecheck::Rerun(values) => {
                                     bound[table] = Some(BoundRow::Values {
                                         values,
-                                        forms: super::scan::RowForms::Unknown,
                                     });
                                 }
                                 super::joined_from::LateralRowRecheck::Lost => {
@@ -1044,7 +1023,6 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
                         )?;
                         bound[table] = first.map(|values| BoundRow::Values {
                             values,
-                            forms: super::scan::RowForms::Unknown,
                         });
                         // An inner or cross join to a source that yields no
                         // row drops the locked row; a left join null-extends.
@@ -1221,10 +1199,10 @@ impl<'r, 'a> LockedRowRecheck<'r, 'a> {
             },
             self.plan.has_srf,
             self.outer,
-            &mut |row, projected, forms, keys| {
+            &mut |row, projected, keys| {
                 if rebuilt.is_none() {
                     rebuilt = Some(encode_materialized_row(
-                        scope, row, projected, forms, keys, &layout, arena,
+                        scope, row, projected, keys, &layout, arena,
                     )?);
                 }
                 Ok(())
@@ -1551,9 +1529,8 @@ pub(crate) fn finalize_projected_row<'a>(
     hooks: &EvalHooks<'_, 'a>,
     outer: Option<&dyn ColumnLookup<'a>>,
     out: &mut [Datum<'a>; MAX_PROJ],
-    forms: &mut [StoredForm; MAX_PROJ],
 ) -> Result<(), SqlError> {
-    decode_formed_output(bytes, width, arena, out, forms)?;
+    decode_formed_output(bytes, width, arena, out)?;
     let Some(d) = deferred else { return Ok(()) };
     let raw_row = EncodedRawRow {
         scope,
@@ -1580,12 +1557,6 @@ pub(crate) fn finalize_projected_row<'a>(
             SelectItem::Expr { expression, .. } => {
                 if d.postponed[i] {
                     out[slot] = eval_full(expression, arena, params, &row, hooks)?;
-                    forms[slot] = crate::sql::toast::passed_form(
-                        expression,
-                        &row,
-                        hooks.catalog,
-                        &out[slot],
-                    )?;
                 }
                 slot += 1;
             }
@@ -1598,23 +1569,20 @@ pub(crate) fn finalize_projected_row<'a>(
 /// column at which physical source row identities begin.
 type MaterializedSelect<'a> = (&'a [&'a [u8]], usize, Option<PostponedProjection>, usize);
 
-/// Decodes the first `width` columns of the materialized output row `encoded`
-/// and the stored form each keeps.
+/// Decodes the first `width` columns of the materialized output row `encoded`.
 fn decode_formed_output<'a>(
     encoded: &'a [u8],
     width: usize,
     arena: &'a Arena,
     output: &mut [Datum<'a>; MAX_PROJ],
-    forms: &mut [StoredForm; MAX_PROJ],
 ) -> Result<(), SqlError> {
     for column in 0..width {
         output[column] = crate::sql::exec::decode_projected_col_record(encoded, column, arena)?;
-        forms[column] = crate::sql::exec::projected_stored_form(encoded, column);
     }
     Ok(())
 }
 
-type ExternalRowEmitter<'a> = dyn for<'row> FnMut(&[Datum<'row>], &[StoredForm], &[Option<u64>]) -> Result<bool, SqlError>
+type ExternalRowEmitter<'a> = dyn for<'row> FnMut(&[Datum<'row>], &[Option<u64>]) -> Result<bool, SqlError>
     + 'a;
 
 pub(super) struct MaterializationPlan<'a> {
@@ -2464,7 +2432,7 @@ pub(crate) fn materialized_rows<'a>(
             },
             has_srf,
             outer,
-            &mut |row, projected, forms, keys| {
+            &mut |row, projected, keys| {
                 // The streamed sort compares each row as it arrives, so its
                 // keys must be comparable under their collations first.
                 if streams {
@@ -2495,7 +2463,6 @@ pub(crate) fn materialized_rows<'a>(
                     scope,
                     row,
                     projected,
-                    forms,
                     keys,
                     &MaterializedLayout {
                         width,
@@ -3419,12 +3386,12 @@ pub(crate) fn external_materialized_into<'a>(
                     None,
                     false,
                     outer,
-                    &mut |_row, projected, forms, _keys| {
+                    &mut |_row, projected, _keys| {
                         if logical_index >= offset {
                             // The rows an index returns in order need no
                             // sort: the `Limit` reads them from the scan.
                             stages.limit.row();
-                            keep_emitting = emit(projected, forms, source_rowids)?;
+                            keep_emitting = emit(projected, source_rowids)?;
                             emitted += 1;
                         }
                         logical_index += 1;
@@ -3573,14 +3540,13 @@ pub(crate) fn external_materialized_into<'a>(
             },
             plan.has_srf,
             outer,
-            &mut |row, projected, forms, keys| {
+            &mut |row, projected, keys| {
                 if let Some((recheck, rowids, _)) = lock_pass.as_mut() {
                     // Copied into the external run before the rewind below.
                     let encoded = encode_materialized_row_in(
                         scope,
                         row,
                         projected,
-                        forms,
                         keys,
                         &MaterializedLayout {
                             width: plan.width,
@@ -3608,9 +3574,8 @@ pub(crate) fn external_materialized_into<'a>(
                         .expect("spill-attached block store");
                 }
                 if let Some(hashed) = hashed.as_mut() {
-                    let encoded = crate::sql::exec::encode_projected_formed(
+                    let encoded = crate::sql::exec::encode_projected_pub(
                         &projected[..plan.width],
-                        &forms[..plan.width],
                         arena,
                     )?;
                     return hashed.offer(encoded);
@@ -3619,7 +3584,6 @@ pub(crate) fn external_materialized_into<'a>(
                     // Kept past the rewind below, in the arena's tail.
                     let encoded = crate::sql::exec::encode_projected_persistent_pub(
                         &projected[..plan.width],
-                        &forms[..plan.width],
                         arena,
                     )?;
                     distinct_rows.push(encoded).map_err(|_| arena_full())?;
@@ -3635,7 +3599,6 @@ pub(crate) fn external_materialized_into<'a>(
                                     scope,
                                     row,
                                     projected,
-                                    forms,
                                     keys,
                                     plan.width,
                                     plan.n_keys,
@@ -3702,10 +3665,9 @@ pub(crate) fn external_materialized_into<'a>(
             let keep = if logical_index >= offset {
                 stages.limit.row();
                 let mut output = [Datum::Null; MAX_PROJ];
-                let mut forms = [StoredForm::Inline; MAX_PROJ];
-                decode_formed_output(encoded, plan.width, arena, &mut output, &mut forms)?;
+                decode_formed_output(encoded, plan.width, arena, &mut output)?;
                 emitted += 1;
-                emit(&output[..plan.width], &forms[..plan.width], source_rowids)?
+                emit(&output[..plan.width], source_rowids)?
             } else {
                 true
             };
@@ -3872,7 +3834,6 @@ pub(crate) fn external_materialized_into<'a>(
                                 let encoded =
                                     arena.alloc_slice_copy(row).map_err(|_| arena_full())?;
                                 let mut output = [Datum::Null; MAX_PROJ];
-                                let mut forms = [StoredForm::Inline; MAX_PROJ];
                                 finalize_projected_row(
                                     encoded,
                                     plan.width,
@@ -3886,12 +3847,10 @@ pub(crate) fn external_materialized_into<'a>(
                                     hooks,
                                     outer,
                                     &mut output,
-                                    &mut forms,
                                 )?;
                                 if logical_index >= offset && !lookahead {
-                                    crate::sql::exec::encode_projected_formed_into(
+                                    crate::sql::exec::encode_projected_into(
                                         &output[..plan.width],
-                                        &forms[..plan.width],
                                         staged,
                                     )
                                 } else {
@@ -3901,18 +3860,15 @@ pub(crate) fn external_materialized_into<'a>(
                         } else {
                             (|| {
                                 let mut output = [Datum::Null; MAX_PROJ];
-                                let mut forms = [StoredForm::Inline; MAX_PROJ];
                                 decode_formed_output(
                                     row,
                                     plan.width,
                                     arena,
                                     &mut output,
-                                    &mut forms,
                                 )?;
                                 if logical_index >= offset && !lookahead {
-                                    crate::sql::exec::encode_projected_formed_into(
+                                    crate::sql::exec::encode_projected_into(
                                         &output[..plan.width],
-                                        &forms[..plan.width],
                                         staged,
                                     )
                                 } else {
@@ -3958,9 +3914,8 @@ pub(crate) fn external_materialized_into<'a>(
             // allocations persist for the emitter exactly as any arena
             // allocation it makes itself.
             let mut output = [Datum::Null; MAX_PROJ];
-            let mut forms = [StoredForm::Inline; MAX_PROJ];
-            decode_formed_output(encoded, plan.width, arena, &mut output, &mut forms)?;
-            if !emit(&output[..plan.width], &forms[..plan.width], source_rowids)? {
+            decode_formed_output(encoded, plan.width, arena, &mut output)?;
+            if !emit(&output[..plan.width], source_rowids)? {
                 return Ok(emitted);
             }
             emitted += 1;
@@ -4042,8 +3997,8 @@ fn external_materialized_select<'a>(
         None,
         limit,
         offset,
-        &mut |values, forms, _rowids| match super::emit_data_row(
-            storage, txid, arena, responder, values, forms,
+        &mut |values, _rowids| match super::emit_data_row(
+            storage, txid, arena, responder, values,
         ) {
             Ok(Ok(())) => Ok(true),
             Ok(Err(error)) => Err(error),
@@ -4215,8 +4170,8 @@ pub(crate) fn materialized_select<'a>(
         limit,
         offset,
         &stages,
-        &mut |values, forms| match super::emit_data_row(
-            storage, txid, arena, responder, values, forms,
+        &mut |values| match super::emit_data_row(
+            storage, txid, arena, responder, values,
         ) {
             Ok(Ok(())) => Ok(true),
             Ok(Err(error)) => Err(error),
@@ -4363,10 +4318,9 @@ pub(crate) fn materialized_rows_into<'a>(
             };
             let lookahead = emitted >= limit && !tied(boundary, row)?;
             let mut out = [Datum::Null; MAX_PROJ];
-            let mut forms = [StoredForm::Inline; MAX_PROJ];
             finalize_projected_row(
                 row, width, deferred, statement, scope, storage, txid, arena, params, hooks, outer,
-                &mut out, &mut forms,
+                &mut out,
             )?;
             if lookahead {
                 break;
@@ -4375,7 +4329,7 @@ pub(crate) fn materialized_rows_into<'a>(
                 accepted += 1;
                 continue;
             }
-            let keep_emitting = emit(&out[..width], &forms[..width])?;
+            let keep_emitting = emit(&out[..width])?;
             accepted += 1;
             emitted += 1;
             if !keep_emitting {
@@ -4413,15 +4367,14 @@ pub(crate) fn materialized_rows_into<'a>(
     let below_limit = stages.below_limit();
     for (index, row) in rows.iter().take(projection_window).enumerate() {
         let mut out = [Datum::Null; MAX_PROJ];
-        let mut forms = [StoredForm::Inline; MAX_PROJ];
         finalize_projected_row(
             row, width, deferred, statement, scope, storage, txid, arena, params, hooks, outer,
-            &mut out, &mut forms,
+            &mut out,
         )?;
         below_limit.row();
         if (index as u64) >= offset && index < window {
             stages.limit.row();
-            let keep_emitting = emit(&out[..width], &forms[..width])?;
+            let keep_emitting = emit(&out[..width])?;
             emitted += 1;
             if !keep_emitting {
                 break;

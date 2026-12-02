@@ -276,8 +276,6 @@ enum InputState<'a> {
     Pending,
     Value {
         value: InputValue<'a>,
-        /// How a routine input holds its value.
-        form: crate::sql::toast::DatumForm,
         next_input: usize,
         next_invocation: usize,
         next_call: usize,
@@ -576,13 +574,12 @@ impl<'statement: 'query, 'query> InputAttempt<'statement, 'query> {
         &self,
         site: InputSite<'_>,
         output: &'value Arena,
-        evaluate: impl FnOnce() -> Result<(Datum<'value>, crate::sql::toast::DatumForm), SqlError>,
-    ) -> Result<(Datum<'value>, crate::sql::toast::DatumForm), SqlError> {
+        evaluate: impl FnOnce() -> Result<Datum<'value>, SqlError>,
+    ) -> Result<Datum<'value>, SqlError> {
         let (ordinal, mut frame) = self.frame(site)?;
         match frame.state {
             InputState::Value {
                 value,
-                form,
                 next_input,
                 next_invocation,
                 next_call,
@@ -610,14 +607,14 @@ impl<'statement: 'query, 'query> InputAttempt<'statement, 'query> {
                         super::super::exec::detach_routine_datum(*value, output)?
                     }
                 };
-                return Ok((value, form));
+                return Ok(value);
             }
             InputState::Pending => {}
             InputState::Definition(_) | InputState::CastDefinition(_) => return Err(changed()),
         }
         // A nested expression may append frames; never hold a borrow across it.
         let before = super::super::sequence::begin_replay_cursor()?;
-        let (result, form) = evaluate()?;
+        let result = evaluate()?;
         let replay = super::super::sequence::finish_replay_cursor(before, self.arena)?;
         // Ordinary arguments without a replay context need no cursor payload.
         // Keep large live cursors outside the geometrically grown frame list.
@@ -628,14 +625,13 @@ impl<'statement: 'query, 'query> InputAttempt<'statement, 'query> {
         };
         frame.state = InputState::Value {
             value: InputValue::Evaluated(self.arena.alloc(result).map_err(|_| full())?),
-            form,
             next_input: self.next.get(),
             next_invocation: self.invocation.get(),
             next_call: self.registry.next.get(),
             replay,
         };
         self.update_frame(ordinal, frame)?;
-        Ok((result, form))
+        Ok(result)
     }
 
     fn definition(
@@ -1082,20 +1078,6 @@ pub(crate) fn value<'a>(
     arena: &'a Arena,
     evaluate: impl FnOnce() -> Result<Datum<'a>, SqlError>,
 ) -> Result<Datum<'a>, SqlError> {
-    // An expression's saved value is read back as a value, whose form
-    // nothing reads.
-    held_value(site, arena, || {
-        evaluate().map(|value| (value, crate::sql::toast::DatumForm::Unknown))
-    })
-    .map(|(value, _)| value)
-}
-
-/// [`value`] of a routine input, which keeps how it holds its value.
-pub(crate) fn held_value<'a>(
-    site: InputSite<'a>,
-    arena: &'a Arena,
-    evaluate: impl FnOnce() -> Result<(Datum<'a>, crate::sql::toast::DatumForm), SqlError>,
-) -> Result<(Datum<'a>, crate::sql::toast::DatumForm), SqlError> {
     let Some(active) = ACTIVE_INPUT.with(Cell::get) else {
         return evaluate();
     };

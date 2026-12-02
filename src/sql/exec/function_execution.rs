@@ -6,8 +6,7 @@ use crate::mem::lease_pool::SharedSlice;
 
 #[derive(Clone, Copy)]
 pub(crate) enum FunctionOutput<'a> {
-    /// A value and how the function holds the datum it returns.
-    Scalar(Datum<'a>, DatumForm),
+    Scalar(Datum<'a>),
     Rows(&'a [&'a [u8]]),
 }
 
@@ -93,17 +92,17 @@ impl ReturnBinding {
         let output = match (self, flow) {
             (
                 Self::Value | Self::OutputValue(_) | Self::OutputRecord(_),
-                Some(TriggerFlow::Return(TriggerReturnValue::Value(value, form))),
-            ) => Ok(FunctionOutput::Scalar(value, form)),
+                Some(TriggerFlow::Return(TriggerReturnValue::Value(value))),
+            ) => Ok(FunctionOutput::Scalar(value)),
             (Self::Void, None | Some(TriggerFlow::Return(TriggerReturnValue::Void))) => {
-                Ok(FunctionOutput::Scalar(Datum::Text(""), DatumForm::Formed))
+                Ok(FunctionOutput::Scalar(Datum::Text("")))
             }
             (
                 Self::OutputValue(local),
                 None | Some(TriggerFlow::Return(TriggerReturnValue::Void)),
             ) => {
                 let slot = local.map_or(Datum::Null, |index| execution.values[index]);
-                Ok(FunctionOutput::Scalar(slot.value, slot.form))
+                Ok(FunctionOutput::Scalar(slot))
             }
             (
                 Self::OutputRecord(outputs),
@@ -126,13 +125,10 @@ impl ReturnBinding {
                         type_mod: -1,
                         value: output
                             .local
-                            .map_or(Datum::Null, |index| execution.values[index].value),
+                            .map_or(Datum::Null, |index| execution.values[index]),
                     };
                 }
-                Ok(FunctionOutput::Scalar(
-                    Datum::Record(fields),
-                    DatumForm::Formed,
-                ))
+                Ok(FunctionOutput::Scalar(Datum::Record(fields)))
             }
             (Self::Rows, None | Some(TriggerFlow::Return(TriggerReturnValue::Void))) => {
                 Ok(FunctionOutput::Rows(
@@ -151,7 +147,7 @@ impl ReturnBinding {
             _ => Err(unsupported_trigger_body()),
         }?;
         match output {
-            FunctionOutput::Scalar(value, form) => {
+            FunctionOutput::Scalar(value) => {
                 let detached = detach_routine_datum(value, arena)?;
                 let converted = cast_to(
                     super::plpgsql_conversion_input(
@@ -164,12 +160,7 @@ impl ReturnBinding {
                     result_type,
                     arena,
                 )?;
-                // Detaching copies the datum as it is held; a conversion
-                // that forms a new one holds it as formed.
-                Ok(FunctionOutput::Scalar(
-                    converted,
-                    form.converted(&detached, &converted),
-                ))
+                Ok(FunctionOutput::Scalar(converted))
             }
             FunctionOutput::Rows(rows) => Ok(FunctionOutput::Rows(rows)),
         }
@@ -198,7 +189,7 @@ fn convert_result<'a>(
     result: RoutineArgumentDef,
     check: Option<&mut Option<super::super::query::RoutineInvocationState>>,
 ) -> Result<FunctionOutput<'a>, SqlError> {
-    let FunctionOutput::Scalar(value, form) = output else {
+    let FunctionOutput::Scalar(value) = output else {
         return Ok(output);
     };
     if result.user_type.is_none() {
@@ -209,7 +200,7 @@ fn convert_result<'a>(
     execute_procedural_query(context, false, check, |storage, sequences| {
         coerce_routine_argument(value, result, storage, txid, arena, Some(sequences))
     })
-    .map(|converted| FunctionOutput::Scalar(converted, form.converted(&value, &converted)))
+    .map(FunctionOutput::Scalar)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -336,14 +327,14 @@ impl PendingConversion {
         check: Option<super::super::query::RoutineInvocationState>,
         rows: &std::sync::Arc<LeasePool>,
     ) -> Result<Self, SqlError> {
-        let FunctionOutput::Scalar(value, form) = output else {
+        let FunctionOutput::Scalar(value) = output else {
             return Err(sql_err!(
                 sqlstate::INTERNAL_ERROR,
                 "set-returning function result waited in a domain check"
             ));
         };
         let mut saved = local_values::SavedValues::new(rows)?;
-        saved.replace_held(&[value], &[form])?;
+        saved.replace(&[value])?;
         Ok(Self {
             value: saved,
             check,
@@ -499,12 +490,10 @@ impl SuspendedFunctionState {
         let invocation = self.binding.invocation(&[], arena)?;
         let pending = self.conversion.as_mut().ok_or_else(changed)?;
         let value = pending.value.read(0, arena)?;
-        let mut form = [DatumForm::Formed];
-        pending.value.held_forms(&mut form)?;
         admission.commit();
         let result = convert_result(
             context,
-            FunctionOutput::Scalar(value, form[0]),
+            FunctionOutput::Scalar(value),
             self.binding.result_type,
             Some(&mut pending.check),
         )
@@ -587,14 +576,9 @@ impl SuspendedFunctionState {
             Ok(formal) => formal,
             Err(error) => return Err((frame, error)),
         };
-        let mut forms = [DatumForm::Formed; crate::storage::MAX_ROUTINE_ARGUMENTS];
-        if let Err(error) = self.binding.inputs.held_forms(&mut forms) {
-            return Err((frame, error));
-        }
         let seeded = match seeded_arguments(
             &self.binding.all_parameters,
             inputs,
-            &forms[..inputs.len()],
             arena,
         ) {
             Ok(seeded) => seeded,
@@ -725,13 +709,12 @@ fn run_body<'a>(
 fn seeded_arguments<'a>(
     parameters: &[RoutineParameterDef],
     inputs: &[Datum<'a>],
-    forms: &[DatumForm],
     arena: &'a Arena,
 ) -> Result<&'a [Datum<'a>], SqlError> {
     let seeded = arena
         .alloc_slice_with(parameter_variable_count(parameters), |_| Datum::Null)
         .map_err(|_| super::super::query::arena_full_pub())?;
-    seed_routine_parameters(parameters, inputs, forms, seeded)?;
+    seed_routine_parameters(parameters, inputs, seeded)?;
     Ok(seeded)
 }
 
@@ -755,7 +738,6 @@ pub(crate) fn execute<'a>(
     routine: &crate::storage::RoutineDef,
     collation: crate::sql::ast::Collation,
     inputs: &[Datum<'a>],
-    forms: &[DatumForm],
     arena: &'a Arena,
     responder: &mut Responder<'_>,
     environment: &CallEnvironment,
@@ -794,7 +776,7 @@ pub(crate) fn execute<'a>(
     let mut seeded =
         allocate_plpgsql_local_values(&engine.storage.execution_control, parameter_variables)?;
     let mut count = declare_routine_parameters(routine, declarations)?;
-    let seeded_count = seed_routine_parameters(routine.parameters(), inputs, forms, &mut seeded)?;
+    let seeded_count = seed_routine_parameters(routine.parameters(), inputs, &mut seeded)?;
     // A `RETURNS TABLE` function's columns are variables too; output
     // parameters already are, and a column definition list's are not.
     let table_columns = if routine
@@ -977,7 +959,6 @@ pub(crate) fn execute<'a>(
                         invocation,
                         collation,
                         inputs,
-                        forms,
                         returns,
                         environment,
                         boundary,
@@ -1002,7 +983,6 @@ pub(crate) fn execute<'a>(
                 invocation,
                 collation,
                 inputs,
-                forms,
                 returns,
                 environment,
                 boundary,
@@ -1028,7 +1008,6 @@ fn suspend_call(
     invocation: TriggerInvocation<'_>,
     collation: crate::sql::ast::Collation,
     inputs: &[Datum<'_>],
-    forms: &[DatumForm],
     returns: ReturnBinding,
     environment: &CallEnvironment,
     boundary: super::super::txn::StatementMark,
@@ -1050,7 +1029,7 @@ fn suspend_call(
         .copy_slice(routine.parameters())
         .map_err(control_flow::execution_full)?;
     let mut saved_inputs = local_values::SavedValues::new(&storage.row_work)?;
-    saved_inputs.replace_held(inputs, forms)?;
+    saved_inputs.replace(inputs)?;
     let environment = SavedCallEnvironment::capture(environment, &storage.execution_control)?;
     let progress = super::super::sequence::SavedStatementPosition::capture()?;
     state

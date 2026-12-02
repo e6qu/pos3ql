@@ -99,7 +99,6 @@ impl<'a> TreePath<'a> {
             deduplicated: false,
             stop_after: self.stop_after,
             single_row: false,
-            searches_unmodeled: false,
             sort_cost: self.sort_cost,
             limit_cost: self.limit_cost,
             grouped: None,

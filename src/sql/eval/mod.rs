@@ -2824,12 +2824,6 @@ pub trait CatalogAccess {
         validate_catalog_reference_cast(source, target)
     }
 
-    /// Whether `name`, as a call names it, finds a SQL function whose call
-    /// PostgreSQL's planner may replace by its body (`inline_function`).
-    fn names_inlinable_sql_function(&self, _name: &str) -> bool {
-        false
-    }
-
     /// PostgreSQL's `inline_function` for `call`, a routine call whose
     /// arguments are folded, typed by `columns`; `active` names the
     /// functions whose inlined bodies enclose it.
@@ -5324,30 +5318,15 @@ pub(crate) fn custom_plan_parameter<'v>(index: u32) -> Option<Datum<'v>> {
 }
 
 std::thread_local! {
-    /// [`fold`] met a call PostgreSQL's planner may inline that it could not
-    /// inline: no column types were in view, or the call has a shape
-    /// [`CatalogAccess::inline_sql_function`] reports unmodeled.
-    static UNINLINED_CALL_FOLDED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-}
-
-/// Runs `fold`, a planner folding of a statement, and reports whether it
-/// met a call of a SQL function PostgreSQL's planner may inline that the
-/// folding left in place without deciding it.
-pub(crate) fn folding_uninlined_calls<T>(fold: impl FnOnce() -> T) -> (T, bool) {
-    let prior = UNINLINED_CALL_FOLDED.with(|seen| seen.replace(false));
-    let result = fold();
-    let seen = UNINLINED_CALL_FOLDED.with(|seen| seen.replace(prior));
-    (result, seen)
 }
 
 /// What [`CatalogAccess::inline_sql_function`] decided for a call.
 pub enum Inlining<'a> {
-    /// PostgreSQL keeps the call (`inline_function` returns NULL).
+    /// The call stays: PostgreSQL keeps it (`inline_function` returns
+    /// NULL), or pos3ql does not inline its shape.
     Kept,
     /// The call's body with its arguments in place of its parameters.
     Inlined(InlinedCall<'a>),
-    /// PostgreSQL may inline the call, in a shape pos3ql does not model.
-    Unmodeled,
 }
 
 /// A SQL function call replaced by its body, as `inline_function` does.
@@ -5551,16 +5530,6 @@ fn fold<'a>(
             .map(|node| &*node)
             .map_err(|_| super::query::arena_full_pub())
     };
-    if folding.columns.is_none()
-        && let Expr::Call {
-            kind: super::ast::CallKind::Routine,
-            name,
-            ..
-        } = expression
-        && catalog.is_some_and(|catalog| catalog.names_inlinable_sql_function(name))
-    {
-        UNINLINED_CALL_FOLDED.with(|seen| seen.set(true));
-    }
     match expression {
         Expr::Null
         | Expr::Bool(_)
@@ -5968,7 +5937,6 @@ fn fold<'a>(
                     arena,
                 )? {
                     Inlining::Kept => {}
-                    Inlining::Unmodeled => UNINLINED_CALL_FOLDED.with(|seen| seen.set(true)),
                     Inlining::Inlined(call) => {
                         let node = ActiveFunction {
                             oid: call.oid,

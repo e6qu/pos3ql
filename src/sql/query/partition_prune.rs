@@ -47,9 +47,6 @@ pub(crate) trait PruneValues<'a> {
     fn stage(&self, value: &'a Expr<'a>) -> Option<PruneStage>;
     /// `value`, which [`Self::stage`] placed at or before the current stage.
     fn evaluate(&self, value: &'a Expr<'a>) -> Result<Datum<'a>, SqlError>;
-    /// Whether `value`, which no stage knows here, is one PostgreSQL knows
-    /// during each scan: a correlated subplan's result.
-    fn scan_value(&self, value: &'a Expr<'a>) -> bool;
 }
 
 /// The members a scan of a relation reads, in PostgreSQL's order.
@@ -60,10 +57,6 @@ pub(crate) struct Members<'a> {
     /// Range table entries the relation's expansion added: every member
     /// pruning kept, partitioned or excluded by its constraints too.
     pub(crate) expanded: usize,
-    /// Whether PostgreSQL prunes the members again during each scan by a
-    /// value execution here does not prune with: a subquery that reads an
-    /// enclosing query's columns.
-    pub(crate) scan_pruned: bool,
 }
 
 /// Whether `slot` is a relation whose scan reads other members: a
@@ -100,7 +93,6 @@ pub(crate) fn members<'a>(
         values,
         stage,
         arena,
-        scan_pruned: core::cell::Cell::new(false),
     };
     let mut bound = ArenaList::new(arena);
     for condition in conditions {
@@ -127,7 +119,6 @@ pub(crate) fn members<'a>(
     Ok(Members {
         leaves: leaves.as_slice(),
         expanded,
-        scan_pruned: context.scan_pruned.get(),
     })
 }
 
@@ -139,9 +130,6 @@ struct Context<'c, 'a> {
     values: &'c dyn PruneValues<'a>,
     stage: PruneStage,
     arena: &'a Arena,
-    /// Set when a key is compared with a value PostgreSQL prunes with
-    /// during each scan but execution here does not.
-    scan_pruned: core::cell::Cell<bool>,
 }
 
 /// A comparison operator in btree strategy terms, with `<>`.
@@ -1278,12 +1266,7 @@ impl<'a> Context<'_, 'a> {
                 };
                 let value = match value {
                     Operand::Value(value) => value,
-                    Operand::Other(expression, _) => {
-                        if self.values.scan_value(expression) {
-                            self.scan_pruned.set(true);
-                        }
-                        return Ok(Matched::Unsupported);
-                    }
+                    Operand::Other(..) => return Ok(Matched::Unsupported),
                     Operand::Column(_) => return Ok(Matched::Unsupported),
                 };
                 // `<>` is in no operator family; a LIST key prunes with its
@@ -2090,7 +2073,6 @@ impl<'a> Context<'_, 'a> {
                 values: &source,
                 stage: self.stage,
                 arena: self.arena,
-                scan_pruned: core::cell::Cell::new(false),
             };
             for (check, parsed) in definition.checks().iter().zip(checks.iter()) {
                 let Some(parsed) = parsed else {
@@ -2156,10 +2138,6 @@ impl<'a> PruneValues<'a> for ConstraintValues<'_, '_, 'a> {
 
     fn stage(&self, value: &'a Expr<'a>) -> Option<PruneStage> {
         value.is_constant(true).then_some(PruneStage::Plan)
-    }
-
-    fn scan_value(&self, _: &'a Expr<'a>) -> bool {
-        false
     }
 
     fn evaluate(&self, value: &'a Expr<'a>) -> Result<Datum<'a>, SqlError> {
@@ -2658,30 +2636,6 @@ impl<'a> PruneValues<'a> for ScanValues<'_, '_, 'a> {
             return None;
         }
         stage
-    }
-
-    fn scan_value(&self, value: &'a Expr<'a>) -> bool {
-        // No column of this query's own relations, and a subquery or a
-        // column only an enclosing query has.
-        let mut own = false;
-        let mut later = false;
-        let _ = super::walk_expression_tree(value, &mut |node| match node {
-            Expr::Column { .. } => {
-                if self.resolves(node) {
-                    own = true;
-                } else {
-                    later = true;
-                }
-            }
-            Expr::Subquery(_)
-            | Expr::RowSubquery { .. }
-            | Expr::InSubquery { .. }
-            | Expr::QuantifiedSubquery { .. }
-            | Expr::Exists(_)
-            | Expr::ArraySubquery(_) => later = true,
-            _ => {}
-        });
-        later && !own
     }
 
     fn evaluate(&self, value: &'a Expr<'a>) -> Result<Datum<'a>, SqlError> {

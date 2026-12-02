@@ -245,12 +245,7 @@ impl Writer<'_, '_, '_, '_> {
                 key: Some(query::instrument::NodeKey::new(self.block, role(number))),
                 ..node
             },
-            None => PlanNode {
-                analyze_unsupported: Some(
-                    "EXPLAIN ANALYZE of a join of this many paths is not supported",
-                ),
-                ..node
-            },
+            None => node,
         }
     }
 

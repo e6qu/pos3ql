@@ -1076,11 +1076,7 @@ pub(crate) fn inline_call<'a>(
                 if error.sqlstate == sqlstate::UNDEFINED_COLUMN
                     || error.sqlstate == sqlstate::UNDEFINED_TABLE =>
             {
-                return Ok(if storage_names_sql_function(storage, txid, name) {
-                    Inlining::Unmodeled
-                } else {
-                    Inlining::Kept
-                });
+                return Ok(Inlining::Kept);
             }
             Err(error) => return Err(error),
         };
@@ -1171,7 +1167,7 @@ pub(crate) fn inline_call<'a>(
                     .ok_or_else(missing_contract)?;
                 let Some(element_oid) = crate::sql::assignment_path::element_type_oid(array_oid)
                 else {
-                    return Ok(Inlining::Unmodeled);
+                    return Ok(Inlining::Kept);
                 };
                 let element_name =
                     crate::sql::catalog::format_type_name(storage, txid, element_oid)?;
@@ -1208,7 +1204,7 @@ pub(crate) fn inline_call<'a>(
             }
             // No element for a variadic input: an empty array, not modelled.
             None if packs && parameter.mode.default().is_none() => {
-                return Ok(Inlining::Unmodeled);
+                return Ok(Inlining::Kept);
             }
             None => {
                 let source = parameter.mode.default().ok_or_else(missing_contract)?;
@@ -1244,7 +1240,7 @@ pub(crate) fn inline_call<'a>(
             )
             .ok_or_else(missing_contract)?;
         if crate::sql::catalog::is_polymorphic_pseudo_type(target) {
-            return Ok(Inlining::Unmodeled);
+            return Ok(Inlining::Kept);
         }
         let fact = argument_facts(&[*argument], columns, storage, txid, arena)?[0];
         let source = fact.type_oid;
@@ -1322,7 +1318,7 @@ pub(crate) fn inline_call<'a>(
         .routine_type_oid(result.ctype, result.user_type, txid)
         .ok_or_else(missing_contract)?;
     if crate::sql::catalog::is_polymorphic_pseudo_type(result_oid) {
-        return Ok(Inlining::Unmodeled);
+        return Ok(Inlining::Kept);
     }
     let body = if routine.body_kind == crate::storage::RoutineBodyKind::Return {
         let mut text = crate::mem::arena::ArenaString::new(arena);
@@ -1365,7 +1361,7 @@ pub(crate) fn inline_call<'a>(
             })
         });
     if user_input {
-        return Ok(Inlining::Unmodeled);
+        return Ok(Inlining::Kept);
     }
     let mut statements = statements.as_slice();
     // A SQL-standard body (`RETURN` or a one-statement `BEGIN ATOMIC`)
@@ -1497,11 +1493,11 @@ pub(crate) fn inline_call<'a>(
 
 /// What [`inline_set_returning_call`] decided for a function in FROM.
 pub(crate) enum SetInlining<'a> {
+    /// The call stays a function scan: PostgreSQL keeps it, or pos3ql
+    /// does not inline its shape.
     Kept,
     /// The FROM item as a subquery of the function's body.
     Inlined(&'a ast::TableRef<'a>),
-    /// PostgreSQL may inline the call, in a shape pos3ql does not model.
-    Unmodeled,
 }
 
 /// PostgreSQL's `inline_set_returning_function` for `item`, a FROM item that
@@ -1557,7 +1553,7 @@ pub(crate) fn inline_set_returning_call<'a>(
                 if error.sqlstate == sqlstate::UNDEFINED_COLUMN
                     || error.sqlstate == sqlstate::UNDEFINED_TABLE =>
             {
-                return Ok(SetInlining::Unmodeled);
+                return Ok(SetInlining::Kept);
             }
             Err(error) => return Err(error),
         };
@@ -1609,7 +1605,7 @@ pub(crate) fn inline_set_returning_call<'a>(
         return Ok(SetInlining::Kept);
     }
     if routine.body_kind == crate::storage::RoutineBodyKind::Return {
-        return Ok(SetInlining::Unmodeled);
+        return Ok(SetInlining::Kept);
     }
     let Some((_, mapping)) = storage.routine_call_mapping(
         slot,
@@ -1659,7 +1655,7 @@ pub(crate) fn inline_set_returning_call<'a>(
                     .ok_or_else(missing_contract)?;
                 let Some(element_oid) = crate::sql::assignment_path::element_type_oid(array_oid)
                 else {
-                    return Ok(SetInlining::Unmodeled);
+                    return Ok(SetInlining::Kept);
                 };
                 let element_name =
                     crate::sql::catalog::format_type_name(storage, txid, element_oid)?;
@@ -1716,10 +1712,10 @@ pub(crate) fn inline_set_returning_call<'a>(
                     arena,
                 )?
             }
-            _ => return Ok(SetInlining::Unmodeled),
+            _ => return Ok(SetInlining::Kept),
         };
         if crate::sql::catalog::is_polymorphic_pseudo_type(target) {
-            return Ok(SetInlining::Unmodeled);
+            return Ok(SetInlining::Kept);
         }
         // Volatile arguments or sub-selects keep the call.
         let facts = argument_facts(&[argument], empty, storage, txid, arena)?[0];
@@ -1786,7 +1782,7 @@ pub(crate) fn inline_set_returning_call<'a>(
         return Ok(SetInlining::Kept);
     }
     let Some(select) = substitute_select(select, inputs, arena)? else {
-        return Ok(SetInlining::Unmodeled);
+        return Ok(SetInlining::Kept);
     };
     // The item's own columns, which the body must return unchanged
     // (`check_sql_fn_retval` would otherwise coerce them).
@@ -1796,13 +1792,13 @@ pub(crate) fn inline_set_returning_call<'a>(
     };
     let scope = crate::sql::query::QueryScope::resolve_schema(storage, &from, txid, arena, None)?;
     let Some(declared) = scope.defs.get(0) else {
-        return Ok(SetInlining::Unmodeled);
+        return Ok(SetInlining::Kept);
     };
     let output = crate::sql::query::describe_derived_definition(
         storage, &select, "", None, txid, arena, None,
     )?;
     if output.n_columns != declared.n_columns {
-        return Ok(SetInlining::Unmodeled);
+        return Ok(SetInlining::Kept);
     }
     // `check_sql_fn_retval` coerces a column of another type to the declared
     // one at the top of the target list, where the plan does not print it.
@@ -1814,7 +1810,7 @@ pub(crate) fn inline_set_returning_call<'a>(
         .any(|(body, column)| body.ctype != column.ctype)
     {
         if select.items.len() != declared.n_columns || select.set_body.is_some() {
-            return Ok(SetInlining::Unmodeled);
+            return Ok(SetInlining::Kept);
         }
         let items = arena
             .alloc_slice_copy(select.items)
@@ -1828,10 +1824,10 @@ pub(crate) fn inline_set_returning_call<'a>(
                 continue;
             }
             let SelectItem::Expr { expression, .. } = item else {
-                return Ok(SetInlining::Unmodeled);
+                return Ok(SetInlining::Kept);
             };
             if column.user_type.is_some() {
-                return Ok(SetInlining::Unmodeled);
+                return Ok(SetInlining::Kept);
             }
             *expression = arena
                 .alloc(Expr::Cast {

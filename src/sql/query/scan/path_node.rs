@@ -136,7 +136,6 @@ impl<'a> PathScan<'a> {
                 deduplicated: false,
                 stop_after: None,
                 single_row: false,
-                searches_unmodeled: false,
                 sort_cost: None,
                 limit_cost: None,
                 grouped: None,

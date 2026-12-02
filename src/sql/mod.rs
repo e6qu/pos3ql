@@ -24760,10 +24760,6 @@ impl Engine {
                             }
                         });
                         let plan = plan.and_then(|plan| {
-                            explain::refuse_parallel_candidates(&plan, &self.storage, txn.txid)
-                                .map(|()| plan)
-                        });
-                        let plan = plan.and_then(|plan| {
                             if scrollable {
                                 explain::scrollable_plan(plan, &self.storage, txn.txid, arena)
                             } else {

@@ -14,7 +14,7 @@ const SERVER_STARTUP_STACK_BYTES: usize = pos3ql::sql::exec::QUERY_STACK_BYTES;
 
 enum ProcessError {
     Startup(String),
-    EventLoop(std::io::Error),
+    EventLoop(pos3ql::server::RunError),
 }
 
 impl From<String> for ProcessError {
@@ -48,11 +48,7 @@ fn main() -> ExitCode {
                     ProcessError::EventLoop(error) => {
                         pos3ql::logging::error_args(
                             "process",
-                            format_args!(
-                                "event loop failed: kind={:?} os_error={:?}",
-                                error.kind(),
-                                error.raw_os_error()
-                            ),
+                            format_args!("event loop failed: {error}"),
                         );
                     }
                 }

@@ -15,6 +15,37 @@ use crate::mem::lease_pool::LeasePool;
 use super::overflow::{OutputClass, OutputMark, OverflowExhaustion, ResultOverflow};
 use super::wire::{self, MsgOut, WireFull};
 
+/// The SQLSTATE of an ErrorResponse. An engine handoff (a lock or I/O wait,
+/// a routine invocation, a consumer's completion) parks or finishes its
+/// statement inside the server and is never a client's error: reporting one
+/// is a defect, so it ends the process instead of sending a code PostgreSQL
+/// never sends. A string is a code the caller spelled, which an application
+/// may also raise.
+pub trait ClientSqlState {
+    fn client_code(&self) -> &str;
+}
+
+impl ClientSqlState for &str {
+    fn client_code(&self) -> &str {
+        self
+    }
+}
+
+impl ClientSqlState for crate::sql::eval::SqlState {
+    fn client_code(&self) -> &str {
+        if let Some(control) = self.internal_control() {
+            panic!("an engine handoff ({control:?}) reached a client as SQLSTATE {self}");
+        }
+        self.as_str()
+    }
+}
+
+impl ClientSqlState for &crate::sql::eval::SqlState {
+    fn client_code(&self) -> &str {
+        (*self).client_code()
+    }
+}
+
 /// Maximum result columns whose per-column format we track (matches the
 /// projection limit).
 pub const MAX_RESULT_COLS: usize = crate::sql::exec::MAX_PROJ;
@@ -2622,32 +2653,32 @@ impl<'b> Responder<'b> {
 
     /// ErrorResponse with the fields every client expects: severity (twice,
     /// localized and not), SQLSTATE, and message.
-    pub fn error<S: AsRef<str>>(&mut self, sqlstate: S, message: &str) -> Result<(), WireFull> {
-        self.error_severity("ERROR", sqlstate.as_ref(), &message, None)
+    pub fn error<S: ClientSqlState>(&mut self, sqlstate: S, message: &str) -> Result<(), WireFull> {
+        self.error_severity("ERROR", sqlstate.client_code(), &message, None)
     }
 
     /// [`Self::error`] with the cursor position PostgreSQL reports for it.
-    pub fn error_at<S: AsRef<str>>(
+    pub fn error_at<S: ClientSqlState>(
         &mut self,
         sqlstate: S,
         message: &str,
         cursor: CursorPosition,
     ) -> Result<(), WireFull> {
-        self.error_severity("ERROR", sqlstate.as_ref(), &message, Some(cursor))
+        self.error_severity("ERROR", sqlstate.client_code(), &message, Some(cursor))
     }
 
     /// [`Self::error`] with formatted text and an optional cursor position.
-    pub fn error_display(
+    pub fn error_display<S: ClientSqlState>(
         &mut self,
-        sqlstate: &str,
+        sqlstate: S,
         message: &dyn core::fmt::Display,
         cursor: Option<CursorPosition>,
     ) -> Result<(), WireFull> {
-        self.error_severity("ERROR", sqlstate, message, cursor)
+        self.error_severity("ERROR", sqlstate.client_code(), message, cursor)
     }
 
-    pub fn fatal<S: AsRef<str>>(&mut self, sqlstate: S, message: &str) -> Result<(), WireFull> {
-        self.error_severity("FATAL", sqlstate.as_ref(), &message, None)
+    pub fn fatal<S: ClientSqlState>(&mut self, sqlstate: S, message: &str) -> Result<(), WireFull> {
+        self.error_severity("FATAL", sqlstate.client_code(), &message, None)
     }
 
     fn error_severity(

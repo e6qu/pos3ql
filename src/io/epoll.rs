@@ -166,8 +166,13 @@ impl Reactor {
         let rc = unsafe { libc::epoll_ctl(self.epfd, libc::EPOLL_CTL_DEL, fd, &mut ev) };
         if rc < 0 {
             let err = std::io::Error::last_os_error();
-            // Closing the fd already removed it — tolerate ENOENT/EBADF.
-            if !matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::EBADF)) {
+            // Closing the fd already removed it. Its number may be free
+            // (EBADF), name an unregistered descriptor (ENOENT), or name one
+            // epoll cannot watch at all, such as a regular file (EPERM).
+            if !matches!(
+                err.raw_os_error(),
+                Some(libc::ENOENT) | Some(libc::EBADF) | Some(libc::EPERM)
+            ) {
                 return Err(err);
             }
         }
@@ -314,6 +319,29 @@ mod tests {
             wait_milliseconds(Some(Duration::from_secs(u64::MAX))),
             libc::c_int::MAX
         );
+    }
+
+    /// A request closes its socket before the reactor drops the
+    /// registration, and the number can then name a regular file, which
+    /// epoll refuses with EPERM. Dropping the stale registration succeeds.
+    #[test]
+    fn stale_registration_drops_after_its_number_names_a_file() {
+        let mut budget = Budget::new(1 << 20);
+        let mut reactor = Reactor::new(&mut budget, 4).unwrap();
+        let (peer, watched) = UnixStream::pair().unwrap();
+        let fd = std::os::fd::IntoRawFd::into_raw_fd(watched);
+        reactor.register_read(fd, 7).unwrap();
+        let path = std::env::temp_dir().join(format!("pos3ql-epoll-{}", std::process::id()));
+        let file = std::fs::File::create(&path).unwrap();
+        // The socket closes and its number names the file in one step, as
+        // when another owner reuses the number.
+        assert_eq!(unsafe { libc::dup2(file.as_raw_fd(), fd) }, fd);
+        reactor.deregister_owned(fd, 7).unwrap();
+        assert!(reactor.existing_interest_index(fd).is_err());
+        assert_eq!(unsafe { libc::close(fd) }, 0);
+        drop(file);
+        drop(peer);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

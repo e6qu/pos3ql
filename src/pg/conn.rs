@@ -1035,7 +1035,12 @@ impl Conn {
 
     /// Ends the parked statement with `message`, consuming only its frontend
     /// message (and, for the extended protocol, input through Sync).
-    fn abort_parked(&mut self, engine: &mut Engine, code: impl AsRef<str>, message: &str) -> bool {
+    fn abort_parked(
+        &mut self,
+        engine: &mut Engine,
+        code: impl crate::pg::respond::ClientSqlState,
+        message: &str,
+    ) -> bool {
         if self.txn.staged_commit().is_some() {
             self.txn.defer_concurrent_index_cancel();
             return false;
@@ -2381,12 +2386,15 @@ impl Conn {
             return Step::Close;
         }
 
-        // A shared step takes only the messages of ordinary queries; any
-        // other waits, unread, for an exclusive step.
+        // A shared step takes only the messages of ordinary queries and
+        // Terminate, which only ends the connection: the reactor tears the
+        // session down between batches, before a later query runs. Any
+        // other message waits, unread, for an exclusive step.
         if crate::sql::step_gate::in_shared_step()
             && !matches!(
                 msg_type,
                 wire::FMSG_QUERY
+                    | wire::FMSG_TERMINATE
                     | wire::FMSG_PARSE
                     | wire::FMSG_BIND
                     | wire::FMSG_DESCRIBE
@@ -2805,7 +2813,7 @@ impl Conn {
     fn function_call_error(
         &mut self,
         engine: &mut Engine,
-        state: impl AsRef<str>,
+        state: impl crate::pg::respond::ClientSqlState,
         message: &str,
     ) -> Step {
         self.finish_lock_wait();
@@ -2816,7 +2824,7 @@ impl Conn {
         }
         let mut responder = output(&mut self.send, &mut self.overflow);
         if responder
-            .error(state.as_ref(), message)
+            .error(state, message)
             .and_then(|()| responder.ready_for_query(self.txn.status_byte()))
             .is_ok()
         {
@@ -3882,6 +3890,26 @@ impl Conn {
         }
     }
 
+    /// Ends a Bind with an engine error, or parks it on an engine wait (a
+    /// row lock, an installing commit, an object read): the retained Bind
+    /// runs again when the wait ends, and the client never sees the wait.
+    fn bind_engine_error(&mut self, engine: &mut Engine, error: SqlError) -> Step {
+        if error.sqlstate == sqlstate::INTERNAL_IO_WAIT
+            || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT
+        {
+            let wait = crate::sql::StatementWait::of_internal(error.sqlstate);
+            self.park(wait, engine.statement_wait_generation(wait, self.id));
+            engine.park_backend_statement(self.id, self.parked_wait);
+            return Step::Parked;
+        }
+        ext_err(
+            &mut self.send,
+            &mut self.phase,
+            error.sqlstate,
+            error.message.as_str(),
+        )
+    }
+
     fn handle_bind(&mut self, engine: &mut Engine, total: usize) -> Step {
         enum BindProblem {
             Malformed,
@@ -4008,14 +4036,7 @@ impl Conn {
             n_params != 0,
         ) {
             Ok(snapshot) => snapshot,
-            Err(error) => {
-                return ext_err(
-                    &mut self.send,
-                    &mut self.phase,
-                    error.sqlstate,
-                    error.message.as_str(),
-                );
-            }
+            Err(error) => return self.bind_engine_error(engine, error),
         };
         if !result_formats.matches_column_count(1) || result_formats.any_binary() {
             // A per-column result-format list needs the query's described
@@ -4032,14 +4053,7 @@ impl Conn {
                 self.prepared[stmt_slot].type_inputs(),
             ) {
                 Ok(oids) => oids,
-                Err(error) => {
-                    return ext_err(
-                        &mut self.send,
-                        &mut self.phase,
-                        error.sqlstate,
-                        error.message.as_str(),
-                    );
-                }
+                Err(error) => return self.bind_engine_error(engine, error),
             };
             let mark = self.send.mark();
             let described = {
@@ -4137,14 +4151,7 @@ impl Conn {
                 self.guc.seq_session(),
             ) {
                 Ok(encoded) => encoded,
-                Err(error) => {
-                    return ext_err(
-                        &mut self.send,
-                        &mut self.phase,
-                        error.sqlstate,
-                        error.message.as_str(),
-                    );
-                }
+                Err(error) => return self.bind_engine_error(engine, error),
             };
             let portal = &mut self.portals[slot];
             let plan = if n_params == 0 {
@@ -4218,23 +4225,7 @@ impl Conn {
         });
         match planned {
             Ok(Ok(())) => {}
-            Ok(Err(error))
-                if error.sqlstate == sqlstate::INTERNAL_IO_WAIT
-                    || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT =>
-            {
-                let wait = crate::sql::StatementWait::of_internal(error.sqlstate);
-                self.park(wait, engine.statement_wait_generation(wait, self.id));
-                engine.park_backend_statement(self.id, self.parked_wait);
-                return Step::Parked;
-            }
-            Ok(Err(error)) => {
-                return ext_err(
-                    &mut self.send,
-                    &mut self.phase,
-                    error.sqlstate,
-                    error.message.as_str(),
-                );
-            }
+            Ok(Err(error)) => return self.bind_engine_error(engine, error),
             Err(WireFull) => return Step::Close,
         }
         self.pending_bind = None;
@@ -7218,8 +7209,12 @@ fn ext_parse_err(
     Step::Continue
 }
 
-fn ext_err<S: AsRef<str>>(send: &mut FixedBuf, phase: &mut Phase, code: S, message: &str) -> Step {
-    let code = code.as_ref();
+fn ext_err<S: crate::pg::respond::ClientSqlState>(
+    send: &mut FixedBuf,
+    phase: &mut Phase,
+    code: S,
+    message: &str,
+) -> Step {
     let mut responder = Responder::new(send);
     if responder.error(code, message).is_err() {
         return Step::Close;

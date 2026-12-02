@@ -573,7 +573,19 @@ server under load and checks recovery.
   workspace: its own engine work (subscription apply, logical replication
   output, detached commits, session teardown) borrows one from the pool
   between batches, when no step runs, and returns it cleared before the next
-  batch. A panic on any server thread aborts the process after printing its
+  batch; waiters that work wakes run in a batch after it returns the
+  workspace. A client that sent Terminate and closed its socket is torn down
+  (rollback, temporary relations, locks) before the other events of the
+  reactor turn that saw the close, and Terminate needs no exclusive step,
+  so a query another session sends after a driver's close never sees the
+  closed session's temporary objects. An engine wait (lock, I/O, routine
+  handoff) never becomes an ErrorResponse: the wire's error writers take
+  only a client SQLSTATE, and an engine wait reaching one ends the process.
+  Bind parks on every engine wait, including a snapshot that waits for an
+  installing commit. A reactor I/O failure names its operation
+  (`RunError`), and the epoll reactor treats a stale registration whose
+  number now names a regular file (`EPERM`) as already removed, as the
+  kqueue one does. A panic on any server thread aborts the process after printing its
   report, whatever the build's panic strategy, so a dead worker cannot
   leave the server hung. A parked statement may resume in another workspace,
   where it is analysed again at other addresses, so the routine invocation
@@ -652,7 +664,7 @@ server under load and checks recovery.
   re-checks, `40001`, `40P01` and `23503`; the same scenarios give the same
   results on PostgreSQL 18.7.
 - [x] Commit writing transactions, and run foreign-key checks and
-  triggers, beside other steps. A transaction whose every step was shared
+  referential actions, beside other steps. A transaction whose every step was shared
   changed only rows it owns; it commits in a shared step under the commit
   lock (`TxnState::commits_shared`). Between admission, validation and
   installation, another writer cannot touch its rows (they are pending and
@@ -666,14 +678,18 @@ server under load and checks recovery.
   commit that must run alone resumes exclusively. Foreign-key checks fire
   in the writing statement's step and take `FOR KEY SHARE` on the parent
   row in the lock table, so a parent's delete and a child's insert wait for
-  each other as in PostgreSQL 18; trigger bodies and referential actions
-  write in the same step, and a body reaching anything else (a volatile
-  call, a utility command) parks and resumes exclusively. A lock waiter
+  each other as in PostgreSQL 18; referential actions write in the same
+  step. A trigger function's body takes the exclusive step: the writing
+  statement stops before the body's first effect and resumes exclusively,
+  because a body's expressions keep no invocation log in which a wait (a
+  volatile call in a domain check) could resume; a server test runs
+  `265_trigger_input_visibility.sql`'s trigger on four workers, in memory
+  and with a forced spill. A lock waiter
   whose blocker released between the waiter's check and its wait
   registration is retried: it reports the lock generation its step began
   with. The server test runs four writers' autocommit and block commits,
-  serial keys, foreign-key checks and a trigger's insert and asserts no
-  exclusive step ran; parent-delete and child-insert waits give `23503` or
+  serial keys, foreign-key checks and a trigger's insert and asserts only
+  the trigger bodies ran exclusively; parent-delete and child-insert waits give `23503` or
   succeed exactly as PostgreSQL 18.7 does.
   A commit that finds every `commit_queue_slots` slot taken (commits
   awaiting publication or their owners' receipts) waits
@@ -714,6 +730,11 @@ server under load and checks recovery.
 - [x] Report configured and parked workers, per-worker busy time and steps,
   and reload successes and failures in `/metrics`; `SHOW sql_workers` and
   `SHOW max_sql_workers` return the values in effect.
+- [ ] Run trigger function bodies in the writing statement's shared step.
+  Each body expression needs its own invocation log, kept with the
+  firing, so that a wait inside the expression (a volatile call needing
+  the exclusive step) resumes there instead of stopping the statement
+  before the body.
 - [ ] Run the `sql::` statement corpus through shared steps in the unit
   suite, so a statement that reaches an exclusive-only action from a shared
   step fails locally, not first in the multi-worker differential runs.

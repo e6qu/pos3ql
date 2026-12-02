@@ -74,15 +74,15 @@ that is not between messages. With one active worker every step is
 exclusive.
 
 **Example:** with `sql_workers = 4`, four clients each running `INSERT INTO
-orders ...` write their rows, check their foreign keys, fire their triggers
-and commit at the same time; only the commits themselves take turns, under
-a short commit lock. A client running `ALTER TABLE` waits until the running
-steps finish and then runs alone.
+orders ...` write their rows, check their foreign keys and commit at the
+same time; only the commits themselves take turns, under a short commit
+lock. A client running `ALTER TABLE` waits until the running steps finish
+and then runs alone.
 
 A shared step that reaches something only an exclusive step may do (a
 volatile function other than a sequence function, a routine the statement
-calls, a utility command in a trigger body, a statement other than those
-above, or a protocol message other than a query message) stops before it. A read reruns exclusively, as it would after a storage wait: it
+calls, a trigger function's body, a statement other than those above, or a
+protocol message other than a query message or Terminate) stops before it. A read reruns exclusively, as it would after a storage wait: it
 has had no effect, writes nothing to the client until it ends, and every
 effect asserts it runs exclusively or in a writing statement. A writing
 statement instead parks where it stopped, as after a row-lock wait, and
@@ -102,7 +102,13 @@ the step ends and back into whichever handle runs its next step. The
 reactor's own engine work (subscription apply, logical replication output,
 detached commits, session teardown) runs between batches on a query
 workspace it borrows from the pool and returns, cleared, before the next
-batch. A panic on any server thread aborts the process.
+batch; waiters that work wakes run after it returns the workspace. A client
+that sent Terminate and closed its socket is torn down before the other
+events of the reactor turn that saw the close, so a query another session
+sends after a driver's close does not see the closed session's temporary
+tables. An engine wait never reaches a client as an error: it parks the
+statement, and an engine wait reaching the wire's error writer ends the
+process. A panic on any server thread aborts the process.
 
 Writers beside each other stay correct at their own choke points:
 
@@ -124,10 +130,12 @@ Writers beside each other stay correct at their own choke points:
   does: a parent's delete waits for an uncommitted child insert, and a
   child insert waits for an uncommitted parent delete, then fails with
   `23503` or proceeds.
-- **Triggers** fire in the same step; a body's or referential action's
-  `INSERT`, `UPDATE` and `DELETE` are the statement's own writes. A body
-  that reaches anything else only an exclusive step may do parks and
-  resumes exclusively.
+- **Referential actions** fire in the same step; their `UPDATE` and
+  `DELETE` are the statement's own writes. A **trigger function's body**
+  runs in an exclusive step: a writing statement in a shared step stops
+  before the body's first effect and resumes exclusively. The expressions
+  in a body keep no invocation log, so a wait inside one (for a volatile
+  call in a domain check, say) would have nowhere to resume.
 - **Lock waits** report the lock generation their step began with, so a
   waiter whose blocker finished while it was registering is retried rather
   than left waiting.

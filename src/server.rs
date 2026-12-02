@@ -152,6 +152,9 @@ pub struct Server {
     /// Whether the reactor engine holds a borrowed query workspace
     /// ([`Server::with_reactor_workspace`]).
     reactor_workspace: bool,
+    /// Waiter wake-ups requested while the reactor held a borrowed
+    /// workspace; they run once it is back in the pool.
+    reactor_wakes: ReactorWakes,
     engine: Engine,
     /// Random key sent in BackendKeyData (16 bytes; protocol 3.0 gets the
     /// first 4). A matching CancelRequest interrupts a parked statement.
@@ -227,6 +230,25 @@ enum QueryDispatchKind {
         lock_generation: u64,
         retry_io_waiters: bool,
     },
+}
+
+/// The strongest waiter wake-up requested inside a borrowed-workspace
+/// scope: an I/O wake also retries lock waiters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReactorWakes {
+    None,
+    Lock,
+    Io,
+}
+
+impl ReactorWakes {
+    const fn with(self, retry_io_waiters: bool) -> Self {
+        if retry_io_waiters || matches!(self, Self::Io) {
+            Self::Io
+        } else {
+            Self::Lock
+        }
+    }
 }
 
 /// One batch of dispatches lent to the SQL workers while the reactor waits.
@@ -894,6 +916,43 @@ impl From<crate::sql::SubscriptionRuntime> for SubscriptionBinding {
     }
 }
 
+/// The I/O failure that ended [`Server::run`] and the reactor operation it
+/// ended. Formatting it allocates nothing: the operating system's text for
+/// the error is not rendered, only its kind and number.
+pub struct RunError {
+    pub operation: &'static str,
+    pub error: std::io::Error,
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: kind={:?} os_error={:?}",
+            self.operation,
+            self.error.kind(),
+            self.error.raw_os_error()
+        )
+    }
+}
+
+impl std::fmt::Debug for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+/// Names the reactor operation an I/O result belongs to.
+trait During<T> {
+    fn during(self, operation: &'static str) -> Result<T, RunError>;
+}
+
+impl<T> During<T> for std::io::Result<T> {
+    fn during(self, operation: &'static str) -> Result<T, RunError> {
+        self.map_err(|error| RunError { operation, error })
+    }
+}
+
 #[derive(Debug)]
 pub enum ServerSetupError {
     Budget(BudgetError),
@@ -1396,6 +1455,7 @@ impl Server {
             workers,
             worker_engines,
             reactor_workspace: false,
+            reactor_wakes: ReactorWakes::None,
             engine,
             cancel_key,
             next_conn_id: 1,
@@ -1468,16 +1528,20 @@ impl Server {
 
     /// The event loop. Runs until SIGTERM/SIGINT, then drains connections,
     /// takes a final checkpoint, and returns cleanly.
-    pub fn run(&mut self) -> std::io::Result<()> {
+    pub fn run(&mut self) -> Result<(), RunError> {
         self.engine.enable_async_block_reads();
-        self.reconcile_subscriptions()?;
-        self.engine.commit_wal().map_err(|error| {
-            crate::logging::error_args(
-                "startup_publication_failed",
-                format_args!("{}: {}", error.sqlstate, error.message.as_str()),
-            );
-            std::io::Error::from(std::io::ErrorKind::Other)
-        })?;
+        self.reconcile_subscriptions()
+            .during("reconcile subscriptions at startup")?;
+        self.engine
+            .commit_wal()
+            .map_err(|error| {
+                crate::logging::error_args(
+                    "startup_publication_failed",
+                    format_args!("{}: {}", error.sqlstate, error.message.as_str()),
+                );
+                std::io::Error::from(std::io::ErrorKind::Other)
+            })
+            .during("publish the startup journal")?;
         self.engine.enable_async_durability();
         let mut checkpoint_schedule = CheckpointSchedule::default();
         while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
@@ -1522,7 +1586,7 @@ impl Server {
             .into_iter()
             .flatten()
             .min();
-            let n = self.reactor.poll(timeout)?;
+            let n = self.reactor.poll(timeout).during("poll the reactor")?;
             let before_durable = self.engine.durable_lsn();
             let mut publication_error = self
                 .engine
@@ -1530,13 +1594,29 @@ impl Server {
                 .err();
             if self.engine.fatal_commit_failure().is_some() {
                 self.shutdown();
-                return Err(std::io::Error::from(std::io::ErrorKind::Other));
+                return Err(std::io::Error::from(std::io::ErrorKind::Other))
+                    .during("publish commits");
             }
             self.durability_ready = !self.engine.publication_failed();
             let publication_ready = self.durability_ready;
             let capacity = self.engine.read_capacity_generation();
             let mut completed_block_read = capacity != self.read_capacity_generation;
             self.read_capacity_generation = capacity;
+            // A client whose peer closed (a driver's close: Terminate, then
+            // the socket) runs its last step and is torn down before this
+            // turn's other events: a query another session sent after that
+            // close must not see the session's temporary objects or locks.
+            let mut closed_clients = false;
+            for i in 0..n {
+                let event = self.reactor.event(i);
+                if event.readable && event.eof && self.client_token(event.token) {
+                    self.dispatch(event.token, true, event.writable, publication_ready);
+                    closed_clients = true;
+                }
+            }
+            if closed_clients {
+                self.drain_query_dispatches();
+            }
             for i in 0..n {
                 let event = self.reactor.event(i);
                 if event.token == SHUTDOWN_TOKEN {
@@ -1551,7 +1631,8 @@ impl Server {
                 } else if event.token == OPERATIONS_LISTENER_TOKEN {
                     self.accept_operations_pending();
                 } else if let Some(slot) = self.block_slot(event.token) {
-                    completed_block_read |= self.advance_block_io(slot)?;
+                    completed_block_read |=
+                        self.advance_block_io(slot).during("advance a block read")?;
                 } else if event.token == WRITER_PROBE_TOKEN {
                     // The owned control GET advances once after this event batch.
                 } else if self.background_io_slot(event.token).is_some() {
@@ -1566,11 +1647,13 @@ impl Server {
                                 event.readable,
                                 event.writable,
                             )
-                        })?;
+                        })
+                        .during("advance a subscription")?;
                     }
                 } else if let Some(slot) = self.operations_slot(event.token) {
                     self.dispatch_operations(slot, event.readable, event.writable);
-                } else {
+                } else if !(event.readable && event.eof) {
+                    // A closed client's event was dispatched above.
                     self.dispatch(
                         event.token,
                         event.readable,
@@ -1584,7 +1667,8 @@ impl Server {
             }
             // Reconcile a cancelled control descriptor before other clients
             // can open sockets and reuse its integer descriptor.
-            self.sync_writer_probe_interest()?;
+            self.sync_writer_probe_interest()
+                .during("reconcile the writer probe")?;
             self.advance_operations_probes();
             self.drain_query_dispatches();
             if publication_ready {
@@ -1613,7 +1697,8 @@ impl Server {
             self.with_reactor_workspace(|server| {
                 server.finish_detached_commits();
                 server.advance_subscription_commits()
-            })?;
+            })
+            .during("finish detached and subscription commits")?;
             if self.durability_ready
                 && (self.engine.durable_lsn() > before_durable
                     || self.engine.commit_slot_releases() != commit_slots)
@@ -1624,23 +1709,28 @@ impl Server {
             }
             if self.engine.fatal_commit_failure().is_some() {
                 self.shutdown();
-                return Err(std::io::Error::from(std::io::ErrorKind::Other));
+                return Err(std::io::Error::from(std::io::ErrorKind::Other))
+                    .during("complete a commit");
             }
             if self.durability_ready {
                 self.process_committed_side_effects();
                 self.with_reactor_workspace(|server| {
                     server.pump_replication_streams();
-                    server.reconcile_subscriptions()?;
+                    server
+                        .reconcile_subscriptions()
+                        .during("reconcile subscriptions")?;
                     for slot in 0..server.subscriptions.len() {
                         let worker = &server.subscriptions[slot];
                         if worker.registered_fd.is_some()
                             && !worker.apply.awaiting_durability()
                             && worker.client.has_buffered_frame()
                         {
-                            server.advance_subscription(slot, false, true, false)?;
+                            server
+                                .advance_subscription(slot, false, true, false)
+                                .during("apply a buffered subscription frame")?;
                         }
                     }
-                    Ok::<(), std::io::Error>(())
+                    Ok(())
                 })?;
             }
             if RELOAD_REQUESTED.swap(false, Ordering::SeqCst)
@@ -1693,9 +1783,12 @@ impl Server {
             }
             // Maintenance and its awakened queries can open new requests.
             // Register their final sockets before the next blocking wait.
-            self.sync_block_read_interest()?;
-            self.sync_background_io_interest()?;
-            self.sync_writer_probe_interest()?;
+            self.sync_block_read_interest()
+                .during("register block reads")?;
+            self.sync_background_io_interest()
+                .during("register background requests")?;
+            self.sync_writer_probe_interest()
+                .during("register the writer probe")?;
         }
         self.shutdown();
         Ok(())
@@ -1906,14 +1999,14 @@ impl Server {
         self.query_dispatches.push(dispatch);
     }
 
-    /// Runs every queued dispatch on the SQL workers and waits for them,
-    /// then completes each in queue order.
     /// Runs reactor-side engine work (subscription apply, logical
-    /// replication output, detached commits) on a borrowed query workspace.
-    /// The reactor runs only between batches, when every worker handle has
-    /// returned its workspace to the pool and no workspace holds statement
-    /// state, so the reactor takes one, then returns it cleared before any
-    /// batch runs again.
+    /// replication output, detached commits, session teardown) on a
+    /// borrowed query workspace. The reactor runs only between batches,
+    /// when every worker handle has returned its workspace to the pool and
+    /// no workspace holds statement state, so the reactor takes one, then
+    /// returns it cleared before any batch runs again. A batch needs that
+    /// workspace, so waiters the work wakes ([`Server::wake_waiters`]) run
+    /// after it is returned.
     fn with_reactor_workspace<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> R {
         if self.reactor_workspace {
             return work(self);
@@ -1925,9 +2018,16 @@ impl Server {
         self.reactor_workspace = false;
         self.engine.release_query_workspace();
         self.engine.release_query_workspace_rows(workspace);
+        match core::mem::replace(&mut self.reactor_wakes, ReactorWakes::None) {
+            ReactorWakes::None => {}
+            ReactorWakes::Lock => self.wake_lock_waiters(),
+            ReactorWakes::Io => self.wake_io_waiters(),
+        }
         result
     }
 
+    /// Runs every queued dispatch on the SQL workers and waits for them,
+    /// then completes each in queue order.
     fn drain_query_dispatches(&mut self) {
         assert!(
             !self.reactor_workspace,
@@ -3583,6 +3683,11 @@ impl Server {
     }
 
     fn wake_waiters(&mut self, retry_io_waiters: bool) {
+        if self.reactor_workspace {
+            // Waking runs a batch, which needs the borrowed workspace back.
+            self.reactor_wakes = self.reactor_wakes.with(retry_io_waiters);
+            return;
+        }
         // A finished statement can release the cache space a waiter needs.
         self.engine.observe_cache_capacity();
         // A retry can itself abort a deadlock victim and release locks. Loop
@@ -4581,6 +4686,19 @@ pos3ql_sql_workers_reload_failures_total {}\n\
 
     fn operations_token(slot: usize) -> u64 {
         OPERATIONS_TOKEN_BASE + slot as u64
+    }
+
+    /// Whether `token` names a client connection: every token the event
+    /// loop does not route elsewhere.
+    fn client_token(&self, token: u64) -> bool {
+        token != SHUTDOWN_TOKEN
+            && token != LISTENER_TOKEN
+            && token != OPERATIONS_LISTENER_TOKEN
+            && token != WRITER_PROBE_TOKEN
+            && self.block_slot(token).is_none()
+            && self.background_io_slot(token).is_none()
+            && self.subscription_slot(token).is_none()
+            && self.operations_slot(token).is_none()
     }
 
     pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
@@ -6159,8 +6277,8 @@ mod tests {
         // Concurrent increments of one row and of separate rows, in
         // autocommit and in transaction blocks, serial keys, foreign-key
         // checks and a trigger's insert are all kept, and the writing
-        // statements, their checks, triggers and commits run in shared steps
-        // beside each other: none takes an exclusive step.
+        // statements, their checks and commits run in shared steps beside
+        // each other: only trigger bodies take an exclusive step.
         let worker_steps = |name: &str| -> f64 {
             let metrics = fetch_metrics(operations);
             (0..4)
@@ -6186,9 +6304,10 @@ mod tests {
                         connection
                             .query("UPDATE accounts SET v = v + 1 WHERE id = 5")
                             .unwrap();
-                        // A serial key takes its value beside other writers, a
-                        // trigger inserts an audit row, and a foreign key's
-                        // check locks its parent row, all in shared steps.
+                        // A serial key takes its value beside other writers
+                        // and a foreign key's check locks its parent row in
+                        // shared steps; the insert stops before its trigger's
+                        // body, which inserts an audit row exclusively.
                         connection
                             .query(&format!("INSERT INTO events (writer) VALUES ({writer})"))
                             .unwrap();
@@ -6218,11 +6337,12 @@ mod tests {
             .into_iter()
             .map(|writer| writer.join().unwrap())
             .collect();
-        // Each round's seven statements and their commits ran shared.
+        // Each round's seven statements and their commits started shared;
+        // only the trigger body of each round's event insert ran exclusively.
         let shared = worker_steps("shared_steps") - shared_before;
         let exclusive = worker_steps("steps") - steps_before - shared;
         assert!(
-            shared >= (WRITERS * ROUNDS * 7) as f64 && exclusive == 0.0,
+            shared >= (WRITERS * ROUNDS * 7) as f64 && exclusive == (WRITERS * ROUNDS) as f64,
             "writers ran {shared} shared and {exclusive} exclusive steps"
         );
         drop(connections);
@@ -6492,6 +6612,237 @@ mod tests {
         assert_eq!(decoded, b"BRIC");
         drop(walsender);
         drop(control);
+        super::on_signal(libc::SIGTERM);
+        server.join().unwrap();
+    }
+
+    /// CREATE SUBSCRIPTION connects to its publisher from the reactor; the
+    /// failed connection's outcome wakes the waiting statement, which
+    /// reports it, after the reactor has returned its borrowed workspace.
+    #[test]
+    fn subscription_connect_failures_wake_their_statement() {
+        let (server, address, _operations) = start_four_worker_server("sub-refused", |_| {});
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = refused.local_addr().unwrap().port();
+        drop(refused);
+        let mut session = TestClient::connect(address);
+        for round in 0..3 {
+            let error = session
+                .extended(&format!(
+                    "CREATE SUBSCRIPTION refused_{round} CONNECTION \
+                     'host=127.0.0.1 port={port} user=postgres dbname=postgres sslmode=disable' \
+                     PUBLICATION nothing"
+                ))
+                .unwrap_err();
+            assert!(error.0.starts_with("08"), "round {round}: {error:?}");
+            assert_eq!(session.value("SELECT 1"), "1");
+        }
+        drop(session);
+        super::on_signal(libc::SIGTERM);
+        server.join().unwrap();
+    }
+
+    /// Statements start beside commits that install: a reader or block that
+    /// selects its snapshot while another transaction's commit installs
+    /// waits for it, through both protocols, and never sees the wait.
+    #[test]
+    fn statements_wait_for_installing_commits() {
+        let (server, address, _operations) = start_four_worker_server("install-wait", |config| {
+            config.max_prepared_transactions = 8;
+        });
+        let mut control = TestClient::connect(address);
+        control
+            .query(
+                "CREATE SEQUENCE install_ids; \
+                 CREATE TABLE install_rows (client int, row int, id bigint); \
+                 CREATE TABLE install_counts (client int PRIMARY KEY, transactions int); \
+                 INSERT INTO install_counts SELECT g, 0 FROM generate_series(0, 5) g",
+            )
+            .unwrap();
+        let clients: Vec<_> = (0..6)
+            .map(|client| {
+                std::thread::spawn(move || {
+                    let mut session = TestClient::connect(address);
+                    let mut run = |sql: &str| {
+                        session
+                            .extended(sql)
+                            .unwrap_or_else(|error| panic!("client {client}: {sql}: {error:?}"))
+                    };
+                    let mut acknowledged = 0;
+                    for row in 0..60 {
+                        let insert = format!(
+                            "INSERT INTO install_rows VALUES ({client}, {row}, \
+                             nextval('install_ids')) RETURNING id"
+                        );
+                        match (row + client) % 5 {
+                            0 | 1 => {
+                                run(&insert);
+                            }
+                            2 => {
+                                run("BEGIN");
+                                run(&format!(
+                                    "UPDATE install_counts SET transactions = transactions + 1 \
+                                     WHERE client = {client}"
+                                ));
+                                run(&insert);
+                                if row % 2 == 0 {
+                                    run(&format!("PREPARE TRANSACTION 'install_{client}_{row}'"));
+                                    run(&format!("COMMIT PREPARED 'install_{client}_{row}'"));
+                                } else {
+                                    run("COMMIT");
+                                }
+                            }
+                            3 => {
+                                let rows = run(&format!(
+                                    "SELECT count(*) FROM install_rows WHERE client = {client}"
+                                ));
+                                assert_eq!(rows[0][0].as_deref(), Some(&*acknowledged.to_string()));
+                                continue;
+                            }
+                            _ => {
+                                run("BEGIN ISOLATION LEVEL REPEATABLE READ");
+                                run("DECLARE scan CURSOR FOR SELECT g FROM generate_series(1, 300) g");
+                                assert_eq!(run("FETCH 200 FROM scan").len(), 200);
+                                assert_eq!(run("FETCH 200 FROM scan").len(), 100);
+                                run("COMMIT");
+                                continue;
+                            }
+                        }
+                        acknowledged += 1;
+                    }
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().unwrap();
+        }
+        assert_eq!(
+            control.value("SELECT count(*) = count(DISTINCT id) FROM install_rows"),
+            "t"
+        );
+        drop(control);
+        super::on_signal(libc::SIGTERM);
+        server.join().unwrap();
+    }
+
+    /// A row trigger fired by a writing statement on a SQL worker runs
+    /// PL/pgSQL whose domain check calls a volatile function, which needs
+    /// the exclusive step: the statement waits for it and completes, as in
+    /// PostgreSQL 18, with the memtable in memory and forced to spill
+    /// (fixture `265_trigger_input_visibility.sql`). Each run uses a new
+    /// session: PL/pgSQL coerces the literal and checks the domain when it
+    /// first plans the statement, so a session checks it once.
+    #[test]
+    fn trigger_bodies_wait_for_the_exclusive_step() {
+        fn plain(_: &mut crate::config::Config) {}
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let setup = [
+            "CREATE TABLE trigger_input_rows(id integer PRIMARY KEY)",
+            "CREATE TABLE trigger_input_audit(stage text, visible integer, value integer)",
+            "CREATE SEQUENCE trigger_input_ticks",
+            "CREATE FUNCTION trigger_input_check(v integer) RETURNS boolean \
+             LANGUAGE plpgsql VOLATILE AS $$ \
+             BEGIN \
+                 INSERT INTO trigger_input_audit VALUES \
+                     ('check', (SELECT count(*) FROM trigger_input_rows), v); \
+                 RETURN v > 0 AND (SELECT count(*) FROM trigger_input_rows) = 1; \
+             END $$",
+            "CREATE DOMAIN trigger_input_positive AS integer CHECK(trigger_input_check(VALUE))",
+            "CREATE FUNCTION trigger_input_after() RETURNS trigger LANGUAGE plpgsql VOLATILE AS $$ \
+             DECLARE marker text := repeat('a', 8192); \
+             BEGIN \
+                 PERFORM nextval('trigger_input_ticks'); \
+                 INSERT INTO trigger_input_audit VALUES \
+                     ('before', (SELECT count(*) FROM trigger_input_rows), 0); \
+                 FOR counter IN 1..1 LOOP \
+                     marker := marker || counter::text; \
+                     PERFORM '{1}'::trigger_input_positive[]; \
+                     INSERT INTO trigger_input_audit VALUES \
+                         ('after', (SELECT count(*) FROM trigger_input_rows), length(marker)); \
+                 END LOOP; \
+                 RETURN NEW; \
+             END $$",
+            "CREATE TRIGGER trigger_input_after AFTER INSERT ON trigger_input_rows \
+             FOR EACH ROW EXECUTE FUNCTION trigger_input_after()",
+        ];
+        let check = "SELECT (SELECT count(*) FROM trigger_input_rows), \
+                     (SELECT count(*) FROM trigger_input_audit), \
+                     (SELECT count(*) FROM trigger_input_audit WHERE stage = 'before'), \
+                     (SELECT count(*) FROM trigger_input_audit WHERE stage = 'check'), \
+                     (SELECT count(*) FROM trigger_input_audit WHERE stage = 'after'), \
+                     (SELECT min(visible) FROM trigger_input_audit), \
+                     (SELECT value FROM trigger_input_audit WHERE stage = 'after'), \
+                     nextval('trigger_input_ticks')";
+        let expected: Vec<Option<String>> = ["1", "3", "1", "1", "1", "1", "8193", "2"]
+            .into_iter()
+            .map(|value| Some(value.to_owned()))
+            .collect();
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("trigger-wait", plain), ("trigger-wait-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            let mut control = TestClient::connect(address);
+            for statement in setup {
+                control.query(statement).unwrap();
+            }
+            let runs: [(&str, Run); 2] = [
+                ("simple", TestClient::query),
+                ("extended", TestClient::extended),
+            ];
+            for (protocol, run) in runs {
+                control
+                    .query(
+                        "TRUNCATE trigger_input_rows, trigger_input_audit; \
+                         ALTER SEQUENCE trigger_input_ticks RESTART",
+                    )
+                    .unwrap();
+                let mut session = TestClient::connect(address);
+                run(&mut session, "INSERT INTO trigger_input_rows VALUES (1)")
+                    .unwrap_or_else(|error| panic!("{name} {protocol}: {error:?}"));
+                assert_eq!(
+                    session.query(check).unwrap(),
+                    std::slice::from_ref(&expected),
+                    "{name} {protocol}"
+                );
+            }
+            drop(control);
+            super::on_signal(libc::SIGTERM);
+            server.join().unwrap();
+        }
+    }
+
+    /// A session's temporary relations end with its connection: a query
+    /// another session sends after a client sent Terminate and closed its
+    /// socket finds none of them, even when both reach the server in one
+    /// reactor turn.
+    #[test]
+    fn closed_sessions_leave_no_temporary_relations() {
+        use std::io::Write;
+        let (server, address, _operations) = start_four_worker_server("temp-close", |_| {});
+        let mut observer = TestClient::connect(address);
+        let count = "SELECT count(*) FROM pg_class WHERE relpersistence = 't'";
+        for round in 0..40 {
+            let mut session = TestClient::connect(address);
+            session
+                .query(
+                    "CREATE TEMP TABLE kept (id int PRIMARY KEY) ON COMMIT PRESERVE ROWS; \
+                     CREATE TEMP SEQUENCE kept_seq; INSERT INTO kept VALUES (1)",
+                )
+                .unwrap();
+            assert_eq!(observer.value(count), "3", "round {round}");
+            // As a driver's close: Terminate, then the socket closes without
+            // waiting for the server.
+            session.stream.write_all(b"X\0\0\0\x04").unwrap();
+            drop(session);
+            let rows = observer.extended(count).unwrap();
+            assert_eq!(rows, [[Some("0".to_owned())]], "round {round}");
+        }
+        drop(observer);
         super::on_signal(libc::SIGTERM);
         server.join().unwrap();
     }

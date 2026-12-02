@@ -6571,6 +6571,12 @@ fn prepare_trigger_firing<'values, 'schema, 'rows>(
             "built-in trigger function reached the routine firing path"
         ));
     };
+    // A trigger function's body runs in an exclusive step. Its expressions
+    // keep no invocation log of their own, so a wait inside one (for a
+    // volatile call that needs the exclusive step) could not resume there;
+    // the writing statement stops here instead, before the body's first
+    // effect, and resumes exclusively as after a row-lock wait.
+    crate::sql::step_gate::require_exclusive()?;
     context.load_plpgsql()?;
     // A trigger's OLD and NEW hold no virtual generated column's value, which
     // PostgreSQL computes only when a query reads the table. A BEFORE

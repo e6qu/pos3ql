@@ -123,9 +123,9 @@ impl<'a> ArenaRows<'a> {
 /// their check options and defaults, and the authorization they write it
 /// with.
 #[derive(Clone, Copy)]
-pub(super) struct TriggerMergeTarget<'a> {
-    pub(super) view: usize,
-    pub(super) above: Option<MergeViewTarget<'a>>,
+pub(crate) struct TriggerMergeTarget<'a> {
+    pub(crate) view: usize,
+    pub(crate) above: Option<MergeViewTarget<'a>>,
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]

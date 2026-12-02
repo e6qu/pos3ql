@@ -2317,6 +2317,7 @@ impl<'a> RelationTargets<'a> {
         target_exposed: &'a str,
         joined: &'a [Joined<'a>],
         values: bool,
+        copied: bool,
         tree: bool,
         merge: &'e crate::sql::ast::Merge<'e>,
         preserves_target: bool,
@@ -2358,7 +2359,14 @@ impl<'a> RelationTargets<'a> {
             None,
             arena,
         );
-        lists.merge_lists(values, tree, merge, preserves_target, join_conditions)
+        lists.merge_lists(
+            values,
+            copied,
+            tree,
+            merge,
+            preserves_target,
+            join_conditions,
+        )
     }
 
     /// The text `relation.name` with `relation` quoted as needed.
@@ -2431,6 +2439,7 @@ impl<'a> RelationTargets<'a> {
     fn merge_lists<'e>(
         &self,
         values: bool,
+        copied: bool,
         tree: bool,
         merge: &'e crate::sql::ast::Merge<'e>,
         preserves_target: bool,
@@ -2569,7 +2578,8 @@ impl<'a> RelationTargets<'a> {
                 return Ok(None);
             }
         }
-        let mark = if values {
+        // A source other than a stored table is marked by a copy of its row.
+        let mark = if values || copied {
             MergeRead {
                 entry: whole_row(1)?,
                 held: HashColumn::WholeRow,

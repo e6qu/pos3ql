@@ -1866,7 +1866,7 @@ pub(crate) use sql_function_execution::{
 mod engine_triggers;
 mod plpgsql_conditions;
 pub(crate) use engine_triggers::{engine_required, run_pending_trigger};
-mod merge_view;
+pub(crate) mod merge_view;
 mod row_conflicts;
 mod row_progress;
 mod trigger_firing;
@@ -8157,7 +8157,7 @@ fn next_auto_value<'x>(
     clippy::large_enum_variant,
     reason = "the fixed arbiter array is bounded and cannot allocate after startup"
 )]
-enum Arbiter<'a> {
+pub(crate) enum Arbiter<'a> {
     Any,
     /// `ON CONSTRAINT` naming an immediate exclusion constraint (DO NOTHING
     /// only), by position in the definition's exclusions.
@@ -8182,7 +8182,7 @@ struct KeyArbiter<'a> {
 /// Every unique key `infer_arbiter_indexes` infers for a target: a row
 /// conflicts when it equals another on any of them.
 #[derive(Clone, Copy)]
-struct KeyArbiters<'a> {
+pub(crate) struct KeyArbiters<'a> {
     keys: [Option<KeyArbiter<'a>>; MAX_KEY_ARBITERS],
 }
 
@@ -8473,7 +8473,7 @@ fn deferrable_arbiter<Definition0: crate::storage::DefinitionBacking>(
 
 /// Resolves an `ON CONFLICT` clause's arbiter, raising PostgreSQL's analysis
 /// errors (a data-independent step: it runs even when no row conflicts).
-fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking>(
+pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
     def: &crate::storage::TableDefinition<Definition0>,
     oc: &super::ast::OnConflict<'a>,
@@ -8524,6 +8524,16 @@ fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking>(
             }
             want[n] = index as u16;
             n += 1;
+        }
+        // The target's `WHERE` is analysed as an index predicate.
+        if let Some(subquery) = oc.target_where.and_then(Expr::first_subquery) {
+            return Err(crate::sql::error_position::at_node(
+                sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot use subquery in index predicate"
+                ),
+                subquery,
+            ));
         }
         let arbiters = inferred_arbiters(storage, def, oc, &want[..n], txid, arena)?;
         if arbiters.iter().next().is_none() {
@@ -86627,35 +86637,15 @@ pub(crate) fn merge<'a>(
     progress: Option<&mut RowProgress>,
     outer: Option<&dyn ColumnLookup<'a>>,
 ) -> Outcome {
-    use crate::sql::ast::MergeActionRef as MergeAction;
-    let target_qual = crate::sql::ast::QualName {
-        schema: statement.target.schema,
-        name: statement.target.name,
+    let route = match merge_route(storage, statement, txn.txid, arena) {
+        Ok(route) => route,
+        Err(error) => return sql_fail(error),
     };
-    let resolved = storage.resolve_relation(target_qual.schema, target_qual.name, txn.txid);
-    if let Some(target) = resolved
-        && let Err(error) = reject_merge_rules(storage, target, txn.txid)
-    {
-        return sql_fail(error);
-    }
-    let Some(crate::storage::ResolvedRelation::View(view_slot)) = resolved else {
-        return merge_target(
-            storage, txn, statement, arena, params, services, responder, capture, progress, outer,
-            None,
-        );
-    };
-    // A view whose every writing action has an INSTEAD OF row trigger is the
-    // MERGE's result relation, as PostgreSQL's `view_has_instead_trigger`
-    // decides.
-    if merge_view::merge_is_trigger_updatable(storage, view_slot, statement, txn.txid) {
-        return merge_view::merge_through_instead_triggers(
+    match route {
+        MergeRoute::Target(statement, view_target) => merge_target(
             storage,
             txn,
             statement,
-            merge_view::TriggerMergeTarget {
-                view: view_slot,
-                above: None,
-            },
             arena,
             params,
             services,
@@ -86663,7 +86653,58 @@ pub(crate) fn merge<'a>(
             capture,
             progress,
             outer,
-        );
+            view_target,
+        ),
+        MergeRoute::Triggers(statement, target) => merge_view::merge_through_instead_triggers(
+            storage, txn, statement, target, arena, params, services, responder, capture, progress,
+            outer,
+        ),
+    }
+}
+
+/// The relation a `MERGE` writes, as PostgreSQL's rewriter routes it: its
+/// table, an automatically updatable view's base table under the views'
+/// filters, or a view whose `INSTEAD OF` row triggers write each action.
+pub(crate) enum MergeRoute<'a> {
+    Target(&'a crate::sql::ast::Merge<'a>, Option<MergeViewTarget<'a>>),
+    Triggers(
+        &'a crate::sql::ast::Merge<'a>,
+        merge_view::TriggerMergeTarget<'a>,
+    ),
+}
+
+/// Routes `statement` (`RewriteQuery` for a `MERGE`), raising the
+/// rewriter's errors: rules on the target, a view no action can write, and
+/// the privileges a view's owner and the session need.
+pub(crate) fn merge_route<'a>(
+    storage: &Storage,
+    statement: &'a crate::sql::ast::Merge<'a>,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<MergeRoute<'a>, SqlError> {
+    use crate::sql::ast::MergeActionRef as MergeAction;
+    let target_qual = crate::sql::ast::QualName {
+        schema: statement.target.schema,
+        name: statement.target.name,
+    };
+    let resolved = storage.resolve_relation(target_qual.schema, target_qual.name, txid);
+    if let Some(target) = resolved {
+        reject_merge_rules(storage, target, txid)?;
+    }
+    let Some(crate::storage::ResolvedRelation::View(view_slot)) = resolved else {
+        return Ok(MergeRoute::Target(statement, None));
+    };
+    // A view whose every writing action has an INSTEAD OF row trigger is the
+    // MERGE's result relation, as PostgreSQL's `view_has_instead_trigger`
+    // decides.
+    if merge_view::merge_is_trigger_updatable(storage, view_slot, statement, txid) {
+        return Ok(MergeRoute::Triggers(
+            statement,
+            merge_view::TriggerMergeTarget {
+                view: view_slot,
+                above: None,
+            },
+        ));
     }
     // PostgreSQL rejects a view that is not automatically updatable for the
     // first action that has no INSTEAD OF trigger to write it.
@@ -86677,120 +86718,120 @@ pub(crate) fn merge<'a>(
         };
         let event = merge_view::merge_action_event(when.action()).unwrap_or(0);
         events |= event;
-        if merge_view::view_has_instead_trigger(storage, view_slot, event, txn.txid) {
+        if merge_view::view_has_instead_trigger(storage, view_slot, event, txid) {
             continue;
         }
-        if let Err(error) =
-            super::query::resolve_view_for_dml(storage, target_qual, txn.txid, arena, write)
-        {
-            return sql_fail(error);
-        }
+        super::query::resolve_view_for_dml(storage, target_qual, txid, arena, write)?;
     }
-    if let Err(error) =
-        merge_view::reject_partial_merge_triggers(storage, view_slot, statement, txn.txid)
-    {
-        return sql_fail(error);
-    }
-    let view =
-        match super::query::resolve_view_for_merge(storage, target_qual, txn.txid, arena, events) {
-            Ok(Some(view)) => view,
-            Ok(None) => {
-                return sql_fail(sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "MERGE target view is absent during rewriting"
-                ));
-            }
-            Err(error) => return sql_fail(error),
-        };
+    merge_view::reject_partial_merge_triggers(storage, view_slot, statement, txid)?;
+    let Some(view) =
+        super::query::resolve_view_for_merge(storage, target_qual, txid, arena, events)?
+    else {
+        return Err(sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "MERGE target view is absent during rewriting"
+        ));
+    };
     // The levels can end at a view that writes itself, as PostgreSQL's
     // rewriter then targets it with the MERGE.
     let base_triggered = match view.base_view {
         Some(base) => {
             let target = crate::storage::ResolvedRelation::View(base);
-            if let Err(error) = reject_merge_rules(storage, target, txn.txid) {
-                return sql_fail(error);
-            }
-            if merge_view::merge_is_trigger_updatable(storage, base, statement, txn.txid) {
+            reject_merge_rules(storage, target, txid)?;
+            if merge_view::merge_is_trigger_updatable(storage, base, statement, txid) {
                 Some(base)
             } else {
-                if let Err(error) =
-                    merge_view::reject_partial_merge_triggers(storage, base, statement, txn.txid)
-                {
-                    return sql_fail(error);
-                }
+                merge_view::reject_partial_merge_triggers(storage, base, statement, txid)?;
                 None
             }
         }
         None => None,
     };
-    let original = match arena.alloc(Stmt::Merge(*statement)) {
-        Ok(original) => &*original,
-        Err(_) => return sql_fail(super::query::arena_full_pub()),
-    };
-    let rewrite = match super::query::rewrite_view_dml(
-        original,
-        target_qual.name,
-        &view,
-        storage,
-        txn.txid,
-        arena,
-    ) {
-        Ok(rewrite) => rewrite,
-        Err(error) => return sql_fail(error),
-    };
+    let original = &*arena
+        .alloc(Stmt::Merge(*statement))
+        .map_err(|_| super::query::arena_full_pub())?;
+    let rewrite =
+        super::query::rewrite_view_dml(original, target_qual.name, &view, storage, txid, arena)?;
     let Stmt::Merge(rewritten) = rewrite.statement else {
         unreachable!("MERGE rewrite keeps its statement kind")
     };
-    let authorization = match require_merge_view_privileges(
-        storage, original, statement, &view, &rewrite, txn.txid, arena,
-    ) {
-        Ok(authorization) => authorization,
-        Err(error) => return sql_fail(error),
-    };
+    let authorization =
+        require_merge_view_privileges(storage, original, statement, &view, &rewrite, txid, arena)?;
     // The views' filters select the target rows before the join, as
     // PostgreSQL applies them as security quals of the target.
-    let view_target = match (
-        view.filter_over(view.base.name, None, storage, txn.txid, arena),
-        view.view_check(storage, txn.txid, arena),
-    ) {
-        (Ok(filter), Ok(check)) => MergeViewTarget {
-            filter,
-            check,
-            authorization,
-        },
-        (Err(error), _) | (_, Err(error)) => return sql_fail(error),
+    let view_target = MergeViewTarget {
+        filter: view.filter_over(view.base.name, None, storage, txid, arena)?,
+        check: view.view_check(storage, txid, arena)?,
+        authorization,
     };
-    if let Some(base) = base_triggered {
-        return merge_view::merge_through_instead_triggers(
-            storage,
-            txn,
+    Ok(match base_triggered {
+        Some(base) => MergeRoute::Triggers(
             rewritten,
             merge_view::TriggerMergeTarget {
                 view: base,
                 above: Some(view_target),
             },
-            arena,
-            params,
-            services,
-            responder,
-            capture,
-            progress,
-            outer,
-        );
+        ),
+        None => MergeRoute::Target(rewritten, Some(view_target)),
+    })
+}
+
+/// The target columns a `MERGE` reads (its target's `selectedCols`): in its
+/// join condition, its actions' conditions and values, and `RETURNING`.
+/// Reading any makes the target's `SELECT` row-security policies filter it.
+pub(crate) fn merge_target_reads<Definition0: crate::storage::DefinitionBacking>(
+    statement: &crate::sql::ast::Merge<'_>,
+    def: &crate::storage::TableDefinition<Definition0>,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+) -> Result<ColumnSet, SqlError> {
+    use crate::sql::ast::MergeActionRef as MergeAction;
+    let target_alias = statement.target_alias.or(Some(statement.target.name));
+    let mut columns =
+        expression_dml_target_columns(statement.on, def, target_alias, storage, txid, arena)?;
+    for when in statement.whens {
+        if let Some(expression) = when.condition() {
+            columns |=
+                expression_dml_target_columns(expression, def, target_alias, storage, txid, arena)?;
+        }
+        match when.action() {
+            MergeAction::Update(assignments) => {
+                for (_, expression) in assignments {
+                    columns |= expression_dml_target_columns(
+                        expression,
+                        def,
+                        target_alias,
+                        storage,
+                        txid,
+                        arena,
+                    )?;
+                }
+            }
+            MergeAction::Insert { values, .. } => {
+                for expression in values {
+                    columns |= expression_dml_target_columns(
+                        expression,
+                        def,
+                        target_alias,
+                        storage,
+                        txid,
+                        arena,
+                    )?;
+                }
+            }
+            MergeAction::Delete | MergeAction::DoNothing => {}
+        }
     }
-    merge_target(
+    columns |= returning_dml_target_columns(
+        statement.returning,
+        def,
+        statement.target_alias,
         storage,
-        txn,
-        rewritten,
+        txid,
         arena,
-        params,
-        services,
-        responder,
-        capture,
-        progress,
-        outer,
-        Some(view_target),
-    )
+    )?;
+    Ok(columns)
 }
 
 /// PostgreSQL's rewriter refuses a MERGE whose target has an enabled
@@ -86842,10 +86883,10 @@ fn reject_merge_rules(
 
 /// The rules of the auto-updatable view a MERGE writes through.
 #[derive(Clone, Copy)]
-struct MergeViewTarget<'a> {
+pub(crate) struct MergeViewTarget<'a> {
     /// Every view level's filter over the base table: target rows outside
     /// the view are not candidates.
-    filter: Option<&'a Expr<'a>>,
+    pub(crate) filter: Option<&'a Expr<'a>>,
     check: ViewCheck<'a>,
     /// The authorization the base table is checked with.
     authorization: DmlAuthorization,
@@ -86944,14 +86985,28 @@ fn merge_condition_holds<'a, R: ColumnLookup<'a>>(
 
 /// A MERGE source as `SELECT * FROM <source>`, narrowed to the columns the
 /// statement reads when it names them all.
-struct MergeSource<'a> {
+pub(crate) struct MergeSource<'a> {
     alias: &'a str,
     members: MergeSourceMembers<'a>,
-    select: crate::sql::ast::Select<'a>,
+    /// The query that reads the source's rows.
+    pub(crate) select: crate::sql::ast::Select<'a>,
     def: crate::storage::RelationDefinition<'a>,
 }
 
-fn merge_source<'a>(
+impl<'a> MergeSource<'a> {
+    /// The join source's members: each one's name and the source columns
+    /// it reads, which the statement's conditions qualify by its name.
+    pub(crate) fn member_columns(
+        &self,
+    ) -> impl Iterator<Item = (&'a str, &'a [crate::storage::ColumnMeta])> + '_ {
+        self.members
+            .members
+            .iter()
+            .map(|&(name, first, count)| (name, &self.def.columns[first..first + count]))
+    }
+}
+
+pub(crate) fn merge_source<'a>(
     storage: &Storage,
     statement: &'a crate::sql::ast::Merge<'a>,
     txid: u32,
@@ -87318,69 +87373,11 @@ fn merge_target<'a>(
         Ok(selection) => selection,
         Err(error) => return sql_fail(error),
     };
-    let target_alias = statement.target_alias.or(Some(statement.target.name));
     let (update_columns, insert_columns) = match merge_written_columns(statement, def) {
         Ok(columns) => columns,
         Err(error) => return sql_fail(error),
     };
-    let reads_target = match (|| -> Result<ColumnSet, SqlError> {
-        let mut columns = expression_dml_target_columns(
-            statement.on,
-            def,
-            target_alias,
-            storage,
-            txn.txid,
-            arena,
-        )?;
-        for when in statement.whens {
-            if let Some(expression) = when.condition() {
-                columns |= expression_dml_target_columns(
-                    expression,
-                    def,
-                    target_alias,
-                    storage,
-                    txn.txid,
-                    arena,
-                )?;
-            }
-            match when.action() {
-                MergeAction::Update(assignments) => {
-                    for (_, expression) in assignments {
-                        columns |= expression_dml_target_columns(
-                            expression,
-                            def,
-                            target_alias,
-                            storage,
-                            txn.txid,
-                            arena,
-                        )?;
-                    }
-                }
-                MergeAction::Insert { values, .. } => {
-                    for expression in values {
-                        columns |= expression_dml_target_columns(
-                            expression,
-                            def,
-                            target_alias,
-                            storage,
-                            txn.txid,
-                            arena,
-                        )?;
-                    }
-                }
-                MergeAction::Delete | MergeAction::DoNothing => {}
-            }
-        }
-        columns |= returning_dml_target_columns(
-            statement.returning,
-            def,
-            statement.target_alias,
-            storage,
-            txn.txid,
-            arena,
-        )?;
-        Ok(columns)
-    })() {
+    let reads_target = match merge_target_reads(statement, def, storage, txn.txid, arena) {
         Ok(reads) => reads,
         Err(error) => return sql_fail(error),
     };
@@ -88075,7 +88072,7 @@ fn merge_target<'a>(
         merge_source_planned_rows(storage, statement, source_rows.len(), txn.txid);
     let (join_plan, source_outer) = match (planned_target_rows, planned_source_rows) {
         (Some(target), Some(source)) => (join_plan, join_plan.source_outer(target, source)),
-        _ => (join_plan.unplanned(), true),
+        _ => join_plan.unplanned(),
     };
     // A relation planned without rows costs nothing to scan.
     let inner_planned_rows = if source_outer {
@@ -93191,15 +93188,14 @@ fn materialize_view_rows<'a>(
 
 /// Runs the view's query as of `txid` and hands each encoded row to `sink`.
 /// Returns the part of the selection's predicate left to evaluate per row.
-fn select_view_rows<'a>(
+/// The query that reads a view's rows: its stored query, expanded under
+/// the path it was created with.
+pub(crate) fn view_row_query<'a>(
     storage: &Storage,
-    txid: u32,
     view_slot: usize,
-    selection: ViewRowSelection<'_, 'a>,
+    txid: u32,
     arena: &'a Arena,
-    execution: TriggerQueryExecution<'_, '_, 'a>,
-    sink: &mut dyn FnMut(&'a [u8]) -> Result<(), SqlError>,
-) -> Result<Option<&'a Expr<'a>>, SqlError> {
+) -> Result<&'a crate::sql::ast::Select<'a>, SqlError> {
     let user = crate::sql::eval::funcs::system::session_user_owned();
     let query = storage.snapshot_view_query(view_slot, txid, arena)?;
     let path = storage.compute_path(query.creation_path.as_str(), user.as_str(), txid);
@@ -93215,8 +93211,19 @@ fn select_view_rows<'a>(
         dependencies.view(),
         arena,
     )?;
-    let select =
-        super::query::expand_stored_query(select, storage, txid, path, dependencies.view(), arena)?;
+    super::query::expand_stored_query(select, storage, txid, path, dependencies.view(), arena)
+}
+
+fn select_view_rows<'a>(
+    storage: &Storage,
+    txid: u32,
+    view_slot: usize,
+    selection: ViewRowSelection<'_, 'a>,
+    arena: &'a Arena,
+    execution: TriggerQueryExecution<'_, '_, 'a>,
+    sink: &mut dyn FnMut(&'a [u8]) -> Result<(), SqlError>,
+) -> Result<Option<&'a Expr<'a>>, SqlError> {
+    let select = view_row_query(storage, view_slot, txid, arena)?;
     let (select, predicate) = super::query::filter_view_rows(
         select,
         selection.predicate,

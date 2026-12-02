@@ -1653,8 +1653,11 @@ costs and return rows in that plan's order; `EXPLAIN` prints the same plan.
 PostgreSQL could choose a path pos3ql does not model, `EXPLAIN` prints the plan
 pos3ql runs, with pos3ql's own costs and figures, in PostgreSQL's format. Plans,
 costs and `EXPLAIN` figures are not part of the compatibility promise; results,
-errors and the output format are. A few `MERGE` shapes and join conditions the
-deparser cannot print still fail `EXPLAIN` with `0A000`.
+errors and the output format are. `EXPLAIN` accepts the statements
+PostgreSQL's grammar explains (`SELECT`, `VALUES`, `TABLE`, `INSERT`,
+`UPDATE`, `DELETE`, `MERGE`, `DECLARE`, `EXECUTE`, `CREATE TABLE AS`,
+`SELECT INTO`, `CREATE MATERIALIZED VIEW` and `REFRESH MATERIALIZED VIEW`)
+and raises PostgreSQL's syntax error at any other.
 
 Index names describe SQL behavior, not PostgreSQL's page layout; native index
 callbacks are not available. MVCC visibility and SQL rechecks decide every

@@ -18,8 +18,6 @@ This guide describes current behavior. Plans, costs, `EXPLAIN` figures and
 row order without `ORDER BY` are not part of pos3ql's
 [public interface](../PLAN.md#the-public-interface): pos3ql will plan for
 object storage ([PLAN.md](../PLAN.md#match-postgresql-at-the-public-interface)).
-`EXPLAIN` still fails with `0A000` for a few `MERGE` shapes and for join keys
-and conditions the deparser cannot print.
 Do not depend on a query returning rows in PostgreSQL's order unless it has an
 `ORDER BY`.
 
@@ -279,6 +277,30 @@ A `MERGE` joins its target and source as PostgreSQL plans relations with
 statistics (`631`, `651`-`653`): a hash join building on the smaller relation,
 or a nested loop over a `Materialize` without an equality; a join keeping both
 sides without an equality fails as PostgreSQL's full join does (`0A000`).
+
+`EXPLAIN` of any other `MERGE` prints the join pos3ql's executor runs, as
+`Merge on` the relation written:
+
+- Without statistics for both relations, a nested loop over the source's rows
+  rescans a `Materialize` copy of the target's, or over the target's rows when
+  only `WHEN NOT MATCHED BY SOURCE` keeps unmatched rows.
+- A source other than a stored table or `VALUES` list (a subquery, function,
+  `WITH` query, join, view, or a table with row security or inheritance
+  children) prints the plan of the query that reads its rows.
+- A view's base table prints under its own name, filtered by the views'
+  conditions; a view written by `INSTEAD OF` triggers prints the view's query
+  as the inner relation of a nested loop over the source. When that loop
+  keeps the view's unmatched rows it prints as `Nested Loop Right Join` or
+  `Nested Loop Full Join`, names PostgreSQL's planner never chooses.
+- `ONLY` a partitioned table, or a pruning that keeps no member, reads a
+  `Result` with `One-Time Filter: false` as the target.
+- A target with a foreign member fails as PostgreSQL does: `cannot execute
+  MERGE on relation "..."` (`0A000`).
+
+For example, `EXPLAIN (COSTS OFF) MERGE INTO t USING generate_series(1, 3)
+s(a) ON t.a = s.a WHEN MATCHED THEN DELETE` prints a `Nested Loop` with
+`Join Filter: (t.a = s.a)` over `Function Scan on generate_series s` and a
+`Materialize` of `Seq Scan on t`.
 
 ### Pull-based join executor
 

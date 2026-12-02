@@ -423,6 +423,8 @@ pub struct Parser<'a> {
     arena: &'a Arena,
     /// Highest `$n` seen — the statement's parameter count.
     max_param: u32,
+    /// The first `$n` written and the byte offset of its `$`.
+    first_param: Option<(u32, usize)>,
     // Source positions of string tokens considered by stored enum inference.
     // Grammar literals keep their syntax and leave their parameter slot unused.
     string_parameters: &'a [usize],
@@ -891,6 +893,52 @@ pub(crate) fn parse_query_with_type_inputs<'a>(
 /// Analyze ordinary expression strings as parameters while preserving syntax
 /// that requires literal tokens, including JSON_TABLE paths and typed constants.
 /// Parameter positions are sorted source byte offsets; indices start at one.
+/// A query and the highest `$n` it references.
+pub(crate) fn parse_query_with_parameters<'a>(
+    sql: &'a str,
+    arena: &'a Arena,
+) -> Result<(&'a Select<'a>, u32), super::eval::SqlError> {
+    let mut parser = Parser::new(sql, arena).map_err(|error| super::parse_error_to_sql(&error))?;
+    let select = parser
+        .query_select()
+        .map_err(|error| super::parse_error_to_sql(&error))?;
+    let select = arena
+        .alloc(select)
+        .map_err(|_| crate::sql::query::arena_full_pub())?;
+    Ok((&*select, parser.max_param()))
+}
+
+/// PostgreSQL's 42P02 for the first `$n` in `sql`, a query that statement
+/// analyses without parameters (`CREATE VIEW`, or `CREATE TABLE AS` given
+/// none), positioned at the `$` when `sql` lies in the statement's text.
+pub(crate) fn reject_query_parameters(
+    sql: &str,
+    arena: &Arena,
+) -> Result<(), super::eval::SqlError> {
+    let mark = arena.mark();
+    let first = Parser::new(sql, arena)
+        .map_err(|error| super::parse_error_to_sql(&error))
+        .and_then(|mut parser| {
+            parser
+                .query_select()
+                .map_err(|error| super::parse_error_to_sql(&error))?;
+            Ok(parser.first_param)
+        });
+    // SAFETY: nothing allocated since `mark` outlives this function.
+    unsafe { arena.rewind_to(mark) };
+    match first? {
+        Some((index, at)) => Err(crate::sql::error_position::at_subject(
+            crate::sql_err!(
+                super::eval::sqlstate::UNDEFINED_PARAMETER,
+                "there is no parameter ${}",
+                index
+            ),
+            &sql[at..at + 1],
+        )),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn parse_query_with_string_parameters<'a>(
     sql: &'a str,
     arena: &'a Arena,
@@ -1337,6 +1385,7 @@ impl<'a> Parser<'a> {
             peek_at,
             arena,
             max_param: 0,
+            first_param: None,
             string_parameters: &[],
             previous_token: None,
             column_sources: None,

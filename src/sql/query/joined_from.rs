@@ -1343,10 +1343,25 @@ pub(crate) fn joined_write_join<'a>(
         (Expr::RoutineParam { .. }, _) => true,
         _ => false,
     };
-    let tables =
-        |expression: &Expr<'_>| super::plan::expr_tables_with(expression, &scope, &constant);
-    // Every conjunct reads a relation and no subquery: PostgreSQL gates the
-    // join on the others, or runs them as subplans.
+    // An uncorrelated subquery runs once (an InitPlan, or a hashed SubPlan's
+    // set): a constant of the statement, as a routine variable is.
+    let fixed = |expression: &Expr<'_>| {
+        constant(expression)
+            || matches!(
+                expression,
+                Expr::Subquery(_)
+                    | Expr::Exists(_)
+                    | Expr::ArraySubquery(_)
+                    | Expr::RowSubquery { .. }
+                    | Expr::InSubquery { .. }
+                    | Expr::QuantifiedSubquery { .. }
+            )
+    };
+    let tables = |expression: &Expr<'_>| super::plan::expr_tables_with(expression, &scope, &fixed);
+    // Every conjunct reads a relation. One reading subqueries reads one
+    // relation, whose scan PostgreSQL filters by it, and only uncorrelated
+    // subqueries; PostgreSQL gates the join on the others, or runs a
+    // correlated one as a subplan per row.
     let mut conjuncts = [&Expr::Null; super::plan::MAX_CONJUNCTS];
     let mut count = 0;
     if let Some(condition) = where_clause {
@@ -1354,7 +1369,15 @@ pub(crate) fn joined_write_join<'a>(
             return Ok(None);
         }
         for &conjunct in &conjuncts[..count] {
-            if conjunct.contains_subquery() || !matches!(tables(conjunct), Some(1..=3)) {
+            let subqueries = conjunct.contains_subquery();
+            let allowed = if subqueries { 1..=2 } else { 1..=3 };
+            if !tables(conjunct).is_some_and(|mask| allowed.contains(&mask))
+                || (subqueries
+                    && (base.col_alias.is_some()
+                        || super::subquery::expression_has_correlated_subquery(
+                            conjunct, storage, txid, arena,
+                        )?))
+            {
                 return Ok(None);
             }
         }

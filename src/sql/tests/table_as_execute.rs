@@ -344,3 +344,262 @@ fn bare_column_labels_follow_postgresql() {
         ["0|?column?"]
     );
 }
+
+const ANALYZE: &str = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ";
+
+#[test]
+fn explain_analyze_create_table_as_execute_of_a_write_runs_it() {
+    let (mut session, mut engine) = setup("explain-writes");
+    session.success_script(
+        &mut engine,
+        "PREPARE plain(int) AS INSERT INTO src VALUES ($1, 'p');
+PREPARE upd AS UPDATE src SET b = b || '!' WHERE a < 3 RETURNING a, b AS label;
+PREPARE mrg AS MERGE INTO src USING (VALUES (1), (7)) v(k) ON src.a = v.k \
+WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (k, 'm') \
+RETURNING merge_action(), src.*;",
+        true,
+    );
+    // Without RETURNING the write runs and no table is created.
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            &format!("{ANALYZE}CREATE TABLE w1 AS EXECUTE plain(5)")
+        ),
+        [
+            "Insert on src (actual rows=0.00 loops=1)",
+            "  ->  Result (actual rows=1.00 loops=1)"
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            "SELECT count(*), to_regclass('w1') IS NULL FROM src"
+        ),
+        ["4|t"]
+    );
+    // The RETURNING rows fill the table.
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            &format!("{ANALYZE}CREATE TABLE w2 (x) AS EXECUTE upd")
+        ),
+        [
+            "Update on src (actual rows=2.00 loops=1)",
+            "  ->  Seq Scan on src (actual rows=2.00 loops=1)",
+            "        Filter: (a < 3)",
+            "        Rows Removed by Filter: 2"
+        ]
+    );
+    assert_eq!(
+        rows(&mut session, &mut engine, "SELECT * FROM w2 ORDER BY x"),
+        ["1|one!", "2|two!"]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            &format!("{ANALYZE}CREATE TABLE w3 AS EXECUTE mrg")
+        )[..2],
+        [
+            "Merge on src (actual rows=2.00 loops=1)",
+            "  Tuples: inserted=1 deleted=1"
+        ]
+    );
+    assert_eq!(
+        rows(&mut session, &mut engine, "SELECT * FROM w3 ORDER BY a"),
+        ["DELETE|1|one!", "INSERT|7|m"]
+    );
+    // WITH NO DATA runs nothing and creates the empty table.
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            &format!("{ANALYZE}CREATE TABLE w4 AS EXECUTE ins(8) WITH NO DATA")
+        ),
+        [
+            "Insert on src (never executed)",
+            "  ->  Result (never executed)"
+        ]
+    );
+    assert_eq!(
+        rows(&mut session, &mut engine, "SELECT count(*) FROM w4"),
+        ["0"]
+    );
+    assert_eq!(
+        rows(&mut session, &mut engine, "SELECT a, b FROM src ORDER BY a"),
+        ["2|two!", "3|three", "5|p", "7|m"]
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            &format!(
+                "{ANALYZE}CREATE TABLE c2 AS WITH w AS \
+                 (INSERT INTO src VALUES (1001, 'y') RETURNING a) SELECT * FROM w"
+            )
+        )[..1],
+        ["CTE Scan on w (actual rows=1.00 loops=1)"]
+    );
+    assert_eq!(
+        rows(&mut session, &mut engine, "SELECT * FROM c2"),
+        ["1001"]
+    );
+}
+
+#[test]
+fn create_table_as_runs_data_modifying_with_queries() {
+    let (mut session, mut engine) = setup("dml-with");
+    session.success(
+        &mut engine,
+        "PREPARE cte AS WITH w AS (INSERT INTO src VALUES (20, 'c') RETURNING a) \
+         SELECT a * 2 AS d FROM w",
+        true,
+    );
+    let created = session.success(&mut engine, "CREATE TABLE w5 AS EXECUTE cte", true);
+    assert_eq!(command_tags(&created), ["SELECT 1"]);
+    assert_eq!(rows(&mut session, &mut engine, "SELECT * FROM w5"), ["40"]);
+    let created = session.success(
+        &mut engine,
+        "CREATE TABLE c1 AS WITH w AS (INSERT INTO src VALUES (1000, 'x') RETURNING a) \
+         SELECT * FROM w",
+        true,
+    );
+    assert_eq!(command_tags(&created), ["SELECT 1"]);
+    assert_eq!(
+        rows(&mut session, &mut engine, "SELECT * FROM c1"),
+        ["1000"]
+    );
+    // A write the query does not read still runs.
+    session.success(
+        &mut engine,
+        "CREATE TABLE c6 AS WITH w AS (INSERT INTO src VALUES (30, 'u')) SELECT 1 AS one",
+        true,
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            "SELECT a FROM src WHERE a >= 20 ORDER BY a"
+        ),
+        ["20", "30", "1000"]
+    );
+    assert_eq!(
+        error(
+            &mut session,
+            &mut engine,
+            "CREATE MATERIALIZED VIEW mv AS WITH w AS \
+             (INSERT INTO src VALUES (21, 'c') RETURNING a) SELECT * FROM w"
+        ),
+        "0A000: materialized views must not use data-modifying statements in WITH"
+    );
+}
+
+#[test]
+fn queries_analysed_without_parameters_reject_them() {
+    let (mut session, mut engine) = setup("no-parameters");
+    for (sql, position) in [
+        ("CREATE VIEW v0 AS SELECT $1 AS v", 26),
+        ("CREATE TABLE t0 AS SELECT $1 AS v", 27),
+        ("CREATE MATERIALIZED VIEW m0 AS SELECT $1 AS v", 39),
+    ] {
+        assert_eq!(
+            super::compatibility_diagnostics::diagnostics(&session.execute(&mut engine, sql, true)),
+            [format!("ERROR 42P02 there is no parameter $1 @{position}")],
+            "{sql}"
+        );
+    }
+    for (sql, expected) in [
+        (
+            "DO $$ BEGIN EXECUTE 'CREATE VIEW v1 AS SELECT $1 AS v' USING 1; END $$",
+            "42P02: there is no parameter $1",
+        ),
+        (
+            "DO $$ BEGIN EXECUTE 'CREATE MATERIALIZED VIEW m1 AS SELECT $1 AS v' USING 1; END $$",
+            "0A000: materialized views may not be defined using bound parameters",
+        ),
+    ] {
+        assert_eq!(error(&mut session, &mut engine, sql), expected, "{sql}");
+    }
+}
+
+#[test]
+fn plpgsql_runs_create_table_as_and_counts_its_rows() {
+    let (mut session, mut engine) = setup("plpgsql");
+    let counted = session.success(
+        &mut engine,
+        "DO $$ DECLARE n bigint; BEGIN \
+         EXECUTE 'CREATE TABLE r1 AS SELECT g FROM generate_series(1, 4) g'; \
+         GET DIAGNOSTICS n = ROW_COUNT; RAISE NOTICE 'ctas %', n; \
+         EXECUTE 'CREATE MATERIALIZED VIEW r2 AS SELECT g FROM generate_series(1, 5) g'; \
+         GET DIAGNOSTICS n = ROW_COUNT; RAISE NOTICE 'mv %', n; \
+         EXECUTE 'REFRESH MATERIALIZED VIEW r2'; \
+         GET DIAGNOSTICS n = ROW_COUNT; RAISE NOTICE 'refresh %', n; \
+         EXECUTE 'CREATE TABLE r3 AS SELECT 1 WITH NO DATA'; \
+         GET DIAGNOSTICS n = ROW_COUNT; RAISE NOTICE 'nodata %', n; \
+         CREATE TABLE r4 AS SELECT g FROM generate_series(1, 6) g; \
+         GET DIAGNOSTICS n = ROW_COUNT; RAISE NOTICE 'static %', n; \
+         EXECUTE 'CREATE TABLE p1 AS EXECUTE q(1)'; \
+         GET DIAGNOSTICS n = ROW_COUNT; RAISE NOTICE 'execute %', n; END $$",
+        true,
+    );
+    assert_eq!(
+        notice_messages(&counted),
+        [
+            "ctas 4",
+            "mv 5",
+            "refresh 0",
+            "nodata 0",
+            "static 6",
+            "execute 3"
+        ]
+    );
+    let skipped = session.success(
+        &mut engine,
+        "DO $$ BEGIN EXECUTE 'CREATE TABLE IF NOT EXISTS p1 AS EXECUTE q(1)'; END $$",
+        true,
+    );
+    assert_eq!(
+        notice_messages(&skipped),
+        ["relation \"p1\" already exists, skipping"]
+    );
+}
+
+#[test]
+fn plpgsql_create_table_as_takes_using_values() {
+    let (mut session, mut engine) = setup("plpgsql-using");
+    // USING values are not the parameters of EXECUTE's arguments.
+    session.success(
+        &mut engine,
+        "DO $$ BEGIN EXECUTE 'CREATE TABLE p2 AS EXECUTE q(2)' USING 3; \
+         EXECUTE 'CREATE TABLE z2 AS SELECT $1 AS v' USING 1; \
+         EXECUTE 'CREATE TABLE z4 AS SELECT $1 AS v WITH NO DATA' USING 1; END $$",
+        true,
+    );
+    assert_eq!(
+        rows(
+            &mut session,
+            &mut engine,
+            "SELECT (SELECT count(*) FROM p2), (SELECT v FROM z2), (SELECT count(*) FROM z4)"
+        ),
+        ["2|1|0"]
+    );
+    for (sql, expected) in [
+        (
+            "DO $$ BEGIN EXECUTE 'CREATE TABLE p3 AS EXECUTE ins(9)'; END $$",
+            "42809: prepared statement is not a SELECT",
+        ),
+        (
+            "DO $$ BEGIN EXECUTE 'CREATE TABLE p3 AS EXECUTE nosuch'; END $$",
+            "26000: prepared statement \"nosuch\" does not exist",
+        ),
+        (
+            "DO $$ BEGIN EXECUTE 'CREATE TABLE p3 AS EXECUTE q($1)' USING 3; END $$",
+            "42P02: there is no parameter $1",
+        ),
+    ] {
+        assert_eq!(error(&mut session, &mut engine, sql), expected, "{sql}");
+    }
+}

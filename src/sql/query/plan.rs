@@ -29,9 +29,11 @@ pub(super) fn expr_tables(expression: &Expr, scope: &QueryScope) -> Option<u64> 
     expr_tables_with(expression, scope, &|_| false)
 }
 
-/// [`expr_tables`] where a column the scope does not resolve, or a
-/// routine parameter, that `constant` answers for (a routine variable or
-/// parameter, fixed for the statement) reads no table.
+/// [`expr_tables`] where a column the scope does not resolve, a routine
+/// parameter, or a subquery that `constant` answers for (a routine
+/// variable or parameter, or a subquery whose value is fixed for the
+/// statement) reads no table; such an `IN` or `ANY` subquery reads its
+/// operand's.
 pub(super) fn expr_tables_with(
     expression: &Expr,
     scope: &QueryScope,
@@ -52,6 +54,12 @@ pub(super) fn expr_tables_with(
         | Param(_)
         | BoundLiteral { .. } => Some(0),
         RoutineParam { .. } if constant(expression) => Some(0),
+        Subquery(_) | Exists(_) | ArraySubquery(_) | RowSubquery { .. } if constant(expression) => {
+            Some(0)
+        }
+        InSubquery { operand, .. } | QuantifiedSubquery { operand, .. } if constant(expression) => {
+            expr_tables_with(operand, scope, constant)
+        }
         Column { qualifier, name } => match scope.find_column(*qualifier, name) {
             Err(_) if constant(expression) => Some(0),
             Err(_) => None,
@@ -410,6 +418,14 @@ pub(crate) fn flatten_and<'e, 'a>(
 /// divide by zero or overflow), cast, function call, CASE, or subquery counts
 /// as potentially-erroring.
 pub(super) fn is_error_safe(e: &Expr) -> bool {
+    is_error_safe_with(e, &|_| false)
+}
+
+/// [`is_error_safe`] where a subquery `fixed` answers for has a value fixed
+/// for the statement (an InitPlan's, or a hashed SubPlan's set): it raises
+/// nothing per row, so testing it at a scan only moves its one evaluation
+/// to the scan, where PostgreSQL places it.
+pub(super) fn is_error_safe_with(e: &Expr, fixed: &dyn Fn(&Expr) -> bool) -> bool {
     use crate::sql::ast::{BinaryOp::*, UnaryOp};
     // A constant subexpression cannot raise a *runtime* error: PostgreSQL folds
     // it at plan time and `check_constant_errors` surfaces any error eagerly
@@ -437,21 +453,30 @@ pub(super) fn is_error_safe(e: &Expr) -> bool {
             ..
         } => match operator {
             Add | Sub | Mul | Div | Mod => false,
-            _ => is_error_safe(left) && is_error_safe(right),
+            _ => is_error_safe_with(left, fixed) && is_error_safe_with(right, fixed),
         },
         Expr::Unary {
             operator, operand, ..
-        } => matches!(operator, UnaryOp::Not) && is_error_safe(operand),
-        Expr::IsNull { operand, .. } => is_error_safe(operand),
+        } => matches!(operator, UnaryOp::Not) && is_error_safe_with(operand, fixed),
+        Expr::IsNull { operand, .. } => is_error_safe_with(operand, fixed),
         Expr::InList { operand, list, .. } => {
-            is_error_safe(operand) && list.iter().all(|e| is_error_safe(e))
+            is_error_safe_with(operand, fixed) && list.iter().all(|e| is_error_safe_with(e, fixed))
         }
         Expr::Like {
             operand, pattern, ..
         }
         | Expr::Match {
             operand, pattern, ..
-        } => is_error_safe(operand) && is_error_safe(pattern),
+        } => is_error_safe_with(operand, fixed) && is_error_safe_with(pattern, fixed),
+        Expr::Subquery(_) | Expr::Exists(_) => fixed(e),
+        Expr::InSubquery { operand, .. } => fixed(e) && is_error_safe_with(operand, fixed),
+        Expr::QuantifiedSubquery {
+            operand, operator, ..
+        } => {
+            fixed(e)
+                && !matches!(operator, Add | Sub | Mul | Div | Mod)
+                && is_error_safe_with(operand, fixed)
+        }
         _ => false,
     }
 }

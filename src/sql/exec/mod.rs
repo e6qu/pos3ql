@@ -35339,13 +35339,9 @@ fn execute_bound_plpgsql_utility<'a>(
     let input_source = plpgsql_command_source(query.source, context.arena)?;
     super::type_input_plans::with_owner(query.owner, || {
         super::type_inputs::with_source(input_source, query.source, query.inputs, || {
-            if !query.arguments.is_empty() && !matches!(query.statement, Stmt::DeclareCursor { .. })
-            {
-                return Err(sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "PL/pgSQL dynamic utility commands do not accept USING parameters"
-                ));
-            }
+            // `USING` values reach the commands PostgreSQL analyses with
+            // parameters (`CREATE TABLE AS`, `DECLARE`); any other command
+            // reads none, so a `$n` in it has no value.
             if let Stmt::CreateSchema {
                 name,
                 authorization,
@@ -36734,39 +36730,33 @@ fn execute_bound_plpgsql_utility<'a>(
                     context.arena,
                     responder,
                 ),
+                // `USING` values are not the prepared statement's arguments'
+                // parameters: PostgreSQL analyses `EXECUTE`'s arguments
+                // without them.
                 Stmt::CreateTableAs {
-                    execute: Some(_), ..
-                } => sql_fail(sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "CREATE TABLE AS EXECUTE is not supported in PL/pgSQL dynamic commands"
-                )),
-                Stmt::CreateTableAs {
-                    name,
-                    columns,
-                    sql,
-                    execute: None,
-                    with_data,
-                    if_not_exists,
-                    kind,
-                    options,
-                    persistence,
-                } => super::exec::create_table_as(
-                    &engine.shared.storage,
-                    &engine.shared.wal,
+                    execute: Some(execute),
+                    ..
+                } => engine.execute_table_as_prepared(
+                    query.statement,
+                    *execute,
+                    context.arena,
+                    &[],
                     txn,
-                    name,
-                    columns,
-                    sql,
+                    (sqlprep, cursors),
+                    guc,
+                    responder,
+                ),
+                Stmt::CreateTableAs {
+                    sql, execute: None, ..
+                } => engine.create_table_as_writing(
+                    query.statement,
+                    super::exec::TableAsQuery::Text(sql),
                     super::exec::TableAsSource::Query,
-                    *with_data,
-                    *if_not_exists,
-                    *kind,
-                    *options,
-                    *persistence,
-                    guc.search_path().as_str(),
-                    guc.seq_session(),
                     context.arena,
                     query.arguments,
+                    txn,
+                    (sqlprep, cursors),
+                    guc,
                     responder,
                 ),
                 Stmt::RefreshMaterializedView { name } => super::exec::refresh_materialized_view(
@@ -42786,9 +42776,12 @@ fn execute_trigger_step_in<'a>(
                             )?;
                             0
                         }
+                        // A utility command's count is the rows it
+                        // processed (`CREATE TABLE AS`), otherwise 0.
                         _ => {
+                            context.responder.take_affected_rows();
                             execute_bound_plpgsql_utility(context, query)?;
-                            0
+                            context.responder.take_affected_rows().unwrap_or(0)
                         }
                     };
                     status.set_row_count(row_count)?;
@@ -42843,6 +42836,7 @@ fn execute_trigger_step_in<'a>(
                 if !copies.is_empty() {
                     crate::sql::error_position::set_internal_copies(source, copies);
                 }
+                context.responder.take_affected_rows();
                 execute_bound_plpgsql_utility(
                     context,
                     BoundPlpgsqlCommand {
@@ -42858,7 +42852,8 @@ fn execute_trigger_step_in<'a>(
                         parameter_types: &[],
                     },
                 )?;
-                status.set_row_count(0)?;
+                let row_count = context.responder.take_affected_rows().unwrap_or(0);
+                status.set_row_count(row_count)?;
                 Ok(None)
             }),
             TriggerStatement::Perform(query) => execute_trigger_statement(|| {
@@ -58107,6 +58102,10 @@ pub fn create_view(
         kept_column_types,
         query_origin,
     } = command;
+    // A view's query is analysed without parameters.
+    if let Err(error) = crate::sql::parser::reject_query_parameters(sql, arena) {
+        return sql_fail(error);
+    }
     let literal_inputs = match super::type_inputs::bindings_for_active_source(sql, arena) {
         Ok(Some(inputs)) => inputs,
         Ok(None) => &[],
@@ -62728,6 +62727,7 @@ fn require_static_catalog_comment_superuser(storage: &Storage, txid: u32) -> Res
 /// count, then the materialization with live sequences. A materialized view
 /// binds its query as `REFRESH` does, by the dependencies its definition
 /// keeps, and is populated as a maintenance operation.
+#[allow(clippy::too_many_arguments)]
 fn create_table_as_rows<'a>(
     storage: &Storage,
     txid: u32,
@@ -62739,6 +62739,7 @@ fn create_table_as_rows<'a>(
     seq_session: &crate::sql::guc::SeqSession,
     arena: &'a Arena,
     params: &[Datum],
+    written: &[(&'a str, &'a crate::sql::ast::MaterializedCte<'a>)],
 ) -> Result<&'a [&'a [u8]], SqlError> {
     let sel = crate::sql::parser::parse_query(sql, arena)?;
     let live_sequence = crate::sql::sequence::SeqEval::new(storage, seq_session, txid);
@@ -62756,7 +62757,7 @@ fn create_table_as_rows<'a>(
             Some(MaintenancePath::enter(storage, txid)?),
         ),
         None => (
-            super::query::expand_ctes_exec(sel, storage, txid, arena, params, &[])?,
+            super::query::expand_ctes_exec(sel, storage, txid, arena, params, written)?,
             None,
         ),
     };
@@ -62784,9 +62785,6 @@ fn create_table_as_rows<'a>(
     Ok(rows.as_slice())
 }
 
-/// CREATE TABLE ... AS <query> [WITH [NO] DATA]: build a table from the query's
-/// output schema, then populate it by running the query once.
-#[allow(clippy::too_many_arguments)]
 /// Where `CREATE TABLE AS` takes its query from: written in the statement,
 /// or a prepared statement's (`AS EXECUTE`), which runs to fetch no row
 /// under `WITH NO DATA` and so completes as `SELECT 0`.
@@ -62796,14 +62794,51 @@ pub enum TableAsSource {
     Prepared,
 }
 
+/// The query whose rows fill a `CREATE TABLE AS` table.
+#[derive(Clone, Copy)]
+pub enum TableAsQuery<'q> {
+    /// A query's text (`SELECT`, `VALUES`, a set query).
+    Text(&'q str),
+    /// A data-modifying statement whose `RETURNING` rows fill the table, as
+    /// `EXPLAIN ANALYZE` of `CREATE TABLE ... AS EXECUTE` runs a prepared
+    /// write.
+    Write(&'q Stmt<'q>),
+}
+
+/// The engine's part of a `CREATE TABLE AS` that writes: it runs a query's
+/// data-modifying `WITH` queries, or a write, as its statement does.
+pub(crate) trait TableAsWrites<'a> {
+    /// Runs the data-modifying `WITH` queries `query` reads, returning
+    /// their `RETURNING` rows by name.
+    fn bind(
+        &mut self,
+        query: &'a crate::sql::ast::Select<'a>,
+        txn: &mut TxnState,
+        responder: &mut Responder,
+    ) -> Result<&'a [(&'a str, &'a crate::sql::ast::MaterializedCte<'a>)], SqlError>;
+
+    /// Runs `write`, returning its `RETURNING` rows, projected-encoded.
+    fn write(
+        &mut self,
+        write: &'a Stmt<'a>,
+        txn: &mut TxnState,
+        responder: &mut Responder,
+    ) -> Result<&'a [&'a [u8]], SqlError>;
+}
+
+/// CREATE TABLE ... AS <query> [WITH [NO] DATA]: build a table from the query's
+/// output schema, then populate it by running the query once. A query that
+/// writes (`writes`) runs its writes once its relation checks pass and before
+/// the table exists, as PostgreSQL's executor starts the `INTO` relation
+/// before the query's first row.
 #[allow(clippy::too_many_arguments)]
-pub fn create_table_as(
+pub(crate) fn create_table_as<'a>(
     storage: &Storage,
     wal: &Wal,
     txn: &mut TxnState,
     name: &crate::sql::ast::QualName,
     rename: &[&str],
-    sql: &str,
+    query: TableAsQuery<'a>,
     source: TableAsSource,
     with_data: bool,
     if_not_exists: bool,
@@ -62812,13 +62847,45 @@ pub fn create_table_as(
     persistence: crate::sql::ast::RelationPersistence,
     raw_path: &str,
     seq_session: &crate::sql::guc::SeqSession,
-    arena: &Arena,
+    arena: &'a Arena,
     params: &[Datum],
+    writes: Option<&mut dyn TableAsWrites<'a>>,
     responder: &mut Responder,
 ) -> Outcome {
+    let sql = match query {
+        TableAsQuery::Text(sql) => sql,
+        TableAsQuery::Write(_) => "",
+    };
+    // A query given no parameters is analysed without any.
+    if params.is_empty()
+        && let TableAsQuery::Text(sql) = query
+        && let Err(error) = crate::sql::parser::reject_query_parameters(sql, arena)
+    {
+        return sql_fail(error);
+    }
     let coercion_txid = txn.txid;
     use crate::storage::{ColumnMeta, SqlName};
     let materialized = kind == crate::sql::ast::CreateTableAsKind::MaterializedView;
+    // PostgreSQL's analysis of a materialized view's query.
+    if materialized {
+        let (query, parameters) = match crate::sql::parser::parse_query_with_parameters(sql, arena)
+        {
+            Ok(parsed) => parsed,
+            Err(error) => return sql_fail(error),
+        };
+        if query.with.iter().any(|cte| cte.dml.is_some()) {
+            return sql_fail(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "materialized views must not use data-modifying statements in WITH"
+            ));
+        }
+        if parameters > 0 && !params.is_empty() {
+            return sql_fail(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "materialized views may not be defined using bound parameters"
+            ));
+        }
+    }
     let crate::sql::ast::TableAsOptions {
         access_method,
         tablespace,
@@ -62853,7 +62920,20 @@ pub fn create_table_as(
     }
     // Resolve the query's output columns without running it.
     let mut columns = [crate::sql::types::ColDesc::new("", 0, 0); MAX_PROJ];
-    let n_cols = match super::query::describe_query(sql, storage, txn.txid, arena, &mut columns) {
+    let n_cols = match query {
+        TableAsQuery::Text(sql) => {
+            super::query::describe_query(sql, storage, txn.txid, arena, &mut columns)
+        }
+        TableAsQuery::Write(write) => describe_data_modification_columns(
+            storage,
+            write,
+            arena,
+            txn.txid,
+            &mut columns,
+            DescriptionTarget::Sql,
+        ),
+    };
+    let n_cols = match n_cols {
         Ok(n) => n,
         Err(e) => return sql_fail(e),
     };
@@ -63022,11 +63102,42 @@ pub fn create_table_as(
         ));
     }
     if with_data && !materialized {
-        computed =
-            match create_table_as_rows(storage, txn.txid, sql, None, seq_session, arena, params) {
-                Ok(rows) => rows,
-                Err(error) => return sql_fail(error),
-            };
+        let rows = match (query, writes) {
+            (TableAsQuery::Write(write), Some(writes)) => writes.write(write, txn, responder),
+            (TableAsQuery::Write(_), None) => Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "CREATE TABLE AS of a write runs without the engine"
+            )),
+            (TableAsQuery::Text(sql), writes) => {
+                // The data-modifying WITH queries the query reads run first.
+                let written = match writes {
+                    Some(writes) => crate::sql::parser::parse_query(sql, arena).and_then(|query| {
+                        if query.with.iter().any(|cte| cte.dml.is_some()) {
+                            writes.bind(query, txn, responder)
+                        } else {
+                            Ok(&[][..])
+                        }
+                    }),
+                    None => Ok(&[][..]),
+                };
+                written.and_then(|written| {
+                    create_table_as_rows(
+                        storage,
+                        txn.txid,
+                        sql,
+                        None,
+                        seq_session,
+                        arena,
+                        params,
+                        written,
+                    )
+                })
+            }
+        };
+        computed = match rows {
+            Ok(rows) => rows,
+            Err(error) => return sql_fail(error),
+        };
     }
     // Create the empty table, journaled — exactly as CREATE TABLE does.
     let table_index = match storage.create_table_in(def.clone(), txn.txid) {
@@ -63089,6 +63200,7 @@ pub fn create_table_as(
             seq_session,
             arena,
             params,
+            &[],
         ) {
             Ok(rows) => rows,
             Err(error) => return sql_fail(error),
@@ -63206,7 +63318,8 @@ pub fn create_table_as(
         }
     }
     if with_data || source == TableAsSource::Prepared {
-        responder.command_complete(stack_format!(32, "SELECT {count}").as_str())?;
+        // The count is PL/pgSQL's ROW_COUNT after the statement.
+        responder.command_complete_rows(stack_format!(32, "SELECT {count}").as_str(), count)?;
     } else {
         responder.command_complete(kind.ddl_tag())?;
     }
@@ -108266,6 +108379,62 @@ fn row_matches_values<'a, Definition0: crate::storage::DefinitionBacking>(
     }
 }
 
+/// Whether a row of `table` passes `condition`, one relation's condition
+/// of a planned joined write, whose uncorrelated subqueries take their
+/// slots in `subqueries`, so each runs once for the statement.
+#[allow(clippy::too_many_arguments)]
+fn planned_condition_passes<'a, Definition0: crate::storage::DefinitionBacking>(
+    storage: &Storage,
+    table: usize,
+    def: &crate::storage::TableDefinition<Definition0>,
+    alias: Option<&str>,
+    values: &[Datum<'a>],
+    condition: Option<&Expr<'a>>,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    hooks: &super::eval::EvalHooks<'_, 'a>,
+    outer: Option<&dyn ColumnLookup<'a>>,
+    subqueries: crate::sql::eval::StatementScope<'_, 'a>,
+) -> Result<bool, SqlError> {
+    let Some(condition) = condition else {
+        return Ok(true);
+    };
+    let context = RowCtx {
+        table_oid: Some(crate::sql::catalog::user_table_oid(storage, table) as u32),
+        def: crate::storage::RelationDefinition::from_definition(def),
+        values: &values[..def.n_columns],
+        alias,
+    };
+    let value = match outer {
+        Some(outer) => {
+            let row = TriggerDmlScope {
+                row: &context,
+                outer,
+            };
+            let scope = crate::sql::eval::StatementSubqueryScope {
+                row: &row,
+                scope: subqueries,
+            };
+            super::eval::eval_full(condition, arena, params, &scope, hooks)?
+        }
+        None => {
+            let scope = crate::sql::eval::StatementSubqueryScope {
+                row: &context,
+                scope: subqueries,
+            };
+            super::eval::eval_full(condition, arena, params, &scope, hooks)?
+        }
+    };
+    match value {
+        Datum::Bool(true) => Ok(true),
+        Datum::Bool(false) | Datum::Null => Ok(false),
+        _ => Err(sql_err!(
+            sqlstate::DATATYPE_MISMATCH,
+            "argument of WHERE must be type boolean"
+        )),
+    }
+}
+
 /// Resolves a writable target according to the parsed inheritance contract.
 /// `ONLY` remains a distinct state until this boundary, so an insert action can
 /// still use the logical target while match/update/delete scans use its chosen
@@ -110071,6 +110240,24 @@ fn collect_planned_join<'a, Definition0: crate::storage::DefinitionBacking>(
     use crate::sql::query::instrument::{self, Role};
     let _snapshot = storage.dml_expression_snapshot(capture.command());
     scratch.clear();
+    // A relation's condition may read uncorrelated subqueries (InitPlans
+    // and hashed SubPlans): each runs once, when its scan first reads it.
+    let subqueries = super::query::uncorrelated_subquery_hooks(
+        &[plan.conditions.target, plan.source_row_condition],
+        storage,
+        txid,
+        super::query::DeferredRuns::DataChange {
+            command: capture.command(),
+        },
+        arena,
+        params,
+        None,
+        hooks.sequences,
+    )?;
+    let subqueries = crate::sql::eval::StatementScope {
+        slots: subqueries.deferred,
+        bindings: None,
+    };
     let mut images = DmlRowImages::new(arena);
     capture_pruned_layouts(
         storage,
@@ -110129,10 +110316,9 @@ fn collect_planned_join<'a, Definition0: crate::storage::DefinitionBacking>(
                 .alloc_slice_copy(&logical[..def.n_columns])
                 .map_err(|_| arena_full())?;
             let mark = arena.mark();
-            let passes = row_matches_values(
+            let passes = planned_condition_passes(
                 storage,
-                txid,
-                Some(leaf),
+                leaf,
                 def,
                 alias,
                 logical,
@@ -110140,8 +110326,8 @@ fn collect_planned_join<'a, Definition0: crate::storage::DefinitionBacking>(
                 arena,
                 params,
                 hooks,
-                None,
                 outer,
+                subqueries,
             );
             if !passes? {
                 // SAFETY: nothing of a removed row outlives its condition.
@@ -110204,10 +110390,9 @@ fn collect_planned_join<'a, Definition0: crate::storage::DefinitionBacking>(
         let bytes = storage.row_bytes(source_slot, rowid, home, arena)?;
         let mut values = [Datum::Null; MAX_COLUMNS];
         rowenc::decode(bytes, source_schema, &mut values)?;
-        let passes = row_matches_values(
+        let passes = planned_condition_passes(
             storage,
-            txid,
-            Some(source_slot),
+            source_slot,
             &source_def,
             Some(plan.source_name),
             &values[..source_def.n_columns],
@@ -110215,8 +110400,8 @@ fn collect_planned_join<'a, Definition0: crate::storage::DefinitionBacking>(
             arena,
             params,
             hooks,
-            None,
             outer,
+            subqueries,
         );
         let kept = match passes {
             Ok(true) => Some(encode_projected_pub(&values[..source_def.n_columns], arena)),

@@ -28,7 +28,7 @@ const _: () = assert!(MAX_INDEX_COLS <= u32::BITS as usize);
 
 use super::plan::{
     MAX_CONJUNCTS, conjunct_passes, expr_tables, expr_tables_with, fill_join_order, flatten_and,
-    fold_null, is_error_safe,
+    fold_null,
 };
 use super::{
     MAX_OPTIMIZED_JOIN_TABLES, QueryScope, ResolvedColumn, arena_full, check_timeout, instrument,
@@ -7221,6 +7221,7 @@ impl<'a> HashJoinPlan<'a> {
         &self,
         scope: &QueryScope<'_>,
         where_clause: Option<&'a Expr<'a>>,
+        fixed: &dyn Fn(&Expr<'_>) -> bool,
         arena: &'a Arena,
     ) -> Result<Option<HashJoinFilters<'a, 'a>>, SqlError> {
         if !self.preserves_probe_rows && !self.preserves_build_rows && self.filter_join.is_none() {
@@ -7247,7 +7248,7 @@ impl<'a> HashJoinPlan<'a> {
                 .map_err(|_| arena_full())?;
             let mut kept = 0;
             for &conjunct in conjuncts {
-                if is_error_safe(conjunct) && expr_tables(conjunct, scope) == Some(1 << table) {
+                if early_conjunct_tables(conjunct, scope, fixed) == Some(1 << table) {
                     own[kept] = conjunct;
                     kept += 1;
                 }
@@ -7803,6 +7804,41 @@ fn reads_no_row(expression: &Expr<'_>, hooks: &EvalHooks<'_, '_>) -> bool {
 
 const MAX_ONE_TIME_CONJUNCTS: usize = 64;
 
+/// Whether `node` is a subquery the query prepared without a row (an
+/// uncorrelated one): its value or set is fixed for the statement.
+fn prepared_subquery(node: &Expr<'_>, hooks: &EvalHooks<'_, '_>) -> bool {
+    let address = (node as *const Expr<'_>).cast::<()>();
+    hooks.subs.is_some_and(|subs| {
+        subs.scalars
+            .iter()
+            .any(|(candidate, _, _)| core::ptr::eq(candidate.cast::<()>(), address))
+            || subs
+                .lists
+                .iter()
+                .any(|list| core::ptr::eq(list.node.cast::<()>(), address))
+            || subs.deferred.iter().any(|deferred| {
+                // A correlated subquery is deferred too, and runs per row.
+                core::ptr::eq(deferred.node, address) && deferred.cache.is_some()
+            })
+    })
+}
+
+/// The tables `conjunct` reads when a join may test it before the rows of
+/// every table are bound: an error-safe conjunct, where a subquery `fixed`
+/// answers for (an InitPlan or a hashed SubPlan) is a constant. PostgreSQL
+/// filters a conjunct reading one relation, those subplans included, at
+/// that relation's scan, and `EXPLAIN ANALYZE` counts it there.
+pub(crate) fn early_conjunct_tables(
+    conjunct: &Expr<'_>,
+    scope: &QueryScope<'_>,
+    fixed: &dyn Fn(&Expr<'_>) -> bool,
+) -> Option<u64> {
+    if !super::plan::is_error_safe_with(conjunct, fixed) {
+        return None;
+    }
+    super::plan::expr_tables_with(conjunct, scope, fixed)
+}
+
 /// Whether an expression reads no column of `scope`, and every subquery in it
 /// is one the query prepared without a row (an uncorrelated one).
 fn reads_no_query_column(
@@ -7810,22 +7846,7 @@ fn reads_no_query_column(
     scope: &QueryScope<'_>,
     hooks: &EvalHooks<'_, '_>,
 ) -> bool {
-    let prepared = |node: &Expr<'_>| {
-        let address = (node as *const Expr<'_>).cast::<()>();
-        hooks.subs.is_some_and(|subs| {
-            subs.scalars
-                .iter()
-                .any(|(candidate, _, _)| core::ptr::eq(candidate.cast::<()>(), address))
-                || subs
-                    .lists
-                    .iter()
-                    .any(|list| core::ptr::eq(list.node.cast::<()>(), address))
-                || subs.deferred.iter().any(|deferred| {
-                    // A correlated subquery is deferred too, and runs per row.
-                    core::ptr::eq(deferred.node, address) && deferred.cache.is_some()
-                })
-        })
-    };
+    let prepared = |node: &Expr<'_>| prepared_subquery(node, hooks);
     match expression {
         // A name this query binds as a column or a whole row, or one it would
         // reject, is the query's.
@@ -12065,24 +12086,33 @@ fn scan_source_mode<'a>(
     let scan_counts = arena
         .alloc_slice_with(scope.n, |_| 0usize)
         .map_err(|_| arena_full())?;
-    if pushdown_allowed
-        && scope.n >= 2
-        && let Some(w) = where_clause
-    {
-        let mut conjunct: [&Expr; MAX_CONJUNCTS] = [w; MAX_CONJUNCTS];
+    // An inner join's `ON` conjunct reading one relation filters that
+    // relation's scan as a `WHERE` conjunct does; the join still checks it.
+    let inner_on = from
+        .joins
+        .iter()
+        .filter(|join| join.kind == JoinKind::Inner)
+        .filter_map(|join| join.on);
+    for condition in inner_on.chain(where_clause) {
+        if !pushdown_allowed || scope.n < 2 {
+            break;
+        }
+        let from_where = where_clause.is_some_and(|w| core::ptr::eq(w, condition));
+        let mut conjunct: [&Expr; MAX_CONJUNCTS] = [condition; MAX_CONJUNCTS];
         let mut n = 0;
-        let conjuncts: &[&Expr] = if flatten_and(w, &mut conjunct, &mut n) {
+        let conjuncts: &[&Expr] = if flatten_and(condition, &mut conjunct, &mut n) {
             &conjunct[..n]
         } else {
-            core::slice::from_ref(&w)
+            core::slice::from_ref(&condition)
         };
         for &c in conjuncts {
             // The execution depth at which a conjunct is fully bound is the
             // latest execution position of any table it references (under
             // identity order this is just the max table index it references).
-            if is_error_safe(c)
-                && let Some(mask) = expr_tables(c, scope)
+            if let Some(mask) =
+                early_conjunct_tables(c, scope, &|node| prepared_subquery(node, hooks))
                 && mask & nullable_tables == 0
+                && (from_where || mask.count_ones() == 1)
             {
                 let d = (0..scope.n)
                     .filter(|t| mask & (1 << t) != 0)
@@ -12224,7 +12254,12 @@ fn scan_source_mode<'a>(
         None
     };
     if let Some(hash_plan) = hash_plan {
-        let filters = match hash_plan.outer_side_filters(scope, where_clause, arena)? {
+        let filters = match hash_plan.outer_side_filters(
+            scope,
+            where_clause,
+            &|node| prepared_subquery(node, hooks),
+            arena,
+        )? {
             Some(filters) => filters,
             None => HashJoinFilters {
                 probe: position_conjuncts(hash_plan.probe_table).scan,

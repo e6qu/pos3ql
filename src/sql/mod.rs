@@ -22212,35 +22212,26 @@ impl Engine {
                 execute: Some(execute),
                 ..
             } => self.execute_table_as_prepared(
-                statement, *execute, arena, params, txn, sqlprep, guc, responder,
-            ),
-            Stmt::CreateTableAs {
-                name,
-                columns,
-                sql,
-                execute: None,
-                with_data,
-                if_not_exists,
-                kind,
-                options,
-                persistence,
-            } => exec::create_table_as(
-                &self.shared.storage,
-                &self.shared.wal,
-                txn,
-                name,
-                columns,
-                sql,
-                exec::TableAsSource::Query,
-                *with_data,
-                *if_not_exists,
-                *kind,
-                *options,
-                *persistence,
-                guc.search_path().as_str(),
-                guc.seq_session(),
+                statement,
+                *execute,
                 arena,
                 params,
+                txn,
+                (&mut *sqlprep, &mut *cursors),
+                guc,
+                responder,
+            ),
+            Stmt::CreateTableAs {
+                sql, execute: None, ..
+            } => self.create_table_as_writing(
+                statement,
+                exec::TableAsQuery::Text(sql),
+                exec::TableAsSource::Query,
+                arena,
+                params,
+                txn,
+                (&mut *sqlprep, &mut *cursors),
+                guc,
                 responder,
             ),
             Stmt::RefreshMaterializedView { name } => exec::refresh_materialized_view(
@@ -24807,17 +24798,14 @@ impl Engine {
         arena: &Arena,
         params: &[Datum],
         txn: &mut TxnState,
-        sqlprep: &mut SqlPreparedPool,
+        (sqlprep, cursors): StatementServices<'_>,
         guc: &GucState,
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
         let Stmt::CreateTableAs {
             name,
-            columns,
-            with_data,
             if_not_exists,
             kind,
-            options,
             persistence,
             ..
         } = statement
@@ -24913,8 +24901,6 @@ impl Engine {
         let owner = sqlprep
             .plan_owner(prepared)
             .expect("a live SQL prepared statement owns its input plans");
-        let storage = &self.shared.storage;
-        let wal = &self.shared.wal;
         type_input_plans::with_owner(owner, || {
             type_inputs::with_source(
                 type_inputs::Source::RootCommand { statement: 0 },
@@ -24923,23 +24909,15 @@ impl Engine {
                 || {
                     let mut run = || {
                         exec::with_bound_parameter_types(parameter_oids, || {
-                            exec::create_table_as(
-                                storage,
-                                wal,
-                                txn,
-                                name,
-                                columns,
-                                text,
+                            self.create_table_as_writing(
+                                statement,
+                                exec::TableAsQuery::Text(text),
                                 exec::TableAsSource::Prepared,
-                                *with_data,
-                                false,
-                                *kind,
-                                *options,
-                                *persistence,
-                                guc.search_path().as_str(),
-                                guc.seq_session(),
                                 arena,
                                 values,
+                                txn,
+                                (&mut *sqlprep, &mut *cursors),
+                                guc,
                                 responder,
                             )
                         })
@@ -25317,19 +25295,23 @@ impl Engine {
                     };
                     let generic = prepared_call.is_some() && !custom_plan;
                     // `CREATE TABLE ... AS EXECUTE` fills the table from the
-                    // prepared query with the arguments evaluated above.
+                    // prepared query with the arguments evaluated above. A
+                    // prepared write runs, and its `RETURNING` rows fill
+                    // the table, as PostgreSQL's `EXPLAIN ANALYZE` runs the
+                    // plan into the new relation.
+                    let table_as_write =
+                        matches!(
+                            **statement,
+                            Stmt::CreateTableAs {
+                                execute: Some(_),
+                                ..
+                            }
+                        ) && !matches!(planned_statement, Stmt::Select(_) | Stmt::SetQuery(_));
                     let executed = match &**statement {
                         Stmt::CreateTableAs {
                             execute: Some(execute),
                             ..
-                        } => {
-                            if !matches!(planned_statement, Stmt::Select(_) | Stmt::SetQuery(_)) {
-                                responder.finish_discard_query_output();
-                                return Ok(Err(sql_err!(
-                                    sqlstate::FEATURE_NOT_SUPPORTED,
-                                    "EXPLAIN ANALYZE of CREATE TABLE AS EXECUTE of a prepared statement that is not a SELECT is not supported"
-                                )));
-                            }
+                        } if !table_as_write => {
                             let text = sqlprep
                                 .get(execute.name)
                                 .expect("a parsed prepared statement exists");
@@ -25371,15 +25353,29 @@ impl Engine {
                     let mut run = || {
                         with_prepared_parameter_types(parameter_types, || {
                             let mut execute = || {
-                                self.execute_explained_statement(
-                                    executed,
-                                    arena,
-                                    execution_params,
-                                    txn,
-                                    (&mut *sqlprep, &mut *cursors),
-                                    guc,
-                                    &mut *responder,
-                                )
+                                if table_as_write {
+                                    self.create_table_as_writing(
+                                        executed,
+                                        exec::TableAsQuery::Write(planned_statement),
+                                        exec::TableAsSource::Prepared,
+                                        arena,
+                                        execution_params,
+                                        txn,
+                                        (&mut *sqlprep, &mut *cursors),
+                                        guc,
+                                        &mut *responder,
+                                    )
+                                } else {
+                                    self.execute_explained_statement(
+                                        executed,
+                                        arena,
+                                        execution_params,
+                                        txn,
+                                        (&mut *sqlprep, &mut *cursors),
+                                        guc,
+                                        &mut *responder,
+                                    )
+                                }
                             };
                             // A generic plan's access paths know no
                             // argument's value.
@@ -26473,35 +26469,26 @@ impl Engine {
                 execute: Some(execute),
                 ..
             } => self.execute_table_as_prepared(
-                statement, *execute, arena, params, txn, sqlprep, guc, responder,
-            ),
-            Stmt::CreateTableAs {
-                name,
-                columns,
-                sql,
-                execute: None,
-                with_data,
-                if_not_exists,
-                kind,
-                options,
-                persistence,
-            } => exec::create_table_as(
-                &self.shared.storage,
-                &self.shared.wal,
-                txn,
-                name,
-                columns,
-                sql,
-                exec::TableAsSource::Query,
-                *with_data,
-                *if_not_exists,
-                *kind,
-                *options,
-                *persistence,
-                guc.search_path().as_str(),
-                guc.seq_session(),
+                statement,
+                *execute,
                 arena,
                 params,
+                txn,
+                (&mut *sqlprep, &mut *cursors),
+                guc,
+                responder,
+            ),
+            Stmt::CreateTableAs {
+                sql, execute: None, ..
+            } => self.create_table_as_writing(
+                statement,
+                exec::TableAsQuery::Text(sql),
+                exec::TableAsSource::Query,
+                arena,
+                params,
+                txn,
+                (&mut *sqlprep, &mut *cursors),
+                guc,
                 responder,
             ),
             Stmt::RefreshMaterializedView { name } => exec::refresh_materialized_view(
@@ -37677,4 +37664,247 @@ fn analyzed_members<'a>(
         }
     }
     Ok(&members[..count])
+}
+
+/// The engine's runs of a `CREATE TABLE AS` query's writes, kept so that the
+/// statement finishes them once the table is filled.
+struct EngineTableAsWrites<'e, 'a> {
+    engine: &'e mut Engine,
+    arena: &'a Arena,
+    params: &'e [Datum<'a>],
+    guc: &'e GucState,
+    cursors: &'e mut cursor::CursorPool,
+    /// The `WITH` list, its reader and the queries `bind` or `write` ran.
+    bound: Option<(
+        &'a [ast::Cte<'a>],
+        query::CteReader<'a>,
+        &'a [(&'a str, &'a ast::MaterializedCte<'a>)],
+    )>,
+    /// The trigger depth and command of the write `write` ran, whose
+    /// statement-level AFTER events wait for the statement's end.
+    wrote: Option<(u16, u32)>,
+}
+
+impl<'a> exec::TableAsWrites<'a> for EngineTableAsWrites<'_, 'a> {
+    fn bind(
+        &mut self,
+        query: &'a ast::Select<'a>,
+        txn: &mut TxnState,
+        responder: &mut Responder,
+    ) -> Result<&'a [(&'a str, &'a ast::MaterializedCte<'a>)], SqlError> {
+        let main = query::CteReader::Select(query);
+        // The query runs once and reads every row, so its writes run whole
+        // before it, not step by step as a reader needs their rows.
+        let written = query::without_routine_invocations(|| {
+            self.engine.bind_dml_ctes(
+                query.with,
+                main,
+                txn,
+                self.arena,
+                self.params,
+                self.guc,
+                self.cursors,
+                responder,
+            )
+        })?
+        .unwrap_or(&[]);
+        self.bound = Some((query.with, main, written));
+        Ok(written)
+    }
+
+    fn write(
+        &mut self,
+        write: &'a Stmt<'a>,
+        txn: &mut TxnState,
+        responder: &mut Responder,
+    ) -> Result<&'a [&'a [u8]], SqlError> {
+        let storage = &self.engine.shared.storage;
+        query::validate_dml_assignment_casts(write, storage, txn.txid, self.arena, None)?;
+        let (with, main) = match write {
+            Stmt::With { ctes, statement } => (*ctes, *statement),
+            write => (&[][..], write),
+        };
+        // One query runs; PostgreSQL would run each query rules rewrite the
+        // write into, each filling the table.
+        let mut rewritten = 0usize;
+        rule_rewrite::walk_rewritten(
+            storage,
+            txn.txid,
+            self.guc.session_replication_role(),
+            main,
+            self.arena,
+            &mut |_| {
+                rewritten += 1;
+                Ok(())
+            },
+        )?;
+        if rewritten != 1 {
+            return Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "EXPLAIN ANALYZE of CREATE TABLE AS EXECUTE of a write that rules rewrite into {} statements is not supported",
+                rewritten
+            ));
+        }
+        let reader = query::CteReader::Statement(main);
+        let written = query::without_routine_invocations(|| {
+            self.engine.bind_dml_ctes(
+                with,
+                reader,
+                txn,
+                self.arena,
+                self.params,
+                self.guc,
+                self.cursors,
+                responder,
+            )
+        })?
+        .unwrap_or(&[]);
+        self.bound = Some((with, reader, written));
+        let storage = &self.engine.shared.storage;
+        let dml = query::expand_dml_ctes(
+            main,
+            with,
+            storage,
+            txn.txid,
+            self.arena,
+            self.params,
+            written,
+        )?;
+        self.wrote = Some((txn.trigger_depth(), txn.command_id()));
+        self.engine
+            .shared
+            .storage
+            .set_read_snapshot(txn.command_id());
+        let connection_id = self.engine.work.connection_id();
+        let (work, row_buffers) = self.engine.work.cursor_parts();
+        Engine::execute_dml_cte(
+            &self.engine.shared.storage,
+            &mut self.engine.dml_scratch,
+            work,
+            connection_id,
+            dml,
+            txn,
+            self.arena,
+            self.params,
+            self.guc,
+            self.cursors,
+            row_buffers,
+            responder,
+        )
+    }
+}
+
+/// Whether `write` returns rows (`RETURNING`), which is what starts a
+/// `CREATE TABLE AS` relation for it.
+fn write_returns(write: &Stmt<'_>) -> bool {
+    match write {
+        Stmt::Insert(insert) => !insert.returning.is_empty(),
+        Stmt::Update(update) => !update.returning.is_empty(),
+        Stmt::Delete(delete) => !delete.returning.is_empty(),
+        Stmt::Merge(merge) => !merge.returning.is_empty(),
+        Stmt::With { statement, .. } => write_returns(statement),
+        _ => false,
+    }
+}
+
+impl Engine {
+    /// `CREATE TABLE AS` with the engine running its query's writes: the
+    /// data-modifying `WITH` queries the query reads, or the write whose
+    /// `RETURNING` rows fill the table, then those nothing read and the
+    /// statement's AFTER events, as PostgreSQL finishes the statement.
+    #[allow(clippy::too_many_arguments)]
+    fn create_table_as_writing<'a>(
+        &mut self,
+        statement: &Stmt<'_>,
+        table_query: exec::TableAsQuery<'a>,
+        source: exec::TableAsSource,
+        arena: &'a Arena,
+        params: &[Datum<'a>],
+        txn: &mut TxnState,
+        (sqlprep, cursors): StatementServices<'_>,
+        guc: &GucState,
+        responder: &mut Responder,
+    ) -> Result<Result<(), SqlError>, WireFull> {
+        let Stmt::CreateTableAs {
+            name,
+            columns,
+            with_data,
+            if_not_exists,
+            kind,
+            options,
+            persistence,
+            ..
+        } = statement
+        else {
+            unreachable!("only CREATE TABLE AS fills a table from a query")
+        };
+        let shared = std::sync::Arc::clone(&self.shared);
+        let output_mark = responder.mark();
+        let mut writes = EngineTableAsWrites {
+            engine: self,
+            arena,
+            params,
+            guc,
+            cursors: &mut *cursors,
+            bound: None,
+            wrote: None,
+        };
+        let outcome = match table_query {
+            // A write that returns no rows starts no relation: it runs, and
+            // no table is created.
+            exec::TableAsQuery::Write(write) if !write_returns(write) => {
+                if *with_data {
+                    Ok(exec::TableAsWrites::write(&mut writes, write, txn, responder).map(|_| ()))
+                } else {
+                    Ok(Ok(()))
+                }
+            }
+            table_query => exec::create_table_as(
+                &shared.storage,
+                &shared.wal,
+                txn,
+                name,
+                columns,
+                table_query,
+                source,
+                *with_data,
+                *if_not_exists,
+                *kind,
+                *options,
+                *persistence,
+                guc.search_path().as_str(),
+                guc.seq_session(),
+                arena,
+                params,
+                Some(&mut writes),
+                responder,
+            ),
+        }?;
+        let EngineTableAsWrites { bound, wrote, .. } = writes;
+        if outcome.is_err() {
+            return Ok(outcome);
+        }
+        if let Some((with, reader, written)) = bound {
+            if let Err(error) = self.finish_dml_ctes(
+                with,
+                reader,
+                written,
+                output_mark,
+                txn,
+                arena,
+                params,
+                guc,
+                (&mut *sqlprep, &mut *cursors),
+                responder,
+            ) {
+                return Ok(Err(error));
+            }
+        }
+        if let Some(written) = wrote {
+            return Ok(exec::fire_statement_after_events(
+                self, guc, sqlprep, cursors, txn, written, arena, responder,
+            ));
+        }
+        Ok(Ok(()))
+    }
 }

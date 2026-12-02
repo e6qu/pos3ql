@@ -5233,6 +5233,26 @@ fn costed_relation<'a>(
 ) -> Result<Option<CostedRelation>, SqlError> {
     let original = scope.slots[table];
     let operators = qual_operators(condition);
+    // Planning runs no subquery: a conjunct reading one keeps the share of
+    // rows PostgreSQL assumes of a comparison with a value it does not know
+    // (`DEFAULT_INEQ_SEL`); the others are counted.
+    let mut counted = None;
+    let mut unknown = 0i32;
+    if let Some(condition) = condition {
+        let mut conjuncts = [&Expr::Null; MAX_CONJUNCTS];
+        let mut count = 0;
+        if split_conjuncts(condition, &mut conjuncts, &mut count, arena).is_none() {
+            return Ok(None);
+        }
+        for &conjunct in &conjuncts[..count] {
+            if conjunct.contains_subquery() {
+                unknown += 1;
+            } else {
+                counted = query::and_where(counted, Some(conjunct), arena)?;
+            }
+        }
+    }
+    let unknown_share = (1.0_f64 / 3.0).powi(unknown);
     let mut costed = CostedRelation {
         rows: 0.0,
         total: 0.0,
@@ -5243,27 +5263,30 @@ fn costed_relation<'a>(
         let tuples = storage.planning_row_estimate(slot) as f64;
         // The rows a condition keeps, which PostgreSQL's statistics
         // estimate closely for an analyzed table.
-        let rows = clamp_row_est(match condition {
-            None => tuples,
-            Some(condition) => {
-                match crate::sql::exec::relation_rows_kept(
-                    storage,
-                    slot,
-                    scope.names[table],
-                    condition,
-                    params,
-                    routine,
-                    txid,
-                    arena,
-                )? {
-                    Some(rows) => rows as f64,
-                    None => {
-                        scope.slots[table] = original;
-                        return Ok(None);
+        let rows = clamp_row_est(
+            unknown_share
+                * match counted {
+                    None => tuples,
+                    Some(condition) => {
+                        match crate::sql::exec::relation_rows_kept(
+                            storage,
+                            slot,
+                            scope.names[table],
+                            condition,
+                            params,
+                            routine,
+                            txid,
+                            arena,
+                        )? {
+                            Some(rows) => rows as f64,
+                            None => {
+                                scope.slots[table] = original;
+                                return Ok(None);
+                            }
+                        }
                     }
-                }
-            }
-        });
+                },
+        );
         costed.rows += rows;
         costed.total += heap_pages(storage, slot, txid)
             + tuples * (CPU_TUPLE_COST + CPU_OPERATOR_COST * operators);
@@ -7433,7 +7456,14 @@ fn plan_pulled_select<'a>(
                 arena,
             )?
         {
-            if let Some(filters) = plan.outer_side_filters(scope, statement.where_clause, arena)? {
+            // An InitPlan or hashed SubPlan is a constant there, as the
+            // executor's `outer_side_filters` takes the ones it prepared.
+            if let Some(filters) = plan.outer_side_filters(
+                scope,
+                statement.where_clause,
+                &|node| sublinks_registered(node, false),
+                arena,
+            )? {
                 let layout = plan.key_layout();
                 hash_pushed[layout.probe_table] = filters.probe;
                 hash_pushed[layout.build_table] = filters.build;

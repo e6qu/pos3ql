@@ -464,3 +464,153 @@ fn join_condition_subqueries_print_where_they_are_tested() {
         ]
     );
 }
+
+/// A joined write's condition reading one relation and an uncorrelated
+/// subquery filters that relation's scan, and `EXPLAIN ANALYZE` counts
+/// every node, as PostgreSQL 18.6 prints them.
+#[test]
+fn write_join_subquery_conditions_filter_their_scans() {
+    let (mut session, mut engine) = setup("write-subquery-filters", TABLES);
+    let analyze = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ";
+    let mut explained = |statement: &str| {
+        session.success(&mut engine, "BEGIN", true);
+        let lines =
+            data_rows(&session.success(&mut engine, &format!("{analyze}{statement}"), true));
+        session.success(&mut engine, "ROLLBACK", true);
+        lines
+            .into_iter()
+            .filter(|line| !line.trim_start().starts_with("Buckets:"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        explained("UPDATE mt t SET b = s.b FROM ms s WHERE t.a = s.a AND s.b > (SELECT 3)"),
+        [
+            "Update on mt t (actual rows=0.00 loops=1)",
+            "  InitPlan 1",
+            "    ->  Result (actual rows=1.00 loops=1)",
+            "  ->  Hash Join (actual rows=47.00 loops=1)",
+            "        Hash Cond: (t.a = s.a)",
+            "        ->  Seq Scan on mt t (actual rows=100.00 loops=1)",
+            "        ->  Hash (actual rows=47.00 loops=1)",
+            "              ->  Seq Scan on ms s (actual rows=47.00 loops=1)",
+            "                    Filter: (b > (InitPlan 1).col1)",
+            "                    Rows Removed by Filter: 3",
+        ]
+    );
+    assert_eq!(
+        explained("DELETE FROM mt t USING ms s WHERE t.a = s.a AND s.b > (SELECT 40)"),
+        [
+            "Delete on mt t (actual rows=0.00 loops=1)",
+            "  InitPlan 1",
+            "    ->  Result (actual rows=1.00 loops=1)",
+            "  ->  Hash Join (actual rows=10.00 loops=1)",
+            "        Hash Cond: (t.a = s.a)",
+            "        ->  Seq Scan on mt t (actual rows=100.00 loops=1)",
+            "        ->  Hash (actual rows=10.00 loops=1)",
+            "              ->  Seq Scan on ms s (actual rows=10.00 loops=1)",
+            "                    Filter: (b > (InitPlan 1).col1)",
+            "                    Rows Removed by Filter: 40",
+        ]
+    );
+    assert_eq!(
+        explained("DELETE FROM mt t USING ms s WHERE t.a = s.a AND t.b < (SELECT 5) RETURNING t.a"),
+        [
+            "Delete on mt t (actual rows=4.00 loops=1)",
+            "  InitPlan 1",
+            "    ->  Result (actual rows=1.00 loops=1)",
+            "  ->  Hash Join (actual rows=4.00 loops=1)",
+            "        Hash Cond: (s.a = t.a)",
+            "        ->  Seq Scan on ms s (actual rows=50.00 loops=1)",
+            "        ->  Hash (actual rows=4.00 loops=1)",
+            "              ->  Seq Scan on mt t (actual rows=4.00 loops=1)",
+            "                    Filter: (b < (InitPlan 1).col1)",
+            "                    Rows Removed by Filter: 96",
+        ]
+    );
+    // PostgreSQL joins the `IN` subquery as a semi join; pos3ql's plan
+    // tests it at the scan as a hashed subplan, and counts it there.
+    let lines = explained(
+        "UPDATE mt t SET b = s.b FROM ms s \
+         WHERE t.a = s.a AND s.b IN (SELECT a FROM ms WHERE a < 30)",
+    );
+    for line in [
+        "  ->  Hash Join (actual rows=29.00 loops=1)",
+        "              ->  Seq Scan on ms s (actual rows=29.00 loops=1)",
+        "                    Rows Removed by Filter: 21",
+    ] {
+        assert!(lines.iter().any(|held| held == line), "{line}: {lines:#?}");
+    }
+    session.success(
+        &mut engine,
+        "UPDATE mt t SET b = s.b + 1000 FROM ms s \
+         WHERE t.a = s.a AND s.b > (SELECT 45) AND t.b IN (SELECT a FROM ms)",
+        true,
+    );
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "SELECT a, b FROM mt WHERE b > 1000 ORDER BY a",
+            true
+        )),
+        ["46|1046", "47|1047", "48|1048", "49|1049", "50|1050"]
+    );
+}
+
+/// An InitPlan filter of one relation in a `SELECT`'s join condition or
+/// `WHERE` filters that relation's scan, where `EXPLAIN` prints it, as
+/// PostgreSQL 18.6 counts it.
+#[test]
+fn join_initplan_filters_count_at_their_scans() {
+    let (mut session, mut engine) = setup("join-initplan-filters", TABLES);
+    let analyze = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ";
+    let tail = [
+        "  ->  Seq Scan on mt t (actual rows=100.00 loops=1)",
+        "  ->  Hash (actual rows=40.00 loops=1)",
+        "        ->  Seq Scan on ms s (actual rows=40.00 loops=1)",
+        "              Filter: (b > (InitPlan 1).col1)",
+        "              Rows Removed by Filter: 10",
+    ];
+    for (statement, join) in [
+        (
+            "SELECT * FROM mt t JOIN ms s ON t.a = s.a AND s.b > (SELECT 10)",
+            "Hash Join (actual rows=40.00 loops=1)",
+        ),
+        (
+            "SELECT * FROM mt t LEFT JOIN ms s ON t.a = s.a AND s.b > (SELECT 10)",
+            "Hash Left Join (actual rows=100.00 loops=1)",
+        ),
+        (
+            "SELECT * FROM mt t JOIN ms s ON t.a = s.a WHERE s.b > (SELECT 10)",
+            "Hash Join (actual rows=40.00 loops=1)",
+        ),
+    ] {
+        let lines =
+            data_rows(&session.success(&mut engine, &format!("{analyze}{statement}"), true))
+                .into_iter()
+                .filter(|line| !line.trim_start().starts_with("Buckets:"))
+                .collect::<Vec<_>>();
+        let mut expected = vec![
+            join,
+            "  Hash Cond: (t.a = s.a)",
+            "  InitPlan 1",
+            "    ->  Result (actual rows=1.00 loops=1)",
+        ];
+        expected.extend(tail);
+        assert_eq!(lines, expected, "{statement}");
+    }
+    // The outer relation's filter counts at its scan too.
+    let lines = data_rows(&session.success(
+        &mut engine,
+        &format!("{analyze}SELECT * FROM mt t JOIN ms s ON t.a = s.a AND t.b > (SELECT 10)"),
+        true,
+    ));
+    assert!(
+        lines.windows(3).any(|window| window
+            == [
+                "  ->  Seq Scan on mt t (actual rows=90.00 loops=1)",
+                "        Filter: (b > (InitPlan 1).col1)",
+                "        Rows Removed by Filter: 10",
+            ]),
+        "{lines:#?}"
+    );
+}

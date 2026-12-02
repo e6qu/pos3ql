@@ -22,20 +22,14 @@ std::thread_local! {
     static POOL: RefCell<Option<Arc<LeasePool>>> = const { RefCell::new(None) };
 }
 
-/// This thread's error text pool, which moves with the engine between SQL threads
-/// (see `crate::sql::thread_carry`).
-pub(crate) struct ThreadCarry(Option<Arc<LeasePool>>);
-
-pub(crate) fn take_thread_carry() -> ThreadCarry {
-    ThreadCarry(POOL.with(|slot| slot.borrow_mut().take()))
-}
-
-pub(crate) fn put_thread_carry(ThreadCarry(pool): ThreadCarry) {
-    POOL.with(|slot| *slot.borrow_mut() = pool);
+/// This thread's pool, for installing on the engine's other SQL threads.
+pub(crate) fn current_pool() -> Option<Arc<LeasePool>> {
+    POOL.with(|slot| slot.borrow().clone())
 }
 
 /// Makes `pool` hold this thread's long error text. Startup only: the SQL
-/// engine installs its pool on the thread that runs it.
+/// engine installs its pool on the thread that builds it and on each SQL
+/// worker; the pool is shared, so a lease outlives the thread that took it.
 pub(crate) fn install(pool: Arc<LeasePool>) {
     POOL.with(|slot| *slot.borrow_mut() = Some(pool));
 }

@@ -750,9 +750,11 @@ mod tests {
     }
 
     #[test]
-    fn fixed_default_abbreviations_need_no_zone_catalog_or_runtime_allocation() {
+    fn fixed_default_abbreviations_resolve_without_runtime_allocation() {
+        // The zone table is one process table, so another test may have
+        // loaded it; fixed abbreviations resolve from their own definitions
+        // either way.
         set_session(Timezone::utc());
-        assert!(lookup("EST").is_none());
         crate::mem::guard::forbid_alloc(|| {
             for &(name, definition) in super::super::timezone_abbreviation_data::DEFAULT {
                 if let AbbreviationDefinition::Fixed { offset, is_dst } = definition {
@@ -767,6 +769,5 @@ mod tests {
                 assert!(pg_tzset(name).is_none());
             }
         });
-        assert!(lookup("EST").is_none());
     }
 }

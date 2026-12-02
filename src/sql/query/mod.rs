@@ -2386,9 +2386,20 @@ impl<'scope, 'arena> RoutineInvocationContext<'scope, 'arena> {
     }
 }
 
+/// Numbers routine invocation logs, unique across every SQL thread.
+static INVOCATION_LOG_IDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Effect epoch values. Each connection's epochs move with its steps, and a
+/// bump takes a value no other epoch had, so marks from different
+/// statements never compare equal by accident.
+static EFFECT_EPOCHS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+fn next_effect_epoch() -> u64 {
+    EFFECT_EPOCHS.fetch_add(1, core::sync::atomic::Ordering::Relaxed)
+}
+
 thread_local! {
     static CALL_ARGUMENTS_CONSTANT: Cell<bool> = const { Cell::new(false) };
-    static INVOCATION_LOG_IDS: Cell<u64> = const { Cell::new(1) };
     static ACTIVE_ROUTINE_INVOCATIONS: Cell<Option<(*const (), *const ())>> = const { Cell::new(None) };
 }
 
@@ -2617,12 +2628,12 @@ thread_local! {
     static RESUMABLE_ROW: Cell<bool> = const { Cell::new(false) };
 }
 
-/// This thread's statement deadline, effect epochs, routine log numbering and resumable-row flag, which moves with the engine between SQL threads
-/// (see `crate::sql::thread_carry`).
+/// This thread's statement deadline, effect epochs and resumable-row flag,
+/// which move with the engine between SQL threads (see
+/// `crate::sql::thread_carry`).
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadCarry {
     deadline: i64,
-    invocation_log_ids: u64,
     statement_effects: u64,
     unreplayable_effects: u64,
     resumable_row: bool,
@@ -2631,7 +2642,6 @@ pub(crate) struct ThreadCarry {
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry {
         deadline: DEADLINE.with(Cell::get),
-        invocation_log_ids: INVOCATION_LOG_IDS.with(Cell::get),
         statement_effects: STATEMENT_EFFECT_EPOCH.with(Cell::get),
         unreplayable_effects: UNREPLAYABLE_EFFECT_EPOCH.with(Cell::get),
         resumable_row: RESUMABLE_ROW.with(Cell::get),
@@ -2640,7 +2650,6 @@ pub(crate) fn take_thread_carry() -> ThreadCarry {
 
 pub(crate) fn put_thread_carry(carry: ThreadCarry) {
     DEADLINE.with(|cell| cell.set(carry.deadline));
-    INVOCATION_LOG_IDS.with(|cell| cell.set(carry.invocation_log_ids));
     STATEMENT_EFFECT_EPOCH.with(|cell| cell.set(carry.statement_effects));
     UNREPLAYABLE_EFFECT_EPOCH.with(|cell| cell.set(carry.unreplayable_effects));
     RESUMABLE_ROW.with(|cell| cell.set(carry.resumable_row));
@@ -2655,7 +2664,7 @@ pub(crate) fn unreplayable_effect_epoch() -> u64 {
 /// [`protect_statement_effects`] for an effect a later attempt would
 /// compute again differently.
 pub(crate) fn protect_unreplayable_effect() {
-    UNREPLAYABLE_EFFECT_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+    UNREPLAYABLE_EFFECT_EPOCH.with(|epoch| epoch.set(next_effect_epoch()));
     protect_statement_effects();
 }
 
@@ -2664,7 +2673,7 @@ pub(crate) fn protect_unreplayable_effect() {
 /// trigger body, a nested write. Inside such a row it leaves reads yielding.
 pub(crate) fn protect_replayable_effect() {
     if RESUMABLE_ROW.with(Cell::get) {
-        STATEMENT_EFFECT_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+        STATEMENT_EFFECT_EPOCH.with(|epoch| epoch.set(next_effect_epoch()));
     } else {
         protect_statement_effects();
     }
@@ -2745,7 +2754,7 @@ pub(crate) fn enter_statement_read_effect_scope(
 /// A statement can yield before its first effect. After an effect starts,
 /// remaining reads use the atomic client until that whole statement ends.
 pub(crate) fn protect_statement_effects() {
-    STATEMENT_EFFECT_EPOCH.with(|epoch| epoch.set(epoch.get().wrapping_add(1)));
+    STATEMENT_EFFECT_EPOCH.with(|epoch| epoch.set(next_effect_epoch()));
     ACTIVE_READ_EFFECTS.with(|active| {
         if let Some(reads) = active.get() {
             // The scope's borrow pins this stack value through every nested
@@ -2781,11 +2790,7 @@ impl RoutineInvocationState {
             pending_firing: Cell::new(None),
             owner: arena.identity(),
             results: RefCell::new(RoutineResults::new()),
-            id: INVOCATION_LOG_IDS.with(|next| {
-                let id = next.get();
-                next.set(id.wrapping_add(1));
-                id
-            }),
+            id: INVOCATION_LOG_IDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
             producers: RefCell::new(None),
             produced: Cell::new(false),
             writes_root: Cell::new(0),

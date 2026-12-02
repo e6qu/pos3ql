@@ -438,22 +438,41 @@ server under load and checks recovery.
 
 **Remaining:**
 
+- [x] Shared storage and journal: statements, including DDL and its
+  rollback, use `&Storage`; its catalogs, table definitions, ownership and
+  counters are behind their own locks and atomics. Only recovery replay and
+  heap compaction take `&mut Storage`. The journal (`Wal`) has one lock for
+  the durable buffer, which keeps the single commit order, and a lock per
+  transaction stage, claimed by compare-and-swap on its transaction id (lock
+  order: stage, then journal).
+- [ ] Split the engine into a shared part and one handle per step. `Engine`
+  still holds per-step outputs (pending `COPY`, result stream hand-off),
+  workspace selection, the read owner, and publisher state (commit queue,
+  publication state, durable position, in-flight publication, checkpoint
+  drive, maintenance scratch) behind `&mut self`; 108 `Engine` methods and
+  232 functions take `&mut Engine`. Publisher state belongs behind one lock
+  the reactor drives, counters and generations become atomics, and outputs
+  move to the step's handle.
 - [ ] Run steps side by side. Reads first: a step takes the gate shared
   until its first write or effect, where it waits for the gate exclusively
   before the effect (a restart is free there; see
-  [effects](docs/architecture.md#execution-model)). This needs the read path
-  to run on a shared engine (`&Engine` plus per-worker scratch): today about
-  230 engine entry points take `&mut Engine`, and the statement path changes
-  shared state even for a plain `SELECT` (backend activity, transaction
-  start, snapshot leases, catalog image caches, statistics).
-- [ ] Give the carried thread-local state real owners once steps run side by
-  side: effect epochs and remembered write orders per statement or
-  transaction, UUIDv7 time per session, call-result forms per statement,
-  `EXPLAIN (BUFFERS)` miss counts per statement, routine-log numbers process
-  wide, and per-worker copies of the startup pools. Storage's single-worker
-  scratch (spill readers, scan and cursor contexts, value scratch, index and
-  comparison arenas, collation scratch) needs one copy per worker, and the
-  block store's read owner must be per step instead of global.
+  [effects](docs/architecture.md#execution-model)). Needs the engine split
+  above, and the read path's shared changes (backend activity, transaction
+  start, snapshot leases, catalog image caches, statistics) made safe.
+- [ ] Give the remaining carried thread-local state owners. Done: the zone
+  table is one read-only process table, each worker installs the engine's
+  error text pool at startup, routine-log numbers come from one process
+  counter, and effect-epoch bumps take process-unique values, so marks from
+  different connections never compare equal. Left: move the per-session and
+  per-statement values (published identity, search path and visibility,
+  clocks, diagnostics, effect epochs, write-order memos, call-result forms,
+  `EXPLAIN (BUFFERS)` misses, UUIDv7 time) into the connection between its
+  steps, and give the record shape registry, whose statement-local shapes a
+  resumed statement still reads, an owner per connection or a shared lock.
+  Storage's single-worker scratch (spill readers, scan and cursor contexts,
+  value scratch, index and comparison arenas, collation scratch) needs one
+  copy per worker, and the block store's read owner must be per step
+  instead of global.
 - [ ] Let the reactor serve sockets while steps run, instead of waiting for
   each batch; cancellation, settings changes, termination and notifications
   for a running connection then wait in a per-connection mailbox, and a

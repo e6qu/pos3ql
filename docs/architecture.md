@@ -61,11 +61,18 @@ steps may run on different workers. An execution gate still admits one step
 at a time, so statements do not yet run side by side
 ([planned](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)).
 
-Some engine state lives in thread-locals: the error text pool, zone table
-and record shape registry installed at startup, the published execution
-identity, clocks and diagnostics, and counters and memos that a later step
-compares against (statement effect epochs, routine-log numbering, remembered
-write scan orders, call-result forms, UUIDv7 time). It moves with the engine:
+Storage and the journal take shared references: their catalogs, table
+definitions and counters have their own locks and atomics, the durable
+journal buffer has one lock that keeps commit order, and each transaction's
+journal stage has its own. Only recovery replay and heap compaction need
+exclusive access.
+
+The pinned time zone table is one read-only process table, and each SQL
+worker installs the engine's error text pool when it starts. Other engine
+state lives in thread-locals: the record shape registry, the published
+execution identity, clocks and diagnostics, and counters and memos that a
+later step compares against (statement effect epochs, remembered write scan
+orders, call-result forms, UUIDv7 time). It moves with the engine:
 the thread that gives up the engine moves these values out and the next one
 moves them in (`src/sql/thread_carry.rs`), so each step sees what one SQL
 thread would have seen. Running steps side by side needs owners for this

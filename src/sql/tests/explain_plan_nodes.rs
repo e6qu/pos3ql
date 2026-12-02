@@ -1004,26 +1004,14 @@ fn in_subqueries_with_inlined_with_queries_pull_up() {
 }
 
 #[test]
-fn explain_refuses_scans_postgresql_may_run_in_parallel() {
+fn explain_prints_the_scan_pos3ql_runs_where_postgresql_may_run_it_in_parallel() {
     let (mut session, mut engine) = setup("parallel-candidates");
-    // A relation below `min_parallel_table_scan_size` gets no workers: its
-    // plan is PostgreSQL's at any `max_parallel_workers_per_gather`.
     assert_eq!(
         plan(&mut session, &mut engine, "COSTS OFF", "SELECT * FROM pn_t"),
         ["Seq Scan on pn_t"]
     );
+    // PostgreSQL may plan a `Gather` here; pos3ql scans without workers.
     session.success(&mut engine, "SET min_parallel_table_scan_size = 0", true);
-    let error = String::from_utf8_lossy(&session.execute(
-        &mut engine,
-        "EXPLAIN (COSTS OFF) SELECT * FROM pn_t",
-        true,
-    ))
-    .into_owned();
-    assert!(
-        error.contains("which PostgreSQL may run in parallel, is not supported"),
-        "{error}"
-    );
-    session.success(&mut engine, "SET max_parallel_workers_per_gather = 0", true);
     assert_eq!(
         plan(&mut session, &mut engine, "COSTS OFF", "SELECT * FROM pn_t"),
         ["Seq Scan on pn_t"]
@@ -1031,7 +1019,7 @@ fn explain_refuses_scans_postgresql_may_run_in_parallel() {
 }
 
 #[test]
-fn explain_refuses_joins_postgresql_plans_unlike_the_join_search() {
+fn explain_prints_the_join_pos3ql_runs_where_postgresql_plans_another() {
     let (mut session, mut engine) = setup("unsearched-joins");
     session.success(
         &mut engine,
@@ -1042,9 +1030,6 @@ fn explain_refuses_joins_postgresql_plans_unlike_the_join_search() {
          ANALYZE pn_k; ANALYZE pn_p",
         true,
     );
-    let refused = |session: &mut ConfiguredTransactionSession, engine: &mut Engine, sql: &str| {
-        String::from_utf8_lossy(&session.execute(engine, sql, true)).into_owned()
-    };
     // PostgreSQL 18 scans `pn_k` once (`remove_useless_self_joins`).
     assert_eq!(
         plan(
@@ -1055,11 +1040,17 @@ fn explain_refuses_joins_postgresql_plans_unlike_the_join_search() {
         ),
         ["Seq Scan on pn_k b", "  Filter: (k = 3)"]
     );
-    // A subquery reading the removed scan is not renamed.
-    let self_join = "EXPLAIN (COSTS OFF) SELECT a.v, (SELECT a.k) FROM pn_k a JOIN pn_k b \
-                     ON a.id = b.id WHERE b.k = 3";
-    let error = refused(&mut session, &mut engine, self_join);
-    assert!(error.contains("remove_useless_self_joins"), "{error}");
+    // A subquery reading one scan keeps both: pos3ql joins them.
+    let self_join = plan(
+        &mut session,
+        &mut engine,
+        "COSTS OFF",
+        "SELECT a.v, (SELECT a.k) FROM pn_k a JOIN pn_k b ON a.id = b.id WHERE b.k = 3",
+    );
+    assert!(
+        self_join.iter().any(|line| line.contains("Seq Scan on pn_k a")),
+        "{self_join:?}"
+    );
     // Without the removal the join search plans it.
     session.success(&mut engine, "SET enable_self_join_elimination = off", true);
     assert_eq!(
@@ -1078,12 +1069,12 @@ fn explain_refuses_joins_postgresql_plans_unlike_the_join_search() {
             "              Filter: (k = 3)",
         ]
     );
-    // PostgreSQL hashes `pn_p`; pos3ql's write join would loop over its key.
-    let error = refused(
+    // PostgreSQL hashes `pn_p`; pos3ql's write join loops over its key.
+    let write = plan(
         &mut session,
         &mut engine,
-        "EXPLAIN (COSTS OFF) UPDATE pn_k SET v = 'x' FROM pn_p \
-         WHERE pn_k.id = pn_p.id AND pn_p.k = 3",
+        "COSTS OFF",
+        "UPDATE pn_k SET v = 'x' FROM pn_p WHERE pn_k.id = pn_p.id AND pn_p.k = 3",
     );
-    assert!(error.contains("joining through an index"), "{error}");
+    assert_eq!(write.first().map(String::as_str), Some("Update on pn_k"), "{write:?}");
 }

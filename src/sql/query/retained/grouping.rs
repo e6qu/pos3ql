@@ -1047,8 +1047,9 @@ impl<'a> GroupState<'a> {
                 created?;
             }
             reserve(&mut self.order, self.tree.len())?;
-            if self.hash_input.is_some() {
-                self.finish_hash_order(storage, txid, work)?;
+            // Groups whose hash order pos3ql does not replay come in key
+            // order.
+            if self.hash_input.is_some() && self.finish_hash_order(storage, txid, work)? {
                 self.phase = Phase::Folding { next: 0 };
                 return Ok(());
             }
@@ -1084,12 +1085,14 @@ impl<'a> GroupState<'a> {
         Ok(())
     }
 
+    /// Puts the groups in their hash table's order; `false` when a key
+    /// type has no ported hash function, leaving no order.
     fn finish_hash_order(
         &mut self,
         storage: &Storage,
         txid: u32,
         work: &Arena,
-    ) -> Result<(), SqlError> {
+    ) -> Result<bool, SqlError> {
         let hash = self.hash_input.as_ref().expect("hash grouping order");
         self.order.truncate(0);
         for _ in 0..self.tree.len() {
@@ -1105,7 +1108,7 @@ impl<'a> GroupState<'a> {
             let positions = work
                 .alloc_slice_with(hash.order.keys.len(), |index| hash.order.keys[index].0)
                 .map_err(|_| arena_full())?;
-            if crate::sql::query::group::hashed_order(
+            Ok(crate::sql::query::group::hashed_order(
                 storage,
                 txid,
                 work,
@@ -1116,20 +1119,16 @@ impl<'a> GroupState<'a> {
                 None,
                 self.order.as_mut_slice(),
             )?
-            .is_none()
-            {
-                return Err(sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "the hash order of this grouping key type is not supported"
-                ));
-            }
-            Ok(())
+            .is_some())
         })();
         // SAFETY: the table wrote only group indices to the retained lease.
         unsafe { work.rewind_to(mark) };
-        result?;
+        let replayed = result?;
         self.hash_input = None;
-        Ok(())
+        if !replayed {
+            self.order.truncate(0);
+        }
+        Ok(replayed)
     }
 
     /// Folds every group not yet folded; a failure keeps the groups folded

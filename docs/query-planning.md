@@ -9,14 +9,17 @@ follow from it.
 pos3ql ports PostgreSQL 18's planner for the shapes listed here, from the
 statistics `ANALYZE` gathers. For those shapes `EXPLAIN` prints the same plan,
 costs and row estimates, and the query returns its rows in the same order.
-A plan with costs that pos3ql cannot reproduce fails with `0A000` naming the
-shape rather than printing invented figures.
+For any other shape `EXPLAIN` prints the plan pos3ql runs, with pos3ql's own
+costs and figures, in PostgreSQL's format. For example, with
+`SET min_parallel_table_scan_size = 0` PostgreSQL may plan a `Gather` for
+`SELECT * FROM t`; pos3ql prints the `Seq Scan on t` it runs.
 
 This guide describes current behavior. Plans, costs, `EXPLAIN` figures and
 row order without `ORDER BY` are not part of pos3ql's
 [public interface](../PLAN.md#the-public-interface): pos3ql will plan for
-object storage, and `EXPLAIN` will print the plan pos3ql runs instead of
-refusing shapes ([PLAN.md](../PLAN.md#match-postgresql-at-the-public-interface)).
+object storage ([PLAN.md](../PLAN.md#match-postgresql-at-the-public-interface)).
+`EXPLAIN` still fails with `0A000` for a few `MERGE` shapes and for join keys
+and conditions the deparser cannot print.
 Do not depend on a query returning rows in PostgreSQL's order unless it has an
 `ORDER BY`.
 
@@ -174,8 +177,9 @@ plan. Covered:
   `remove_useless_joins` (`851`); `remove_useless_self_joins`, which merges
   two scans of one table joined on a unique key into one scan whose filter
   holds both scans' conditions and `IS NOT NULL` of each joined column not
-  declared `NOT NULL` (`976`); `EXPLAIN` of such a join whose scans an
-  expression class member or a subquery reads fails with `0A000`; inequality and `OR` join conditions
+  declared `NOT NULL` (`976`); such a join whose scans an expression class
+  member or a subquery reads keeps both scans, as pos3ql runs it;
+  inequality and `OR` join conditions
   (`neqjoinsel`, `clauselist_selectivity_or`, `852`), also comparing one
   relation's column or expression with another's (`a.v <> b.id % 7`,
   `a.v < b.id * 2`: `neqjoinsel` over the expression's default distinct
@@ -218,8 +222,7 @@ plan. Covered:
   in binary mode when the cache pays (`paraminfo_get_equal_hashops`), with
   `Hits`, `Misses`, `Evictions`, `Overflows` and `Memory Usage` as
   `ExecMemoize` counts them (`977`). Other `LATERAL` subqueries run pos3ql's
-  own join order; `EXPLAIN` with costs of them fails with `0A000`, and with
-  `enable_memoize` on, so does any `EXPLAIN` of one PostgreSQL may memoize.
+  own join order, which `EXPLAIN` prints with pos3ql's own costs.
 
 Hash joins build on the first outer row, return matches in bucket-chain order
 (re-chained as `ExecHashIncreaseNumBuckets` does), keep a one-batch table
@@ -255,11 +258,11 @@ shared by the server's connections one search at a time.
 listed in [PLAN.md](../PLAN.md#plan-queries-for-object-storage)), pos3ql
 runs its own join order: FROM order, or selectivity order for comma lists; two
 items joined by equalities hash the second (`811`); later items join in
-nested loops. `EXPLAIN` with costs of such a join fails with `0A000` naming the
-join node (`810`); `COSTS OFF` prints the tree pos3ql runs. A query of
-analyzed tables reading a shape the search cannot plan (a full join's merged
-column, a `USING` join beside a parenthesized one, or a shape the search
-explicitly rejects) fails with `0A000`. The existing `EXPLAIN` paths still
+nested loops. `EXPLAIN` prints the tree pos3ql runs, with pos3ql's own costs
+(`810`). A query of analyzed tables reading a shape the search cannot plan (a
+full join's merged column, a `USING` join beside a parenthesized one, or a
+shape the search explicitly rejects) fails with `0A000`. The existing
+`EXPLAIN` paths still
 handle joins with features such as row locking, grouping sets, and
 subplans (`475`, `802`, `474`).
 
@@ -349,8 +352,9 @@ clause over any other type is outside the model. Under `EXPLAIN ANALYZE`
 a semi join's unique-ified relation reports its `HashAggregate`'s batches
 and memory or its `Sort`'s method and memory, and a merge join's inner
 index scan read in part counts the rows its filter removed before each row
-the join fetched (`1002`); with `BUFFERS` such a filtered scan, and a join
-stopping early in a `LATERAL` subquery it read whole, fail with `0A000`. Joins outside the search run in the retained reader's own
+the join fetched (`1002`). A `LATERAL` subquery the join stops reading early
+counts every row pos3ql read from it. Joins outside the search run in the
+retained reader's own
 nested-loop and hash levels, in FROM order, up to eight items.
 [PLAN.md](../PLAN.md#pause-and-resume-the-remaining-paths) lists the work
 that moves every plan onto pull nodes.
@@ -401,8 +405,8 @@ and a copy of each element passed by reference; the integer and interval
 sums allocate their state on their first call, so a group whose `FILTER`
 rejects every row takes none. Other aggregates that allocate per group
 (`json_agg`, `range_agg`, `array_agg` of arrays, `min` and `max` of arrays,
-records and bit strings, ordered-set aggregates) leave the memory, and so a
-hashed grouping's order, unmodelled: `0A000` where the order shows.
+records and bit strings, ordered-set aggregates) count no state memory in
+pos3ql's figures.
 
 A one-table `GROUP BY` or `DISTINCT` of expressions plans as PostgreSQL's
 does (`929`); a `DISTINCT` takes its `ORDER BY` items first
@@ -417,28 +421,18 @@ an array of one, hashes when every field type hashes (`962`); `money`, bit
 strings and anonymous records have no hash operator class and sort. A
 `Sort` over a hashed grouping whose `ORDER BY` names only some keys runs
 the `tuplesort` model over the groups in hash table order, so tied groups
-keep PostgreSQL's quicksort order. A grouping the model leaves out, or a
-hashed one whose transition states have no modelled size, fails with
-`0A000` unless its order cannot show: its `ORDER BY` names every key or
-output column, every key is fixed by a constant, it forms at most one group,
-it is an `IN`, `ANY` or `ALL` subquery without `LIMIT`, or it is a derived
-table whose sole reader orders by every shown column of a type whose equal
-values print alike, or reduces it to `count`, `min` or `max` (`960`). With
-a spill store attached, such a `DISTINCT` fails once a second distinct row
-arrives, as in memory.
+keep PostgreSQL's quicksort order. A grouping or `DISTINCT` whose hash order
+pos3ql does not replay (outside the planner model, or a key type without a
+ported hash function) returns its rows in key order; without `ORDER BY` that
+order is unspecified, as in PostgreSQL.
 
-`aset.c` reuses freed default-sized contexts without recomputing their
-chunk limit, so after a hash aggregate under `work_mem` below 1MB
-(`CreateWorkExprContext`: 1,024 bytes at `64kB`, 2,048 at `256kB`, 4,096 at
-`512kB`) a later aggregate's meta context may get the lower limit at any
-`work_mem` (on PostgreSQL 18.6 a later `string_agg` grouping reported other
-figures at 1MB, 4MB and 16MB). pos3ql records that per session and fails a
-later hash aggregate whose bucket array falls between the lower limit and
-8 kB with `0A000` (`926`, `928`). The transition values' context is itself
-a work context: a fresh one takes `work_mem`'s limit, one recycled after a
-statement that freed many contexts (on PostgreSQL 18.6, a five-way join)
-keeps 8 kB. A transition value between the lower limit and 8 kB therefore
-fails with `0A000` under `work_mem` below 1MB, or after such an aggregate.
+A hash aggregate's table is sized for any number of grouping columns: past
+the seven pos3ql measured on PostgreSQL 18.6, each further column adds 216
+bytes to the meta context, pos3ql's own figure. `aset.c` may hand a later
+aggregate the context of an earlier one built under `work_mem` below 1MB,
+with that context's lower chunk limit (`CreateWorkExprContext`: 1,024 bytes
+at `64kB`); pos3ql sizes every context as a fresh one, so its memory figures
+after such an aggregate are its own (`926`, `928`).
 
 A hash join's `Hash` node reports the table PostgreSQL builds: at least 1,024
 buckets, doubled while rows outnumber them, and `Memory Usage` from each row's
@@ -453,7 +447,8 @@ order (`w1`, `w2`, ...) over a `Sort` or `Incremental Sort`; `EXPLAIN ANALYZE`
 replays PostgreSQL's partition tuplestore for the default and `ROWS UNBOUNDED
 PRECEDING` frames and for `row_number`, `rank`, `dense_rank` and plain
 aggregates (`472`, `564`, `907`, `909`, `911`, `912`, `935`); other frames and
-functions fail with `0A000`. An integer in a window's `PARTITION BY` or
+functions are replayed as an aggregate over a `RANGE` frame, pos3ql's own
+figure. An integer in a window's `PARTITION BY` or
 `ORDER BY` is a constant, never an output position (`914`).
 
 ## Subplans, InitPlans and `WITH` queries
@@ -501,16 +496,14 @@ a condition folded to false, and an `IN` list of constants as one array.
   and stores `temp`. A sequential scan of a table filling 22 pages prints
   `Buffers: shared hit=22`; inserting one row into a table with a two-level
   primary key prints `shared hit=3`. Existing pages count as already dirty, so
-  only new pages are `dirtied`. Planning reads no pages. A write into a table
-  with an index other than a plain column btree, or into a foreign table,
-  fails with `0A000` under `BUFFERS`; `EXPLAIN (ANALYZE, BUFFERS OFF)` runs
-  it.
+  only new pages are `dirtied`. Planning reads no pages. Pages outside the
+  model (a write into a table with an index other than a plain column btree,
+  a foreign table's, a hash join's batch files) count nothing.
 - `INSERT ... ON CONFLICT` prints its resolution, arbiter indexes (every
   unique index `infer_arbiter_indexes` picks) and, analyzed, its inserted and
   conflicting tuples (`940`, `948`).
-- `VERBOSE` prints target lists as `show_plan_tlist` does; a list the
-  deparser does not cover fails with `0A000` rather than print a wrong
-  `Output:`. A constant `OFFSET 0` or `LIMIT NULL` adds no `Limit`, and a
+- `VERBOSE` prints target lists as `show_plan_tlist` does; a node whose list
+  the deparser does not cover prints no `Output:` line. A constant `OFFSET 0` or `LIMIT NULL` adds no `Limit`, and a
   trivial `Subquery Scan` is removed.
 - Error and notice positions follow PostgreSQL's parser for syntax errors,
   unknown names, failed constant input and the cases in `812`, `814`,
@@ -547,10 +540,8 @@ decides it:
 pos3ql plans no parallel query, TID scan or partitionwise join.
 `max_parallel_workers_per_gather` keeps PostgreSQL's range and default (2):
 PostgreSQL gives a relation smaller than `min_parallel_table_scan_size` no
-workers, so those plans match, and with the setting above 0 an `EXPLAIN` of a
-query scanning a larger relation fails with `0A000`, since PostgreSQL may
-choose a `Gather` there (writes and row locks are never parallel); at 0 every
-plan is exact (`931`). pos3ql behaves as a PostgreSQL built without LLVM: `jit`
+workers, so those plans match; above it PostgreSQL may choose a `Gather`, and
+`EXPLAIN` prints the serial plan pos3ql runs (`931`). pos3ql behaves as a PostgreSQL built without LLVM: `jit`
 is on and `jit_provider` (a server-start setting, so `SET jit_provider` fails
 with `55P02`) names `llvmjit`, `pg_jit_available()` is false and no `EXPLAIN`
 prints a `JIT` section; `jit_debugging_support` and `jit_profiling_support`

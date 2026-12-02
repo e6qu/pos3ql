@@ -46,7 +46,7 @@ mod full_join_merged_keys;
 mod function_progress;
 mod geometric_casts;
 mod geometry_assignments;
-mod hash_aggregate_context_reuse;
+mod hash_aggregate_small_work_mem;
 mod hash_outer_joins;
 mod index_expression_mutability;
 mod index_only_spilled_heap_fetches;

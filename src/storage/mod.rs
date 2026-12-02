@@ -17200,6 +17200,11 @@ thread_local! {
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadCarry(PathContext, VisibilityContext);
 
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(PathContext::public_only(), VisibilityContext::all())
+}
+
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry(
         EXECUTION_PATH.with(Cell::get),

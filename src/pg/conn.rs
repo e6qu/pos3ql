@@ -461,6 +461,9 @@ impl PendingResponse {
 }
 
 pub struct Conn {
+    /// This connection's SQL thread-locals while no thread works for it
+    /// (see `crate::sql::thread_carry`).
+    thread_state: Option<crate::sql::thread_carry::ThreadState>,
     stream: Option<TcpStream>,
     pub recv: FixedBuf,
     pub send: FixedBuf,
@@ -659,6 +662,7 @@ impl Conn {
             });
         }
         Ok(Self {
+            thread_state: Some(crate::sql::thread_carry::ThreadState::fresh()),
             stream: None,
             recv: FixedBuf::new(budget, "conn_recv", config.conn_recv_buffer_bytes)?,
             send: FixedBuf::new(budget, "conn_send", config.conn_send_buffer_bytes)?,
@@ -740,9 +744,33 @@ impl Conn {
     /// behind an unacknowledged one would otherwise wait for the client's
     /// delayed acknowledgement. A socket that cannot be configured is not
     /// served.
+    /// Installs this connection's SQL thread-locals on the calling thread,
+    /// which now works for it until [`Self::leave_thread`].
+    pub(crate) fn enter_thread(&mut self) {
+        self.thread_state
+            .take()
+            .expect("another thread is working for this connection")
+            .enter();
+    }
+
+    /// Moves this connection's SQL thread-locals off the calling thread.
+    pub(crate) fn leave_thread(&mut self) {
+        assert!(
+            self.thread_state.is_none(),
+            "no thread entered this connection"
+        );
+        self.thread_state = Some(crate::sql::thread_carry::ThreadState::leave());
+    }
+
     pub fn open(&mut self, stream: TcpStream, id: i32) -> std::io::Result<()> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
+        assert!(
+            self.thread_state.is_some(),
+            "a thread is working for a closed connection"
+        );
+        self.thread_state = Some(crate::sql::thread_carry::ThreadState::fresh());
+
         self.stream = Some(stream);
         self.recv.clear();
         self.send.clear();

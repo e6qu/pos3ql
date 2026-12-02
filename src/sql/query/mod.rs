@@ -2628,6 +2628,16 @@ pub(crate) struct ThreadCarry {
     resumable_row: bool,
 }
 
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry {
+        deadline: 0,
+        statement_effects: 0,
+        unreplayable_effects: 0,
+        resumable_row: false,
+    }
+}
+
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry {
         deadline: DEADLINE.with(Cell::get),

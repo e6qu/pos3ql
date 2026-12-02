@@ -209,8 +209,8 @@ enum QueryDispatchKind {
 /// connection until [`workers::SqlWorkers::run_batch`] returns. Each worker
 /// runs its steps on its own handle and each batch item is a distinct
 /// connection, so a step has its handle and its connection to itself. The
-/// execution gate admits one step at a time, and the engine's thread-local
-/// state moves with it ([`Engine::enter_thread`]).
+/// step runs with its connection's SQL thread-locals
+/// ([`Conn::enter_thread`]).
 struct DispatchStep<'a> {
     engines: *mut Engine,
     slots: *mut Slot,
@@ -231,7 +231,7 @@ impl workers::BatchStep for DispatchStep<'_> {
         let dispatch = unsafe { *self.dispatches.add(index) };
         let engine = unsafe { &mut *self.engines.add(worker) };
         let conn = unsafe { &mut (*self.slots.add(dispatch.owner)).conn };
-        engine.enter_thread();
+        conn.enter_thread();
         engine.select_query_workspace(dispatch.workspace);
         engine.bind_query_connection(conn.id());
         let before_lsn = engine.journal_lsn();
@@ -260,7 +260,7 @@ impl workers::BatchStep for DispatchStep<'_> {
             response,
             cancel_request: conn.take_cancel_request(),
         });
-        engine.leave_thread();
+        conn.leave_thread();
         engine.finish_step();
         unsafe { *self.outcomes.add(index) = outcome };
     }
@@ -1868,7 +1868,6 @@ impl Server {
             if count == 0 {
                 return;
             }
-            self.engine.leave_thread();
             let step = DispatchStep {
                 engines: self.worker_engines.as_mut_slice().as_mut_ptr(),
                 slots: self.slots.as_mut_slice().as_mut_ptr(),
@@ -1879,7 +1878,6 @@ impl Server {
                 tls_config: self.tls_config.as_ref(),
             };
             self.workers.run_batch(&step, count);
-            self.engine.enter_thread();
             for index in 0..count {
                 let dispatch = self.batch[index];
                 match self.batch_outcomes[index].take() {
@@ -1916,11 +1914,11 @@ impl Server {
             // reactor turn must not observe temporary objects or locks owned
             // by a client that already sent Terminate/EOF.
             self.engine.restore_execution_identity(completion.identity);
-            Some(
-                self.slots[completion.owner]
-                    .conn
-                    .finish_response(completion.response, None),
-            )
+            let conn = &mut self.slots[completion.owner].conn;
+            conn.enter_thread();
+            let after = conn.finish_response(completion.response, None);
+            conn.leave_thread();
+            Some(after)
         } else {
             self.slots[completion.owner].pending_response = Some(PendingQueryResponse {
                 required_lsn: completion.required_lsn,
@@ -1995,9 +1993,10 @@ impl Server {
                 .required_lsn
                 .filter(|lsn| *lsn > self.engine.durable_lsn())
                 .and(publication_error);
-            let after = self.slots[index]
-                .conn
-                .finish_response(pending.response, error);
+            let conn = &mut self.slots[index].conn;
+            conn.enter_thread();
+            let after = conn.finish_response(pending.response, error);
+            conn.leave_thread();
             self.complete_dispatch(index, after);
             released = true;
         }
@@ -2046,14 +2045,17 @@ impl Server {
         self.process_backend_signals();
         self.terminate_dropped_database_connections();
         if self.engine.take_system_settings_reload() {
-            for slot in self.slots.iter() {
+            for slot in self.slots.iter_mut() {
                 if slot.conn.is_open() {
+                    slot.conn.enter_thread();
                     self.engine
                         .apply_system_settings(&slot.conn.guc)
                         .expect("stored system settings were validated before publication");
+                    slot.conn.leave_thread();
                 }
             }
         }
+
         // A NOTIFY committed by the message just processed leaves notifications
         // in the engine outbox; fan them out to every listening connection.
         if self.engine.has_notifications() {
@@ -2074,10 +2076,7 @@ impl Server {
                 {
                     continue;
                 }
-                if terminate_connection_by_administrator(
-                    &mut self.engine,
-                    &mut self.slots[index].conn,
-                ) {
+                if self.terminate_by_administrator(index) {
                     self.sync_write_interest(index);
                 } else {
                     self.release(index);
@@ -2094,11 +2093,31 @@ impl Server {
         else {
             return;
         };
-        self.engine
-            .restore_execution_identity(self.slots[index].conn.execution_identity());
-        if self.slots[index].conn.cancel_parked(&mut self.engine) {
+        if self.cancel_parked(index) {
             self.sync_write_interest(index);
         }
+    }
+
+    /// Cancels connection `index`'s parked statement, with its own
+    /// identity and SQL thread-locals.
+    fn cancel_parked(&mut self, index: usize) -> bool {
+        self.engine
+            .restore_execution_identity(self.slots[index].conn.execution_identity());
+        let conn = &mut self.slots[index].conn;
+        conn.enter_thread();
+        let cancelled = conn.cancel_parked(&mut self.engine);
+        conn.leave_thread();
+        cancelled
+    }
+
+    /// Terminates connection `index` for an administrator, with its own SQL
+    /// thread-locals; `false` means the connection must be released.
+    fn terminate_by_administrator(&mut self, index: usize) -> bool {
+        let conn = &mut self.slots[index].conn;
+        conn.enter_thread();
+        let kept = terminate_connection_by_administrator(&mut self.engine, conn);
+        conn.leave_thread();
+        kept
     }
 
     fn process_backend_signals(&mut self) {
@@ -2115,20 +2134,13 @@ impl Server {
                 continue;
             };
             if terminate {
-                if terminate_connection_by_administrator(
-                    &mut self.engine,
-                    &mut self.slots[index].conn,
-                ) {
+                if self.terminate_by_administrator(index) {
                     self.sync_write_interest(index);
                 } else {
                     self.release(index);
                 }
-            } else {
-                self.engine
-                    .restore_execution_identity(self.slots[index].conn.execution_identity());
-                if self.slots[index].conn.cancel_parked(&mut self.engine) {
-                    self.sync_write_interest(index);
-                }
+            } else if self.cancel_parked(index) {
+                self.sync_write_interest(index);
             }
         }
     }
@@ -3638,8 +3650,10 @@ impl Server {
             .restore_execution_identity(self.slots[index].conn.execution_identity());
         let workspace_handoff = self.query_workspaces.cancel(index);
         let slot = &mut self.slots[index];
+        slot.conn.enter_thread();
         self.engine.rollback_txn(&mut slot.conn.txn, &slot.conn.guc);
-        self.slots[index].conn.stop_replication(&mut self.engine);
+        slot.conn.stop_replication(&mut self.engine);
+        slot.conn.leave_thread();
         self.engine.drop_connection(self.slots[index].conn.id());
         if let Some(role) = self.slots[index].conn.authenticated_role() {
             self.engine.release_role_connection(role);
@@ -3677,10 +3691,12 @@ impl Server {
             let identity = self.slots[index].conn.execution_identity();
             self.engine.restore_execution_identity(identity);
             let slot = &mut self.slots[index];
-            match self
+            slot.conn.enter_thread();
+            let finished = self
                 .engine
-                .finish_pending_transaction(&mut slot.conn.txn, &slot.conn.guc)
-            {
+                .finish_pending_transaction(&mut slot.conn.txn, &slot.conn.guc);
+            slot.conn.leave_thread();
+            match finished {
                 Ok(()) => self.release(index),
                 Err(error) if error.sqlstate == crate::sql::eval::sqlstate::INTERNAL_IO_WAIT => {}
                 Err(error) => {
@@ -3699,7 +3715,11 @@ impl Server {
             if !self.slots[index].conn.is_open() {
                 continue;
             }
-            match self.slots[index].conn.pump_replication(&mut self.engine) {
+            let conn = &mut self.slots[index].conn;
+            conn.enter_thread();
+            let after = conn.pump_replication(&mut self.engine);
+            conn.leave_thread();
+            match after {
                 After::Continue => self.sync_write_interest(index),
                 After::Close => self.release(index),
             }

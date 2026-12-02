@@ -153,6 +153,11 @@ std::thread_local! {
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadCarry(i32, crate::storage::DatabaseOid, usize);
 
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(0, crate::storage::DatabaseOid::POSTGRES, 0)
+}
+
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry(
         EXECUTION_CONNECTION_ID.with(core::cell::Cell::get),
@@ -432,6 +437,8 @@ struct QueryWorkspace {
     /// snapshot; reset when a top-level statement starts.
     catalog_images: Arena,
     row_cursor_buffers: crate::storage::RowCursorBuffers,
+    /// The record shapes of the statement running in this workspace.
+    record_shapes: exec::describe::RecordShapes,
     connection_id: i32,
     database_oid: crate::storage::DatabaseOid,
 }
@@ -480,6 +487,7 @@ impl QueryWorkspacePool {
                 .work_arena_bytes
                 .saturating_add(config.catalog_image_bytes)
                 .saturating_add(crate::storage::RowCursorBuffers::allocation_bytes(config))
+                .saturating_add(exec::record_shape_pool_bytes(config.max_composites))
                 .saturating_add(size_of::<Option<(QueryWorkspace, exec::DmlScratch)>>()),
         )
     }
@@ -506,6 +514,14 @@ impl QueryWorkspacePool {
                             config.catalog_image_bytes,
                         )?,
                         row_cursor_buffers: crate::storage::RowCursorBuffers::new(config, budget)?,
+                    record_shapes: {
+                        budget.draw(
+                            exec::record_shape_pool_bytes(config.max_composites),
+                            "query_workspace_record_shapes",
+                        )?;
+                        exec::describe::RecordShapes::new(config.max_composites)
+                    },
+
                         connection_id: 0,
                         database_oid: crate::storage::DatabaseOid::POSTGRES,
                     },
@@ -937,8 +953,6 @@ pub struct EngineShared {
     connections: Mutex<ConnectionCounts>,
     active_system_settings: ActiveSystemSettings,
     configuration_reload_requested: AtomicBool,
-    /// The SQL thread-locals while no thread holds them.
-    thread_state: Mutex<Option<thread_carry::ThreadState>>,
     clean_shutdown_path: std::path::PathBuf,
     #[cfg(test)]
     _test_data_dir_cleanup: Option<std::sync::Arc<crate::config::TestDataDirCleanup>>,
@@ -4130,37 +4144,13 @@ impl Engine {
         self.sql_workers.store(workers, Ordering::Release);
     }
 
-    /// Moves the SQL thread-locals off the calling thread before another
-    /// thread runs the engine.
-    pub(crate) fn leave_thread(&self) {
-        let mut detached = self
-            .thread_state
-            .lock()
-            .expect("engine thread state lock poisoned");
-        assert!(
-            detached.is_none(),
-            "the engine's thread state is already detached"
-        );
-        *detached = Some(thread_carry::ThreadState::leave());
-    }
-
-    /// Installs the SQL thread-locals on the calling thread, which now runs
-    /// the engine.
-    pub(crate) fn enter_thread(&self) {
-        self.thread_state
-            .lock()
-            .expect("engine thread state lock poisoned")
-            .take()
-            .expect("the engine's thread state is attached to another thread")
-            .enter();
-    }
-
     /// Selects one exclusively leased startup-reserved query workspace,
     /// moving it into this handle until the handle releases it.
     pub(crate) fn select_query_workspace(&mut self, workspace: QueryWorkspaceId) {
         if !self.work.holds(workspace) {
             self.release_query_workspace();
-            let (held, dml) = self.shared.workspace_pool.take(workspace);
+            let (mut held, dml) = self.shared.workspace_pool.take(workspace);
+            exec::describe::swap_record_shapes(&mut held.record_shapes);
             self.work.held = Some((workspace, held));
             self.dml_scratch.held = Some(dml);
         }
@@ -4192,6 +4182,8 @@ impl Engine {
                 .held
                 .take()
                 .expect("a held workspace holds its DML scratch");
+            let mut held = held;
+            exec::describe::swap_record_shapes(&mut held.record_shapes);
             self.shared.workspace_pool.put(id, (held, dml));
         }
     }
@@ -5617,7 +5609,8 @@ impl Engine {
         validate_checkpoint_prepared_batches(&expected_prepared, &recovered)?;
         let workspace_pool = QueryWorkspacePool::new(config, budget, &storage.row_work)?;
         let startup_workspace = QueryWorkspaceId::from_index(0);
-        let (held, startup_dml) = workspace_pool.take(startup_workspace);
+        let (mut held, startup_dml) = workspace_pool.take(startup_workspace);
+        exec::describe::swap_record_shapes(&mut held.record_shapes);
         let mut work = QueryWorkspaces {
             held: Some((startup_workspace, held)),
         };
@@ -5854,7 +5847,6 @@ impl Engine {
             }),
             active_system_settings: ActiveSystemSettings::new(active_system_settings),
             configuration_reload_requested: AtomicBool::new(false),
-            thread_state: Mutex::new(None),
             clean_shutdown_path,
             #[cfg(test)]
             _test_data_dir_cleanup: config.test_data_dir_cleanup.clone(),
@@ -22218,8 +22210,8 @@ impl Engine {
                 options,
                 persistence,
             } => exec::create_table_as(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 columns,
@@ -22236,8 +22228,8 @@ impl Engine {
                 responder,
             ),
             Stmt::RefreshMaterializedView { name } => exec::refresh_materialized_view(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 guc.seq_session(),

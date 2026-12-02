@@ -148,6 +148,11 @@ std::thread_local! {
 /// (see `crate::sql::thread_carry`).
 pub(crate) struct ThreadCarry(Option<Diagnostic>, Option<SqlError>);
 
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(None, None)
+}
+
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry(
         PENDING_DIAGNOSTIC.with(|slot| slot.borrow_mut().take()),

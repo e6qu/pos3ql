@@ -2671,17 +2671,33 @@ std::thread_local! {
         const { core::cell::RefCell::new(None) };
 }
 
-/// This thread's record shape registry, which moves with the engine between SQL threads
-/// (see `crate::sql::thread_carry`).
-pub(crate) struct ThreadCarry(Option<Box<ShapePool>>);
+/// One query workspace's record shape registry. A step installs the
+/// registry of the workspace it holds on its thread
+/// ([`swap_record_shapes`]), so a statement's shapes stay with its
+/// workspace whichever worker runs it.
+pub(crate) struct RecordShapes(Option<Box<ShapePool>>);
 
-pub(crate) fn take_thread_carry() -> ThreadCarry {
-    ThreadCarry(RECORD_SHAPES.with(|slot| slot.borrow_mut().take()))
+// SAFETY: a transient shape points at fields its statement copied into an
+// arena that outlives the statement; the registry is reset when the next
+// statement starts. A registry not installed on a thread is used by no
+// thread, and installing it on one hands the pointed-at memory to that
+// thread alone.
+unsafe impl Send for RecordShapes {}
+
+
+impl RecordShapes {
+    /// Startup only: allocates the registry.
+    pub(crate) fn new(named_capacity: usize) -> Self {
+        Self(Some(empty_shape_pool(named_capacity)))
+    }
 }
 
-pub(crate) fn put_thread_carry(ThreadCarry(shapes): ThreadCarry) {
-    RECORD_SHAPES.with(|slot| *slot.borrow_mut() = shapes);
+/// Exchanges the calling thread's registry with `shapes`. Calling it again
+/// with the same value restores the thread's own.
+pub(crate) fn swap_record_shapes(shapes: &mut RecordShapes) {
+    RECORD_SHAPES.with(|slot| core::mem::swap(&mut *slot.borrow_mut(), &mut shapes.0));
 }
+
 
 fn empty_shape_pool(named_capacity: usize) -> Box<ShapePool> {
     Box::new(ShapePool {

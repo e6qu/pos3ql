@@ -109368,6 +109368,18 @@ pub(crate) struct ThreadCarry(
     WriteTreeOrder,
 );
 
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(
+        None,
+        WriteTreeOrder {
+            key: None,
+            members: [(0, crate::sql::query::index_paths::ScanKind::Seq, 0); MAX_WRITE_MEMBERS],
+            count: None,
+        },
+    )
+}
+
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry(
         WRITE_SCAN_ORDER.with(core::cell::Cell::take),

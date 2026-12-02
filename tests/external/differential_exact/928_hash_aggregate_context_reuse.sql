@@ -3,13 +3,13 @@
 -- limit. A hash aggregate built under work_mem below 1MB returns its work
 -- context, whose chunk limit is lower, to that list; a later hash
 -- aggregate's meta context may reuse it, so its bucket arrays are counted
--- differently and its spill point and row order change. pos3ql does not
--- track which context the freelist hands out: after such an aggregate, a
--- later hash aggregate whose bucket array outgrows the lower limit fails
--- with 0A000 (src/sql/tests/hash_aggregate_context_reuse.rs). Each
--- session here builds no such aggregate first: a plain query, a filter, a
--- sorted grouping, a hash join, a sort, or a hash aggregate explained under
--- 4MB or 1MB leave the later 64kB aggregate as in a new session.
+-- differently and its spill point and row order change. pos3ql sizes every
+-- context as a fresh one, so after such an aggregate a later one runs with
+-- pos3ql's own figures (src/sql/tests/hash_aggregate_small_work_mem.rs).
+-- Each session here builds no such aggregate first: a plain query, a
+-- filter, a sorted grouping, a hash join, a sort, or a hash aggregate
+-- explained under 4MB or 1MB leave the later 64kB aggregate as in a new
+-- session.
 \set origin :DBNAME
 CREATE TABLE h928 (id int, a int, b text, c bigint) WITH (autovacuum_enabled = off);
 INSERT INTO h928 SELECT i, i % 20, 'k' || (i % 5), i % 20 FROM generate_series(1, 200) i;

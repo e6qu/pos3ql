@@ -15,6 +15,7 @@ pub mod fixed_vec;
 pub mod guard;
 pub(crate) mod lease_pool;
 pub(crate) mod mutex;
+pub(crate) mod per_worker;
 pub mod pool;
 pub mod value_index;
 

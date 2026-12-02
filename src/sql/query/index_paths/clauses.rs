@@ -449,9 +449,6 @@ impl<'a> Analyzer<'_, '_, 'a> {
         )
     }
 
-    /// Whether `expression` is an uncorrelated scalar subquery, which
-    /// PostgreSQL runs as an InitPlan whose output parameter the condition
-    /// compares: a constant whose value planning does not know.
     /// A column of an enclosing query (a correlated subquery's or a
     /// `LATERAL` subquery's outer reference): a parameter its plan reads,
     /// of unknown value at planning (`PARAM_EXEC`).
@@ -460,6 +457,9 @@ impl<'a> Analyzer<'_, '_, 'a> {
             if self.scope.probe_column(*qualifier, name).is_none())
     }
 
+    /// Whether `expression` is an uncorrelated scalar subquery, which
+    /// PostgreSQL runs as an InitPlan whose output parameter the condition
+    /// compares: a constant whose value planning does not know.
     fn init_plan_output(&self, expression: &'a Expr<'a>) -> Result<bool, SqlError> {
         Ok(matches!(expression, Expr::Subquery(_))
             && !crate::sql::query::subquery_node_correlated(

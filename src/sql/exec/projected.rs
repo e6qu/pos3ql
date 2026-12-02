@@ -8,224 +8,30 @@
 
 use crate::mem::arena::Arena;
 use crate::sql::eval::{SqlError, sqlstate};
-use crate::sql::toast::DatumForm;
 use crate::sql::types::Datum;
 use crate::sql_err;
-use crate::storage::rowenc::StoredForm;
 
 /// Tagged, order-preserving-for-equality encoding of a projected row:
 /// per value, a tag byte plus a fixed or length-prefixed payload.
 pub fn encode_projected_pub<'a>(values: &[Datum], arena: &'a Arena) -> Result<&'a [u8], SqlError> {
-    encode_projected_formed(values, &[], arena)
-}
-
-/// [`encode_projected_pub`] of values passed on from stored rows in
-/// `forms` (`Inline` past its end): each value keeps the TOAST form it was
-/// stored in, as PostgreSQL passes the stored datum on unchanged.
-pub(crate) fn encode_projected_formed<'a>(
-    values: &[Datum],
-    forms: &[StoredForm],
-    arena: &'a Arena,
-) -> Result<&'a [u8], SqlError> {
-    let len = projected_row_len_formed(values, forms)?;
+    let len = projected_row_len(values)?;
     let out = arena.alloc_slice_with(len, |_| 0u8).map_err(|_| {
         sql_err!(
             sqlstate::PROGRAM_LIMIT_EXCEEDED,
             "projected row exceeds the statement arena"
         )
     })?;
-    encode_projected_formed_into(values, forms, out)?;
+    encode_projected_into(values, out)?;
     Ok(&*out)
-}
-
-/// The tag of a value that carries the TOAST form of the stored datum it
-/// was read from: a [`STORED_FORM_RECORD`]-byte form record, then the value
-/// with its own tag. Every reader decodes the value through
-/// [`decode_projected_value`], so equality, ordering, hashing and grouping
-/// never see the form.
-const STORED_FORM_TAG: u8 = 60;
-/// A form kind byte and its `u32` size.
-const STORED_FORM_RECORD: usize = 5;
-/// Form kinds of a value a call passes on ([`DatumForm`]) beyond the
-/// [`StoredForm`] kinds: formed by an expression, and held unrecorded.
-const FORMED_KIND: u8 = 5;
-const UNKNOWN_KIND: u8 = 6;
-
-fn form_record(form: StoredForm) -> [u8; STORED_FORM_RECORD] {
-    let (kind, size) = match form {
-        StoredForm::Inline => unreachable!("an inline value carries no form record"),
-        StoredForm::Compressed(size) => (1, size),
-        StoredForm::External {
-            saved,
-            compressed: false,
-        } => (2, saved),
-        StoredForm::External {
-            saved,
-            compressed: true,
-        } => (3, saved),
-        StoredForm::Unmodelled => (4, 0),
-    };
-    let mut record = [kind, 0, 0, 0, 0];
-    record[1..].copy_from_slice(&size.to_le_bytes());
-    record
-}
-
-/// The form a projected value whose tag is at `tag_at` carries: a value a
-/// call passes on as formed has no TOAST form, and one held unrecorded an
-/// unmodelled one.
-pub(crate) fn projected_stored_form_at(bytes: &[u8], tag_at: usize) -> StoredForm {
-    match projected_datum_form_at(bytes, tag_at) {
-        DatumForm::Stored(form) => form,
-        DatumForm::Formed => StoredForm::Inline,
-        DatumForm::Unknown => StoredForm::Unmodelled,
-    }
-}
-
-/// How a projected value whose tag is at `tag_at` is held: as a tuple
-/// holds it unless its form record says otherwise.
-fn projected_datum_form_at(bytes: &[u8], tag_at: usize) -> DatumForm {
-    if bytes[tag_at] != STORED_FORM_TAG {
-        return DatumForm::Stored(StoredForm::Inline);
-    }
-    let record = &bytes[tag_at + 1..tag_at + 1 + STORED_FORM_RECORD];
-    let size = u32::from_le_bytes(record[1..].try_into().expect("form size"));
-    DatumForm::Stored(match record[0] {
-        1 => StoredForm::Compressed(size),
-        2 => StoredForm::External {
-            saved: size,
-            compressed: false,
-        },
-        3 => StoredForm::External {
-            saved: size,
-            compressed: true,
-        },
-        4 => StoredForm::Unmodelled,
-        FORMED_KIND => return DatumForm::Formed,
-        UNKNOWN_KIND => return DatumForm::Unknown,
-        kind => unreachable!("projected form kind {kind} was never encoded"),
-    })
-}
-
-/// How column `col` of a projected row [`encode_projected_held_into`]
-/// wrote holds its value.
-pub(crate) fn projected_datum_form(bytes: &[u8], col: usize) -> DatumForm {
-    projected_datum_form_at(bytes, ProjectedValue::column_tag_at(bytes, col))
-}
-
-/// The form record of a value a call passes on held as `form`: none for a
-/// value held as a tuple holds it, and none for NULL.
-fn held_record(value: &Datum, form: DatumForm) -> Option<[u8; STORED_FORM_RECORD]> {
-    match form {
-        _ if value.is_null() => None,
-        DatumForm::Stored(form) => carried_form(value, Some(&form)).map(form_record),
-        DatumForm::Formed => Some([FORMED_KIND, 0, 0, 0, 0]),
-        DatumForm::Unknown => Some([UNKNOWN_KIND, 0, 0, 0, 0]),
-    }
-}
-
-/// [`projected_row_len`] of values a call passes on, each held as `forms`
-/// says.
-pub(crate) fn projected_row_len_held(
-    values: &[Datum],
-    forms: &[DatumForm],
-) -> Result<usize, SqlError> {
-    debug_assert_eq!(values.len(), forms.len());
-    let count = u16::try_from(values.len()).map_err(|_| {
-        sql_err!(
-            sqlstate::PROGRAM_LIMIT_EXCEEDED,
-            "projected row has too many columns"
-        )
-    })?;
-    let mut len = size_of_val(&count);
-    for (value, form) in values.iter().zip(forms) {
-        let record = held_record(value, *form).map_or(0, |_| 1 + STORED_FORM_RECORD);
-        len = len
-            .checked_add(projected_value_len(value)? + record)
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "projected row is too large"
-                )
-            })?;
-    }
-    Ok(len)
-}
-
-/// [`encode_projected_held_into`] into `arena`: a routine's result with
-/// how the routine holds it.
-pub(crate) fn encode_projected_held<'a>(
-    values: &[Datum],
-    forms: &[DatumForm],
-    arena: &'a Arena,
-) -> Result<&'a [u8], SqlError> {
-    let len = projected_row_len_held(values, forms)?;
-    let out = arena.alloc_slice_with(len, |_| 0u8).map_err(|_| {
-        sql_err!(
-            sqlstate::PROGRAM_LIMIT_EXCEEDED,
-            "projected row exceeds the statement arena"
-        )
-    })?;
-    encode_projected_held_into(values, forms, out)?;
-    Ok(&*out)
-}
-
-/// Encodes values a call passes on with how each is held, which
-/// [`projected_datum_form`] reads back, into `out` of
-/// [`projected_row_len_held`] bytes.
-pub(crate) fn encode_projected_held_into(
-    values: &[Datum],
-    forms: &[DatumForm],
-    out: &mut [u8],
-) -> Result<usize, SqlError> {
-    let len = projected_row_len_held(values, forms)?;
-    if out.len() < len {
-        return Err(sql_err!(
-            sqlstate::PROGRAM_LIMIT_EXCEEDED,
-            "projected row of {} bytes exceeds its buffer of {}",
-            len,
-            out.len()
-        ));
-    }
-    let count = u16::try_from(values.len()).expect("projected_row_len_held checked the count");
-    out[..2].copy_from_slice(&count.to_le_bytes());
-    let mut at = 2usize;
-    for (value, form) in values.iter().zip(forms) {
-        at += write_record_value(value, held_record(value, *form), &mut out[at..]);
-    }
-    debug_assert_eq!(at, len);
-    Ok(at)
-}
-
-/// The form column `col` of a projected row carries.
-pub(crate) fn projected_stored_form(bytes: &[u8], col: usize) -> StoredForm {
-    projected_stored_form_at(bytes, ProjectedValue::column_tag_at(bytes, col))
-}
-
-/// The forms of a projected row's columns into `forms`.
-pub(crate) fn projected_stored_forms(bytes: &[u8], forms: &mut [StoredForm]) {
-    let mut at = 2usize;
-    for form in forms.iter_mut().take(projected_row_width(bytes)) {
-        *form = projected_stored_form_at(bytes, at);
-        at += 1 + decode_projected_value(bytes, bytes[at], at + 1).1;
-    }
-}
-
-/// Whether `form` is carried in a projected row: only a value TOAST can
-/// store out of the form `heap_form_tuple` gives it.
-fn carried_form(value: &Datum, form: Option<&StoredForm>) -> Option<StoredForm> {
-    form.copied()
-        .filter(|form| *form != StoredForm::Inline)
-        .filter(|_| crate::storage::rowenc::carries_stored_form(value))
 }
 
 /// Encodes state that must survive front rewinds used to retry resumable
 /// execution. The statement reset still reclaims it as a unit.
 pub(crate) fn encode_projected_persistent_pub<'a>(
     values: &[Datum],
-    forms: &[StoredForm],
     arena: &'a Arena,
 ) -> Result<&'a [u8], SqlError> {
-    let len = projected_row_len_formed(values, forms)?;
+    let len = projected_row_len(values)?;
     let out = arena
         .alloc_persistent_slice_with(len, |_| 0u8)
         .map_err(|_| {
@@ -234,7 +40,7 @@ pub(crate) fn encode_projected_persistent_pub<'a>(
                 "mutable routine arguments exceed statement memory"
             )
         })?;
-    encode_projected_formed_into(values, forms, out)?;
+    encode_projected_into(values, out)?;
     Ok(&*out)
 }
 
@@ -342,7 +148,7 @@ pub(crate) fn unpack_projected_rows<'a>(
 /// Exact byte length of a projected row whose values are read by index.
 pub(crate) fn projected_row_len_by<'a>(
     count: usize,
-    mut value_at: impl FnMut(usize) -> Result<(Datum<'a>, StoredForm), SqlError>,
+    mut value_at: impl FnMut(usize) -> Result<Datum<'a>, SqlError>,
 ) -> Result<usize, SqlError> {
     let count_u16 = u16::try_from(count).map_err(|_| {
         sql_err!(
@@ -352,10 +158,9 @@ pub(crate) fn projected_row_len_by<'a>(
     })?;
     let mut len = size_of_val(&count_u16);
     for index in 0..count {
-        let (value, form) = value_at(index)?;
-        let form = carried_form(&value, Some(&form)).map_or(0, |_| 1 + STORED_FORM_RECORD);
+        let value = value_at(index)?;
         len = len
-            .checked_add(projected_value_len(&value)? + form)
+            .checked_add(projected_value_len(&value)?)
             .ok_or_else(|| {
                 sql_err!(
                     sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -366,11 +171,10 @@ pub(crate) fn projected_row_len_by<'a>(
     Ok(len)
 }
 
-/// Writes an indexed projected row, each value with the stored form it
-/// carries, into caller-owned external-run storage.
+/// Writes an indexed projected row into caller-owned external-run storage.
 pub(crate) fn encode_projected_by_into<'a>(
     count: usize,
-    mut value_at: impl FnMut(usize) -> Result<(Datum<'a>, StoredForm), SqlError>,
+    mut value_at: impl FnMut(usize) -> Result<Datum<'a>, SqlError>,
     out: &mut [u8],
 ) -> Result<usize, SqlError> {
     let len = projected_row_len_by(count, &mut value_at)?;
@@ -386,47 +190,15 @@ pub(crate) fn encode_projected_by_into<'a>(
     out[..2].copy_from_slice(&count_u16.to_le_bytes());
     let mut at = 2usize;
     for index in 0..count {
-        let (value, form) = value_at(index)?;
-        at += write_formed_value(&value, form, &mut out[at..]);
+        let value = value_at(index)?;
+        at += write_projected_value(&value, &mut out[at..]);
     }
     debug_assert_eq!(at, len);
     Ok(at)
 }
 
-/// Writes `value` with the form record it carries, if any.
-fn write_formed_value(value: &Datum, form: StoredForm, out: &mut [u8]) -> usize {
-    write_record_value(
-        value,
-        carried_form(value, Some(&form)).map(form_record),
-        out,
-    )
-}
-
-/// Writes `value` after its form `record`, if any.
-fn write_record_value(
-    value: &Datum,
-    record: Option<[u8; STORED_FORM_RECORD]>,
-    out: &mut [u8],
-) -> usize {
-    let mut at = 0;
-    if let Some(record) = record {
-        out[0] = STORED_FORM_TAG;
-        out[1..=STORED_FORM_RECORD].copy_from_slice(&record);
-        at = 1 + STORED_FORM_RECORD;
-    }
-    at + write_projected_value(value, &mut out[at..])
-}
-
 /// Exact byte length needed by [`encode_projected_into`].
 pub(crate) fn projected_row_len(values: &[Datum]) -> Result<usize, SqlError> {
-    projected_row_len_formed(values, &[])
-}
-
-/// [`projected_row_len`] of values carrying `forms`.
-pub(crate) fn projected_row_len_formed(
-    values: &[Datum],
-    forms: &[StoredForm],
-) -> Result<usize, SqlError> {
     let count = u16::try_from(values.len()).map_err(|_| {
         sql_err!(
             sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -434,16 +206,13 @@ pub(crate) fn projected_row_len_formed(
         )
     })?;
     let mut len = size_of_val(&count);
-    for (index, v) in values.iter().enumerate() {
-        let form = carried_form(v, forms.get(index)).map_or(0, |_| 1 + STORED_FORM_RECORD);
-        len = len
-            .checked_add(projected_value_len(v)? + form)
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "projected row is too large"
-                )
-            })?;
+    for v in values {
+        len = len.checked_add(projected_value_len(v)?).ok_or_else(|| {
+            sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "projected row is too large"
+            )
+        })?;
     }
     Ok(len)
 }
@@ -454,16 +223,7 @@ pub(crate) fn projected_row_len_formed(
 /// representations cannot drift. `out` may be larger than necessary; the
 /// returned length names the initialized prefix.
 pub(crate) fn encode_projected_into(values: &[Datum], out: &mut [u8]) -> Result<usize, SqlError> {
-    encode_projected_formed_into(values, &[], out)
-}
-
-/// [`encode_projected_into`] of values carrying `forms`.
-pub(crate) fn encode_projected_formed_into(
-    values: &[Datum],
-    forms: &[StoredForm],
-    out: &mut [u8],
-) -> Result<usize, SqlError> {
-    let len = projected_row_len_formed(values, forms)?;
+    let len = projected_row_len(values)?;
     if out.len() < len {
         return Err(sql_err!(
             sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -475,9 +235,8 @@ pub(crate) fn encode_projected_formed_into(
     let count = u16::try_from(values.len()).expect("projected_row_len checked the count");
     out[..2].copy_from_slice(&count.to_le_bytes());
     let mut at = 2usize;
-    for (index, v) in values.iter().enumerate() {
-        let form = forms.get(index).copied().unwrap_or(StoredForm::Inline);
-        at += write_formed_value(v, form, &mut out[at..]);
+    for v in values {
+        at += write_projected_value(v, &mut out[at..]);
     }
     debug_assert_eq!(at, len);
     Ok(at)
@@ -546,9 +305,6 @@ pub fn projected_value_len(v: &Datum) -> Result<usize, SqlError> {
             }
             for f in *fields {
                 n += length_bytes + f.name.len() + 8 + projected_value_len(&f.value)?;
-                if carried_form(&f.value, Some(&f.form)).is_some() {
-                    n += 1 + STORED_FORM_RECORD;
-                }
             }
             n
         }
@@ -556,7 +312,7 @@ pub fn projected_value_len(v: &Datum) -> Result<usize, SqlError> {
             physical_fields,
             text,
             ..
-        } => 4 + physical_field_count_len(*physical_fields) + 4 + text.raw().len(),
+        } => 4 + physical_field_count_len(*physical_fields) + 4 + text.len(),
     })
 }
 
@@ -987,7 +743,7 @@ fn write_projected_value(v: &Datum, out: &mut [u8]) -> usize {
                 out[at..at + 4].copy_from_slice(&f.type_oid.to_le_bytes());
                 out[at + 4..at + 8].copy_from_slice(&f.type_mod.to_le_bytes());
                 at += 8;
-                at += write_formed_value(&f.value, f.form, &mut out[at..]);
+                at += write_projected_value(&f.value, &mut out[at..]);
             }
             at
         }
@@ -1024,7 +780,7 @@ fn write_projected_value(v: &Datum, out: &mut [u8]) -> usize {
                 out[at..at + 4].copy_from_slice(&f.type_oid.to_le_bytes());
                 out[at + 4..at + 8].copy_from_slice(&f.type_mod.to_le_bytes());
                 at += 8;
-                at += write_formed_value(&f.value, f.form, &mut out[at..]);
+                at += write_projected_value(&f.value, &mut out[at..]);
             }
             at
         }
@@ -1033,7 +789,6 @@ fn write_projected_value(v: &Datum, out: &mut [u8]) -> usize {
             physical_fields,
             text,
         } => {
-            let text = text.raw();
             out[0] = 203;
             out[1..5].copy_from_slice(&slot.to_le_bytes());
             let prefix = encode_physical_field_count(*physical_fields, &mut out[5..]);
@@ -1074,11 +829,6 @@ pub(crate) fn projected_value_size(bytes: &[u8], tag: u8, at: usize) -> usize {
 pub fn decode_projected_value(bytes: &[u8], tag: u8, at: usize) -> (Datum<'_>, usize) {
     match tag {
         0 => (Datum::Null, 0),
-        STORED_FORM_TAG => {
-            let inner = at + STORED_FORM_RECORD;
-            let (value, size) = decode_projected_value(bytes, bytes[inner], inner + 1);
-            (value, STORED_FORM_RECORD + 1 + size)
-        }
         36 => (Datum::PgDdlCommand, 0),
         50 => {
             let len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
@@ -1472,11 +1222,8 @@ pub fn decode_projected_value(bytes: &[u8], tag: u8, at: usize) -> (Datum<'_>, u
             let length_at = at + 4 + prefix;
             let len =
                 u32::from_le_bytes(bytes[length_at..length_at + 4].try_into().unwrap()) as usize;
-            let text = crate::sql::types::CompositeSpelling::parse(
-                core::str::from_utf8(&bytes[length_at + 4..length_at + 4 + len])
-                    .expect("projected composite text was encoded from valid UTF-8"),
-            )
-            .expect("projected composite text was encoded from a spelling");
+            let text = core::str::from_utf8(&bytes[length_at + 4..length_at + 4 + len])
+                .expect("projected composite text was encoded from valid UTF-8");
             (
                 Datum::CompositeText {
                     slot,
@@ -1615,7 +1362,7 @@ impl<'a> ProjectedValue<'a> {
         Self::at(bytes, Self::column_tag_at(bytes, col))
     }
 
-    /// The tag position of column `col`, before any form record.
+    /// The tag position of column `col`,
     fn column_tag_at(bytes: &[u8], col: usize) -> usize {
         let mut at = 2usize;
         for _ in 0..col {
@@ -1625,15 +1372,8 @@ impl<'a> ProjectedValue<'a> {
         at
     }
 
-    /// The value whose tag, or form record, is at `tag_at` (such as a
-    /// [`Self::offset`]): the value's own tag, past the form record it may
-    /// carry.
+    /// The value whose tag is at `tag_at` (such as a [`Self::offset`]).
     pub(crate) fn at(bytes: &'a [u8], tag_at: usize) -> Self {
-        let tag_at = if bytes[tag_at] == STORED_FORM_TAG {
-            tag_at + 1 + STORED_FORM_RECORD
-        } else {
-            tag_at
-        };
         Self { bytes, tag_at }
     }
 
@@ -1929,11 +1669,6 @@ fn restore_projected_record<'a>(
     scalar: Datum<'a>,
     arena: &'a Arena,
 ) -> Result<Datum<'a>, SqlError> {
-    // A record restores past the form record it may carry.
-    if tag == STORED_FORM_TAG {
-        let inner = at + STORED_FORM_RECORD;
-        return restore_projected_record(bytes, bytes[inner], inner + 1, scalar, arena);
-    }
     if matches!(tag, 19 | 51) {
         let text_len = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
         return decode_record_tail(
@@ -1984,7 +1719,6 @@ fn decode_record_tail<'a>(
     cursor += length_bytes;
     let fields = arena
         .alloc_slice_with(n_fields, |_| RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -2005,10 +1739,6 @@ fn decode_record_tail<'a>(
         f.type_oid = i32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
         f.type_mod = i32::from_le_bytes(bytes[cursor + 4..cursor + 8].try_into().unwrap());
         cursor += 8;
-        f.form = projected_stored_form_at(bytes, cursor);
-        if bytes[cursor] == STORED_FORM_TAG {
-            cursor += 1 + STORED_FORM_RECORD;
-        }
         let tag = bytes[cursor];
         cursor += 1;
         let (value, size) = decode_projected_value(bytes, tag, cursor);
@@ -2100,7 +1830,6 @@ mod tests {
         for count in [255, 256, crate::sql::exec::MAX_PROJ] {
             let fields = vec![
                 RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "field",
                     type_oid: oid::INT4,
                     type_mod: -1,
@@ -2113,7 +1842,6 @@ mod tests {
                 fields: &fields,
             };
             let nested = [RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "nested",
                 type_oid: oid::RECORD,
                 type_mod: -1,
@@ -2153,64 +1881,6 @@ mod tests {
     }
 
     #[test]
-    fn projected_records_keep_their_fields_toast_forms() {
-        use crate::sql::types::{RecordField, oid};
-        use crate::storage::StoredForm;
-
-        let mut budget = Budget::new(64 << 10);
-        let arena = Arena::new(&mut budget, "projected record forms", 64 << 10).unwrap();
-        let long = "y".repeat(3000);
-        let nested = [RecordField {
-            form: StoredForm::Compressed(44),
-            name: "inner",
-            type_oid: oid::TEXT,
-            type_mod: -1,
-            value: Datum::Text(&long),
-        }];
-        let fields = [
-            RecordField {
-                form: StoredForm::Compressed(126),
-                name: "a",
-                type_oid: oid::TEXT,
-                type_mod: -1,
-                value: Datum::Text(&long),
-            },
-            RecordField {
-                form: StoredForm::Inline,
-                name: "b",
-                type_oid: oid::RECORD,
-                type_mod: -1,
-                value: Datum::Record(&nested),
-            },
-        ];
-        crate::mem::guard::forbid_alloc(|| {
-            let encoded = encode_projected_pub(&[Datum::Record(&fields)], &arena).unwrap();
-            let Datum::Record(decoded) = decode_projected_col_record(encoded, 0, &arena).unwrap()
-            else {
-                panic!("a record decodes as a record");
-            };
-            assert_eq!(decoded, &fields[..]);
-            assert_eq!(decoded[0].form, StoredForm::Compressed(126));
-            let Datum::Record(inner) = decoded[1].value else {
-                panic!("a nested record decodes as a record");
-            };
-            assert_eq!(inner[0].form, StoredForm::Compressed(44));
-            // The forms are not part of the value: the rendered text and the
-            // encoding's comparison ignore them.
-            let plain = [RecordField {
-                form: StoredForm::Inline,
-                ..fields[0]
-            }];
-            let formed = encode_projected_pub(&[Datum::Record(&fields[..1])], &arena).unwrap();
-            let unformed = encode_projected_pub(&[Datum::Record(&plain)], &arena).unwrap();
-            assert_eq!(
-                decode_projected_pub(formed, 0),
-                decode_projected_pub(unformed, 0)
-            );
-        });
-    }
-
-    #[test]
     fn projected_records_preserve_long_field_names_and_reject_unencodable_shapes() {
         use crate::sql::types::{RecordField, oid};
 
@@ -2218,7 +1888,6 @@ mod tests {
         let arena = Arena::new(&mut budget, "projected record names", 64 << 10).unwrap();
         let name = "x".repeat(256);
         let fields = [RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: &name,
             type_oid: oid::TEXT,
             type_mod: -1,
@@ -2233,7 +1902,6 @@ mod tests {
         });
         let too_long = "x".repeat(u16::MAX as usize + 1);
         let fields = [RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: &too_long,
             ..fields[0]
         }];
@@ -2250,7 +1918,6 @@ mod tests {
         );
         let fields = vec![
             RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "x",
                 type_oid: oid::INT4,
                 type_mod: -1,
@@ -2298,7 +1965,7 @@ mod tests {
         let arena = Arena::new(&mut budget, "persistent projected row", 2048).unwrap();
         let mark = arena.mark();
         let encoded =
-            encode_projected_persistent_pub(&[Datum::Text("persistent")], &[], &arena).unwrap();
+            encode_projected_persistent_pub(&[Datum::Text("persistent")], &arena).unwrap();
         let _scratch = arena.alloc_slice_with(512, |_| 0xa5u8).unwrap();
         unsafe { arena.rewind_to(mark) };
         let _overwrite = arena.alloc_slice_with(1024, |_| 0x5au8).unwrap();
@@ -2367,14 +2034,12 @@ mod tests {
         let arena = Arena::new(&mut budget, "record projected row", 32 * 1024).unwrap();
         let fields = [
             RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "f1",
                 type_oid: oid::INT4,
                 type_mod: -1,
                 value: Datum::Int4(42),
             },
             RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "f2",
                 type_oid: oid::TEXT,
                 type_mod: -1,

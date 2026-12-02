@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::pg::respond::SpoolReason;
+use core::sync::atomic::Ordering;
 use cursor::{FetchStream, ResultStream, StreamProtocol, StreamState};
 
 /// Scope, description and plan headroom of a bound stream query beyond its
@@ -134,28 +135,32 @@ impl Engine {
         let mut set_query = false;
         let (source, source_len) = match statement {
             Stmt::Select(select) => (
-                query::stream_query(select, &self.storage, txid, &self.work).and_then(|stream| {
-                    set_query = select.set_body.is_some();
-                    stream.map_or(Ok(None), |select| {
-                        query::RetainedSelect::stream_source(
-                            &self.storage,
-                            txid,
-                            select,
-                            reader_bytes,
-                            &self.work,
-                        )
-                    })
-                }),
+                query::stream_query(select, &self.shared.storage, txid, &self.work).and_then(
+                    |stream| {
+                        set_query = select.set_body.is_some();
+                        stream.map_or(Ok(None), |select| {
+                            query::RetainedSelect::stream_source(
+                                &self.shared.storage,
+                                txid,
+                                select,
+                                reader_bytes,
+                                &self.work,
+                            )
+                        })
+                    },
+                ),
                 source_len,
             ),
             Stmt::SetQuery(set) => (
                 query::set_query_select(set, &self.work)
-                    .and_then(|select| query::stream_query(select, &self.storage, txid, &self.work))
+                    .and_then(|select| {
+                        query::stream_query(select, &self.shared.storage, txid, &self.work)
+                    })
                     .and_then(|select| {
                         set_query = true;
                         select.map_or(Ok(None), |select| {
                             query::RetainedSelect::stream_source(
-                                &self.storage,
+                                &self.shared.storage,
                                 txid,
                                 select,
                                 reader_bytes,
@@ -173,12 +178,12 @@ impl Engine {
                         let select = crate::sql::parser::parse_query(text, &self.work)?;
                         set_query = select.set_body.is_some();
                         let Some(select) =
-                            query::stream_query(select, &self.storage, txid, &self.work)?
+                            query::stream_query(select, &self.shared.storage, txid, &self.work)?
                         else {
                             return Ok((None, text.len()));
                         };
                         query::RetainedSelect::stream_source(
-                            &self.storage,
+                            &self.shared.storage,
                             txid,
                             select,
                             reader_bytes,
@@ -203,7 +208,7 @@ impl Engine {
             // Conservative: every resident entry and every saved generation.
             Ok(Some(query::StreamSource::Table(table))) => {
                 crate::storage::RowCursor::position_bytes(
-                    self.storage.resident_row_entries(table),
+                    self.shared.storage.resident_row_entries(table),
                     self.max_spill_generations_per_table,
                 )
             }
@@ -219,7 +224,7 @@ impl Engine {
                 .flatten()
                 .try_fold(plan_bytes, |total, &table| {
                     crate::storage::RowCursor::position_bytes(
-                        self.storage.resident_row_entries(table),
+                        self.shared.storage.resident_row_entries(table),
                         self.max_spill_generations_per_table,
                     )
                     .and_then(|bytes| total.checked_add(bytes))
@@ -294,8 +299,8 @@ impl Engine {
         if let Some(sql) = copy.query {
             return Ok(sql);
         }
-        let setup = exec::copy_begin(&self.storage, copy, txid, arena)?;
-        exec::copy_select_text(&self.storage, &setup, txid, arena)
+        let setup = exec::copy_begin(&self.shared.storage, copy, txid, arena)?;
+        exec::copy_select_text(&self.shared.storage, &setup, txid, arena)
     }
 
     pub(super) fn record_result_spool(&mut self, reason: SpoolReason) {
@@ -304,16 +309,15 @@ impl Engine {
             SpoolReason::Capacity => 1,
             SpoolReason::Effects => 2,
         };
-        self.result_streams_spooled[counter] =
-            self.result_streams_spooled[counter].saturating_add(1);
+        self.result_streams_spooled[counter].fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn result_stream_metrics(&self) -> ResultStreamMetrics {
         ResultStreamMetrics {
-            opened: self.result_streams_opened,
-            spooled_shape: self.result_streams_spooled[0],
-            spooled_capacity: self.result_streams_spooled[1],
-            spooled_effects: self.result_streams_spooled[2],
+            opened: self.result_streams_opened.load(Ordering::Relaxed),
+            spooled_shape: self.result_streams_spooled[0].load(Ordering::Relaxed),
+            spooled_capacity: self.result_streams_spooled[1].load(Ordering::Relaxed),
+            spooled_effects: self.result_streams_spooled[2].load(Ordering::Relaxed),
         }
     }
 
@@ -369,11 +373,17 @@ impl Engine {
                         "result stream COPY statement changed"
                     ));
                 };
-                self.storage.set_read_snapshot(source_snapshot);
+                self.shared.storage.set_read_snapshot(source_snapshot);
                 let text = self.copy_query_text(&statement, txid, &self.work)?;
                 let mut columns = [types::ColDesc::new("", 0, 0); MAX_PROJ];
-                let count =
-                    query::describe_query(text, &self.storage, txid, &self.work, &mut columns)?;
+                let count = query::describe_query(
+                    text,
+                    &[],
+                    &self.shared.storage,
+                    txid,
+                    &self.work,
+                    &mut columns,
+                )?;
                 let mut names = [""; MAX_PROJ];
                 for (name, column) in names.iter_mut().zip(&columns[..count]) {
                     *name = column.name;
@@ -398,10 +408,10 @@ impl Engine {
                     bindings,
                     inputs.image(),
                     owner,
-                    |parser| inputs.validate(parser, &self.storage, txid),
+                    |parser| inputs.validate(parser, &self.shared.storage, txid),
                 )
                 .map_err(stream_capacity)?;
-            self.storage.set_read_snapshot(source_snapshot);
+            self.shared.storage.set_read_snapshot(source_snapshot);
             responder.set_render(guc.render());
             // The opening messages wait in the header until the first row is
             // ready, so a sort or hash table that cannot be built leaves
@@ -410,7 +420,7 @@ impl Engine {
                 let Some((format, names, count)) = copy_format else {
                     return query
                         .prepare_source(
-                            &self.storage,
+                            &self.shared.storage,
                             txid,
                             capture,
                             query::RetainedUse::Stream,
@@ -422,7 +432,7 @@ impl Engine {
                 let ready = capture
                     .without_row_description(|capture| {
                         query.prepare_source(
-                            &self.storage,
+                            &self.shared.storage,
                             txid,
                             capture,
                             query::RetainedUse::Stream,
@@ -507,7 +517,7 @@ impl Engine {
             if !formats.is_binary(index) {
                 continue;
             }
-            match exec::binary_output_capability(&self.storage, *oid, txn.txid) {
+            match exec::binary_output_capability(&self.shared.storage, *oid, txn.txid) {
                 exec::BinaryOutputCapability::Supported
                 | exec::BinaryOutputCapability::MissingAclItemElementSend => {}
                 exec::BinaryOutputCapability::MissingAclItemSend => {
@@ -536,7 +546,7 @@ impl Engine {
             txid: txn.txid,
             command: txn.command_id(),
             protocol,
-            source_snapshot: self.storage.read_snapshot(),
+            source_snapshot: self.shared.storage.read_snapshot(),
             deadline,
             emitted: 0,
             page_limit: fetch.limit,
@@ -546,7 +556,7 @@ impl Engine {
             resumed: false,
             header_pending: false,
         });
-        self.result_streams_opened = self.result_streams_opened.saturating_add(1);
+        self.result_streams_opened.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -589,10 +599,11 @@ impl Engine {
         state.resumed = false;
         let application_name = guc.get_owned("application_name").unwrap_or_default();
         let backend_xid = self
+            .shared
             .storage
             .assigned_transaction_identity(txn.txid)
             .map(|xid| xid as u32);
-        self.storage.begin_backend_statement(
+        self.shared.storage.begin_backend_statement(
             conn_id,
             text,
             application_name.as_str(),
@@ -797,7 +808,7 @@ impl Engine {
         txn.release_suspended_statement();
         sequence::finish_statement(guc.seq_session());
         if error.sqlstate == sqlstate::DEADLOCK_DETECTED {
-            self.storage.record_deadlock();
+            self.shared.storage.record_deadlock();
         }
         if txn.is_explicit() && error.sqlstate == sqlstate::DEADLOCK_DETECTED {
             self.abort_explicit_txn(txn, guc);
@@ -823,22 +834,31 @@ impl Engine {
         let _ = eval::take_diagnostic();
         eval::clear_eval_messages();
         exec::reset_record_shapes();
-        for (_, composite) in self.storage.composites_with_slots_visible_to(txn.txid) {
+        for (_, composite) in self
+            .shared
+            .storage
+            .composites_with_slots_visible_to(txn.txid)
+        {
             exec::register_named_composite_shape(
                 Some(composite.creation()),
                 composite.name.as_str(),
                 composite.fields(),
-                &self.storage,
+                &self.shared.storage,
                 txn.txid,
             )?;
         }
         let database = self
+            .shared
             .storage
-            .database_slot_by_oid(self.storage.current_database_oid(), txn.txid)
+            .database_slot_by_oid(self.shared.storage.current_database_oid(), txn.txid)
             .expect("selected database remains visible");
-        let database_name = self.storage.database_definition(database, txn.txid).name;
+        let database_name = self
+            .shared
+            .storage
+            .database_definition(database, txn.txid)
+            .name;
         eval::funcs::system::set_current_database(database_name.as_str());
-        guc.refresh_identities(&self.storage, txn.txid);
+        guc.refresh_identities(&self.shared.storage, txn.txid);
         eval::funcs::system::set_session_user(guc.session_identity());
         let current_role = guc.current_role();
         eval::funcs::system::set_current_user(guc.current_identity());
@@ -886,20 +906,19 @@ impl Engine {
             }
             let arena = &*arena;
             // Effects end with their row: a later row's reads yield again.
-            let row_mark =
-                txn.statement_mark(self.wal.stage_mark(txn.txid), self.storage.lock_mark());
-            let effect_reads = self
-                .ckpt
-                .as_ref()
-                .map(Checkpointer::deferred_atomic_block_read_scope);
+            let row_mark = txn.statement_mark(
+                self.shared.wal.stage_mark(txn.txid),
+                self.shared.storage.lock_mark(),
+            );
+            let effect_reads = self.deferred_block_read_scope();
             let _row_effects = query::enter_statement_read_effect_scope(effect_reads.as_ref());
             let sequence_scope = sequence::enter_statement(
                 arena,
                 guc.seq_session(),
                 row_attempted,
-                Some(self.storage.advisory_journal()),
+                Some(self.shared.storage.advisory_journal()),
             );
-            if let Err(error) = self.storage.begin_advisory_statement() {
+            if let Err(error) = self.shared.storage.begin_advisory_statement() {
                 return Ok(Err(error));
             }
             let row = match state.fetch {
@@ -960,7 +979,9 @@ impl Engine {
                     };
                     if wait == StatementWait::Lock && lock_timeout_expired {
                         sequence_scope.discard(guc.seq_session());
-                        self.storage.rollback_locks_to(txn.txid, row_mark.lock);
+                        self.shared
+                            .storage
+                            .rollback_locks_to(txn.txid, row_mark.lock);
                         return Ok(Err(sql_err!(
                             sqlstate::LOCK_NOT_AVAILABLE,
                             "canceling statement due to lock timeout"
@@ -972,7 +993,7 @@ impl Engine {
                     }
                     // Only this row's partial work rolls back; its receipts
                     // replay when the row is evaluated again.
-                    self.storage.preserve_advisory_statement();
+                    self.shared.storage.preserve_advisory_statement();
                     self.rollback_waiting_statement(txn, row_mark);
                     state.resumed = true;
                     return Ok(Ok(DeliveryStop::Wait(wait)));
@@ -997,10 +1018,10 @@ impl Engine {
     ) -> Result<Result<Option<bool>, SqlError>, WireFull> {
         let row = (|| {
             let owner = cursors.plan_owner(slot)?;
-            self.storage.set_read_snapshot(source_snapshot);
+            self.shared.storage.set_read_snapshot(source_snapshot);
             // An ordered cursor sorts every qualifying row before its first.
             self.sort_cursor_inputs(slot, arena, txn, sqlprep, cursors, guc, responder)?;
-            self.storage.set_read_snapshot(source_snapshot);
+            self.shared.storage.set_read_snapshot(source_snapshot);
             let sorted = cursors.sorted_source(slot);
             let ready = if sorted {
                 cursors.prepare_sorted_row(slot)?
@@ -1008,7 +1029,7 @@ impl Engine {
                 let (work, buffers) = self.work.cursor_parts();
                 let (query, _, _) = cursors.execution_parts(slot);
                 query.prepare_row(
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     datetime::now_micros(),
                     work,
@@ -1061,11 +1082,11 @@ impl Engine {
         guc: &GucState,
         responder: &mut Responder,
     ) -> Result<Result<Option<bool>, SqlError>, WireFull> {
-        self.storage.set_read_snapshot(source_snapshot);
+        self.shared.storage.set_read_snapshot(source_snapshot);
         let ready = {
             let (work, buffers) = self.work.cursor_parts();
             stream.prepare_row(
-                &self.storage,
+                &self.shared.storage,
                 txn.txid,
                 datetime::now_micros(),
                 work,
@@ -1081,7 +1102,7 @@ impl Engine {
             // this result spool any more.
             responder.raw(header.readable())?;
             *header_pending = false;
-            self.result_streams_opened = self.result_streams_opened.saturating_add(1);
+            self.result_streams_opened.fetch_add(1, Ordering::Relaxed);
         }
         if !ready {
             return Ok(Ok(None));
@@ -1116,7 +1137,6 @@ impl Engine {
                 Err(error) => return Ok(Err(error)),
             }
             let mut projected = crate::mem::arena::ArenaList::new(frame);
-            let mut projected_forms = crate::mem::arena::ArenaList::new(frame);
             for index in 0..source.items_len() {
                 let values = self.execute_retained_expression(
                     frame,
@@ -1140,15 +1160,10 @@ impl Engine {
                         )
                     },
                 )?;
-                let (values, forms) = match values {
+                let values = match values {
                     Ok(values) => values,
                     Err(error) => return Ok(Err(error)),
                 };
-                for form in forms {
-                    if projected_forms.push(*form).is_err() {
-                        return Ok(Err(eval::arena_full()));
-                    }
-                }
                 for value in values {
                     if projected.len() == MAX_PROJ {
                         return Ok(Err(sql_err!(
@@ -1164,12 +1179,12 @@ impl Engine {
             if stream.skip_row() {
                 return Ok(Ok(false));
             }
-            self.storage.set_read_snapshot(source_snapshot);
+            self.shared.storage.set_read_snapshot(source_snapshot);
             // The row reaches send or the private reserve whole; a wait can
             // no longer re-evaluate it.
             let emitted = match copy {
                 Some(format) => exec::emit_copy_row(
-                    &self.storage,
+                    &self.shared.storage,
                     txid,
                     format,
                     frame,
@@ -1177,12 +1192,11 @@ impl Engine {
                     projected.as_slice(),
                 )?,
                 None => query::emit_data_row(
-                    &self.storage,
+                    &self.shared.storage,
                     txid,
                     frame,
                     responder,
                     projected.as_slice(),
-                    projected_forms.as_slice(),
                 )?,
             };
             match emitted {

@@ -468,12 +468,13 @@ impl<'a> Step<'_, '_, 'a> {
             if value.is_null() {
                 continue;
             }
-            hash ^= datum_hash(value).ok_or_else(|| {
-                crate::sql_err!(
-                    crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                    "a Memoize key of this type is not supported"
-                )
-            })?;
+            hash ^=
+                super::super::key_hash(value, cx.storage, cx.txid, cx.arena)?.ok_or_else(|| {
+                    crate::sql_err!(
+                        crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                        "the join search keyed a Memoize by a type the executor cannot hash"
+                    )
+                })?;
         }
         let hash = crate::sql::query::simplehash::murmur32(hash);
         let record = memo_record(self.records, id);
@@ -502,13 +503,7 @@ impl<'a> Step<'_, '_, 'a> {
             None,
             key.iter().copied(),
             0,
-        )
-        .ok_or_else(|| {
-            crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "a Memoize key with no PostgreSQL size here is not supported"
-            )
-        })?;
+        );
         let stored = cache.store.save_values(cx, key)?;
         let entry = Entry {
             hash,

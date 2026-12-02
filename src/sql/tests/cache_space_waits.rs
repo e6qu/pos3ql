@@ -86,12 +86,15 @@ fn beat_until_complete(
 
 fn drain_maintenance(engine: &mut Engine, beats: usize) {
     for _ in 0..beats {
-        let pending = engine
-            .ckpt
-            .as_ref()
-            .unwrap()
-            .maintenance_pending(&engine.storage)
-            || engine.local_cleanup.is_some();
+        let pending = {
+            let publisher = engine.test_publisher();
+            publisher
+                .ckpt
+                .as_ref()
+                .unwrap()
+                .maintenance_pending(&engine.storage)
+                || publisher.local_cleanup.is_some()
+        };
         if !pending {
             return;
         }
@@ -120,12 +123,18 @@ fn ddl_waiting_for_cache_space_runs_before_slow_garbage_collection() {
     assert!(engine.checkpoint().unwrap());
     drain_maintenance(&mut engine, 4096);
     let orphans = engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
         .put_orphan_blocks_for_test(400);
     let lsn = engine.storage.lsn();
-    engine.ckpt.as_mut().unwrap().schedule_file_cleanup(lsn);
+    engine
+        .test_publisher()
+        .ckpt
+        .as_mut()
+        .unwrap()
+        .schedule_file_cleanup(lsn);
     // A committed change after the publication makes the next capture due.
     session.success(
         &mut engine,
@@ -175,9 +184,19 @@ fn cache_space_waiter_wakes_when_maintenance_ends_without_freeing_space() {
     session.success(&mut engine, "CREATE TABLE wake_rows(id integer)", false);
     assert!(engine.checkpoint().unwrap());
     drain_maintenance(&mut engine, 4096);
-    engine.ckpt.as_mut().unwrap().put_orphan_blocks_for_test(8);
+    engine
+        .test_publisher()
+        .ckpt
+        .as_mut()
+        .unwrap()
+        .put_orphan_blocks_for_test(8);
     let lsn = engine.storage.lsn();
-    engine.ckpt.as_mut().unwrap().schedule_file_cleanup(lsn);
+    engine
+        .test_publisher()
+        .ckpt
+        .as_mut()
+        .unwrap()
+        .schedule_file_cleanup(lsn);
     // Nothing is left to capture, so the collection frees no heap space.
     fill_heap(&mut engine);
     let ddl = "CREATE TABLE wake_after(k integer)";

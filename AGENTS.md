@@ -9,7 +9,8 @@ Leave every file better than you found it. Fix every bug you encounter, includin
 
 ## Engineering rules
 
-- Match vanilla PostgreSQL strictly at SQL and wire boundaries. Reject unsupported client-visible behavior loudly; never accept and ignore it.
+- Match vanilla PostgreSQL strictly at its public interface, as [PLAN.md](PLAN.md#the-public-interface) defines it: SQL results and effects, errors, the wire protocol, catalog contents, settings, and `EXPLAIN`'s syntax and format. Reject unsupported client-visible behavior loudly; never accept and ignore it.
+- Do not reproduce PostgreSQL internals: plan choice, costs and estimates, `EXPLAIN` figures, unspecified row order, physical sizes, and storage layout are pos3ql's own, chosen for object storage. Never refuse a statement because such a figure cannot be reproduced.
 - Do not use silent fallbacks or add needless wrappers. Prefer explicit settings and arguments to hidden choices or implicit defaults. Retries and backoff must preserve the requested behavior.
 - Backward compatibility with earlier pos3ql versions is not required. Preserve PostgreSQL compatibility and reject unsupported stored formats explicitly.
 - Fix bug classes structurally: use types, parse boundaries, and choke points that make invalid states unrepresentable.

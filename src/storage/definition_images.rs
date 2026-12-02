@@ -973,7 +973,7 @@ mod tests {
         config.table_metadata_bytes = 64 << 10;
         config.table_metadata_leases = 128;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("shared_shape", &[("value", ColType::Int4, false)]))
             .unwrap();
@@ -1069,7 +1069,7 @@ mod tests {
         config.table_metadata_bytes = 64 << 10;
         config.table_metadata_leases = 128;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("ordinary", &[("value", ColType::Int4, false)]))
             .unwrap();
@@ -1183,7 +1183,7 @@ mod tests {
         use crate::storage::tests::{make_def, test_budget, test_config};
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def(
                 "description_owner",
@@ -1250,7 +1250,7 @@ mod tests {
         config.max_catalog_versions_per_object = 1;
         config.query_workspace_slots = 1;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def(
                 "description_capacity",

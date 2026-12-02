@@ -187,7 +187,7 @@ mod tests {
     fn parameter_acl_replay_preserves_empty_rows_and_rejects_invalid_images_atomically() {
         let config = config();
         let mut budget = super::super::tests::test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let role = reader(&storage);
         let role_oid = storage.role_oid(usize::from(role)) as u32;
         let arena = Arena::new(&mut budget, "ACL images", 8192).unwrap();
@@ -312,7 +312,7 @@ mod tests {
         let mut config = config();
         config.max_parameter_acl_entries = 4;
         let mut budget = super::super::tests::test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let role = reader(&storage);
         let grants = [
             ParameterAclGrant::INITIAL,
@@ -1268,7 +1268,7 @@ impl Storage {
 
     /// Validate the entire durable row before replacing any committed state.
     pub(crate) fn restore_parameter_acl_row(
-        &mut self,
+        &self,
         parameter: ParameterName,
         expected: Option<ParameterAclOid>,
         image: Option<ParameterAclImage<'_>>,

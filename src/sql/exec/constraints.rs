@@ -399,23 +399,12 @@ pub(super) unsafe fn for_each_validation_row(
 /// candidate input, for evaluating that domain's CHECK predicates.
 struct ValueLookup<'v> {
     value: Datum<'v>,
-    /// How the coercion holds `value`: as it was given, unless the base
-    /// type's conversion formed a new datum.
-    form: crate::sql::toast::DatumForm,
     /// The domain's base type and collation, which `VALUE` has.
     ctype: crate::sql::types::ColType,
     collation: crate::sql::ast::Collation,
 }
 
 impl<'v> ColumnLookup<'v> for ValueLookup<'v> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        Ok(self.form.stored(&self.lookup(qualifier, name)?))
-    }
-
     fn col_type(&self, qualifier: Option<&str>, name: &str) -> Option<crate::sql::types::ColType> {
         (qualifier.is_none() && name.eq_ignore_ascii_case("value")).then_some(self.ctype)
     }
@@ -426,16 +415,6 @@ impl<'v> ColumnLookup<'v> for ValueLookup<'v> {
         } else {
             crate::sql::ast::Collation::None
         }
-    }
-
-    // `VALUE` is the datum the coercion holds (`CoerceToDomain` passes its
-    // input datum on to the check).
-    fn datum_header(
-        &self,
-        _qualifier: Option<&str>,
-        _name: &str,
-    ) -> crate::sql::toast::DatumHeader {
-        self.form.header()
     }
 
     fn lookup(&self, _qualifier: Option<&str>, name: &str) -> Result<Datum<'v>, SqlError> {
@@ -463,7 +442,6 @@ pub(crate) fn coerce_domain_value<'a>(
     storage: &Storage,
     target: crate::storage::TypeDefinitionTarget,
     value: Datum<'a>,
-    form: crate::sql::toast::DatumForm,
     coercion: crate::sql::eval::DomainCoercion,
     txid: u32,
     arena: &'a Arena,
@@ -474,7 +452,7 @@ pub(crate) fn coerce_domain_value<'a>(
         .read_domain_definition(target, txid)?
         .ok_or_else(|| sql_err!(sqlstate::UNDEFINED_OBJECT, "domain type does not exist"))?;
     coerce_selected_domain_value(
-        storage, &domain, value, form, coercion, txid, arena, params, sequences,
+        storage, &domain, value, coercion, txid, arena, params, sequences,
     )
 }
 
@@ -561,30 +539,22 @@ fn coerce_selected_domain_value<'a>(
     storage: &Storage,
     domain: &crate::storage::DomainDef,
     value: Datum<'a>,
-    form: crate::sql::toast::DatumForm,
     coercion: crate::sql::eval::DomainCoercion,
     txid: u32,
     arena: &'a Arena,
     params: &[Datum<'a>],
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
 ) -> Result<Datum<'a>, SqlError> {
-    let given = value;
     let value = coerce_domain_base(storage, domain, value, coercion, txid, arena, sequences)?;
-    let form = form.converted(&given, &value);
-    validate_domain_chain(storage, domain, value, form, txid, arena, params, sequences)?;
+    validate_domain_chain(storage, domain, value, txid, arena, params, sequences)?;
     Ok(value)
 }
 
 /// Enforces a domain's base domains' rules, outermost first, then its own.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "domain checks preserve the value's form and explicit sequence context"
-)]
 fn validate_domain_chain(
     storage: &Storage,
     domain: &crate::storage::DomainDef,
     value: Datum,
-    form: crate::sql::toast::DatumForm,
     txid: u32,
     arena: &Arena,
     params: &[Datum],
@@ -602,23 +572,16 @@ fn validate_domain_chain(
                     parent_name.name.as_str()
                 )
             })?;
-        validate_domain_chain(
-            storage, &parent, value, form, txid, arena, params, sequences,
-        )?;
+        validate_domain_chain(storage, &parent, value, txid, arena, params, sequences)?;
     }
-    validate_domain_value(storage, txid, domain, value, form, arena, params, sequences)
+    validate_domain_value(storage, txid, domain, value, arena, params, sequences)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "domain checks preserve the value's form and explicit sequence context"
-)]
 fn validate_domain_value(
     storage: &Storage,
     txid: u32,
     domain: &crate::storage::DomainDef,
     value: Datum,
-    form: crate::sql::toast::DatumForm,
     arena: &Arena,
     params: &[Datum],
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
@@ -626,7 +589,7 @@ fn validate_domain_value(
     validate_domain_not_null(storage, txid, domain, value)?;
     for check in domain.checks() {
         validate_domain_check(
-            storage, txid, domain, check, value, form, arena, params, sequences,
+            storage, txid, domain, check, value, arena, params, sequences,
         )?;
     }
     Ok(())
@@ -690,14 +653,12 @@ pub(crate) fn validate_domain_check<'a>(
     domain: &crate::storage::DomainDef,
     check: &crate::storage::CheckConstraint,
     value: Datum<'a>,
-    form: crate::sql::toast::DatumForm,
     arena: &'a Arena,
     params: &[Datum<'a>],
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
 ) -> Result<(), SqlError> {
     let context = ValueLookup {
         value,
-        form,
         ctype: domain.base,
         collation: domain.collation,
     };
@@ -817,7 +778,6 @@ pub(crate) fn check_domain_constraints(
             storage,
             slot,
             value,
-            crate::sql::toast::DatumForm::Unknown,
             crate::sql::eval::DomainCoercion::Assignment,
             txid,
             arena,
@@ -1738,6 +1698,9 @@ fn enforce_key_uniqueness(
     if !nulls_not_distinct && columns.iter().any(|&c| values[c as usize].is_null()) {
         return Ok(());
     }
+    // The check and the publication of the checked row are one step for
+    // other writers of this table.
+    storage.claim_table_keys(table_index)?;
     if storage.has_pending_table_def(table_index, txid) {
         if !storage.pending_table_rows_rewritten(table_index, txid) {
             committed_scan_uniqueness(
@@ -2485,8 +2448,9 @@ pub(crate) enum HeapTuple {
 /// value sized as its declared type in `hints` where that differs from the
 /// datum's own (`name`): a value longer than `TOAST_INDEX_TARGET` is
 /// compressed when pglz shortens it enough, a short one takes a one-byte
-/// header. `None` when a value has no PostgreSQL size here, or the tuple
-/// could only fit after compressing bytes the model does not have.
+/// header. `None` when the tuple could only fit after compressing bytes the
+/// pglz model does not have: whether PostgreSQL raises its size error then
+/// is unknown.
 pub(super) fn btree_tuple_size(
     key: &[Datum],
     hints: &[Option<i32>],
@@ -2505,10 +2469,7 @@ pub(super) fn btree_tuple_size(
         if value.is_null() {
             continue;
         }
-        let Some(stored) = crate::sql::query::postgres_memory::stored(Some(&sizing), *hint, value)
-        else {
-            return Ok(None);
-        };
+        let stored = crate::sql::query::postgres_memory::stored(Some(&sizing), *hint, value);
         let layout = stored.layout;
         let aligned = |offset: usize| {
             offset.next_multiple_of(match layout.alignment {
@@ -2522,16 +2483,11 @@ pub(super) fn btree_tuple_size(
             data = aligned(data) + layout.length as usize;
             continue;
         }
-        // A `name` key is stored as `cstring` (`name_ops`' `opckeytype`).
-        if layout.length == -2 {
-            let Datum::Text(text) = value else {
-                return Ok(None);
-            };
-            data += text.len() + 1;
-            continue;
-        }
+        // A `name` key is stored as `cstring` (`name_ops`' `opckeytype`):
+        // its bytes and the terminator.
         if layout.length != -1 {
-            return Ok(None);
+            data += crate::storage::statistics::scalar::raw_value_length(value) + 1;
+            continue;
         }
         let payload = stored.payload;
         if payload + 4 > TOAST_INDEX_TARGET && matches!(layout.storage, b'x' | b'm') {
@@ -2580,7 +2536,7 @@ fn check_btree_item_size(
     let Some(size) = btree_tuple_size(entry, hints, storage, txid, arena)? else {
         return Err(sql_err!(
             sqlstate::FEATURE_NOT_SUPPORTED,
-            "sizing a btree entry of index \"{}\" holding a value with no PostgreSQL size here is not supported",
+            "an entry of index \"{}\" that fits only if PostgreSQL compresses a value whose compression is not modelled is not supported",
             index_name
         ));
     };
@@ -3576,6 +3532,11 @@ fn enforce_exclusion_constraint_in<'a>(
     read: Option<ValidationRead>,
     duplicate: DuplicateKey,
 ) -> Result<(), SqlError> {
+    if duplicate == DuplicateKey::Write {
+        // As for unique keys, the check and the row's publication are one
+        // step for other writers of this table.
+        storage.claim_table_keys(table_index)?;
+    }
     let decoder =
         crate::storage::RelationRowDecoder::new(def, &storage.table_def(table_index, txid))?;
     let catalog = crate::sql::query::storage_catalog(storage, arena, txid);

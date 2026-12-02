@@ -11,7 +11,6 @@ fn loop_values_keep_names_types_arrays_and_null_rows_after_source_reset() {
     let text = source.alloc_str("retained text").unwrap();
     let fields = source
         .alloc_slice_copy(&[RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: source.alloc_str("amount").unwrap(),
             type_oid: crate::sql::types::oid::INT4,
             type_mod: -1,
@@ -37,7 +36,6 @@ fn loop_values_keep_names_types_arrays_and_null_rows_after_source_reset() {
                         raw,
                     },
                 ],
-                forms: ForRowForms::NotCarried,
                 empty: Datum::Record(fields),
                 width: 1,
             },
@@ -98,7 +96,6 @@ fn loop_value_capacity_errors_name_the_shared_pool_and_release_reservations() {
                 values: &[Datum::Text(
                     "a value which cannot fit inside the sixty-four byte pool",
                 )],
-                forms: ForRowForms::NotCarried,
                 empty: Datum::Null,
                 width: 1,
             },
@@ -113,22 +110,17 @@ fn loop_value_capacity_errors_name_the_shared_pool_and_release_reservations() {
 }
 
 #[test]
-fn loop_values_keep_the_forms_their_query_carried() {
+fn loop_values_survive_their_source_arena() {
     let mut budget = Budget::new(1 << 18);
     let pool = LeasePool::new(&mut budget, Purpose::ROW_WORK, 16384, 4).unwrap();
-    let mut source = Arena::new(&mut budget, "loop form source", 1 << 16).unwrap();
-    let output = Arena::new(&mut budget, "loop form output", 1 << 16).unwrap();
+    let mut source = Arena::new(&mut budget, "loop source", 1 << 16).unwrap();
+    let output = Arena::new(&mut budget, "loop output", 1 << 16).unwrap();
     let long = source.alloc_str(&"a".repeat(3000)).unwrap();
-    let forms = [
-        crate::storage::StoredForm::Compressed(44),
-        crate::storage::StoredForm::Inline,
-    ];
     let rows = crate::mem::guard::forbid_alloc(|| {
         LoopRows::capture(
             &pool,
             TriggerForRows {
                 values: &[Datum::Text(long), Datum::Text(long)],
-                forms: ForRowForms::Carried(&forms),
                 empty: Datum::Null,
                 width: 1,
             },
@@ -137,8 +129,6 @@ fn loop_values_keep_the_forms_their_query_carried() {
     });
     source.reset();
     crate::mem::guard::forbid_alloc(|| {
-        assert_eq!(rows.form(0), crate::storage::StoredForm::Compressed(44));
-        assert_eq!(rows.form(1), crate::storage::StoredForm::Inline);
         let Datum::Text(text) = rows.value(0, &output).unwrap() else {
             panic!("text row")
         };

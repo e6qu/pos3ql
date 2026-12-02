@@ -339,5 +339,7 @@ fn load_config() -> Result<(Config, Operation), String> {
 fn load_config_file(path: &str) -> Result<Config, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read config '{path}': {error}"))?;
-    Config::parse(&text).map_err(|error| format!("{path}: {error}"))
+    let mut config = Config::parse(&text).map_err(|error| format!("{path}: {error}"))?;
+    config.config_file = path.to_string();
+    Ok(config)
 }

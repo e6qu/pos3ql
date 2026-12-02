@@ -245,12 +245,7 @@ impl Writer<'_, '_, '_, '_> {
                 key: Some(query::instrument::NodeKey::new(self.block, role(number))),
                 ..node
             },
-            None => PlanNode {
-                analyze_unsupported: Some(
-                    "EXPLAIN ANALYZE of a join of this many paths is not supported",
-                ),
-                ..node
-            },
+            None => node,
         }
     }
 
@@ -856,9 +851,10 @@ impl Writer<'_, '_, '_, '_> {
             self.arena,
         )?
         else {
+            // The join search models only a subquery it planned.
             return Err(crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "EXPLAIN of this LATERAL subquery is not supported"
+                crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                "a modeled LATERAL subquery without a plan"
             ));
         };
         for node in &planned.nodes[..planned.count] {
@@ -1005,42 +1001,27 @@ impl Writer<'_, '_, '_, '_> {
             let Some(printed) = self.deparse_as(self.model.expressions[id].expression, false)?
             else {
                 return Err(crate::sql_err!(
-                    crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                    "EXPLAIN of this join key expression is not supported"
+                    crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                    "the deparser has no text for a join key expression"
                 ));
             };
             let _ = write!(text, "{}", printed.as_str());
             return Ok(());
         }
-        if self
-            .model
-            .rels
-            .get(table)
-            .is_some_and(|rel| rel.lateral.is_some())
-        {
-            return Err(crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "EXPLAIN VERBOSE of a LATERAL subquery's columns is not supported"
-            ));
-        }
-        let definition = self.scope.defs.stored(table).expect("a plain table");
+        // A `LATERAL` subquery's output column, as its subquery scan
+        // names it.
+        let name = self.scope.defs.column_name(table, column);
         // A plan scanning nothing names every relation (`set_rtable_names`
         // with no relations used).
         if self.scanned != Relids::EMPTY && self.scanned & Relids::of(table) == Relids::EMPTY {
-            let _ = write!(
-                text,
-                "{}",
-                crate::sql::catalog::deparse::printed_name(
-                    definition.columns()[column].name.as_str()
-                )
-            );
+            let _ = write!(text, "{}", crate::sql::catalog::deparse::printed_name(name));
             return Ok(());
         }
         let _ = write!(
             text,
             "{}.{}",
             crate::sql::catalog::deparse::printed_name(self.scope.names[table]),
-            crate::sql::catalog::deparse::printed_name(definition.columns()[column].name.as_str())
+            crate::sql::catalog::deparse::printed_name(name)
         );
         Ok(())
     }
@@ -1122,8 +1103,8 @@ impl Writer<'_, '_, '_, '_> {
                 let expression = self.model.condition(clause).expect("a written condition");
                 let Some(part) = self.deparse(expression)? else {
                     return Err(crate::sql_err!(
-                        crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                        "EXPLAIN of this join condition is not supported"
+                        crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                        "the deparser has no text for a join condition"
                     ));
                 };
                 let _ = write!(text, "{}", part.as_str());
@@ -1157,7 +1138,7 @@ impl Writer<'_, '_, '_, '_> {
         if ids.len() > 1 {
             let _ = write!(text, ")");
         }
-        Ok(Some(text))
+        super::held_condition(text).map(Some)
     }
 
     /// A condition as `ruleutils.c` prints a join's qualification, its
@@ -1218,11 +1199,9 @@ impl Writer<'_, '_, '_, '_> {
             crate::sql::catalog::deparse::Destination::Value,
             self.arena,
         )
-        .map(|part| {
-            part.and_then(|part| {
-                let text = StackStr::<512>::from_str(part);
-                (!text.is_truncated()).then_some(text)
-            })
+        .and_then(|part| {
+            part.map(|part| super::held_condition(StackStr::<512>::from_str(part)))
+                .transpose()
         });
         // SAFETY: the text was copied out of the arena.
         unsafe { self.arena.rewind_to(mark) };

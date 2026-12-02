@@ -105,6 +105,24 @@ std::thread_local! {
     static SESSION: Cell<Option<Timezone>> = const { Cell::new(None) };
 }
 
+/// This thread's session time zone, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadCarry(Option<Timezone>);
+
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(None)
+}
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(SESSION.with(Cell::get))
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(zone): ThreadCarry) {
+    SESSION.with(|cell| cell.set(zone));
+}
+
 /// Publishes the session zone for the statement about to run.
 pub fn set_session(zone: Timezone) {
     SESSION.with(|z| z.set(Some(zone)));
@@ -737,9 +755,11 @@ mod tests {
     }
 
     #[test]
-    fn fixed_default_abbreviations_need_no_zone_catalog_or_runtime_allocation() {
+    fn fixed_default_abbreviations_resolve_without_runtime_allocation() {
+        // The zone table is one process table, so another test may have
+        // loaded it; fixed abbreviations resolve from their own definitions
+        // either way.
         set_session(Timezone::utc());
-        assert!(lookup("EST").is_none());
         crate::mem::guard::forbid_alloc(|| {
             for &(name, definition) in super::super::timezone_abbreviation_data::DEFAULT {
                 if let AbbreviationDefinition::Fixed { offset, is_dst } = definition {
@@ -754,6 +774,5 @@ mod tests {
                 assert!(pg_tzset(name).is_none());
             }
         });
-        assert!(lookup("EST").is_none());
     }
 }

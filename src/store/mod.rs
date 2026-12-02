@@ -35,6 +35,7 @@ macro_rules! delegate_async_block_reads {
             self.inner.enable_async_gets();
         }
 
+        #[cfg(test)]
         fn disable_async_gets(&mut self) {
             self.inner.disable_async_gets();
         }
@@ -74,7 +75,7 @@ macro_rules! delegate_async_block_reads {
 }
 
 mod bloom;
-mod cache;
+pub(crate) mod cache;
 mod disk;
 mod ephemeral;
 #[cfg(test)]
@@ -253,6 +254,10 @@ pub(crate) enum BlockError {
     Payload,
 }
 
+/// The block header's format. Version 2 rows carry no TOAST form records;
+/// blocks written earlier are refused rather than misread.
+const BLOCK_FORMAT: [u8; 3] = [2, 0, 0];
+
 /// Writes `payload` into `out` as a complete block and returns its identity and
 /// the number of bytes written. `out` must be at least `HEADER_LEN +
 /// payload.len()`; nothing is allocated.
@@ -272,7 +277,7 @@ pub(crate) fn encode(
     let id = BlockId::for_block(block_type, payload);
     // The checksum covers everything after itself, so it is written last.
     out[4] = block_type as u8;
-    out[5..8].copy_from_slice(&[1, 0, 0]);
+    out[5..8].copy_from_slice(&BLOCK_FORMAT);
     out[8..16].copy_from_slice(&lsn.to_le_bytes());
     out[16..20].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     out[20..HEADER_LEN].copy_from_slice(&id.0);
@@ -308,7 +313,7 @@ pub(crate) fn decode(bytes: &[u8], verify_identity: bool) -> Result<Block<'_>, B
     if crc32c(&bytes[4..total]) != stored {
         return Err(BlockError::ChecksumMismatch);
     }
-    if bytes[5..8] != [1, 0, 0] {
+    if bytes[5..8] != BLOCK_FORMAT {
         return Err(BlockError::UnsupportedVersion);
     }
     let Some(block_type) = BlockType::from_code(bytes[4]) else {
@@ -432,6 +437,7 @@ pub(crate) trait BlockStore {
     /// resulting socket readiness registration.
     fn enable_async_gets(&mut self) {}
 
+    #[cfg(test)]
     fn disable_async_gets(&mut self) {}
 
     /// Whether this stack currently turns GETs into reactor-owned requests.
@@ -754,7 +760,7 @@ mod tests {
 
     #[test]
     fn typed_block_identity_refuses_old_and_unknown_header_formats() {
-        for version in [[0, 0, 0], [2, 0, 0], [1, 1, 0], [1, 0, 1]] {
+        for version in [[0, 0, 0], [1, 0, 0], [3, 0, 0], [2, 1, 0], [2, 0, 1]] {
             let mut frame = [0u8; BLOCK_SIZE];
             let (_, length) = encode(b"format probe", BlockType::SstData, 0, &mut frame).unwrap();
             frame[5..8].copy_from_slice(&version);

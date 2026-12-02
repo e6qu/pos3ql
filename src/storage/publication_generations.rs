@@ -419,7 +419,7 @@ mod tests {
         config.table_metadata_bytes = 4 * 1024 * 1024;
         config.table_metadata_leases = 512;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let parent = storage
             .create_table(make_def(
                 "generation_parent",

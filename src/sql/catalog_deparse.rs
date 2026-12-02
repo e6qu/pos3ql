@@ -1938,6 +1938,14 @@ impl Context<'_> {
                         };
                         self.constant(named, target, output)
                     }
+                    // A row constructor cast to a composite type is a row of
+                    // that type (`coerce_record_to_complex`), which
+                    // `get_rule_expr` prints with its cast, unparenthesized.
+                    _ if operand.is_row_constructor() && target != oid::RECORD => {
+                        self.write(operand, None, output)?;
+                        output.push("::")?;
+                        self.type_name_mod(target, *type_mod, output)
+                    }
                     // A cast to the operand's own type is no node: the parser
                     // drops it.
                     _ if *type_mod < 0 && self.type_of(operand)? == Some(target) => {

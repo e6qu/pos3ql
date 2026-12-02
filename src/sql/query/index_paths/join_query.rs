@@ -346,10 +346,6 @@ pub(crate) struct ModeledJoin<'a> {
     /// the plan's relation numbers name; `None` when the plan's relations
     /// are the written FROM's entries.
     pub(crate) nested: Option<NestedMembers<'a>>,
-    /// Two scans of one table joined on columns a unique index covers,
-    /// which PostgreSQL 18's `remove_useless_self_joins` may merge into
-    /// one scan, and which the search does not remove.
-    pub(crate) self_join: bool,
     /// The scan read in each removed self-join relation's place.
     pub(crate) kept_for: KeptFor<'a>,
 }
@@ -1789,109 +1785,7 @@ pub(crate) fn modeled_join<'a>(
     let modeled = modeled_join_written(
         storage, txid, statement, written, scope, params, arena, planning,
     )?;
-    // A `USING` or `NATURAL` join beside a parenthesized join, or one in a
-    // parenthesized join nested in another, that the search does not read
-    // would run in pos3ql's own join order.
-    if modeled.is_none() && unread_parenthesized_using(storage, txid, written, arena)? {
-        // Parse analysis reports its own errors first.
-        let mark = arena.mark();
-        let analyzed =
-            QueryScope::resolve_schema_with_join_conditions(storage, written, txid, arena, None)
-                .and_then(|resolved| {
-                    crate::sql::query::validate_static_grouping(
-                        statement, &resolved, None, storage, txid, arena,
-                    )
-                });
-        // SAFETY: the analysis holds no arena data past its result.
-        unsafe { arena.rewind_to(mark) };
-        analyzed?;
-        return Err(crate::sql_err!(
-            crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-            "a parenthesized join's USING or NATURAL join in this query is not supported by the join search"
-        ));
-    }
     Ok(modeled)
-}
-
-/// Whether `written` joins a parenthesized join by `USING` or `NATURAL`,
-/// or holds a parenthesized join with such a join inside another
-/// parenthesized join, its base relations all plain tables the join
-/// search plans.
-fn unread_parenthesized_using<'a>(
-    storage: &Storage,
-    txid: u32,
-    written: &'a FromClause<'a>,
-    arena: &'a Arena,
-) -> Result<bool, SqlError> {
-    fn items<'f, 'a>(from: &'f FromClause<'a>) -> impl Iterator<Item = &'f TableRef<'a>> + Clone {
-        core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table))
-    }
-    fn inner<'a>(item: &TableRef<'a>) -> Option<&'a FromClause<'a>> {
-        item.join_members?;
-        item.subquery.and_then(|body| body.from.as_ref())
-    }
-    fn holds_using(from: &FromClause<'_>) -> bool {
-        from.joins
-            .iter()
-            .any(|join| join.using.is_some() || join.natural)
-            || items(from).filter_map(inner).any(holds_using)
-    }
-    let beside = items(written).any(|item| inner(item).is_some())
-        && written
-            .joins
-            .iter()
-            .any(|join| join.using.is_some() || join.natural);
-    let nested = items(written)
-        .filter_map(inner)
-        .any(|body| items(body).filter_map(inner).any(holds_using));
-    if !beside && !nested {
-        return Ok(false);
-    }
-    fn leaves<'a>(
-        table: &'a TableRef<'a>,
-        out: &mut crate::mem::arena::ArenaList<'a, &'a TableRef<'a>>,
-    ) -> Result<(), SqlError> {
-        match inner(table) {
-            Some(body) => {
-                for item in items(body) {
-                    leaves(item, out)?;
-                }
-                Ok(())
-            }
-            None => out.push(table).map_err(|_| crate::sql::eval::arena_full()),
-        }
-    }
-    let mark = arena.mark();
-    let mut out = crate::mem::arena::ArenaList::new(arena);
-    for item in items(written) {
-        leaves(item, &mut out)?;
-    }
-    let out = out.as_slice();
-    let joins = arena
-        .alloc_slice_with(out.len() - 1, |at| crate::sql::ast::Join {
-            table: *out[at + 1],
-            kind: JoinKind::Comma,
-            on: None,
-            using: None,
-            natural: false,
-        })
-        .map_err(|_| crate::sql::eval::arena_full())?;
-    let from = &*arena
-        .alloc(FromClause {
-            base: *out[0],
-            joins,
-        })
-        .map_err(|_| crate::sql::eval::arena_full())?;
-    // Members that do not resolve as one FROM list (a lateral reference)
-    // are not plain tables.
-    let plain = match QueryScope::resolve_schema(storage, from, txid, arena, None) {
-        Ok(members) => (0..members.n)
-            .all(|table| plain_table(storage, txid, &members, table, source(from, table))),
-        Err(_) => false,
-    };
-    // SAFETY: the answer holds no arena data.
-    unsafe { arena.rewind_to(mark) };
-    Ok(plain)
 }
 
 /// [`modeled_join`] of the written FROM `written`.
@@ -1907,21 +1801,9 @@ fn modeled_join_written<'a>(
     planning: &Arena,
 ) -> Result<Option<ModeledJoin<'a>>, SqlError> {
     let Some(from) = nested_members(written, arena)? else {
-        let modeled = modeled_join_over(
+        return modeled_join_over(
             storage, txid, statement, written, scope, params, arena, planning,
-        )?;
-        if modeled.is_none()
-            && scope.has_full_merged()
-            && (0..scope.n)
-                .all(|table| plain_table(storage, txid, scope, table, source(written, table)))
-        {
-            // Its rows and their order would be pos3ql's join order's.
-            return Err(crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "a full join's merged USING column in this query is not supported by the join search"
-            ));
-        }
-        return Ok(modeled);
+        );
     };
     // A parenthesized join's members are the join's relations, each its
     // own scope entry; its written entry's columns are theirs in order.
@@ -2834,16 +2716,9 @@ fn modeled_join_over<'p, 'a: 'p>(
         SelfJoins {
             kept_for: per_relation(arena, n, None)?,
             removed: Relids::EMPTY,
-            declined: removable_self_join(
-                storage,
-                txid,
-                scope,
-                &prepared,
-                removed | lateral_relids,
-            ),
         }
     } else {
-        remove_self_joins(
+        match remove_self_joins(
             storage,
             txid,
             scope,
@@ -2854,7 +2729,10 @@ fn modeled_join_over<'p, 'a: 'p>(
             removed | lateral_relids,
             arena,
             planning,
-        )?
+        )? {
+            Some(joins) => joins,
+            None => return Ok(None),
+        }
     };
     let quals = &quals[..=tree.qual_count];
     // A merged self-join's conditions read the kept scan's columns.
@@ -2866,7 +2744,6 @@ fn modeled_join_over<'p, 'a: 'p>(
         }
     }
     removed |= self_joins.removed;
-    let self_join = self_joins.declined;
     let kept_for = self_joins.kept_for;
     // The query reads each removed scan's columns from the kept one.
     let kept = |table: usize| kept_for[table].map_or(table, usize::from);
@@ -4403,14 +4280,8 @@ fn modeled_join_over<'p, 'a: 'p>(
                 Planned::Join(paths) => paths,
                 // Single-relation windows and presorted aggregates can
                 // still use the executor's own scan of this relation.
-                Planned::Outside(_) if n == 1 => return Ok(None),
-                Planned::Outside(shape) => {
-                    return Err(crate::sql_err!(
-                        crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                        "join search: {} is not supported",
-                        shape
-                    ));
-                }
+                // A scan outside the model leaves the query to the
+                // executor's own join.
                 _ => return Ok(None),
             };
             if pass < 2 {
@@ -4870,6 +4741,21 @@ fn modeled_join_over<'p, 'a: 'p>(
     let variables = per_relation(planning, n, None::<super::ExpressionVariables<'a>>)?;
     let mut expression_columns = [0usize; MAX_JOIN_EXPRESSIONS];
     let mut expression_vars = [VarList::default(); MAX_JOIN_EXPRESSIONS];
+    let expression_hashes: [bool; MAX_JOIN_EXPRESSIONS] = core::array::from_fn(|id| {
+        id < expressions.count
+            && crate::sql::query::join_exec::key_type_hashable(expressions.get(id).ctype)
+    });
+    let hashes = |member: Member| match member.expression_id() {
+        Some(id) => expression_hashes[id],
+        None => scope
+            .defs
+            .get(usize::from(member.rel))
+            .is_some_and(|definition| {
+                crate::sql::query::join_exec::key_type_hashable(
+                    definition.columns[usize::from(member.column)].ctype,
+                )
+            }),
+    };
     // An expression of several relations has no variable of its own:
     // `estimate_num_groups` counts the columns it reads.
     for (id, vars) in expression_vars
@@ -4973,6 +4859,7 @@ fn modeled_join_over<'p, 'a: 'p>(
         rels: base,
         expression_columns: &expression_columns,
         expression_vars: &expression_vars,
+        hashes: &hashes,
     };
     let restriction =
         |table: usize, expression: &'p Expr<'p>| -> Result<Option<(f64, f64)>, SqlError> {
@@ -5456,6 +5343,7 @@ fn modeled_join_over<'p, 'a: 'p>(
         rels: base,
         expression_columns: &expression_columns,
         expression_vars: &expression_vars,
+        hashes: &hashes,
     };
     let subproblems = prepared.subproblems.borrowed_slice();
     let problem = JoinProblem {
@@ -5530,68 +5418,12 @@ fn modeled_join_over<'p, 'a: 'p>(
     };
     // The search works in the planning memory; the plan it chose is copied
     // out of it.
-    // A shape the search does not reproduce is rejected rather than run in
-    // another join order.
-    let plan = match super::joins::search(&problem, &reader, planning)? {
-        Ok(plan) => plan,
-        // Removed joins left one relation, which runs as its scan.
-        Err(_) if problem.rels.len() < 2 => return Ok(None),
-        Err(outside) => {
-            return Err(crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "join search: {} is not supported",
-                outside
-            ));
-        }
+    // A shape outside the search's model runs as the executor's own join,
+    // which `EXPLAIN` then prints.
+    let Ok(plan) = super::joins::search(&problem, &reader, planning)? else {
+        return Ok(None);
     };
     let plan = plan.copy_into(arena, planning)?;
-    // A hashed unique-ified relation returns its groups in its hash table's
-    // order, by the hash values only some key types have here.
-    // The type of a class member.
-    let member_type = |member: &Member| match member.expression_id() {
-        Some(id) => expressions.get(id).ctype,
-        None => {
-            scope
-                .defs
-                .stored(usize::from(member.rel))
-                .expect("plain table")
-                .columns()[usize::from(member.column)]
-            .ctype
-        }
-    };
-    if reaches_hashed_unique(&plan, &|member| {
-        crate::sql::query::join_exec::datum_type_hashable(member_type(member))
-    }) {
-        return Ok(None);
-    }
-    // A hash join planned with several batches, or one returning its
-    // inner rows without a match or at their first match, walks its table
-    // by the keys' hash values, which only some key types have here.
-    for path in plan.paths {
-        if let super::joins::PathKind::HashJoin {
-            hash,
-            batches,
-            jointype,
-            ..
-        } = path.kind
-            && (batches > 1
-                || jointype.fills_inner()
-                || jointype == super::joins::JoinType::RightSemi)
-            && hash.as_slice().iter().any(|&id| {
-                let clause = &plan.clauses[usize::from(id)];
-                let member = match clause.form {
-                    ClauseForm::Equality { class, left, .. } => {
-                        classes[usize::from(class)].members()[usize::from(left)]
-                    }
-                    ClauseForm::Join { left, .. } => left,
-                    ClauseForm::Other => return true,
-                };
-                !crate::sql::query::join_exec::datum_type_hashable(member_type(&member))
-            })
-        {
-            return Ok(None);
-        }
-    }
     // The grouping the plan chose: its keys as the `GROUP BY` names them.
     let modeled_group = match plan.upper.group {
         Some(chosen) => {
@@ -5675,7 +5507,6 @@ fn modeled_join_over<'p, 'a: 'p>(
             .map_err(|_| crate::sql::eval::arena_full())?,
         expressions,
         nested: None,
-        self_join,
         kept_for,
     }))
 }
@@ -5792,12 +5623,10 @@ fn join_is_removable(
 /// removed relation's place.
 pub(crate) type KeptFor<'a> = &'a [Option<u8>];
 
-/// The self-joins removed and whether one the model does not remove
-/// (an expression or subquery reads a scan) may be one PostgreSQL removes.
+/// The self-joins removed: the relation kept in each removed one's place.
 struct SelfJoins<'a> {
     kept_for: &'a mut [Option<u8>],
     removed: Relids,
-    declined: bool,
 }
 
 /// `expression` reading each relation `kept` maps to another from that
@@ -6028,14 +5857,13 @@ fn remove_self_joins<'p, 'a>(
     removed: Relids,
     arena: &'a Arena,
     planning: &'p Arena,
-) -> Result<SelfJoins<'a>, SqlError> {
+) -> Result<Option<SelfJoins<'a>>, SqlError> {
     let mut joins = SelfJoins {
         kept_for: per_relation(arena, scope.n, None)?,
         removed: Relids::EMPTY,
-        declined: false,
     };
     if crate::sql::guc::planner_value("enable_self_join_elimination") == 0.0 {
-        return Ok(joins);
+        return Ok(Some(joins));
     }
     // The pairs found not unique when all their join clauses were
     // self-join clauses (`non_unique_for_rels`), by kept relation.
@@ -6067,7 +5895,7 @@ fn remove_self_joins<'p, 'a>(
             }
             candidates &= !group;
             while group.count_ones() >= 2 {
-                let gone = remove_self_joins_one_group(
+                let Some(gone) = remove_self_joins_one_group(
                     storage,
                     txid,
                     scope,
@@ -6079,7 +5907,10 @@ fn remove_self_joins<'p, 'a>(
                     non_unique,
                     arena,
                     planning,
-                )?;
+                )?
+                else {
+                    return Ok(None);
+                };
                 group &= !gone;
                 if gone == Relids::EMPTY {
                     break;
@@ -6087,11 +5918,11 @@ fn remove_self_joins<'p, 'a>(
             }
         }
     }
-    Ok(joins)
+    Ok(Some(joins))
 }
 
 /// `remove_self_joins_one_group` of `group`, scans of one table: the
-/// relations removed.
+/// relations removed, or None for a removal outside the model.
 #[allow(clippy::too_many_arguments)]
 fn remove_self_joins_one_group<'p, 'a>(
     storage: &Storage,
@@ -6105,7 +5936,7 @@ fn remove_self_joins_one_group<'p, 'a>(
     non_unique: &mut [Relids],
     arena: &'a Arena,
     planning: &'p Arena,
-) -> Result<Relids, SqlError> {
+) -> Result<Option<Relids>, SqlError> {
     let mut result = Relids::EMPTY;
     let members =
         |relids: Relids| (0..scope.n).filter(move |&rel| relids & Relids::of(rel) != Relids::EMPTY);
@@ -6160,7 +5991,6 @@ fn remove_self_joins_one_group<'p, 'a>(
                 (Relids::of(expression.rel) | expression.reads) & r_bit != Relids::EMPTY
             });
             if unmodeled {
-                joins.declined = true;
                 continue;
             }
             if non_unique[k] & r_bit != Relids::EMPTY {
@@ -6273,12 +6103,8 @@ fn remove_self_joins_one_group<'p, 'a>(
                 match prepared.remove_self_join(r as u8, k as u8, planning) {
                     Ok(moved) => moved,
                     Err(join_tree::ARENA) => return Err(crate::sql::eval::arena_full()),
-                    Err(reason) => {
-                        return Err(crate::sql_err!(
-                            crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                            "removing a self-join ({reason}) is not supported"
-                        ));
-                    }
+                    // The query runs as the executor's own join.
+                    Err(_) => return Ok(None),
                 };
             // `add_non_redundant_clauses`: each restriction unless `k`
             // holds it or one of its class, and unless it is `IS NOT NULL`
@@ -6351,80 +6177,7 @@ fn remove_self_joins_one_group<'p, 'a>(
         }
     }
     joins.removed |= result;
-    Ok(result)
-}
-
-/// Whether `remove_useless_self_joins` may remove one of two scans of the
-/// same table that no outer join separates: the columns one class equates
-/// between them cover a unique index (`innerrel_is_unique_ext`). A
-/// superset of PostgreSQL's removals, for `EXPLAIN` to refuse rather than
-/// print a join PostgreSQL does not run.
-fn removable_self_join(
-    storage: &Storage,
-    txid: u32,
-    scope: &QueryScope<'_>,
-    prepared: &join_tree::Prepared,
-    removed: Relids,
-) -> bool {
-    if crate::sql::guc::planner_value("enable_self_join_elimination") == 0.0 {
-        return false;
-    }
-    let n = scope.n;
-    for r in 0..n {
-        for k in r + 1..n {
-            if removed & (Relids::of(r) | Relids::of(k)) != Relids::EMPTY
-                || scope.slots[r] != scope.slots[k]
-            {
-                continue;
-            }
-            let (r_bit, k_bit): (Relids, Relids) = (Relids::of(r), Relids::of(k));
-            if prepared.specials[..prepared.special_count]
-                .iter()
-                .any(|info| {
-                    (info.syn_left & r_bit != Relids::EMPTY)
-                        != (info.syn_left & k_bit != Relids::EMPTY)
-                        || (info.syn_right & r_bit != Relids::EMPTY)
-                            != (info.syn_right & k_bit != Relids::EMPTY)
-                })
-            {
-                continue;
-            }
-            let mut covered = 0u64;
-            for class in prepared.classes() {
-                let plain = |rel: usize| {
-                    class.members().iter().filter(move |member| {
-                        usize::from(member.rel) == rel
-                            && member.nulling == Relids::EMPTY
-                            && member.reads == Relids::EMPTY
-                            && member.column < 64
-                            && member.expression_id().is_none()
-                    })
-                };
-                for member in plain(k) {
-                    if plain(r).any(|other| other.column == member.column) {
-                        covered |= 1 << member.column;
-                    }
-                }
-            }
-            if covered == 0 {
-                continue;
-            }
-            let mut unique = false;
-            crate::sql::catalog::planner_indexes(storage, txid, scope.slots[k], &mut |index| {
-                unique |= index.unique
-                    && index.immediate
-                    && (0..index.n_cols).all(|position| {
-                        !index.expression_keys[position]
-                            && index.columns[position] < 64
-                            && covered & 1 << index.columns[position] != 0
-                    });
-            });
-            if unique {
-                return true;
-            }
-        }
-    }
-    false
+    Ok(Some(result))
 }
 
 fn and<'a>(
@@ -6880,6 +6633,8 @@ struct RelStatistics<'r, 's, 'a> {
     expression_columns: &'r [usize; MAX_JOIN_EXPRESSIONS],
     /// Each expression member's columns.
     expression_vars: &'r [VarList; MAX_JOIN_EXPRESSIONS],
+    /// Whether the executor hashes a member's type ([`JoinStatistics::hashes`]).
+    hashes: &'r dyn Fn(Member) -> bool,
 }
 
 impl RelStatistics<'_, '_, '_> {
@@ -7019,6 +6774,10 @@ impl RelStatistics<'_, '_, '_> {
 }
 
 impl JoinStatistics for RelStatistics<'_, '_, '_> {
+    fn hashes(&self, member: Member) -> bool {
+        (self.hashes)(member)
+    }
+
     fn equality(&self, left: Member, right: Member) -> Result<f64, SqlError> {
         // An expression of several relations has no statistics and the
         // default distinct count (`get_variable_numdistinct` without a
@@ -7058,10 +6817,11 @@ impl JoinStatistics for RelStatistics<'_, '_, '_> {
         };
         let (count1, count2) = (mcv1.mcv_len(), mcv2.mcv_len());
         let mut matched2 = [false; 10_000];
+        // A statistics target of at most 10000 bounds the list.
         if count2 > matched2.len() {
             return Err(crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "a join of columns with more than 10000 most common values is not supported"
+                crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                "a most common values list exceeds the largest statistics target"
             ));
         }
         let mut matched1_freq = 0.0;
@@ -7177,10 +6937,11 @@ impl JoinStatistics for RelStatistics<'_, '_, '_> {
         // Only the first `nd2` common values of the inner side can appear.
         let count2 = (mcv2.mcv_len() as f64).min(nd2) as usize;
         let mut matched2 = [false; 10_000];
+        // A statistics target of at most 10000 bounds the list.
         if count2 > matched2.len() {
             return Err(crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "a join of columns with more than 10000 most common values is not supported"
+                crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                "a most common values list exceeds the largest statistics target"
             ));
         }
         let mut matched_frequency = 0.0;
@@ -7391,36 +7152,6 @@ impl JoinStatistics for RelStatistics<'_, '_, '_> {
         }
         Ok(Some(range))
     }
-}
-
-/// Whether the chosen plan hashes a unique-ified relation by a key
-/// `hashable` rejects.
-fn reaches_hashed_unique(plan: &JoinPlan<'_>, hashable: &dyn Fn(&Member) -> bool) -> bool {
-    fn reaches(plan: &JoinPlan<'_>, id: u32, hashable: &dyn Fn(&Member) -> bool) -> bool {
-        use super::joins::PathKind;
-        match plan.path(id).kind {
-            PathKind::Unique {
-                method,
-                input,
-                keys,
-                key_count,
-            } => {
-                (method == super::joins::UniqueMethod::Hash
-                    && !plan.keys(keys, key_count).iter().all(hashable))
-                    || reaches(plan, input, hashable)
-            }
-            PathKind::Scan { .. } | PathKind::Dummy => false,
-            PathKind::Material { input } | PathKind::Memoize { input, .. } => {
-                reaches(plan, input, hashable)
-            }
-            PathKind::NestLoop { outer, inner, .. }
-            | PathKind::HashJoin { outer, inner, .. }
-            | PathKind::MergeJoin { outer, inner, .. } => {
-                reaches(plan, outer, hashable) || reaches(plan, inner, hashable)
-            }
-        }
-    }
-    reaches(plan, plan.top, hashable)
 }
 
 /// `get_typavgwidth` of a column type without a type modifier.

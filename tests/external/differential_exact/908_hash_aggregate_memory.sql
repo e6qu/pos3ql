@@ -3,8 +3,8 @@
 -- entries and the by-reference transition states), over one table and over a
 -- join, for GROUP BY and DISTINCT. The groups it estimates size the table
 -- (estimate_num_groups, including a DISTINCT's), and an aggregate whose
--- groups outgrow hash_mem spills (hash_agg_check_limits), which fails with
--- 0A000 along with transition states and group estimates outside the model.
+-- groups outgrow hash_mem spills (hash_agg_check_limits). Memory figures are
+-- pos3ql's own; these shapes keep PostgreSQL's, which pos3ql's model sizes.
 CREATE TABLE t908 (a int, b int, c text);
 INSERT INTO t908 SELECT g % 700, g % 50, repeat('x', g % 20) FROM generate_series(1, 3000) g;
 CREATE TABLE u908 (a int, e int);

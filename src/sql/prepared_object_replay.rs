@@ -4,7 +4,7 @@ use super::*;
 use crate::storage::{AccessClass, AccessObject, ExtensionConfigRelationKind, SqlName};
 
 pub(super) fn stage_object_record(
-    storage: &mut Storage,
+    storage: &Storage,
     transaction: &mut TxnState,
     operation: &WalOp<'_>,
 ) -> Result<bool, SqlError> {

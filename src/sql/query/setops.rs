@@ -14,7 +14,6 @@ use crate::sql::exec::{self, MAX_PROJ};
 use crate::sql::external::ExternalRun;
 use crate::sql::types::{ColDesc, ColType, CollationDerivation, Datum};
 use crate::storage::Storage;
-use crate::storage::StoredForm;
 use crate::{sql_err, stack_format};
 
 use super::{
@@ -196,16 +195,7 @@ pub fn set_query<'a>(
                 Err(error) => return sql_fail(error),
             };
         }
-        let mut forms = [StoredForm::Inline; MAX_PROJ];
-        exec::projected_stored_forms(row, &mut forms[..n_cols]);
-        match super::emit_data_row(
-            storage,
-            txid,
-            arena,
-            responder,
-            &out[..n_cols],
-            &forms[..n_cols],
-        ) {
+        match super::emit_data_row(storage, txid, arena, responder, &out[..n_cols]) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return sql_fail(error),
             Err(wire) => return Err(wire),
@@ -332,25 +322,21 @@ pub(crate) fn set_query_into_rows<'a>(
     }
     for row in &rows[start..end] {
         let mut values = [Datum::Null; MAX_PROJ];
-        let mut forms = [StoredForm::Inline; MAX_PROJ];
-        decode_set_row(row, column_count, arena, &mut values, &mut forms)?;
-        emit(&values[..column_count], &forms[..column_count])?;
+        decode_set_row(row, column_count, arena, &mut values)?;
+        emit(&values[..column_count])?;
     }
     Ok(())
 }
 
-/// Decodes the first `width` columns of the set operation row `row` and the
-/// stored form each keeps.
+/// Decodes the first `width` columns of the set operation row `row`.
 fn decode_set_row<'a>(
     row: &'a [u8],
     width: usize,
     arena: &'a Arena,
     values: &mut [Datum<'a>; MAX_PROJ],
-    forms: &mut [StoredForm; MAX_PROJ],
 ) -> Result<(), SqlError> {
-    for column in 0..width {
-        values[column] = exec::decode_projected_col_record(row, column, arena)?;
-        forms[column] = exec::projected_stored_form(row, column);
+    for (column, value) in values.iter_mut().enumerate().take(width) {
+        *value = exec::decode_projected_col_record(row, column, arena)?;
     }
     Ok(())
 }
@@ -561,7 +547,7 @@ fn external_set_leaf<'a>(
         context.params,
         context.outer,
         context.sequences,
-        &mut |values, forms| {
+        &mut |values| {
             if values.len() != target.len() {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -572,7 +558,6 @@ fn external_set_leaf<'a>(
             for column in 0..target.len() {
                 coerced[column] = coerce_set_value(values[column], target[column], context.arena)?;
             }
-            let kept = crate::sql::toast::converted_forms(values, &coerced[..target.len()], forms);
             context
                 .storage
                 .with_block_store(|blocks| {
@@ -580,7 +565,7 @@ fn external_set_leaf<'a>(
                         context.storage,
                         blocks,
                         target.len(),
-                        |column| Ok((coerced[column], kept[column])),
+                        |column| Ok(coerced[column]),
                         &mut compare,
                     )
                 })
@@ -636,11 +621,6 @@ fn external_set_tree<'a>(
         };
     let _loop = node.start();
     let input_loop = input.start();
-    // PostgreSQL may hash a distinct `UNION` (a `HashAggregate` over an
-    // `Append`): its work context may join the session's freelist.
-    if *operator == SetOp::Union && !*all {
-        crate::sql::guc::note_hash_aggregate();
-    }
     let merge_inputs = !(*operator == SetOp::Union && *all);
     let left_run = external_set_tree(left, context, target, sorted || merge_inputs, numbers)?;
     let right_run = external_set_tree(right, context, target, sorted || merge_inputs, numbers)?;
@@ -932,7 +912,7 @@ pub(crate) fn external_set_body_into<'a>(
                 None,
                 0,
                 set_sort_bound(limit_written, with_ties, limit, offset).is_some(),
-            ),
+            )?,
             set_sort_bound(limit_written, with_ties, limit, offset),
             txid,
         );
@@ -986,9 +966,8 @@ pub(crate) fn external_set_body_into<'a>(
         if logical >= offset {
             stages.limit.row();
             let mut values = [Datum::Null; MAX_PROJ];
-            let mut forms = [StoredForm::Inline; MAX_PROJ];
-            decode_set_row(context.row, column_count, arena, &mut values, &mut forms)?;
-            emit(&values[..column_count], &forms[..column_count])?;
+            decode_set_row(context.row, column_count, arena, &mut values)?;
+            emit(&values[..column_count])?;
         }
         if with_ties && limit > 0 && logical + 1 == window {
             context.boundary[..context.row.len()].copy_from_slice(context.row);
@@ -1076,12 +1055,16 @@ fn external_set_query<'a>(
             Err(error) => return sql_fail(error),
         };
         sorter.reset();
+        let tuples = match instrument::SortTuples::new(
+            None,
+            0,
+            set_sort_bound(query.limit.is_some(), query.with_ties, limit, offset).is_some(),
+        ) {
+            Ok(tuples) => tuples,
+            Err(error) => return sql_fail(error),
+        };
         sorter.size_as_postgres(
-            instrument::SortTuples::new(
-                None,
-                0,
-                set_sort_bound(query.limit.is_some(), query.with_ties, limit, offset).is_some(),
-            ),
+            tuples,
             set_sort_bound(query.limit.is_some(), query.with_ties, limit, offset),
             txid,
         );
@@ -1155,15 +1138,12 @@ fn external_set_query<'a>(
                             Err(error) => return sql_fail(error),
                         };
                     }
-                    let mut forms = [StoredForm::Inline; MAX_PROJ];
-                    exec::projected_stored_forms(context.row, &mut forms[..target.len()]);
                     match super::emit_data_row(
                         storage,
                         txid,
                         arena,
                         responder,
                         &values[..target.len()],
-                        &forms[..target.len()],
                     ) {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => return sql_fail(error),
@@ -2305,7 +2285,7 @@ fn stream_set_tree<'a>(
                 params,
                 outer,
                 sequences,
-                &mut |vals, forms| {
+                &mut |vals| {
                     if vals.len() != n {
                         return Err(sql_err!(
                             sqlstate::SYNTAX_ERROR,
@@ -2316,12 +2296,7 @@ fn stream_set_tree<'a>(
                     for c in 0..n {
                         coerced[c] = coerce_set_value(vals[c], target[c], arena)?;
                     }
-                    let kept = crate::sql::toast::converted_forms(vals, &coerced[..n], forms);
-                    emit(exec::encode_projected_persistent_pub(
-                        &coerced[..n],
-                        &kept[..n],
-                        arena,
-                    )?)
+                    emit(exec::encode_projected_persistent_pub(&coerced[..n], arena)?)
                 },
             )
         }
@@ -2437,7 +2412,7 @@ fn eval_set_leaf<'a>(
         params,
         outer,
         sequences,
-        &mut |vals, forms| {
+        &mut |vals| {
             if vals.len() != n {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -2448,8 +2423,7 @@ fn eval_set_leaf<'a>(
             for c in 0..n {
                 coerced[c] = coerce_set_value(vals[c], target[c], arena)?;
             }
-            let kept = crate::sql::toast::converted_forms(vals, &coerced[..n], forms);
-            let encoded = exec::encode_projected_persistent_pub(&coerced[..n], &kept[..n], arena)?;
+            let encoded = exec::encode_projected_persistent_pub(&coerced[..n], arena)?;
             rows.push(encoded).map_err(|_| arena_full())?;
             Ok(())
         },
@@ -2473,11 +2447,6 @@ fn combine_sets<'a>(
     r: &'a mut [&'a [u8]],
     arena: &'a Arena,
 ) -> Result<&'a mut [&'a [u8]], SqlError> {
-    // PostgreSQL may hash a distinct `UNION` (a `HashAggregate` over an
-    // `Append`): its work context may join the session's freelist.
-    if operator == SetOp::Union && !all {
-        crate::sql::guc::note_hash_aggregate();
-    }
     // UNION ALL preserves order (left rows then right, as scanned); only the
     // distinct set operations sort to merge/dedup.
     if !(operator == SetOp::Union && all) {
@@ -2696,8 +2665,7 @@ pub(crate) fn sort_set_rows<'a>(
     let keys = &keys[..nk];
     // The sort holds every column of a row; past twice its limit's bound it
     // keeps only a heap of the rows the limit returns, as PostgreSQL's does.
-    let tuples = instrument::SortTuples::new(None, 0, bound.is_some())
-        .ok_or_else(instrument::unsized_value)?;
+    let tuples = instrument::SortTuples::new(None, 0, bound.is_some())?;
     let (_, space) = tuples.sort_rows(
         super::postgres_memory::SizeSource { storage, txid },
         arena,

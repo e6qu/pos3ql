@@ -23,7 +23,7 @@ accepts SQL writes only after journal replay and restored definitions validate.
 
 ```mermaid
 flowchart LR
-    Client[PostgreSQL client] --> Server[Connection buffers and one SQL CPU worker]
+    Client[PostgreSQL client] --> Server[Connection buffers and SQL CPU workers]
     Server --> Rows[Transaction state and cached rows]
     Server --> Reads[Reserved object read slots]
     Reads --> Objects[Immutable data and index objects]
@@ -51,9 +51,119 @@ Each turn it advances ready connections and a bounded amount of maintenance,
 then registers newly opened storage sockets before sleeping, so cleanup keeps
 moving on an idle server.
 
-All SQL CPU work runs on **one SQL CPU worker**. Adding connections or
-`query_workspace_slots` adds concurrent sessions and workspaces, not CPU
-execution workers ([several workers are planned](../PLAN.md#run-sql-on-several-cpu-workers)).
+SQL CPU work runs on **SQL workers**: `max_sql_workers` threads started at
+startup, of which `sql_workers` take work (a reload changes that count; see
+[operations](operations.md#sql-workers)). Each reactor turn hands the
+connection **steps** it queued (a ready protocol message, or a parked
+statement whose wait ended) to the workers as one batch and waits until the
+batch finishes; any active worker takes the next step, so a connection's
+steps may run on different workers.
+
+**Shared and exclusive steps.** An execution gate decides which steps run
+side by side. A **shared** step runs beside other shared steps; an
+**exclusive** step runs alone. Shared steps run reads (`SELECT`, `VALUES`,
+set operations, `SHOW`, `EXPLAIN` of a read), writes
+(`INSERT`, `UPDATE`, `DELETE`, `MERGE`, a data-modifying `WITH`, `SELECT
+... FOR UPDATE`/`FOR SHARE`), and `BEGIN`, `COMMIT` and `ROLLBACK`, sent as
+a simple query or through the extended protocol. Everything else is
+exclusive: DDL, `COPY`, `CALL`, `DO`, `SET`, savepoints, `LOCK TABLE`,
+two-phase commit, cursors, the rest of a transaction block once one of its
+steps ran exclusively (and so its commit), the commit of a serializable
+transaction that changed rows, replication, and any step of a connection
+that is not between messages. With one active worker every step is
+exclusive.
+
+**Example:** with `sql_workers = 4`, four clients each running `INSERT INTO
+orders ...` write their rows, check their foreign keys, fire their triggers
+and commit at the same time; only the commits themselves take turns, under
+a short commit lock. A client running `ALTER TABLE` waits until the running
+steps finish and then runs alone.
+
+A shared step that reaches something only an exclusive step may do (a
+volatile function other than a sequence function, a routine the statement
+calls, a utility command in a trigger body, a statement other than those
+above, or a protocol message other than a query message) stops before it. A read reruns exclusively, as it would after a storage wait: it
+has had no effect, writes nothing to the client until it ends, and every
+effect asserts it runs exclusively or in a writing statement. A writing
+statement instead parks where it stopped, as after a row-lock wait, and
+resumes exclusively: its rows, row locks and sequence values belong to its
+own uncommitted transaction. A step takes the gate before it starts and
+keeps it to its end, and a parked step gives it up, so the gate cannot
+deadlock.
+
+Writers beside each other stay correct at their own choke points:
+
+- **Unique and exclusion keys.** A writing statement claims its table's keys
+  before it checks other transactions' pending rows and committed keys, and
+  keeps the claim until its own row is published (`src/storage/key_claims.rs`),
+  as PostgreSQL inserts and checks a btree entry under one page lock. The
+  second inserter of a key sees the first's pending row and waits for its
+  transaction, then fails with `23505` or proceeds. A claim lasts one row, a
+  thread blocks for one only while it holds none, and no claim outlives its
+  step.
+- **Row locks** come from the startup-sized lock table with its wait-for
+  graph, so `FOR UPDATE`, `UPDATE` and `DELETE` of one row wait for the
+  holder's transaction and crossed waits end in `40P01`.
+- **Sequences** reserve or set values in one hold of the sequence
+  catalog's lock.
+- **Foreign keys** fire in the writing statement's own step and lock the
+  parent row `FOR KEY SHARE` in the lock table, as PostgreSQL's check query
+  does: a parent's delete waits for an uncommitted child insert, and a
+  child insert waits for an uncommitted parent delete, then fails with
+  `23503` or proceeds.
+- **Triggers** fire in the same step; a body's or referential action's
+  `INSERT`, `UPDATE` and `DELETE` are the statement's own writes. A body
+  that reaches anything else only an exclusive step may do parks and
+  resumes exclusively.
+- **Lock waits** report the lock generation their step began with, so a
+  waiter whose blocker finished while it was registering is retried rather
+  than left waiting.
+
+A transaction whose every step was shared changed only rows it owns. It
+commits or rolls back in its shared step under the engine's **commit
+lock**, which serializes commits and rollbacks among themselves but not
+with other steps. Other writers cannot touch its rows, which are pending
+and row-locked; its key and generation preparations are its own; its commit
+sweep (sequence advances, statistics, index counts) stages revisions, so
+counters other steps move meanwhile stay dirty for the next commit; and new
+statements wait at the admission fence while it installs. It publishes each
+row under its table's key claim, so a concurrent unique check sees the row
+either pending or committed. A queued commit that must install alone stops
+a shared step that reaches it, which resumes exclusively. The journal accepts records only from an exclusive
+step, the commit lock's holder, or a writing statement staging its own
+transaction's records.
+
+Storage and the journal take shared references: their catalogs, table
+definitions and counters have their own locks and atomics, the durable
+journal buffer has one lock that keeps commit order, and each transaction's
+journal stage has its own. Only recovery replay and heap compaction need
+exclusive access.
+
+The engine is one shared part and one handle per SQL worker, plus the
+reactor's. The shared part holds storage, the journal and the query
+workspace pool; the publisher's state (commit queue, publication, the
+checkpointer and maintenance scratch) is behind one lock that only an
+exclusive borrow of a handle can take, so no engine call takes a lock its
+caller already holds. A handle holds what one step produces for its
+connection (a pending `COPY`, a result stream hand-off) and the query
+workspace the step selected, which returns to the pool when the step ends.
+Each thread's block reads carry that thread's read owner and atomic read
+scopes, so steps on different workers keep their own.
+
+The pinned time zone table is one read-only process table, and each SQL
+worker installs the engine's error text pool when it starts. Per-connection
+engine state lives in thread-locals: the published execution identity,
+search path, clocks and diagnostics, and counters and memos that a later step
+compares against (statement effect epochs, remembered write scan orders,
+UUIDv7 time). Each connection owns these values between its steps: the
+thread that works for the connection, a worker or the reactor, moves them in
+first and back out afterwards (`src/sql/thread_carry.rs`), so a connection
+sees only its own values on any thread. The record shape registry belongs to
+the query workspace a step holds. Scratch that serves one step at a time
+(Storage's spill readers, scan and cursor contexts, value scratch, external
+sort readers, index and comparison arenas, and the genetic join search pool)
+is reserved once per SQL worker at startup (`src/mem/per_worker.rs`); the
+reactor and startup use worker 0's copy, which never overlaps a batch.
 
 When a command needs an object that is not cached, it can **yield**: it keeps
 its read requests, data owners and original command deadline, and the worker
@@ -321,7 +431,7 @@ cold block of `orders`, other connections run. In object-store mode `SELECT
 | Large-object fast-path calls, login event triggers, manual `CHECKPOINT` | Blocks |
 
 Converting the blocking paths is tracked in
-[PLAN.md](../PLAN.md#pause-and-resume-every-query-path).
+[PLAN.md](../PLAN.md#pause-and-resume-the-remaining-paths).
 
 **Example:** while one connection waits for a cold `orders` column, another
 connection's cached lookup and a third connection's commit can finish. Had
@@ -918,7 +1028,7 @@ explicitly.
 | `large_object_pages` | The internal large-object table | Separate from `row_overlay_slots` |
 | `row_history_slots` | MVCC row history across all tables and large objects | `max_row_versions_per_row` is a separate per-row bound. An update owns its history slot before durability; on pressure, admission examines at most 64 row metadata positions, then waits for a checkpoint as `row_overlay_slots` does, or returns the named error. Locking mode reserves none |
 | `row_work_bytes` / `row_work_leases` | Retained row-ID lists, DML buffers and saved procedural row state | Read captures reserve their known row count; write buffers grow geometrically within the pool, and a moving buffer keeps both ranges charged until copied. An update and a long report compete for the same budget |
-| `execution_control_bytes` / `execution_control_leases` | Procedural positions, frames, source images, local declarations and value slots, named-output bindings, saved outputs, caught error directories and text | Ranges are sized to actual source text and maximum lexical, loop and handler nesting, and admitted before local initializers. Each PL/pgSQL variable takes a 40-byte value slot: the 32-byte value and 8 bytes recording how it holds that value (formed by an expression, or in a stored TOAST form, which `pg_column_size` reads). Startup accounting includes lease and free-range records |
+| `execution_control_bytes` / `execution_control_leases` | Procedural positions, frames, source images, local declarations and value slots, named-output bindings, saved outputs, caught error directories and text | Ranges are sized to actual source text and maximum lexical, loop and handler nesting, and admitted before local initializers. Each PL/pgSQL variable takes a 32-byte value slot. Startup accounting includes lease and free-range records |
 | `table_metadata_bytes` / `table_metadata_leases` | Actual-length columns, physical column numbers, constraints, pending edit mappings, index bindings, saved checked SQL inputs, TRUNCATE identities, prepared value-index keys | Starter: 64 MiB and 8,192 leases. Prepared index keys hold one range per row a transaction writes into an indexed table until its commit publishes them, so 8,192 leases bound such a transaction to fewer than 8,192 rows (a 10,000-row `INSERT` into an indexed table fails at `COMMIT`). Exhaustion fails before the journal becomes durable |
 | `statistics_bytes` / `statistics_leases` | Analyzed-column statistics images: each table's column records and the bytes of their most common values and histogram bounds (up to the statistics target each, values over 1,024 bytes excluded) | Starter: 1 MiB and 1,024 ranges. `ANALYZE orders(total)` merges that column with existing records and reserves the replacement before publishing |
 | `index_statistics_slots` | Index activity counters | Starter: 4,096. Reserved at index creation; a table without indexes owns none |
@@ -1021,7 +1131,7 @@ read pos3ql objects.
 
 | Source | Responsibility |
 |---|---|
-| `src/server.rs`, `src/pg/` | Connections, wire protocol, readiness events, retained waits and response order |
+| `src/server.rs`, `src/server/workers.rs`, `src/pg/` | Connections, wire protocol, readiness events, SQL workers, retained waits and response order |
 | `src/sql/` | Parsing, type checks, execution, transaction coordination and PostgreSQL catalogs |
 | `src/storage/` | Resident versions, locks, retained definitions, object lifetimes and fixed metadata pools |
 | `src/wal/` | Journal record framing, checksums, staging and recovery codec |

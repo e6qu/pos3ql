@@ -1039,17 +1039,6 @@ fn left_items<'s, 'd>(
 }
 
 impl<'a> ColumnLookup<'a> for DerivedTableOuter<'_, '_, '_, 'a> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        if let Some(qualifier) = self.sibling_qualifier(qualifier, name) {
-            return left_items(self).stored_form(qualifier, name);
-        }
-        self.answer(qualifier, name, self.target().stored_form(qualifier, name))
-    }
-
     fn suggest_columns(
         &self,
         suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,
@@ -1272,16 +1261,6 @@ pub(crate) struct OuterColumnTypes<'s, 'row>(pub(crate) &'s dyn ColumnLookup<'ro
 pub(crate) struct ResolverColumns<'s>(pub(crate) &'s dyn crate::sql::exec::ColTypeResolver);
 
 impl<'a> ColumnLookup<'a> for ResolverColumns<'_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
-
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
         self.0.resolve(qualifier, name).map(|_| Datum::Null)
     }
@@ -1322,16 +1301,6 @@ impl<'a> ColumnLookup<'a> for ResolverColumns<'_> {
 }
 
 impl<'a> ColumnLookup<'a> for OuterColumnTypes<'_, '_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
-
     fn suggest_columns(
         &self,
         suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,
@@ -1436,16 +1405,6 @@ impl<'a> ColumnLookup<'a> for OuterColumnTypes<'_, '_> {
 }
 
 impl<'a> ColumnLookup<'a> for ScopeTypes<'_, '_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
-
     fn suggest_columns(
         &self,
         suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,
@@ -2788,14 +2747,14 @@ impl<'d> QueryScope<'d> {
             let mut compare = |_left: &[u8], _right: &[u8]| Ok(core::cmp::Ordering::Equal);
             let mut sorter = storage.external_sorter()?;
             sorter.reset();
-            select_rows(&mut |values, forms| {
+            select_rows(&mut |values| {
                 storage
                     .with_block_store(|blocks| {
                         sorter.push_projected_by(
                             storage,
                             blocks,
                             values.len(),
-                            |column| Ok((values[column], forms[column])),
+                            |column| Ok(values[column]),
                             &mut compare,
                         )
                     })
@@ -2812,8 +2771,8 @@ impl<'d> QueryScope<'d> {
             let mut store: *mut &[u8] = core::ptr::null_mut();
             let mut len = 0usize;
             let mut cap = 0usize;
-            select_rows(&mut |values, forms| {
-                let encoded = crate::sql::exec::encode_projected_formed(values, forms, arena)?;
+            select_rows(&mut |values| {
+                let encoded = crate::sql::exec::encode_projected_pub(values, arena)?;
                 if len == cap {
                     let new_cap = if cap == 0 { 8 } else { cap * 2 };
                     let fresh: &mut [&[u8]] = arena
@@ -4122,14 +4081,6 @@ impl<'d> QueryScope<'d> {
             .map_err(|_| arena_full())?)
     }
 
-    /// Whether a full join merges a column, whose join alias variable is a
-    /// `COALESCE` of its sides.
-    pub(crate) fn has_full_merged(&self) -> bool {
-        self.merged[..self.n_merged]
-            .iter()
-            .any(|merged| merged.kind == crate::sql::ast::JoinKind::Full)
-    }
-
     /// The one column merged column `merged`'s join alias variable is, when
     /// it is a column of the merged type rather than a `COALESCE` or a
     /// coercion.
@@ -4892,7 +4843,7 @@ mod tests {
     fn sequence_schema_and_rows_fit_actual_columns_in_small_arena() {
         let config = config();
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let change = storage
             .create_sequence(
                 crate::storage::SequenceCreateSpec {
@@ -4962,7 +4913,7 @@ mod tests {
     fn query_definition_ownership_preserves_images_across_storage_lifecycle() {
         let config = config();
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage.create_table(definition("original", 1)).unwrap();
         let images = storage.table_definition_images();
         let image = images.retain_table(&storage, table, 0).unwrap();
@@ -5036,7 +4987,7 @@ mod tests {
         let mut config = config();
         config.definition_image_slots = 3;
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(definition(
                 "wide_source",
@@ -5090,7 +5041,7 @@ mod tests {
         let mut config = config();
         config.definition_image_slots = 4;
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage.create_table(definition("source", 2)).unwrap();
         let mut arena_budget = Budget::new(256 << 10);
         let arena = Arena::new(&mut arena_budget, "nested schema columns", 256 << 10).unwrap();
@@ -5195,7 +5146,7 @@ mod tests {
         let mut config = config();
         config.definition_image_slots = 2;
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage.create_table(definition("left_source", 1)).unwrap();
         storage.create_table(definition("right_source", 1)).unwrap();
         for sql in [
@@ -5227,7 +5178,7 @@ mod tests {
     fn query_definition_ownership_keeps_transaction_visible_shapes() {
         let config = config();
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage.create_table(definition("source", 1)).unwrap();
         storage
             .write_table_def(
@@ -5263,7 +5214,7 @@ mod tests {
         let mut config = config();
         config.definition_image_slots = 3;
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage.create_table(definition("first", 1)).unwrap();
         storage.create_table(definition("second", 1)).unwrap();
         let capacity = config.definition_image_slots;
@@ -5320,7 +5271,7 @@ mod tests {
     fn query_definition_ownership_rejects_aliases_and_using_without_leaks() {
         let config = config();
         let mut budget = Budget::new(Storage::extra_budget_bytes(&config) + config.memtable_bytes);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage.create_table(definition("source", 1)).unwrap();
         let mut arena_budget = Budget::new(1 << 22);
         let arena = Arena::new(&mut arena_budget, "query errors", 1 << 22).unwrap();

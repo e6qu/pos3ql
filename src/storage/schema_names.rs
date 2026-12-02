@@ -284,7 +284,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn clear_schemas_for_restore(&mut self) {
+    pub(crate) fn clear_schemas_for_restore(&self) {
         self.schemas
             .lock()
             .expect("schema catalog lock poisoned")
@@ -636,7 +636,7 @@ mod tests {
     fn schema_name_restoration_requires_each_objects_own_database_namespace() {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let public = storage.find_schema("public").unwrap();
         let mut definition = super::super::TableDefBuilder::empty();
         definition.schema = SqlName::parse("public").unwrap();
@@ -703,7 +703,7 @@ mod tests {
     fn schema_name_identifier_exhaustion_preserves_existing_names_and_allows_renames() {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let name = SqlName::parse("existing_schema").unwrap();
         let new = SqlName::parse("renamed_schema").unwrap();
         let rejected = SqlName::parse("exhausted_schema").unwrap();

@@ -192,7 +192,7 @@ impl Storage {
     }
 
     fn stage_partition_trigger_image(
-        &mut self,
+        &self,
         trigger: usize,
         table: usize,
         image: Option<PartitionTriggerImage>,
@@ -231,7 +231,7 @@ impl Storage {
     }
 
     pub(crate) fn stage_partition_trigger_enabled(
-        &mut self,
+        &self,
         trigger: usize,
         table: usize,
         enabled: TriggerEnabled,
@@ -254,7 +254,7 @@ impl Storage {
 
     /// DDL owns the topology change and records every changed image for rollback.
     pub(crate) fn reconcile_partition_triggers(
-        &mut self,
+        &self,
         txn: &mut crate::sql::txn::TxnState,
         undo_mark: usize,
     ) -> Result<(), SqlError> {
@@ -353,7 +353,7 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn commit_partition_trigger_state(&mut self, slot: usize, txid: u32) {
+    pub(crate) fn commit_partition_trigger_state(&self, slot: usize, txid: u32) {
         let mut catalog = self
             .trigger_catalog
             .lock()
@@ -368,7 +368,7 @@ impl Storage {
     }
 
     pub(crate) fn rollback_partition_trigger_state(
-        &mut self,
+        &self,
         slot: usize,
         prior: PartitionTriggerState,
     ) {
@@ -379,7 +379,7 @@ impl Storage {
     }
 
     pub(crate) fn install_partition_trigger_image(
-        &mut self,
+        &self,
         expected: Option<PartitionTriggerImage>,
         image: Option<PartitionTriggerImage>,
         reference_transaction: u32,
@@ -445,7 +445,7 @@ impl Storage {
     }
 
     pub(super) fn copy_partition_trigger_images(
-        &mut self,
+        &self,
         source: DatabaseOid,
         txid: u32,
     ) -> Result<(), SqlError> {

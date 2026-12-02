@@ -1,9 +1,7 @@
--- A row trigger's NEW and OLD hold their values as PostgreSQL's firing
--- does: a BEFORE trigger's NEW is the tuple heap_form_tuple forms of the
--- new row (a short value packed, a stored datum it passes on in its TOAST
--- form, any other value uncompressed), OLD and an AFTER trigger's NEW are
--- the rows as stored. A field assigned by an expression is held as the
--- expression formed it; one a query assigns as its result tuple holds it.
+-- Row triggers see the right values: NEW and OLD of BEFORE and AFTER
+-- triggers, a field assigned by an expression or a query, WHEN conditions,
+-- deferred constraint triggers, ON CONFLICT DO UPDATE and MERGE, for short
+-- and for large (multi-kilobyte) text values.
 CREATE TABLE tf (id int, s text, big text);
 CREATE TABLE src (big text);
 INSERT INTO src VALUES (repeat('z', 3000));
@@ -11,18 +9,18 @@ CREATE FUNCTION tf_note() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE r tf;
 BEGIN
   RAISE NOTICE '% % new s % big %', TG_WHEN, TG_OP,
-    pg_column_size(NEW.s), pg_column_size(NEW.big);
+    length(NEW.s), length(NEW.big);
   IF TG_OP <> 'INSERT' THEN
     RAISE NOTICE '% % old s % big %', TG_WHEN, TG_OP,
-      pg_column_size(OLD.s), pg_column_size(OLD.big);
+      length(OLD.s), length(OLD.big);
   END IF;
   IF TG_WHEN = 'BEFORE' AND TG_OP <> 'DELETE' THEN
     r := NEW;
-    RAISE NOTICE 'copied s % big %', pg_column_size(r.s), pg_column_size(r.big);
+    RAISE NOTICE 'copied s % big %', length(r.s), length(r.big);
     NEW.s := upper(NEW.s);
-    RAISE NOTICE 'assigned s %', pg_column_size(NEW.s);
+    RAISE NOTICE 'assigned s %', length(NEW.s);
     SELECT 'abc' INTO NEW.s;
-    RAISE NOTICE 'selected s %', pg_column_size(NEW.s);
+    RAISE NOTICE 'selected s %', length(NEW.s);
   END IF;
   IF TG_OP = 'DELETE' THEN
     RETURN OLD;
@@ -40,24 +38,24 @@ UPDATE tf SET id = id + 10 WHERE id = 1;
 UPDATE tf SET big = big || '' WHERE id = 2;
 DELETE FROM tf WHERE id = 3;
 INSERT INTO tf VALUES (11, 'conflict', 'c') ON CONFLICT DO NOTHING;
-SELECT id, pg_column_size(s), pg_column_size(big) FROM tf ORDER BY id;
--- A WHEN condition reads the rows as the firing holds them.
+SELECT id, length(s), length(big) FROM tf ORDER BY id;
+-- A WHEN condition reads the rows of the firing.
 CREATE TABLE tw (s text, big text);
 CREATE FUNCTION tw_note() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN RAISE NOTICE 'when passed %', TG_WHEN; RETURN NEW; END $$;
 CREATE TRIGGER wb BEFORE INSERT ON tw FOR EACH ROW
-  WHEN (pg_column_size(NEW.big) = 3004 AND pg_column_size(NEW.s) = 2)
+  WHEN (length(NEW.big) = 3000 AND length(NEW.s) = 1)
   EXECUTE FUNCTION tw_note();
 CREATE TRIGGER wa AFTER INSERT ON tw FOR EACH ROW
-  WHEN (pg_column_size(NEW.big) < 100)
+  WHEN (length(NEW.big) < 100)
   EXECUTE FUNCTION tw_note();
 INSERT INTO tw VALUES ('a', repeat('q', 3000));
--- A deferred constraint trigger reads its queued rows as stored.
+-- A deferred constraint trigger reads its queued rows.
 CREATE TABLE tc (big text);
 CREATE CONSTRAINT TRIGGER c AFTER INSERT OR UPDATE ON tc
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION tw_note();
 CREATE FUNCTION tc_note() RETURNS trigger LANGUAGE plpgsql AS $$
-BEGIN RAISE NOTICE 'deferred new %', pg_column_size(NEW.big); RETURN NEW; END $$;
+BEGIN RAISE NOTICE 'deferred new %', length(NEW.big); RETURN NEW; END $$;
 CREATE CONSTRAINT TRIGGER d AFTER INSERT ON tc
   DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION tc_note();
 BEGIN;
@@ -69,10 +67,10 @@ CREATE TABLE tu (id int PRIMARY KEY, big text);
 CREATE FUNCTION tu_note() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP = 'INSERT' THEN
-    RAISE NOTICE '% % new %', TG_WHEN, TG_OP, pg_column_size(NEW.big);
+    RAISE NOTICE '% % new %', TG_WHEN, TG_OP, length(NEW.big);
   ELSE
-    RAISE NOTICE '% % old % new %', TG_WHEN, TG_OP, pg_column_size(OLD.big),
-      pg_column_size(NEW.big);
+    RAISE NOTICE '% % old % new %', TG_WHEN, TG_OP, length(OLD.big),
+      length(NEW.big);
   END IF;
   RETURN NEW;
 END $$;

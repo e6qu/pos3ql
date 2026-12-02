@@ -22,8 +22,14 @@ std::thread_local! {
     static POOL: RefCell<Option<Arc<LeasePool>>> = const { RefCell::new(None) };
 }
 
+/// This thread's pool, for installing on the engine's other SQL threads.
+pub(crate) fn current_pool() -> Option<Arc<LeasePool>> {
+    POOL.with(|slot| slot.borrow().clone())
+}
+
 /// Makes `pool` hold this thread's long error text. Startup only: the SQL
-/// engine installs its pool on the thread that runs it.
+/// engine installs its pool on the thread that builds it and on each SQL
+/// worker; the pool is shared, so a lease outlives the thread that took it.
 pub(crate) fn install(pool: Arc<LeasePool>) {
     POOL.with(|slot| *slot.borrow_mut() = Some(pool));
 }

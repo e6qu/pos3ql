@@ -25,16 +25,12 @@ impl LoopRows {
             .checked_add(2)
             .and_then(|count| count.checked_mul(8))
             .ok_or_else(too_large)?;
-        // Each value carries the form its source gave it; the empty row is
-        // NULL.
-        let formed = |index: usize| match index {
-            0 => (rows.empty, crate::storage::StoredForm::Inline),
-            row => (
-                rows.values[row - 1],
-                rows.forms.get(row - 1, &rows.values[row - 1]),
-            ),
+        // The empty row is NULL.
+        let value = |index: usize| match index {
+            0 => rows.empty,
+            row => rows.values[row - 1],
         };
-        let encoded_len = |index: usize| projected_row_len_by(1, |_| Ok(formed(index)));
+        let encoded_len = |index: usize| projected_row_len_by(1, |_| Ok(value(index)));
         let mut length = offsets.checked_add(encoded_len(0)?).ok_or_else(too_large)?;
         for index in 1..=rows.values.len() {
             super::super::query::check_timeout()?;
@@ -56,7 +52,7 @@ impl LoopRows {
             let length = encoded_len(index)?;
             encode_projected_by_into(
                 1,
-                |_| Ok(formed(index)),
+                |_| Ok(value(index)),
                 &mut bytes[position..position + length],
             )?;
             position += length;
@@ -90,12 +86,6 @@ impl LoopRows {
     pub(super) fn value<'a>(&self, index: usize, arena: &'a Arena) -> Result<Datum<'a>, SqlError> {
         assert!(index < self.count, "materialized loop row index");
         self.decode(index + 1, arena)
-    }
-
-    /// The TOAST form row `index`'s value carries.
-    pub(super) fn form(&self, index: usize) -> crate::storage::StoredForm {
-        assert!(index < self.count, "materialized loop row index");
-        projected_stored_form(self.encoded(index + 1), 0)
     }
 
     fn encoded(&self, index: usize) -> &[u8] {

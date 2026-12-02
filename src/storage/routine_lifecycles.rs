@@ -633,7 +633,7 @@ impl Storage {
 
 impl Storage {
     pub(crate) fn create_routine(
-        &mut self,
+        &self,
         spec: RoutineSpec,
         txid: u32,
     ) -> Result<RoutineChange, SqlError> {
@@ -954,7 +954,7 @@ mod tests {
         SqlName::parse(value).unwrap()
     }
 
-    fn create(storage: &mut Storage, value: &str, transaction: u32) -> RoutineChange {
+    fn create(storage: &Storage, value: &str, transaction: u32) -> RoutineChange {
         storage
             .create_routine(
                 RoutineSpec {
@@ -1006,8 +1006,8 @@ mod tests {
 
     #[test]
     fn routine_lifecycle_name_body_and_dependencies_follow_one_revision() {
-        let mut storage = fixture();
-        let created = create(&mut storage, "original_routine", 7);
+        let storage = fixture();
+        let created = create(&storage, "original_routine", 7);
         storage.finish_routine_change(created, CatalogDdlDecision::Commit);
         let birth = storage.routine(created.slot()).created_at;
         crate::mem::guard::forbid_alloc(|| {
@@ -1098,12 +1098,12 @@ mod tests {
 
     #[test]
     fn routine_lifecycle_stale_drop_and_creation_cannot_retire_replacement() {
-        let mut storage = fixture();
+        let storage = fixture();
         crate::mem::guard::forbid_alloc(|| {
-            let original = create(&mut storage, "original_routine", 7);
+            let original = create(&storage, "original_routine", 7);
             let stale = storage.prepare_routine_edit(original.slot(), 7).unwrap();
             storage.finish_routine_change(original, CatalogDdlDecision::Rollback);
-            let replacement = create(&mut storage, "replacement_routine", 9);
+            let replacement = create(&storage, "replacement_routine", 9);
             assert_eq!(original.slot(), replacement.slot());
             for decision in [CatalogDdlDecision::Commit, CatalogDdlDecision::Rollback] {
                 storage.finish_routine_change(original, decision);

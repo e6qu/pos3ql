@@ -138,7 +138,7 @@ pub(crate) fn dispatch<'a>(
 pub(crate) fn execute<'a>(
     function_oid: i32,
     arguments: &[Datum<'a>],
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     arena: &'a Arena,
 ) -> Result<Datum<'a>, SqlError> {
@@ -275,7 +275,7 @@ pub(crate) const fn is_mutating(function_oid: i32) -> bool {
 }
 
 fn create<'a>(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     requested: Option<LargeObjectOid>,
     _arena: &'a Arena,
@@ -362,7 +362,7 @@ fn read_descriptor<'a>(
 }
 
 fn write_descriptor<'a>(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     fd: i32,
     data: &'a [u8],
@@ -455,7 +455,7 @@ fn tell(txn: &TxnState, fd: i32, wide: bool) -> Result<Datum<'static>, SqlError>
 }
 
 fn truncate_descriptor(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     fd: i32,
     length: i64,
@@ -481,7 +481,7 @@ fn truncate_descriptor(
 }
 
 fn unlink(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     oid: LargeObjectOid,
 ) -> Result<Datum<'static>, SqlError> {
@@ -544,7 +544,7 @@ fn get<'a>(
 }
 
 fn write_at(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     oid: LargeObjectOid,
     offset: i64,
@@ -582,7 +582,7 @@ fn write_at(
 }
 
 fn truncate(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     oid: LargeObjectOid,
     length: i64,
@@ -608,7 +608,7 @@ fn truncate(
 }
 
 fn delete_pages(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     oid: LargeObjectOid,
     keep_before: Option<(u32, usize)>,
@@ -698,7 +698,7 @@ fn find_page(
 }
 
 fn write_page(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     oid: LargeObjectOid,
     page: u32,
@@ -840,7 +840,7 @@ fn require(
 fn import<'a>(
     function_oid: i32,
     arguments: &[Datum<'a>],
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     arena: &'a Arena,
 ) -> Result<Datum<'a>, SqlError> {

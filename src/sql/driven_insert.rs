@@ -297,8 +297,12 @@ impl Engine {
                 // A wait or failure inside the row: the row runs again with
                 // the same source values when the write resumes.
                 if let Some(values) = values
-                    && let Err(kept) =
-                        progress.keep_source_row(index, values, arena, &self.storage.row_work)
+                    && let Err(kept) = progress.keep_source_row(
+                        index,
+                        values,
+                        arena,
+                        &self.shared.storage.row_work,
+                    )
                 {
                     return Ok(Err(kept));
                 }
@@ -331,7 +335,7 @@ impl Engine {
         cursors: &mut cursor::CursorPool,
         guc: &GucState,
         responder: &mut Responder,
-    ) -> Result<Result<Option<exec::SourceRow<'a>>, SqlError>, WireFull> {
+    ) -> Result<Result<Option<&'a [Datum<'a>]>, SqlError>, WireFull> {
         let mut calls = progress.take_source_calls();
         let read = self.read_driven_row(
             driven, writes, &mut calls, arena, params, txn, sqlprep, cursors, guc, responder,
@@ -360,12 +364,12 @@ impl Engine {
         cursors: &mut cursor::CursorPool,
         guc: &GucState,
         responder: &mut Responder,
-    ) -> Result<Result<Option<exec::SourceRow<'a>>, SqlError>, WireFull> {
-        let prior = self.storage.read_snapshot();
+    ) -> Result<Result<Option<&'a [Datum<'a>]>, SqlError>, WireFull> {
+        let prior = self.shared.storage.read_snapshot();
         let read = self.read_driven_row_at(
             driven, writes, calls, arena, params, txn, sqlprep, cursors, guc, responder,
         );
-        self.storage.set_read_snapshot(prior);
+        self.shared.storage.set_read_snapshot(prior);
         read
     }
 
@@ -382,18 +386,18 @@ impl Engine {
         cursors: &mut cursor::CursorPool,
         guc: &GucState,
         responder: &mut Responder,
-    ) -> Result<Result<Option<exec::SourceRow<'a>>, SqlError>, WireFull> {
+    ) -> Result<Result<Option<&'a [Datum<'a>]>, SqlError>, WireFull> {
         let snapshot = driven.snapshot;
         let txid = txn.txid;
         loop {
-            self.storage.set_read_snapshot(snapshot);
+            self.shared.storage.set_read_snapshot(snapshot);
             let next = {
                 let (work, buffers) = self.work.cursor_parts();
                 query::with_routine_invocation_scope(
                     Some(query::RoutineInvocationContext::new(writes, arena)),
                     || {
                         driven.reader.prepare_statement_row(
-                            &self.storage,
+                            &self.shared.storage,
                             txid,
                             datetime::now_micros(),
                             driven.block,
@@ -452,9 +456,8 @@ impl Engine {
                         return Ok(None);
                     }
                     let mut values = ArenaList::new(arena);
-                    let mut forms = ArenaList::new(arena);
                     for index in 0..reader.statement_items_len() {
-                        let (item, item_forms) = reader.evaluate_statement_item(
+                        let item = reader.evaluate_statement_item(
                             index,
                             storage,
                             txid,
@@ -464,15 +467,11 @@ impl Engine {
                             Some(invocations),
                             arena,
                         )?;
-                        for (value, form) in item.iter().zip(item_forms) {
+                        for value in item {
                             values.push(*value).map_err(|_| query::arena_full_pub())?;
-                            forms.push(*form).map_err(|_| query::arena_full_pub())?;
                         }
                     }
-                    Ok(Some(exec::SourceRow {
-                        values: values.as_slice(),
-                        forms: forms.as_slice(),
-                    }))
+                    Ok(Some(values.as_slice()))
                 },
             )?;
             let values = match row {
@@ -501,7 +500,7 @@ impl Engine {
         &mut self,
         insert: &'a ast::Insert<'a>,
         index: usize,
-        values: Option<exec::SourceRow<'a>>,
+        values: Option<&'a [Datum<'a>]>,
         progress: &mut exec::RowProgress,
         writes: &query::RoutineInvocationState,
         returned: &mut ReturnedRows<'_>,
@@ -520,7 +519,7 @@ impl Engine {
             Err(error) => return Ok(Err(error)),
         };
         let calls = writes.write_query_child(arena);
-        let snapshot = self.storage.read_snapshot();
+        let snapshot = self.shared.storage.read_snapshot();
         let attempt_mark = arena.mark();
         loop {
             // SAFETY: what an earlier attempt kept (its calls' results) lives
@@ -530,7 +529,10 @@ impl Engine {
                 return Ok(Err(error));
             }
             calls.begin_attempt();
-            let (wal, lock) = (self.wal.stage_mark(txn.txid), self.storage.lock_mark());
+            let (wal, lock) = (
+                self.shared.wal.stage_mark(txn.txid),
+                self.shared.storage.lock_mark(),
+            );
             let mark = txn.statement_mark(wal, lock);
             let effects = txn.transaction_effect_mark();
             progress.begin_row_attempt(wal, lock);
@@ -554,7 +556,7 @@ impl Engine {
                     )
                 },
             )?;
-            self.storage.set_read_snapshot(snapshot);
+            self.shared.storage.set_read_snapshot(snapshot);
             let error = match outcome {
                 Ok(()) => {
                     for row in rows {
@@ -619,7 +621,7 @@ impl Engine {
         &mut self,
         insert: &'a ast::Insert<'a>,
         index: usize,
-        values: Option<exec::SourceRow<'a>>,
+        values: Option<&'a [Datum<'a>]>,
         capture: bool,
         sub_statement: bool,
         arena: &'a Arena,
@@ -637,7 +639,7 @@ impl Engine {
                 rows.push(encoded).map_err(|_| query::arena_full_pub())
             };
         if sub_statement {
-            self.storage.set_read_snapshot(txn.command_id());
+            self.shared.storage.set_read_snapshot(txn.command_id());
         }
         // A sub-statement's foreign key checks wait for the statement's end,
         // where its main statement fires them.
@@ -647,7 +649,7 @@ impl Engine {
         });
         let (work, row_buffers) = self.work.cursor_parts();
         let outcome = exec::insert(
-            &mut self.storage,
+            &self.shared.storage,
             txn,
             insert,
             exec::DmlAuthorization::Invoker,

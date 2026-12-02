@@ -46,7 +46,6 @@ fn path(kind: ScanKind) -> ScanPath<'static> {
         deduplicated: false,
         stop_after: None,
         single_row: false,
-        searches_unmodeled: false,
         sort_cost: None,
         limit_cost: None,
         grouped: None,
@@ -126,7 +125,8 @@ fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, u
     // The node borrows the storage for the statement while the checkpointer
     // serves its reads between calls, as a session's engine does.
     let storage = &engine.storage;
-    let checkpointer = engine.ckpt.as_mut().unwrap();
+    let mut checkpointer_publisher = engine.test_publisher();
+    let checkpointer = checkpointer_publisher.ckpt.as_mut().unwrap();
     let params = [Datum::Int4(bounds[0])];
     let mut node = {
         let _snapshot = storage.nested_statement_snapshot(storage.lsn());
@@ -148,6 +148,7 @@ fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, u
     let mut progress = 0;
     let mut restarted = false;
     checkpointer
+        .block_reads()
         .begin_statement_reads(owner, false, progress)
         .unwrap();
     for &bound in bounds {
@@ -163,10 +164,11 @@ fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, u
             advance_block_reads(checkpointer);
             if restarted {
                 checkpointer
+                    .block_reads()
                     .begin_statement_reads(owner, true, progress)
                     .unwrap();
             }
-            checkpointer.set_read_owner(Some(owner));
+            checkpointer.block_reads().set_read_owner(Some(owner));
             let result = {
                 let _snapshot = storage.nested_statement_snapshot(storage.lsn());
                 crate::mem::guard::forbid_alloc(|| {
@@ -180,14 +182,14 @@ fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, u
                     )
                 })
             };
-            checkpointer.set_read_owner(prior_owner);
+            checkpointer.block_reads().set_read_owner(prior_owner);
             restarted = result.is_err();
             match result {
                 Ok(true) => {
                     waited_at = None;
                     opened = true;
                     progress += 1;
-                    checkpointer.statement_progressed(owner);
+                    checkpointer.block_reads().statement_progressed(owner);
                     match node.values()[0] {
                         Datum::Int4(id) => ids.push(id),
                         other => panic!("id column: {other:?}"),
@@ -222,8 +224,8 @@ fn run(engine: &mut Engine, kind: ScanKind, bounds: &[i32]) -> (Vec<Vec<i32>>, u
         executions.push(ids);
     }
     drop(node);
-    checkpointer.forget_statement_reads(owner);
-    checkpointer.cancel_read_owner(owner);
+    checkpointer.block_reads().forget_statement_reads(owner);
+    checkpointer.block_reads().cancel_read_owner(owner);
     (executions, waits)
 }
 
@@ -304,7 +306,7 @@ fn path_scan_resumes_waits_across_rescans() {
             kind != ScanKind::Seq || waits > 0,
             "the scan must wait after returning a prefix"
         );
-        assert!(!engine.block_reads_pending());
+        assert!(!engine.test_maintenance().block_reads_pending());
         replace_uncached_blocks(&mut engine, &config);
         drop(engine);
         std::fs::remove_dir_all(&config.data_dir).unwrap();

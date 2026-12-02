@@ -12,6 +12,23 @@ use crate::sql::ast::{LockStrength, LockWait};
 use crate::sql::eval::{SqlError, sqlstate};
 use crate::sql_err;
 
+use core::cell::Cell;
+
+thread_local! {
+    /// The row-lock generation when the calling thread's SQL step began.
+    static STEP_GENERATION: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Records the row-lock generation a SQL step begins with, until
+/// [`end_step`]; see [`LockManager::wait_generation`].
+pub(crate) fn begin_step(generation: u64) {
+    STEP_GENERATION.with(|start| start.set(Some(generation)));
+}
+
+pub(crate) fn end_step() {
+    STEP_GENERATION.with(|start| start.set(None));
+}
+
 pub(crate) type WaitOwner = u64;
 
 const PREPARED_OWNER_BIT: WaitOwner = 1 << 63;
@@ -92,13 +109,29 @@ impl LockManager {
     }
 
     /// Zero forces a retry if release raced with handing the wait to the reactor.
-    /// Live generations are always nonzero.
+    /// Live generations are always nonzero. A step that saw its blocker and
+    /// registered the wait in separate lock holds may have missed a release
+    /// between them, as a step beside it can release at any moment; it
+    /// reports the generation its step began with (moved past its own
+    /// releases), so another's release during the step retries it.
     pub(crate) fn wait_generation(&self, waiter: WaitOwner) -> u64 {
         if self.waits.iter().any(|edge| edge.waiter == waiter) {
-            self.generation
+            STEP_GENERATION.with(Cell::get).unwrap_or(self.generation)
         } else {
             0
         }
+    }
+
+    /// Announces a release to waiters. The calling step's own release does
+    /// not count as one it missed, unless another came first.
+    fn advance_generation(&mut self) {
+        let before = self.generation;
+        self.generation = self.generation.wrapping_add(1).max(1);
+        STEP_GENERATION.with(|start| {
+            if start.get() == Some(before) {
+                start.set(Some(self.generation));
+            }
+        });
     }
 
     pub(crate) fn visit_owner(
@@ -223,7 +256,7 @@ impl LockManager {
             }
         }
         if changed {
-            self.generation = self.generation.wrapping_add(1).max(1);
+            self.advance_generation();
         }
     }
 
@@ -257,7 +290,7 @@ impl LockManager {
                     index += 1;
                 }
             }
-            self.generation = self.generation.wrapping_add(1).max(1);
+            self.advance_generation();
         }
     }
 
@@ -273,7 +306,7 @@ impl LockManager {
             }
         }
         if changed {
-            self.generation = self.generation.wrapping_add(1).max(1);
+            self.advance_generation();
         }
     }
 
@@ -283,7 +316,7 @@ impl LockManager {
         let before = self.generation;
         self.resource_released(owner);
         if self.generation == before {
-            self.generation = self.generation.wrapping_add(1).max(1);
+            self.advance_generation();
         }
     }
 

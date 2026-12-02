@@ -204,10 +204,6 @@ pub(crate) struct NodeCounters {
     pub(crate) memoize: Option<MemoizeStats>,
     /// The pages the node itself read and changed, without its inputs'.
     pub(crate) buffers: BufferUsage,
-    /// A page model counted the node's pages.
-    pub(crate) paged: bool,
-    /// The node wrote rows the page model does not cover.
-    pub(crate) unmodeled: bool,
     /// The rows an `INSERT ... ON CONFLICT` found conflicting.
     pub(crate) conflicts: u64,
 }
@@ -653,8 +649,12 @@ pub(crate) struct SortTuples {
 }
 
 impl SortTuples {
-    /// `None` past the columns a sized tuple names.
-    pub(crate) fn new(columns: Option<&[usize]>, tids: usize, bounded: bool) -> Option<Self> {
+    /// Fails past the columns a sorted tuple can name: a result's columns.
+    pub(crate) fn new(
+        columns: Option<&[usize]>,
+        tids: usize,
+        bounded: bool,
+    ) -> Result<Self, crate::sql::SqlError> {
         let mut tuples = Self {
             columns: [0; MAX_SORT_COLUMNS],
             count: 0,
@@ -663,11 +663,19 @@ impl SortTuples {
             bounded,
             computed: false,
         };
+        let too_wide = || {
+            crate::sql_err!(
+                crate::sql::eval::sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "a sorted row holds more than {} columns",
+                MAX_SORT_COLUMNS
+            )
+        };
         for &column in columns.unwrap_or(&[]) {
-            *tuples.columns.get_mut(tuples.count)? = u16::try_from(column).ok()?;
+            *tuples.columns.get_mut(tuples.count).ok_or_else(too_wide)? =
+                u16::try_from(column).map_err(|_| too_wide())?;
             tuples.count += 1;
         }
-        Some(tuples)
+        Ok(tuples)
     }
 
     /// Marks the value of a one-column sort as computed by an expression.
@@ -681,11 +689,7 @@ impl SortTuples {
         self
     }
 
-    fn length(
-        &self,
-        sizing: Option<&super::postgres_memory::Sizing<'_>>,
-        row: &[u8],
-    ) -> Option<usize> {
+    fn length(&self, sizing: Option<&super::postgres_memory::Sizing<'_>>, row: &[u8]) -> usize {
         super::postgres_memory::projected_tuple_len_with_tids(
             sizing,
             row,
@@ -726,8 +730,8 @@ impl SortTuples {
         row: &[u8],
         length: usize,
         copies: super::postgres_memory::SortTuples,
-    ) -> Option<usize> {
-        Some(match copies {
+    ) -> usize {
+        match copies {
             // A datum sort of the row identity alone: a `tid` is six bytes.
             super::postgres_memory::SortTuples::Datum if !self.all && self.count == 0 => 4 + 6,
             super::postgres_memory::SortTuples::Datum => {
@@ -736,10 +740,10 @@ impl SortTuples {
                     row,
                     (!self.all).then(|| usize::from(self.columns[0])),
                     self.computed,
-                )?
+                )
             }
             _ => length - 10 + 4,
-        })
+        }
     }
 
     /// A sort's accounting of rows read in arrival order, with the row
@@ -773,12 +777,10 @@ impl SortTuples {
         row: &[u8],
     ) -> Result<(Option<usize>, usize), crate::sql::SqlError> {
         let copies = self.copies(copies_of_first);
-        let (length, written) = source
-            .with(|sizing| {
-                let length = self.length(Some(sizing), row)?;
-                Some((length, self.tape_bytes(Some(sizing), row, length, copies)?))
-            })
-            .ok_or_else(unsized_value)?;
+        let (length, written) = source.with(|sizing| {
+            let length = self.length(Some(sizing), row);
+            (length, self.tape_bytes(Some(sizing), row, length, copies))
+        });
         Ok((model.push(length, written), Self::charge(copies, length)))
     }
 
@@ -819,9 +821,7 @@ impl SortTuples {
         first: &[u8],
         row: &[u8],
     ) -> usize {
-        let length = source
-            .with(|sizing| self.length(Some(sizing), row))
-            .unwrap_or(0);
+        let length = source.with(|sizing| self.length(Some(sizing), row));
         Self::charge(self.copies(Some(first)), length)
     }
 
@@ -872,8 +872,7 @@ impl SortTuples {
     /// the figures `EXPLAIN ANALYZE` prints are the machine's own.
     ///
     /// `rows` are reordered in place and the count of those a bounded sort
-    /// returns comes back with the space. A value with no PostgreSQL size
-    /// here, which cannot be charged, fails with `0A000`.
+    /// returns comes back with the space.
     pub(crate) fn sort_rows<'a>(
         &self,
         source: super::postgres_memory::SizeSource<'_>,
@@ -967,15 +966,6 @@ impl SortTuples {
     }
 }
 
-/// The error of a sort over a value PostgreSQL's size of which is not
-/// modelled: charging the sort's tuples against `work_mem` needs it.
-pub(crate) fn unsized_value() -> crate::sql::SqlError {
-    crate::sql_err!(
-        crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-        "sorting a value with no PostgreSQL size here is not supported"
-    )
-}
-
 impl SortSpace {
     /// PostgreSQL's sort of `rows` (in arrival order), whose tuples hold the
     /// values at `columns`.
@@ -1000,9 +990,7 @@ impl SortSpace {
         computed: bool,
         kept: Option<&mut bool>,
     ) -> Result<Self, crate::sql::SqlError> {
-        let tuples = SortTuples::new(columns, tids, bounded)
-            .ok_or_else(unsized_value)?
-            .computed(computed);
+        let tuples = SortTuples::new(columns, tids, bounded)?.computed(computed);
         Ok(Self::from_postgres(
             tuples.space(source, rows.len(), &|row| rows[row], None, kept)?,
             false,
@@ -1028,9 +1016,7 @@ impl SortSpace {
         kept: Option<&mut bool>,
     ) -> Result<Self, crate::sql::SqlError> {
         let heap = rows.len() > bound * 2 && bound > 0;
-        let tuples = SortTuples::new(columns, tids, true)
-            .ok_or_else(unsized_value)?
-            .computed(computed);
+        let tuples = SortTuples::new(columns, tids, true)?.computed(computed);
         let positions = arena
             .alloc_slice_with(bound, |_| 0usize)
             .map_err(|_| super::arena_full_pub())?;
@@ -1375,8 +1361,6 @@ impl Slot {
                     temp_read: 0,
                     temp_written: 0,
                 },
-                paged: false,
-                unmodeled: false,
                 conflicts: 0,
             },
             open: 0,
@@ -1625,7 +1609,6 @@ struct RecursiveStores {
     steps: usize,
     /// The current step added a row.
     filling: bool,
-    unsized_rows: bool,
 }
 
 impl RecursiveStores {
@@ -1636,20 +1619,15 @@ impl RecursiveStores {
             scanned: empty,
             steps: 0,
             filling: false,
-            unsized_rows: false,
         }
     }
 }
 
 /// What a tuplestore held at most, as `tuplestore_get_stats` reports it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum StoredSpace {
-    Sized {
-        disk: bool,
-        bytes: usize,
-    },
-    /// The rows held a value whose PostgreSQL size pos3ql does not model.
-    Unsized,
+pub(crate) struct StoredSpace {
+    pub(crate) disk: bool,
+    pub(crate) bytes: usize,
 }
 
 /// Records what the tuplestore of the `WITH` query run in `block` held, on
@@ -2175,20 +2153,13 @@ impl Node {
     pub(crate) fn recursive_row(self, row: &[u8]) {
         self.with(|slot, _| {
             let stores = slot.recursive.get_or_insert_with(RecursiveStores::new);
-            if stores.unsized_rows {
-                return;
-            }
             if !stores.filling {
                 stores.filling = true;
                 if stores.steps >= 2 {
                     stores.tables[stores.steps % 2].clear();
                 }
             }
-            let Some(length) = super::postgres_memory::projected_tuple_len(None, row, None) else {
-                stores.unsized_rows = true;
-                slot.counters.cte_stored = Some(StoredSpace::Unsized);
-                return;
-            };
+            let length = super::postgres_memory::projected_tuple_len(None, row, None);
             stores.tables[stores.steps % 2].put(length);
             stores.scanned.put(length);
         });
@@ -2198,9 +2169,6 @@ impl Node {
     pub(crate) fn recursive_step_end(self) {
         self.with(|slot, _| {
             let stores = slot.recursive.get_or_insert_with(RecursiveStores::new);
-            if stores.unsized_rows {
-                return;
-            }
             if !stores.filling && stores.steps >= 2 {
                 stores.tables[stores.steps % 2].clear();
             }
@@ -2210,7 +2178,7 @@ impl Node {
             let (_, intermediate) = stores.tables[1].finish();
             slot.counters.stored = Some(working + intermediate);
             let (disk, bytes) = stores.scanned.finish();
-            slot.counters.cte_stored = Some(StoredSpace::Sized { disk, bytes });
+            slot.counters.cte_stored = Some(StoredSpace { disk, bytes });
         });
     }
 
@@ -2283,7 +2251,6 @@ impl Node {
                 slot.page_loop.misses = crate::store::thread_misses();
             }
             slot.pages = Some(model);
-            slot.counters.paged = true;
         });
     }
 
@@ -2292,18 +2259,12 @@ impl Node {
     pub(crate) fn add_buffers(self, usage: BufferUsage) {
         self.with(|slot, _| {
             slot.counters.buffers = slot.counters.buffers.plus(usage);
-            slot.counters.paged = true;
         });
     }
 
     /// Counts a row an `INSERT ... ON CONFLICT` found conflicting.
     pub(crate) fn conflicted(self) {
         self.with(|slot, _| slot.counters.conflicts = slot.counters.conflicts.saturating_add(1));
-    }
-
-    /// Marks the node as having written rows the page model does not cover.
-    pub(crate) fn unmodeled(self) {
-        self.with(|slot, _| slot.counters.unmodeled = true);
     }
 
     /// Counts a read of heap page `page`, unless it is the page the scan

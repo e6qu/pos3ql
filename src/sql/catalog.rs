@@ -23965,16 +23965,6 @@ fn index_operator_classes<'a>(
 struct TableColumnTypes<'a>(&'a TableDef);
 
 impl<'a> ColumnLookup<'a> for TableColumnTypes<'_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
-
     fn lookup(&self, _qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
         Err(sql_err!(
             sqlstate::UNDEFINED_COLUMN,
@@ -30732,6 +30722,7 @@ fn pg_settings<'a>(arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
             "max_connections" => "100",
             "max_locks_per_transaction" => "64",
             "max_prepared_transactions" => "0",
+            "max_sql_workers" | "sql_workers" => "1",
             "password_encryption" => "scram-sha-256",
             "search_path" => "\"$user\", public",
             "server_version" => crate::pg::REPORTED_SERVER_VERSION,
@@ -30786,6 +30777,8 @@ fn pg_settings<'a>(arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
                 | "max_connections"
                 | "max_locks_per_transaction"
                 | "max_prepared_transactions"
+                | "max_sql_workers"
+                | "sql_workers"
         ) || crate::sql::guc::int_setting_metadata(name).is_some()
         {
             "integer"
@@ -30808,8 +30801,11 @@ fn pg_settings<'a>(arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
                 | "max_connections"
                 | "max_locks_per_transaction"
                 | "max_prepared_transactions"
+                | "max_sql_workers"
         ) {
             "postmaster"
+        } else if name == "sql_workers" {
+            "sighup"
         } else if matches!(
             name,
             "event_triggers"
@@ -30893,6 +30889,10 @@ fn pg_settings<'a>(arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
                     text(bounds[1].as_str(), arena)?,
                 )
             }
+            None if matches!(name, "max_sql_workers" | "sql_workers") => {
+                const _: () = assert!(crate::config::MAX_SQL_WORKERS == 64);
+                (text("1", arena)?, text("64", arena)?)
+            }
             None => match planner.as_ref().and_then(|planner| planner.bounds) {
                 Some((min, max)) => (text(min.as_str(), arena)?, text(max.as_str(), arena)?),
                 None => (Datum::Null, Datum::Null),
@@ -30939,6 +30939,7 @@ fn pg_settings<'a>(arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
                         | "plpgsql.extra_warnings"
                         | "plpgsql.extra_errors" => "Customized Options",
                         "work_mem" => "Resource Usage / Memory",
+                        "max_sql_workers" | "sql_workers" => "Resource Usage / Worker Processes",
                         "jit_provider" => "Client Connection Defaults / Shared Library Preloading",
                         _ if developer.is_some() => "Developer Options",
                         "session_replication_role" => {
@@ -30964,6 +30965,8 @@ fn pg_settings<'a>(arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
                         }
                         "plpgsql.check_asserts" => "Perform checks given in ASSERT statements.",
                         "jit_provider" => "JIT provider to use.",
+                        "max_sql_workers" => "Sets the number of SQL CPU worker threads started.",
+                        "sql_workers" => "Sets how many SQL CPU workers run statements.",
                         _ if developer.is_some() => {
                             developer.map_or("", |setting| setting.description)
                         }

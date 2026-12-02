@@ -6,10 +6,8 @@
 
 use super::*;
 
-/// Maps a resumed procedure's saved inputs, held as their forms say, to its
-/// parameters' variables.
-type SeedParameters<'s, 'a> =
-    dyn Fn(&'a [Datum<'a>], &[DatumForm]) -> Result<&'a [LocalSlot<'a>], SqlError> + 's;
+/// Maps a resumed procedure's saved inputs to its parameters' variables.
+type SeedParameters<'s, 'a> = dyn Fn(&'a [Datum<'a>]) -> Result<&'a [Datum<'a>], SqlError> + 's;
 use crate::mem::lease_pool::MutableSlice;
 use call_environment::SavedCallEnvironment;
 
@@ -82,7 +80,7 @@ pub(super) struct ProcedureBody<'r, 'a> {
     pub(super) identity: ProcedureIdentity,
     pub(super) code: &'r CompiledProgram<'a>,
     pub(super) invocation: TriggerInvocation<'a>,
-    pub(super) seeded: &'r [LocalSlot<'a>],
+    pub(super) seeded: &'r [Datum<'a>],
 }
 
 /// Runs a body whose frame `execution` was just created. On a wait it moves
@@ -97,7 +95,6 @@ pub(super) fn execute<'a>(
     mut execution: execution_frame::ExecutionFrame<'_, 'a>,
     body: ProcedureBody<'_, 'a>,
     inputs: &[Datum<'a>],
-    forms: &[DatumForm],
     environment: &CallEnvironment,
     timing: super::super::statistics::FunctionTiming,
     retention: &mut Option<SuspendedProcedure>,
@@ -111,7 +108,7 @@ pub(super) fn execute<'a>(
         Err(error) if control_flow::is_execution_wait(&error) && !context.txn.procedure_restart => {
             let storage = context.storage();
             let mut saved_inputs = local_values::SavedValues::new(&storage.row_work)?;
-            saved_inputs.replace_held(inputs, forms)?;
+            saved_inputs.replace(inputs)?;
             let saved_environment =
                 SavedCallEnvironment::capture(environment, &storage.execution_control)?;
             let mut state = storage
@@ -277,11 +274,7 @@ impl SuspendedProcedure {
                     Ok(invocation) => invocation,
                     Err(error) => return Err((frame, error)),
                 };
-                let mut forms = [DatumForm::Formed; crate::storage::MAX_ROUTINE_ARGUMENTS];
-                if let Err(error) = state.inputs.held_forms(&mut forms) {
-                    return Err((frame, error));
-                }
-                let seeded = match seeded(inputs, &forms[..inputs.len()]) {
+                let seeded = match seeded(inputs) {
                     Ok(seeded) => seeded,
                     Err(error) => return Err((frame, error)),
                 };

@@ -5,7 +5,7 @@ use crate::sql::txn::DdlUndo;
 use crate::storage::{rename_schema_name, rename_schema_qualified_sql, rename_user_type_schema};
 
 pub(crate) fn rename(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     slot: usize,
     name: SqlName,

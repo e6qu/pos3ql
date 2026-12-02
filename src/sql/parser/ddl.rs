@@ -4823,7 +4823,8 @@ impl<'a> Parser<'a> {
 
     /// The shared tail of `CREATE TABLE ... AS` / `CREATE MATERIALIZED VIEW`:
     /// capture the SELECT text (validated now, re-run to populate the backing
-    /// table), then an optional `WITH [NO] DATA`.
+    /// table), or for a table `EXECUTE name [(arguments)]`, then an optional
+    /// `WITH [NO] DATA`.
     fn create_table_as(
         &mut self,
         name: QualName<'a>,
@@ -4833,10 +4834,19 @@ impl<'a> Parser<'a> {
         options: crate::sql::ast::TableAsOptions<'a>,
         persistence: RelationPersistence,
     ) -> Result<Stmt<'a>, ParseError> {
-        let start = self.peek_at;
-        let _ = self.query_select()?;
-        let end = self.peek_at;
-        let sql = self.text[start..end].trim();
+        let (sql, execute) = if kind == crate::sql::ast::CreateTableAsKind::Table
+            && self.peeked == Tok::Ident("execute")
+        {
+            let Stmt::ExecutePrepared { name, args } = self.execute_prepared()? else {
+                unreachable!("EXECUTE parses as an ExecutePrepared statement")
+            };
+            ("", Some(crate::sql::ast::TableAsExecute { name, args }))
+        } else {
+            let start = self.peek_at;
+            let _ = self.query_select()?;
+            let end = self.peek_at;
+            (self.text[start..end].trim(), None)
+        };
         let with_data = if self.eat_ident("with")? {
             let no = self.eat_ident("no")?;
             self.expect_ident("data")?;
@@ -4848,6 +4858,7 @@ impl<'a> Parser<'a> {
             name,
             columns,
             sql,
+            execute,
             with_data,
             if_not_exists,
             kind,

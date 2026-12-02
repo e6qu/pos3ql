@@ -23,7 +23,7 @@ class DifferentialDiagnosticsTests(unittest.TestCase):
     def render_transcript(self, stdout, stderr, diagnostics):
         output = io.BytesIO()
         DIAGNOSTICS.write_transcript(io.BytesIO(stdout), len(stdout), stderr, diagnostics, {}, output,
-                                     input_diagnostics=diagnostics)
+                                     input_diagnostics=diagnostics, source="")
         return output.getvalue()
 
     def test_stdout_streams_with_bounded_reads_and_rejects_a_changed_length(self):
@@ -37,7 +37,7 @@ class DifferentialDiagnosticsTests(unittest.TestCase):
         output = io.BytesIO()
         DIAGNOSTICS.write_transcript(
             BoundedReader(payload), len(payload), "", "verbose", {}, output,
-            input_diagnostics="verbose",
+            input_diagnostics="verbose", source="",
         )
         self.assertEqual(
             output.getvalue(), f"STDOUT {len(payload)} bytes\n".encode() + payload
@@ -45,7 +45,7 @@ class DifferentialDiagnosticsTests(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             DIAGNOSTICS.write_transcript(io.BytesIO(b"x"), 2, "", "verbose", {}, io.BytesIO(),
-                                         input_diagnostics="verbose")
+                                         input_diagnostics="verbose", source="")
 
     def test_diagnostic_lookalikes_in_rows_are_preserved_verbatim(self):
         stdout = (
@@ -303,7 +303,7 @@ class DifferentialDiagnosticsTests(unittest.TestCase):
             for stderr in (first, changed):
                 output = io.BytesIO()
                 DIAGNOSTICS.write_transcript(io.BytesIO(b""), 0, stderr, mode, {}, output,
-                                             input_diagnostics="verbose")
+                                             input_diagnostics="verbose", source="")
                 rendered.append(output.getvalue())
             self.assertEqual(rendered[0] == rendered[1], equal)
         for input_mode in ("sqlstate", "unknown"):

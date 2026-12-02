@@ -71,6 +71,7 @@ impl<Store: BlockStore + ?Sized> BlockStore for SharedBlockStore<'_, Store> {
         self.lock().enable_async_gets();
     }
 
+    #[cfg(test)]
     fn disable_async_gets(&mut self) {
         self.lock().disable_async_gets();
     }
@@ -169,6 +170,7 @@ mod tests {
         fn enable_async_gets(&mut self) {
             self.enabled = true;
         }
+        #[cfg(test)]
         fn disable_async_gets(&mut self) {
             self.enabled = false;
         }

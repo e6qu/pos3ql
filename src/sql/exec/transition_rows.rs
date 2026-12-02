@@ -61,8 +61,7 @@ impl<'a> TransitionCapture<'a> {
         values: &[Datum<'_>],
         arena: &'a Arena,
     ) -> Result<(), SqlError> {
-        // Transition table readers do not keep stored forms.
-        let row = encode_projected_persistent_pub(values, &[], arena)?;
+        let row = encode_projected_persistent_pub(values, arena)?;
         self.old
             .push(row)
             .map_err(|_| super::super::query::arena_full_pub())
@@ -73,8 +72,7 @@ impl<'a> TransitionCapture<'a> {
         values: &[Datum<'_>],
         arena: &'a Arena,
     ) -> Result<(), SqlError> {
-        // Transition table readers do not keep stored forms.
-        let row = encode_projected_persistent_pub(values, &[], arena)?;
+        let row = encode_projected_persistent_pub(values, arena)?;
         self.new
             .push(row)
             .map_err(|_| super::super::query::arena_full_pub())

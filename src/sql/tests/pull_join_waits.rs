@@ -351,7 +351,8 @@ fn run(
     let owner = ExecutionIdentity::new(43, engine.execution_identity().database_oid).read_owner();
     let prior_owner = engine.read_owner;
     let storage = &engine.storage;
-    let checkpointer = engine.ckpt.as_mut().unwrap();
+    let mut checkpointer_publisher = engine.test_publisher();
+    let checkpointer = checkpointer_publisher.ckpt.as_mut().unwrap();
     let txid = 0;
     let select = crate::sql::parser::parse_query(sql, &arena).unwrap();
     let (statement, scope, mut pull, kinds) = {
@@ -425,28 +426,30 @@ fn run(
     let mut restarted = false;
     let mut deadline = crate::test_wait::deadline();
     checkpointer
+        .block_reads()
         .begin_statement_reads(owner, false, progress)
         .unwrap();
     loop {
         advance_block_reads(checkpointer);
         if restarted {
             checkpointer
+                .block_reads()
                 .begin_statement_reads(owner, true, progress)
                 .unwrap();
         }
-        checkpointer.set_read_owner(Some(owner));
+        checkpointer.block_reads().set_read_owner(Some(owner));
         let result = {
             let _snapshot = storage.nested_statement_snapshot(storage.lsn());
             crate::mem::guard::forbid_alloc(|| {
                 pull.prepare_row(storage, &scope, &arena, &mut buffers, &work)
             })
         };
-        checkpointer.set_read_owner(prior_owner);
+        checkpointer.block_reads().set_read_owner(prior_owner);
         restarted = result.is_err();
         match result {
             Ok(true) => {
                 progress += 1;
-                checkpointer.statement_progressed(owner);
+                checkpointer.block_reads().statement_progressed(owner);
                 let row = pull
                     .with_row(&scope, |row| {
                         let mut shown = Vec::new();
@@ -491,8 +494,9 @@ fn run(
     }
     pull.close();
     drop(pull);
-    checkpointer.forget_statement_reads(owner);
-    checkpointer.cancel_read_owner(owner);
+    checkpointer.block_reads().forget_statement_reads(owner);
+    checkpointer.block_reads().cancel_read_owner(owner);
+    drop(checkpointer_publisher);
     if !settings.is_empty() {
         session.success(engine, "RESET ALL", false);
     }
@@ -601,7 +605,7 @@ fn pull_join_nodes_resume_waits() {
             waits > 0 || whole,
             "{sql}: the join must wait after returning a prefix"
         );
-        assert!(!engine.block_reads_pending());
+        assert!(!engine.test_maintenance().block_reads_pending());
         replace_uncached_blocks(&mut engine, &config);
         drop((session, engine));
         std::fs::remove_dir_all(&config.data_dir).unwrap();

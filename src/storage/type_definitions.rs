@@ -732,7 +732,7 @@ mod tests {
         Storage::new(&config, &mut budget, 0).unwrap()
     }
 
-    fn create(storage: &mut Storage, source: NamedTypeSlot) -> Result<usize, SqlError> {
+    fn create(storage: &Storage, source: NamedTypeSlot) -> Result<usize, SqlError> {
         let schema = SqlName::parse("public").unwrap();
         let name = SqlName::parse("reader_source").unwrap();
         match source {
@@ -827,7 +827,7 @@ mod tests {
         Ok(())
     }
 
-    fn retire(storage: &mut Storage, source: NamedTypeSlot) {
+    fn retire(storage: &Storage, source: NamedTypeSlot) {
         match source {
             NamedTypeSlot::Domain(slot) => {
                 let dropped = storage
@@ -2019,7 +2019,7 @@ mod tests {
         source: NamedTypeSlot,
         select: impl Fn(&Storage, u32) -> super::super::TypeEditTarget,
         stage: impl Fn(&Storage, super::super::TypeEditTarget, &str) -> Result<Undo, SqlError>,
-        commit: impl Fn(&mut Storage, Undo),
+        commit: impl Fn(&Storage, Undo),
         rollback: impl Fn(&Storage, Undo),
         label: impl Fn(&Storage) -> SqlName,
     ) {

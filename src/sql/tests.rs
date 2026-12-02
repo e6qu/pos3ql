@@ -83493,7 +83493,7 @@ fn retained_sst_temporary_reader_survives_retirement_and_releases_blocks() {
             .temporary_spiller
             .as_mut()
             .unwrap()
-            .spill_step(&mut engine.storage, &mut engine.scratch)
+            .spill_step(&engine.storage, &mut engine.scratch)
             .unwrap()
             .is_some()
     );
@@ -83535,7 +83535,7 @@ fn retained_sst_temporary_reader_survives_retirement_and_releases_blocks() {
             .temporary_spiller
             .as_mut()
             .unwrap()
-            .spill_step(&mut engine.storage, &mut engine.scratch)
+            .spill_step(&engine.storage, &mut engine.scratch)
             .unwrap()
             .is_some()
     );
@@ -83667,7 +83667,7 @@ fn checkpoint_value_source_resumes_inside_a_spilled_pax_block() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap();
@@ -83790,7 +83790,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary
             )
             .unwrap(),
@@ -83817,7 +83817,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
                 .as_mut()
                 .unwrap()
                 .checkpoint_step(
-                    &mut engine.storage,
+                    &engine.storage,
                     crate::checkpoint::CapturePriority::Ordinary
                 )
                 .unwrap(),
@@ -83837,7 +83837,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary
             )
             .unwrap(),
@@ -83867,7 +83867,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary
             )
             .unwrap(),
@@ -83883,7 +83883,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary
             )
             .unwrap(),
@@ -83909,7 +83909,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary
             )
             .unwrap(),
@@ -83925,7 +83925,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary
             )
             .unwrap(),
@@ -83945,7 +83945,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
                 .as_mut()
                 .unwrap()
                 .checkpoint_step(
-                    &mut engine.storage,
+                    &engine.storage,
                     crate::checkpoint::CapturePriority::Ordinary
                 )
                 .unwrap(),
@@ -83962,7 +83962,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary
             )
             .is_err(),
@@ -83991,7 +83991,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap();
@@ -84057,7 +84057,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
                 .as_mut()
                 .unwrap()
                 .checkpoint_step(
-                    &mut engine.storage,
+                    &engine.storage,
                     crate::checkpoint::CapturePriority::Ordinary
                 )
                 .unwrap(),
@@ -84224,7 +84224,7 @@ fn checkpoint_value_index_merges_changed_rows_with_cold_navigation_base() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap();
@@ -84717,7 +84717,7 @@ fn checkpoint_reslice_reuses_unchanged_staged_value_indexes() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary
             )
             .unwrap(),
@@ -84741,7 +84741,7 @@ fn checkpoint_reslice_reuses_unchanged_staged_value_indexes() {
                 .as_mut()
                 .unwrap()
                 .checkpoint_step(
-                    &mut engine.storage,
+                    &engine.storage,
                     crate::checkpoint::CapturePriority::Ordinary,
                 )
                 .unwrap();
@@ -84767,7 +84767,7 @@ fn checkpoint_reslice_reuses_unchanged_staged_value_indexes() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary
             )
             .unwrap(),
@@ -85220,7 +85220,7 @@ fn automatic_checkpoint_deletes_at_most_one_configured_object_per_beat() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap()
@@ -85423,7 +85423,7 @@ fn checkpoint_reports_publication_before_paced_maintenance() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap();
@@ -85510,7 +85510,7 @@ fn checkpoint_publishes_final_slices_after_upload_completion() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap();
@@ -85621,7 +85621,7 @@ fn checkpoint_reslice_appends_only_commits_after_the_prior_slice() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap();
@@ -85651,7 +85651,7 @@ fn checkpoint_reslice_appends_only_commits_after_the_prior_slice() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap();
@@ -85777,7 +85777,7 @@ fn failed_full_roster_merge_keeps_the_prior_slice_for_retry() {
                 .as_mut()
                 .unwrap()
                 .checkpoint_step(
-                    &mut engine.storage,
+                    &engine.storage,
                     crate::checkpoint::CapturePriority::Ordinary
                 )
                 .unwrap(),
@@ -85804,7 +85804,7 @@ fn failed_full_roster_merge_keeps_the_prior_slice_for_retry() {
         .ckpt
         .as_mut()
         .unwrap()
-        .checkpoint(&mut engine.storage)
+        .checkpoint(&engine.storage)
         .expect_err("the full-roster merge must expose object-store failures");
     assert_eq!(error.sqlstate, "58030");
     namespace.borrow_mut().faults.transient_per_mille = 0;
@@ -85993,7 +85993,7 @@ fn dirty_full_roster_merges_across_bounded_checkpoint_beats() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap();
@@ -86148,7 +86148,7 @@ fn row_merge_reuses_unchanged_wide_pax_groups_across_beats() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap();
@@ -86886,7 +86886,7 @@ fn published_checkpoint_maintenance_retries_without_fencing_reads() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap()
@@ -97981,7 +97981,7 @@ fn sliced_heap_cleanup_preserves_journal_suffix_and_empty_cache_recovery() {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap()
@@ -98506,7 +98506,7 @@ fn publish_cleanup_fixture(engine: &mut Engine) -> u64 {
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap()
@@ -100537,7 +100537,7 @@ fn parallel_physical_table_slices_preserve_interleaved_changes_in_both_modes() {
                     .as_mut()
                     .unwrap()
                     .checkpoint_step(
-                        &mut engine.storage,
+                        &engine.storage,
                         crate::checkpoint::CapturePriority::Ordinary
                     )
                     .unwrap(),
@@ -100621,7 +100621,7 @@ fn parallel_physical_table_slices_discard_replaced_encodings_and_keep_truncation
                 .as_mut()
                 .unwrap()
                 .checkpoint_step(
-                    &mut engine.storage,
+                    &engine.storage,
                     crate::checkpoint::CapturePriority::Ordinary
                 )
                 .unwrap(),
@@ -100699,7 +100699,7 @@ fn parallel_physical_table_write_capacity_names_the_limit_before_publication() {
     );
     assert!(error_sqlstates(&setup).is_empty());
     let error = match engine.ckpt.as_mut().unwrap().checkpoint_step(
-        &mut engine.storage,
+        &engine.storage,
         crate::checkpoint::CapturePriority::Ordinary,
     ) {
         Err(error) => error,
@@ -100824,7 +100824,7 @@ fn parallel_physical_table_handles_stay_private_until_uploads_complete() {
         }
         match checkpointer
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap()
@@ -100905,7 +100905,7 @@ fn parallel_physical_table_capture_releases_deletion_owners_on_failure_and_drop(
             .find_table("public", "deletion_owner")
             .unwrap();
         let capture = engine.ckpt.as_mut().unwrap().checkpoint_step(
-            &mut engine.storage,
+            &engine.storage,
             crate::checkpoint::CapturePriority::Ordinary,
         );
         if captured {
@@ -101005,7 +101005,7 @@ fn parallel_physical_index_files_wait_for_uploads_and_recover_without_caches() {
             let before = engine.storage.block_io_stats();
             match checkpointer
                 .checkpoint_step(
-                    &mut engine.storage,
+                    &engine.storage,
                     crate::checkpoint::CapturePriority::Ordinary,
                 )
                 .unwrap()
@@ -101126,7 +101126,7 @@ fn parallel_physical_merge_source_failures_retry_the_same_pair_without_losing_ro
                 .as_mut()
                 .unwrap()
                 .checkpoint_step(
-                    &mut engine.storage,
+                    &engine.storage,
                     crate::checkpoint::CapturePriority::Ordinary
                 )
                 .unwrap(),
@@ -101145,7 +101145,7 @@ fn parallel_physical_merge_source_failures_retry_the_same_pair_without_losing_ro
                         .as_mut()
                         .unwrap()
                         .checkpoint_step(
-                            &mut engine.storage,
+                            &engine.storage,
                             crate::checkpoint::CapturePriority::Ordinary
                         )
                         .unwrap(),
@@ -101160,7 +101160,7 @@ fn parallel_physical_merge_source_failures_retry_the_same_pair_without_losing_ro
             .as_mut()
             .unwrap()
             .checkpoint_step(
-                &mut engine.storage,
+                &engine.storage,
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .err()
@@ -101757,7 +101757,7 @@ fn parallel_physical_index_changes_cancel_unready_uploads_in_both_modes() {
             assert!(matches!(
                 checkpointer
                     .checkpoint_step(
-                        &mut engine.storage,
+                        &engine.storage,
                         crate::checkpoint::CapturePriority::Ordinary
                     )
                     .unwrap(),
@@ -101857,7 +101857,7 @@ fn parallel_physical_manifest_completion_preserves_later_rows_and_indexes() {
             assert!(matches!(
                 checkpoint
                     .checkpoint_step(
-                        &mut engine.storage,
+                        &engine.storage,
                         crate::checkpoint::CapturePriority::Ordinary
                     )
                     .unwrap(),
@@ -101977,7 +101977,7 @@ fn parallel_physical_manifest_completion_skips_rewritten_and_replaced_tables() {
             assert!(matches!(
                 checkpoint
                     .checkpoint_step(
-                        &mut engine.storage,
+                        &engine.storage,
                         crate::checkpoint::CapturePriority::Ordinary
                     )
                     .unwrap(),
@@ -102206,7 +102206,7 @@ fn parallel_physical_manifest_install_failure_resumes_without_republishing_or_re
         assert!(matches!(
             checkpoint
                 .checkpoint_step(
-                    &mut engine.storage,
+                    &engine.storage,
                     crate::checkpoint::CapturePriority::Ordinary
                 )
                 .unwrap(),
@@ -102223,7 +102223,7 @@ fn parallel_physical_manifest_install_failure_resumes_without_republishing_or_re
     let mut failure = None;
     for _ in 0..128 {
         match engine.ckpt.as_mut().unwrap().checkpoint_step(
-            &mut engine.storage,
+            &engine.storage,
             crate::checkpoint::CapturePriority::Ordinary,
         ) {
             Ok(crate::checkpoint::CheckpointStep::Working) => {}
@@ -103196,7 +103196,7 @@ fn bounded_local_cleanup_checkpoint_markers_preserve_later_deletes_and_cold_reco
         assert!(matches!(
             checkpoint
                 .checkpoint_step(
-                    &mut engine.storage,
+                    &engine.storage,
                     crate::checkpoint::CapturePriority::Ordinary
                 )
                 .unwrap(),
@@ -103222,7 +103222,7 @@ fn bounded_local_cleanup_checkpoint_markers_preserve_later_deletes_and_cold_reco
                 .ckpt
                 .as_mut()
                 .unwrap()
-                .advance_manifest_publication(&mut engine.storage)
+                .advance_manifest_publication(&engine.storage)
         })
         .unwrap();
         let after = marker_count(&engine);

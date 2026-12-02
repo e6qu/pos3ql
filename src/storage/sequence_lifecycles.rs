@@ -897,7 +897,7 @@ mod tests {
         Storage::new(&config, &mut budget, 0).unwrap()
     }
 
-    fn create(storage: &mut Storage, name: &str, transaction: u32) -> SequenceChange {
+    fn create(storage: &Storage, name: &str, transaction: u32) -> SequenceChange {
         storage
             .create_sequence(
                 SequenceCreateSpec {

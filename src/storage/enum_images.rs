@@ -579,7 +579,7 @@ mod tests {
         Storage::new(&config, &mut budget, 0).unwrap()
     }
 
-    fn create(storage: &mut Storage, name: &str) -> usize {
+    fn create(storage: &Storage, name: &str) -> usize {
         storage
             .create_enum(
                 SqlName::parse("public").unwrap(),

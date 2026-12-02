@@ -3473,7 +3473,7 @@ fn database_removal_clears_view_rules_and_pending_dependency_chains() {
     });
 }
 
-fn create_native_sequence(storage: &mut Storage, name: &str, spec: SeqSpec) -> usize {
+fn create_native_sequence(storage: &Storage, name: &str, spec: SeqSpec) -> usize {
     let change = storage
         .create_sequence(
             SequenceCreateSpec {

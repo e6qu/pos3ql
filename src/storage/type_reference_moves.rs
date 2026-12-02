@@ -1235,7 +1235,7 @@ mod tests {
     }
 
     fn create_kind(
-        storage: &mut Storage,
+        storage: &Storage,
         kind: TypeReferenceKind,
         identity: UserTypeName,
     ) -> (usize, ColType, ColType) {

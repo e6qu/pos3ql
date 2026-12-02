@@ -130,7 +130,7 @@ pub(super) struct TriggerMergeTarget<'a> {
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn merge_through_instead_triggers<'a>(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     statement: &'a crate::sql::ast::Merge<'a>,
     target: TriggerMergeTarget<'a>,
@@ -940,7 +940,7 @@ pub(super) fn merge_through_instead_triggers<'a>(
 /// when the trigger returned NULL.
 #[allow(clippy::too_many_arguments)]
 fn fire_trigger_merge_row<'a>(
-    storage: &mut Storage,
+    storage: &Storage,
     txn: &mut TxnState,
     arena: &'a Arena,
     services: &mut TriggerServices<'_>,

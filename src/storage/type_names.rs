@@ -354,7 +354,7 @@ mod tests {
     }
 
     fn create(
-        storage: &mut Storage,
+        storage: &Storage,
         kind: NamedTypeSlot,
         name: &str,
         txid: u32,
@@ -423,7 +423,7 @@ mod tests {
     }
 
     fn rename(
-        storage: &mut Storage,
+        storage: &Storage,
         slot: NamedTypeSlot,
         name: &str,
         txid: u32,
@@ -461,7 +461,7 @@ mod tests {
         })
     }
 
-    fn rollback(storage: &mut Storage, undo: NameUndo) {
+    fn rollback(storage: &Storage, undo: NameUndo) {
         match undo {
             NameUndo::Domain(undo) => storage.rollback_domain_alter(undo),
             NameUndo::Enum(undo) => storage.rollback_enum_alter(undo),

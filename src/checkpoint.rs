@@ -1070,7 +1070,7 @@ impl TemporarySpiller {
     /// restart discards both the temporary catalog and this file.
     pub(crate) fn spill_step(
         &mut self,
-        storage: &mut Storage,
+        storage: &Storage,
         sort_scratch: &mut FixedVec<(u64, RowHome)>,
     ) -> Result<Option<usize>, SqlError> {
         self.reclaim(storage)?;
@@ -10211,7 +10211,7 @@ impl Checkpointer {
     /// capacity bounds recovery.
     fn rehydrate_block_sst(
         &mut self,
-        storage: &mut Storage,
+        storage: &Storage,
         slot: usize,
         sst_index: u32,
         count: u64,
@@ -10289,7 +10289,7 @@ impl Checkpointer {
     /// heap, and overlay transition before another statement runs. Remote
     /// garbage maintenance remains pending and is either paced by later beats
     /// or drained explicitly by [`Self::finish_maintenance`].
-    pub(crate) fn checkpoint(&mut self, storage: &mut Storage) -> Result<Option<u64>, SqlError> {
+    pub(crate) fn checkpoint(&mut self, storage: &Storage) -> Result<Option<u64>, SqlError> {
         let _atomic_reads = self.atomic_block_read_scope();
         if self.credential_install_pending() {
             return Err(sql_err!(
@@ -10391,7 +10391,7 @@ impl Checkpointer {
     /// bandwidth. Unpublished blocks remain orphans for a later garbage sweep.
     pub(crate) fn checkpoint_step(
         &mut self,
-        storage: &mut Storage,
+        storage: &Storage,
         priority: CapturePriority,
     ) -> Result<CheckpointStep, SqlError> {
         self.gc_yields_to_capture = false;
@@ -14290,7 +14290,7 @@ impl Checkpointer {
     /// exactly once. Errors retain the next uninstalled item, never the old CAS.
     pub(crate) fn advance_manifest_publication(
         &mut self,
-        storage: &mut Storage,
+        storage: &Storage,
     ) -> Result<CheckpointStep, SqlError> {
         let _atomic_reads = self.atomic_block_read_scope();
         let publication = self
@@ -18671,7 +18671,7 @@ fn verify_extension_object_key(
 
 #[inline(never)]
 fn finish_pending(
-    storage: &mut Storage,
+    storage: &Storage,
     slot_of: &mut Vec<Option<usize>>,
     pending: &mut Option<(usize, u64, TableDefBuilder, usize)>,
 ) -> Result<(), CheckpointSetupError> {
@@ -18747,7 +18747,7 @@ fn finish_pending(
     Ok(())
 }
 
-fn load_publication(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetupError> {
+fn load_publication(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split(' ');
     let _ = words.next();
     let name = words
@@ -18844,7 +18844,7 @@ fn load_publication(storage: &mut Storage, line: &str) -> Result<(), CheckpointS
     Ok(())
 }
 
-fn load_replication_slot(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetupError> {
+fn load_replication_slot(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split(' ');
     let _ = words.next();
     let name = words
@@ -18877,7 +18877,7 @@ fn load_replication_slot(storage: &mut Storage, line: &str) -> Result<(), Checkp
         })
 }
 
-fn load_policy(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetupError> {
+fn load_policy(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split(' ');
     if words.next() != Some("pol") {
         return Err(CheckpointSetupError::Corrupt("policy record"));
@@ -18974,7 +18974,7 @@ fn load_policy(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetupE
         .map(|_| ())
 }
 
-fn load_trigger(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetupError> {
+fn load_trigger(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split_ascii_whitespace();
     if words.next() != Some("trg") {
         return Err(CheckpointSetupError::Corrupt("trigger record"));
@@ -19240,7 +19240,7 @@ fn load_trigger(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetup
 }
 
 fn load_partition_trigger_state(
-    storage: &mut Storage,
+    storage: &Storage,
     line: &str,
 ) -> Result<(), CheckpointSetupError> {
     let mut words = line.split_ascii_whitespace();
@@ -19295,7 +19295,7 @@ fn load_partition_trigger_state(
         })
 }
 
-fn load_subscription(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetupError> {
+fn load_subscription(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split(' ');
     let _ = words.next();
     let name = words
@@ -19525,7 +19525,7 @@ fn load_subscription(storage: &mut Storage, line: &str) -> Result<(), Checkpoint
 }
 
 fn load_subscription_relation(
-    storage: &mut Storage,
+    storage: &Storage,
     line: &str,
 ) -> Result<(), CheckpointSetupError> {
     let mut words = line.split(' ');
@@ -19582,7 +19582,7 @@ fn load_subscription_relation(
 
 #[inline(never)]
 fn load_view(
-    storage: &mut Storage,
+    storage: &Storage,
     line: &str,
     catalog_sequence: u64,
 ) -> Result<(), CheckpointSetupError> {
@@ -19843,7 +19843,7 @@ fn parse_membership_position(
 
 #[inline(never)]
 fn load_matview(
-    storage: &mut Storage,
+    storage: &Storage,
     line: &str,
     catalog_sequence: u64,
 ) -> Result<(), CheckpointSetupError> {
@@ -21865,7 +21865,7 @@ mod stored_dependency_tests {
         let (mut checkpoint, mut storage, table, config) = index_gc_fixture("late-file-owner", 32);
         let old = write_gc_index(&checkpoint, b"old");
         let new = write_gc_index(&checkpoint, b"new");
-        let install = |storage: &mut Storage, handle| {
+        let install = |storage: &Storage, handle| {
             storage
                 .install_value_binding(
                     table,

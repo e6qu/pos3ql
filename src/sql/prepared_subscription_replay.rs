@@ -3,7 +3,7 @@
 use super::*;
 
 pub(super) fn stage_subscription_record(
-    storage: &mut Storage,
+    storage: &Storage,
     transaction: &mut TxnState,
     operation: &WalOp<'_>,
 ) -> Result<bool, SqlError> {

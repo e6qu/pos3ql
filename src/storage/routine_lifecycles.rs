@@ -954,7 +954,7 @@ mod tests {
         SqlName::parse(value).unwrap()
     }
 
-    fn create(storage: &mut Storage, value: &str, transaction: u32) -> RoutineChange {
+    fn create(storage: &Storage, value: &str, transaction: u32) -> RoutineChange {
         storage
             .create_routine(
                 RoutineSpec {

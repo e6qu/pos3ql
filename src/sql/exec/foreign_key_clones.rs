@@ -17,7 +17,7 @@ use super::*;
 /// A key the statement created (stamped after `statement_stamp`) gets its
 /// check triggers after its first clones, as `addFkConstraint` creates them.
 pub(crate) fn reconcile_foreign_key_clones(
-    storage: &mut Storage,
+    storage: &Storage,
     wal: &mut Wal,
     txn: &mut TxnState,
     undo_mark: usize,

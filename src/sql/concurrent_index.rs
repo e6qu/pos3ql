@@ -454,7 +454,7 @@ impl super::Engine {
                             IndexKind::OrdinaryReady,
                         )?;
                         super::exec::build_concurrent_index(
-                            &mut self.storage,
+                            &self.storage,
                             txn,
                             command.slot,
                             table.expect("active index table"),
@@ -508,7 +508,7 @@ impl super::Engine {
                             super::ast::TableLockMode::AccessExclusive,
                         )?;
                         super::exec::stage_index_drop(
-                            &mut self.storage,
+                            &self.storage,
                             &mut self.wal,
                             txn,
                             command.slot,
@@ -522,7 +522,7 @@ impl super::Engine {
                     Phase::ReindexSwap => {
                         let batch = command.reindex.as_ref().expect("REINDEX swap selection");
                         super::exec::swap_reindex_definitions(
-                            &mut self.storage,
+                            &self.storage,
                             &mut self.wal,
                             txn,
                             &batch.replacements[batch.active_start..],
@@ -557,7 +557,7 @@ impl super::Engine {
                         let batch = command.reindex.as_ref().expect("REINDEX drop selection");
                         for replacement in &batch.replacements[batch.active_start..] {
                             super::exec::stage_index_drop(
-                                &mut self.storage,
+                                &self.storage,
                                 &mut self.wal,
                                 txn,
                                 replacement.old_slot,
@@ -614,7 +614,7 @@ impl super::Engine {
             }
             let mark = txn.statement_mark(self.wal.stage_mark(txn.txid), self.storage.lock_mark());
             let replacements = match super::exec::register_next_reindex_table(
-                &mut self.storage,
+                &self.storage,
                 &mut self.wal,
                 txn,
                 selected.slot,
@@ -705,7 +705,7 @@ impl super::Engine {
             definition.replica_identity = false;
         }
         super::exec::stage_index_definition(
-            &mut self.storage,
+            &self.storage,
             &mut self.wal,
             txn,
             slot,

@@ -435,7 +435,7 @@ mod tests {
         definition
     }
 
-    fn replace(storage: &mut Storage, table: usize, definition: &TableDefBuilder) {
+    fn replace(storage: &Storage, table: usize, definition: &TableDefBuilder) {
         let revision = storage.reserve_table_definition_revision().unwrap();
         let saved = definition.freeze(&storage.metadata_pool).unwrap();
         *storage.tables[table].definition_mut(revision) = saved;

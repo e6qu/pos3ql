@@ -6,13 +6,13 @@ use crate::sql::types::Datum;
 use crate::storage::RelationColumnMap;
 
 pub(super) fn with_partition_insert_row<'arena, R>(
-    storage: &mut Storage,
+    storage: &Storage,
     logical_target: crate::storage::TableDefinitionTarget,
     definition: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
     values: &mut [Datum<'arena>; MAX_COLUMNS],
     arena: &'arena Arena,
     operation: impl FnOnce(
-        &mut Storage,
+        &Storage,
         crate::storage::TableDefinitionTarget,
         &crate::storage::TableDefView<'_>,
         &mut [Datum<'arena>; MAX_COLUMNS],

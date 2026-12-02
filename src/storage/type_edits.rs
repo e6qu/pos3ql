@@ -949,7 +949,7 @@ mod tests {
         Storage::new(&config, &mut budget, 0).unwrap()
     }
 
-    fn create(storage: &mut Storage, kind: NamedTypeKind) -> TypeDdlUndo {
+    fn create(storage: &Storage, kind: NamedTypeKind) -> TypeDdlUndo {
         use crate::storage::{
             CheckConstraint, ColType, CompositeFieldDef, CompositeSpec, DomainSpec, EnumMember,
             EnumSpec, MAX_COMPOSITE_FIELDS, MAX_DOMAIN_CHECKS,

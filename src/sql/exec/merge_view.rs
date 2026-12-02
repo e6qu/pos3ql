@@ -302,6 +302,18 @@ pub(super) fn merge_through_instead_triggers<'a>(
         return sql_fail(error);
     }
     let target_alias = statement.target_alias.unwrap_or(statement.target.name);
+    let merge_subqueries = match super::merge_statement_subqueries(
+        statement,
+        storage,
+        txn,
+        arena,
+        params,
+        outer,
+        seq_session,
+    ) {
+        Ok(subqueries) => subqueries,
+        Err(error) => return sql_fail(error),
+    };
     let source = match merge_source(storage, statement, txn.txid, arena, outer) {
         Ok(source) => source,
         Err(error) => return sql_fail(error),
@@ -530,6 +542,7 @@ pub(super) fn merge_through_instead_triggers<'a>(
                             seq_session,
                             arena,
                             params,
+                            merge_subqueries,
                             &scope,
                         ) {
                             Ok(true) => {
@@ -669,6 +682,7 @@ pub(super) fn merge_through_instead_triggers<'a>(
                         seq_session,
                         arena,
                         params,
+                        merge_subqueries,
                         &scope,
                         None,
                     ) {
@@ -697,6 +711,7 @@ pub(super) fn merge_through_instead_triggers<'a>(
                         seq_session,
                         arena,
                         params,
+                        merge_subqueries,
                         &scope,
                     ) {
                         Ok(true) => {
@@ -739,6 +754,7 @@ pub(super) fn merge_through_instead_triggers<'a>(
                                             seq_session,
                                             arena,
                                             params,
+                                            merge_subqueries,
                                             &scope,
                                             Some((&def.columns()[column], cast)),
                                         )

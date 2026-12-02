@@ -1028,7 +1028,11 @@ pub enum Stmt<'a> {
     CreateTableAs {
         name: QualName<'a>,
         columns: &'a [&'a str],
+        /// The query's text; empty when `execute` names the query.
         sql: &'a str,
+        /// `AS EXECUTE name [(arguments)]`: the prepared statement whose
+        /// query fills the table.
+        execute: Option<TableAsExecute<'a>>,
         with_data: bool,
         if_not_exists: bool,
         kind: CreateTableAsKind,
@@ -3303,6 +3307,9 @@ pub struct Select<'a> {
     /// the address of the aggregate call it replaces, which identifies the
     /// subquery to `EXPLAIN ANALYZE` wherever the rewrite is built.
     pub minmax_subquery: Option<usize>,
+    /// The identity of the query this one rebinds (a `WITH` query's or
+    /// view's names substituted), which `EXPLAIN ANALYZE` counts it by.
+    pub instrument_origin: Option<u64>,
     /// The share of the rows the planner expects a cursor over this query
     /// level to read.
     pub cursor_fraction: CursorFraction,
@@ -3345,10 +3352,16 @@ impl CursorFraction {
 
 impl Select<'_> {
     /// The identity `EXPLAIN ANALYZE` counts this subquery's operators by:
-    /// its address, or for a `min`/`max` subquery its aggregate's.
+    /// its address, for a `min`/`max` subquery its aggregate's, or for a
+    /// rebound query the original's.
     pub(crate) fn instrument_identity(&self) -> u64 {
-        self.minmax_subquery
-            .unwrap_or(core::ptr::from_ref(self) as usize) as u64
+        self.minmax_subquery.map_or_else(
+            || {
+                self.instrument_origin
+                    .unwrap_or(core::ptr::from_ref(self) as usize as u64)
+            },
+            |aggregate| aggregate as u64,
+        )
     }
 }
 
@@ -3407,6 +3420,7 @@ impl Select<'_> {
         locking: &[],
         written: WrittenQuery::PLAIN,
         minmax_subquery: None,
+        instrument_origin: None,
         cursor_fraction: crate::sql::ast::CursorFraction::ALL,
     };
 }
@@ -5658,6 +5672,14 @@ pub enum MergeActionRef<'a> {
         overriding: Overriding,
     },
     DoNothing,
+}
+
+/// The prepared statement `CREATE TABLE ... AS EXECUTE` runs, and its
+/// arguments.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableAsExecute<'a> {
+    pub name: &'a str,
+    pub args: &'a [&'a Expr<'a>],
 }
 
 impl<'a> MergeWhen<'a> {

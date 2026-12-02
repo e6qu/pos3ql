@@ -2,7 +2,7 @@
 //! a constant, and `USING` joins beside parenthesized joins, planned by the
 //! join search as PostgreSQL 18.6 plans them.
 
-use super::compatibility_diagnostics::{diagnostics, with_engine};
+use super::compatibility_diagnostics::with_engine;
 use super::*;
 
 #[test]
@@ -182,18 +182,25 @@ fn full_join_merged_columns_group_and_push_constants() {
             )),
             ["150|18825"]
         );
-        // One nested in a parenthesized join inside another is refused
-        // rather than run in pos3ql's own join order.
+        // One nested in a parenthesized join inside another runs in the
+        // executor's own join; results from PostgreSQL 18.
         assert_eq!(
-            diagnostics(&run_with(
+            data_rows(&run_with(
                 engine,
                 budget,
-                "SELECT * FROM pa JOIN (pb JOIN (pc JOIN pd USING (id)) USING (id)) USING (id)"
+                "SELECT count(*), sum(x), sum(y), sum(v), sum(w) \
+                 FROM pa JOIN (pb JOIN (pc JOIN pd USING (id)) USING (id)) USING (id)"
             )),
-            [
-                "ERROR 0A000 a parenthesized join's USING or NATURAL join in this query is not \
-              supported by the join search"
-            ]
+            ["60|6630|630|63|120"]
+        );
+        assert_eq!(
+            data_rows(&run_with(
+                engine,
+                budget,
+                "SELECT * FROM pa JOIN (pb JOIN (pc JOIN pd USING (id)) USING (id)) USING (id) \
+                 ORDER BY x LIMIT 3"
+            )),
+            ["1|1|1|1|1", "2|2|2|2|2", "3|0|3|3|3"]
         );
     });
 }

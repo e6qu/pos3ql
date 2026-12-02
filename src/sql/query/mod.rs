@@ -1035,8 +1035,8 @@ use subquery::{
     prepare_outer_subqueries,
 };
 pub(crate) use subquery::{
-    data_change_subquery_hooks, expression_has_correlated_subquery, subquery_hooks_outer,
-    subquery_hooks_with_outer, uncorrelated_subquery_hooks,
+    data_change_subquery_hooks, expression_has_correlated_subquery, subquery_hooks_in_statement,
+    subquery_hooks_outer, subquery_hooks_with_outer, uncorrelated_subquery_hooks,
 };
 pub(crate) use subquery::{
     enter_sublink_of, select_correlated, subquery_node_correlated, type_witness, walk_children,

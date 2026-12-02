@@ -56,6 +56,7 @@ mod indirect_execute_privileges;
 mod information_schema_domains;
 mod initplans;
 mod join_relation_capacity;
+mod join_search_shapes;
 mod joined_dml_returning;
 mod key_index_marks;
 mod key_preparation;
@@ -107,6 +108,7 @@ mod special_datetime_inputs;
 mod sql_function_results;
 mod stored_relation_sources;
 mod streamed_insert_sources;
+mod table_as_execute;
 mod table_metadata_capacity;
 mod table_publication;
 mod transaction_publication;
@@ -56188,21 +56190,32 @@ fn nested_loops_parameterize_plain_column_btree_probes() {
 
     // UPDATE FROM and DELETE USING evaluate their auxiliary source once per
     // target row. That source can probe an index with the target row supplied
-    // through the executor's outer lookup, and EXPLAIN shows that plan.
-    for explain in [
-        "EXPLAIN (COSTS OFF) UPDATE probe_keys p SET label = e.payload FROM indexed_events e
-           WHERE p.tenant = 2 AND e.tenant = p.tenant AND e.event_id = p.wanted",
-        "EXPLAIN (COSTS OFF) DELETE FROM probe_keys p USING indexed_events e
-           WHERE p.tenant = 2 AND e.tenant = p.tenant AND e.event_id = p.wanted",
+    // through the executor's outer lookup.
+    // EXPLAIN prints that probe, the join pos3ql runs (PostgreSQL 18 picks a
+    // bitmap scan of the events instead; the plan is pos3ql's own).
+    for (explain, write) in [
+        (
+            "EXPLAIN (COSTS OFF) UPDATE probe_keys p SET label = e.payload FROM indexed_events e
+               WHERE p.tenant = 2 AND e.tenant = p.tenant AND e.event_id = p.wanted",
+            "Update on probe_keys p",
+        ),
+        (
+            "EXPLAIN (COSTS OFF) DELETE FROM probe_keys p USING indexed_events e
+               WHERE p.tenant = 2 AND e.tenant = p.tenant AND e.event_id = p.wanted",
+            "Delete on probe_keys p",
+        ),
     ] {
-        let plan = data_rows(&run_with(&mut engine, &mut budget, explain));
-        assert!(
-            plan.iter().any(|row| row.contains("Nested Loop"))
-                && plan
-                    .iter()
-                    .any(|row| row
-                        .contains("Index Scan using indexed_events_key on indexed_events e")),
-            "{plan:?}"
+        assert_eq!(
+            data_rows(&run_with(&mut engine, &mut budget, explain)),
+            [
+                write,
+                "  ->  Nested Loop",
+                "        ->  Seq Scan on probe_keys p",
+                "              Filter: (tenant = 2)",
+                "        ->  Index Scan using indexed_events_key on indexed_events e",
+                "              Index Cond: ((tenant = p.tenant) AND (event_id = p.wanted))",
+            ],
+            "{explain}"
         );
     }
 

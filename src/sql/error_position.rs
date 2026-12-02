@@ -415,13 +415,17 @@ fn expression_start(expression: &crate::sql::ast::Expr<'_>) -> Option<(usize, So
         | Expr::Array(_)
         | Expr::Case { .. }
         | Expr::Subquery(_) => {
-            let address = core::ptr::from_ref(expression) as usize;
             // with_statement_source keeps the copy map alive with its text.
             let copies = unsafe { core::slice::from_raw_parts(source.copies, source.copies_len) };
-            copies
-                .iter()
-                .find(|copy| copy.len == NODE && copy.address == address)
-                .map(|copy| (copy.at + source.copies_base, source))
+            node_addresses(expression)
+                .into_iter()
+                .flatten()
+                .find_map(|address| {
+                    copies
+                        .iter()
+                        .find(|copy| copy.len == NODE && copy.address == address)
+                        .map(|copy| (copy.at + source.copies_base, source))
+                })
         }
         Expr::Str(text) | Expr::NumericLit(text) | Expr::BitLit(text) => locate(text),
         Expr::Column { qualifier, name }
@@ -479,20 +483,20 @@ pub(crate) fn at_expression(error: SqlError, expression: &crate::sql::ast::Expr<
 /// parser recorded for it: a subquery at its parenthesis, an `IN` or
 /// quantified sublink at its keyword or operator.
 pub(crate) fn at_node(error: SqlError, expression: &crate::sql::ast::Expr<'_>) -> SqlError {
-    let node = core::ptr::from_ref(expression) as usize;
-    let query = sublink_query(expression).map(|select| core::ptr::from_ref(select) as usize);
     let source = SOURCE.with(Cell::get);
     let position = (!source.copies.is_null())
         .then(|| {
             // with_statement_source keeps the copy map alive with its text.
             let copies = unsafe { core::slice::from_raw_parts(source.copies, source.copies_len) };
-            let at = |address: usize| {
-                copies
-                    .iter()
-                    .find(|copy| copy.len == NODE && copy.address == address)
-                    .map(|copy| character_position(source, copy.at + source.copies_base))
-            };
-            at(node).or_else(|| query.and_then(at))
+            node_addresses(expression)
+                .into_iter()
+                .flatten()
+                .find_map(|address| {
+                    copies
+                        .iter()
+                        .find(|copy| copy.len == NODE && copy.address == address)
+                        .map(|copy| character_position(source, copy.at + source.copies_base))
+                })
         })
         .flatten();
     record(&error, position, None);
@@ -560,6 +564,19 @@ pub(crate) fn at_item(error: SqlError, item: &crate::sql::ast::SelectItem<'_>) -
         SelectItem::TableWildcard(qualifier) => at_reference(error, qualifier),
         SelectItem::Wildcard(at) => at_parsed_offset(error, at.get()),
     }
+}
+
+/// The addresses the copy map may record `expression`'s position under: the
+/// node's own, then for a sublink its query's, since a rewrite's copy of the
+/// node shares the query, then the query a rebound copy of the query was
+/// made from.
+fn node_addresses(expression: &crate::sql::ast::Expr<'_>) -> [Option<usize>; 3] {
+    let query = sublink_query(expression);
+    [
+        Some(core::ptr::from_ref(expression) as usize),
+        query.map(|select| core::ptr::from_ref(select) as usize),
+        query.and_then(|select| select.instrument_origin.map(|origin| origin as usize)),
+    ]
 }
 
 /// The query of a sublink expression.

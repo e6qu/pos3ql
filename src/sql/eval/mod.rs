@@ -8318,16 +8318,18 @@ fn eval_full_inner<'a>(
     row: &impl ColumnLookup<'a>,
     hooks: &EvalHooks<'_, 'a>,
 ) -> Result<Datum<'a>, SqlError> {
-    if let Some(deferred) = hooks.subs.and_then(|subs| {
-        subs.deferred
-            .iter()
-            .find(|deferred| core::ptr::eq(deferred.node, (expression as *const Expr).cast()))
-    }) && hooks.subs.is_some_and(|subs| {
-        !subs
-            .scalars
-            .iter()
-            .any(|(node, _, _)| core::ptr::eq(*node, expression))
-    }) {
+    // A rewritten copy of a sublink (a condition placed on a join or scan)
+    // reads the slot of the one it copies.
+    if let Some(deferred) = hooks
+        .subs
+        .and_then(|subs| DeferredSubquery::find(subs.deferred, expression))
+        && hooks.subs.is_some_and(|subs| {
+            !subs
+                .scalars
+                .iter()
+                .any(|(node, _, _)| core::ptr::eq(*node, expression))
+        })
+    {
         let scalars;
         // A subquery run for this row reaches the statement's slots for the
         // uncorrelated subqueries nested in it.

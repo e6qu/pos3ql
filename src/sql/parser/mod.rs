@@ -161,6 +161,55 @@ pub(crate) enum Keyword {
     Reserved,
 }
 
+/// Whether `word` labels a target-list column only after `AS`. PostgreSQL 18
+/// accepts every other keyword as a bare label (`SELECT 1 asc`); these are its
+/// `AS_LABEL` keywords (src/include/parser/kwlist.h), which can continue the
+/// expression or the statement instead (`SELECT 1 WITH NO DATA`).
+fn requires_as_label(word: &str) -> bool {
+    matches!(
+        word,
+        "array"
+            | "as"
+            | "char"
+            | "character"
+            | "create"
+            | "day"
+            | "except"
+            | "fetch"
+            | "filter"
+            | "for"
+            | "from"
+            | "grant"
+            | "group"
+            | "having"
+            | "hour"
+            | "intersect"
+            | "into"
+            | "isnull"
+            | "limit"
+            | "minute"
+            | "month"
+            | "notnull"
+            | "offset"
+            | "on"
+            | "order"
+            | "over"
+            | "overlaps"
+            | "precision"
+            | "returning"
+            | "second"
+            | "to"
+            | "union"
+            | "varying"
+            | "where"
+            | "window"
+            | "with"
+            | "within"
+            | "without"
+            | "year"
+    )
+}
+
 /// Categorizes `word`, or `None` when it is unreserved or not a keyword at all.
 pub(crate) fn keyword_category(word: &str) -> Option<Keyword> {
     Some(match word {
@@ -3456,6 +3505,7 @@ impl<'a> Parser<'a> {
                 grouping: grouping_written,
             },
             minmax_subquery: None,
+            instrument_origin: None,
             cursor_fraction: crate::sql::ast::CursorFraction::ALL,
         })
     }
@@ -3734,6 +3784,7 @@ impl<'a> Parser<'a> {
                 ..crate::sql::ast::WrittenQuery::PLAIN
             },
             minmax_subquery: None,
+            instrument_origin: None,
             cursor_fraction: crate::sql::ast::CursorFraction::ALL,
         })
     }
@@ -3767,6 +3818,7 @@ impl<'a> Parser<'a> {
                 locking: query.locking,
                 written: crate::sql::ast::WrittenQuery::PLAIN,
                 minmax_subquery: None,
+                instrument_origin: None,
                 cursor_fraction: crate::sql::ast::CursorFraction::ALL,
             }),
             _ => Err(self.err_here("query must end in SELECT, TABLE, or VALUES")),
@@ -3851,6 +3903,7 @@ impl<'a> Parser<'a> {
                 locking: &[],
                 written: crate::sql::ast::WrittenQuery::PLAIN,
                 minmax_subquery: None,
+                instrument_origin: None,
                 cursor_fraction: crate::sql::ast::CursorFraction::ALL,
             })
             .map_err(|_| self.arena_full("statement too large for SQL arena"))?;
@@ -4026,6 +4079,7 @@ impl<'a> Parser<'a> {
                 name,
                 columns: &[],
                 sql: sql.trim(),
+                execute: None,
                 with_data: true,
                 if_not_exists: false,
                 kind: CreateTableAsKind::SelectInto,
@@ -4174,6 +4228,7 @@ impl<'a> Parser<'a> {
                         ..crate::sql::ast::WrittenQuery::PLAIN
                     },
                     minmax_subquery: None,
+                    instrument_origin: None,
                     cursor_fraction: crate::sql::ast::CursorFraction::ALL,
                 },
             };
@@ -4235,6 +4290,7 @@ impl<'a> Parser<'a> {
                         ..crate::sql::ast::WrittenQuery::PLAIN
                     },
                     minmax_subquery: None,
+                    instrument_origin: None,
                     cursor_fraction: crate::sql::ast::CursorFraction::ALL,
                 };
                 let leaf = self.alloc_set(SetTree::Select(
@@ -4326,6 +4382,7 @@ impl<'a> Parser<'a> {
                 locking: &[],
                 written: crate::sql::ast::WrittenQuery::PLAIN,
                 minmax_subquery: None,
+                instrument_origin: None,
                 cursor_fraction: crate::sql::ast::CursorFraction::ALL,
             };
             return self.alloc_set(SetTree::Select(
@@ -5415,6 +5472,7 @@ impl<'a> Parser<'a> {
                 locking: &[],
                 written: crate::sql::ast::WrittenQuery::PLAIN,
                 minmax_subquery: None,
+                instrument_origin: None,
                 cursor_fraction: crate::sql::ast::CursorFraction::ALL,
             })
             .map_err(|_| self.arena_full("statement too large for SQL arena"))?;
@@ -10458,37 +10516,12 @@ impl<'a> Parser<'a> {
         if self.eat_ident("as")? {
             return Ok(Some(self.any_ident("alias")?));
         }
-        // Bare alias: an identifier that is not a clause keyword.
-        if let Tok::Ident(name) = self.peeked {
-            let reserved = matches!(
-                name,
-                "from"
-                    | "where"
-                    | "order"
-                    | "limit"
-                    | "group"
-                    | "having"
-                    | "union"
-                    | "intersect"
-                    | "except"
-                    | "window"
-                    | "for"
-                    | "fetch"
-                    | "into"
-                    | "and"
-                    | "or"
-                    | "is"
-                    | "as"
-                    | "asc"
-                    | "desc"
-                    | "offset"
-                    | "returning"
-                    | "on"
-            );
-            if !reserved {
-                self.advance()?;
-                return Ok(Some(name));
-            }
+        // Bare alias: PostgreSQL's `BareColLabel`.
+        if let Tok::Ident(name) = self.peeked
+            && !requires_as_label(name)
+        {
+            self.advance()?;
+            return Ok(Some(name));
         }
         if let Tok::QuotedIdent(name) = self.peeked {
             self.advance()?;

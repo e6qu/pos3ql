@@ -969,6 +969,10 @@ fn assignment_targets_require_postgresql_assignment_casts() {
                 "UPDATE t SET a = ^(SELECT '1')",
                 "column \"a\" is of type integer but expression is of type text",
             ),
+            (
+                "INSERT INTO t (a) VALUES (^(SELECT '1'))",
+                "column \"a\" is of type integer but expression is of type text",
+            ),
         ] {
             let at = sql.find('^').unwrap();
             let written = sql.replacen('^', "", 1);

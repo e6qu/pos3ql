@@ -4081,14 +4081,6 @@ impl<'d> QueryScope<'d> {
             .map_err(|_| arena_full())?)
     }
 
-    /// Whether a full join merges a column, whose join alias variable is a
-    /// `COALESCE` of its sides.
-    pub(crate) fn has_full_merged(&self) -> bool {
-        self.merged[..self.n_merged]
-            .iter()
-            .any(|merged| merged.kind == crate::sql::ast::JoinKind::Full)
-    }
-
     /// The one column merged column `merged`'s join alias variable is, when
     /// it is a column of the merged type rather than a `COALESCE` or a
     /// coercion.

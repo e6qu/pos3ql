@@ -1973,6 +1973,7 @@ pub(crate) fn appended_select<'a>(
             windows: &[],
             written: crate::sql::ast::WrittenQuery::PLAIN,
             minmax_subquery: None,
+            instrument_origin: None,
             cursor_fraction: crate::sql::ast::CursorFraction::ALL,
         })
         .map_err(|_| arena_full())?;
@@ -2061,6 +2062,7 @@ pub(crate) fn set_query_select<'a>(
             windows: &[],
             written: crate::sql::ast::WrittenQuery::PLAIN,
             minmax_subquery: None,
+            instrument_origin: None,
             cursor_fraction: crate::sql::ast::CursorFraction::ALL,
         })
         .map(|select| &*select)

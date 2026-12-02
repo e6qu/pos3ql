@@ -1649,6 +1649,19 @@ PostgreSQL's grammar explains (`SELECT`, `VALUES`, `TABLE`, `INSERT`,
 `SELECT INTO`, `CREATE MATERIALIZED VIEW` and `REFRESH MATERIALIZED VIEW`)
 and raises PostgreSQL's syntax error at any other.
 
+`CREATE TABLE name [(columns)] AS EXECUTE prepared [(arguments)] [WITH [NO]
+DATA]` fills a new table from a prepared query, as PostgreSQL does: for
+example, after `PREPARE q(int) AS SELECT * FROM t WHERE a >= $1`, `CREATE
+TABLE recent AS EXECUTE q(10)` completes as `SELECT n`, and with `WITH NO
+DATA` as `SELECT 0`. The table's existence is checked first (`IF NOT EXISTS`
+skips with a notice, even for a missing prepared statement), then the
+statement, its arguments, and that it is a `SELECT`, `VALUES` or set query
+(`42809`, "prepared statement is not a SELECT"). `EXPLAIN` prints the
+prepared statement's plan. Two forms are rejected with `0A000` where
+PostgreSQL accepts them: `EXPLAIN ANALYZE` of one whose prepared statement is
+an `INSERT`, `UPDATE`, `DELETE` or `MERGE`, and the form inside a PL/pgSQL
+dynamic `EXECUTE`.
+
 Index names describe SQL behavior, not PostgreSQL's page layout; native index
 callbacks are not available. MVCC visibility and SQL rechecks decide every
 result. [Immutable index navigation](index-navigation.md) specifies pruning,

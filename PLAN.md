@@ -296,8 +296,39 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [x] A semi or anti join whose condition is an `OR` runs with pos3ql's own
   estimate instead of failing the query (`join search: ... is not
   supported`).
-- [ ] `CREATE TABLE ... AS EXECUTE name` (and its `EXPLAIN`) fails with a
-  syntax error at `EXECUTE`; it runs a prepared statement into a new table.
+- [x] `CREATE TABLE ... AS EXECUTE name [(arguments)]` runs a prepared
+  `SELECT`, `VALUES` or set query into a new table, with PostgreSQL's order
+  of checks (relation, then statement, arguments, then "prepared statement is
+  not a SELECT"), `IF NOT EXISTS`, column name lists, `WITH NO DATA`
+  (`SELECT 0`) and plan-cache counts; `EXPLAIN [ANALYZE]` prints the prepared
+  statement's plan. `EXPLAIN ANALYZE` of one whose prepared statement is not
+  a `SELECT` is rejected, and PL/pgSQL dynamic commands reject the form.
+- [x] `CREATE TABLE AS` with fewer column names than the query renames the
+  first columns; too many raise PostgreSQL's "too many column names were
+  specified".
+- [x] A target-list column takes a keyword as its label without `AS`
+  exactly when PostgreSQL's `BareColLabel` does: `SELECT 1 asc` labels the
+  column `asc`, while `SELECT 1 day` is a syntax error and `CREATE TABLE t AS
+  SELECT 1 WITH NO DATA` reads `WITH NO DATA` instead of a column `with`.
+- [x] An error about a scalar subquery (`UPDATE t SET a = (SELECT '1')`,
+  `INSERT ... VALUES ((SELECT '1'))`) reports PostgreSQL's position, its
+  opening parenthesis, also when a rewrite copied the subquery's query.
+- [x] No query fails because the join search's model lacks a shape (an
+  outside scan, an outer join order, a self-join removal it cannot apply, a
+  parenthesized or full `USING` join it does not read): the executor runs
+  its own join, which `EXPLAIN` prints. An analyzed join of columns with more
+  than 10000 most common values cannot occur (the statistics target's
+  limit) and is an internal error.
+- [x] An uncorrelated subquery in a write's join runs once: `MERGE`'s `ON`,
+  conditions and action values, and `UPDATE`/`DELETE ... FROM` conditions
+  keep one result per statement, and `EXPLAIN ANALYZE` counts it in the
+  subplan `EXPLAIN` prints (a rebound copy of a subquery counts as the
+  original). Subqueries in a `SELECT`'s join conditions are numbered before
+  its `WHERE`'s, as `preprocess_qual_conditions` numbers them.
+- [ ] `EXPLAIN ANALYZE` of an `UPDATE` or `DELETE ... FROM` whose condition
+  holds a subquery prints the join's nodes without counts: that statement
+  runs the per-target-row scan of the `FROM` items, not the join `EXPLAIN`
+  prints.
 - [x] Hash aggregates over more than seven grouping columns, with transition
   states outside the memory model (`json_agg`, `range_agg`, ordered-set,
   `array_agg` of arrays, `min`/`max` of arrays, records and bit strings), or

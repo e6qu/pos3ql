@@ -547,6 +547,9 @@ pub(super) struct ExplainActual {
     pub(super) serialization_micros: u64,
     pub(super) wal_records: u64,
     pub(super) wal_bytes: u64,
+    /// Whether the statement ran its plan: `CREATE TABLE AS ... WITH NO
+    /// DATA` creates its relation without (`NoMovementScanDirection`).
+    pub(super) plan_ran: bool,
 }
 
 pub(super) struct Plan<'a> {
@@ -731,8 +734,10 @@ impl<'a> Plan<'a> {
         }
         // The statement produces the top operator's rows. EXPLAIN's forward
         // cursor runs also pass every one through the extra Materialize.
-        if index == 0
-            || node.depth == 1 && cursor_material_input(&self.nodes[..self.count]) == Some(index)
+        if actual.plan_ran
+            && (index == 0
+                || node.depth == 1
+                    && cursor_material_input(&self.nodes[..self.count]) == Some(index))
         {
             return NodeActual::Ran(NodeCounters {
                 loops: 1,
@@ -1098,7 +1103,14 @@ fn sublinks_registered(expression: &Expr<'_>, correlated: bool) -> bool {
         registered &= sublink_query(node)
             .and_then(|select| registered_sublink(core::ptr::from_ref(select).cast()))
             .is_some_and(|plan| {
-                correlated || matches!(plan, crate::sql::catalog::deparse::SublinkPlan::InitPlan(_))
+                // A hashed subplan is uncorrelated: it reads only its
+                // operand's columns.
+                correlated
+                    || matches!(
+                        plan,
+                        crate::sql::catalog::deparse::SublinkPlan::InitPlan(_)
+                            | crate::sql::catalog::deparse::SublinkPlan::HashedSubPlan(_)
+                    )
             });
     });
     registered
@@ -6140,6 +6152,32 @@ fn plan_sublinks<'a>(
                 }
             });
         }
+    }
+    // `preprocess_qual_conditions` walks the join tree: each join's sides,
+    // then its `ON` condition; the `WHERE` condition last.
+    fn join_conditions<'e>(
+        from: &crate::sql::ast::FromClause<'e>,
+        visit: &mut dyn FnMut(&'e Expr<'e>),
+    ) {
+        fn side<'e>(item: &crate::sql::ast::TableRef<'e>, visit: &mut dyn FnMut(&'e Expr<'e>)) {
+            if item.join_members.is_some()
+                && let Some(inner) = item.subquery.and_then(|body| body.from.as_ref())
+            {
+                join_conditions(inner, visit);
+            }
+        }
+        side(&from.base, visit);
+        for join in from.joins {
+            side(&join.table, visit);
+            if let Some(on) = join.on {
+                visit_sublinks(on, visit);
+            }
+        }
+    }
+    if let Some(from) = statement.from.as_ref() {
+        join_conditions(from, &mut |node| {
+            let _ = found.push((node, SublinkOrigin::Where));
+        });
     }
     if let Some(condition) = statement.where_clause {
         visit_sublinks(condition, &mut |node| {
@@ -17393,11 +17431,7 @@ pub(super) fn lateral_subquery_plan<'a>(
     let planned = plan_select(storage, txid, select, None, block, arena);
     SUBPLAN_RELATIONS.with(|planned| planned.set(prior));
     pop_outer_relations(pushed);
-    let plan = match planned {
-        Ok(plan) => plan,
-        Err(error) if error.sqlstate == sqlstate::FEATURE_NOT_SUPPORTED => return Ok(None),
-        Err(error) => return Err(error),
-    };
+    let plan = planned?;
     Ok((plan.count > 0
         && plan.nodes[..plan.count]
             .iter()
@@ -17647,6 +17681,7 @@ pub(super) fn visit_rewritten_rows<E>(
                     serialization_micros: 0,
                     wal_records: 0,
                     wal_bytes: 0,
+                    plan_ran: actual.plan_ran,
                 }
             }
         })

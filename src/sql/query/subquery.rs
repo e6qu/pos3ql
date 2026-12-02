@@ -5316,6 +5316,46 @@ pub(crate) fn subquery_hooks_outer<'h, 'a: 'h>(
     subquery_hooks_with_outer(exprs, storage, txid, arena, params, Some(outer), sequences)
 }
 
+/// [`subquery_hooks_outer`] for an expression of a statement that keeps
+/// `statement`'s slots for its uncorrelated subqueries: each one reads its
+/// slot, run once when first read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn subquery_hooks_in_statement<'h, 'a: 'h>(
+    exprs: &[Option<&'a Expr<'a>>],
+    storage: &'h Storage,
+    txid: u32,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    outer: &'h dyn ColumnLookup<'a>,
+    statement: super::super::eval::StatementScope<'h, 'a>,
+    sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+) -> Result<SubqueryValues<'h, 'a>, SqlError> {
+    if statement.is_empty() {
+        return subquery_hooks_outer(exprs, storage, txid, arena, params, outer, sequences);
+    }
+    let mut nodes = ArenaList::new(arena);
+    for expression in exprs.iter().flatten() {
+        collect_subqueries(expression, &mut nodes)?;
+    }
+    let borrowed = eval_subquery_nodes(
+        nodes.as_slice(),
+        storage,
+        txid,
+        arena,
+        params,
+        SUBQUERY_DEPTH,
+        Some(outer),
+        statement,
+        sequences,
+        SubqueryTiming::FirstRead {
+            uncorrelated: false,
+            runs: DeferredRuns::Query(storage),
+        },
+        &[],
+    )?;
+    detach_subquery_values(borrowed, arena)
+}
+
 pub(crate) fn subquery_hooks_with_outer<'h, 'a: 'h>(
     exprs: &[Option<&'a Expr<'a>>],
     storage: &'h Storage,

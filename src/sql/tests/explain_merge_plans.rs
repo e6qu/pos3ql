@@ -395,3 +395,72 @@ PREPARE ep AS SELECT 1;",
         );
     }
 }
+
+/// An uncorrelated subquery of a write's join runs once per statement, and
+/// `EXPLAIN ANALYZE` counts it in the subplan it prints. PostgreSQL 18.6
+/// reports the same one loop (`loops=1`); its plans pull the `IN` up into
+/// a semi join or filter the source scan, a plan choice that is its own.
+#[test]
+fn write_join_subqueries_run_once() {
+    let (mut session, mut engine) = setup("subqueries-once", TABLES);
+    let analyze = "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) ";
+    for (statement, subplan) in [
+        (
+            "MERGE INTO mt t USING ms s ON t.a = s.a AND s.b IN (SELECT a FROM ms) \
+             WHEN MATCHED THEN UPDATE SET b = s.b",
+            "Seq Scan on ms (actual rows=50.00 loops=1)",
+        ),
+        (
+            "MERGE INTO mt t USING ms s ON t.a = s.a \
+             WHEN MATCHED THEN UPDATE SET b = (SELECT max(a) FROM ms)",
+            "Seq Scan on ms (actual rows=50.00 loops=1)",
+        ),
+        (
+            "UPDATE mt t SET b = s.b FROM ms s WHERE t.a = s.a AND s.b > (SELECT 3)",
+            "Result (actual rows=1.00 loops=1)",
+        ),
+        (
+            "UPDATE mt t SET b = s.b FROM ms s \
+             WHERE t.a = s.a AND s.b IN (SELECT a FROM ms WHERE a < 30)",
+            "Seq Scan on ms (actual rows=29.00 loops=1)",
+        ),
+        (
+            "UPDATE mt SET b = 1 WHERE b IN (SELECT a FROM ms) OR b < 0",
+            "Seq Scan on ms (actual rows=50.00 loops=1)",
+        ),
+    ] {
+        let lines =
+            data_rows(&session.success(&mut engine, &format!("{analyze}{statement}"), true));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.trim_start().trim_start_matches("->  ") == subplan),
+            "{statement}: {lines:#?}"
+        );
+    }
+}
+
+/// A subquery in a `SELECT`'s join condition is a subplan of the node
+/// that tests it, numbered before the `WHERE` condition's, as PostgreSQL
+/// 18.6 prints it.
+#[test]
+fn join_condition_subqueries_print_where_they_are_tested() {
+    let (mut session, mut engine) = setup("join-condition-subqueries", TABLES);
+    assert_eq!(
+        explain(
+            &mut session,
+            &mut engine,
+            "SELECT * FROM mt t JOIN ms s ON t.a = s.a AND (s.b IN (SELECT a FROM ms) OR s.b < 0)"
+        ),
+        [
+            "Hash Join",
+            "  Hash Cond: (t.a = s.a)",
+            "  ->  Seq Scan on mt t",
+            "  ->  Hash",
+            "        ->  Seq Scan on ms s",
+            "              Filter: ((ANY (b = (hashed SubPlan 1).col1)) OR (b < 0))",
+            "              SubPlan 1",
+            "                ->  Seq Scan on ms",
+        ]
+    );
+}

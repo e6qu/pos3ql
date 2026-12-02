@@ -22068,21 +22068,29 @@ impl Engine {
                 statement, arena, params, txn, sqlprep, cursors, guc, responder,
             ),
             Stmt::CreateTableAs {
+                execute: Some(execute),
+                ..
+            } => self.execute_table_as_prepared(
+                statement, *execute, arena, params, txn, sqlprep, guc, responder,
+            ),
+            Stmt::CreateTableAs {
                 name,
                 columns,
                 sql,
+                execute: None,
                 with_data,
                 if_not_exists,
                 kind,
                 options,
                 persistence,
             } => exec::create_table_as(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 columns,
                 sql,
+                exec::TableAsSource::Query,
                 *with_data,
                 *if_not_exists,
                 *kind,
@@ -22095,8 +22103,8 @@ impl Engine {
                 responder,
             ),
             Stmt::RefreshMaterializedView { name } => exec::refresh_materialized_view(
-                &mut self.storage,
-                &mut self.wal,
+                &self.storage,
+                &self.wal,
                 txn,
                 name,
                 guc.seq_session(),
@@ -24590,6 +24598,166 @@ impl Engine {
         }
     }
 
+    /// `CREATE TABLE ... AS EXECUTE name [(arguments)]` (`ExecuteQuery`
+    /// with an `IntoClause`): the relation's existence is checked first,
+    /// then the prepared statement and its arguments, then that it is a
+    /// query (`SELECT`, `VALUES` or a set operation), which fills the table.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_table_as_prepared(
+        &mut self,
+        statement: &Stmt<'_>,
+        execute: ast::TableAsExecute<'_>,
+        arena: &Arena,
+        params: &[Datum],
+        txn: &mut TxnState,
+        sqlprep: &mut SqlPreparedPool,
+        guc: &GucState,
+        responder: &mut Responder,
+    ) -> Result<Result<(), SqlError>, WireFull> {
+        let Stmt::CreateTableAs {
+            name,
+            columns,
+            with_data,
+            if_not_exists,
+            kind,
+            options,
+            persistence,
+            ..
+        } = statement
+        else {
+            unreachable!("only CREATE TABLE AS names a prepared statement")
+        };
+        // `CreateTableAsRelExists` runs before the statement is looked up.
+        match table_as_relation_exists(&self.storage, name, *persistence, txn.txid) {
+            Err(error) => return Ok(Err(error)),
+            Ok(true) if *if_not_exists => {
+                responder.notice(
+                    sqlstate::DUPLICATE_TABLE,
+                    stack_format!(128, "relation \"{}\" already exists, skipping", name.name)
+                        .as_str(),
+                )?;
+                responder.command_complete(kind.ddl_tag())?;
+                return Ok(Ok(()));
+            }
+            Ok(true) => {
+                return Ok(Err(sql_err!(
+                    sqlstate::DUPLICATE_TABLE,
+                    "relation \"{}\" already exists",
+                    name.name
+                )));
+            }
+            Ok(false) => {}
+        }
+        let prepared = execute.name;
+        let Some(text) = sqlprep.get(prepared) else {
+            return Ok(Err(prepared_statement_missing(prepared)));
+        };
+        let text = match arena.alloc_str(text) {
+            Ok(text) => text,
+            Err(_) => return Ok(Err(eval::arena_full())),
+        };
+        let bound_inputs = match sqlprep
+            .type_inputs(prepared)
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "prepared statement type inputs are missing"
+                )
+            })
+            .and_then(|bytes| {
+                arena
+                    .alloc_slice_copy(bytes)
+                    .map_err(|_| eval::arena_full())
+            }) {
+            Ok(bytes) => bytes,
+            Err(error) => return Ok(Err(error)),
+        };
+        // `EvaluateParams` checks the argument count, then evaluates them.
+        let (values, parameter_oids) = match self.prepared_arguments(
+            prepared,
+            execute.args,
+            params,
+            sqlprep,
+            arena,
+            txn.txid,
+            guc.seq_session(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => return Ok(Err(error)),
+        };
+        let source_bindings = match type_inputs::decode_session(bound_inputs, arena) {
+            Ok(bindings) => bindings,
+            Err(error) => return Ok(Err(error)),
+        };
+        let mut parser = match Parser::new(text, arena) {
+            Ok(parser) => parser,
+            Err(error) => return Ok(Err(parse_error_to_sql(&error))),
+        };
+        parser.set_type_inputs(source_bindings);
+        let query = match parser.next_stmt() {
+            Ok(Some(query)) => query,
+            Ok(None) => {
+                return Ok(Err(sql_err!(
+                    sqlstate::SYNTAX_ERROR,
+                    "prepared statement has no query"
+                )));
+            }
+            Err(error) => return Ok(Err(parse_error_to_sql(&error))),
+        };
+        // `GetCachedPlan` takes the plan before the query is checked.
+        let choice = sqlprep.choose_plan(prepared, guc.plan_cache_mode());
+        // Only a plain query fills the table (`CMD_SELECT`).
+        if !matches!(query, Stmt::Select(_) | Stmt::SetQuery(_)) {
+            return Ok(Err(sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "prepared statement is not a SELECT"
+            )));
+        }
+        let owner = sqlprep
+            .plan_owner(prepared)
+            .expect("a live SQL prepared statement owns its input plans");
+        let storage = &self.storage;
+        let wal = &self.wal;
+        type_input_plans::with_owner(owner, || {
+            type_inputs::with_source(
+                type_inputs::Source::RootCommand { statement: 0 },
+                text,
+                source_bindings,
+                || {
+                    let mut run = || {
+                        exec::with_bound_parameter_types(parameter_oids, || {
+                            exec::create_table_as(
+                                storage,
+                                wal,
+                                txn,
+                                name,
+                                columns,
+                                text,
+                                exec::TableAsSource::Prepared,
+                                *with_data,
+                                false,
+                                *kind,
+                                *options,
+                                *persistence,
+                                guc.search_path().as_str(),
+                                guc.seq_session(),
+                                arena,
+                                values,
+                                responder,
+                            )
+                        })
+                    };
+                    // A generic plan's access paths know no argument's value.
+                    if choice == prep::PlanChoice::Generic {
+                        eval::with_generic_plan_parameters(values, run)
+                    } else {
+                        run()
+                    }
+                },
+            )
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn execute_stmt_with_snapshot<'capture>(
         &mut self,
@@ -24778,6 +24946,7 @@ impl Engine {
                     Stmt::CreateTableAs {
                         name,
                         sql,
+                        execute,
                         if_not_exists,
                         persistence,
                         ..
@@ -24809,8 +24978,28 @@ impl Engine {
                             }
                             Ok(false) => {}
                         }
-                        match explain::table_as_query(sql, arena) {
-                            Ok(query) => (query, None),
+                        // `AS EXECUTE` explains the prepared statement's
+                        // plan (`ExplainExecuteQuery`).
+                        let query = match execute {
+                            Some(execute) => self
+                                .prepared_statement(
+                                    execute.name,
+                                    execute.args.len(),
+                                    sqlprep,
+                                    arena,
+                                    txn.txid,
+                                )
+                                .and_then(|statement| {
+                                    let types = sqlprep
+                                        .parameter_types(execute.name)
+                                        .expect("a parsed prepared statement exists")
+                                        .copy_into(arena)?;
+                                    Ok((statement, Some(types)))
+                                }),
+                            None => explain::table_as_query(sql, arena).map(|query| (query, None)),
+                        };
+                        match query {
+                            Ok(query) => query,
                             Err(error) => return Ok(Err(error)),
                         }
                     }
@@ -24830,7 +25019,15 @@ impl Engine {
                 // folds the argument values in, a generic one prints `$n`.
                 let mut prepared_params: &[Datum] = &[];
                 let mut custom_plan = false;
-                if let Stmt::ExecutePrepared { name, args } = statement {
+                let prepared_call = match &**statement {
+                    Stmt::ExecutePrepared { name, args } => Some((*name, *args)),
+                    Stmt::CreateTableAs {
+                        execute: Some(execute),
+                        ..
+                    } => Some((execute.name, execute.args)),
+                    _ => None,
+                };
+                if let Some((name, args)) = prepared_call {
                     prepared_params = match self.prepared_arguments(
                         name,
                         args,
@@ -24909,21 +25106,69 @@ impl Engine {
                     let touched_mark = txn.touched().len();
                     let started = std::time::Instant::now();
                     responder.begin_discard_query_output(options.serialize);
-                    let execution_params = if matches!(statement, Stmt::ExecutePrepared { .. }) {
+                    let execution_params = if prepared_call.is_some() {
                         prepared_params
                     } else {
                         params
                     };
-                    let generic = matches!(statement, Stmt::ExecutePrepared { .. }) && !custom_plan;
+                    let generic = prepared_call.is_some() && !custom_plan;
+                    // `CREATE TABLE ... AS EXECUTE` fills the table from the
+                    // prepared query with the arguments evaluated above.
+                    let executed = match &**statement {
+                        Stmt::CreateTableAs {
+                            execute: Some(execute),
+                            ..
+                        } => {
+                            if !matches!(planned_statement, Stmt::Select(_) | Stmt::SetQuery(_)) {
+                                responder.finish_discard_query_output();
+                                return Ok(Err(sql_err!(
+                                    sqlstate::FEATURE_NOT_SUPPORTED,
+                                    "EXPLAIN ANALYZE of CREATE TABLE AS EXECUTE of a prepared statement that is not a SELECT is not supported"
+                                )));
+                            }
+                            let text = sqlprep
+                                .get(execute.name)
+                                .expect("a parsed prepared statement exists");
+                            let text = match arena.alloc_str(text) {
+                                Ok(text) => text,
+                                Err(_) => return Ok(Err(eval::arena_full())),
+                            };
+                            let Stmt::CreateTableAs {
+                                name,
+                                columns,
+                                with_data,
+                                if_not_exists,
+                                kind,
+                                options,
+                                persistence,
+                                ..
+                            } = **statement
+                            else {
+                                unreachable!("matched above")
+                            };
+                            match arena.alloc(Stmt::CreateTableAs {
+                                name,
+                                columns,
+                                sql: text,
+                                execute: None,
+                                with_data,
+                                if_not_exists,
+                                kind,
+                                options,
+                                persistence,
+                            }) {
+                                Ok(executed) => &*executed,
+                                Err(_) => return Ok(Err(eval::arena_full())),
+                            }
+                        }
+                        Stmt::CreateTableAs { .. } => &**statement,
+                        _ => planned_statement,
+                    };
                     let mut run = || {
                         with_prepared_parameter_types(parameter_types, || {
                             let mut execute = || {
                                 self.execute_explained_statement(
-                                    if matches!(**statement, Stmt::CreateTableAs { .. }) {
-                                        statement
-                                    } else {
-                                        planned_statement
-                                    },
+                                    executed,
                                     arena,
                                     execution_params,
                                     txn,
@@ -24944,6 +25189,20 @@ impl Engine {
                     // The plan counts what each of its nodes does as the
                     // statement runs.
                     let execution = match (plan.as_mut(), rewritten.as_mut()) {
+                        // `WITH NO DATA` creates the relation without
+                        // running its plan.
+                        (Some(plan), _)
+                            if matches!(
+                                **statement,
+                                Stmt::CreateTableAs {
+                                    with_data: false,
+                                    ..
+                                }
+                            ) =>
+                        {
+                            let ran = run();
+                            plan.analyze(arena, *options, || ()).map(|()| ran)
+                        }
                         (Some(plan), _) => plan.analyze(arena, *options, run),
                         (None, Some(queries)) => explain::analyze_rewritten(
                             queries,
@@ -24973,6 +25232,13 @@ impl Engine {
                             Err(error) => return Ok(Err(error)),
                         };
                     Some(explain::ExplainActual {
+                        plan_ran: !matches!(
+                            **statement,
+                            Stmt::CreateTableAs {
+                                with_data: false,
+                                ..
+                            }
+                        ),
                         rows: explained_root_rows(planned_statement, output.rows),
                         elapsed_micros,
                         serialized_bytes: output.serialized_bytes,
@@ -25844,9 +26110,16 @@ impl Engine {
                 responder,
             ),
             Stmt::CreateTableAs {
+                execute: Some(execute),
+                ..
+            } => self.execute_table_as_prepared(
+                statement, *execute, arena, params, txn, sqlprep, guc, responder,
+            ),
+            Stmt::CreateTableAs {
                 name,
                 columns,
                 sql,
+                execute: None,
                 with_data,
                 if_not_exists,
                 kind,
@@ -25859,6 +26132,7 @@ impl Engine {
                 name,
                 columns,
                 sql,
+                exec::TableAsSource::Query,
                 *with_data,
                 *if_not_exists,
                 *kind,

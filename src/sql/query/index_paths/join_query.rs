@@ -1785,109 +1785,7 @@ pub(crate) fn modeled_join<'a>(
     let modeled = modeled_join_written(
         storage, txid, statement, written, scope, params, arena, planning,
     )?;
-    // A `USING` or `NATURAL` join beside a parenthesized join, or one in a
-    // parenthesized join nested in another, that the search does not read
-    // would run in pos3ql's own join order.
-    if modeled.is_none() && unread_parenthesized_using(storage, txid, written, arena)? {
-        // Parse analysis reports its own errors first.
-        let mark = arena.mark();
-        let analyzed =
-            QueryScope::resolve_schema_with_join_conditions(storage, written, txid, arena, None)
-                .and_then(|resolved| {
-                    crate::sql::query::validate_static_grouping(
-                        statement, &resolved, None, storage, txid, arena,
-                    )
-                });
-        // SAFETY: the analysis holds no arena data past its result.
-        unsafe { arena.rewind_to(mark) };
-        analyzed?;
-        return Err(crate::sql_err!(
-            crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-            "a parenthesized join's USING or NATURAL join in this query is not supported by the join search"
-        ));
-    }
     Ok(modeled)
-}
-
-/// Whether `written` joins a parenthesized join by `USING` or `NATURAL`,
-/// or holds a parenthesized join with such a join inside another
-/// parenthesized join, its base relations all plain tables the join
-/// search plans.
-fn unread_parenthesized_using<'a>(
-    storage: &Storage,
-    txid: u32,
-    written: &'a FromClause<'a>,
-    arena: &'a Arena,
-) -> Result<bool, SqlError> {
-    fn items<'f, 'a>(from: &'f FromClause<'a>) -> impl Iterator<Item = &'f TableRef<'a>> + Clone {
-        core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table))
-    }
-    fn inner<'a>(item: &TableRef<'a>) -> Option<&'a FromClause<'a>> {
-        item.join_members?;
-        item.subquery.and_then(|body| body.from.as_ref())
-    }
-    fn holds_using(from: &FromClause<'_>) -> bool {
-        from.joins
-            .iter()
-            .any(|join| join.using.is_some() || join.natural)
-            || items(from).filter_map(inner).any(holds_using)
-    }
-    let beside = items(written).any(|item| inner(item).is_some())
-        && written
-            .joins
-            .iter()
-            .any(|join| join.using.is_some() || join.natural);
-    let nested = items(written)
-        .filter_map(inner)
-        .any(|body| items(body).filter_map(inner).any(holds_using));
-    if !beside && !nested {
-        return Ok(false);
-    }
-    fn leaves<'a>(
-        table: &'a TableRef<'a>,
-        out: &mut crate::mem::arena::ArenaList<'a, &'a TableRef<'a>>,
-    ) -> Result<(), SqlError> {
-        match inner(table) {
-            Some(body) => {
-                for item in items(body) {
-                    leaves(item, out)?;
-                }
-                Ok(())
-            }
-            None => out.push(table).map_err(|_| crate::sql::eval::arena_full()),
-        }
-    }
-    let mark = arena.mark();
-    let mut out = crate::mem::arena::ArenaList::new(arena);
-    for item in items(written) {
-        leaves(item, &mut out)?;
-    }
-    let out = out.as_slice();
-    let joins = arena
-        .alloc_slice_with(out.len() - 1, |at| crate::sql::ast::Join {
-            table: *out[at + 1],
-            kind: JoinKind::Comma,
-            on: None,
-            using: None,
-            natural: false,
-        })
-        .map_err(|_| crate::sql::eval::arena_full())?;
-    let from = &*arena
-        .alloc(FromClause {
-            base: *out[0],
-            joins,
-        })
-        .map_err(|_| crate::sql::eval::arena_full())?;
-    // Members that do not resolve as one FROM list (a lateral reference)
-    // are not plain tables.
-    let plain = match QueryScope::resolve_schema(storage, from, txid, arena, None) {
-        Ok(members) => (0..members.n)
-            .all(|table| plain_table(storage, txid, &members, table, source(from, table))),
-        Err(_) => false,
-    };
-    // SAFETY: the answer holds no arena data.
-    unsafe { arena.rewind_to(mark) };
-    Ok(plain)
 }
 
 /// [`modeled_join`] of the written FROM `written`.
@@ -1903,21 +1801,9 @@ fn modeled_join_written<'a>(
     planning: &Arena,
 ) -> Result<Option<ModeledJoin<'a>>, SqlError> {
     let Some(from) = nested_members(written, arena)? else {
-        let modeled = modeled_join_over(
+        return modeled_join_over(
             storage, txid, statement, written, scope, params, arena, planning,
-        )?;
-        if modeled.is_none()
-            && scope.has_full_merged()
-            && (0..scope.n)
-                .all(|table| plain_table(storage, txid, scope, table, source(written, table)))
-        {
-            // Its rows and their order would be pos3ql's join order's.
-            return Err(crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "a full join's merged USING column in this query is not supported by the join search"
-            ));
-        }
-        return Ok(modeled);
+        );
     };
     // A parenthesized join's members are the join's relations, each its
     // own scope entry; its written entry's columns are theirs in order.
@@ -2832,7 +2718,7 @@ fn modeled_join_over<'p, 'a: 'p>(
             removed: Relids::EMPTY,
         }
     } else {
-        remove_self_joins(
+        match remove_self_joins(
             storage,
             txid,
             scope,
@@ -2843,7 +2729,10 @@ fn modeled_join_over<'p, 'a: 'p>(
             removed | lateral_relids,
             arena,
             planning,
-        )?
+        )? {
+            Some(joins) => joins,
+            None => return Ok(None),
+        }
     };
     let quals = &quals[..=tree.qual_count];
     // A merged self-join's conditions read the kept scan's columns.
@@ -4391,14 +4280,8 @@ fn modeled_join_over<'p, 'a: 'p>(
                 Planned::Join(paths) => paths,
                 // Single-relation windows and presorted aggregates can
                 // still use the executor's own scan of this relation.
-                Planned::Outside(_) if n == 1 => return Ok(None),
-                Planned::Outside(shape) => {
-                    return Err(crate::sql_err!(
-                        crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                        "join search: {} is not supported",
-                        shape
-                    ));
-                }
+                // A scan outside the model leaves the query to the
+                // executor's own join.
                 _ => return Ok(None),
             };
             if pass < 2 {
@@ -5535,19 +5418,10 @@ fn modeled_join_over<'p, 'a: 'p>(
     };
     // The search works in the planning memory; the plan it chose is copied
     // out of it.
-    // A shape the search does not reproduce is rejected rather than run in
-    // another join order.
-    let plan = match super::joins::search(&problem, &reader, planning)? {
-        Ok(plan) => plan,
-        // Removed joins left one relation, which runs as its scan.
-        Err(_) if problem.rels.len() < 2 => return Ok(None),
-        Err(outside) => {
-            return Err(crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "join search: {} is not supported",
-                outside
-            ));
-        }
+    // A shape outside the search's model runs as the executor's own join,
+    // which `EXPLAIN` then prints.
+    let Ok(plan) = super::joins::search(&problem, &reader, planning)? else {
+        return Ok(None);
     };
     let plan = plan.copy_into(arena, planning)?;
     // The grouping the plan chose: its keys as the `GROUP BY` names them.
@@ -5983,13 +5857,13 @@ fn remove_self_joins<'p, 'a>(
     removed: Relids,
     arena: &'a Arena,
     planning: &'p Arena,
-) -> Result<SelfJoins<'a>, SqlError> {
+) -> Result<Option<SelfJoins<'a>>, SqlError> {
     let mut joins = SelfJoins {
         kept_for: per_relation(arena, scope.n, None)?,
         removed: Relids::EMPTY,
     };
     if crate::sql::guc::planner_value("enable_self_join_elimination") == 0.0 {
-        return Ok(joins);
+        return Ok(Some(joins));
     }
     // The pairs found not unique when all their join clauses were
     // self-join clauses (`non_unique_for_rels`), by kept relation.
@@ -6021,7 +5895,7 @@ fn remove_self_joins<'p, 'a>(
             }
             candidates &= !group;
             while group.count_ones() >= 2 {
-                let gone = remove_self_joins_one_group(
+                let Some(gone) = remove_self_joins_one_group(
                     storage,
                     txid,
                     scope,
@@ -6033,7 +5907,10 @@ fn remove_self_joins<'p, 'a>(
                     non_unique,
                     arena,
                     planning,
-                )?;
+                )?
+                else {
+                    return Ok(None);
+                };
                 group &= !gone;
                 if gone == Relids::EMPTY {
                     break;
@@ -6041,11 +5918,11 @@ fn remove_self_joins<'p, 'a>(
             }
         }
     }
-    Ok(joins)
+    Ok(Some(joins))
 }
 
 /// `remove_self_joins_one_group` of `group`, scans of one table: the
-/// relations removed.
+/// relations removed, or None for a removal outside the model.
 #[allow(clippy::too_many_arguments)]
 fn remove_self_joins_one_group<'p, 'a>(
     storage: &Storage,
@@ -6059,7 +5936,7 @@ fn remove_self_joins_one_group<'p, 'a>(
     non_unique: &mut [Relids],
     arena: &'a Arena,
     planning: &'p Arena,
-) -> Result<Relids, SqlError> {
+) -> Result<Option<Relids>, SqlError> {
     let mut result = Relids::EMPTY;
     let members =
         |relids: Relids| (0..scope.n).filter(move |&rel| relids & Relids::of(rel) != Relids::EMPTY);
@@ -6226,12 +6103,8 @@ fn remove_self_joins_one_group<'p, 'a>(
                 match prepared.remove_self_join(r as u8, k as u8, planning) {
                     Ok(moved) => moved,
                     Err(join_tree::ARENA) => return Err(crate::sql::eval::arena_full()),
-                    Err(reason) => {
-                        return Err(crate::sql_err!(
-                            crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                            "removing a self-join ({reason}) is not supported"
-                        ));
-                    }
+                    // The query runs as the executor's own join.
+                    Err(_) => return Ok(None),
                 };
             // `add_non_redundant_clauses`: each restriction unless `k`
             // holds it or one of its class, and unless it is `IS NOT NULL`
@@ -6304,7 +6177,7 @@ fn remove_self_joins_one_group<'p, 'a>(
         }
     }
     joins.removed |= result;
-    Ok(result)
+    Ok(Some(result))
 }
 
 fn and<'a>(
@@ -6944,10 +6817,11 @@ impl JoinStatistics for RelStatistics<'_, '_, '_> {
         };
         let (count1, count2) = (mcv1.mcv_len(), mcv2.mcv_len());
         let mut matched2 = [false; 10_000];
+        // A statistics target of at most 10000 bounds the list.
         if count2 > matched2.len() {
             return Err(crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "a join of columns with more than 10000 most common values is not supported"
+                crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                "a most common values list exceeds the largest statistics target"
             ));
         }
         let mut matched1_freq = 0.0;
@@ -7063,10 +6937,11 @@ impl JoinStatistics for RelStatistics<'_, '_, '_> {
         // Only the first `nd2` common values of the inner side can appear.
         let count2 = (mcv2.mcv_len() as f64).min(nd2) as usize;
         let mut matched2 = [false; 10_000];
+        // A statistics target of at most 10000 bounds the list.
         if count2 > matched2.len() {
             return Err(crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "a join of columns with more than 10000 most common values is not supported"
+                crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                "a most common values list exceeds the largest statistics target"
             ));
         }
         let mut matched_frequency = 0.0;

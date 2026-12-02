@@ -377,7 +377,11 @@ index scan read in part counts the rows its filter removed before each row
 the join fetched (`1002`). A `LATERAL` subquery the join stops reading early
 counts every row pos3ql read from it. Joins outside the search run in the
 retained reader's own
-nested-loop and hash levels, in FROM order, up to eight items.
+nested-loop and hash levels, in FROM order, up to eight items. A shape the
+search does not model (a scan it cannot plan, an outer join order, a
+self-join removal it cannot apply, a parenthesized or full `USING` join it
+does not read) never fails the query: it runs there, and `EXPLAIN` prints
+that join.
 [PLAN.md](../PLAN.md#pause-and-resume-the-remaining-paths) lists the work
 that moves every plan onto pull nodes.
 

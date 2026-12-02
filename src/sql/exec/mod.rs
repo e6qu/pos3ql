@@ -36731,9 +36731,16 @@ fn execute_bound_plpgsql_utility<'a>(
                     responder,
                 ),
                 Stmt::CreateTableAs {
+                    execute: Some(_), ..
+                } => sql_fail(sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "CREATE TABLE AS EXECUTE is not supported in PL/pgSQL dynamic commands"
+                )),
+                Stmt::CreateTableAs {
                     name,
                     columns,
                     sql,
+                    execute: None,
                     with_data,
                     if_not_exists,
                     kind,
@@ -36746,6 +36753,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     name,
                     columns,
                     sql,
+                    super::exec::TableAsSource::Query,
                     *with_data,
                     *if_not_exists,
                     *kind,
@@ -37785,6 +37793,13 @@ fn execute_plpgsql_dynamic_explain(
             let (row_wal_records, row_wal_bytes) =
                 engine.explained_row_wal_stats(txn, touched_mark)?;
             Some(super::explain::ExplainActual {
+                plan_ran: !matches!(
+                    planned.statement,
+                    Stmt::CreateTableAs {
+                        with_data: false,
+                        ..
+                    }
+                ),
                 rows: super::explained_root_rows(planned.statement, output.rows),
                 elapsed_micros,
                 serialized_bytes: output.serialized_bytes,
@@ -62762,6 +62777,16 @@ fn create_table_as_rows<'a>(
 /// CREATE TABLE ... AS <query> [WITH [NO] DATA]: build a table from the query's
 /// output schema, then populate it by running the query once.
 #[allow(clippy::too_many_arguments)]
+/// Where `CREATE TABLE AS` takes its query from: written in the statement,
+/// or a prepared statement's (`AS EXECUTE`), which runs to fetch no row
+/// under `WITH NO DATA` and so completes as `SELECT 0`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TableAsSource {
+    Query,
+    Prepared,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn create_table_as(
     storage: &Storage,
     wal: &Wal,
@@ -62769,6 +62794,7 @@ pub fn create_table_as(
     name: &crate::sql::ast::QualName,
     rename: &[&str],
     sql: &str,
+    source: TableAsSource,
     with_data: bool,
     if_not_exists: bool,
     kind: crate::sql::ast::CreateTableAsKind,
@@ -62851,11 +62877,11 @@ pub fn create_table_as(
     } else {
         crate::storage::StoredQueryDependencies::EMPTY
     };
-    if !rename.is_empty() && rename.len() != n_cols {
+    // Fewer names than columns rename the first ones (`ApplyColumnNames`).
+    if rename.len() > n_cols {
         return sql_fail(sql_err!(
             sqlstate::SYNTAX_ERROR,
-            "CREATE TABLE AS specifies too {} column names",
-            if rename.len() > n_cols { "many" } else { "few" }
+            "too many column names were specified"
         ));
     }
     // Build the backing table's definition from those columns.
@@ -62923,11 +62949,7 @@ pub fn create_table_as(
                 columns[i].type_oid
             ));
         };
-        let col_name = if rename.is_empty() {
-            columns[i].name
-        } else {
-            rename[i]
-        };
+        let col_name = rename.get(i).copied().unwrap_or(columns[i].name);
         if let Some(type_name) = ctype.rejected_column_pseudo_type() {
             return sql_fail(sql_err!(
                 sqlstate::INVALID_TABLE_DEFINITION,
@@ -63173,7 +63195,7 @@ pub fn create_table_as(
             Err(e) => return sql_fail(e),
         }
     }
-    if with_data {
+    if with_data || source == TableAsSource::Prepared {
         responder.command_complete(stack_format!(32, "SELECT {count}").as_str())?;
     } else {
         responder.command_complete(kind.ddl_tag())?;
@@ -85376,6 +85398,63 @@ impl<'d> MergeLookup<'d, '_> {
     }
 }
 
+/// The slots of a MERGE's uncorrelated subqueries (in `ON`, the `WHEN`
+/// conditions and the actions' values), which run once, when first read,
+/// as of the statement's start: each row's evaluation finds them.
+pub(super) fn merge_statement_subqueries<'h, 'a: 'h>(
+    statement: &crate::sql::ast::Merge<'a>,
+    storage: &'h Storage,
+    txn: &TxnState,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    outer: Option<&'h dyn ColumnLookup<'a>>,
+    seq_session: &crate::sql::guc::SeqSession,
+) -> Result<crate::sql::eval::StatementScope<'h, 'a>, SqlError> {
+    use crate::sql::ast::MergeActionRef as MergeAction;
+    let mut expressions = crate::mem::arena::ArenaList::new(arena);
+    let mut push =
+        |expression: &'a Expr<'a>| expressions.push(Some(expression)).map_err(|_| arena_full());
+    push(statement.on)?;
+    for when in statement.whens {
+        if let Some(condition) = when.condition() {
+            push(condition)?;
+        }
+        match when.action() {
+            MergeAction::Update(assignments) => {
+                for &(_, value) in assignments {
+                    push(value)?;
+                }
+            }
+            MergeAction::Insert { values, .. } => {
+                for &value in values {
+                    push(value)?;
+                }
+            }
+            MergeAction::Delete | MergeAction::DoNothing => {}
+        }
+    }
+    let subqueries = super::query::uncorrelated_subquery_hooks(
+        expressions.as_slice(),
+        storage,
+        txn.txid,
+        super::query::DeferredRuns::DataChange {
+            command: txn.command_id(),
+        },
+        arena,
+        params,
+        outer,
+        Some(&crate::sql::sequence::SeqEval::new(
+            storage,
+            seq_session,
+            txn.txid,
+        )),
+    )?;
+    Ok(crate::sql::eval::StatementScope {
+        slots: subqueries.deferred,
+        bindings: None,
+    })
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "MERGE expression and assignment context"
@@ -85387,18 +85466,21 @@ fn eval_merge_expression<'a, R: ColumnLookup<'a>>(
     seq_session: &crate::sql::guc::SeqSession,
     arena: &'a Arena,
     params: &[Datum<'a>],
+    statement: crate::sql::eval::StatementScope<'_, 'a>,
     row: &R,
     assignment: Option<(&ColumnMeta, PlannedAssignmentCast<'_>)>,
 ) -> Result<Datum<'a>, SqlError> {
     let value = {
         let expressions = [Some(expression)];
-        let subs = super::query::subquery_hooks_outer(
+        // The statement's uncorrelated subqueries run once, when first read.
+        let subs = super::query::subquery_hooks_in_statement(
             &expressions,
             storage,
             txid,
             arena,
             params,
             row,
+            statement,
             Some(&crate::sql::sequence::SeqEval::new(
                 storage,
                 seq_session,
@@ -86158,6 +86240,7 @@ fn merge_written_columns<Definition0: crate::storage::DefinitionBacking>(
 
 /// Whether a WHEN clause's `AND` condition holds for the candidate's row
 /// scope; a clause without one always applies.
+#[allow(clippy::too_many_arguments)]
 fn merge_condition_holds<'a, R: ColumnLookup<'a>>(
     when: &crate::sql::ast::MergeWhen<'a>,
     storage: &Storage,
@@ -86165,6 +86248,7 @@ fn merge_condition_holds<'a, R: ColumnLookup<'a>>(
     seq_session: &crate::sql::guc::SeqSession,
     arena: &'a Arena,
     params: &[Datum<'a>],
+    statement: crate::sql::eval::StatementScope<'_, 'a>,
     row: &R,
 ) -> Result<bool, SqlError> {
     let Some(condition) = when.condition() else {
@@ -86178,6 +86262,7 @@ fn merge_condition_holds<'a, R: ColumnLookup<'a>>(
             seq_session,
             arena,
             params,
+            statement,
             row,
             None
         )?,
@@ -86258,6 +86343,7 @@ pub(crate) fn merge_source<'a>(
         locking: &[],
         written: crate::sql::ast::WrittenQuery::PLAIN,
         minmax_subquery: None,
+        instrument_origin: None,
         cursor_fraction: crate::sql::ast::CursorFraction::ALL,
     };
     // Keep temporary source descriptions by value. Retaining full copies here
@@ -86508,6 +86594,18 @@ fn merge_target<'a>(
     let seq_session = services.seq_session;
     let coercion_txid = txn.txid;
     use crate::sql::ast::MergeActionRef as MergeAction;
+    let merge_subqueries = match merge_statement_subqueries(
+        statement,
+        storage,
+        txn,
+        arena,
+        params,
+        outer,
+        seq_session,
+    ) {
+        Ok(subqueries) => subqueries,
+        Err(error) => return sql_fail(error),
+    };
     let source_from = crate::sql::ast::FromClause {
         base: statement.source,
         joins: &[],
@@ -86875,6 +86973,7 @@ fn merge_target<'a>(
                     seq_session,
                     arena,
                     params,
+                    merge_subqueries,
                     &ProceduralMergeScope { row: &scope, outer },
                     None,
                 ) {
@@ -87163,6 +87262,7 @@ fn merge_target<'a>(
                 seq_session,
                 arena,
                 params,
+                merge_subqueries,
                 &ProceduralMergeScope {
                     row: &lookup,
                     outer,
@@ -87545,6 +87645,7 @@ fn merge_target<'a>(
                                 seq_session,
                                 arena,
                                 params,
+                                merge_subqueries,
                                 &ProceduralMergeScope {
                                     row: &source_ctx,
                                     outer,
@@ -87758,6 +87859,7 @@ fn merge_target<'a>(
                                 seq_session,
                                 arena,
                                 params,
+                                merge_subqueries,
                                 &ProceduralMergeScope {
                                     row: &lookup,
                                     outer,
@@ -87846,6 +87948,7 @@ fn merge_target<'a>(
                                             seq_session,
                                             arena,
                                             params,
+                                            merge_subqueries,
                                             &ProceduralMergeScope {
                                                 row: &latest,
                                                 outer,
@@ -87919,6 +88022,7 @@ fn merge_target<'a>(
                             seq_session,
                             arena,
                             params,
+                            merge_subqueries,
                             &ProceduralMergeScope {
                                 row: &lookup,
                                 outer,
@@ -88180,6 +88284,7 @@ fn merge_target<'a>(
                                             seq_session,
                                             arena,
                                             params,
+                                            merge_subqueries,
                                             &scope,
                                             Some((
                                                 &def.columns()[ci],
@@ -109482,6 +109587,24 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
 ) -> Result<DmlRowImages<'a>, SqlError> {
     let _snapshot = storage.dml_expression_snapshot(capture.command());
     scratch.clear();
+    // The condition's uncorrelated subqueries run once, when first read:
+    // each target row's scan of the FROM items finds their slots.
+    let where_subqueries = super::query::uncorrelated_subquery_hooks(
+        &[where_clause],
+        storage,
+        txid,
+        super::query::DeferredRuns::DataChange {
+            command: capture.command(),
+        },
+        arena,
+        params,
+        None,
+        hooks.sequences,
+    )?;
+    let where_subqueries = crate::sql::eval::StatementScope {
+        slots: where_subqueries.deferred,
+        bindings: None,
+    };
     let hash = target_hash
         .map(|plan| plan.build(storage, txid, arena))
         .transpose()?;
@@ -109546,7 +109669,10 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
                             where_clause,
                             arena,
                             params,
-                            &context,
+                            &crate::sql::eval::StatementSubqueryScope {
+                                row: &context,
+                                scope: where_subqueries,
+                            },
                             None,
                             target_hash_candidates(
                                 hash.as_ref(),
@@ -109572,7 +109698,10 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
                             &[],
                             arena,
                             params,
-                            &context,
+                            &crate::sql::eval::StatementSubqueryScope {
+                                row: &context,
+                                scope: where_subqueries,
+                            },
                             &mut |_| Ok(()),
                             None,
                             None,
@@ -109648,7 +109777,10 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
                                 where_clause,
                                 arena,
                                 params,
-                                &context,
+                                &crate::sql::eval::StatementSubqueryScope {
+                                    row: &context,
+                                    scope: where_subqueries,
+                                },
                                 None,
                                 target_hash_candidates(
                                     hash.as_ref(),
@@ -109669,7 +109801,10 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
                                 &[],
                                 arena,
                                 params,
-                                &context,
+                                &crate::sql::eval::StatementSubqueryScope {
+                                    row: &context,
+                                    scope: where_subqueries,
+                                },
                                 &mut |_| Ok(()),
                                 None,
                                 None,
@@ -110354,6 +110489,30 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
 ) -> Result<DmlRowImages<'a>, SqlError> {
     let _snapshot = storage.dml_expression_snapshot(capture.command());
     scratch.clear();
+    // The condition's uncorrelated subqueries run once, when first read:
+    // each target row's scan of the FROM items finds their slots.
+    let where_subqueries = super::query::uncorrelated_subquery_hooks(
+        &[where_clause],
+        storage,
+        txid,
+        super::query::DeferredRuns::DataChange {
+            command: capture.command(),
+        },
+        arena,
+        params,
+        None,
+        hooks.sequences,
+    )?;
+    // The enclosing statement's scope stays reachable beside them.
+    let enclosing = outer.statement_subqueries();
+    let where_subqueries = crate::sql::eval::StatementScope {
+        slots: if where_subqueries.deferred.is_empty() {
+            enclosing.slots
+        } else {
+            where_subqueries.deferred
+        },
+        bindings: enclosing.bindings,
+    };
     let hash = target_hash
         .map(|plan| plan.build(storage, txid, arena))
         .transpose()?;
@@ -110422,7 +110581,10 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
                             where_clause,
                             arena,
                             params,
-                            &scope,
+                            &crate::sql::eval::StatementSubqueryScope {
+                                row: &scope,
+                                scope: where_subqueries,
+                            },
                             None,
                             target_hash_candidates(
                                 hash.as_ref(),
@@ -110448,7 +110610,10 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
                             &[],
                             arena,
                             params,
-                            &scope,
+                            &crate::sql::eval::StatementSubqueryScope {
+                                row: &scope,
+                                scope: where_subqueries,
+                            },
                             &mut |_| Ok(()),
                             None,
                             None,
@@ -110526,7 +110691,10 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
                                 where_clause,
                                 arena,
                                 params,
-                                &scope,
+                                &crate::sql::eval::StatementSubqueryScope {
+                                    row: &scope,
+                                    scope: where_subqueries,
+                                },
                                 None,
                                 target_hash_candidates(
                                     hash.as_ref(),
@@ -110547,7 +110715,10 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
                                 &[],
                                 arena,
                                 params,
-                                &scope,
+                                &crate::sql::eval::StatementSubqueryScope {
+                                    row: &scope,
+                                    scope: where_subqueries,
+                                },
                                 &mut |_| Ok(()),
                                 None,
                                 None,

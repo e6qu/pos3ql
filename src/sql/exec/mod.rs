@@ -2139,7 +2139,7 @@ fn sequence_column_default(
 
 fn create_owned_sequence(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     mut plan: OwnedSequencePlan,
     persistence: crate::storage::RelationPersistence,
     txid: u32,
@@ -2222,7 +2222,7 @@ fn ensure_temporary_namespace(
 
 pub fn create_table(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     statement: &CreateTable,
     arena: &Arena,
@@ -2240,7 +2240,7 @@ struct ForeignTableCreation {
 
 fn create_table_kind(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     statement: &CreateTable,
     foreign: Option<ForeignTableCreation>,
@@ -2689,7 +2689,7 @@ fn create_table_kind(
 
 pub fn create_foreign_table(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     statement: &super::ast::CreateForeignTable<'_>,
     arena: &Arena,
@@ -3079,7 +3079,7 @@ pub(crate) fn call_postgres_fdw_validator(
 
 pub fn import_foreign_schema(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: &super::ast::ImportForeignSchema<'_>,
     arena: &Arena,
@@ -3315,7 +3315,7 @@ fn bounded_foreign_value(
 
 pub fn create_foreign_data_wrapper(
     storage: &Storage,
-    _wal: &mut Wal,
+    _wal: &Wal,
     txn: &mut TxnState,
     command: &super::ast::CreateForeignDataWrapper<'_>,
     responder: &mut Responder,
@@ -3381,7 +3381,7 @@ pub fn create_foreign_data_wrapper(
 
 pub fn create_foreign_server(
     storage: &Storage,
-    _wal: &mut Wal,
+    _wal: &Wal,
     txn: &mut TxnState,
     command: &super::ast::CreateForeignServer<'_>,
     responder: &mut Responder,
@@ -3587,7 +3587,7 @@ fn require_user_mapping_authority(
 
 pub fn create_user_mapping(
     storage: &Storage,
-    _wal: &mut Wal,
+    _wal: &Wal,
     txn: &mut TxnState,
     command: &super::ast::CreateUserMapping<'_>,
     responder: &mut Responder,
@@ -3852,7 +3852,7 @@ fn alter_foreign_owner(
 
 pub fn alter_foreign_data_wrapper(
     storage: &Storage,
-    _wal: &mut Wal,
+    _wal: &Wal,
     txn: &mut TxnState,
     name: &str,
     action: super::ast::AlterForeignDataWrapperAction<'_>,
@@ -3976,7 +3976,7 @@ pub fn alter_foreign_data_wrapper(
 
 pub fn alter_foreign_server(
     storage: &Storage,
-    _wal: &mut Wal,
+    _wal: &Wal,
     txn: &mut TxnState,
     name: &str,
     action: super::ast::AlterForeignServerAction<'_>,
@@ -4077,7 +4077,7 @@ pub fn alter_foreign_server(
 
 pub fn alter_user_mapping(
     storage: &Storage,
-    _wal: &mut Wal,
+    _wal: &Wal,
     txn: &mut TxnState,
     command: &super::ast::AlterUserMapping<'_>,
     responder: &mut Responder,
@@ -4169,7 +4169,7 @@ fn mark_user_mapping_drop(
 
 pub fn drop_user_mapping(
     storage: &Storage,
-    _wal: &mut Wal,
+    _wal: &Wal,
     txn: &mut TxnState,
     command: &super::ast::DropUserMapping<'_>,
     responder: &mut Responder,
@@ -4234,7 +4234,7 @@ pub fn drop_user_mapping(
 #[allow(clippy::too_many_arguments)]
 fn drop_foreign_table_slot(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -4279,7 +4279,7 @@ fn drop_foreign_table_slot(
 #[allow(clippy::too_many_arguments)]
 fn mark_foreign_server_drop(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -4363,7 +4363,7 @@ fn mark_foreign_server_drop(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_foreign_server(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -4420,7 +4420,7 @@ pub(crate) fn drop_foreign_server(
 #[allow(clippy::too_many_arguments)]
 fn drop_foreign_servers(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -4475,7 +4475,7 @@ fn drop_foreign_servers(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_foreign_data_wrapper(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -4532,7 +4532,7 @@ pub(crate) fn drop_foreign_data_wrapper(
 #[allow(clippy::too_many_arguments)]
 fn drop_foreign_data_wrappers(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -4635,7 +4635,7 @@ fn drop_foreign_data_wrappers(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_foreign_table(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     statement: &DropTable<'_>,
@@ -4667,7 +4667,7 @@ pub(crate) struct ForeignTableAlterRuntime<'a> {
 
 pub(crate) fn alter_foreign_table(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     statement: &AlterTable<'_>,
     runtime: ForeignTableAlterRuntime<'_>,
@@ -4688,7 +4688,7 @@ pub(crate) fn alter_foreign_table(
 /// completes with its own tag.
 fn alter_foreign_table_as(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     statement: &AlterTable<'_>,
     runtime: ForeignTableAlterRuntime<'_>,
@@ -7721,7 +7721,7 @@ impl CopiedIndex {
 /// Recreates secondary indexes through the shared creation and cleanup boundary.
 fn copy_like_indexes<Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     statement: &CreateTable,
     def: &crate::storage::TableDefinition<Definition0>,
@@ -7872,7 +7872,7 @@ fn copy_like_indexes<Definition0: crate::storage::DefinitionBacking>(
 
 fn copy_like_statistics<Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     statement: &CreateTable,
     target: &crate::storage::TableDefinition<Definition0>,
@@ -7967,7 +7967,7 @@ fn copy_like_statistics<Definition0: crate::storage::DefinitionBacking>(
 /// comments are staged alongside those catalog objects as they are created.
 fn copy_like_comments<Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     statement: &CreateTable,
     target: &crate::storage::TableDefinition<Definition0>,
@@ -8092,7 +8092,7 @@ fn copy_like_comments<Definition0: crate::storage::DefinitionBacking>(
 
 fn copy_comment_if_present(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     source: CommentIdentity,
     target: CommentIdentity,
@@ -9808,7 +9808,7 @@ fn undefined_kind(kind: &str, name: &str) -> SqlError {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_table(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     statement: &DropTable,
@@ -10198,7 +10198,7 @@ fn row_type_domains<'a>(
 #[allow(clippy::too_many_arguments)]
 fn drop_row_type_domains(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     (relation_kind, relation_name): (&str, SqlName),
     creation: crate::storage::TypeCreation,
@@ -10253,7 +10253,7 @@ fn drop_row_type_domains(
 #[allow(clippy::too_many_arguments)]
 fn drop_row_type_users(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     relation_kind_name: (&str, SqlName),
     relation: crate::storage::RowTypeRelation,
@@ -10296,7 +10296,7 @@ fn drop_row_type_users(
 #[allow(clippy::too_many_arguments)]
 fn drop_row_type_columns(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     (relation_kind, relation_name): (&str, SqlName),
     creation: crate::storage::TypeCreation,
@@ -10484,7 +10484,7 @@ fn drop_row_type_columns(
 #[allow(clippy::too_many_arguments)]
 fn drop_table_kind_with_columns(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     statement: &DropTable,
     expected_kind: Option<crate::storage::TableKind>,
@@ -11165,7 +11165,7 @@ fn drop_table_kind_with_columns(
 /// journaled and transactional like table DDL.
 pub fn create_schema(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &str,
     authorization: Option<&str>,
@@ -11284,7 +11284,7 @@ pub fn create_schema(
 /// operation so recovery never expresses it as a drop/create pair.
 pub fn alter_schema(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &str,
     action: crate::sql::ast::AlterSchemaAction<'_>,
@@ -11689,7 +11689,7 @@ pub fn alter_materialized_view_extension_dependency(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn alter_materialized_view(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     name: QualName<'_>,
@@ -12492,7 +12492,7 @@ pub struct CreateRoleRequest<'a> {
 
 pub fn create_role(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     request: CreateRoleRequest<'_>,
     guc: &crate::sql::guc::GucState,
@@ -12674,7 +12674,7 @@ pub fn create_role(
 
 fn stage_role_membership(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     role: usize,
     member: usize,
@@ -12724,7 +12724,7 @@ fn stage_role_membership(
 
 pub fn alter_role(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     specification: crate::sql::ast::RoleSpecification<'_>,
     options: &crate::sql::ast::RoleOptions<'_>,
@@ -12833,7 +12833,7 @@ pub fn alter_role(
 #[allow(clippy::too_many_arguments)]
 pub fn alter_role_setting(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     written_role: Option<crate::sql::ast::RoleSpecification<'_>>,
     written_database: Option<&str>,
@@ -12996,7 +12996,7 @@ pub fn alter_role_setting(
 
 fn stage_role_setting(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scope: crate::storage::RoleSettingScope,
     name: SqlName,
@@ -13051,7 +13051,7 @@ fn stage_role_setting(
 
 fn stage_system_setting(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: SqlName,
     value: Option<crate::util::StackStr<{ crate::storage::ROLE_SETTING_VALUE_MAX }>>,
@@ -13086,7 +13086,7 @@ fn stage_system_setting(
 
 pub fn alter_system(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: Option<&str>,
     raw: Option<&str>,
@@ -13164,7 +13164,7 @@ pub fn alter_system(
 
 pub fn rename_role(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     specification: crate::sql::ast::RoleSpecification<'_>,
     new_name: &str,
@@ -13386,7 +13386,7 @@ fn role_dependency_detail(
 )]
 pub fn drop_role(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     guc: &crate::sql::guc::GucState,
     names: &[&str],
@@ -13735,7 +13735,7 @@ pub struct GrantRoleRequest<'a> {
 
 pub fn grant_role(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     request: GrantRoleRequest<'_>,
     arena: &Arena,
@@ -13942,7 +13942,7 @@ pub struct RevokeRoleRequest<'a> {
 
 pub fn revoke_role(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     request: RevokeRoleRequest<'_>,
     arena: &Arena,
@@ -14133,7 +14133,7 @@ pub fn revoke_role(
 
 fn cascade_role_membership_grants(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     role: usize,
     first_grantor: usize,
@@ -14928,7 +14928,7 @@ fn resolve_owned_roles(
 
 pub fn reassign_owned(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     roles: &[&str],
     new_owner: &str,
@@ -15538,7 +15538,7 @@ fn drop_owned_privileges(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_owned(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     roles: &[&str],
@@ -15588,7 +15588,7 @@ pub(crate) fn drop_owned(
 #[allow(clippy::too_many_arguments)]
 fn drop_owned_objects(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     roles: &[&str],
@@ -16424,7 +16424,7 @@ fn drop_owned_objects(
             responder.without_command_complete(|responder| {
                 drop_collation(
                     storage,
-                    &mut *wal,
+                    &*wal,
                     txn,
                     scratch,
                     &qualified,
@@ -16466,9 +16466,7 @@ fn drop_owned_objects(
         };
         let outcome = run_as_role(owner, || {
             responder.without_command_complete(|responder| {
-                drop_conversion(
-                    storage, &mut *wal, txn, &qualified, false, cascade, responder,
-                )
+                drop_conversion(storage, &*wal, txn, &qualified, false, cascade, responder)
             })
         });
         match outcome {
@@ -18243,7 +18241,7 @@ pub(crate) enum SchemaDropTarget<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_schema(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     target: SchemaDropTarget<'_>,
@@ -19838,7 +19836,7 @@ pub(crate) fn drop_schema(
                         responder.without_command_complete(|responder| {
                             drop_collation(
                                 storage,
-                                &mut *wal,
+                                &*wal,
                                 txn,
                                 scratch,
                                 &qualified,
@@ -19878,9 +19876,7 @@ pub(crate) fn drop_schema(
                     };
                     let outcome = run_as_role(owner, || {
                         responder.without_command_complete(|responder| {
-                            drop_conversion(
-                                storage, &mut *wal, txn, &qualified, false, true, responder,
-                            )
+                            drop_conversion(storage, &*wal, txn, &qualified, false, true, responder)
                         })
                     });
                     match outcome {
@@ -20408,7 +20404,7 @@ pub(crate) fn drop_schema(
 
 fn remove_schema_from_publications(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     schema_slot: u8,
 ) -> Result<(), SqlError> {
@@ -20473,7 +20469,7 @@ fn remove_schema_from_publications(
 #[allow(clippy::too_many_arguments)]
 pub fn create_publication(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     name: &str,
     all_tables: bool,
@@ -20653,7 +20649,7 @@ fn publication_schemas(
 
 pub fn drop_publication(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     names: &[&str],
     if_exists: bool,
@@ -20717,7 +20713,7 @@ pub struct CreateSubscriptionCommand<'a> {
 
 pub(crate) fn create_subscription(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     command: CreateSubscriptionCommand<'_>,
     context: SubscriptionDropContext,
@@ -21200,7 +21196,7 @@ fn connect_subscription_publisher(
 /// with the subscription and undone with its transaction.
 fn record_created_subscription_relations(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     slot: usize,
     tables: &[usize],
@@ -21241,7 +21237,7 @@ fn record_created_subscription_relations(
 
 pub fn alter_subscription(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     name: &str,
     action: crate::sql::ast::AlterSubscriptionAction<'_>,
@@ -21676,7 +21672,7 @@ fn subscription_publication_change(
 
 fn stage_subscription_refresh(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     slot: usize,
     name: &str,
@@ -21732,7 +21728,7 @@ struct SubscriptionDefinitionUpdate<'a> {
 
 fn alter_subscription_definition(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     update: SubscriptionDefinitionUpdate<'_>,
 ) -> Result<(), SqlError> {
@@ -21791,7 +21787,7 @@ pub(crate) enum SubscriptionDropContext {
 /// transaction block.
 pub(crate) fn drop_subscription(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     name: &str,
     if_exists: bool,
@@ -21904,7 +21900,7 @@ pub(crate) fn drop_subscription(
 /// so recovery has no dependence on the prior catalog image.
 pub fn alter_publication(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     name: &str,
     action: crate::sql::ast::AlterPublicationAction<'_>,
@@ -25456,7 +25452,6 @@ fn run_atomic_sql_procedure<'a>(
             let (storage, txn, _, services) = context.dml_parts();
             let seq_session = services.seq_session;
             let _command = txn.enter_trigger_sql(storage)?;
-            let storage = &*storage;
             let sequences = crate::sql::sequence::SeqEval::new(storage, seq_session, txid);
             super::query::execute_bound_routine_query(
                 &query,
@@ -35710,7 +35705,7 @@ fn execute_bound_plpgsql_utility<'a>(
                             |engine, txn, _, _, _, responder| {
                                 super::exec::create_schema(
                                     &engine.storage,
-                                    &mut engine.wal,
+                                    &engine.wal,
                                     txn,
                                     name,
                                     authorization,
@@ -35798,7 +35793,7 @@ fn execute_bound_plpgsql_utility<'a>(
                                         |engine, txn, _, _, _, responder| {
                                             super::exec::create_view(
                                                 &engine.storage,
-                                                &mut engine.wal,
+                                                &engine.wal,
                                                 txn,
                                                 super::exec::CreateViewCommand {
                                                     name: view_name,
@@ -35876,7 +35871,7 @@ fn execute_bound_plpgsql_utility<'a>(
             |engine, txn, sqlprep, cursors, guc, responder| match query.statement {
                 Stmt::CreateTable(command) => super::exec::create_table(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     context.arena,
@@ -35884,7 +35879,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::DropTable(command) => super::exec::drop_table(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     command,
@@ -35898,7 +35893,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_schema(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     super::exec::SchemaDropTarget::Named {
@@ -35912,7 +35907,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterSchema { name, action } => super::exec::alter_schema(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *action,
@@ -35942,7 +35937,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterTable(command) => super::exec::alter_table(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     command,
@@ -35957,7 +35952,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     options,
                 } => super::exec::create_tablespace(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::CreateTablespaceCommand {
                         name,
@@ -35969,7 +35964,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterTablespace { name, action } => super::exec::alter_tablespace(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *action,
@@ -35977,7 +35972,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::DropTablespace { name, if_exists } => super::exec::drop_tablespace(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *if_exists,
@@ -35989,7 +35984,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     handler,
                 } => super::exec::create_access_method(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *method_type,
@@ -36002,7 +35997,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_access_method(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36027,7 +36022,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     }
                     super::exec::create_database(
                         &engine.storage,
-                        &mut engine.wal,
+                        &engine.wal,
                         txn,
                         name,
                         *options,
@@ -36039,7 +36034,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     let connections = engine.database_connection_count(name, txn.txid);
                     super::exec::alter_database(
                         &engine.storage,
-                        &mut engine.wal,
+                        &engine.wal,
                         txn,
                         super::exec::AlterDatabaseCommand {
                             name,
@@ -36061,7 +36056,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     let connections = engine.database_connection_count(name, txn.txid);
                     super::exec::drop_database(
                         &engine.storage,
-                        &mut engine.wal,
+                        &engine.wal,
                         txn,
                         super::exec::DropDatabaseCommand {
                             name,
@@ -36087,7 +36082,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     sql,
                 } => super::exec::create_view(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::CreateViewCommand {
                         name,
@@ -36112,7 +36107,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     action,
                 } => super::exec::alter_view(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::AlterViewCommand {
                         name: *name,
@@ -36128,7 +36123,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     action,
                 } => super::exec::alter_materialized_view(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     *name,
@@ -36140,7 +36135,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateRule(rule) => super::exec::create_rule(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     rule,
                     guc.search_path().as_str(),
@@ -36153,7 +36148,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     new_name,
                 } => super::exec::alter_rule(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *table,
@@ -36162,7 +36157,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::DropRule(rule) => super::exec::drop_rule(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     *rule,
                     context.arena,
@@ -36170,28 +36165,28 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateCast(cast) => super::exec::create_cast(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     cast,
                     responder,
                 ),
                 Stmt::DropCast(cast) => super::exec::drop_cast(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     *cast,
                     responder,
                 ),
                 Stmt::CreateOperator(operator) => super::exec::create_operator(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     operator,
                     responder,
                 ),
                 Stmt::AlterOperator { identity, action } => super::exec::alter_operator(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     *identity,
                     *action,
@@ -36203,7 +36198,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_operators(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36215,7 +36210,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateOperatorFamily { name, .. } => super::exec::create_operator_family(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     *name,
                     responder,
@@ -36223,7 +36218,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 Stmt::AlterOperatorFamily { name, action, .. } => {
                     super::exec::alter_operator_family(
                         &engine.storage,
-                        &mut engine.wal,
+                        &engine.wal,
                         txn,
                         *name,
                         *action,
@@ -36237,7 +36232,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     ..
                 } => super::exec::drop_operator_families(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     names,
                     *if_exists,
@@ -36246,14 +36241,14 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateOperatorClass(class) => super::exec::create_operator_class(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     class,
                     responder,
                 ),
                 Stmt::AlterOperatorClass { name, action, .. } => super::exec::alter_operator_class(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     *name,
                     *action,
@@ -36266,7 +36261,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     ..
                 } => super::exec::drop_operator_classes(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36281,7 +36276,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateAggregate(aggregate) => super::exec::create_aggregate(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     aggregate,
                     context.arena,
@@ -36293,7 +36288,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     actions,
                 } => super::exec::alter_routine(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::AlterRoutineCommand {
                         kind: *kind,
@@ -36306,7 +36301,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterAggregate { aggregate, action } => super::exec::alter_aggregate(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     aggregate,
                     *action,
@@ -36319,7 +36314,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_routine(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36338,7 +36333,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_routine(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36357,7 +36352,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_routine(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36376,7 +36371,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_aggregate(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36392,7 +36387,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     memberships,
                 } => super::exec::create_role(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::CreateRoleRequest {
                         name,
@@ -36404,7 +36399,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterRole { role, options } => super::exec::alter_role(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     *role,
                     options,
@@ -36413,7 +36408,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterRoleRename { role, new_name } => super::exec::rename_role(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     *role,
                     new_name,
@@ -36425,7 +36420,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     action,
                 } => super::exec::alter_role_setting(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     *role,
                     *database,
@@ -36435,7 +36430,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::DropRole { names, if_exists } => super::exec::drop_role(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     guc,
                     names,
@@ -36451,7 +36446,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     grantor,
                 } => super::exec::grant_role(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::GrantRoleRequest {
                         syntax: *syntax,
@@ -36472,7 +36467,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::revoke_role(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::RevokeRoleRequest {
                         syntax: *syntax,
@@ -36579,7 +36574,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::ReassignOwned { roles, new_owner } => super::exec::reassign_owned(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     roles,
                     new_owner,
@@ -36588,7 +36583,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::DropOwned { roles, cascade } => super::exec::drop_owned(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     roles,
@@ -36603,7 +36598,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_view(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     names,
@@ -36615,14 +36610,14 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateCollation(command) => super::exec::create_collation(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::AlterCollation { name, action } => super::exec::alter_collation(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *action,
@@ -36634,7 +36629,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_collation(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     name,
@@ -36646,14 +36641,14 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateConversion(command) => super::exec::create_conversion(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::AlterConversion { name, action } => super::exec::alter_conversion(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *action,
@@ -36665,7 +36660,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_conversion(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *if_exists,
@@ -36674,7 +36669,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateTrigger(trigger) => super::exec::create_trigger(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     trigger,
                     context.arena,
@@ -36682,7 +36677,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterTrigger { trigger, action } => super::exec::alter_trigger(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     trigger,
                     *action,
@@ -36694,7 +36689,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_trigger(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     trigger,
                     *if_exists,
@@ -36703,7 +36698,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreatePolicy(policy) => super::exec::create_policy(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     policy,
                     context.arena,
@@ -36711,7 +36706,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterPolicy(policy) => super::exec::alter_policy(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     policy,
                     context.arena,
@@ -36723,7 +36718,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_policy(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     policy,
                     *if_exists,
@@ -36732,7 +36727,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateStatistics(statistics) => super::exec::create_statistics(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     statistics,
                     context.arena,
@@ -36740,7 +36735,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterStatistics { name, action } => super::exec::alter_statistics(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *action,
@@ -36752,7 +36747,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_statistics(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     names,
                     *if_exists,
@@ -36769,7 +36764,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     publish_generated_columns,
                 } => super::exec::create_publication(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *all_tables,
@@ -36783,7 +36778,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterPublication { name, action } => super::exec::alter_publication(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *action,
@@ -36792,7 +36787,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::DropPublication { names, if_exists } => super::exec::drop_publication(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     names,
                     *if_exists,
@@ -36805,7 +36800,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     options,
                 } => super::exec::create_subscription(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::CreateSubscriptionCommand {
                         name,
@@ -36818,7 +36813,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterSubscription { name, action } => super::exec::alter_subscription(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *action,
@@ -36826,7 +36821,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::DropSubscription { name, if_exists } => super::exec::drop_subscription(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *if_exists,
@@ -36835,7 +36830,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateTextSearchParser(command) => super::exec::create_text_search_parser(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     responder,
@@ -36843,7 +36838,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 Stmt::CreateTextSearchTemplate(command) => {
                     super::exec::create_text_search_template(
                         &engine.storage,
-                        &mut engine.wal,
+                        &engine.wal,
                         txn,
                         command,
                         responder,
@@ -36852,7 +36847,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 Stmt::CreateTextSearchDictionary(command) => {
                     super::exec::create_text_search_dictionary(
                         &engine.storage,
-                        &mut engine.wal,
+                        &engine.wal,
                         txn,
                         command,
                         responder,
@@ -36861,7 +36856,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 Stmt::CreateTextSearchConfiguration(command) => {
                     super::exec::create_text_search_configuration(
                         &engine.storage,
-                        &mut engine.wal,
+                        &engine.wal,
                         txn,
                         command,
                         responder,
@@ -36869,7 +36864,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 }
                 Stmt::AlterTextSearch { kind, name, action } => super::exec::alter_text_search(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     *kind,
                     name,
@@ -36883,7 +36878,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_text_search(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36896,14 +36891,14 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateEventTrigger(command) => super::exec::create_event_trigger(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::AlterEventTrigger { name, action } => super::exec::alter_event_trigger(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *action,
@@ -36915,7 +36910,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_event_trigger(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *if_exists,
@@ -36925,7 +36920,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 Stmt::CreateForeignDataWrapper(command) => {
                     super::exec::create_foreign_data_wrapper(
                         &engine.storage,
-                        &mut engine.wal,
+                        &engine.wal,
                         txn,
                         command,
                         responder,
@@ -36934,7 +36929,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 Stmt::AlterForeignDataWrapper { name, action } => {
                     super::exec::alter_foreign_data_wrapper(
                         &engine.storage,
-                        &mut engine.wal,
+                        &engine.wal,
                         txn,
                         name,
                         *action,
@@ -36947,7 +36942,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_foreign_data_wrapper(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36959,14 +36954,14 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateForeignServer(command) => super::exec::create_foreign_server(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::AlterForeignServer { name, action } => super::exec::alter_foreign_server(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *action,
@@ -36978,7 +36973,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_foreign_server(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -36990,28 +36985,28 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateUserMapping(command) => super::exec::create_user_mapping(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::AlterUserMapping(command) => super::exec::alter_user_mapping(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::DropUserMapping(command) => super::exec::drop_user_mapping(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     responder,
                 ),
                 Stmt::CreateForeignTable(command) => super::exec::create_foreign_table(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     context.arena,
@@ -37019,7 +37014,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::DropForeignTable(command) => super::exec::drop_foreign_table(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     command,
@@ -37029,7 +37024,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterForeignTable(command) => super::exec::alter_foreign_table(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     super::exec::ForeignTableAlterRuntime {
@@ -37041,7 +37036,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::ImportForeignSchema(command) => super::exec::import_foreign_schema(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     context.arena,
@@ -37058,7 +37053,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     persistence,
                 } => super::exec::create_table_as(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     columns,
@@ -37076,7 +37071,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::RefreshMaterializedView { name } => super::exec::refresh_materialized_view(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     guc.seq_session(),
@@ -37090,7 +37085,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_materialized_view(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     names,
@@ -37107,7 +37102,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     persistence,
                 } => super::exec::create_sequence(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::CreateSequenceCommand {
                         name,
@@ -37123,7 +37118,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     action,
                 } => super::exec::alter_sequence(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::AlterSequenceCommand {
                         name,
@@ -37140,7 +37135,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_sequence(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     guc.seq_session(),
@@ -37152,7 +37147,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateDomain(command) => super::exec::create_domain(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     command,
                     context.arena,
@@ -37160,7 +37155,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterDomain { name, action } => super::exec::alter_domain(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     action,
@@ -37173,7 +37168,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_domain(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     names,
@@ -37185,7 +37180,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateEnum { name, labels } => super::exec::create_enum(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     labels,
@@ -37194,7 +37189,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::CreateComposite { name, fields } => super::exec::create_composite(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     fields,
@@ -37202,7 +37197,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::AlterType { name, action } => super::exec::alter_type(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     action,
@@ -37215,7 +37210,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_type(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     &mut engine.dml_scratch,
                     names,
@@ -37244,7 +37239,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     let default_tablespace = guc.default_tablespace();
                     super::exec::create_index(
                         &engine.storage,
-                        &mut engine.wal,
+                        &engine.wal,
                         txn,
                         super::exec::CreateIndexCommand {
                             name: *name,
@@ -37275,7 +37270,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     action,
                 } => super::exec::alter_index(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     name,
                     *if_exists,
@@ -37290,7 +37285,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     nowait,
                 } => super::exec::alter_indexes_tablespace(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::AlterIndexesTablespaceCommand {
                         source,
@@ -37307,7 +37302,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     nowait,
                 } => super::exec::alter_tables_tablespace(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::AlterTablesTablespaceCommand {
                         source,
@@ -37325,7 +37320,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     cascade,
                 } => super::exec::drop_index(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::DropIndexCommand {
                         names,
@@ -37342,7 +37337,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     options,
                 } => super::exec::reindex(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     super::exec::ReindexCommand {
                         target: *target,
@@ -37354,7 +37349,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::Cluster { target, verbose } => super::exec::cluster(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     *target,
                     *verbose,
@@ -37447,7 +37442,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 }
                 Stmt::AlterSystem { name, value } => super::exec::alter_system(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     *name,
                     *value,
@@ -37538,7 +37533,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::Comment { target, text } => super::exec::comment(
                     &engine.storage,
-                    &mut engine.wal,
+                    &engine.wal,
                     txn,
                     target,
                     *text,
@@ -47110,7 +47105,6 @@ fn fire_partition_row_triggers<'a, Definition0: crate::storage::DefinitionBackin
         // triggers by name, as PostgreSQL's RI_ConstraintTrigger entries do.
         if !before {
             let txid = txn.txid;
-            let storage = &*storage;
             txn.queue_pending_row_events(
                 |table| {
                     usize::from(table) == leaf
@@ -47442,7 +47436,7 @@ fn require_event_trigger_superuser(storage: &Storage, txid: u32) -> Result<u16, 
 
 fn stage_event_trigger(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &TxnState,
     slot: usize,
     definition: crate::storage::EventTriggerDefinition,
@@ -47462,7 +47456,7 @@ fn stage_event_trigger(
 
 pub fn create_event_trigger(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: &crate::sql::ast::CreateEventTrigger<'_>,
     responder: &mut Responder,
@@ -47578,7 +47572,7 @@ pub fn create_event_trigger(
 
 pub fn alter_event_trigger(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &str,
     action: crate::sql::ast::AlterEventTriggerAction<'_>,
@@ -47663,7 +47657,7 @@ pub fn alter_event_trigger(
 
 pub fn drop_event_trigger(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &str,
     if_exists: bool,
@@ -47719,7 +47713,7 @@ pub fn drop_event_trigger(
 
 pub fn create_trigger(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     trigger: &CreateTrigger<'_>,
     arena: &Arena,
@@ -48488,7 +48482,7 @@ fn policy_table(
 
 pub fn create_policy(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     policy: &crate::sql::ast::CreatePolicy<'_>,
     arena: &Arena,
@@ -48631,7 +48625,7 @@ pub fn create_policy(
 
 pub fn alter_policy(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     alteration: &crate::sql::ast::AlterPolicy<'_>,
     arena: &Arena,
@@ -48768,7 +48762,7 @@ pub fn alter_policy(
 
 pub fn drop_policy(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     identity: &crate::sql::ast::PolicyIdentity<'_>,
     if_exists: bool,
@@ -48824,7 +48818,7 @@ pub fn drop_policy(
 
 fn drop_policy_slot(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
 ) -> Result<(), SqlError> {
@@ -48861,7 +48855,7 @@ fn drop_policy_slot(
 
 pub fn drop_trigger(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     trigger: &super::ast::TriggerIdentity<'_>,
     if_exists: bool,
@@ -48993,7 +48987,7 @@ fn trigger_target_for_ddl(
 
 pub fn alter_trigger(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     identity: &super::ast::TriggerIdentity<'_>,
     action: super::ast::AlterTriggerAction<'_>,
@@ -49678,7 +49672,7 @@ fn resolve_cast_function_name(
 
 pub(crate) fn create_cast(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     cast: &crate::sql::ast::CreateCast<'_>,
     responder: &mut Responder,
@@ -49845,7 +49839,7 @@ pub(crate) fn create_cast(
 
 fn stage_cast_drop(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
 ) -> Result<(), SqlError> {
@@ -49881,7 +49875,7 @@ fn stage_cast_drop(
 
 pub(crate) fn drop_cast(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     cast: crate::sql::ast::DropCast<'_>,
     responder: &mut Responder,
@@ -49971,7 +49965,7 @@ enum OperatorLinkKind {
 
 fn operator_link_or_shell(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     request: OperatorLinkRequest<'_>,
 ) -> Result<usize, SqlError> {
@@ -50058,7 +50052,7 @@ fn operator_link_or_shell(
 
 pub(crate) fn create_operator(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     operator: &crate::sql::ast::CreateOperator<'_>,
     responder: &mut Responder,
@@ -50344,7 +50338,7 @@ fn require_definition_owner(
 
 pub fn create_collation(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: &crate::sql::ast::CreateCollation<'_>,
     responder: &mut Responder<'_>,
@@ -50556,7 +50550,7 @@ pub fn create_collation(
 
 pub fn create_conversion(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: &crate::sql::ast::CreateConversion<'_>,
     responder: &mut Responder<'_>,
@@ -50716,7 +50710,7 @@ fn text_search_schema_name(
 
 fn stage_text_search_create(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     definition: crate::storage::TextSearchDefinition,
 ) -> Result<usize, SqlError> {
@@ -50746,7 +50740,7 @@ fn stage_text_search_create(
 
 fn stage_text_search_alter(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
     definition: crate::storage::TextSearchDefinition,
@@ -50781,7 +50775,7 @@ fn stage_text_search_alter(
 
 fn stage_text_search_drop(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
 ) -> Result<(), SqlError> {
@@ -50827,7 +50821,7 @@ fn text_search_superuser(storage: &Storage, txid: u32) -> Result<(), SqlError> {
 
 pub fn create_text_search_parser(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: &crate::sql::ast::CreateTextSearchParser<'_>,
     responder: &mut Responder<'_>,
@@ -50876,7 +50870,7 @@ pub fn create_text_search_parser(
 
 pub fn create_text_search_template(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: &crate::sql::ast::CreateTextSearchTemplate<'_>,
     responder: &mut Responder<'_>,
@@ -51216,7 +51210,7 @@ fn dictionary_definition(
 
 pub fn create_text_search_dictionary(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: &crate::sql::ast::CreateTextSearchDictionary<'_>,
     responder: &mut Responder<'_>,
@@ -51262,7 +51256,7 @@ pub fn create_text_search_dictionary(
 
 pub fn create_text_search_configuration(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: &crate::sql::ast::CreateTextSearchConfiguration<'_>,
     responder: &mut Responder<'_>,
@@ -51416,7 +51410,7 @@ fn require_text_search_owner(
 
 pub fn alter_text_search(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     kind: crate::sql::ast::TextSearchObjectKind,
     name: &QualName<'_>,
@@ -51633,7 +51627,7 @@ pub fn alter_text_search(
 #[allow(clippy::too_many_arguments)]
 fn drop_text_search_slot(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -51790,7 +51784,7 @@ fn drop_text_search_slot(
 /// together under one dependency check, as `performMultipleDeletions` does.
 pub(crate) fn drop_text_search(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -51884,7 +51878,7 @@ pub(crate) fn drop_text_search(
 
 pub fn alter_collation(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &QualName<'_>,
     action: crate::sql::ast::AlterCollationAction<'_>,
@@ -51965,7 +51959,7 @@ pub fn alter_collation(
 
 pub fn alter_conversion(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &QualName<'_>,
     action: crate::sql::ast::AlterConversionAction<'_>,
@@ -52040,7 +52034,7 @@ pub fn alter_conversion(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_collation(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     name: &QualName<'_>,
@@ -52105,7 +52099,7 @@ pub(crate) fn drop_collation(
 #[allow(clippy::too_many_arguments)]
 fn drop_collation_slot(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     slot: usize,
@@ -52438,7 +52432,7 @@ fn drop_collation_slot(
 
 pub fn drop_conversion(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &QualName<'_>,
     if_exists: bool,
@@ -52507,7 +52501,7 @@ fn require_catalog_superuser(storage: &Storage, txid: u32) -> Result<(), SqlErro
 
 fn stage_operator(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
     definition: crate::storage::OperatorDefinition,
@@ -52543,7 +52537,7 @@ fn stage_operator(
 
 fn stage_operator_drop(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
 ) -> Result<(), SqlError> {
@@ -52587,7 +52581,7 @@ fn operator_has_dependents(storage: &Storage, txid: u32, operator_oid: i32) -> b
 #[allow(clippy::too_many_arguments)]
 fn cascade_operator_dependencies(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -52682,7 +52676,7 @@ fn cascade_operator_dependencies(
 
 pub(crate) fn alter_operator(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     identity: crate::sql::ast::OperatorIdentity<'_>,
     action: crate::sql::ast::AlterOperatorAction<'_>,
@@ -52763,7 +52757,7 @@ pub(crate) fn alter_operator(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_operators(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -52997,7 +52991,7 @@ fn empty_operator_family(
 
 pub(crate) fn create_operator_family(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: crate::sql::ast::QualName<'_>,
     responder: &mut Responder,
@@ -53037,7 +53031,7 @@ pub(crate) fn create_operator_family(
 
 fn stage_operator_family_drop(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
 ) -> Result<(), SqlError> {
@@ -53298,7 +53292,7 @@ fn drop_operator_family_members(
 
 fn stage_operator_family(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
     definition: crate::storage::OperatorFamilyDefinition,
@@ -53334,7 +53328,7 @@ fn stage_operator_family(
 
 pub(crate) fn alter_operator_family(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: crate::sql::ast::QualName<'_>,
     action: crate::sql::ast::AlterOperatorFamilyAction<'_>,
@@ -53436,7 +53430,7 @@ pub(crate) fn alter_operator_family(
 
 pub(crate) fn drop_operator_families(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     names: &[crate::sql::ast::QualName<'_>],
     if_exists: bool,
@@ -53505,7 +53499,7 @@ pub(crate) fn drop_operator_families(
 
 fn stage_operator_class(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
     definition: crate::storage::OperatorClassDefinition,
@@ -53541,7 +53535,7 @@ fn stage_operator_class(
 
 fn stage_operator_class_drop(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
     cascade: bool,
@@ -53624,7 +53618,7 @@ fn stage_operator_class_drop(
 
 pub(crate) fn create_operator_class(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     class: &crate::sql::ast::CreateOperatorClass<'_>,
     responder: &mut Responder,
@@ -53920,7 +53914,7 @@ pub(crate) fn create_operator_class(
 
 pub(crate) fn alter_operator_class(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: crate::sql::ast::QualName<'_>,
     action: crate::sql::ast::AlterOperatorClassAction<'_>,
@@ -54007,7 +54001,7 @@ pub(crate) fn alter_operator_class(
 )]
 pub(crate) fn drop_operator_classes(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -54079,7 +54073,7 @@ pub(crate) fn drop_operator_classes(
 )]
 fn drop_operator_classes_reported(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     names: &[crate::sql::ast::QualName<'_>],
     if_exists: bool,
@@ -55504,7 +55498,7 @@ pub(crate) fn validate_routine_body(
 )]
 pub(crate) fn create_routine(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     routine: &CreateRoutine<'_>,
     declaration: ResolvedRoutineDeclaration,
@@ -56011,7 +56005,7 @@ fn resolve_aggregate_final(
 
 pub fn create_aggregate(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     aggregate: &super::ast::CreateAggregate<'_>,
     arena: &Arena,
@@ -57388,7 +57382,7 @@ pub(crate) fn record_extension_member(
 
 pub fn alter_aggregate(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     identity: &super::ast::AggregateIdentity<'_>,
     action: super::ast::AlterRoutineAction<'_>,
@@ -57413,7 +57407,7 @@ pub fn alter_aggregate(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_aggregate(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -57780,7 +57774,7 @@ pub struct AlterRoutineCommand<'command, 'sql> {
 
 pub fn alter_routine(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: AlterRoutineCommand<'_, '_>,
     responder: &mut Responder,
@@ -58111,7 +58105,7 @@ fn routine_has_cast_operator_dependents(storage: &Storage, txid: u32, routine_oi
 #[allow(clippy::too_many_arguments)]
 fn cascade_routine_cast_operator_dependents(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -58208,7 +58202,7 @@ fn resolve_drop_routine_target<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_routine(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -58712,7 +58706,7 @@ pub(crate) fn drop_routine(
 
 pub fn create_view(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     command: CreateViewCommand<'_>,
     arena: &Arena,
@@ -59616,7 +59610,7 @@ pub(crate) fn require_alter_actions_supported(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn alter_view_table_actions(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: QualName<'_>,
     slot: usize,
@@ -59763,7 +59757,7 @@ pub(crate) fn alter_view_table_actions(
 /// engine cannot enforce.
 pub fn alter_view(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: AlterViewCommand<'_>,
     arena: &Arena,
@@ -59774,7 +59768,7 @@ pub fn alter_view(
 
 fn alter_view_inner(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: AlterViewCommand<'_>,
     arena: &Arena,
@@ -60393,7 +60387,7 @@ fn alter_view_inner(
 
 fn rewrite_view_column_dependents(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     source_view: usize,
     source_column: usize,
@@ -60505,7 +60499,7 @@ fn prepare_table_column_view_rewrites<'arena, Definition0: crate::storage::Defin
 
 fn publish_rewritten_view(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     view_slot: usize,
     rewritten: crate::util::StackStr<{ crate::storage::VIEW_SQL_MAX }>,
@@ -61793,7 +61787,7 @@ fn check_rule_returning_list(
 
 pub fn create_rule(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     rule: &crate::sql::ast::CreateRule<'_>,
     raw_path: &str,
@@ -61880,7 +61874,7 @@ pub fn create_rule(
 #[expect(clippy::too_many_arguments, reason = "DDL execution context")]
 fn replace_view_query(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     view: usize,
     sql: &str,
@@ -61957,7 +61951,7 @@ fn replace_view_query(
 
 pub fn alter_rule(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &str,
     table: crate::sql::ast::QualName<'_>,
@@ -62028,7 +62022,7 @@ pub fn alter_rule(
 #[allow(clippy::too_many_arguments)]
 fn alter_table_rule_enabled(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     relation: &str,
@@ -62089,7 +62083,7 @@ fn alter_table_rule_enabled(
 
 pub fn drop_rule(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     rule: crate::sql::ast::DropRule<'_>,
     arena: &Arena,
@@ -62205,7 +62199,7 @@ pub fn drop_rule(
 
 fn stage_rule(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &TxnState,
     slot: usize,
     definition: crate::storage::RuleDefinition,
@@ -62251,7 +62245,7 @@ fn stage_rule(
 /// journals it (promoted on commit, discarded on rollback — like other DDL).
 pub fn comment(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     target: &super::ast::CommentTarget,
     text: Option<&str>,
@@ -63222,7 +63216,7 @@ struct CommentIdentity {
 
 fn stage_comment(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     identity: CommentIdentity,
     text: Option<&str>,
@@ -63425,7 +63419,7 @@ fn create_table_as_rows<'a>(
 #[allow(clippy::too_many_arguments)]
 pub fn create_table_as(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &crate::sql::ast::QualName,
     rename: &[&str],
@@ -63873,7 +63867,7 @@ pub(crate) fn catalog_column_type(
 #[allow(clippy::too_many_arguments)]
 pub fn refresh_materialized_view(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &crate::sql::ast::QualName,
     seq_session: &crate::sql::guc::SeqSession,
@@ -64099,7 +64093,7 @@ pub fn refresh_materialized_view(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_materialized_view(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     names: &[crate::sql::ast::QualName],
@@ -64555,7 +64549,7 @@ pub struct CreateSequenceCommand<'a> {
 
 pub fn create_sequence(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: CreateSequenceCommand<'_>,
     responder: &mut Responder,
@@ -64780,7 +64774,7 @@ fn rewrite_sequence_default_reference<const N: usize>(
 
 fn rewrite_sequence_default_references(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     sequence_slot: usize,
     schema: SqlName,
@@ -64887,7 +64881,7 @@ fn rewrite_sequence_default_references(
 
 pub fn alter_sequence(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: AlterSequenceCommand<'_>,
     seq_session: &crate::sql::guc::SeqSession,
@@ -65231,7 +65225,7 @@ fn column_default_uses_sequence(
 
 fn remove_sequence_column_defaults(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     sequence: usize,
     cascade: bool,
@@ -65331,7 +65325,7 @@ fn remove_sequence_column_defaults(
 fn finish_expression_cascade(
     outcome: Outcome,
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -65353,7 +65347,7 @@ fn finish_expression_cascade(
 /// the column is dropped, as PostgreSQL's internal dependency does.
 pub(crate) fn drop_dangling_table_expressions(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -65548,7 +65542,7 @@ pub(crate) fn drop_dangling_table_expressions(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_sequence(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -66050,7 +66044,7 @@ fn generate_check_name(
 
 pub fn create_domain(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     d: &crate::sql::ast::CreateDomain,
     arena: &Arena,
@@ -66306,7 +66300,7 @@ fn report_type_dependent_routines(
 #[allow(clippy::too_many_arguments)]
 fn drop_type_dependent_routines(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -66607,7 +66601,7 @@ fn drop_type_dependent_routines(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_domain(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     names: &[QualName],
@@ -66737,7 +66731,7 @@ pub(crate) fn drop_domain(
 #[allow(clippy::too_many_arguments)]
 fn drop_domain_selection(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     selected: &mut [bool],
@@ -66968,7 +66962,7 @@ fn domain_column_in_use(
 #[allow(clippy::too_many_arguments)]
 fn cascade_drop_type_column(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     table_schema: SqlName,
@@ -67023,7 +67017,7 @@ fn cascade_drop_type_column(
 
 pub fn alter_domain(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &QualName,
     action: &crate::sql::ast::AlterDomainAction,
@@ -67728,7 +67722,7 @@ fn build_enum_spec<'a>(
 
 pub fn create_enum(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &QualName,
     labels: &[&str],
@@ -67950,7 +67944,7 @@ fn build_composite_spec(
 
 pub fn create_composite(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &QualName,
     fields: &[crate::sql::ast::CompositeField<'_>],
@@ -68011,7 +68005,7 @@ pub fn create_composite(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_type(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     names: &[QualName],
@@ -68401,7 +68395,7 @@ fn composite_field_uses_domain(
 #[allow(clippy::too_many_arguments)]
 fn drop_composite_type(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     slot: usize,
@@ -68890,7 +68884,7 @@ fn composite_field_uses_composite(
 /// composite type and its physical attribute number intact as a dropped hole.
 fn cascade_drop_composite_fields(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     composite_slot: usize,
     mut matches: impl FnMut(&crate::storage::CompositeFieldDef) -> Result<bool, SqlError>,
@@ -69003,7 +68997,7 @@ fn reject_composite_attribute_type_with_dependents(
 #[allow(clippy::too_many_arguments)]
 fn apply_type_drop_to_stored_queries(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -69442,7 +69436,7 @@ fn policy_dependents_exist(
 
 fn drop_policy_dependents(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     root: PolicyDependencySelection,
     views: &[bool],
@@ -69467,7 +69461,7 @@ fn drop_policy_dependents(
 #[allow(clippy::too_many_arguments)]
 fn apply_column_drop_dependencies(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -69675,7 +69669,7 @@ struct PublicationColumnDrop {
 
 fn stage_publication_column_drop_dependencies(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     dependency: PublicationColumnDrop,
     cascade: bool,
@@ -70471,7 +70465,7 @@ fn report_stored_query_dependents(
 #[allow(clippy::too_many_arguments)]
 fn drop_routine_stored_dependents(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -70523,7 +70517,7 @@ fn drop_routine_stored_dependents(
 #[allow(clippy::too_many_arguments)]
 fn drop_selected_stored_queries(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     views: &[bool],
     matviews: &[bool],
@@ -70565,7 +70559,7 @@ struct ViewRowTypeColumnCascade<'c, 'b> {
 /// as PostgreSQL's dependency walk does.
 fn drop_selected_stored_queries_with_columns(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     selection: StoredQuerySelectionDrop<'_>,
     mut columns: ViewRowTypeColumnCascade<'_, '_>,
@@ -70675,7 +70669,7 @@ fn drop_selected_stored_queries_with_columns(
 
 fn stage_rule_drop(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &TxnState,
     definition: crate::storage::RuleDefinition,
 ) -> Result<(), SqlError> {
@@ -70702,7 +70696,7 @@ fn stage_rule_drop(
 
 fn drop_trigger_with_undo(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
     trigger: crate::storage::TriggerDef,
@@ -70745,7 +70739,7 @@ fn drop_trigger_with_undo(
 
 fn drop_view_slot(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
 ) -> Result<(), SqlError> {
@@ -70792,7 +70786,7 @@ fn drop_view_slot(
 
 fn drop_view_trigger_dependencies(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     view_slot: usize,
 ) -> Result<(), SqlError> {
@@ -70807,7 +70801,7 @@ fn drop_view_trigger_dependencies(
 
 fn drop_matview_slot(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
 ) -> Result<(), SqlError> {
@@ -70892,7 +70886,7 @@ fn copy_enum_members<'a>(
 
 pub fn alter_type(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &QualName,
     action: &crate::sql::ast::AlterTypeAction,
@@ -71314,7 +71308,7 @@ pub fn alter_type(
 
 fn alter_composite_type(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
     action: &crate::sql::ast::AlterTypeAction,
@@ -71716,7 +71710,7 @@ fn rewrite_table_owned_column_references(
 
 fn rewrite_table_policy_column_references<Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     original: &crate::storage::TableDefinition<Definition0>,
@@ -71855,7 +71849,7 @@ fn rewrite_table_policy_column_references<Definition0: crate::storage::Definitio
 #[allow(clippy::too_many_arguments)]
 fn rewrite_table_index_expressions<Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     original: &crate::storage::TableDefinition<Definition0>,
@@ -71890,7 +71884,7 @@ fn rewrite_table_index_expressions<Definition0: crate::storage::DefinitionBackin
                     &shape,
                     &renamed,
                     rename,
-                    (&*storage, txn.txid),
+                    (storage, txn.txid),
                     arena,
                 )?;
             }
@@ -71900,7 +71894,7 @@ fn rewrite_table_index_expressions<Definition0: crate::storage::DefinitionBackin
                     &shape,
                     &renamed,
                     rename,
-                    (&*storage, txn.txid),
+                    (storage, txn.txid),
                     arena,
                 )?;
             }
@@ -71970,7 +71964,7 @@ fn rewrite_table_index_expressions<Definition0: crate::storage::DefinitionBackin
 /// and `OLD`; a column rename rewrites and journals each affected one.
 fn rewrite_table_row_reference_columns<Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     original: &crate::storage::TableDefinition<Definition0>,
@@ -72088,7 +72082,7 @@ fn rewrite_table_row_reference_columns<Definition0: crate::storage::DefinitionBa
 
 fn rewrite_table_statistics_column_references<Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     original: &crate::storage::TableDefinition<Definition0>,
@@ -72128,7 +72122,7 @@ fn rewrite_table_statistics_column_references<Definition0: crate::storage::Defin
                             &shape,
                             &renamed,
                             rename,
-                            (&*storage, txn.txid),
+                            (storage, txn.txid),
                             arena,
                         )?;
                         changed |= rewritten != *source;
@@ -72163,7 +72157,7 @@ fn rewrite_table_statistics_column_references<Definition0: crate::storage::Defin
 
 fn remap_publication_column_projections(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     column_mapping: &[u16; MAX_COLUMNS],
@@ -72249,7 +72243,7 @@ fn remap_publication_column_projections(
 
 fn rewrite_table_publication_column_references<Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     original: &crate::storage::TableDefinition<Definition0>,
@@ -72285,7 +72279,7 @@ fn rewrite_table_publication_column_references<Definition0: crate::storage::Defi
                     &shape,
                     &renamed,
                     CompositeFieldRename { from, to },
-                    (&*storage, txn.txid),
+                    (storage, txn.txid),
                     arena,
                 )?;
                 changed |= rewritten != *filter;
@@ -72522,7 +72516,7 @@ fn rewrite_table_column_reference<
 /// must move in the same transaction as the physical attribute name.
 fn rewrite_composite_dependent_domains(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     composite_slot: crate::storage::TypeCreation,
     rename: CompositeFieldRename,
@@ -72604,7 +72598,7 @@ fn rewrite_composite_dependent_domains(
 
 fn rewrite_composite_dependents(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     composite_slot: crate::storage::TypeCreation,
     rename: CompositeFieldRename,
@@ -72618,7 +72612,7 @@ fn rewrite_composite_dependents(
 
 fn rewrite_composite_dependent_tables(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     composite_slot: crate::storage::TypeCreation,
     rename: CompositeFieldRename,
@@ -72736,7 +72730,7 @@ fn rewrite_composite_dependent_tables(
 
 fn rewrite_composite_dependent_views(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     composite_slot: crate::storage::TypeCreation,
     rename: CompositeFieldRename,
@@ -72858,7 +72852,7 @@ fn rewrite_composite_dependent_views(
 
 fn rewrite_composite_dependent_indexes(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     composite_slot: crate::storage::TypeCreation,
     rename: CompositeFieldRename,
@@ -73309,7 +73303,7 @@ fn resolve_sequence(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_view(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     scratch: &mut DmlScratch,
     names: &[QualName],
@@ -73757,7 +73751,7 @@ fn generated_statistics_name<Definition0: crate::storage::DefinitionBacking>(
 
 pub fn create_statistics(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: &crate::sql::ast::CreateStatistics<'_>,
     arena: &Arena,
@@ -73971,7 +73965,7 @@ pub fn create_statistics(
 
 pub fn alter_statistics(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &QualName<'_>,
     action: crate::sql::ast::AlterStatisticsAction<'_>,
@@ -74059,7 +74053,7 @@ pub fn alter_statistics(
 
 pub fn drop_statistics(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     names: &[QualName<'_>],
     if_exists: bool,
@@ -74133,7 +74127,7 @@ pub fn drop_statistics(
 
 fn stage_extended_statistics_definition(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &TxnState,
     slot: usize,
 ) -> Result<(), SqlError> {
@@ -74659,7 +74653,7 @@ fn validate_index_storage_options(
 /// existing row before the definition can become visible.
 pub fn create_index(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     command: CreateIndexCommand<'_>,
     arena: &Arena,
@@ -75718,7 +75712,7 @@ fn index_definitions_compatible(
 
 pub(super) fn stage_index_definition(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
     definition: crate::storage::IndexMutableDefinition,
@@ -75773,7 +75767,7 @@ pub(super) fn stage_index_definition(
 /// and generated partition indexes share validation, cache, and journal rules.
 fn finish_index_creation(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
     table: usize,
@@ -75911,7 +75905,7 @@ pub(super) fn validate_concurrent_index(
 
 fn journal_index_creation(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &TxnState,
     slot: usize,
     table: usize,
@@ -76782,7 +76776,7 @@ fn partitioned_index_slots<'a>(
 /// `parent_index`, then records whether all of them are valid.
 fn ensure_partition_index_children(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     parent_index: usize,
     table: usize,
@@ -76812,7 +76806,7 @@ fn ensure_partition_index_children(
 /// a unique copy rejects duplicate rows already in the partition.
 fn ensure_partition_index(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     parent_index: usize,
     partition: usize,
@@ -76831,7 +76825,7 @@ fn ensure_partition_index(
 
 fn ensure_partition_index_in(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     parent_index: usize,
     partition: usize,
@@ -77052,7 +77046,7 @@ fn key_constraint_kind<B: crate::storage::DefinitionBacking>(
 /// partition's copies of `parent`'s indexes become independent indexes.
 fn detach_partition_indexes(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     parent: usize,
     partition: usize,
@@ -77089,7 +77083,7 @@ enum PartitionJoin {
 /// copies and is refused when the parent has a unique one.
 fn ensure_partition_indexes(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     parent: usize,
     partition: usize,
@@ -77148,7 +77142,7 @@ fn ensure_partition_indexes(
 
 fn refresh_partitioned_index_validity(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     index_slot: usize,
 ) -> Result<(), SqlError> {
@@ -77195,7 +77189,7 @@ fn refresh_partitioned_index_validity(
 )]
 pub fn alter_index(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     name: &QualName,
     if_exists: bool,
@@ -77614,7 +77608,7 @@ pub struct AlterIndexesTablespaceCommand<'a> {
 
 pub fn alter_indexes_tablespace(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: AlterIndexesTablespaceCommand<'_>,
     responder: &mut Responder,
@@ -77685,7 +77679,7 @@ pub struct AlterTablesTablespaceCommand<'a> {
 
 pub fn alter_tables_tablespace(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: AlterTablesTablespaceCommand<'_>,
     arena: &Arena,
@@ -77778,7 +77772,7 @@ pub fn alter_tables_tablespace(
 
 fn stage_table_definition(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     edit_target: crate::storage::TableDefinitionTarget,
     previous: TableDef,
@@ -77942,7 +77936,7 @@ impl<'a> OtherDatabaseSessions<'a> {
 
 pub fn create_database(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &str,
     options: crate::sql::ast::CreateDatabaseOptions<'_>,
@@ -78181,7 +78175,7 @@ pub struct AlterDatabaseCommand<'a> {
 
 pub fn alter_database(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: AlterDatabaseCommand<'_>,
     responder: &mut Responder,
@@ -78444,7 +78438,7 @@ pub struct DropDatabaseCommand<'a> {
 
 pub fn drop_database(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: DropDatabaseCommand<'_>,
     responder: &mut Responder,
@@ -78513,7 +78507,7 @@ pub fn drop_database(
 
 pub fn create_access_method(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &str,
     method_type: crate::sql::ast::AccessMethodType,
@@ -78597,7 +78591,7 @@ pub fn create_access_method(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn drop_access_method(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     seq_session: &crate::sql::guc::SeqSession,
@@ -78753,7 +78747,7 @@ pub(crate) fn drop_access_method(
 
 pub fn create_tablespace(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     command: CreateTablespaceCommand<'_>,
     responder: &mut Responder,
@@ -78851,7 +78845,7 @@ pub fn create_tablespace(
 
 pub fn alter_tablespace(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &str,
     action: crate::sql::ast::AlterTablespaceAction<'_>,
@@ -78986,7 +78980,7 @@ pub fn alter_tablespace(
 
 pub fn drop_tablespace(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     name: &str,
     if_exists: bool,
@@ -79048,7 +79042,7 @@ fn index_descends_from(storage: &Storage, candidate: usize, ancestor: usize, txi
 
 pub(super) fn stage_index_drop(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
 ) -> Result<(), SqlError> {
@@ -79072,7 +79066,7 @@ pub(super) fn stage_index_drop(
 
 fn finish_index_drop(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &TxnState,
     slot: usize,
     schema: SqlName,
@@ -79105,7 +79099,7 @@ fn finish_index_drop(
 
 fn stage_index_rename(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
     new_name: SqlName,
@@ -79164,7 +79158,7 @@ pub struct DropIndexCommand<'a> {
 /// DROP INDEX [IF EXISTS].
 pub fn drop_index(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     command: DropIndexCommand<'_>,
     responder: &mut Responder,
@@ -79439,7 +79433,7 @@ fn reindex_relation_name(
 
 fn register_reindex_definition(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     definition: IndexDef,
@@ -79466,7 +79460,7 @@ fn register_reindex_definition(
 
 fn materialize_index_definition(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     candidate: &crate::sql::catalog::ReindexCandidate,
 ) -> Result<usize, SqlError> {
@@ -79570,7 +79564,7 @@ fn rebuild_reindex_table_cache(
 
 fn register_reindex_candidates<'a>(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     candidates: &[crate::sql::catalog::ReindexCandidate],
     selected: Option<i32>,
@@ -79657,7 +79651,7 @@ fn register_reindex_candidates<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn register_next_reindex_table<'a>(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     selected: Option<i32>,
@@ -79796,7 +79790,7 @@ fn repoint_foreign_keys(
 
 pub(super) fn swap_reindex_definitions(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     replacements: &[crate::storage::IndexReplacement],
     arena: &Arena,
@@ -79968,7 +79962,7 @@ pub struct ReindexCommand<'a> {
 
 pub fn reindex(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     command: ReindexCommand<'_>,
     arena: &Arena,
@@ -80373,7 +80367,7 @@ fn clustered_index(storage: &Storage, table: usize, txid: u32) -> Option<Cluster
 /// explicit `SET WITHOUT CLUSTER` state, not a default selection.
 fn set_clustered_index(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     table: usize,
     selection: Option<ClusterIndex>,
@@ -80446,7 +80440,7 @@ fn set_clustered_index(
 /// counterpart is PostgreSQL's catalog-visible selected ordering.
 pub fn cluster(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut super::txn::TxnState,
     target: crate::sql::ast::ClusterTarget<'_>,
     verbose: bool,
@@ -100295,7 +100289,7 @@ fn named_key_columns<Definition0: crate::storage::DefinitionBacking>(
 /// constraint with its index, as PostgreSQL's dependency walk does.
 fn drop_attached_key_constraints(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
     cascade: bool,
@@ -100396,7 +100390,7 @@ fn drop_attached_key_constraints(
 /// reference its table), as `DROP INDEX` must before dropping it.
 fn drop_index_foreign_keys(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     slot: usize,
     cascade: bool,
@@ -100539,7 +100533,7 @@ fn attached_constraint_index<Definition0: crate::storage::DefinitionBacking>(
 #[allow(clippy::too_many_arguments)]
 fn attach_constraint_using_index<Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table_index: usize,
     definition: &crate::storage::TableDefinition<Definition0>,
@@ -100692,7 +100686,7 @@ fn attach_constraint_using_index<Definition0: crate::storage::DefinitionBacking>
 
 fn stage_constraint_comment_rename(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     from: SqlName,
@@ -100749,7 +100743,7 @@ fn stage_constraint_comment_rename(
 
 fn rename_attached_index_constraint(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table_index: usize,
     index_slot: usize,
@@ -100833,7 +100827,7 @@ fn rename_attached_index_constraint(
 #[allow(clippy::too_many_arguments)]
 fn drop_column_foreign_keys(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     target: &mut TableDefBuilder,
@@ -100911,7 +100905,7 @@ pub(super) enum ForeignKeyDependency {
 #[allow(clippy::too_many_arguments)]
 fn drop_dependent_foreign_keys(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     target_table: usize,
     target: &mut TableDefBuilder,
@@ -101419,7 +101413,7 @@ enum ColSource<'a> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn alter_table(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     statement: &AlterTable,
@@ -101467,7 +101461,7 @@ pub(crate) fn alter_table(
 /// `parent`, as PostgreSQL's `ALTER TABLE ONLY ... DROP COLUMN` does.
 fn mark_child_columns_local(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     parent: usize,
     column: &str,
@@ -101783,7 +101777,7 @@ fn stage_partition_trigger_mode(
 #[allow(clippy::too_many_arguments)]
 fn alter_table_trigger_enabled(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     schema: &str,
@@ -101938,7 +101932,7 @@ fn alter_table_trigger_enabled(
 /// trigger matched.
 fn alter_foreign_key_trigger_modes(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table: usize,
     target: crate::sql::ast::TriggerEnableTarget<'_>,
@@ -102828,7 +102822,7 @@ fn partition_depth_from(storage: &Storage, child: usize, root: usize, txid: u32)
 
 fn stage_partition_identity_modes(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     root: usize,
     definition: &TableDefBuilder,
@@ -102887,7 +102881,7 @@ fn stage_partition_identity_modes(
 #[allow(clippy::too_many_arguments)]
 fn alter_table_inheritance(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     child_target: crate::storage::TableDefinitionTarget,
     child_definition: TableDef,
@@ -103158,7 +103152,7 @@ struct PartitionAttachmentRequest<'a> {
 
 fn alter_partition_attachment(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     _scratch: &mut DmlScratch,
     request: PartitionAttachmentRequest<'_>,
@@ -103870,7 +103864,7 @@ fn detached_partition_constraint_name<Definition0: crate::storage::DefinitionBac
 #[allow(clippy::too_many_arguments)]
 fn alter_table_inner(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     statement: &AlterTable,
@@ -104252,7 +104246,7 @@ fn alter_action_runs_alone(action: &AlterAction<'_>) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn alter_table_relation(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     statement: &AlterTable,
@@ -105559,7 +105553,7 @@ fn alter_table_relation(
                     &mut new_def,
                     i,
                     to,
-                    (&*storage, txn.txid),
+                    (storage, txn.txid),
                     arena,
                 ) {
                     return sql_fail(error);
@@ -105607,7 +105601,7 @@ fn alter_table_relation(
                         crate::storage::MAX_RELATION_COLUMNS
                     ));
                 }
-                let mut meta = match build_column(c, &*storage, txn.txid, arena) {
+                let mut meta = match build_column(c, storage, txn.txid, arena) {
                     Ok(m) => m,
                     Err(e) => return sql_fail(e),
                 };
@@ -107676,7 +107670,7 @@ fn alter_table_relation(
                 }
                 // The rewritten table's columns, not yet installed, decide
                 // the stored forms.
-                let catalog = crate::sql::query::storage_catalog(&*storage, arena, txn.txid);
+                let catalog = crate::sql::query::storage_catalog(storage, arena, txn.txid);
                 let sizing = crate::sql::query::postgres_memory::Sizing {
                     catalog: Some(&catalog),
                     scratch: arena,
@@ -108492,7 +108486,7 @@ fn stage_table_sequence_links<
     Definition1: crate::storage::DefinitionBacking,
 >(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     old: &crate::storage::TableDefinition<Definition0>,
     new: &crate::storage::TableDefinition<Definition1>,
@@ -108604,7 +108598,7 @@ fn selected_replica_identity_index(
 
 fn stage_replica_identity_selection(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table_index: usize,
     selected: Option<usize>,
@@ -108833,7 +108827,7 @@ struct ReplicaIdentityAlter<'a> {
 
 fn alter_table_replica_identity(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     alteration: ReplicaIdentityAlter<'_>,
     responder: &mut Responder,
@@ -108875,7 +108869,7 @@ fn alter_table_replica_identity(
 /// Replaces a table's definition with `update` applied, keeping its rows.
 fn rewrite_table_metadata(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     table_index: usize,
     update: impl FnOnce(&mut TableDefBuilder),

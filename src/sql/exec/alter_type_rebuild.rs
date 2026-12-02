@@ -375,7 +375,7 @@ fn find_key_index(storage: &Storage, txid: u32, table: usize, oid: i32) -> Optio
 /// altered tables parent first.
 pub(super) fn rebuild_retyped_dependents(
     storage: &Storage,
-    wal: &mut Wal,
+    wal: &Wal,
     txn: &mut TxnState,
     tables: &[usize],
     actions: &[AlterAction<'_>],

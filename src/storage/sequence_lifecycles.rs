@@ -950,12 +950,12 @@ mod tests {
 
     #[test]
     fn sequence_lifecycle_stale_edits_and_finalizers_cannot_touch_reused_slots() {
-        let mut storage = fixture();
+        let storage = fixture();
         crate::mem::guard::forbid_alloc(|| {
-            let original = create(&mut storage, "original_sequence", 7);
+            let original = create(&storage, "original_sequence", 7);
             let selected = storage.prepare_sequence_edit(original.slot(), 7).unwrap();
             storage.finish_sequence_change(original, CatalogDdlDecision::Rollback);
-            let replacement = create(&mut storage, "replacement_sequence", 9);
+            let replacement = create(&storage, "replacement_sequence", 9);
             assert_eq!(original.slot(), replacement.slot());
             for decision in [CatalogDdlDecision::Commit, CatalogDdlDecision::Rollback] {
                 storage.finish_sequence_change(original, decision);
@@ -1010,8 +1010,8 @@ mod tests {
 
     #[test]
     fn sequence_lifecycle_edits_follow_revision_and_savepoint_order() {
-        let mut storage = fixture();
-        let created = create(&mut storage, "original_sequence", 7);
+        let storage = fixture();
+        let created = create(&storage, "original_sequence", 7);
         storage.finish_sequence_change(created, CatalogDdlDecision::Commit);
         crate::mem::guard::forbid_alloc(|| {
             let selected = storage.prepare_sequence_edit(created.slot(), 9).unwrap();
@@ -1086,10 +1086,10 @@ mod tests {
 
     #[test]
     fn sequence_lifecycle_source_rejects_cross_storage_and_transaction_reuse() {
-        let mut storage = fixture();
-        let mut other = fixture();
-        let original = create(&mut storage, "source_sequence", 7);
-        let replacement = create(&mut other, "other_sequence", 7);
+        let storage = fixture();
+        let other = fixture();
+        let original = create(&storage, "source_sequence", 7);
+        let replacement = create(&other, "other_sequence", 7);
         let selected = storage.prepare_sequence_edit(original.slot(), 7).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             assert_eq!(

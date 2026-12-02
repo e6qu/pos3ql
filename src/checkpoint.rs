@@ -19239,10 +19239,7 @@ fn load_trigger(storage: &Storage, line: &str) -> Result<(), CheckpointSetupErro
     Ok(())
 }
 
-fn load_partition_trigger_state(
-    storage: &Storage,
-    line: &str,
-) -> Result<(), CheckpointSetupError> {
+fn load_partition_trigger_state(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split_ascii_whitespace();
     if words.next() != Some("trgs") {
         return Err(CheckpointSetupError::Corrupt(
@@ -19524,10 +19521,7 @@ fn load_subscription(storage: &Storage, line: &str) -> Result<(), CheckpointSetu
     Ok(())
 }
 
-fn load_subscription_relation(
-    storage: &Storage,
-    line: &str,
-) -> Result<(), CheckpointSetupError> {
+fn load_subscription_relation(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split(' ');
     let _ = words.next();
     let created_at = parse_field(words.next(), "subscription relation creation stamp")?;
@@ -20712,7 +20706,7 @@ fn parse_partition_bound_manifest(
 mod stored_dependency_tests {
     #[test]
     fn manifest_views_reject_invalid_and_oversized_paths_before_installing_metadata() {
-        let (_checkpoint, mut storage, _, _config) = index_gc_fixture("invalid-manifest-paths", 16);
+        let (_checkpoint, storage, _, _config) = index_gc_fixture("invalid-manifest-paths", 16);
         let oversized = "a".repeat(crate::sql::guc::SEARCH_PATH_BYTES + 1);
         let oversized_utf8 = "é".repeat(crate::sql::guc::SEARCH_PATH_BYTES / 2 + 1);
         for path in [
@@ -20731,7 +20725,7 @@ mod stored_dependency_tests {
             );
             assert!(
                 matches!(
-                    load_view(&mut storage, &view, 2),
+                    load_view(&storage, &view, 2),
                     Err(CheckpointSetupError::Corrupt(
                         "invalid view creation search path"
                     ))
@@ -20747,7 +20741,7 @@ mod stored_dependency_tests {
             );
             assert!(
                 matches!(
-                    load_matview(&mut storage, &matview, 2),
+                    load_matview(&storage, &matview, 2),
                     Err(CheckpointSetupError::Corrupt(
                         "invalid materialized-view creation search path"
                     ))
@@ -21211,7 +21205,7 @@ mod stored_dependency_tests {
         use std::time::{Duration, Instant};
         let (mut checkpoint, mut storage, _table, config) =
             index_gc_fixture("manifest-backup-retry", 16);
-        assert!(checkpoint.checkpoint(&mut storage).unwrap().is_some());
+        assert!(checkpoint.checkpoint(&storage).unwrap().is_some());
         checkpoint.finish_maintenance(&storage).unwrap();
         storage.set_lsn(7);
         for _ in 0..64 {
@@ -21220,7 +21214,7 @@ mod stored_dependency_tests {
             }
             assert!(matches!(
                 checkpoint
-                    .checkpoint_step(&mut storage, CapturePriority::Ordinary)
+                    .checkpoint_step(&storage, CapturePriority::Ordinary)
                     .unwrap(),
                 super::CheckpointStep::Working
             ));
@@ -21239,7 +21233,7 @@ mod stored_dependency_tests {
             }
         }
         let error = checkpoint
-            .advance_manifest_publication(&mut storage)
+            .advance_manifest_publication(&storage)
             .err()
             .expect("exhausted request attempts must retain a root retry");
         assert_eq!(error.sqlstate, "58030");
@@ -21255,7 +21249,7 @@ mod stored_dependency_tests {
             lsn: 7,
             at: Instant::now(),
         });
-        assert_eq!(checkpoint.checkpoint(&mut storage).unwrap(), Some(7));
+        assert_eq!(checkpoint.checkpoint(&storage).unwrap(), Some(7));
         let key = format!("{}manifest", config.object_store_prefix);
         assert_eq!(namespace.borrow().object_bytes(&key).unwrap(), captured);
         assert!(namespace.borrow().blind_overwrites.is_empty());
@@ -21501,7 +21495,7 @@ mod stored_dependency_tests {
             } else {
                 "merge-finishing-gc"
             };
-            let (mut checkpoint, mut storage, table, config) = index_gc_fixture(label, 32);
+            let (mut checkpoint, storage, table, config) = index_gc_fixture(label, 32);
             let mut saved = [None; 4];
             for (index, value) in [b"first".as_slice(), b"second", b"merged", b"orphan"]
                 .into_iter()
@@ -21548,7 +21542,7 @@ mod stored_dependency_tests {
             if finish_before_cleanup {
                 assert!(matches!(
                     checkpoint
-                        .checkpoint_step(&mut storage, CapturePriority::Ordinary)
+                        .checkpoint_step(&storage, CapturePriority::Ordinary)
                         .unwrap(),
                     CheckpointStep::Working
                 ));
@@ -21617,8 +21611,7 @@ mod stored_dependency_tests {
 
     #[test]
     fn index_file_owners_garbage_collection_retains_old_graph_until_last_owner_and_backup() {
-        let (mut checkpoint, storage, table, config) =
-            index_gc_fixture("index-gc-retention", 4);
+        let (mut checkpoint, storage, table, config) = index_gc_fixture("index-gc-retention", 4);
         let old = write_gc_index(&checkpoint, b"old");
         let new = write_gc_index(&checkpoint, b"new");
         storage
@@ -22484,7 +22477,7 @@ mod stored_dependency_tests {
 
     #[test]
     fn maintenance_metadata_reader_release_cannot_sweep_unpublished_checkpoint_files() {
-        let (mut checkpoint, mut storage, table, config) =
+        let (mut checkpoint, storage, table, config) =
             index_gc_fixture("reader-release-unpublished-files", 32);
         let mut saved = Vec::with_capacity(2);
         for rowid in 1u64..=2 {
@@ -22568,7 +22561,7 @@ mod stored_dependency_tests {
         for _ in 0..128 {
             if matches!(
                 checkpoint
-                    .checkpoint_step(&mut storage, CapturePriority::Ordinary)
+                    .checkpoint_step(&storage, CapturePriority::Ordinary)
                     .unwrap(),
                 CheckpointStep::Published { .. }
             ) {
@@ -22820,8 +22813,8 @@ mod stored_dependency_tests {
 
     #[test]
     fn maintenance_metadata_saved_manifest_capacity_fails_before_any_deletion() {
-        let (mut checkpoint, mut storage, _, config) = index_gc_fixture("gc-manifest-capacity", 32);
-        checkpoint.checkpoint(&mut storage).unwrap();
+        let (mut checkpoint, storage, _, config) = index_gc_fixture("gc-manifest-capacity", 32);
+        checkpoint.checkpoint(&storage).unwrap();
         let orphan = write_gc_index(&checkpoint, b"orphan kept after rejection");
         let mut budget = Budget::new(16);
         checkpoint.manifest_buf =
@@ -22892,9 +22885,9 @@ mod stored_dependency_tests {
 
     #[test]
     fn maintenance_metadata_stalled_journal_does_not_block_checkpoint_publication() {
-        let (mut checkpoint, mut storage, _, config) =
+        let (mut checkpoint, storage, _, config) =
             index_gc_fixture("journal-checkpoint-overlap", 32);
-        checkpoint.checkpoint(&mut storage).unwrap();
+        checkpoint.checkpoint(&storage).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut metadata_config = config.clone();
         metadata_config.object_store_sim = false;
@@ -22919,7 +22912,7 @@ mod stored_dependency_tests {
         for _ in 0..128 {
             if matches!(
                 checkpoint
-                    .checkpoint_step(&mut storage, CapturePriority::Ordinary)
+                    .checkpoint_step(&storage, CapturePriority::Ordinary)
                     .unwrap(),
                 CheckpointStep::Published { .. }
             ) {

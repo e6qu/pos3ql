@@ -474,20 +474,20 @@ mod tests {
         for existing in KINDS {
             for requested in KINDS {
                 for txid in [0, 7] {
-                    let mut storage = fixture();
+                    let storage = fixture();
                     storage.begin_transaction_identity(7).unwrap();
                     storage.begin_transaction_identity(9).unwrap();
                     crate::mem::guard::forbid_alloc(|| {
-                        create(&mut storage, existing, "occupied", txid).unwrap();
+                        create(&storage, existing, "occupied", txid).unwrap();
                         assert_eq!(
-                            create(&mut storage, requested, "occupied", txid)
+                            create(&storage, requested, "occupied", txid)
                                 .unwrap_err()
                                 .sqlstate,
                             sqlstate::DUPLICATE_OBJECT
                         );
                         if txid == 7 {
                             assert_eq!(
-                                create(&mut storage, requested, "occupied", 9)
+                                create(&storage, requested, "occupied", 9)
                                     .unwrap_err()
                                     .sqlstate,
                                 sqlstate::INTERNAL_LOCK_WAIT
@@ -503,10 +503,10 @@ mod tests {
     fn named_type_namespace_rename_rejects_every_kind_pair() {
         for existing in KINDS {
             for requested in KINDS {
-                let mut storage = fixture();
+                let storage = fixture();
                 crate::mem::guard::forbid_alloc(|| {
-                    create(&mut storage, existing, "occupied", 0).unwrap();
-                    let source = create(&mut storage, requested, "source", 0).unwrap();
+                    create(&storage, existing, "occupied", 0).unwrap();
+                    let source = create(&storage, requested, "source", 0).unwrap();
                     let expected = if matches!(
                         (requested, existing),
                         (NamedTypeSlot::Composite(_), NamedTypeSlot::Composite(_))
@@ -516,14 +516,14 @@ mod tests {
                         sqlstate::DUPLICATE_OBJECT
                     };
                     assert_eq!(
-                        rename(&mut storage, source, "occupied", 7)
+                        rename(&storage, source, "occupied", 7)
                             .unwrap_err()
                             .sqlstate,
                         expected
                     );
                     // A failed attempt leaves no staged definition or label image.
-                    let undo = rename(&mut storage, source, "available", 7).unwrap();
-                    rollback(&mut storage, undo);
+                    let undo = rename(&storage, source, "available", 7).unwrap();
+                    rollback(&storage, undo);
                 });
             }
         }
@@ -533,31 +533,27 @@ mod tests {
     fn named_type_namespace_pending_rename_reserves_both_names() {
         for existing in KINDS {
             for requested in KINDS {
-                let mut storage = fixture();
+                let storage = fixture();
                 storage.begin_transaction_identity(7).unwrap();
                 storage.begin_transaction_identity(9).unwrap();
                 crate::mem::guard::forbid_alloc(|| {
-                    let source = create(&mut storage, existing, "before", 0).unwrap();
-                    let contender = create(&mut storage, requested, "contender", 0).unwrap();
-                    let undo = rename(&mut storage, source, "after", 7).unwrap();
+                    let source = create(&storage, existing, "before", 0).unwrap();
+                    let contender = create(&storage, requested, "contender", 0).unwrap();
+                    let undo = rename(&storage, source, "after", 7).unwrap();
                     for name in ["before", "after"] {
                         assert_eq!(
-                            create(&mut storage, requested, name, 9)
-                                .unwrap_err()
-                                .sqlstate,
+                            create(&storage, requested, name, 9).unwrap_err().sqlstate,
                             sqlstate::INTERNAL_LOCK_WAIT
                         );
                         assert_eq!(
-                            rename(&mut storage, contender, name, 9)
-                                .unwrap_err()
-                                .sqlstate,
+                            rename(&storage, contender, name, 9).unwrap_err().sqlstate,
                             sqlstate::INTERNAL_LOCK_WAIT
                         );
                     }
-                    rollback(&mut storage, undo);
-                    create(&mut storage, requested, "after", 9).unwrap();
+                    rollback(&storage, undo);
+                    create(&storage, requested, "after", 9).unwrap();
                     assert_eq!(
-                        create(&mut storage, requested, "before", 9)
+                        create(&storage, requested, "before", 9)
                             .unwrap_err()
                             .sqlstate,
                         sqlstate::DUPLICATE_OBJECT
@@ -571,13 +567,13 @@ mod tests {
     fn named_type_namespace_own_rename_releases_old_name() {
         for existing in KINDS {
             for requested in KINDS {
-                let mut storage = fixture();
+                let storage = fixture();
                 crate::mem::guard::forbid_alloc(|| {
-                    let source = create(&mut storage, existing, "before", 0).unwrap();
-                    rename(&mut storage, source, "after", 7).unwrap();
-                    create(&mut storage, requested, "before", 7).unwrap();
+                    let source = create(&storage, existing, "before", 0).unwrap();
+                    rename(&storage, source, "after", 7).unwrap();
+                    create(&storage, requested, "before", 7).unwrap();
                     assert_eq!(
-                        create(&mut storage, requested, "after", 7)
+                        create(&storage, requested, "after", 7)
                             .unwrap_err()
                             .sqlstate,
                         sqlstate::DUPLICATE_OBJECT
@@ -590,10 +586,10 @@ mod tests {
     #[test]
     fn named_type_drop_uses_own_pending_name_and_rollback_restores_it() {
         for kind in KINDS {
-            let mut storage = fixture();
+            let storage = fixture();
             crate::mem::guard::forbid_alloc(|| {
-                let source = create(&mut storage, kind, "before", 0).unwrap();
-                let undo = rename(&mut storage, source, "after", 7).unwrap();
+                let source = create(&storage, kind, "before", 0).unwrap();
+                let undo = rename(&storage, source, "after", 7).unwrap();
                 assert_eq!(
                     storage
                         .stage_type_drop(kind.kind(), "public", "before", 7)
@@ -606,7 +602,7 @@ mod tests {
                     .unwrap();
                 assert_eq!(dropped.slot(), source.index());
                 storage.finish_type_ddl(dropped, crate::storage::TypeDdlDecision::Rollback);
-                rollback(&mut storage, undo);
+                rollback(&storage, undo);
                 assert_eq!(
                     storage
                         .stage_type_drop(kind.kind(), "public", "after", 7)
@@ -628,11 +624,11 @@ mod tests {
     #[test]
     fn named_type_namespace_replay_rejects_cross_kind_duplicates() {
         for existing in KINDS {
-            let mut storage = fixture();
+            let storage = fixture();
             crate::mem::guard::forbid_alloc(|| {
-                create(&mut storage, existing, "occupied", 0).unwrap();
+                create(&storage, existing, "occupied", 0).unwrap();
                 let NamedTypeSlot::Enum(source) =
-                    create(&mut storage, NamedTypeSlot::Enum(0), "source", 0).unwrap()
+                    create(&storage, NamedTypeSlot::Enum(0), "source", 0).unwrap()
                 else {
                     unreachable!()
                 };
@@ -675,14 +671,14 @@ mod tests {
     #[test]
     fn named_type_namespace_ignores_foreign_and_absent_reservations() {
         for kind in KINDS {
-            let mut storage = fixture();
+            let storage = fixture();
             storage.select_database(DatabaseOid::TEMPLATE1).unwrap();
-            create(&mut storage, kind, "occupied", 0).unwrap();
+            create(&storage, kind, "occupied", 0).unwrap();
             storage.select_database(DatabaseOid::POSTGRES).unwrap();
             storage.begin_transaction_identity(7).unwrap();
             storage.begin_transaction_identity(9).unwrap();
             crate::mem::guard::forbid_alloc(|| {
-                let slot = create(&mut storage, kind, "occupied", 0).unwrap();
+                let slot = create(&storage, kind, "occupied", 0).unwrap();
                 let dropped = storage
                     .stage_type_drop(kind.kind(), "public", "occupied", 7)
                     .unwrap()
@@ -690,14 +686,14 @@ mod tests {
                 assert_eq!(dropped.slot(), slot.index());
                 for requested in KINDS {
                     assert_eq!(
-                        create(&mut storage, requested, "occupied", 9)
+                        create(&storage, requested, "occupied", 9)
                             .unwrap_err()
                             .sqlstate,
                         sqlstate::INTERNAL_LOCK_WAIT
                     );
                 }
                 storage.finish_type_ddl(dropped, crate::storage::TypeDdlDecision::Commit);
-                let replacement = create(&mut storage, kind, "occupied", 0).unwrap();
+                let replacement = create(&storage, kind, "occupied", 0).unwrap();
                 assert_eq!(replacement, slot);
             });
         }

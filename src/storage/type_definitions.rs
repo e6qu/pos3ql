@@ -921,8 +921,8 @@ mod tests {
         use super::super::type_identities::TypeCreation;
         use super::super::{DatabaseOid, NamedTypeKind};
         for source in SOURCES {
-            let mut storage = fixture(1);
-            create(&mut storage, source).unwrap();
+            let storage = fixture(1);
+            create(&storage, source).unwrap();
             let reference = reference(&storage, source);
             let birth = {
                 let catalog = storage.type_catalog.lock().unwrap();
@@ -978,7 +978,7 @@ mod tests {
                     );
                 }
                 let retained = capture(&images, &storage, reference).unwrap();
-                retire(&mut storage, source);
+                retire(&storage, source);
                 let selected = {
                     let catalog = storage.type_catalog.lock().unwrap();
                     let selected = catalog
@@ -999,7 +999,7 @@ mod tests {
                     sqlstate::UNDEFINED_OBJECT
                 );
                 drop(images);
-                assert_eq!(create(&mut storage, source).unwrap(), source.index());
+                assert_eq!(create(&storage, source).unwrap(), source.index());
                 let catalog = storage.type_catalog.lock().unwrap();
                 assert!(
                     catalog
@@ -1035,8 +1035,8 @@ mod tests {
     fn declared_type_bindings_reject_reused_sources_instead_of_resolving_names() {
         use super::super::{ColumnMeta, UserTypeName};
         for source in SOURCES {
-            let mut storage = fixture(1);
-            create(&mut storage, source).unwrap();
+            let storage = fixture(1);
+            create(&storage, source).unwrap();
             let (bound, stored) = {
                 let catalog = storage.type_catalog.lock().unwrap();
                 let snapshot = catalog.type_snapshot(source, 0).unwrap().unwrap();
@@ -1060,8 +1060,8 @@ mod tests {
                     storage.declared_column_type(&bound, 0).unwrap(),
                     storage.declared_column_type(&stored, 0).unwrap()
                 );
-                retire(&mut storage, source);
-                assert_eq!(create(&mut storage, source).unwrap(), source.index());
+                retire(&storage, source);
+                assert_eq!(create(&storage, source).unwrap(), source.index());
                 for column in [&bound, &stored] {
                     assert_eq!(
                         storage
@@ -1078,22 +1078,22 @@ mod tests {
     #[test]
     fn type_definition_images_keep_retired_slots_unavailable_until_the_reader_releases() {
         for source in SOURCES {
-            let mut storage = fixture(1);
-            create(&mut storage, source).unwrap();
+            let storage = fixture(1);
+            create(&storage, source).unwrap();
             let reference = reference(&storage, source);
             let images = storage.type_definition_images();
             crate::mem::guard::forbid_alloc(|| {
                 let selected = capture(&images, &storage, reference).unwrap();
                 assert!(storage.type_catalog.try_lock().is_ok());
-                retire(&mut storage, source);
+                retire(&storage, source);
                 assert_retained(&selected);
                 assert_eq!(
-                    create(&mut storage, source).unwrap_err().sqlstate,
+                    create(&storage, source).unwrap_err().sqlstate,
                     sqlstate::PROGRAM_LIMIT_EXCEEDED
                 );
                 assert_retained(&selected);
                 drop(images);
-                assert_eq!(create(&mut storage, source).unwrap(), source.index());
+                assert_eq!(create(&storage, source).unwrap(), source.index());
                 let replacement = storage.type_definition_images();
                 assert_eq!(
                     retain(&replacement, &storage, reference)
@@ -1108,13 +1108,13 @@ mod tests {
     #[test]
     fn retained_type_definitions_remain_readable_after_storage_is_removed() {
         for source in SOURCES {
-            let mut storage = fixture(1);
-            create(&mut storage, source).unwrap();
+            let storage = fixture(1);
+            create(&storage, source).unwrap();
             let reference = reference(&storage, source);
             let images = storage.type_definition_images();
             crate::mem::guard::forbid_alloc(|| {
                 let selected = capture(&images, &storage, reference).unwrap();
-                retire(&mut storage, source);
+                retire(&storage, source);
                 drop(storage);
                 assert_retained(&selected);
                 drop(images);
@@ -1125,10 +1125,10 @@ mod tests {
     #[test]
     fn type_definition_images_reject_foreign_storage_without_consuming_capacity() {
         for source in SOURCES {
-            let mut first = fixture(1);
-            let mut other = fixture(1);
-            create(&mut first, source).unwrap();
-            create(&mut other, source).unwrap();
+            let first = fixture(1);
+            let other = fixture(1);
+            create(&first, source).unwrap();
+            create(&other, source).unwrap();
             let first_reference = reference(&first, source);
             let other_reference = reference(&other, source);
             let images = first.type_definition_images();
@@ -1153,8 +1153,8 @@ mod tests {
 
     #[test]
     fn statement_type_readers_keep_selected_versions_and_nested_readers_select_current_values() {
-        let mut storage = fixture(1);
-        create(&mut storage, NamedTypeSlot::Composite(0)).unwrap();
+        let storage = fixture(1);
+        create(&storage, NamedTypeSlot::Composite(0)).unwrap();
         let target = TypeDefinitionTarget::Slot(NamedTypeSlot::Composite(0));
         let outer = storage.spill_roots.retain_statement().unwrap();
         crate::mem::guard::forbid_alloc(|| {
@@ -1205,8 +1205,8 @@ mod tests {
 
     #[test]
     fn child_type_reader_retains_its_parent_after_scopes_and_storage_are_removed() {
-        let mut storage = fixture(1);
-        create(&mut storage, NamedTypeSlot::Domain(0)).unwrap();
+        let storage = fixture(1);
+        create(&storage, NamedTypeSlot::Domain(0)).unwrap();
         let target = TypeDefinitionTarget::Slot(NamedTypeSlot::Domain(0));
         let outer = storage.spill_roots.retain_statement().unwrap();
         let child = storage.spill_roots.retain_statement().unwrap();
@@ -1226,14 +1226,14 @@ mod tests {
 
     #[test]
     fn statement_type_absence_is_stable_and_a_new_transaction_reselects() {
-        let mut storage = fixture(1);
+        let storage = fixture(1);
         let statement = storage.spill_roots.retain_statement().unwrap();
         let target = TypeDefinitionTarget::Slot(NamedTypeSlot::Domain(0));
         crate::mem::guard::forbid_alloc(|| {
             let scope = statement.enter().unwrap();
             assert!(storage.read_domain_definition(target, 0).unwrap().is_none());
             drop(scope);
-            create(&mut storage, NamedTypeSlot::Domain(0)).unwrap();
+            create(&storage, NamedTypeSlot::Domain(0)).unwrap();
             let bound = TypeDefinitionTarget::Bound(reference(&storage, NamedTypeSlot::Domain(0)));
             let scope = statement.enter().unwrap();
             assert!(storage.read_domain_definition(target, 0).unwrap().is_none());
@@ -1267,8 +1267,8 @@ mod tests {
     #[test]
     fn selected_enum_keeps_transaction_order_and_new_label_safety_after_commit() {
         use crate::sql::types::{Datum, EnumMemberId};
-        let mut storage = fixture(1);
-        create(&mut storage, NamedTypeSlot::Enum(0)).unwrap();
+        let storage = fixture(1);
+        create(&storage, NamedTypeSlot::Enum(0)).unwrap();
         let members = [
             EnumMember {
                 identity: None,
@@ -1349,8 +1349,8 @@ mod tests {
 
     #[test]
     fn exhausted_statement_type_images_release_cleanly_and_retry_without_more_memory() {
-        let mut storage = fixture(1);
-        create(&mut storage, NamedTypeSlot::Composite(0)).unwrap();
+        let storage = fixture(1);
+        create(&storage, NamedTypeSlot::Composite(0)).unwrap();
         let target = TypeDefinitionTarget::Slot(NamedTypeSlot::Composite(0));
         let outer = storage.spill_roots.retain_statement().unwrap();
         crate::mem::guard::forbid_alloc(|| {
@@ -1406,9 +1406,9 @@ mod tests {
 
     #[test]
     fn type_graph_capture_retains_nested_sources_before_any_value_is_decoded() {
-        let mut storage = fixture(1);
+        let storage = fixture(1);
         let schema = SqlName::parse("public").unwrap();
-        create(&mut storage, NamedTypeSlot::Enum(0)).unwrap();
+        create(&storage, NamedTypeSlot::Enum(0)).unwrap();
         storage
             .create_domain(
                 schema,
@@ -1483,9 +1483,9 @@ mod tests {
                 .select_type_definition_graph(core::iter::once(bound), 0, &arena)
                 .unwrap()
                 .unwrap();
-            retire(&mut storage, NamedTypeSlot::Enum(0));
+            retire(&storage, NamedTypeSlot::Enum(0));
             assert_eq!(
-                create(&mut storage, NamedTypeSlot::Enum(0))
+                create(&storage, NamedTypeSlot::Enum(0))
                     .unwrap_err()
                     .sqlstate,
                 sqlstate::PROGRAM_LIMIT_EXCEEDED
@@ -1500,7 +1500,7 @@ mod tests {
             drop(graph);
             assert_eq!(selected.members().next().unwrap().label.as_str(), "before");
             drop(selected);
-            create(&mut storage, NamedTypeSlot::Enum(0)).unwrap();
+            create(&storage, NamedTypeSlot::Enum(0)).unwrap();
         });
     }
 
@@ -1592,13 +1592,13 @@ mod tests {
     fn type_creation_range_exhaustion_and_invalid_restore_preserve_existing_sources() {
         let maximum = super::super::type_identities::MAX_TYPE_CREATION;
         for source in SOURCES {
-            let mut storage = fixture(1);
-            create(&mut storage, source).unwrap();
+            let storage = fixture(1);
+            create(&storage, source).unwrap();
             let original = reference(&storage, source);
             storage.restore_catalog_identity_sequence(maximum);
             crate::mem::guard::forbid_alloc(|| {
                 assert_eq!(
-                    create(&mut storage, source).unwrap_err().sqlstate,
+                    create(&storage, source).unwrap_err().sqlstate,
                     sqlstate::PROGRAM_LIMIT_EXCEEDED
                 );
                 assert_eq!(reference(&storage, source), original);
@@ -1648,7 +1648,7 @@ mod tests {
     fn type_recovery_installs_saved_birth_when_the_catalog_sequence_is_exhausted() {
         for manifest in [false, true] {
             for source in SOURCES {
-                let mut storage = fixture(1);
+                let storage = fixture(1);
                 let schema = SqlName::parse("public").unwrap();
                 let name = SqlName::parse("reader_source").unwrap();
                 storage.restore_catalog_identity_sequence(u64::MAX);
@@ -1730,7 +1730,7 @@ mod tests {
                     assert_eq!(storage.catalog_identity_sequence(), u64::MAX);
                     drop(catalog);
                     assert_eq!(
-                        create(&mut storage, source).unwrap_err().sqlstate,
+                        create(&storage, source).unwrap_err().sqlstate,
                         sqlstate::PROGRAM_LIMIT_EXCEEDED
                     );
                     assert_eq!(reference(&storage, source), captured);
@@ -1743,8 +1743,8 @@ mod tests {
     #[test]
     fn restored_type_identity_rejects_unpublished_retired_and_mismatched_sources_atomically() {
         for source in SOURCES {
-            let mut storage = fixture(1);
-            create(&mut storage, source).unwrap();
+            let storage = fixture(1);
+            create(&storage, source).unwrap();
             let original = reference(&storage, source);
             let (database, created_at, version) = {
                 let catalog = storage.type_catalog.lock().unwrap();
@@ -1839,7 +1839,7 @@ mod tests {
                     }
                 }
                 assert_eq!(reference(&storage, source), original);
-                retire(&mut storage, source);
+                retire(&storage, source);
                 assert_eq!(
                     storage
                         .restore_type_identity(source, source, created_at + 100)
@@ -1861,8 +1861,8 @@ mod tests {
     #[test]
     fn retained_type_identity_allows_exact_replay_and_rejects_reassignment() {
         for source in SOURCES {
-            let mut storage = fixture(1);
-            create(&mut storage, source).unwrap();
+            let storage = fixture(1);
+            create(&storage, source).unwrap();
             let reference = reference(&storage, source);
             let created_at = storage
                 .type_catalog
@@ -1904,8 +1904,8 @@ mod tests {
     #[test]
     fn selected_pending_type_definitions_survive_rollback_without_changing_new_readers() {
         for source in SOURCES {
-            let mut storage = fixture(1);
-            create(&mut storage, source).unwrap();
+            let storage = fixture(1);
+            create(&storage, source).unwrap();
             let outer = storage.spill_roots.retain_statement().unwrap();
             let target = TypeDefinitionTarget::Slot(source);
             crate::mem::guard::forbid_alloc(|| {
@@ -2025,8 +2025,8 @@ mod tests {
     ) {
         let mut first = fixture(2);
         let mut other = fixture(2);
-        create(&mut first, source).unwrap();
-        create(&mut other, source).unwrap();
+        create(&first, source).unwrap();
+        create(&other, source).unwrap();
         other.begin_transaction_identity(7).unwrap();
         other.begin_transaction_identity(9).unwrap();
         crate::mem::guard::forbid_alloc(|| {
@@ -2091,8 +2091,8 @@ mod tests {
             rollback(&first, earlier.clone());
             assert_eq!(label(&first).as_str(), "before");
 
-            retire(&mut first, source);
-            create(&mut first, source).unwrap();
+            retire(&first, source);
+            create(&first, source).unwrap();
             assert_eq!(
                 stage(&first, original, "22").err().unwrap().sqlstate,
                 sqlstate::UNDEFINED_OBJECT

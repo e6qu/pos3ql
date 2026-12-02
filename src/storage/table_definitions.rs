@@ -256,7 +256,6 @@ impl TableDefinition {
     pub(super) fn with_ownership<R>(&self, change: impl FnOnce(&mut Ownership) -> R) -> R {
         change(&mut self.write().identity.ownership)
     }
-
 }
 
 struct DefinitionVersionCell(UnsafeCell<MaybeUninit<PendingTableDefSlot>>);
@@ -1525,8 +1524,7 @@ mod tests {
         let mut first_budget = test_budget(&config);
         let first_storage = super::super::Storage::new(&config, &mut first_budget, 0).unwrap();
         let mut second_budget = test_budget(&config);
-        let second_storage =
-            super::super::Storage::new(&config, &mut second_budget, 0).unwrap();
+        let second_storage = super::super::Storage::new(&config, &mut second_budget, 0).unwrap();
         let first = first_storage
             .create_table(make_def("guarded", &[("id", ColType::Int4, false)]))
             .unwrap();

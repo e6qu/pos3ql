@@ -849,10 +849,10 @@ mod tests {
 
     #[test]
     fn enum_label_identity_recovery_rejects_duplicates_without_changing_catalogs() {
-        let mut storage = storage(2);
+        let storage = storage(2);
         crate::mem::guard::forbid_alloc(|| {
-            let first = create(&mut storage, "first");
-            let second = create(&mut storage, "second");
+            let first = create(&storage, "first");
+            let second = create(&storage, "second");
             storage
                 .validate_restored_enum_label_identities(storage.catalog_identity_sequence())
                 .unwrap();
@@ -965,9 +965,9 @@ mod tests {
 
     #[test]
     fn enum_image_ownership_selected_views_and_iterators_survive_commit_and_slot_reuse() {
-        let mut storage = storage(1);
+        let storage = storage(1);
         crate::mem::guard::forbid_alloc(|| {
-            let slot = create(&mut storage, "state");
+            let slot = create(&storage, "state");
             let before = storage.enum_for(slot, 0);
             let selected = before.clone();
             let mut labels = before.members();
@@ -1009,9 +1009,9 @@ mod tests {
 
     #[test]
     fn enum_image_ownership_capacity_and_rollback_release_selected_images() {
-        let mut storage = storage(1);
+        let storage = storage(1);
         crate::mem::guard::forbid_alloc(|| {
-            let slot = create(&mut storage, "state");
+            let slot = create(&storage, "state");
             let before = storage.enum_for(slot, 0);
             alter(&storage, slot, &[member("new", 1.0), member("paid", 2.0)]).unwrap();
             storage
@@ -1044,8 +1044,8 @@ mod tests {
 
     #[test]
     fn enum_image_ownership_iterator_releases_at_end_and_outlives_storage() {
-        let mut storage = storage(1);
-        let slot = crate::mem::guard::forbid_alloc(|| create(&mut storage, "state"));
+        let storage = storage(1);
+        let slot = crate::mem::guard::forbid_alloc(|| create(&storage, "state"));
         let mut labels = crate::mem::guard::forbid_alloc(|| storage.enum_for(slot, 0).members());
         drop(storage);
         crate::mem::guard::forbid_alloc(|| {
@@ -1062,8 +1062,8 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Instant;
 
-        let mut storage = storage(1);
-        let slot = create(&mut storage, "state");
+        let storage = storage(1);
+        let slot = create(&storage, "state");
         let identity = UserTypeName::declaration(
             SqlName::parse("public").unwrap(),
             SqlName::parse("state").unwrap(),
@@ -1138,8 +1138,8 @@ mod tests {
         use crate::storage::UserTypeName;
         use crate::storage::tests::make_def;
 
-        let mut storage = storage(1);
-        let slot = create(&mut storage, "state");
+        let storage = storage(1);
+        let slot = create(&storage, "state");
         let before = UserTypeName::declaration(
             SqlName::parse("public").unwrap(),
             SqlName::parse("state").unwrap(),
@@ -1215,8 +1215,8 @@ mod tests {
 
     #[test]
     fn shared_enum_publication_stale_undo_cannot_erase_later_edits_or_reused_types() {
-        let mut storage = storage(1);
-        let slot = create(&mut storage, "state");
+        let storage = storage(1);
+        let slot = create(&storage, "state");
         let old = crate::mem::guard::forbid_alloc(|| {
             let old = alter(&storage, slot, &[member("first", 1.0)]).unwrap();
             storage.rollback_enum_alter(old);
@@ -1245,7 +1245,7 @@ mod tests {
                 .unwrap();
             assert_eq!(dropped.slot(), slot);
             storage.finish_type_ddl(dropped, crate::storage::TypeDdlDecision::Commit);
-            let replacement = create(&mut storage, "state");
+            let replacement = create(&storage, "state");
             assert_eq!(replacement, slot);
             let later = alter(&storage, replacement, &[member("replacement", 1.0)]).unwrap();
             storage.rollback_enum_alter(old);
@@ -1260,8 +1260,8 @@ mod tests {
 
     #[test]
     fn shared_enum_publication_generation_exhaustion_preserves_images_and_undo() {
-        let mut storage = storage(1);
-        let slot = create(&mut storage, "state");
+        let storage = storage(1);
+        let slot = create(&storage, "state");
         let before = storage.enum_for(slot, 0);
         let previous = storage
             .type_catalog
@@ -1292,8 +1292,8 @@ mod tests {
     fn enum_image_ownership_worker_view_keeps_catalog_writers_available() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Instant;
-        let mut storage = storage(1);
-        let slot = create(&mut storage, "state");
+        let storage = storage(1);
+        let slot = create(&storage, "state");
         let selected = storage.enum_for(slot, 0);
         let published = AtomicBool::new(false);
         std::thread::scope(|scope| {
@@ -1341,9 +1341,9 @@ mod tests {
 
     #[test]
     fn enum_image_ownership_replay_preserves_readers_and_failed_replacement() {
-        let mut storage = storage(1);
+        let storage = storage(1);
         crate::mem::guard::forbid_alloc(|| {
-            let slot = create(&mut storage, "state");
+            let slot = create(&storage, "state");
             let before = storage.enum_for(slot, 0);
             let created_at = before.created_at;
             storage.enum_replay_members(2).unwrap().copy_from_slice(&[
@@ -1402,9 +1402,9 @@ mod tests {
 
     #[test]
     fn enum_image_ownership_database_clone_and_retirement_keep_selected_labels() {
-        let mut storage = storage(2);
+        let storage = storage(2);
         crate::mem::guard::forbid_alloc(|| {
-            let source = create(&mut storage, "state");
+            let source = create(&storage, "state");
             let source_view = storage.enum_for(source, 0);
             // Repeat beyond spare image capacity; retirement must release owners.
             for rollback in [false, true, false, true] {

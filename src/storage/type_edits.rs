@@ -1027,8 +1027,8 @@ mod tests {
             (NamedTypeKind::Enum, true),
         ] {
             for rollback in [false, true] {
-                let mut storage = fixture();
-                let created = create(&mut storage, kind);
+                let storage = fixture();
+                let created = create(&storage, kind);
                 storage.finish_type_ddl(created, TypeDdlDecision::Commit);
                 let retained =
                     (kind == NamedTypeKind::Enum).then(|| storage.enum_for(created.slot(), 0));
@@ -1127,11 +1127,11 @@ mod tests {
             NamedTypeKind::Enum,
             NamedTypeKind::Composite,
         ] {
-            let mut storage = fixture();
-            let mut foreign = fixture();
+            let storage = fixture();
+            let foreign = fixture();
             crate::mem::guard::forbid_alloc(|| {
-                let created = create(&mut storage, kind);
-                let foreign_created = create(&mut foreign, kind);
+                let created = create(&storage, kind);
+                let foreign_created = create(&foreign, kind);
                 for decision in [Commit, Rollback] {
                     foreign.finish_type_ddl(created, decision);
                     storage.finish_type_ddl(
@@ -1179,7 +1179,7 @@ mod tests {
                     .unwrap();
                 storage.finish_type_ddl(latest, Commit);
                 assert_eq!(state(&storage, latest), Absent);
-                let replacement = create(&mut storage, kind);
+                let replacement = create(&storage, kind);
                 assert_eq!(replacement.slot(), created.slot());
                 storage.finish_type_ddl(replacement, Commit);
                 storage
@@ -1234,9 +1234,9 @@ mod tests {
             NamedTypeKind::Enum,
             NamedTypeKind::Composite,
         ] {
-            let mut storage = fixture();
+            let storage = fixture();
             crate::mem::guard::forbid_alloc(|| {
-                let created = create(&mut storage, kind);
+                let created = create(&storage, kind);
                 let dropped = storage
                     .stage_type_drop(kind, "public", "owned_type", 7)
                     .unwrap()
@@ -1254,7 +1254,7 @@ mod tests {
                 storage.finish_type_ddl(created, Commit);
                 storage.finish_type_ddl(dropped, Commit);
                 assert_eq!(state(&storage, dropped), CatalogDdlState::Absent);
-                let created = create(&mut storage, kind);
+                let created = create(&storage, kind);
                 let dropped = storage
                     .stage_type_drop(kind, "public", "owned_type", 7)
                     .unwrap()
@@ -1263,7 +1263,7 @@ mod tests {
                 storage.finish_type_ddl(created, Rollback);
                 assert_eq!(state(&storage, created), CatalogDdlState::Absent);
                 // A new enum needs the image released by both paths above.
-                create(&mut storage, kind);
+                create(&storage, kind);
             });
         }
     }

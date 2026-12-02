@@ -1331,12 +1331,12 @@ mod tests {
         let mut config = test_config();
         config.max_catalog_versions_per_object = 2;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let prior = UserTypeName::declaration(
             SqlName::parse("public").unwrap(),
             SqlName::parse("prior_type").unwrap(),
         );
-        let (slot, scalar, array) = create_kind(&mut storage, kind, prior);
+        let (slot, scalar, array) = create_kind(&storage, kind, prior);
         let mut definition = make_def("related", &[("id", scalar, false), ("items", array, false)]);
         for column in definition.columns.iter_mut().take(2) {
             column.user_type = Some(prior);
@@ -1689,7 +1689,7 @@ mod tests {
     #[test]
     fn admitted_type_source_slots_cannot_be_reused_until_claim_release() {
         for kind in KINDS {
-            let (mut storage, _, _, movement) = fixture(kind);
+            let (storage, _, _, movement) = fixture(kind);
             let undo = stage_move(
                 &storage,
                 kind,
@@ -1716,7 +1716,7 @@ mod tests {
                     .unwrap();
                 storage.finish_type_ddl(dropped, super::super::TypeDdlDecision::Commit);
                 let held_slot = create_kind(
-                    &mut storage,
+                    &storage,
                     kind,
                     UserTypeName::declaration(
                         movement.prior.schema,
@@ -1728,7 +1728,7 @@ mod tests {
                 storage.rollback_definition_publication(7);
                 storage.release_object_locks(7);
                 let released_slot = create_kind(
-                    &mut storage,
+                    &storage,
                     kind,
                     UserTypeName::declaration(
                         movement.prior.schema,
@@ -2557,7 +2557,7 @@ mod tests {
             StoredQueryDependencies, StoredQueryDependency,
         };
         for kind in KINDS {
-            let (mut storage, _, _, movement) = fixture(kind);
+            let (storage, _, _, movement) = fixture(kind);
             let source = TypePublicationSource::committed(
                 &storage.type_catalog.lock().unwrap(),
                 movement.identity.slot(),
@@ -2600,7 +2600,7 @@ mod tests {
             publish_move(&storage, movement, source);
             // Reusing the original SQL spelling must not redirect either a
             // captured dependency or its serialized form to the new object.
-            create_kind(&mut storage, kind, movement.prior);
+            create_kind(&storage, kind, movement.prior);
             for dependencies in [&captured, &saved] {
                 let bound = storage
                     .rebind_stored_query_dependencies(dependencies.clone(), 0)
@@ -2648,7 +2648,7 @@ mod tests {
                     storage.finish_type_ddl(dropped, crate::storage::TypeDdlDecision::Commit);
                 }
             }
-            assert_eq!(create_kind(&mut storage, kind, movement.current).0, slot);
+            assert_eq!(create_kind(&storage, kind, movement.current).0, slot);
             for dependencies in [captured, saved] {
                 assert_eq!(
                     storage
@@ -2664,7 +2664,7 @@ mod tests {
     #[test]
     fn captured_type_references_reject_retired_and_reused_source_lifetimes() {
         for kind in KINDS {
-            let (mut storage, table, _, movement) = fixture(kind);
+            let (storage, table, _, movement) = fixture(kind);
             let captured = TableDefBuilder::from_definition(&storage.table_def(table, 0));
             let key = movement.identity;
             match kind {
@@ -2708,7 +2708,7 @@ mod tests {
             for replace in [false, true] {
                 if replace {
                     assert_eq!(
-                        create_kind(&mut storage, kind, movement.prior).0,
+                        create_kind(&storage, kind, movement.prior).0,
                         key.slot().index()
                     );
                 }
@@ -2822,7 +2822,7 @@ mod tests {
     #[test]
     fn captured_type_references_keep_persisted_keys_through_moves_and_reuse() {
         for kind in KINDS {
-            let (mut storage, table, _, movement) = fixture(kind);
+            let (storage, table, _, movement) = fixture(kind);
             let source = TypePublicationSource::committed(
                 &storage.type_catalog.lock().unwrap(),
                 movement.identity.slot(),
@@ -2890,7 +2890,7 @@ mod tests {
                 }
             }
             assert_eq!(
-                create_kind(&mut storage, kind, movement.current).0,
+                create_kind(&storage, kind, movement.current).0,
                 movement.identity.slot().index()
             );
             crate::mem::guard::forbid_alloc(|| {
@@ -3411,7 +3411,7 @@ mod tests {
     #[test]
     fn shared_type_move_skips_foreign_and_retired_slots_before_reuse() {
         for kind in KINDS {
-            let (mut storage, related, _, movement) = fixture(kind);
+            let (storage, related, _, movement) = fixture(kind);
             let source = TypePublicationSource::committed(
                 &storage.type_catalog.lock().unwrap(),
                 movement.identity.slot(),
@@ -3427,7 +3427,7 @@ mod tests {
                 .unwrap();
             let retired_stamp = storage.table(retired).created_at();
             storage.select_database(DatabaseOid::TEMPLATE1).unwrap();
-            let (_, scalar, array) = create_kind(&mut storage, kind, movement.prior);
+            let (_, scalar, array) = create_kind(&storage, kind, movement.prior);
             let mut definition = make_def(
                 "foreign_type_refs",
                 &[("id", scalar, false), ("items", array, false)],

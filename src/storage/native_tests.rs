@@ -3508,8 +3508,8 @@ fn native_sequence_spec() -> SeqSpec {
 fn sequence_values_concurrent_advances_are_unique_and_allocation_free() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
-    let sequence = create_native_sequence(&mut storage, "serial_counter", native_sequence_spec());
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let sequence = create_native_sequence(&storage, "serial_counter", native_sequence_spec());
     let barrier = crate::mem::mutex::Barrier::new(4);
     let seen: [std::sync::atomic::AtomicBool; 256] =
         core::array::from_fn(|_| std::sync::atomic::AtomicBool::new(false));
@@ -3545,8 +3545,8 @@ fn sequence_values_concurrent_advances_are_unique_and_allocation_free() {
 fn sequence_values_staging_preserves_other_publishers_and_later_advances() {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
-    let sequence = create_native_sequence(&mut storage, "serial_staging", native_sequence_spec());
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let sequence = create_native_sequence(&storage, "serial_staging", native_sequence_spec());
     crate::mem::guard::forbid_alloc(|| {
         assert!(!storage.sequence_value_image_for(sequence, 0).3);
         storage.set_sequence_value(sequence, 0, 7, true).unwrap();
@@ -3581,7 +3581,7 @@ fn sequence_values_slot_reuse_and_replay_reject_stale_creation_and_receipts() {
     config.max_sequences = 1;
     let mut budget = test_budget(&config);
     let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
-    let sequence = create_native_sequence(&mut storage, "old_serial", native_sequence_spec());
+    let sequence = create_native_sequence(&storage, "old_serial", native_sequence_spec());
     crate::mem::guard::forbid_alloc(|| {
         storage.set_sequence_value(sequence, 0, 91, true).unwrap();
         let old_position = storage.sequence_position(sequence);
@@ -3593,7 +3593,7 @@ fn sequence_values_slot_reuse_and_replay_reject_stale_creation_and_receipts() {
             .unwrap();
         storage.finish_sequence_change(dropped, CatalogDdlDecision::Commit);
         let replacement =
-            create_native_sequence(&mut storage, "new_serial", native_sequence_spec());
+            create_native_sequence(&storage, "new_serial", native_sequence_spec());
         assert_eq!(replacement, sequence);
         assert_eq!(storage.sequence_value_for(replacement, 0), (1, false));
         assert!(!storage.sequence_value_image_for(replacement, 0).3);
@@ -3623,7 +3623,7 @@ fn sequence_values_range_and_generation_exhaustion_do_not_change_values_or_recei
     let mut config = test_config();
     config.max_sequences = 1;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     crate::mem::guard::forbid_alloc(|| {
         for (data_type, minimum, maximum) in [
             (SeqType::Smallint, i64::from(i16::MIN), i64::from(i16::MAX)),
@@ -3632,7 +3632,7 @@ fn sequence_values_range_and_generation_exhaustion_do_not_change_values_or_recei
         ] {
             for (value, increment) in [(minimum, -1), (maximum, 1)] {
                 let sequence = create_native_sequence(
-                    &mut storage,
+                    &storage,
                     "serial_limits",
                     SeqSpec {
                         data_type,
@@ -3667,7 +3667,7 @@ fn sequence_values_range_and_generation_exhaustion_do_not_change_values_or_recei
             }
         }
         let sequence =
-            create_native_sequence(&mut storage, "serial_generation", native_sequence_spec());
+            create_native_sequence(&storage, "serial_generation", native_sequence_spec());
         storage.sequence_catalog().values[sequence]
             .committed
             .generation = u64::MAX;

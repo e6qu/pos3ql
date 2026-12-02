@@ -507,12 +507,7 @@ impl super::Engine {
                             table.expect("active index table"),
                             super::ast::TableLockMode::AccessExclusive,
                         )?;
-                        super::exec::stage_index_drop(
-                            &self.storage,
-                            &mut self.wal,
-                            txn,
-                            command.slot,
-                        )?;
+                        super::exec::stage_index_drop(&self.storage, &self.wal, txn, command.slot)?;
                         command.advance(Phase::Complete);
                     }
                     Phase::ReindexSnapshot => {
@@ -523,7 +518,7 @@ impl super::Engine {
                         let batch = command.reindex.as_ref().expect("REINDEX swap selection");
                         super::exec::swap_reindex_definitions(
                             &self.storage,
-                            &mut self.wal,
+                            &self.wal,
                             txn,
                             &batch.replacements[batch.active_start..],
                             arena,
@@ -558,7 +553,7 @@ impl super::Engine {
                         for replacement in &batch.replacements[batch.active_start..] {
                             super::exec::stage_index_drop(
                                 &self.storage,
-                                &mut self.wal,
+                                &self.wal,
                                 txn,
                                 replacement.old_slot,
                             )?;
@@ -615,7 +610,7 @@ impl super::Engine {
             let mark = txn.statement_mark(self.wal.stage_mark(txn.txid), self.storage.lock_mark());
             let replacements = match super::exec::register_next_reindex_table(
                 &self.storage,
-                &mut self.wal,
+                &self.wal,
                 txn,
                 selected.slot,
                 batch.selected_index,
@@ -704,13 +699,7 @@ impl super::Engine {
             definition.clustered = false;
             definition.replica_identity = false;
         }
-        super::exec::stage_index_definition(
-            &self.storage,
-            &mut self.wal,
-            txn,
-            slot,
-            definition,
-        )?;
+        super::exec::stage_index_definition(&self.storage, &self.wal, txn, slot, definition)?;
         if kind == IndexKind::OrdinaryDead {
             self.storage.prepare_index_definition_enforcers(
                 slot,

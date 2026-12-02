@@ -568,11 +568,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             return match self.evaluate(row, self.model.expressions[id].expression) {
                 Ok(value) => value,
                 Err(error) => {
-                    if let Some(first) = self.failed.take() {
-                        self.failed.set(Some(first));
-                    } else {
-                        self.failed.set(Some(error));
-                    }
+                    self.fail(error);
                     Datum::Null
                 }
             };

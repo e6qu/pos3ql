@@ -1255,11 +1255,6 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
         let model = self.model.borrow();
         for id in 0..model.plan.paths.len() {
             end_execution(model, &mut self.records, &mut self.nodes, id as u32);
-            if let Record::Lateral { store, filled, at } = &self.records[id]
-                && lateral_stopped(store, *filled, *at)
-            {
-                return Err(lateral_stopped_error());
-            }
         }
         Ok(())
     }
@@ -1279,20 +1274,6 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
         debug_assert!(self.current);
         each(&self.output.row(self.model.borrow(), written))
     }
-}
-
-/// Whether a `LATERAL` subquery ran to its end under `EXPLAIN ANALYZE`
-/// while its join stopped reading its rows: its nodes counted more than
-/// PostgreSQL's, which stop there.
-fn lateral_stopped(store: &MaterialStore<'_>, filled: bool, at: usize) -> bool {
-    filled && at < store.entries.len() && instrument::active()
-}
-
-fn lateral_stopped_error() -> SqlError {
-    crate::sql_err!(
-        crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-        "EXPLAIN ANALYZE of a LATERAL subquery its join stops reading is not supported"
-    )
 }
 
 /// Marks path `id` and every path under it in `reached`: the paths the
@@ -1557,9 +1538,6 @@ impl<'a> Step<'_, '_, 'a> {
                     *projecting = false;
                 }
                 Record::Lateral { store, filled, at } => {
-                    if lateral_stopped(store, *filled, *at) {
-                        self.cx.fail(lateral_stopped_error());
-                    }
                     *filled = false;
                     *at = 0;
                     store.clear();

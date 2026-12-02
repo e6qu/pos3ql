@@ -13877,17 +13877,9 @@ fn plan_merge<'a, 'e>(
         });
         reads || whole
     };
-    let on_reads = |relation: usize, name: &str, columns: &[crate::storage::ColumnMeta]| {
-        reads_in(merge.on, relation, name, columns)
-    };
-    // What the indexes of the relation in `slot` (`relation` 0 the target,
-    // 1 the source) offer the join over the `key` columns PostgreSQL may
-    // hash: an index on another column `ON` reads, or a partial or
-    // expression index, may be scanned, joined or merged by as its costs
-    // choose; an index on hash keys only serves a nested loop rescanning
-    // that relation. A unique one on those keys makes it unique for the
-    // join.
-    let index_reach = |slot: usize, relation: usize, key: &dyn Fn(&str) -> bool| {
+    // Whether a unique index or constraint of the relation in `slot` covers
+    // `key` columns PostgreSQL may hash, which makes it unique for the join.
+    let unique_on = |slot: usize, key: &dyn Fn(&str) -> bool| {
         let definition = storage.table_def(slot, txid);
         let columns = definition.columns();
         let name = |column: u16| {
@@ -13895,37 +13887,17 @@ fn plan_merge<'a, 'e>(
                 .get(usize::from(column))
                 .map(|meta| meta.name.as_str())
         };
-        let mut reach = IndexReach {
-            // A column's own `PRIMARY KEY` or `UNIQUE` constraint.
-            unique: columns
-                .iter()
-                .any(|meta| (meta.unique || meta.primary) && key(meta.name.as_str())),
-            ..IndexReach::default()
-        };
-        for index in storage.indexes_for_slot(slot, txid) {
-            let plain = index.predicate.is_none()
-                && index.expressions[..index.n_cols]
-                    .iter()
-                    .all(Option::is_none);
-            if !plain {
-                reach.other = true;
-                continue;
-            }
-            let keys = &index.columns[..index.n_cols];
-            reach.unique |=
-                index.unique && keys.iter().all(|&column| name(column).is_some_and(key));
-        }
-        for binding in 0..storage.value_binding_count(slot) {
-            let (keys, count) = storage.value_binding_columns(slot, binding);
-            for &column in &keys[..count] {
-                match name(column) {
-                    Some(name) if !on_reads(relation, name, columns) => {}
-                    Some(name) if key(name) => reach.keys = true,
-                    _ => reach.other = true,
-                }
-            }
-        }
-        reach
+        columns
+            .iter()
+            .any(|meta| (meta.unique || meta.primary) && key(meta.name.as_str()))
+            || storage.indexes_for_slot(slot, txid).any(|index| {
+                index.unique
+                    && index.predicate.is_none()
+                    && index.expressions[..index.n_cols].iter().all(Option::is_none)
+                    && index.columns[..index.n_cols]
+                        .iter()
+                        .all(|&column| name(column).is_some_and(key))
+            })
     };
     let values = source.subquery.and_then(values_list);
     let source_slot = match storage.resolve_relation(source.schema, source.table, txid) {
@@ -14012,15 +13984,9 @@ fn plan_merge<'a, 'e>(
                 .as_ref()
                 .is_some_and(|definition| key_only(1, name, definition.columns()))
     };
-    let target_reach = match expansion {
-        Some(_) => leaves.iter().fold(IndexReach::default(), |reach, &leaf| {
-            reach.with(index_reach(leaf, 0, &target_key))
-        }),
-        None => index_reach(target_slot, 0, &target_key),
-    };
-    let source_reach = source_slot.map_or(IndexReach::default(), |slot| {
-        index_reach(slot, 1, &source_key)
-    });
+    // PostgreSQL proves no tree's members unique together.
+    let target_unique = expansion.is_none() && unique_on(target_slot, &target_key);
+    let source_unique = source_slot.is_some_and(|slot| unique_on(slot, &source_key));
     // PostgreSQL merges relations it knows no statistics for.
     let target_rows = leaves.iter().try_fold(0u64, |rows, &leaf| {
         storage
@@ -14033,26 +13999,20 @@ fn plan_merge<'a, 'e>(
         .map_or(0, |(rows, _)| rows as usize);
     let source_rows =
         crate::sql::exec::merge_source_planned_rows(storage, merge, values_count, txid);
-    let (Some(target_rows), Some(source_rows)) = (target_rows, source_rows) else {
-        return Err(unsupported("of relations without statistics"));
+    // Without statistics execution loops over the source rows, as
+    // `MERGE` runs.
+    let (join, source_outer) = match (target_rows, source_rows) {
+        (Some(target_rows), Some(source_rows)) => {
+            (join, join.source_outer(target_rows, source_rows))
+        }
+        _ => (join.unplanned(), true),
     };
-    let source_outer = join.source_outer(target_rows, source_rows);
-    // An index on the hashed relation's keys alone leaves the hash join,
-    // whose outer relation PostgreSQL would rescan by it otherwise.
-    let (outer_reach, inner_reach) = if source_outer {
-        (source_reach, target_reach)
+    // Execution joins as `join` plans, whatever indexes the relations have.
+    let inner_unique = if source_outer {
+        target_unique
     } else {
-        (target_reach, source_reach)
+        source_unique
     };
-    if outer_reach.keys
-        || outer_reach.other
-        || inner_reach.other
-        || (inner_reach.keys && !join.hashed())
-    {
-        return Err(unsupported(
-            "with an index on a column its join condition reads",
-        ));
-    }
     // The relations' names and columns, as the conditions print them.
     let source_from = &*arena
         .alloc(crate::sql::ast::FromClause {
@@ -14334,7 +14294,7 @@ fn plan_merge<'a, 'e>(
             name: StackStr::from_str("Values Scan"),
             alias: StackStr::from_str("*VALUES*"),
             depth: source_depth,
-            rows: source_rows as f64,
+            rows: values_count as f64,
             total_cost: 0.01,
             ..PlanNode::EMPTY
         },
@@ -14378,7 +14338,7 @@ fn plan_merge<'a, 'e>(
             rows: target_scan.rows.max(source_scan.rows),
             width: target_scan.width,
             key: Some(NodeKey::new(block, Role::Join(1))),
-            inner_unique: inner_reach.unique,
+            inner_unique,
             output: lists.as_ref().map(|lists| lists.join).unwrap_or_default(),
             output_unprintable: lists.is_none(),
             ..PlanNode::EMPTY
@@ -14458,29 +14418,6 @@ fn plan_merge<'a, 'e>(
         None => plan.nodes[0].set_output(None),
     }
     Ok(plan)
-}
-
-/// What a relation's indexes offer a `MERGE`'s join: one on a column
-/// `ON` reads only as a hash key (`keys`), one on another column it reads
-/// or a partial or expression index (`other`), and a unique one on hash
-/// keys (`unique`).
-#[derive(Clone, Copy, Default)]
-struct IndexReach {
-    keys: bool,
-    other: bool,
-    unique: bool,
-}
-
-impl IndexReach {
-    /// The reach of a tree's members together, which PostgreSQL does not
-    /// prove unique.
-    fn with(self, member: Self) -> Self {
-        Self {
-            keys: self.keys || member.keys,
-            other: self.other || member.other,
-            unique: false,
-        }
-    }
 }
 
 /// Calls `visit` with the relation of each whole-row reference of

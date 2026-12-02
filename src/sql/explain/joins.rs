@@ -851,9 +851,10 @@ impl Writer<'_, '_, '_, '_> {
             self.arena,
         )?
         else {
+            // The join search models only a subquery it planned.
             return Err(crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "EXPLAIN of this LATERAL subquery is not supported"
+                crate::sql::eval::sqlstate::INTERNAL_ERROR,
+                "a modeled LATERAL subquery without a plan"
             ));
         };
         for node in &planned.nodes[..planned.count] {
@@ -1007,35 +1008,20 @@ impl Writer<'_, '_, '_, '_> {
             let _ = write!(text, "{}", printed.as_str());
             return Ok(());
         }
-        if self
-            .model
-            .rels
-            .get(table)
-            .is_some_and(|rel| rel.lateral.is_some())
-        {
-            return Err(crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "EXPLAIN VERBOSE of a LATERAL subquery's columns is not supported"
-            ));
-        }
-        let definition = self.scope.defs.stored(table).expect("a plain table");
+        // A `LATERAL` subquery's output column, as its subquery scan
+        // names it.
+        let name = self.scope.defs.column_name(table, column);
         // A plan scanning nothing names every relation (`set_rtable_names`
         // with no relations used).
         if self.scanned != Relids::EMPTY && self.scanned & Relids::of(table) == Relids::EMPTY {
-            let _ = write!(
-                text,
-                "{}",
-                crate::sql::catalog::deparse::printed_name(
-                    definition.columns()[column].name.as_str()
-                )
-            );
+            let _ = write!(text, "{}", crate::sql::catalog::deparse::printed_name(name));
             return Ok(());
         }
         let _ = write!(
             text,
             "{}.{}",
             crate::sql::catalog::deparse::printed_name(self.scope.names[table]),
-            crate::sql::catalog::deparse::printed_name(definition.columns()[column].name.as_str())
+            crate::sql::catalog::deparse::printed_name(name)
         );
         Ok(())
     }

@@ -399,16 +399,6 @@ impl ExternalSorter {
         else {
             return Ok(None);
         };
-        if model.bounded() && self.heap_charge.is_none() {
-            // Only an analyzed statement reports the figure.
-            if !crate::sql::query::instrument::active() {
-                return Ok(None);
-            }
-            return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "EXPLAIN ANALYZE of a bounded sort whose rows outgrew a chunk is not supported"
-            ));
-        }
         Ok(Some(model.space(self.heap_charge)))
     }
 

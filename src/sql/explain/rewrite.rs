@@ -130,14 +130,6 @@ fn column<'a>(
     )
 }
 
-fn unsupported(what: &str) -> SqlError {
-    sql_err!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "EXPLAIN of a statement a rewrite rule changes is not supported for {}",
-        what
-    )
-}
-
 /// The FROM list of `parts` in order, each joined to the ones before it by
 /// a comma.
 fn concat_from<'a>(
@@ -932,25 +924,57 @@ impl<'a> Rewriter<'_, 'a> {
                 }
                 let rows = rows.as_slice();
                 let from = joined(None)?;
-                // Execution reads a single row an action inserts from a
-                // query over the statement's rows, as PostgreSQL's `Result`.
+                // Execution reads each row an action inserts from a query
+                // over the statement's rows, as PostgreSQL's `Result`; several
+                // rows append one such query each.
                 if from.is_none() && filter.is_none() && rows.len() > 1 {
                     Stmt::Insert(Insert { rows, ..insert })
                 } else {
-                    let [row] = rows else {
-                        return Err(unsupported(
-                            "an action inserting several VALUES rows over the statement's rows",
-                        ));
+                    let mut tree: Option<&SetTree<'a>> = None;
+                    for row in rows {
+                        let items = arena
+                            .alloc_slice_with(row.len(), |index| SelectItem::Expr {
+                                expression: row[index],
+                                alias: None,
+                            })
+                            .map_err(|_| arena_full())?;
+                        let leaf = alloc(
+                            arena,
+                            SetTree::Select(alloc(arena, query::rule_select(items, from, filter))?),
+                        )?;
+                        tree = Some(match tree {
+                            None => leaf,
+                            Some(left) => alloc(
+                                arena,
+                                SetTree::Op {
+                                    syntax: SetOperationSyntax::Explicit,
+                                    operator: SetOp::Union,
+                                    all: true,
+                                    left,
+                                    right: leaf,
+                                },
+                            )?,
+                        });
+                    }
+                    let select = match tree {
+                        Some(SetTree::Select(select)) => *select,
+                        Some(tree) => alloc(
+                            arena,
+                            Select {
+                                set_body: Some(tree),
+                                ..query::rule_select(&[], None, None)
+                            },
+                        )?,
+                        None => {
+                            return Err(sql_err!(
+                                sqlstate::INTERNAL_ERROR,
+                                "a rule action inserting no rows"
+                            ));
+                        }
                     };
-                    let items = arena
-                        .alloc_slice_with(row.len(), |index| SelectItem::Expr {
-                            expression: row[index],
-                            alias: None,
-                        })
-                        .map_err(|_| arena_full())?;
                     Stmt::Insert(Insert {
                         rows: &[],
-                        select: Some(alloc(arena, query::rule_select(items, from, filter))?),
+                        select: Some(select),
                         ..insert
                     })
                 }
@@ -1008,7 +1032,13 @@ impl<'a> Rewriter<'_, 'a> {
                     ..delete
                 })
             }
-            _ => return Err(unsupported("this rule action")),
+            // A rule's grammar admits no other action.
+            _ => {
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "unexpected rule action"
+                ));
+            }
         };
         alloc(arena, rewritten)
     }

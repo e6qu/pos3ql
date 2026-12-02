@@ -15,13 +15,6 @@ use super::postgres_memory::{
 use super::window_store::{Frame, Function, Window};
 use super::{QueryScope, ResolvedColumn, arena_full, instrument};
 
-fn unsupported(what: &str) -> SqlError {
-    sql_err!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "EXPLAIN ANALYZE of {what} is not supported"
-    )
-}
-
 /// One column of the tuple a window's input sort holds.
 #[derive(Clone, Copy)]
 pub(crate) enum InputColumn<'a> {
@@ -308,8 +301,11 @@ fn star_target<'a>(
     })
 }
 
-/// The window PostgreSQL runs for the query's one window clause, or why its
-/// buffer is not modelled.
+/// The window buffer pos3ql replays for one window clause's functions,
+/// `win_nodes`. A ranking function holds a read pointer near the current
+/// row, each kind once since equal kinds read alike; any other function
+/// and any frame clause are replayed as an aggregate over the whole frame
+/// of `RANGE` mode, which holds the most rows.
 pub(crate) fn shape<'a>(
     win_nodes: &[&'a Expr<'a>],
     arena: &'a Arena,
@@ -328,11 +324,15 @@ pub(crate) fn shape<'a>(
             return Err(sql_err!(sqlstate::INTERNAL_ERROR, "not a window function"));
         };
         if window.is_some_and(|held| *held != **spec) {
-            return Err(unsupported("a query with several window clauses"));
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "window functions of several clauses in one window buffer"
+            ));
         }
         window = Some(spec);
         if spec.frame.is_some() {
-            return Err(unsupported("a window with a frame clause"));
+            aggregates = true;
+            frame_independent = false;
         }
         let bare = name.strip_prefix("pg_catalog.").unwrap_or(name);
         let function = [
@@ -343,29 +343,16 @@ pub(crate) fn shape<'a>(
         .into_iter()
         .find_map(|(known, function)| bare.eq_ignore_ascii_case(known).then_some(function));
         match function {
+            Some(function) if functions.as_slice().contains(&function) => {}
             Some(function) => functions.push(function).map_err(|_| arena_full())?,
             None => {
-                if [
-                    "percent_rank",
-                    "cume_dist",
-                    "ntile",
-                    "lag",
-                    "lead",
-                    "first_value",
-                    "last_value",
-                    "nth_value",
-                ]
-                .iter()
-                .any(|known| bare.eq_ignore_ascii_case(known))
-                {
-                    return Err(unsupported("this window function"));
-                }
                 aggregates = true;
                 frame_independent = false;
             }
         }
     }
-    let spec = window.ok_or_else(|| unsupported("a query without window functions"))?;
+    let spec = window
+        .ok_or_else(|| sql_err!(sqlstate::INTERNAL_ERROR, "a window buffer without functions"))?;
     Ok(Window {
         frame: if frame_independent {
             Frame::Rows

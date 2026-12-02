@@ -95,10 +95,11 @@ pub(crate) struct Partition<'r> {
 impl<'f> Buffer<'f> {
     /// `prepare_tuplestore`: the read pointers a window of this shape holds.
     pub(crate) fn new(window: Window<'f>) -> Result<Self, SqlError> {
+        // `shape` lists each ranking function kind once.
         if window.functions.len() * 2 + 3 > MAX_POINTERS {
             return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "EXPLAIN ANALYZE of a window with this many functions is not supported"
+                sqlstate::INTERNAL_ERROR,
+                "a window buffer with more read pointers than it holds"
             ));
         }
         let none = Object {

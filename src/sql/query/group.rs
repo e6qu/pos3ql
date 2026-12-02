@@ -242,7 +242,7 @@ pub(super) fn groups_for_mask<'a>(
         // between the keys and the input position.
         let input_columns =
             if input_sort.measured() && !grouping_sort_is_keys(statement, agg_nodes, mask) {
-                Some(grouping_input_columns(statement, agg_nodes)?)
+                grouping_input_columns(statement, agg_nodes)?
             } else {
                 None
             };
@@ -404,7 +404,7 @@ pub(super) fn groups_for_mask<'a>(
             && input_sort.measured()
             && !grouping_sort_is_keys(statement, agg_nodes, mask)
         {
-            Some(grouping_input_columns(statement, agg_nodes)?)
+            grouping_input_columns(statement, agg_nodes)?
         } else {
             None
         };
@@ -826,7 +826,6 @@ pub(super) fn groups_for_mask<'a>(
             &group_of[..row_count],
             rep_keys,
             &columns[..count],
-            grouping_sort_is_keys(statement, agg_nodes, mask),
             transitions,
             storage,
             txid,
@@ -3190,8 +3189,7 @@ pub(super) fn ungrouped_column<'e, 'a>(
 /// Under `EXPLAIN ANALYZE`, records what PostgreSQL's hash aggregate
 /// reports for these groups: each input row, in arrival order, looks its
 /// group (`group_of`) up, and a group's first row adds its representative
-/// tuple of the hashed `columns` of its key (`rep_keys`). `keys_spill` says
-/// a spilled row holds only its keys, so its tape bytes are known.
+/// tuple of the hashed `columns` of its key (`rep_keys`).
 #[expect(clippy::too_many_arguments, reason = "query pipeline plumbing")]
 pub(super) fn record_hash_agg_memory(
     aggregate: instrument::Node,
@@ -3199,7 +3197,6 @@ pub(super) fn record_hash_agg_memory(
     group_of: &[u32],
     rep_keys: &[&[u8]],
     columns: &[usize],
-    keys_spill: bool,
     transitions: Option<super::transition_memory::TransitionLog<'_>>,
     storage: &Storage,
     txid: u32,
@@ -3208,7 +3205,8 @@ pub(super) fn record_hash_agg_memory(
     let order = arena
         .alloc_slice_with(rep_keys.len(), |_| 0u32)
         .map_err(|_| arena_full())?;
-    let Some(figures) = hashed_order(
+    // A key type without a ported hash function reports no figures.
+    if let Some(figures) = hashed_order(
         storage,
         txid,
         arena,
@@ -3218,20 +3216,9 @@ pub(super) fn record_hash_agg_memory(
         sizing,
         transitions,
         order,
-    )?
-    else {
-        return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "EXPLAIN ANALYZE of a hash aggregate over a key type without a ported hash function is not supported"
-        ));
-    };
-    if figures.batches > 1 && !keys_spill {
-        return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "EXPLAIN ANALYZE of a hash aggregate that spills rows holding more than its keys is not supported"
-        ));
+    )? {
+        aggregate.hash_agg_figures(figures);
     }
-    aggregate.hash_agg_figures(figures);
     Ok(())
 }
 
@@ -3303,7 +3290,6 @@ pub(super) fn record_distinct_hash_memory(
         group_of,
         &keys[..groups as usize],
         columns,
-        true,
         None,
         storage,
         txid,
@@ -3365,10 +3351,11 @@ impl<'a> GroupingInputColumns<'a> {
     }
 }
 
+/// `None` past [`MAX_INPUT_COLUMNS`]: the sort is then sized by its keys.
 fn grouping_input_columns<'a>(
     statement: &'a Select<'a>,
     agg_nodes: &[(*const Expr<'a>, &'a Expr<'a>)],
-) -> Result<GroupingInputColumns<'a>, SqlError> {
+) -> Result<Option<GroupingInputColumns<'a>>, SqlError> {
     let mut collected = GroupingInputColumns {
         columns: [None; MAX_INPUT_COLUMNS],
         len: 0,
@@ -3391,13 +3378,7 @@ fn grouping_input_columns<'a>(
             collected.len += 1;
         })?;
     }
-    if overflow {
-        return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "EXPLAIN ANALYZE of a grouping sort whose aggregates read more than 64 columns is not supported"
-        ));
-    }
-    Ok(collected)
+    Ok((!overflow).then_some(collected))
 }
 
 fn grouping_sort_is_keys(

@@ -898,10 +898,11 @@ impl TuplesortModel {
             } else {
                 0
             };
-        let rows = if self.heap {
-            heap_charge.unwrap_or(0) as i64
-        } else {
-            self.allowed - array - self.available
+        // A heap without its replayed charge reports the rows the model
+        // held before the heap formed.
+        let rows = match heap_charge {
+            Some(charge) if self.heap => charge as i64,
+            _ => self.allowed - array - self.available,
         };
         TuplesortSpace::Memory((array + rows) as usize)
     }

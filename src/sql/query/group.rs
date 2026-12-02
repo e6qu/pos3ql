@@ -1777,7 +1777,7 @@ pub(super) fn hashed_distinct_plan<'a>(
         (false, Some(grouping)) => crate::sql::explain::grouping_strategy(
             storage, txid, grouping, true, scope, from, &columns, arena,
         )?,
-        _ => crate::sql::explain::GroupingStrategy::Sorted,
+        _ => None,
     };
     let mut items = ArenaList::new(arena);
     let mut all_items = true;
@@ -1804,7 +1804,7 @@ pub(super) fn hashed_distinct_plan<'a>(
     // A `DISTINCT` whose hash order pos3ql does not replay returns its rows
     // in key order.
     let hashed = match strategy {
-        crate::sql::explain::GroupingStrategy::Hashed(hashed) if !irrelevant => hashed,
+        Some(hashed) if !irrelevant => hashed,
         _ => return Ok(Some(DistinctPlan::Sorted)),
     };
     if !matches!(hash_order_supported(&hashed, storage, txid), Ok(true)) {
@@ -1979,7 +1979,7 @@ pub(super) fn groups_in_key_order<'a>(
     match crate::sql::explain::grouping_strategy(
         storage, txid, planned, distinct, scope, from, &columns, arena,
     )? {
-        crate::sql::explain::GroupingStrategy::Hashed(hashed) => Ok(!matches!(
+        Some(hashed) => Ok(!matches!(
             hash_order_supported(&hashed, storage, txid),
             Ok(true)
         )),
@@ -2024,7 +2024,7 @@ fn hashed_table_group_order<'a>(
     }
     // A grouping whose hash order pos3ql does not replay returns its groups
     // in key order.
-    let crate::sql::explain::GroupingStrategy::Hashed(hashed) = strategy else {
+    let Some(hashed) = strategy else {
         return Ok(None);
     };
     if !matches!(hash_order_supported(&hashed, storage, txid), Ok(true)) {

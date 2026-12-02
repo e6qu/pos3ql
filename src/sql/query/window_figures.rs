@@ -351,8 +351,12 @@ pub(crate) fn shape<'a>(
             }
         }
     }
-    let spec = window
-        .ok_or_else(|| sql_err!(sqlstate::INTERNAL_ERROR, "a window buffer without functions"))?;
+    let spec = window.ok_or_else(|| {
+        sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "a window buffer without functions"
+        )
+    })?;
     Ok(Window {
         frame: if frame_independent {
             Frame::Rows

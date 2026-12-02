@@ -1194,7 +1194,6 @@ fn meta_rest(columns: usize) -> usize {
 }
 
 impl HashAggSizing {
-
     /// `build_hash_tables`' buckets for a table of `groups` estimated groups
     /// whose entries `hash_agg_entry_size` estimates at `entry_size`:
     /// `hash_choose_num_buckets` halves what `hash_mem` holds, and

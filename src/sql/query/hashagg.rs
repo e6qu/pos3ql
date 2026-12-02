@@ -27,9 +27,7 @@ use std::sync::Arc;
 use super::index_paths::aggregate::{hash_agg_set_limits, hash_choose_num_partitions};
 use crate::mem::lease_pool::{LeaseError, LeasePool, MutableSlice};
 use crate::sql::eval::{SqlError, sqlstate};
-use crate::sql::query::postgres_memory::{
-    HashAggMemory, HashAggSizing, MemoryStep,
-};
+use crate::sql::query::postgres_memory::{HashAggMemory, HashAggSizing, MemoryStep};
 use crate::sql::query::simplehash::SimpleHash;
 use crate::sql::query::transition_memory::TransitionLog;
 use crate::sql_err;

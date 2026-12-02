@@ -1034,10 +1034,7 @@ impl<'a> Rewriter<'_, 'a> {
             }
             // A rule's grammar admits no other action.
             _ => {
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "unexpected rule action"
-                ));
+                return Err(sql_err!(sqlstate::INTERNAL_ERROR, "unexpected rule action"));
             }
         };
         alloc(arena, rewritten)

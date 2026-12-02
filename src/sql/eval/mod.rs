@@ -5317,8 +5317,7 @@ pub(crate) fn custom_plan_parameter<'v>(index: u32) -> Option<Datum<'v>> {
     (index < len).then(|| unsafe { *values.add(index).cast::<Datum<'v>>() })
 }
 
-std::thread_local! {
-}
+std::thread_local! {}
 
 /// What [`CatalogAccess::inline_sql_function`] decided for a call.
 pub enum Inlining<'a> {

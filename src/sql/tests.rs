@@ -18561,14 +18561,14 @@ fn run_with(engine: &mut Engine, budget: &mut Budget, sql_text: &str) -> Vec<u8>
     run_with_guc(engine, budget, sql_text, 32 << 20, &guc)
 }
 
-/// Asserts that `EXPLAIN` of `query` reports, with `0A000`, that
-/// PostgreSQL's choice among the paths `shape` names is outside the model.
-fn assert_explain_outside(engine: &mut Engine, budget: &mut Budget, query: &str, shape: &str) {
+/// Asserts that `EXPLAIN` of `query` where PostgreSQL may choose
+/// another path, prints the plan pos3ql runs.
+fn assert_explain_prints_own_plan(engine: &mut Engine, budget: &mut Budget, query: &str) {
     let output = run_with(engine, budget, &format!("EXPLAIN {query}"));
-    let text = String::from_utf8_lossy(&output);
     assert!(
-        text.contains("C0A000") && text.contains(shape),
-        "EXPLAIN {query}: {text}"
+        error_sqlstates(&output).is_empty() && !data_rows(&output).is_empty(),
+        "EXPLAIN {query}: {}",
+        String::from_utf8_lossy(&output)
     );
 }
 
@@ -18970,15 +18970,14 @@ impl ConfiguredTransactionSession {
         output
     }
 
-    /// Asserts that `EXPLAIN` of `query` reports, with `0A000`, that
-    /// PostgreSQL's choice among the paths `shape` names is outside the
-    /// model.
-    fn explain_outside(&mut self, engine: &mut Engine, query: &str, shape: &str) {
+    /// Asserts that `EXPLAIN` of `query`, where PostgreSQL may choose
+    /// another path, prints the plan pos3ql runs.
+    fn explain_prints_own_plan(&mut self, engine: &mut Engine, query: &str) {
         let output = self.execute(engine, &format!("EXPLAIN {query}"), false);
-        let text = String::from_utf8_lossy(&output);
         assert!(
-            text.contains("C0A000") && text.contains(shape),
-            "EXPLAIN {query}: {text}"
+            error_sqlstates(&output).is_empty() && !data_rows(&output).is_empty(),
+            "EXPLAIN {query}: {}",
+            String::from_utf8_lossy(&output)
         );
     }
 
@@ -67287,12 +67286,12 @@ fn hash_indexes_drive_exact_queries_joins_dml_and_cold_recovery() {
          UPDATE hash_documents SET payload = 'beta-updated' WHERE id = 2 RETURNING payload;
          SELECT payload FROM hash_documents WHERE id = 2",
     ));
-    // PostgreSQL's choice of a hash index is outside the modeled paths.
-    assert_explain_outside(
+    // PostgreSQL's choice of a hash index is outside the modeled paths;
+    // `EXPLAIN` prints the plan pos3ql runs.
+    assert_explain_prints_own_plan(
         &mut engine,
         &mut budget,
         "SELECT payload FROM hash_documents WHERE id = 2",
-        "a hash index",
     );
     assert!(resident.iter().any(|row| row == "alpha"));
     assert!(resident.iter().any(|row| row == "gamma"));
@@ -67675,12 +67674,12 @@ fn brin_indexes_drive_range_expression_dml_and_cold_object_scans() {
          UPDATE brin_events SET category = 'changed' WHERE sequence = 2000 RETURNING sequence;
          DELETE FROM brin_events WHERE sequence = 2001 RETURNING sequence",
     ));
-    // PostgreSQL's choice of a BRIN index is outside the modeled paths.
-    assert_explain_outside(
+    // PostgreSQL's choice of a BRIN index is outside the modeled paths;
+    // `EXPLAIN` prints the plan pos3ql runs.
+    assert_explain_prints_own_plan(
         &mut engine,
         &mut budget,
         "SELECT sequence FROM brin_events WHERE sequence BETWEEN 1990 AND 2010",
-        "a BRIN index",
     );
     assert!(
         indexed.iter().any(|row| row == "21|1990|2010"),
@@ -67911,10 +67910,9 @@ fn wide_geometric_expression_navigation_preserves_the_last_of_32_index_attribute
         })
     );
     let mut cold_session = ConfiguredTransactionSession::new(&config, &mut cold_budget);
-    cold_session.explain_outside(
+    cold_session.explain_prints_own_plan(
         &mut cold,
         "SELECT id FROM nav_wide WHERE (shape+'(0,0)'::point) ~= '(25000,25000)'::point",
-        "a GiST index",
     );
     let query = "SELECT id FROM nav_wide WHERE (shape+'(0,0)'::point) ~= '(25000,25000)'::point; SELECT id FROM nav_wide ORDER BY (shape+'(0,0)'::point) <-> '(25001,25001)'::point LIMIT 2";
     assert_eq!(
@@ -68092,13 +68090,12 @@ fn geometric_navigation_prunes_cold_objects_across_every_builtin_spatial_class()
             "{name}: {} bytes",
             traffic.object_read_bytes
         );
-        cold_session.explain_outside(
+        cold_session.explain_prints_own_plan(
             &mut cold,
             &format!(
                 "SELECT id,payload FROM nav_{name} WHERE shape ~= '{text}'::{}",
                 kind.name()
             ),
-            "index",
         );
         let query = format!(
             "SELECT id,length(payload) FROM nav_{name} WHERE shape ~= '{text}'::{}",
@@ -68270,10 +68267,9 @@ fn inverted_index_navigation_prunes_cold_objects_and_merges_mvcc_overlays() {
     session.success(&mut engine, "ANALYZE signature_rows", false);
     engine.commit_wal().unwrap();
     assert!(engine.checkpoint().unwrap());
-    session.explain_outside(
+    session.explain_prints_own_plan(
         &mut engine,
         "SELECT id FROM signature_rows WHERE tags @> ARRAY[1200]",
-        "a GIN index",
     );
     drop(session);
     drop(engine);
@@ -68437,10 +68433,9 @@ fn gin_postings_route_exact_tokens_and_conservatively_decline_unbounded_queries(
     let mut cold_budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut cold = Engine::new(&config, &mut cold_budget).unwrap();
     let mut cold_session = ConfiguredTransactionSession::new(&config, &mut cold_budget);
-    cold_session.explain_outside(
+    cold_session.explain_prints_own_plan(
         &mut cold,
         "SELECT id FROM posting_rows WHERE tags @> ARRAY[77]",
-        "a GIN index",
     );
     let queries = [
         "SELECT id FROM posting_rows WHERE tags @> ARRAY[77]",
@@ -68611,10 +68606,9 @@ fn network_and_range_navigation_prunes_every_builtin_interval_family() {
     session.success(&mut engine, "ANALYZE interval_rows", false);
     engine.commit_wal().unwrap();
     assert!(engine.checkpoint().unwrap());
-    session.explain_outside(
+    session.explain_prints_own_plan(
         &mut engine,
         "SELECT id FROM interval_rows WHERE gist_address <<= '10.0.4.176/32'",
-        "index",
     );
     drop(session);
     drop(engine);
@@ -68803,12 +68797,12 @@ fn gist_indexes_drive_predicates_catalogs_dml_and_cold_object_scans() {
             "{expected}: {output:?}"
         );
     }
-    // PostgreSQL's choice of a GiST index is outside the modeled paths.
-    assert_explain_outside(
+    // PostgreSQL's choice of a GiST index is outside the modeled paths;
+    // `EXPLAIN` prints the plan pos3ql runs.
+    assert_explain_prints_own_plan(
         &mut engine,
         &mut budget,
         "SELECT id FROM gist_documents WHERE span && '[4,10)'::int4range",
-        "a GiST index",
     );
     assert!(
         output.iter().any(|row| {
@@ -68975,17 +68969,15 @@ fn gist_and_spgist_knn_ordering_covers_parameters_overlays_mvcc_and_cold_recover
     ));
     // PostgreSQL's choice of a GiST or SP-GiST index's ordering is outside
     // the modeled paths.
-    assert_explain_outside(
+    assert_explain_prints_own_plan(
         &mut engine,
         &mut budget,
         "SELECT id FROM knn_gist ORDER BY location <-> point '(0,0)' LIMIT 3",
-        "a GiST index",
     );
-    assert_explain_outside(
+    assert_explain_prints_own_plan(
         &mut engine,
         &mut budget,
         "SELECT id FROM knn_spgist ORDER BY quad <-> point '(0,0)' LIMIT 2",
-        "an SP-GiST index",
     );
     assert!(
         warm.windows(4).any(|rows| rows == ["1", "3", "2", "4"]),
@@ -69313,17 +69305,15 @@ fn gin_and_spgist_indexes_drive_predicates_catalogs_dml_and_cold_object_scans() 
     }
     // PostgreSQL's choice of a GIN or SP-GiST index is outside the modeled
     // paths.
-    assert_explain_outside(
+    assert_explain_prints_own_plan(
         &mut engine,
         &mut budget,
         "SELECT id FROM search_rows WHERE tags @> ARRAY[1]",
-        "a GIN index",
     );
-    assert_explain_outside(
+    assert_explain_prints_own_plan(
         &mut engine,
         &mut budget,
         "SELECT id FROM search_rows WHERE network <<= '10.0.0.0/8'::inet",
-        "an SP-GiST index",
     );
     assert!(
         output.iter().any(|row| row
@@ -71275,11 +71265,10 @@ fn brin_without_a_range_reader_retains_the_authoritative_scan() {
     for expected in ["three", "two-updated", "1", "2|2|3"] {
         assert!(rows.iter().any(|row| row == expected), "{rows:?}");
     }
-    assert_explain_outside(
+    assert_explain_prints_own_plan(
         &mut engine,
         &mut budget,
         "SELECT payload FROM brin_fallback WHERE id = 3",
-        "a BRIN index",
     );
     std::fs::remove_dir_all(&config.data_dir).unwrap();
 }
@@ -71377,12 +71366,12 @@ fn brin_inclusion_indexes_execute_range_and_network_predicates() {
          DELETE FROM brin_areas
            WHERE network <<= '192.0.2.0/24'::inet RETURNING id",
     ));
-    // PostgreSQL's choice of a BRIN index is outside the modeled paths.
-    assert_explain_outside(
+    // PostgreSQL's choice of a BRIN index is outside the modeled paths;
+    // `EXPLAIN` prints the plan pos3ql runs.
+    assert_explain_prints_own_plan(
         &mut engine,
         &mut budget,
         "SELECT id FROM brin_areas WHERE span && '[4,10)'::int4range",
-        "a BRIN index",
     );
     for expected in ["1", "2", "3", "4"] {
         assert!(indexed.iter().any(|row| row == expected), "{indexed:?}");

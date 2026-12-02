@@ -23493,13 +23493,12 @@ impl Engine {
             let txid = txn.txid;
             guc.load_plpgsql(responder, &|name| self.may_set_parameter(name, txid))?;
         }
-        let result = match result {
+        match result {
             Ok(Err(error)) if crate::storage::is_memtable_full(&error) => {
                 Ok(Err(self.wait_for_memtable_room(txn, error)))
             }
             result => result,
-        };
-        result
+        }
     }
 
     /// A write found the memtable full. PostgreSQL has no such limit, so a

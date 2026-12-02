@@ -4457,19 +4457,12 @@ pub(crate) struct HashedGrouping {
     pub(crate) sizing: query::postgres_memory::HashAggSizing,
 }
 
-/// How PostgreSQL's planner forms the groups of a query of one table.
-pub(crate) enum GroupingStrategy {
-    /// The groups come in key order: a sort and a `GroupAggregate`,
-    /// `Group` or `Unique`, or a grouping whose hash order pos3ql does not
-    /// replay.
-    Sorted,
-    /// A `HashAggregate` whose memory the model sizes.
-    Hashed(HashedGrouping),
-}
-
-/// How PostgreSQL's planner groups the rows of `statement` (a `DISTINCT`
-/// when `distinct`, then derived by [`distinct_as_grouping`]) over the scan
-/// of one table.
+/// The `HashAggregate` whose memory the model sizes that PostgreSQL's
+/// planner groups the rows of `statement` with (a `DISTINCT` when
+/// `distinct`, then derived by [`distinct_as_grouping`]) over the scan of one
+/// table. `None` when the groups come in key order: a sort and a
+/// `GroupAggregate`, `Group` or `Unique`, or a grouping whose hash order
+/// pos3ql does not replay.
 #[expect(clippy::too_many_arguments, reason = "planner inputs are explicit")]
 pub(crate) fn grouping_strategy<'a>(
     storage: &Storage,
@@ -4480,21 +4473,21 @@ pub(crate) fn grouping_strategy<'a>(
     from: &'a crate::sql::ast::FromClause<'a>,
     columns: &dyn crate::sql::exec::ColTypeResolver,
     arena: &'a Arena,
-) -> Result<GroupingStrategy, SqlError> {
+) -> Result<Option<HashedGrouping>, SqlError> {
     let (width, _) = projected_shape(statement, Some(scope), None, storage, txid, arena)?;
     let Some(grouped) = grouped_scan_path(
         storage, txid, statement, distinct, scope, from, columns, width, arena,
     )?
     else {
-        return Ok(GroupingStrategy::Sorted);
+        return Ok(None);
     };
     let (Some(path), Some(grouping)) = (grouped.path.grouped, grouped.shape.grouping) else {
-        return Ok(GroupingStrategy::Sorted);
+        return Ok(None);
     };
     let (true, Some(sizing)) = (path.hashed, path.hash_agg) else {
-        return Ok(GroupingStrategy::Sorted);
+        return Ok(None);
     };
-    Ok(GroupingStrategy::Hashed(HashedGrouping {
+    Ok(Some(HashedGrouping {
         entries: grouped.entries,
         types: grouped.types,
         len: grouping.len,
@@ -7184,7 +7177,12 @@ fn plan_pulled_select<'a>(
                 unnamed
             });
             nameless[table] = unnamed;
-            if !side(&[JoinKind::Left, JoinKind::Right, JoinKind::Full, JoinKind::Anti]) {
+            if !side(&[
+                JoinKind::Left,
+                JoinKind::Right,
+                JoinKind::Full,
+                JoinKind::Anti,
+            ]) {
                 constant_false = true;
             }
         }
@@ -11978,7 +11976,14 @@ fn write_initplans<'a, 'e>(
             delete.returning,
             delete.using,
         ),
-        Stmt::Insert(insert) => (insert.table, insert.alias, &[], None, insert.returning, None),
+        Stmt::Insert(insert) => (
+            insert.table,
+            insert.alias,
+            &[],
+            None,
+            insert.returning,
+            None,
+        ),
         _ => return Ok(&[]),
     };
     let mut found = crate::mem::arena::ArenaList::new(arena);
@@ -12155,33 +12160,32 @@ fn conflict_resolution(
     let definition = storage.table_def(slot, txid);
     // Its columns and the proposed row's (`excluded`), each qualified; a
     // condition outside the deparser's coverage prints no `Conflict Filter`.
-    let filter =
-        match on_conflict.update_where {
-            Some(condition) => {
-                let joined = [
-                    crate::sql::catalog::deparse::Joined::new(exposed, &*definition),
-                    crate::sql::catalog::deparse::Joined::new("excluded", &*definition),
-                ];
-                let context = crate::sql::catalog::deparse::Context {
-                    storage,
-                    txid,
-                    arena,
-                    dependencies: None,
-                    table: None,
-                    parameters: &[],
-                    joined: &joined,
-                    pretty: false,
-                    qualify: true,
-                    bare: None,
-                    domain_value: None,
-                    sublinks: None,
-                    references: None,
-                    folded: true,
-                };
-                deparse_qual(&context, &[condition], arena)?
-            }
-            None => None,
-        };
+    let filter = match on_conflict.update_where {
+        Some(condition) => {
+            let joined = [
+                crate::sql::catalog::deparse::Joined::new(exposed, &*definition),
+                crate::sql::catalog::deparse::Joined::new("excluded", &*definition),
+            ];
+            let context = crate::sql::catalog::deparse::Context {
+                storage,
+                txid,
+                arena,
+                dependencies: None,
+                table: None,
+                parameters: &[],
+                joined: &joined,
+                pretty: false,
+                qualify: true,
+                bare: None,
+                domain_value: None,
+                sublinks: None,
+                references: None,
+                folded: true,
+            };
+            deparse_qual(&context, &[condition], arena)?
+        }
+        None => None,
+    };
     // The target's plain columns, as a set: an index arbitrates when its
     // plain key columns are the same set.
     let mut wanted = [usize::MAX; crate::storage::MAX_INDEX_COLS];
@@ -12225,7 +12229,9 @@ fn conflict_resolution(
         };
         let same_columns = !wanted_overflow
             && plain().all(|column| wanted.contains(&column))
-            && wanted.iter().all(|column| plain().any(|key| key == *column));
+            && wanted
+                .iter()
+                .all(|column| plain().any(|key| key == *column));
         let arbitrates = match on_conflict.constraint {
             Some(name) => index.name.as_str() == name,
             None if on_conflict.target.is_empty()
@@ -13873,7 +13879,9 @@ fn plan_merge<'a, 'e>(
             || storage.indexes_for_slot(slot, txid).any(|index| {
                 index.unique
                     && index.predicate.is_none()
-                    && index.expressions[..index.n_cols].iter().all(Option::is_none)
+                    && index.expressions[..index.n_cols]
+                        .iter()
+                        .all(Option::is_none)
                     && index.columns[..index.n_cols]
                         .iter()
                         .all(|&column| name(column).is_some_and(key))

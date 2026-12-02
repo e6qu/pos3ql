@@ -1048,7 +1048,9 @@ fn explain_prints_the_join_pos3ql_runs_where_postgresql_plans_another() {
         "SELECT a.v, (SELECT a.k) FROM pn_k a JOIN pn_k b ON a.id = b.id WHERE b.k = 3",
     );
     assert!(
-        self_join.iter().any(|line| line.contains("Seq Scan on pn_k a")),
+        self_join
+            .iter()
+            .any(|line| line.contains("Seq Scan on pn_k a")),
         "{self_join:?}"
     );
     // Without the removal the join search plans it.
@@ -1076,5 +1078,9 @@ fn explain_prints_the_join_pos3ql_runs_where_postgresql_plans_another() {
         "COSTS OFF",
         "UPDATE pn_k SET v = 'x' FROM pn_p WHERE pn_k.id = pn_p.id AND pn_p.k = 3",
     );
-    assert_eq!(write.first().map(String::as_str), Some("Update on pn_k"), "{write:?}");
+    assert_eq!(
+        write.first().map(String::as_str),
+        Some("Update on pn_k"),
+        "{write:?}"
+    );
 }

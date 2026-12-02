@@ -619,7 +619,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             yielded_after_rows = true;
             // The stream owns a pending GET, yet the worker serves another
             // session's cached query in the meantime.
-            assert!(engine.block_reads_pending());
+            assert!(engine.test_maintenance().block_reads_pending());
             assert_eq!(
                 data_rows(&other.success(&mut engine, "SELECT 42", true)),
                 ["42"]

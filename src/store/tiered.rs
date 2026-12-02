@@ -228,6 +228,7 @@ impl<S: BlockStore> BlockStore for Layer<S> {
         }
     }
 
+    #[cfg(test)]
     fn disable_async_gets(&mut self) {
         match self {
             Layer::Base(store) => store.disable_async_gets(),
@@ -468,6 +469,7 @@ impl<S: BlockStore> BlockStore for TieredStore<S> {
         }
     }
 
+    #[cfg(test)]
     fn disable_async_gets(&mut self) {
         match self {
             TieredStore::WithRam(cache) => cache.disable_async_gets(),

@@ -205,7 +205,7 @@ fn cold_cursor_fetch(
         true,
     );
     assert!(
-        !engine.block_reads_pending(),
+        !engine.test_maintenance().block_reads_pending(),
         "DECLARE must not read saved row contents"
     );
     let (slot, _) = session
@@ -464,10 +464,10 @@ fn held_query_read(mode: crate::config::TransactionMode, saved: SavedRows, cance
         crate::mem::guard::forbid_alloc(|| cursor.open(&engine.storage, table, 0, &state)).unwrap();
     }
     assert!(
-        !engine.block_reads_pending(),
+        !engine.test_maintenance().block_reads_pending(),
         "capturing a query source must not fetch its rows"
     );
-    let blocks = engine.ckpt.as_ref().unwrap().block_stack();
+    let blocks = engine.test_publisher().ckpt.as_ref().unwrap().block_stack();
     let prefix = format!("/{}/", config.object_store_bucket);
     let query_owner =
         ExecutionIdentity::new(31, engine.execution_identity().database_oid).read_owner();
@@ -566,7 +566,7 @@ fn held_query_read(mode: crate::config::TransactionMode, saved: SavedRows, cance
                         held.push((stream, request, body));
                     };
                     let fds: Vec<_> = (0..config.object_store_get_slots)
-                        .map(|slot| engine.pending_block_read_fd(slot))
+                        .map(|slot| engine.test_maintenance().pending_block_read_fd(slot))
                         .collect();
                     let state_used = state.used();
                     let output_used = output.used();
@@ -586,7 +586,8 @@ fn held_query_read(mode: crate::config::TransactionMode, saved: SavedRows, cance
                         assert_eq!(output.used(), output_used);
                         assert!(
                             (0..config.object_store_get_slots)
-                                .all(|slot| engine.pending_block_read_fd(slot) == fds[slot])
+                                .all(|slot| engine.test_maintenance().pending_block_read_fd(slot)
+                                    == fds[slot])
                         );
                     }
                     assert_eq!(
@@ -613,10 +614,19 @@ fn held_query_read(mode: crate::config::TransactionMode, saved: SavedRows, cance
                     );
                     if cancel {
                         cursor.close();
-                        engine.ckpt.as_mut().unwrap().cancel_read_owner(query_owner);
+                        engine
+                            .test_publisher()
+                            .ckpt
+                            .as_mut()
+                            .unwrap()
+                            .block_reads()
+                            .cancel_read_owner(query_owner);
                         assert_eq!(
                             (0..config.object_store_get_slots)
-                                .filter(|slot| engine.pending_block_read_fd(*slot).is_some())
+                                .filter(|slot| engine
+                                    .test_maintenance()
+                                    .pending_block_read_fd(*slot)
+                                    .is_some())
                                 .count(),
                             1
                         );
@@ -676,9 +686,21 @@ fn held_query_read(mode: crate::config::TransactionMode, saved: SavedRows, cance
         assert_eq!(count, rows);
     }
     cursor.close();
-    engine.ckpt.as_mut().unwrap().cancel_read_owner(query_owner);
-    engine.ckpt.as_mut().unwrap().cancel_read_owner(other_owner);
-    assert!(!engine.block_reads_pending());
+    engine
+        .test_publisher()
+        .ckpt
+        .as_mut()
+        .unwrap()
+        .block_reads()
+        .cancel_read_owner(query_owner);
+    engine
+        .test_publisher()
+        .ckpt
+        .as_mut()
+        .unwrap()
+        .block_reads()
+        .cancel_read_owner(other_owner);
+    assert!(!engine.test_maintenance().block_reads_pending());
     replace_uncached_blocks(&mut engine, &config);
     assert!(engine.checkpoint().unwrap());
     drop((session, engine, blocks));

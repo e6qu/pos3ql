@@ -878,7 +878,7 @@ impl HeapRelocationWorkspace {
             })
     }
 
-    pub(crate) fn compact_exclusive(&mut self, storage: &mut Storage) -> Result<(), SqlError> {
+    pub(crate) fn compact_exclusive(&mut self, storage: &Storage) -> Result<(), SqlError> {
         if self.active() {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -891,7 +891,7 @@ impl HeapRelocationWorkspace {
 
     pub(crate) fn compact_step(
         &mut self,
-        storage: &mut Storage,
+        storage: &Storage,
         row_slots: NonZeroUsize,
         budget: NonZeroUsize,
         mode: MaintenanceMode,
@@ -1093,17 +1093,19 @@ impl Storage {
         }
     }
 
-    /// Exclusive callers can reuse an unretained active buffer in place.
-    /// Retained sources use the same private copy path as shared callers.
+    /// An unretained active buffer is compacted in place while this holds the
+    /// row-version owner; retained sources use the private copy path.
     pub(crate) fn compact_heap(
-        &mut self,
+        &self,
         entries: &mut FixedVec<HeapRelocationEntry>,
     ) -> Result<(), SqlError> {
         if self.heap.current_is_retained() {
             return self.compact_heap_shared(entries);
         }
         let tables = &self.tables;
-        let versions = self.row_versions.exclusive();
+        let mut versions =
+            super::row_ownership::acquire(|| self.row_versions.try_write_for_batch());
+        let versions = &mut *versions;
         self.heap.with_relocation(|heap| {
             let mut plan = RelocationPlan::capture(tables, versions, entries)?;
             plan.sort();
@@ -2204,7 +2206,6 @@ mod tests {
         let mut workspace = workspace(8);
         crate::mem::guard::forbid_alloc(|| workspace.begin(&storage, MaintenanceMode::Background))
             .unwrap();
-        let mut storage = storage;
         crate::mem::guard::forbid_alloc(|| {
             assert!(!matches!(
                 workspace
@@ -2217,7 +2218,7 @@ mod tests {
                     .unwrap(),
                 MaintenanceStep::Complete
             ));
-            let error = workspace.compact_exclusive(&mut storage).unwrap_err();
+            let error = workspace.compact_exclusive(&storage).unwrap_err();
             assert_eq!(error.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
             let other = storage
                 .create_table(make_def("late_table", &[("id", ColType::Int4, false)]))
@@ -2545,7 +2546,7 @@ mod tests {
 
     #[test]
     fn shared_heap_relocation_write_comparison_retains_both_heap_allocations() {
-        let (mut storage, table, _) = fixture();
+        let (storage, table, _) = fixture();
         let mut entries = scratch(16);
         crate::mem::guard::forbid_alloc(|| {
             let row = storage.resident_row_state(table, 1).unwrap().unwrap();

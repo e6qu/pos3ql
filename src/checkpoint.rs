@@ -1307,6 +1307,108 @@ fn commit_object_identity(key: &str) -> Option<CommitBatchId> {
     })
 }
 
+/// The block store statements read durable blocks through. Engine handles
+/// share it, so a statement opens read scopes and records its read owner
+/// without the checkpointer that publishes.
+#[derive(Clone)]
+pub(crate) struct BlockReads(std::sync::Arc<Mutex<TieredStore<OwnedObjectStore>>>);
+
+impl core::ops::Deref for BlockReads {
+    type Target = std::sync::Arc<Mutex<TieredStore<OwnedObjectStore>>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl BlockReads {
+    pub(crate) fn atomic_block_read_scope(&self) -> AtomicBlockReadScope {
+        let scope = self.deferred_atomic_block_read_scope();
+        scope.activate();
+        scope
+    }
+
+    pub(crate) fn deferred_atomic_block_read_scope(&self) -> AtomicBlockReadScope {
+        AtomicBlockReadScope {
+            blocks: std::sync::Arc::clone(&self.0),
+            active: core::cell::Cell::new(false),
+        }
+    }
+
+    pub(crate) fn enable_async_block_reads(&self) {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .enable_async_gets();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_async_block_reads(&self) {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .disable_async_gets();
+    }
+
+    pub(crate) fn set_read_owner(&self, owner: Option<crate::store::ReadOwner>) {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .set_read_owner(owner);
+    }
+
+    pub(crate) fn begin_statement_reads(
+        &self,
+        owner: crate::store::ReadOwner,
+        restarted: bool,
+        progress: usize,
+    ) -> Result<(), SqlError> {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .begin_statement_reads(owner, restarted, progress)
+            .map_err(|error| sst_to_sql(crate::store::SstError::Store(error)))
+    }
+
+    pub(crate) fn statement_progressed(&self, owner: crate::store::ReadOwner) {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .statement_progressed(owner);
+    }
+
+    pub(crate) fn forget_statement_reads(&self, owner: crate::store::ReadOwner) {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .forget_statement_reads(owner);
+    }
+
+    pub(crate) fn cancel_read_owner(&self, owner: crate::store::ReadOwner) {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .cancel_read_owner(owner);
+    }
+
+    pub(crate) fn owner_awaits_read(&self, owner: crate::store::ReadOwner) -> bool {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .owner_awaits_read(owner)
+    }
+
+    pub(crate) fn read_capacity_generation(&self) -> u64 {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .read_capacity_generation()
+    }
+}
+
 /// Restores the caller's mode after errors and nested atomic execution.
 #[must_use]
 pub(crate) struct AtomicBlockReadScope {
@@ -1442,7 +1544,7 @@ pub(crate) struct Checkpointer {
     /// Immutable table/index blocks through the startup-sized RAM/disk caches.
     /// Storage's spilled-row reader shares this stack. Pending object requests
     /// own their buffers after the short metadata guard ends.
-    blocks: std::sync::Arc<Mutex<TieredStore<OwnedObjectStore>>>,
+    blocks: BlockReads,
     /// Scratch shared by checkpoint, merge and garbage-collection turns.
     sst_arena: Arena,
     parameter_acl_arena: Arena,
@@ -1825,7 +1927,7 @@ impl Checkpointer {
         let valid = self.merge_job_is_current(storage, &job);
         if !valid {
             self.maintenance_read_wait = None;
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
             self.block_output
                 .discard(&mut self.block_uploads)
                 .map_err(upload_to_sql)?;
@@ -1834,7 +1936,7 @@ impl Checkpointer {
         }
         if self
             .maintenance_read_wait
-            .is_some_and(|wait| wait.generation == self.read_capacity_generation())
+            .is_some_and(|wait| wait.generation == self.blocks.read_capacity_generation())
             && self
                 .blocks
                 .lock()
@@ -1869,13 +1971,13 @@ impl Checkpointer {
             Err(error) if error.sqlstate == sqlstate::INTERNAL_IO_WAIT => {
                 self.maintenance_read_wait = Some(MaintenanceReadWait {
                     producer: PhysicalOutputOwner::Merge,
-                    generation: self.read_capacity_generation(),
+                    generation: self.blocks.read_capacity_generation(),
                 });
                 self.merge_job = Some(job);
                 return Ok(());
             }
             Err(error) => {
-                self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+                self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
                 // A read can fail after cursors, checksum or writer state changed.
                 // Retry the same immutable pair with one coherent empty output.
                 self.block_output
@@ -1915,9 +2017,9 @@ impl Checkpointer {
         );
         match outcome {
             MergeBeatOutcome::Continue => self.merge_job = Some(job),
-            MergeBeatOutcome::Cancel => self.cancel_read_owner(MAINTENANCE_READ_OWNER),
+            MergeBeatOutcome::Cancel => self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER),
             MergeBeatOutcome::Finished(merged) => {
-                self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+                self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
                 self.merge_done[job.slot] = Some(CompletedMerge {
                     at: job.at,
                     old0: job.old0,
@@ -2536,7 +2638,7 @@ impl Checkpointer {
             physical_output_owner: None,
             table_job: None,
             commit_publication: None,
-            blocks,
+            blocks: BlockReads(blocks),
             sst_arena: Arena::new(budget, "checkpoint sst", SST_ARENA_BYTES)
                 .map_err(CheckpointSetupError::Budget)?,
             parameter_acl_arena: Arena::new(
@@ -2721,90 +2823,10 @@ impl Checkpointer {
             .and_then(|install| install.handle)
     }
 
-    pub(crate) fn atomic_block_read_scope(&self) -> AtomicBlockReadScope {
-        let scope = self.deferred_atomic_block_read_scope();
-        scope.activate();
-        scope
-    }
-
-    pub(crate) fn deferred_atomic_block_read_scope(&self) -> AtomicBlockReadScope {
-        AtomicBlockReadScope {
-            blocks: std::sync::Arc::clone(&self.blocks),
-            active: core::cell::Cell::new(false),
-        }
-    }
-
-    pub(crate) fn enable_async_block_reads(&mut self) {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .enable_async_gets();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn disable_async_block_reads(&mut self) {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .disable_async_gets();
-    }
-
-    pub(crate) fn set_read_owner(&mut self, owner: Option<crate::store::ReadOwner>) {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .set_read_owner(owner);
-    }
-
-    pub(crate) fn begin_statement_reads(
-        &mut self,
-        owner: crate::store::ReadOwner,
-        restarted: bool,
-        progress: usize,
-    ) -> Result<(), SqlError> {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .base_mut()
-            .begin_statement_reads(owner, restarted, progress)
-            .map_err(|error| sst_to_sql(crate::store::SstError::Store(error)))
-    }
-
-    pub(crate) fn statement_progressed(&mut self, owner: crate::store::ReadOwner) {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .base_mut()
-            .statement_progressed(owner);
-    }
-
-    pub(crate) fn forget_statement_reads(&mut self, owner: crate::store::ReadOwner) {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .base_mut()
-            .forget_statement_reads(owner);
-    }
-
-    pub(crate) fn cancel_read_owner(&mut self, owner: crate::store::ReadOwner) {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .cancel_read_owner(owner);
-    }
-
-    pub(crate) fn owner_awaits_read(&self, owner: crate::store::ReadOwner) -> bool {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .owner_awaits_read(owner)
-    }
-
-    pub(crate) fn read_capacity_generation(&self) -> u64 {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .read_capacity_generation()
+    /// The durable block store's statement read state, shared with every
+    /// engine handle.
+    pub(crate) fn block_reads(&self) -> BlockReads {
+        self.blocks.clone()
     }
 
     pub(crate) fn block_read_slots(&self) -> usize {
@@ -3451,7 +3473,7 @@ impl Checkpointer {
 
     pub(crate) fn maintenance_reads_ready(&self) -> bool {
         self.maintenance_read_wait
-            .is_none_or(|wait| wait.generation != self.read_capacity_generation())
+            .is_none_or(|wait| wait.generation != self.blocks.read_capacity_generation())
     }
 
     pub(crate) fn independent_output_ready(&self, storage: &Storage) -> bool {
@@ -10290,7 +10312,7 @@ impl Checkpointer {
     /// garbage maintenance remains pending and is either paced by later beats
     /// or drained explicitly by [`Self::finish_maintenance`].
     pub(crate) fn checkpoint(&mut self, storage: &Storage) -> Result<Option<u64>, SqlError> {
-        let _atomic_reads = self.atomic_block_read_scope();
+        let _atomic_reads = self.blocks.atomic_block_read_scope();
         if self.credential_install_pending() {
             return Err(sql_err!(
                 sqlstate::INTERNAL_IO_WAIT,
@@ -14292,7 +14314,7 @@ impl Checkpointer {
         &mut self,
         storage: &Storage,
     ) -> Result<CheckpointStep, SqlError> {
-        let _atomic_reads = self.atomic_block_read_scope();
+        let _atomic_reads = self.blocks.atomic_block_read_scope();
         let publication = self
             .manifest_publication
             .take()
@@ -14676,7 +14698,7 @@ impl Checkpointer {
         let mut job = self.table_job.take().expect("scheduled table output");
         if !Self::table_slice_matches(storage, &job) {
             self.maintenance_read_wait = None;
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
             self.block_output
                 .discard(&mut self.block_uploads)
                 .map_err(upload_to_sql)?;
@@ -14702,7 +14724,7 @@ impl Checkpointer {
             job.phase,
             TableSlicePhase::Finish(_) | TableSlicePhase::Clean
         ) {
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
             return self.complete_table_slice(storage, job);
         }
         #[cfg(feature = "checkpoint-profile")]
@@ -14847,13 +14869,13 @@ impl Checkpointer {
         {
             self.maintenance_read_wait = Some(MaintenanceReadWait {
                 producer: PhysicalOutputOwner::Table,
-                generation: self.read_capacity_generation(),
+                generation: self.blocks.read_capacity_generation(),
             });
             self.table_job = Some(job);
             return Ok(());
         }
         if result.is_err() {
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
         }
         if writer_failed {
             self.block_output
@@ -15805,7 +15827,7 @@ impl Checkpointer {
             .expect("checked by checkpoint scheduler");
         if !Self::value_schedule_job_is_current(storage, &job) {
             self.maintenance_read_wait = None;
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
             self.slice_writer.reset();
             self.source_cursor.reset();
             self.roster_scratch.clear();
@@ -15921,17 +15943,17 @@ impl Checkpointer {
         {
             self.maintenance_read_wait = Some(MaintenanceReadWait {
                 producer: PhysicalOutputOwner::IndexSchedule,
-                generation: self.read_capacity_generation(),
+                generation: self.blocks.read_capacity_generation(),
             });
             self.value_schedule_job = Some(job);
             return Ok(());
         }
         if result.is_err() {
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
         }
         match result {
             Ok(Some(source)) => {
-                self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+                self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
                 self.finish_value_schedule(job, source);
             }
             Ok(None) => self.value_schedule_job = Some(job),
@@ -16009,7 +16031,7 @@ impl Checkpointer {
         let mut job = self.value_job.take().expect("checked by caller");
         if !Self::value_job_is_current(storage, &job) {
             self.maintenance_read_wait = None;
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
             self.value_writer.reset();
             self.roster_scratch.clear();
             self.value_changed_rowids.clear();
@@ -16055,17 +16077,17 @@ impl Checkpointer {
         {
             self.maintenance_read_wait = Some(MaintenanceReadWait {
                 producer: PhysicalOutputOwner::Index,
-                generation: self.read_capacity_generation(),
+                generation: self.blocks.read_capacity_generation(),
             });
             self.value_job = Some(job);
             return Ok(());
         }
         if result.is_err() {
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
         }
         match result {
             Ok(Some(handle)) => {
-                self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+                self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
                 if self.pending_value_installs.len() == self.pending_value_installs.capacity() {
                     self.reset_value_index_output(&mut job);
                     self.value_job = Some(job);
@@ -21121,7 +21143,7 @@ mod stored_dependency_tests {
                     }
                 }
             });
-            checkpoint.enable_async_block_reads();
+            checkpoint.block_reads().enable_async_block_reads();
             let deadline = crate::test_wait::deadline();
             while requests.load(Ordering::Acquire) == 0 {
                 for slot in 0..checkpoint.block_read_slots() {
@@ -21983,8 +22005,8 @@ mod stored_dependency_tests {
         use std::os::fd::AsRawFd;
         use std::os::unix::net::UnixStream;
 
-        let (mut checkpointer, config) = atomic_scope_fixture("streamed-prefix");
-        checkpointer.enable_async_block_reads();
+        let (checkpointer, config) = atomic_scope_fixture("streamed-prefix");
+        checkpointer.block_reads().enable_async_block_reads();
         let blocks = checkpointer.block_stack();
         let (socket, mut peer) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
@@ -21998,7 +22020,9 @@ mod stored_dependency_tests {
             buffer.clear();
             overflow.clear();
             crate::mem::guard::forbid_alloc(|| {
-                let reads = checkpointer.deferred_atomic_block_read_scope();
+                let reads = checkpointer
+                    .block_reads()
+                    .deferred_atomic_block_read_scope();
                 let effects = crate::sql::query::enter_statement_read_effect_scope(Some(&reads));
                 let mut responder = crate::pg::respond::Responder::new(&mut buffer);
                 if mode != 0 {
@@ -22039,7 +22063,7 @@ mod stored_dependency_tests {
                         assert_eq!(sent[0], b'D');
                         assert_eq!(sent[12], b'D');
                         assert_eq!(responder.buffer.readable().len(), 12);
-                        let nested = checkpointer.atomic_block_read_scope();
+                        let nested = checkpointer.block_reads().atomic_block_read_scope();
                         drop(nested);
                         assert!(!blocks.lock().unwrap().async_gets_enabled());
                     }
@@ -22055,17 +22079,17 @@ mod stored_dependency_tests {
 
     #[test]
     fn atomic_block_reads_nested_scope_restores_outer_mode_after_an_error() {
-        let (mut checkpointer, config) = atomic_scope_fixture("atomic-scope-nested");
+        let (checkpointer, config) = atomic_scope_fixture("atomic-scope-nested");
         let blocks = checkpointer.block_stack();
         crate::mem::guard::forbid_alloc(|| {
-            let initial = checkpointer.atomic_block_read_scope();
+            let initial = checkpointer.block_reads().atomic_block_read_scope();
             assert!(!blocks.lock().unwrap().async_gets_enabled());
             drop(initial);
             assert!(!blocks.lock().unwrap().async_gets_enabled());
-            checkpointer.enable_async_block_reads();
-            let outer = checkpointer.atomic_block_read_scope();
+            checkpointer.block_reads().enable_async_block_reads();
+            let outer = checkpointer.block_reads().atomic_block_read_scope();
             let fail = || -> Result<(), ()> {
-                let _nested = checkpointer.atomic_block_read_scope();
+                let _nested = checkpointer.block_reads().atomic_block_read_scope();
                 assert!(!blocks.lock().unwrap().async_gets_enabled());
                 Err(())
             };
@@ -22080,18 +22104,20 @@ mod stored_dependency_tests {
 
     #[test]
     fn atomic_block_reads_deferred_effect_outlives_an_inner_atomic_operation() {
-        let (mut checkpointer, config) = atomic_scope_fixture("atomic-scope-deferred");
-        checkpointer.enable_async_block_reads();
+        let (checkpointer, config) = atomic_scope_fixture("atomic-scope-deferred");
+        checkpointer.block_reads().enable_async_block_reads();
         let blocks = checkpointer.block_stack();
         crate::mem::guard::forbid_alloc(|| {
-            let statement = checkpointer.deferred_atomic_block_read_scope();
+            let statement = checkpointer
+                .block_reads()
+                .deferred_atomic_block_read_scope();
             assert!(blocks.lock().unwrap().async_gets_enabled());
-            let inner = checkpointer.atomic_block_read_scope();
+            let inner = checkpointer.block_reads().atomic_block_read_scope();
             statement.activate();
             statement.activate();
             drop(inner);
             assert!(!blocks.lock().unwrap().async_gets_enabled());
-            checkpointer.enable_async_block_reads();
+            checkpointer.block_reads().enable_async_block_reads();
             assert!(!blocks.lock().unwrap().async_gets_enabled());
             drop(statement);
             assert!(blocks.lock().unwrap().async_gets_enabled());
@@ -22102,14 +22128,18 @@ mod stored_dependency_tests {
 
     #[test]
     fn atomic_block_reads_inactive_statement_keeps_async_and_owners_can_drop_out_of_order() {
-        let (mut checkpointer, config) = atomic_scope_fixture("atomic-scope-order");
-        checkpointer.enable_async_block_reads();
+        let (checkpointer, config) = atomic_scope_fixture("atomic-scope-order");
+        checkpointer.block_reads().enable_async_block_reads();
         let blocks = checkpointer.block_stack();
         crate::mem::guard::forbid_alloc(|| {
-            drop(checkpointer.deferred_atomic_block_read_scope());
+            drop(
+                checkpointer
+                    .block_reads()
+                    .deferred_atomic_block_read_scope(),
+            );
             assert!(blocks.lock().unwrap().async_gets_enabled());
-            let first = checkpointer.atomic_block_read_scope();
-            let second = checkpointer.atomic_block_read_scope();
+            let first = checkpointer.block_reads().atomic_block_read_scope();
+            let second = checkpointer.block_reads().atomic_block_read_scope();
             drop(first);
             assert!(!blocks.lock().unwrap().async_gets_enabled());
             drop(second);
@@ -22121,10 +22151,12 @@ mod stored_dependency_tests {
 
     #[test]
     fn atomic_block_reads_scope_owns_its_controls_after_checkpointer_drop() {
-        let (mut checkpointer, config) = atomic_scope_fixture("atomic-scope-owner");
-        checkpointer.enable_async_block_reads();
+        let (checkpointer, config) = atomic_scope_fixture("atomic-scope-owner");
+        checkpointer.block_reads().enable_async_block_reads();
         let blocks = checkpointer.block_stack();
-        let scope = crate::mem::guard::forbid_alloc(|| checkpointer.atomic_block_read_scope());
+        let scope = crate::mem::guard::forbid_alloc(|| {
+            checkpointer.block_reads().atomic_block_read_scope()
+        });
         drop(checkpointer);
         crate::mem::guard::forbid_alloc(|| {
             assert!(!blocks.lock().unwrap().async_gets_enabled());

@@ -135,6 +135,7 @@ use crate::storage::{
     RowCleanupTarget, RowCleanupTask, RowHome, SqlName, Storage,
 };
 use crate::wal::{Wal, WalOp, WalSetupError, encoded_record_len};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 std::thread_local! {
     /// Session identity for the worker currently executing SQL. A leased query
@@ -423,10 +424,8 @@ pub(crate) struct ReplicationEmission<'a> {
     pub protocol: crate::pg::pgoutput::ProtocolVersion,
 }
 
-struct QueryWorkspaces {
-    slots: FixedVec<QueryWorkspace>,
-}
-
+/// One startup-reserved query workspace: a connection's statement arenas,
+/// cursor scan buffers and DML scratch, with the session identity bound to it.
 struct QueryWorkspace {
     arena: Arena,
     /// Images of the catalog relations a statement reads under its catalog
@@ -465,115 +464,167 @@ pub(crate) fn reset_execution_query_workspace() {
     set_execution_query_workspace(QueryWorkspaceId::from_index(0));
 }
 
-struct DmlWorkspaces {
-    slots: FixedVec<exec::DmlScratch>,
+/// The query workspaces no engine handle holds. Selecting one moves it out
+/// of here into the selecting handle, and releasing moves it back, so a
+/// workspace has one owner at a time. The server leases each workspace to
+/// one connection at a time, which keeps two handles from asking for the
+/// same one.
+struct QueryWorkspacePool {
+    slots: Mutex<FixedVec<Option<(QueryWorkspace, exec::DmlScratch)>>>,
 }
 
-impl DmlWorkspaces {
+impl QueryWorkspacePool {
+    fn budget_bytes(config: &Config) -> usize {
+        config.query_workspace_slots.saturating_mul(
+            config
+                .work_arena_bytes
+                .saturating_add(config.catalog_image_bytes)
+                .saturating_add(crate::storage::RowCursorBuffers::allocation_bytes(config))
+                .saturating_add(size_of::<Option<(QueryWorkspace, exec::DmlScratch)>>()),
+        )
+    }
+
     fn new(
         config: &Config,
         budget: &mut Budget,
         row_work: &std::sync::Arc<crate::mem::lease_pool::LeasePool>,
     ) -> Result<Self, BudgetError> {
-        let mut slots =
-            FixedVec::new(budget, "query_dml_workspaces", config.query_workspace_slots)?;
-        for _ in 0..config.query_workspace_slots {
-            slots
-                .push(
-                    row_work
-                        .lease(0)
-                        .expect("empty write lease needs no capacity"),
-                )
-                .expect("sized to query_workspace_slots");
-        }
-        Ok(Self { slots })
-    }
-}
-
-impl core::ops::Deref for DmlWorkspaces {
-    type Target = exec::DmlScratch;
-
-    fn deref(&self) -> &Self::Target {
-        &self.slots[execution_query_workspace().index()]
-    }
-}
-
-impl core::ops::DerefMut for DmlWorkspaces {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.slots[execution_query_workspace().index()]
-    }
-}
-
-impl QueryWorkspaces {
-    fn new(config: &Config, budget: &mut Budget) -> Result<Self, BudgetError> {
         reset_execution_query_workspace();
         let mut slots = FixedVec::new(budget, "query_workspaces", config.query_workspace_slots)?;
         for _ in 0..config.query_workspace_slots {
             slots
-                .push(QueryWorkspace {
-                    arena: Arena::new(budget, "query_workspace_arena", config.work_arena_bytes)?,
-                    catalog_images: Arena::new(
-                        budget,
-                        "catalog_image_arena",
-                        config.catalog_image_bytes,
-                    )?,
-                    row_cursor_buffers: crate::storage::RowCursorBuffers::new(config, budget)?,
-                    connection_id: 0,
-                    database_oid: crate::storage::DatabaseOid::POSTGRES,
-                })
+                .push(Some((
+                    QueryWorkspace {
+                        arena: Arena::new(
+                            budget,
+                            "query_workspace_arena",
+                            config.work_arena_bytes,
+                        )?,
+                        catalog_images: Arena::new(
+                            budget,
+                            "catalog_image_arena",
+                            config.catalog_image_bytes,
+                        )?,
+                        row_cursor_buffers: crate::storage::RowCursorBuffers::new(config, budget)?,
+                        connection_id: 0,
+                        database_oid: crate::storage::DatabaseOid::POSTGRES,
+                    },
+                    row_work
+                        .lease(0)
+                        .expect("empty write lease needs no capacity"),
+                )))
                 .expect("sized to query_workspace_slots");
         }
-        Ok(Self { slots })
+        Ok(Self {
+            slots: Mutex::new(slots),
+        })
     }
 
-    fn select(&self, workspace: QueryWorkspaceId) {
-        assert!(workspace.index() < self.slots.len());
-        set_execution_query_workspace(workspace);
-        set_execution_connection_id(self.slots[workspace.index()].connection_id);
-        set_execution_database_oid(self.slots[workspace.index()].database_oid);
+    fn lock(
+        &self,
+    ) -> crate::mem::mutex::MutexGuard<'_, FixedVec<Option<(QueryWorkspace, exec::DmlScratch)>>>
+    {
+        self.slots
+            .lock()
+            .expect("query workspace pool lock poisoned")
+    }
+
+    fn len(&self) -> usize {
+        self.lock().len()
     }
 
     fn for_connection(&self, connection: i32) -> QueryWorkspaceId {
         let connection = usize::try_from(connection).unwrap_or(0);
-        QueryWorkspaceId(connection % self.slots.len())
+        QueryWorkspaceId(connection % self.len())
+    }
+
+    fn take(&self, workspace: QueryWorkspaceId) -> (QueryWorkspace, exec::DmlScratch) {
+        self.lock()[workspace.index()]
+            .take()
+            .expect("query workspace is leased to one engine handle at a time")
+    }
+
+    fn put(&self, workspace: QueryWorkspaceId, held: (QueryWorkspace, exec::DmlScratch)) {
+        let mut slots = self.lock();
+        assert!(slots[workspace.index()].is_none());
+        slots[workspace.index()] = Some(held);
+    }
+
+    /// Clears an unheld workspace's selected DML rows.
+    fn clear_rows(&self, workspace: QueryWorkspaceId) {
+        self.lock()[workspace.index()]
+            .as_mut()
+            .expect("an unheld query workspace is in the pool")
+            .1
+            .clear();
+    }
+}
+
+/// The query workspace one engine handle holds: the one its running step
+/// selected. Dereferences to the workspace's statement arena.
+struct QueryWorkspaces {
+    held: Option<(QueryWorkspaceId, QueryWorkspace)>,
+}
+
+impl QueryWorkspaces {
+    const fn none() -> Self {
+        Self { held: None }
+    }
+
+    fn workspace(&self) -> &QueryWorkspace {
+        &self.held.as_ref().expect("a query workspace is selected").1
+    }
+
+    fn workspace_mut(&mut self) -> &mut QueryWorkspace {
+        &mut self.held.as_mut().expect("a query workspace is selected").1
+    }
+
+    /// Publishes the held workspace's identity on the calling thread.
+    fn publish(&self) {
+        let (id, workspace) = self.held.as_ref().expect("a query workspace is selected");
+        set_execution_query_workspace(*id);
+        set_execution_connection_id(workspace.connection_id);
+        set_execution_database_oid(workspace.database_oid);
+    }
+
+    fn holds(&self, workspace: QueryWorkspaceId) -> bool {
+        self.held.as_ref().is_some_and(|(id, _)| *id == workspace)
     }
 
     fn bind_connection(&mut self, connection_id: i32) {
-        self.slots[execution_query_workspace().index()].connection_id = connection_id;
+        self.workspace_mut().connection_id = connection_id;
         set_execution_connection_id(connection_id);
     }
 
     fn connection_id(&self) -> i32 {
-        self.slots[execution_query_workspace().index()].connection_id
+        self.workspace().connection_id
     }
 
     fn bind_database_oid(&mut self, database: crate::storage::DatabaseOid) {
-        self.slots[execution_query_workspace().index()].database_oid = database;
+        self.workspace_mut().database_oid = database;
         set_execution_database_oid(database);
     }
 
     fn database_oid(&self) -> crate::storage::DatabaseOid {
-        self.slots[execution_query_workspace().index()].database_oid
+        self.workspace().database_oid
     }
     /// The selected workspace's statement catalog image arena.
     fn catalog_images(&self) -> &Arena {
-        &self.slots[execution_query_workspace().index()].catalog_images
+        &self.workspace().catalog_images
     }
 
     fn reset_catalog_images(&mut self) {
-        self.slots[execution_query_workspace().index()]
-            .catalog_images
-            .reset();
+        self.workspace_mut().catalog_images.reset();
     }
 
     fn cursor_parts(&mut self) -> (&Arena, &mut crate::storage::RowCursorBuffers) {
-        let workspace = &mut self.slots[execution_query_workspace().index()];
+        let workspace = self.workspace_mut();
         (&workspace.arena, &mut workspace.row_cursor_buffers)
     }
     /// The selected workspace's cursor scan buffers, which the triggers a
     /// statement fires read session cursors with.
     fn row_cursor_buffers(&mut self) -> &mut crate::storage::RowCursorBuffers {
-        &mut self.slots[execution_query_workspace().index()].row_cursor_buffers
+        &mut self.workspace_mut().row_cursor_buffers
     }
 }
 
@@ -581,13 +632,32 @@ impl core::ops::Deref for QueryWorkspaces {
     type Target = Arena;
 
     fn deref(&self) -> &Self::Target {
-        &self.slots[execution_query_workspace().index()].arena
+        &self.workspace().arena
     }
 }
 
 impl core::ops::DerefMut for QueryWorkspaces {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.slots[execution_query_workspace().index()].arena
+        &mut self.workspace_mut().arena
+    }
+}
+
+/// The DML scratch of the query workspace an engine handle holds.
+struct DmlWorkspaces {
+    held: Option<exec::DmlScratch>,
+}
+
+impl core::ops::Deref for DmlWorkspaces {
+    type Target = exec::DmlScratch;
+
+    fn deref(&self) -> &Self::Target {
+        self.held.as_ref().expect("a query workspace is selected")
+    }
+}
+
+impl core::ops::DerefMut for DmlWorkspaces {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.held.as_mut().expect("a query workspace is selected")
     }
 }
 
@@ -782,29 +852,19 @@ struct TypeInputPlanSource<'a, 'c> {
 
 /// The query engine: catalog, memtable storage, WAL, object-storage
 /// checkpointing, and statement execution.
+///
+/// An `Engine` is one handle on the process's [`EngineShared`]: the reactor
+/// holds one and every SQL worker holds its own, all built before the
+/// allocator freezes. A handle carries what one step produces or holds for
+/// itself: the query workspace it selected, the COPY or result stream a
+/// statement opened for its connection, the protocol reset a statement asked
+/// for, and the block-read owner of its statement.
 pub struct Engine {
-    storage: Storage,
-    wal: Wal,
-    /// Per-connection retained-read allocation for resuming large results.
-    result_stream_bytes: usize,
-    /// Saved generations a table scan can retain, bounding a stream's capture.
-    max_spill_generations_per_table: usize,
-    result_streams_opened: u64,
-    result_streams_spooled: [u64; 3],
-    ckpt: Option<Checkpointer>,
-    temporary_spiller: Option<TemporarySpiller>,
-    /// Shared overflow file for connections' queued AFTER trigger events.
-    trigger_event_spill: Option<trigger_events::SharedTriggerEventSpill>,
-    /// A durable, installed manifest whose heap and journal cleanup remains.
-    /// Cleanup retries preserve the publication's captured log boundary.
-    local_cleanup: Option<LocalCleanup>,
-    checkpoint_failure: Option<(u64, SqlError)>,
-    cache_capacity_generation: u64,
-    cache_capacity_failure: Option<(u64, SqlError)>,
-    /// A statement parked on cache space since the generation last moved.
-    /// When maintenance stops before freeing space, the generation moves so
-    /// the waiter runs again rather than sleeping until an unrelated change.
-    cache_waiters: core::cell::Cell<bool>,
+    shared: std::sync::Arc<EngineShared>,
+    /// The query workspace this handle selected, moved out of the shared
+    /// pool while held.
+    work: QueryWorkspaces,
+    dml_scratch: DmlWorkspaces,
     /// A COPY FROM STDIN the last statement started: the connection takes
     /// it, switches into copy-in mode, and feeds data lines back through
     /// [`Engine::copy_row_line`] until CopyDone.
@@ -815,66 +875,144 @@ pub struct Engine {
     /// A promoted statement's source range and plan owner, taken by the
     /// connection to reopen it as a result stream.
     pending_result_stream: Option<PendingResultStream>,
-    wal_upload: bool,
-    commit_progress: CommitProgressMode,
+    protocol_reset: ProtocolReset,
+    read_owner: Option<crate::store::ReadOwner>,
+}
+
+/// The engine state every handle shares: storage, the journal, and the
+/// publisher. Fields that change after startup are atomics or sit behind a
+/// lock, so any number of handles may use it at once.
+pub struct EngineShared {
+    storage: Storage,
+    wal: Wal,
+    /// Per-connection retained-read allocation for resuming large results.
+    result_stream_bytes: usize,
+    /// Saved generations a table scan can retain, bounding a stream's capture.
+    max_spill_generations_per_table: usize,
+    result_streams_opened: AtomicU64,
+    result_streams_spooled: [AtomicU64; 3],
+    /// Shared overflow file for connections' queued AFTER trigger events.
+    trigger_event_spill: Option<trigger_events::SharedTriggerEventSpill>,
+    cache_capacity_generation: AtomicU64,
+    /// A statement parked on cache space since the generation last moved.
+    /// When maintenance stops before freeing space, the generation moves so
+    /// the waiter runs again rather than sleeping until an unrelated change.
+    cache_waiters: AtomicBool,
+    wal_upload: AtomicBool,
+    /// [`CommitProgressMode`] as its discriminant.
+    commit_progress: core::sync::atomic::AtomicU8,
+    publication_failed: AtomicBool,
+    durable_lsn: AtomicU64,
+    /// The capacity of the publisher's journal upload buffer.
+    wal_upload_buffer_bytes: usize,
+    /// The first failure after which no commit may publish; it stays for
+    /// the process lifetime.
+    fatal_commit_failure: std::sync::OnceLock<SqlError>,
+    /// Checkpointing, publication and post-publication cleanup. The reactor
+    /// drives it between steps; a committing step takes it to queue its
+    /// commit.
+    publisher: Mutex<Publisher>,
+    /// The query workspaces no handle holds.
+    workspace_pool: QueryWorkspacePool,
+    /// The durable block store's statement read state, when object storage
+    /// is on.
+    block_reads: Option<crate::checkpoint::BlockReads>,
+    statistics_receipts: std::sync::Arc<crate::storage::StatisticsReceiptPool>,
+    max_connections: u32,
+    /// The SQL worker threads started, and how many take steps now.
+    max_sql_workers: usize,
+    sql_workers: AtomicUsize,
+    max_prepared_transactions: usize,
+    max_locks_per_transaction: usize,
+    prepared_transactions: Mutex<two_phase::PreparedTransactions>,
+    /// LISTEN/NOTIFY registry and delivery outbox, shared across every
+    /// connection (see [`notify`]).
+    notify: Mutex<notify::NotifyState>,
+    /// Stable identity exposed by the replication protocol. It is derived
+    /// from the durable namespace rather than process-local state, so a
+    /// restarted or cold-recovered server remains the same publisher.
+    replication_system_id: u64,
+    /// Authenticated sessions per fixed role slot and per database, used to
+    /// enforce `CONNECTION LIMIT` without allocating in the server loop.
+    connections: Mutex<ConnectionCounts>,
+    active_system_settings: ActiveSystemSettings,
+    configuration_reload_requested: AtomicBool,
+    /// The SQL thread-locals while no thread holds them.
+    thread_state: Mutex<Option<thread_carry::ThreadState>>,
+    clean_shutdown_path: std::path::PathBuf,
+    #[cfg(test)]
+    _test_data_dir_cleanup: Option<std::sync::Arc<crate::config::TestDataDirCleanup>>,
+}
+
+const _: () = {
+    const fn shared<T: Sync + Send>() {}
+    shared::<EngineShared>();
+};
+
+impl core::ops::Deref for Engine {
+    type Target = EngineShared;
+
+    fn deref(&self) -> &EngineShared {
+        &self.shared
+    }
+}
+
+struct ConnectionCounts {
+    roles: FixedVec<RoleConnections>,
+    databases: FixedVec<u16>,
+}
+
+/// What the maintenance turn carries across its journal upload retry.
+#[derive(Clone, Copy)]
+struct BeatState {
+    journal_progress: CheckpointBeat,
+    reads_pending: bool,
+    history_pending: bool,
+}
+
+/// The publisher, locked, with the shared engine state it maintains. Only
+/// [`Engine::maintenance`] builds one, and it has no way to reach a handle,
+/// so maintenance code cannot take the publisher lock a second time.
+pub(crate) struct Maintenance<'a> {
+    shared: &'a EngineShared,
+    publisher: crate::mem::mutex::MutexGuard<'a, Publisher>,
+}
+
+impl core::ops::Deref for Maintenance<'_> {
+    type Target = EngineShared;
+
+    fn deref(&self) -> &EngineShared {
+        self.shared
+    }
+}
+
+/// Publisher and maintenance state: one owner at a time.
+pub(crate) struct Publisher {
+    ckpt: Option<Checkpointer>,
+    temporary_spiller: Option<TemporarySpiller>,
+    /// A durable, installed manifest whose heap and journal cleanup remains.
+    /// Cleanup retries preserve the publication's captured log boundary.
+    local_cleanup: Option<LocalCleanup>,
+    checkpoint_failure: Option<(u64, SqlError)>,
+    cache_capacity_failure: Option<(u64, SqlError)>,
     inflight_publication: Option<InflightPublication>,
-    publication_failed: bool,
-    durable_lsn: u64,
     unpromoted_commits: usize,
-    fatal_commit_failure: Option<SqlError>,
     transaction_publication: commit::PublicationState,
     #[cfg(test)]
     publication_observer: Option<(commit::PublicationObserver, u32)>,
     commit_queue: Option<commit::Queue>,
-    read_owner: Option<crate::store::ReadOwner>,
     /// Scratch buffer for reading committed WAL batches before the
     /// provider-neutral object PUT.
     wal_seg_buf: Vec<u8>,
     /// Scratch for sorting SST entries at checkpoint.
     scratch: FixedVec<(u64, RowHome)>,
-    /// Startup-bounded slot-private physical-row identities selected by DML.
-    /// Kept separate from checkpoint sort entries because a logical
-    /// partitioned relation needs its leaf owner alongside the row identifier.
-    dml_scratch: DmlWorkspaces,
-    statistics_receipts: std::sync::Arc<crate::storage::StatisticsReceiptPool>,
     /// Scratch for heap compaction: every live row image across tables.
     compact_scratch: crate::storage::HeapRelocationWorkspace,
-    /// Startup-bounded slot-private execution arenas. The reactor still
-    /// serializes execution, but statements no longer depend on one global
-    /// workspace identity; worker parallelism can use these slots without
-    /// introducing runtime allocation.
-    work: QueryWorkspaces,
-    max_connections: u32,
-    /// The SQL worker threads started, and how many take steps now.
-    max_sql_workers: usize,
-    sql_workers: usize,
-    max_prepared_transactions: usize,
-    max_locks_per_transaction: usize,
     commit_altered_tables: FixedVec<(usize, bool)>,
     commit_index_tables: FixedVec<usize>,
     logical_decoding_truncates: FixedVec<PendingTruncate>,
     logical_decoding_truncate_tables: FixedVec<u16>,
     logical_decoding_truncate_relations: FixedVec<u32>,
-    prepared_transactions: two_phase::PreparedTransactions,
-    /// LISTEN/NOTIFY registry and delivery outbox, shared across every
-    /// connection (see [`notify`]).
-    notify: notify::NotifyState,
-    /// Stable identity exposed by the replication protocol. It is derived
-    /// from the durable namespace rather than process-local state, so a
-    /// restarted or cold-recovered server remains the same publisher.
-    replication_system_id: u64,
-    /// Authenticated sessions per fixed role slot, used to enforce
-    /// `CONNECTION LIMIT` without allocating in the server loop.
-    role_connections: FixedVec<RoleConnections>,
-    database_connections: FixedVec<u16>,
-    active_system_settings: ActiveSystemSettings,
-    configuration_reload_requested: bool,
-    protocol_reset: ProtocolReset,
-    /// The SQL thread-locals while no thread holds the engine.
-    thread_state: Option<thread_carry::ThreadState>,
-    clean_shutdown_path: std::path::PathBuf,
-    #[cfg(test)]
-    _test_data_dir_cleanup: Option<std::sync::Arc<crate::config::TestDataDirCleanup>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1027,7 +1165,9 @@ impl Drop for ConfigurationReloadScope {
         let engine = unsafe { &mut *self.engine };
         let guc = unsafe { &*self.guc };
         engine.reload_system_settings();
-        engine.configuration_reload_requested = true;
+        engine
+            .configuration_reload_requested
+            .store(true, Ordering::Release);
         engine
             .apply_system_settings(guc)
             .expect("stored system settings were validated before publication");
@@ -3985,39 +4125,83 @@ impl Engine {
 
     /// Records the `sql_workers` a configuration reload applied, which
     /// `SHOW sql_workers` reports.
-    pub(crate) fn set_sql_workers(&mut self, workers: usize) {
+    pub(crate) fn set_sql_workers(&self, workers: usize) {
         assert!((1..=self.max_sql_workers).contains(&workers));
-        self.sql_workers = workers;
+        self.sql_workers.store(workers, Ordering::Release);
     }
 
     /// Moves the SQL thread-locals off the calling thread before another
     /// thread runs the engine.
-    pub(crate) fn leave_thread(&mut self) {
+    pub(crate) fn leave_thread(&self) {
+        let mut detached = self
+            .thread_state
+            .lock()
+            .expect("engine thread state lock poisoned");
         assert!(
-            self.thread_state.is_none(),
+            detached.is_none(),
             "the engine's thread state is already detached"
         );
-        self.thread_state = Some(thread_carry::ThreadState::leave());
+        *detached = Some(thread_carry::ThreadState::leave());
     }
 
     /// Installs the SQL thread-locals on the calling thread, which now runs
     /// the engine.
-    pub(crate) fn enter_thread(&mut self) {
+    pub(crate) fn enter_thread(&self) {
         self.thread_state
+            .lock()
+            .expect("engine thread state lock poisoned")
             .take()
             .expect("the engine's thread state is attached to another thread")
             .enter();
     }
 
-    /// Selects one exclusively leased startup-reserved query workspace.
+    /// Selects one exclusively leased startup-reserved query workspace,
+    /// moving it into this handle until the handle releases it.
     pub(crate) fn select_query_workspace(&mut self, workspace: QueryWorkspaceId) {
-        self.work.select(workspace);
-        self.wal.select_database(self.work.database_oid());
+        if !self.work.holds(workspace) {
+            self.release_query_workspace();
+            let (held, dml) = self.shared.workspace_pool.take(workspace);
+            self.work.held = Some((workspace, held));
+            self.dml_scratch.held = Some(dml);
+        }
+        self.work.publish();
+        self.shared.wal.select_database(self.work.database_oid());
         let _ = self.replace_read_owner(Some(self.execution_identity().read_owner()));
     }
 
+    /// Ends a step run on this handle and returns its query workspace to
+    /// the pool. The step's connection took whatever its statements left
+    /// for it, so the next step on this handle, for any connection, starts
+    /// with nothing pending.
+    pub(crate) fn finish_step(&mut self) {
+        assert!(
+            self.pending_copy.is_none()
+                && self.pending_copy_refusal.is_none()
+                && self.pending_result_stream.is_none()
+                && self.protocol_reset == ProtocolReset::None,
+            "a step's connection takes what its statements left for it"
+        );
+        self.release_query_workspace();
+    }
+
+    /// Returns the held query workspace to the shared pool.
+    pub(crate) fn release_query_workspace(&mut self) {
+        if let Some((id, held)) = self.work.held.take() {
+            let dml = self
+                .dml_scratch
+                .held
+                .take()
+                .expect("a held workspace holds its DML scratch");
+            self.shared.workspace_pool.put(id, (held, dml));
+        }
+    }
+
     pub(crate) fn release_query_workspace_rows(&mut self, workspace: QueryWorkspaceId) {
-        self.dml_scratch.slots[workspace.index()].clear();
+        if self.work.holds(workspace) {
+            self.dml_scratch.clear();
+        } else {
+            self.shared.workspace_pool.clear_rows(workspace);
+        }
     }
 
     pub(crate) fn execution_identity(&self) -> ExecutionIdentity {
@@ -4026,7 +4210,7 @@ impl Engine {
 
     pub(crate) fn restore_execution_identity(&mut self, identity: ExecutionIdentity) {
         publish_execution_identity(identity);
-        self.wal.select_database(identity.database_oid);
+        self.shared.wal.select_database(identity.database_oid);
         let _ = self.replace_read_owner(Some(identity.read_owner()));
     }
 
@@ -4039,29 +4223,16 @@ impl Engine {
         &mut self,
         owner: Option<crate::store::ReadOwner>,
     ) -> Option<crate::store::ReadOwner> {
-        if let Some(checkpointer) = &mut self.ckpt {
-            checkpointer.set_read_owner(owner);
+        if let Some(reads) = &self.block_reads {
+            reads.set_read_owner(owner);
         }
         core::mem::replace(&mut self.read_owner, owner)
     }
 
     /// The running statement kept progress across waits (a delivered row).
     pub(crate) fn statement_progressed(&mut self) {
-        if let (Some(checkpointer), Some(owner)) = (&mut self.ckpt, self.read_owner) {
-            checkpointer.statement_progressed(owner);
-        }
-    }
-
-    /// The owner's session ended: its statement's download history is freed.
-    pub(crate) fn forget_statement_reads(&mut self, owner: crate::store::ReadOwner) {
-        if let Some(checkpointer) = &mut self.ckpt {
-            checkpointer.forget_statement_reads(owner);
-        }
-    }
-
-    pub(crate) fn cancel_read_owner(&mut self, owner: crate::store::ReadOwner) {
-        if let Some(checkpointer) = &mut self.ckpt {
-            checkpointer.cancel_read_owner(owner);
+        if let (Some(reads), Some(owner)) = (&self.shared.block_reads, self.read_owner) {
+            reads.statement_progressed(owner);
         }
     }
 
@@ -4069,28 +4240,22 @@ impl Engine {
     /// and holds no completed one, so running its statement again now would
     /// only wait again.
     pub(crate) fn read_owner_awaits_read(&self) -> bool {
-        match (&self.ckpt, self.read_owner) {
-            (Some(checkpointer), Some(owner)) => checkpointer.owner_awaits_read(owner),
+        match (&self.block_reads, self.read_owner) {
+            (Some(reads), Some(owner)) => reads.owner_awaits_read(owner),
             _ => false,
         }
     }
 
-    pub(crate) fn read_capacity_generation(&self) -> u64 {
-        self.ckpt
-            .as_ref()
-            .map_or(0, Checkpointer::read_capacity_generation)
-    }
-
-    pub(crate) fn operational_snapshot(&self) -> OperationalSnapshot {
+    pub(crate) fn operational_snapshot(&mut self) -> OperationalSnapshot {
         OperationalSnapshot {
-            lsn: self.storage.lsn(),
-            wal_used_bytes: self.wal.used_bytes(),
-            wal_capacity_bytes: self.wal.capacity_bytes(),
-            row_heap_used_bytes: self.storage.heap.used(),
-            row_heap_capacity_bytes: self.storage.heap.capacity(),
-            foreign_sessions_used: self.storage.foreign_sessions_used(),
-            block_io: self.storage.block_io_stats(),
-            checkpoint_pending: self.checkpoint_work_pending(),
+            lsn: self.shared.storage.lsn(),
+            wal_used_bytes: self.shared.wal.used_bytes(),
+            wal_capacity_bytes: self.shared.wal.capacity_bytes(),
+            row_heap_used_bytes: self.shared.storage.heap.used(),
+            row_heap_capacity_bytes: self.shared.storage.heap.capacity(),
+            foreign_sessions_used: self.shared.storage.foreign_sessions_used(),
+            block_io: self.shared.storage.block_io_stats(),
+            checkpoint_pending: self.maintenance().checkpoint_work_pending(),
         }
     }
 
@@ -4101,16 +4266,16 @@ impl Engine {
         &mut self,
         apply: impl FnOnce(&Storage) -> Result<T, SqlError>,
     ) -> Result<T, SqlError> {
-        self.check_writer_fence()?;
-        self.wal.commit();
-        if self.wal_upload && self.commit_progress == CommitProgressMode::Reactor {
-            let result = self.commit_wal().and_then(|()| apply(&self.storage));
+        self.maintenance().check_writer_fence()?;
+        self.shared.wal.commit();
+        if self.wal_upload() && self.commit_progress() == CommitProgressMode::Reactor {
+            let result = self.commit_wal().and_then(|()| apply(&self.shared.storage));
             if let Err(error) = &result {
                 crate::logging::error_args(
                     "atomic_commit_requires_recovery",
                     format_args!("{}: {}", error.sqlstate, error.message.as_str()),
                 );
-                self.fatal_commit_failure = Some(SqlError {
+                let _ = self.fatal_commit_failure.set(SqlError {
                     sqlstate: error.sqlstate,
                     message: error.message.clone(),
                 });
@@ -4121,7 +4286,7 @@ impl Engine {
             }
             result
         } else {
-            apply(&self.storage)
+            apply(&self.shared.storage)
         }
     }
 
@@ -4134,11 +4299,11 @@ impl Engine {
         crate::storage::SubscriptionConnectStep,
         crate::storage::SubscriptionConnectRequest,
     )> {
-        self.storage.start_subscription_connect(slot)
+        self.shared.storage.start_subscription_connect(slot)
     }
 
     pub(crate) fn subscription_connect_pending(&self, slot: usize) -> bool {
-        self.storage.subscription_connect_pending(slot)
+        self.shared.storage.subscription_connect_pending(slot)
     }
 
     pub(crate) fn record_subscription_connect_table(
@@ -4146,11 +4311,14 @@ impl Engine {
         slot: usize,
         table: crate::storage::PublisherTable,
     ) {
-        self.storage.record_subscription_connect_table(slot, table);
+        self.shared
+            .storage
+            .record_subscription_connect_table(slot, table);
     }
 
     pub(crate) fn record_subscription_connect_missing(&self, slot: usize, missing: u64) {
-        self.storage
+        self.shared
+            .storage
             .record_subscription_connect_missing(slot, missing);
     }
 
@@ -4159,7 +4327,9 @@ impl Engine {
         slot: usize,
         failure: Option<crate::storage::SlotDropFailure>,
     ) {
-        self.storage.finish_subscription_connect(slot, failure);
+        self.shared
+            .storage
+            .finish_subscription_connect(slot, failure);
     }
 
     /// The publisher slot drop a DROP SUBSCRIPTION statement is waiting
@@ -4169,8 +4339,8 @@ impl Engine {
         slot: usize,
     ) -> Option<SubscriptionSlotDropRuntime> {
         let (name, connection, remote_slot) =
-            self.storage.requested_subscription_slot_drop(slot)?;
-        self.storage.start_subscription_slot_drop(slot);
+            self.shared.storage.requested_subscription_slot_drop(slot)?;
+        self.shared.storage.start_subscription_slot_drop(slot);
         Some(SubscriptionSlotDropRuntime {
             endpoint: connection.require_endpoint_for(name),
             slot: remote_slot,
@@ -4178,7 +4348,7 @@ impl Engine {
     }
 
     pub(crate) fn subscription_slot_drop_pending(&self, slot: usize) -> bool {
-        self.storage.subscription_slot_drop_pending(slot)
+        self.shared.storage.subscription_slot_drop_pending(slot)
     }
 
     pub(crate) fn finish_subscription_slot_drop(
@@ -4186,7 +4356,9 @@ impl Engine {
         slot: usize,
         failure: Option<crate::storage::SlotDropFailure>,
     ) {
-        self.storage.finish_subscription_slot_drop(slot, failure);
+        self.shared
+            .storage
+            .finish_subscription_slot_drop(slot, failure);
     }
 
     pub(crate) fn fail_subscription(
@@ -4197,13 +4369,13 @@ impl Engine {
         // A failure raced by DROP or ALTER SUBSCRIPTION names a replaced
         // definition; reject it before journaling, since a committed record
         // that cannot apply would leave the commit outcome unresolved.
-        self.storage.check_subscription_failure(stream)?;
+        self.shared.storage.check_subscription_failure(stream)?;
         let transaction_id = self.allocate_transaction_id()?;
         let lsn =
-            self.storage.lsn().checked_add(1).ok_or_else(|| {
+            self.shared.storage.lsn().checked_add(1).ok_or_else(|| {
                 sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "WAL LSN space exhausted")
             })?;
-        if let Err(error) = self.wal.stage(
+        if let Err(error) = self.shared.wal.stage(
             transaction_id,
             lsn,
             &WalOp::FailSubscription {
@@ -4214,13 +4386,17 @@ impl Engine {
                 message: failure.message.as_str(),
             },
         ) {
-            self.wal.discard_stage(transaction_id);
+            self.shared.wal.discard_stage(transaction_id);
             return Err(error);
         }
-        let commit_lsn = match self.wal.commit_stage(transaction_id, self.storage.lsn()) {
+        let commit_lsn = match self
+            .shared
+            .wal
+            .commit_stage(transaction_id, self.shared.storage.lsn())
+        {
             Ok(lsn) => lsn,
             Err(error) => {
-                self.wal.discard_stage(transaction_id);
+                self.shared.wal.discard_stage(transaction_id);
                 return Err(error);
             }
         };
@@ -4237,8 +4413,12 @@ impl Engine {
     }
 
     pub(crate) fn subscription_runtime(&self, slot: usize) -> Option<SubscriptionRuntime> {
-        self.storage
-            .subscriptions_with_slots_visible_to(Some(self.storage.current_database_oid()), 0)
+        self.shared
+            .storage
+            .subscriptions_with_slots_visible_to(
+                Some(self.shared.storage.current_database_oid()),
+                0,
+            )
             .find(|(index, _subscription)| *index == slot)
             .filter(|(_, subscription)| {
                 // DROP SUBSCRIPTION stops the worker until its transaction
@@ -4276,8 +4456,10 @@ impl Engine {
                             }
                             _ => publisher_slot,
                         };
-                        self.storage.subscription_stream(slot, 0).map(|stream| {
-                            SubscriptionRuntime {
+                        self.shared
+                            .storage
+                            .subscription_stream(slot, 0)
+                            .map(|stream| SubscriptionRuntime {
                                 stream,
                                 endpoint,
                                 publications: subscription.publications,
@@ -4298,8 +4480,7 @@ impl Engine {
                                 bootstrap: subscription.bootstrap,
                                 enabled: subscription.enabled_to(0),
                                 behavior: subscription.behavior,
-                            }
-                        })
+                            })
                     })
             })
     }
@@ -4310,14 +4491,16 @@ impl Engine {
         &self,
         name: &str,
     ) -> Option<crate::pg::replication_client::ConnectionInfo> {
-        self.storage
+        self.shared
+            .storage
             .subscription(name, 0)
             .and_then(|(_, subscription)| subscription.connection.endpoint_for(subscription.name))
             .map(crate::pg::replication_client::SubscriptionEndpoint::connection)
     }
 
     pub fn subscription_confirmed_lsn(&self, name: &str) -> Option<u64> {
-        self.storage
+        self.shared
+            .storage
             .subscription(name, 0)
             .map(|(_, subscription)| subscription.confirmed_lsn)
     }
@@ -4328,7 +4511,8 @@ impl Engine {
         schema: &str,
         table: &str,
     ) -> bool {
-        self.storage
+        self.shared
+            .storage
             .subscription_relation_is_ready(stream, schema, table)
     }
 
@@ -4337,9 +4521,10 @@ impl Engine {
         &self,
         name: &str,
     ) -> Option<crate::storage::SubscriptionStream> {
-        self.storage
+        self.shared
+            .storage
             .subscription(name, 0)
-            .and_then(|(slot, _)| self.storage.subscription_stream(slot, 0))
+            .and_then(|(slot, _)| self.shared.storage.subscription_stream(slot, 0))
     }
 
     fn publish_session_context(
@@ -4350,12 +4535,13 @@ impl Engine {
     ) -> Result<crate::storage::PathContext, SqlError> {
         let raw_path = guc.search_path();
         let path = self
+            .shared
             .storage
             .compute_path(raw_path.as_str(), current_role, txn.txid);
-        let prior_path = self.storage.swap_path(path);
+        let prior_path = self.shared.storage.swap_path(path);
         // Publish the path's schema names for current_schema/current_schemas.
         eval::funcs::system::set_session_schemas(eval::funcs::system::path_session_schemas(
-            &self.storage,
+            &self.shared.storage,
             &path,
             txn.txid,
         ));
@@ -4391,7 +4577,7 @@ impl Engine {
                 &reset_values[..setting_count],
                 &sources[..setting_count],
             ) {
-                self.storage.swap_path(prior_path);
+                self.shared.storage.swap_path(prior_path);
                 return Err(e);
             }
         }
@@ -4404,8 +4590,12 @@ impl Engine {
         txid: u32,
     ) -> Result<crate::storage::SessionIdentity, SqlError> {
         let subscription = self
+            .shared
             .storage
-            .subscriptions_with_slots_visible_to(Some(self.storage.current_database_oid()), txid)
+            .subscriptions_with_slots_visible_to(
+                Some(self.shared.storage.current_database_oid()),
+                txid,
+            )
             .find(|(slot, subscription)| {
                 *slot == stream.slot()
                     && subscription.created_at == stream.created_at()
@@ -4418,7 +4608,8 @@ impl Engine {
                     "subscription session targets a replaced stream"
                 )
             })?;
-        self.storage
+        self.shared
+            .storage
             .capture_role_slot(subscription.ownership.owner_to(txid) as usize, txid)
             .map(crate::storage::SessionIdentity::bound)
     }
@@ -4432,19 +4623,22 @@ impl Engine {
         self.select_database(stream.database_oid())?;
         self.work.bind_connection(0);
         eval::funcs::system::set_current_database(
-            self.storage.current_database_name(txn.txid).as_str(),
+            self.shared.storage.current_database_name(txn.txid).as_str(),
         );
         eval::funcs::system::set_session_user(
-            guc.session_identity().refresh(&self.storage, txn.txid),
+            guc.session_identity()
+                .refresh(&self.shared.storage, txn.txid),
         );
-        let role = guc.current_identity().refresh(&self.storage, txn.txid);
+        let role = guc
+            .current_identity()
+            .refresh(&self.shared.storage, txn.txid);
         eval::funcs::system::set_current_user(role);
         guc.publish_datetime_input();
         self.publish_session_context(guc, txn, role.as_str())
     }
 
     pub(crate) fn restore_subscription_path(&self, path: crate::storage::PathContext) {
-        self.storage.swap_path(path);
+        self.shared.storage.swap_path(path);
     }
 
     /// Opens the local transaction that will receive one publisher commit.
@@ -4456,7 +4650,7 @@ impl Engine {
         txn: &mut TxnState,
         guc: &GucState,
     ) -> Result<(), SqlError> {
-        self.check_writer_fence()?;
+        self.maintenance().check_writer_fence()?;
         // Apply workers have transaction identities but no frontend/backend
         // process identity. Publish their durable database before opening the
         // local transaction instead of inheriting a reactor thread's context.
@@ -4468,7 +4662,9 @@ impl Engine {
         // pgoutput messages form one remote transaction, not independent SQL
         // statements.  Each later row operation must therefore see every
         // earlier local change from that same remote commit.
-        self.storage.set_read_snapshot(crate::storage::SNAPSHOT_ALL);
+        self.shared
+            .storage
+            .set_read_snapshot(crate::storage::SNAPSHOT_ALL);
         Ok(())
     }
 
@@ -4483,10 +4679,11 @@ impl Engine {
                 "subscription relation refresh requires an apply transaction"
             ));
         }
-        self.storage
+        self.shared
+            .storage
             .begin_subscription_relation_refresh(stream, txn.txid)?;
-        let lsn = self.storage.bump_lsn();
-        if let Err(error) = self.wal.stage_reserved(
+        let lsn = self.shared.storage.bump_lsn();
+        if let Err(error) = self.shared.wal.stage_reserved(
             txn.txid,
             lsn,
             &WalOp::ResetSubscriptionRelations {
@@ -4495,12 +4692,16 @@ impl Engine {
                 definition_generation: stream.definition_generation(),
             },
         ) {
-            self.storage
+            self.shared
+                .storage
                 .rollback_subscription_relation_refresh(txn.txid);
             return Err(error);
         }
-        if let Err(error) = txn.record_ddl(&self.storage, DdlUndo::SubscriptionRelationsChanged) {
-            self.storage
+        if let Err(error) =
+            txn.record_ddl(&self.shared.storage, DdlUndo::SubscriptionRelationsChanged)
+        {
+            self.shared
+                .storage
                 .rollback_subscription_relation_refresh(txn.txid);
             return Err(error);
         }
@@ -4520,15 +4721,15 @@ impl Engine {
                 "subscription relation registration requires an apply transaction"
             ));
         }
-        self.storage.stage_subscription_relation(
+        self.shared.storage.stage_subscription_relation(
             stream,
             schema,
             table,
             crate::storage::SubscriptionRelationState::DataCopy,
             txn.txid,
         )?;
-        let lsn = self.storage.bump_lsn();
-        self.wal.stage_reserved(
+        let lsn = self.shared.storage.bump_lsn();
+        self.shared.wal.stage_reserved(
             txn.txid,
             lsn,
             &WalOp::AddSubscriptionRelation {
@@ -4557,9 +4758,10 @@ impl Engine {
                 "subscription progress requires an active apply transaction"
             ));
         }
-        let Some(advance) = self
-            .storage
-            .subscription_advance(stream, confirmed_lsn, txn.txid)?
+        let Some(advance) =
+            self.shared
+                .storage
+                .subscription_advance(stream, confirmed_lsn, txn.txid)?
         else {
             return Ok(false);
         };
@@ -4575,6 +4777,7 @@ impl Engine {
         confirmed_lsn: u64,
     ) -> Result<(), SqlError> {
         let current = self
+            .shared
             .storage
             .subscription_stream(stream.slot(), txn.txid)
             .filter(|current| {
@@ -4588,6 +4791,7 @@ impl Engine {
                 )
             })?;
         let mut definition = self
+            .shared
             .storage
             .subscription_definition_to(current.slot(), txn.txid);
         if definition.behavior.skip_lsn != Some(final_lsn) {
@@ -4597,11 +4801,13 @@ impl Engine {
             ));
         }
         definition.behavior.skip_lsn = None;
-        let change =
-            self.storage
-                .set_subscription_definition(current.slot(), definition, txn.txid)?;
-        let lsn = self.storage.bump_lsn();
-        if let Err(error) = self.wal.stage_reserved(
+        let change = self.shared.storage.set_subscription_definition(
+            current.slot(),
+            definition,
+            txn.txid,
+        )?;
+        let lsn = self.shared.storage.bump_lsn();
+        if let Err(error) = self.shared.wal.stage_reserved(
             txn.txid,
             lsn,
             &WalOp::AlterSubscription {
@@ -4613,18 +4819,20 @@ impl Engine {
                 behavior: definition.behavior,
             },
         ) {
-            self.storage
+            self.shared
+                .storage
                 .restore_subscription_definition(current.slot(), change.prior);
             return Err(error);
         }
         if let Err(error) = txn.record_ddl(
-            &self.storage,
+            &self.shared.storage,
             DdlUndo::SubscriptionDefinitionChanged {
                 slot: current.slot() as u32,
                 prior: change.prior,
             },
         ) {
-            self.storage
+            self.shared
+                .storage
                 .restore_subscription_definition(current.slot(), change.prior);
             return Err(error);
         }
@@ -4645,7 +4853,7 @@ impl Engine {
         txn: &TxnState,
         relation: crate::pg::pginput::Relation<'_>,
     ) -> Result<(), SqlError> {
-        relations.register(&self.storage, txn.txid, relation)
+        relations.register(&self.shared.storage, txn.txid, relation)
     }
 
     pub(crate) fn resolve_subscription_relation(
@@ -4654,7 +4862,7 @@ impl Engine {
         txn: &TxnState,
         relation_id: u32,
     ) -> Result<crate::pg::subscription_apply::RelationBinding, SqlError> {
-        relations.binding(&self.storage, txn.txid, relation_id)
+        relations.binding(&self.shared.storage, txn.txid, relation_id)
     }
 
     pub(crate) fn apply_subscription_insert(
@@ -4672,15 +4880,16 @@ impl Engine {
         let trigger_context =
             &mut exec::ReplicationTriggerContext::new(session, self.work.row_cursor_buffers());
         let result = exec::apply_replication_insert(
-            &self.storage,
+            &self.shared.storage,
             txn,
             binding,
             tuple,
             arena,
             trigger_context,
         );
-        result
-            .and_then(|()| exec::finish_replication_row(&self.storage, txn, arena, trigger_context))
+        result.and_then(|()| {
+            exec::finish_replication_row(&self.shared.storage, txn, arena, trigger_context)
+        })
     }
 
     pub(crate) fn apply_subscription_delete(
@@ -4698,15 +4907,16 @@ impl Engine {
         let trigger_context =
             &mut exec::ReplicationTriggerContext::new(session, self.work.row_cursor_buffers());
         let result = exec::apply_replication_delete(
-            &self.storage,
+            &self.shared.storage,
             txn,
             binding,
             old,
             arena,
             trigger_context,
         );
-        result
-            .and_then(|()| exec::finish_replication_row(&self.storage, txn, arena, trigger_context))
+        result.and_then(|()| {
+            exec::finish_replication_row(&self.shared.storage, txn, arena, trigger_context)
+        })
     }
 
     pub(crate) fn apply_subscription_update(
@@ -4724,15 +4934,16 @@ impl Engine {
         let trigger_context =
             &mut exec::ReplicationTriggerContext::new(session, self.work.row_cursor_buffers());
         let result = exec::apply_replication_update(
-            &self.storage,
+            &self.shared.storage,
             txn,
             binding,
             update,
             arena,
             trigger_context,
         );
-        result
-            .and_then(|()| exec::finish_replication_row(&self.storage, txn, arena, trigger_context))
+        result.and_then(|()| {
+            exec::finish_replication_row(&self.shared.storage, txn, arena, trigger_context)
+        })
     }
 
     pub(crate) fn begin_subscription_subtransaction(
@@ -4745,8 +4956,15 @@ impl Engine {
         if txn.savepoint_index(name.as_str()).is_some() {
             return Ok(());
         }
-        let wal_mark = self.wal.stage_mark(txn.txid);
-        txn::establish_savepoint(&self.storage, txn, guc, name.as_str(), wal_mark, None)?;
+        let wal_mark = self.shared.wal.stage_mark(txn.txid);
+        txn::establish_savepoint(
+            &self.shared.storage,
+            txn,
+            guc,
+            name.as_str(),
+            wal_mark,
+            None,
+        )?;
         Ok(())
     }
 
@@ -4760,9 +4978,9 @@ impl Engine {
         let Some(index) = txn.savepoint_index(name.as_str()) else {
             return Ok(false);
         };
-        foreign::rollback_to_savepoint(&self.storage, txn.txid, name.as_str())?;
+        foreign::rollback_to_savepoint(&self.shared.storage, txn.txid, name.as_str())?;
         self.rollback_to_savepoint(txn, index, guc, None)?;
-        txn::release_savepoint(&self.storage, txn, guc, index)?;
+        txn::release_savepoint(&self.shared.storage, txn, guc, index)?;
         Ok(true)
     }
 
@@ -4799,6 +5017,7 @@ impl Engine {
             ));
         }
         let capacity = self
+            .shared
             .storage
             .table_count()
             .min(txn.truncate_table_capacity());
@@ -4809,17 +5028,22 @@ impl Engine {
         let mut count = tables.len();
         // PostgreSQL expands local partitions, but not ordinary inheritance.
         // Validate the entire bounded set before deleting its first row.
-        for child in 0..self.storage.table_count() {
+        for child in 0..self.shared.storage.table_count() {
             if targets[..count].contains(&child)
                 || !self
+                    .shared
                     .storage
                     .relation_visible_to_current_session(child, txn.txid)
                 || !tables.iter().any(|&root| {
-                    self.storage
+                    self.shared
+                        .storage
                         .table_def(root, txn.txid)
                         .partition
                         .is_partitioned()
-                        && self.storage.partition_descends_from(child, root, txn.txid)
+                        && self
+                            .shared
+                            .storage
+                            .partition_descends_from(child, root, txn.txid)
                 })
             {
                 continue;
@@ -4837,7 +5061,7 @@ impl Engine {
             self.subscription_apply_role(stream, table, txn.txid)?;
         }
         exec::apply_replication_truncate(
-            &self.storage,
+            &self.shared.storage,
             txn,
             &targets[..count],
             cascade,
@@ -4853,8 +5077,12 @@ impl Engine {
         txid: u32,
     ) -> Result<crate::storage::SessionIdentity, SqlError> {
         let subscription = self
+            .shared
             .storage
-            .subscriptions_with_slots_visible_to(Some(self.storage.current_database_oid()), txid)
+            .subscriptions_with_slots_visible_to(
+                Some(self.shared.storage.current_database_oid()),
+                txid,
+            )
             .find(|(slot, subscription)| {
                 *slot == stream.slot()
                     && subscription.created_at == stream.created_at()
@@ -4870,10 +5098,13 @@ impl Engine {
         let owner = if subscription.behavior.run_as_owner {
             subscription.ownership.owner_to(txid) as usize
         } else {
-            self.storage
-                .object_owner(self.storage.table_access_object(table_slot, txid), txid)
+            self.shared.storage.object_owner(
+                self.shared.storage.table_access_object(table_slot, txid),
+                txid,
+            )
         };
-        self.storage
+        self.shared
+            .storage
             .capture_role_slot(owner, txid)
             .map(crate::storage::SessionIdentity::bound)
     }
@@ -4885,10 +5116,10 @@ impl Engine {
         txid: u32,
         sequence_session: Option<&crate::sql::guc::SeqSession>,
     ) -> Result<Datum<'a>, SqlError> {
-        let sequences =
-            sequence_session.map(|session| sequence::SeqEval::new(&self.storage, session, txid));
+        let sequences = sequence_session
+            .map(|session| sequence::SeqEval::new(&self.shared.storage, session, txid));
         exec::coerce_binary_input_null(
-            &self.storage,
+            &self.shared.storage,
             oid,
             arena,
             txid,
@@ -4906,10 +5137,10 @@ impl Engine {
         txid: u32,
         sequence_session: Option<&crate::sql::guc::SeqSession>,
     ) -> Result<Datum<'a>, SqlError> {
-        let sequences =
-            sequence_session.map(|session| sequence::SeqEval::new(&self.storage, session, txid));
+        let sequences = sequence_session
+            .map(|session| sequence::SeqEval::new(&self.shared.storage, session, txid));
         exec::decode_binary_input(
-            &self.storage,
+            &self.shared.storage,
             oid,
             bytes,
             arena,
@@ -4928,10 +5159,10 @@ impl Engine {
         txid: u32,
         sequence_session: Option<&crate::sql::guc::SeqSession>,
     ) -> Result<Datum<'a>, SqlError> {
-        let sequences =
-            sequence_session.map(|session| sequence::SeqEval::new(&self.storage, session, txid));
+        let sequences = sequence_session
+            .map(|session| sequence::SeqEval::new(&self.shared.storage, session, txid));
         exec::decode_text_input(
-            &self.storage,
+            &self.shared.storage,
             oid,
             bytes,
             crate::sql::eval::DomainCoercion::Input,
@@ -4944,7 +5175,7 @@ impl Engine {
     }
 
     pub(crate) fn role_login(&self, name: &str) -> Option<RoleLogin> {
-        let (reference, attributes) = self.storage.role_login_snapshot(name)?;
+        let (reference, attributes) = self.shared.storage.role_login_snapshot(name)?;
         let slot = reference.slot();
         let valid = attributes.valid_until.as_ref().is_none_or(|valid_until| {
             valid_until.as_str().eq_ignore_ascii_case("infinity")
@@ -4967,7 +5198,7 @@ impl Engine {
     /// before its session starts: a superuser, or a role granted SET on it.
     pub(crate) fn login_may_set_parameter(&self, role: &RoleLogin, name: &str) -> bool {
         role.superuser
-            || self.storage.role_has_parameter_privilege(
+            || self.shared.storage.role_has_parameter_privilege(
                 usize::from(role.slot),
                 name,
                 crate::sql::ast::ParameterPrivileges::SET,
@@ -4976,7 +5207,7 @@ impl Engine {
     }
 
     pub(crate) fn database_login(&self, name: &str) -> Option<DatabaseLogin> {
-        let (slot, database) = self.storage.database_named(name, 0)?;
+        let (slot, database) = self.shared.storage.database_named(name, 0)?;
         let definition = database.definition_for(0);
         Some(DatabaseLogin {
             slot: slot as u16,
@@ -4990,15 +5221,15 @@ impl Engine {
         &mut self,
         database: crate::storage::DatabaseOid,
     ) -> Result<(), SqlError> {
-        self.storage.select_database(database)?;
+        self.shared.storage.select_database(database)?;
         self.work.bind_database_oid(database);
-        self.wal.select_database(database);
+        self.shared.wal.select_database(database);
         Ok(())
     }
 
     pub(crate) fn apply_role_settings(&self, role: u16, guc: &GucState) -> Result<(), SqlError> {
         use crate::storage::RoleSettingScope;
-        let database = self.storage.current_database_oid();
+        let database = self.shared.storage.current_database_oid();
         for scope in [
             RoleSettingScope::AllRolesInDatabase(database),
             RoleSettingScope::RoleAllDatabases(role),
@@ -5011,7 +5242,7 @@ impl Engine {
                     guc::ConnectionDefaultSource::DatabaseRole
                 }
             };
-            for (_, setting) in self.storage.role_settings() {
+            for (_, setting) in self.shared.storage.role_settings() {
                 if setting.live && setting.scope == scope {
                     guc.set_connection_default(
                         setting.name.as_str(),
@@ -5031,7 +5262,7 @@ impl Engine {
     fn reload_system_settings(&self) {
         let mut image = [None; crate::storage::MAX_SYSTEM_SETTINGS];
         let mut count = 0usize;
-        for (_, setting) in self.storage.system_settings() {
+        for (_, setting) in self.shared.storage.system_settings() {
             if setting.live {
                 image[count] = Some(ActiveSystemSetting {
                     name: setting.name,
@@ -5050,23 +5281,32 @@ impl Engine {
     /// Whether `pg_reload_conf()` asked the server to reload its
     /// configuration since the last call.
     pub(crate) fn take_configuration_reload(&mut self) -> bool {
-        core::mem::take(&mut self.configuration_reload_requested)
+        self.configuration_reload_requested
+            .swap(false, Ordering::AcqRel)
     }
 
     pub(crate) fn role_can_connect(&self, login: RoleLogin) -> bool {
-        self.storage.session_role_slot(login.identity.source(), 0) == Some(usize::from(login.slot))
+        self.shared
+            .storage
+            .session_role_slot(login.identity.source(), 0)
+            == Some(usize::from(login.slot))
             && self
+                .shared
                 .storage
                 .has_current_database_connect_privilege(usize::from(login.slot), 0)
     }
 
-    pub(crate) fn reserve_role_connection(&mut self, login: RoleLogin) -> bool {
-        if self.storage.session_role_slot(login.identity.source(), 0)
+    pub(crate) fn reserve_role_connection(&self, login: RoleLogin) -> bool {
+        if self
+            .shared
+            .storage
+            .session_role_slot(login.identity.source(), 0)
             != Some(usize::from(login.slot))
         {
             return false;
         }
-        let connections = &mut self.role_connections[usize::from(login.slot)];
+        let mut counts = self.connection_counts();
+        let connections = &mut counts.roles[usize::from(login.slot)];
         if connections.source != login.identity.source() {
             *connections = RoleConnections {
                 source: login.identity.source(),
@@ -5088,14 +5328,15 @@ impl Engine {
     }
 
     pub(crate) fn reserve_database_connection(
-        &mut self,
+        &self,
         database: DatabaseLogin,
         superuser: bool,
     ) -> bool {
         if !database.allow_connections && !superuser {
             return false;
         }
-        let count = &mut self.database_connections[database.slot as usize];
+        let mut counts = self.connection_counts();
+        let count = &mut counts.databases[database.slot as usize];
         if !superuser
             && database.connection_limit >= 0
             && usize::from(*count) >= database.connection_limit as usize
@@ -5109,8 +5350,9 @@ impl Engine {
         true
     }
 
-    pub(crate) fn release_role_connection(&mut self, login: RoleLogin) {
-        let connections = &mut self.role_connections[usize::from(login.slot)];
+    pub(crate) fn release_role_connection(&self, login: RoleLogin) {
+        let mut counts = self.connection_counts();
+        let connections = &mut counts.roles[usize::from(login.slot)];
         if connections.source != login.identity.source() {
             // The original role was dropped. Its connections do not belong
             // to the replacement role now occupying this slot.
@@ -5122,8 +5364,9 @@ impl Engine {
             .expect("an authenticated role connection is released once");
     }
 
-    pub(crate) fn release_database_connection(&mut self, slot: u16) {
-        let count = &mut self.database_connections[slot as usize];
+    pub(crate) fn release_database_connection(&self, slot: u16) {
+        let mut counts = self.connection_counts();
+        let count = &mut counts.databases[slot as usize];
         *count = count
             .checked_sub(1)
             .expect("an authenticated database connection is released once");
@@ -5134,18 +5377,26 @@ impl Engine {
     }
 
     pub(crate) fn database_connection_capacity(&self) -> usize {
-        self.database_connections.len()
+        self.connection_counts().databases.len()
+    }
+
+    fn connection_counts(&self) -> crate::mem::mutex::MutexGuard<'_, ConnectionCounts> {
+        self.connections
+            .lock()
+            .expect("connection count lock poisoned")
     }
 
     pub(crate) fn database_connection_must_terminate(&self, slot: usize) -> bool {
-        self.database_connections[slot] != 0
-            && self.storage.database(slot).ddl_state == crate::storage::CatalogDdlState::Absent
+        self.connection_counts().databases[slot] != 0
+            && self.shared.storage.database(slot).ddl_state
+                == crate::storage::CatalogDdlState::Absent
     }
 
     fn database_connection_count(&self, name: &str, txid: u32) -> u16 {
-        self.storage
+        self.shared
+            .storage
             .database_slot(name, txid)
-            .map_or(0, |slot| self.database_connections[slot])
+            .map_or(0, |slot| self.connection_counts().databases[slot])
     }
 
     /// Whether one extended-protocol statement is COPY. Execute's `max_rows`
@@ -5168,21 +5419,12 @@ impl Engine {
             storage,
             crate::storage::StatisticsReceiptPool::budget_bytes(config),
             exec::record_shape_pool_bytes(config.max_composites),
-            config
-                .query_workspace_slots
-                .saturating_mul(size_of::<exec::DmlScratch>()),
+            QueryWorkspacePool::budget_bytes(config),
             crate::storage::HeapRelocationWorkspace::budget_bytes(
                 crate::storage::row_heap_image_capacity(config),
             ),
             size_of::<Option<LocalCleanup>>(),
             size_of::<commit::PublicationState>(),
-            config.query_workspace_slots.saturating_mul(
-                config
-                    .work_arena_bytes
-                    .saturating_add(config.catalog_image_bytes)
-                    .saturating_add(crate::storage::RowCursorBuffers::allocation_bytes(config))
-                    .saturating_add(size_of::<QueryWorkspace>()),
-            ),
             config.wal_buffer_bytes,
             config.wal_upload_buffer_bytes,
             config
@@ -5373,7 +5615,12 @@ impl Engine {
             .map_err(EngineSetupError::Checkpoint)?;
         }
         validate_checkpoint_prepared_batches(&expected_prepared, &recovered)?;
-        let mut work = QueryWorkspaces::new(config, budget)?;
+        let workspace_pool = QueryWorkspacePool::new(config, budget, &storage.row_work)?;
+        let startup_workspace = QueryWorkspaceId::from_index(0);
+        let (held, startup_dml) = workspace_pool.take(startup_workspace);
+        let mut work = QueryWorkspaces {
+            held: Some((startup_workspace, held)),
+        };
         replay_transaction_batches(
             &mut storage,
             &mut prepared_transactions,
@@ -5521,32 +5768,14 @@ impl Engine {
             "transaction publication owner",
         )?;
         storage.restore_visible_lsn(recovered_durable_lsn);
-        let dml_scratch = DmlWorkspaces::new(config, budget, &storage.row_work)?;
-        Ok(Self {
-            storage,
-            wal,
+        let publisher = Publisher {
             ckpt,
             temporary_spiller,
-            trigger_event_spill,
             local_cleanup: None,
             checkpoint_failure: None,
-            cache_capacity_generation: 0,
-            cache_waiters: core::cell::Cell::new(false),
             cache_capacity_failure: None,
-            pending_copy: None,
-            pending_copy_refusal: None,
-            pending_result_stream: None,
-            wal_upload: config.wal_upload && config.object_store_on,
-            result_stream_bytes: config.result_stream_bytes,
-            max_spill_generations_per_table: config.max_spill_generations_per_table,
-            result_streams_opened: 0,
-            result_streams_spooled: [0; 3],
-            commit_progress: CommitProgressMode::Inline,
             inflight_publication: None,
-            publication_failed: false,
-            durable_lsn: recovered_durable_lsn,
             unpromoted_commits: 0,
-            fatal_commit_failure: None,
             transaction_publication: commit::PublicationState::Idle,
             #[cfg(test)]
             publication_observer: None,
@@ -5555,21 +5784,12 @@ impl Engine {
             } else {
                 None
             },
-            read_owner: None,
             wal_seg_buf: Vec::with_capacity(upload_buf),
             scratch: FixedVec::new(budget, "scan_scratch", config.row_overlay_slots)?,
-            dml_scratch,
-            statistics_receipts: crate::storage::StatisticsReceiptPool::new(config, budget)?,
             compact_scratch: crate::storage::HeapRelocationWorkspace::new(
                 budget,
                 crate::storage::row_heap_image_capacity(config),
             )?,
-            work,
-            max_connections: config.max_connections,
-            max_sql_workers: config.max_sql_workers,
-            sql_workers: config.sql_workers,
-            max_prepared_transactions: config.max_prepared_transactions,
-            max_locks_per_transaction: config.max_locks_per_transaction,
             commit_altered_tables: FixedVec::new(
                 budget,
                 "commit_altered_tables",
@@ -5593,23 +5813,247 @@ impl Engine {
                 "logical_decoding_truncate_relations",
                 config.max_tables + 1,
             )?,
-            prepared_transactions,
-            notify: notify::NotifyState::new(
+        };
+        let block_reads = publisher.ckpt.as_ref().map(Checkpointer::block_reads);
+        let shared = EngineShared {
+            block_reads,
+            storage,
+            wal,
+            trigger_event_spill,
+            cache_capacity_generation: AtomicU64::new(0),
+            cache_waiters: AtomicBool::new(false),
+            wal_upload: AtomicBool::new(config.wal_upload && config.object_store_on),
+            result_stream_bytes: config.result_stream_bytes,
+            max_spill_generations_per_table: config.max_spill_generations_per_table,
+            result_streams_opened: AtomicU64::new(0),
+            result_streams_spooled: [const { AtomicU64::new(0) }; 3],
+            commit_progress: core::sync::atomic::AtomicU8::new(CommitProgressMode::Inline as u8),
+            publication_failed: AtomicBool::new(false),
+            durable_lsn: AtomicU64::new(recovered_durable_lsn),
+            wal_upload_buffer_bytes: upload_buf,
+
+            fatal_commit_failure: std::sync::OnceLock::new(),
+            publisher: Mutex::new(publisher),
+            workspace_pool,
+            statistics_receipts: crate::storage::StatisticsReceiptPool::new(config, budget)?,
+            max_connections: config.max_connections,
+            max_sql_workers: config.max_sql_workers,
+            sql_workers: AtomicUsize::new(config.sql_workers),
+            max_prepared_transactions: config.max_prepared_transactions,
+            max_locks_per_transaction: config.max_locks_per_transaction,
+            prepared_transactions: Mutex::new(prepared_transactions),
+            notify: Mutex::new(notify::NotifyState::new(
                 budget,
                 config.max_connections as usize * notify::CHANNELS_PER_CONN,
                 notify::OUTBOX,
-            )?,
+            )?),
             replication_system_id: crate::object_store::writer_id(config),
-            role_connections,
-            database_connections,
+            connections: Mutex::new(ConnectionCounts {
+                roles: role_connections,
+                databases: database_connections,
+            }),
             active_system_settings: ActiveSystemSettings::new(active_system_settings),
-            configuration_reload_requested: false,
-            protocol_reset: ProtocolReset::None,
-            thread_state: None,
+            configuration_reload_requested: AtomicBool::new(false),
+            thread_state: Mutex::new(None),
             clean_shutdown_path,
             #[cfg(test)]
             _test_data_dir_cleanup: config.test_data_dir_cleanup.clone(),
+        };
+        Ok(Self {
+            shared: std::sync::Arc::new(shared),
+            work,
+            dml_scratch: DmlWorkspaces {
+                held: Some(startup_dml),
+            },
+            pending_copy: None,
+            pending_copy_refusal: None,
+            pending_result_stream: None,
+            protocol_reset: ProtocolReset::None,
+            read_owner: None,
         })
+    }
+
+    /// Another handle on this engine, holding no query workspace. Built
+    /// before the allocator freezes, one per SQL worker.
+    pub(crate) fn handle(&self) -> Self {
+        Self {
+            shared: std::sync::Arc::clone(&self.shared),
+            work: QueryWorkspaces::none(),
+            dml_scratch: DmlWorkspaces { held: None },
+            pending_copy: None,
+            pending_copy_refusal: None,
+            pending_result_stream: None,
+            protocol_reset: ProtocolReset::None,
+            read_owner: None,
+        }
+    }
+
+    /// The prepared transactions. Like [`Engine::publisher`], the guard
+    /// keeps the handle's exclusive borrow.
+    fn prepared_transactions(
+        &mut self,
+    ) -> crate::mem::mutex::MutexGuard<'_, two_phase::PreparedTransactions> {
+        self.shared
+            .prepared_transactions
+            .lock()
+            .expect("prepared transaction lock poisoned")
+    }
+
+    /// [`Engine::prepared_transactions`] with the shared state, for work
+    /// that changes storage or the journal while it holds the lock.
+    fn prepared_with_shared(
+        &mut self,
+    ) -> (
+        crate::mem::mutex::MutexGuard<'_, two_phase::PreparedTransactions>,
+        &EngineShared,
+    ) {
+        (
+            self.shared
+                .prepared_transactions
+                .lock()
+                .expect("prepared transaction lock poisoned"),
+            &self.shared,
+        )
+    }
+
+    /// The LISTEN/NOTIFY registry and delivery outbox. Like
+    /// [`Engine::publisher`], the guard keeps the handle's exclusive borrow.
+    fn notify(&mut self) -> crate::mem::mutex::MutexGuard<'_, notify::NotifyState> {
+        self.shared
+            .notify
+            .lock()
+            .expect("notification lock poisoned")
+    }
+
+    /// The publisher and maintenance state. Only an exclusive borrow of a
+    /// handle takes the lock, and the guard keeps that borrow, so code that
+    /// holds it cannot call back into the engine and take it again.
+    pub(crate) fn publisher(&mut self) -> crate::mem::mutex::MutexGuard<'_, Publisher> {
+        self.shared
+            .publisher
+            .lock()
+            .expect("engine publisher lock poisoned")
+    }
+
+    /// The publisher for tests that inspect it beside other engine state.
+    /// Holding it while calling into the engine deadlocks, which the tests'
+    /// own sequencing rules out.
+    #[cfg(test)]
+    pub(crate) fn test_publisher(&self) -> crate::mem::mutex::MutexGuard<'_, Publisher> {
+        self.shared
+            .publisher
+            .lock()
+            .expect("engine publisher lock poisoned")
+    }
+
+    /// [`Engine::maintenance`] for tests, like [`Engine::test_publisher`].
+    #[cfg(test)]
+    pub(crate) fn test_maintenance(&self) -> Maintenance<'_> {
+        Maintenance {
+            shared: &self.shared,
+            publisher: self.test_publisher(),
+        }
+    }
+
+    /// Exclusive storage for tests that set it up as recovery does. Needs
+    /// the engine's only handle.
+    #[cfg(test)]
+    pub(crate) fn test_storage_mut(&mut self) -> &mut Storage {
+        &mut self.test_shared_mut().storage
+    }
+
+    /// [`Engine::test_storage_mut`] beside the held workspace's arena, for
+    /// tests that replay journal operations as recovery does.
+    #[cfg(test)]
+    pub(crate) fn test_replay_parts(&mut self) -> (&mut Storage, &Arena) {
+        (
+            &mut std::sync::Arc::get_mut(&mut self.shared)
+                .expect("the engine's only handle")
+                .storage,
+            &self.work,
+        )
+    }
+
+    /// Replaces the checkpointer, and the block reads statements use with
+    /// it. Needs the engine's only handle.
+    #[cfg(test)]
+    pub(crate) fn test_install_checkpointer(&mut self, checkpointer: Option<Checkpointer>) {
+        let shared = self.test_shared_mut();
+        shared.block_reads = checkpointer.as_ref().map(Checkpointer::block_reads);
+        shared
+            .publisher
+            .get_mut()
+            .expect("engine publisher lock poisoned")
+            .ckpt = checkpointer;
+    }
+
+    /// The shared state, exclusively, for tests that drive recovery steps.
+    /// Needs the engine's only handle.
+    #[cfg(test)]
+    pub(crate) fn test_shared_mut(&mut self) -> &mut EngineShared {
+        std::sync::Arc::get_mut(&mut self.shared).expect("the engine's only handle")
+    }
+
+    /// The prepared transactions, for tests that inspect them beside other
+    /// engine state.
+    #[cfg(test)]
+    pub(crate) fn test_prepared_transactions(
+        &self,
+    ) -> crate::mem::mutex::MutexGuard<'_, two_phase::PreparedTransactions> {
+        self.shared
+            .prepared_transactions
+            .lock()
+            .expect("prepared transaction lock poisoned")
+    }
+
+    /// Whether every query workspace's DML scratch, held or pooled, holds
+    /// no row work.
+    #[cfg(test)]
+    pub(crate) fn test_dml_scratch_idle(&self) -> bool {
+        self.dml_scratch
+            .held
+            .as_ref()
+            .is_none_or(|lease| lease.capacity() == 0)
+            && self
+                .workspace_pool
+                .lock()
+                .iter()
+                .flatten()
+                .all(|(_, lease)| lease.capacity() == 0)
+    }
+
+    /// Fails if another writer took ownership of the namespace. The
+    /// publisher guard drops before this returns, so callers may test the
+    /// result in a condition that calls back into the engine.
+    fn check_writer_fence(&mut self) -> Result<(), SqlError> {
+        self.maintenance().check_writer_fence()
+    }
+
+    /// [`Engine::maintenance`] with the selected query workspace's arena.
+    fn maintenance_with_work(&mut self) -> (Maintenance<'_>, &Arena) {
+        (
+            Maintenance {
+                shared: &self.shared,
+                publisher: self
+                    .shared
+                    .publisher
+                    .lock()
+                    .expect("engine publisher lock poisoned"),
+            },
+            &self.work,
+        )
+    }
+
+    /// The publisher together with the shared state it maintains.
+    pub(crate) fn maintenance(&mut self) -> Maintenance<'_> {
+        Maintenance {
+            shared: &self.shared,
+            publisher: self
+                .shared
+                .publisher
+                .lock()
+                .expect("engine publisher lock poisoned"),
+        }
     }
 
     pub(crate) fn mark_clean_shutdown(&self) -> std::io::Result<()> {
@@ -5619,7 +6063,7 @@ impl Engine {
             .truncate(true)
             .write(true)
             .open(&self.clean_shutdown_path)?;
-        marker.write_all(&self.storage.lsn().to_le_bytes())?;
+        marker.write_all(&self.shared.storage.lsn().to_le_bytes())?;
         marker.sync_all()?;
         let parent = self
             .clean_shutdown_path
@@ -5629,10 +6073,10 @@ impl Engine {
     }
 
     pub(crate) fn replication_identity(&self) -> (u64, u64) {
-        let lsn = if self.wal_upload && self.commit_progress == CommitProgressMode::Reactor {
-            self.storage.visible_lsn().min(self.durable_lsn)
+        let lsn = if self.wal_upload() && self.commit_progress() == CommitProgressMode::Reactor {
+            self.shared.storage.visible_lsn().min(self.durable_lsn())
         } else {
-            self.wal.last_lsn()
+            self.shared.wal.last_lsn()
         };
         (self.replication_system_id, lsn)
     }
@@ -5642,22 +6086,26 @@ impl Engine {
         conn_id: i32,
         lsn: u64,
     ) -> Result<crate::util::StackStr<128>, SqlError> {
-        self.storage.export_replication_snapshot(conn_id, lsn)?;
+        self.shared
+            .storage
+            .export_replication_snapshot(conn_id, lsn)?;
         Ok(crate::storage::SnapshotIdentifier::issued(conn_id, lsn))
     }
 
     pub(crate) fn invalidate_replication_snapshot(&self, conn_id: i32) {
-        self.storage.invalidate_replication_snapshot(conn_id);
+        self.shared.storage.invalidate_replication_snapshot(conn_id);
     }
 
     fn import_replication_snapshot(&self, txn: &mut TxnState, name: &str) -> Result<(), SqlError> {
         let import = txn.prepare_snapshot_import(
-            self.storage
+            self.shared
+                .storage
                 .assigned_transaction_identity(txn.txid)
                 .is_some(),
         )?;
         let identifier = crate::storage::SnapshotIdentifier::parse(name)?;
-        self.storage
+        self.shared
+            .storage
             .import_replication_snapshot(identifier, import.transaction(), |lsn| import.accept(lsn))
     }
 
@@ -5670,15 +6118,20 @@ impl Engine {
         name: crate::storage::ReplicationSlotName,
         behavior: crate::storage::ReplicationSlotBehavior,
     ) -> Result<u64, SqlError> {
-        if self.storage.replication_slot(name.as_str()).is_some() {
+        if self
+            .shared
+            .storage
+            .replication_slot(name.as_str())
+            .is_some()
+        {
             return Err(sql_err!(
                 sqlstate::DUPLICATE_OBJECT,
                 "replication slot \"{}\" already exists",
                 name.as_str()
             ));
         }
-        if self.storage.replication_slots_with_slots().count()
-            == self.storage.replication_slot_capacity()
+        if self.shared.storage.replication_slots_with_slots().count()
+            == self.shared.storage.replication_slot_capacity()
         {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -5687,10 +6140,10 @@ impl Engine {
         }
         let transaction_id = self.allocate_transaction_id()?;
         let restart_lsn =
-            self.storage.lsn().checked_add(1).ok_or_else(|| {
+            self.shared.storage.lsn().checked_add(1).ok_or_else(|| {
                 sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "WAL LSN space exhausted")
             })?;
-        if let Err(error) = self.wal.stage(
+        if let Err(error) = self.shared.wal.stage(
             transaction_id,
             restart_lsn,
             &WalOp::CreateReplicationSlot {
@@ -5699,13 +6152,17 @@ impl Engine {
                 behavior,
             },
         ) {
-            self.wal.discard_stage(transaction_id);
+            self.shared.wal.discard_stage(transaction_id);
             return Err(error);
         }
-        let commit_lsn = match self.wal.commit_stage(transaction_id, self.storage.lsn()) {
+        let commit_lsn = match self
+            .shared
+            .wal
+            .commit_stage(transaction_id, self.shared.storage.lsn())
+        {
             Ok(lsn) => lsn,
             Err(error) => {
-                self.wal.discard_stage(transaction_id);
+                self.shared.wal.discard_stage(transaction_id);
                 return Err(error);
             }
         };
@@ -5746,12 +6203,12 @@ impl Engine {
             ));
         }
         let message_lsn =
-            self.storage.lsn().checked_add(1).ok_or_else(|| {
+            self.shared.storage.lsn().checked_add(1).ok_or_else(|| {
                 sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "WAL LSN space exhausted")
             })?;
         let command_id = txn.command_id();
         if transactional {
-            self.wal.stage(
+            self.shared.wal.stage(
                 txn.txid,
                 message_lsn,
                 &WalOp::LogicalMessage {
@@ -5762,12 +6219,12 @@ impl Engine {
                     content,
                 },
             )?;
-            self.storage.observe_lsn(message_lsn);
+            self.shared.storage.observe_lsn(message_lsn);
             return Ok(message_lsn);
         }
 
         let transaction_id = self.allocate_transaction_id()?;
-        if let Err(error) = self.wal.stage(
+        if let Err(error) = self.shared.wal.stage(
             transaction_id,
             message_lsn,
             &WalOp::LogicalMessage {
@@ -5778,18 +6235,22 @@ impl Engine {
                 content,
             },
         ) {
-            self.wal.discard_stage(transaction_id);
+            self.shared.wal.discard_stage(transaction_id);
             return Err(error);
         }
-        let commit_lsn = match self.wal.commit_stage(transaction_id, self.storage.lsn()) {
+        let commit_lsn = match self
+            .shared
+            .wal
+            .commit_stage(transaction_id, self.shared.storage.lsn())
+        {
             Ok(lsn) => lsn,
             Err(error) => {
-                self.wal.discard_stage(transaction_id);
+                self.shared.wal.discard_stage(transaction_id);
                 return Err(error);
             }
         };
-        self.wal.commit();
-        self.storage.observe_lsn(commit_lsn);
+        self.shared.wal.commit();
+        self.shared.storage.observe_lsn(commit_lsn);
         Ok(message_lsn)
     }
 
@@ -5799,6 +6260,7 @@ impl Engine {
         destination_name: crate::storage::ReplicationSlotName,
     ) -> Result<u64, SqlError> {
         let source = self
+            .shared
             .storage
             .replication_slot(source_name.as_str())
             .ok_or_else(|| {
@@ -5815,6 +6277,7 @@ impl Engine {
             ));
         }
         if self
+            .shared
             .storage
             .replication_slot(destination_name.as_str())
             .is_some()
@@ -5825,8 +6288,8 @@ impl Engine {
                 destination_name.as_str()
             ));
         }
-        if self.storage.replication_slots_with_slots().count()
-            == self.storage.replication_slot_capacity()
+        if self.shared.storage.replication_slots_with_slots().count()
+            == self.shared.storage.replication_slot_capacity()
         {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -5836,10 +6299,10 @@ impl Engine {
 
         let transaction_id = self.allocate_transaction_id()?;
         let lsn =
-            self.storage.lsn().checked_add(1).ok_or_else(|| {
+            self.shared.storage.lsn().checked_add(1).ok_or_else(|| {
                 sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "WAL LSN space exhausted")
             })?;
-        let staged = self.wal.stage(
+        let staged = self.shared.wal.stage(
             transaction_id,
             lsn,
             &WalOp::CreateReplicationSlot {
@@ -5849,7 +6312,7 @@ impl Engine {
             },
         );
         if let Err(error) = staged.and_then(|()| {
-            self.wal.stage(
+            self.shared.wal.stage(
                 transaction_id,
                 lsn,
                 &WalOp::AdvanceReplicationSlot {
@@ -5858,13 +6321,17 @@ impl Engine {
                 },
             )
         }) {
-            self.wal.discard_stage(transaction_id);
+            self.shared.wal.discard_stage(transaction_id);
             return Err(error);
         }
-        let commit_lsn = match self.wal.commit_stage(transaction_id, self.storage.lsn()) {
+        let commit_lsn = match self
+            .shared
+            .wal
+            .commit_stage(transaction_id, self.shared.storage.lsn())
+        {
             Ok(lsn) => lsn,
             Err(error) => {
-                self.wal.discard_stage(transaction_id);
+                self.shared.wal.discard_stage(transaction_id);
                 return Err(error);
             }
         };
@@ -5885,6 +6352,7 @@ impl Engine {
         name: crate::storage::ReplicationSlotName,
     ) -> Result<(), SqlError> {
         let slot = self
+            .shared
             .storage
             .replication_slot(name.as_str())
             .ok_or_else(|| {
@@ -5899,23 +6367,27 @@ impl Engine {
         }
         let transaction_id = self.allocate_transaction_id()?;
         let lsn =
-            self.storage.lsn().checked_add(1).ok_or_else(|| {
+            self.shared.storage.lsn().checked_add(1).ok_or_else(|| {
                 sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "WAL LSN space exhausted")
             })?;
-        if let Err(error) = self.wal.stage(
+        if let Err(error) = self.shared.wal.stage(
             transaction_id,
             lsn,
             &WalOp::DropReplicationSlot {
                 name: name.as_str(),
             },
         ) {
-            self.wal.discard_stage(transaction_id);
+            self.shared.wal.discard_stage(transaction_id);
             return Err(error);
         }
-        let commit_lsn = match self.wal.commit_stage(transaction_id, self.storage.lsn()) {
+        let commit_lsn = match self
+            .shared
+            .wal
+            .commit_stage(transaction_id, self.shared.storage.lsn())
+        {
             Ok(lsn) => lsn,
             Err(error) => {
-                self.wal.discard_stage(transaction_id);
+                self.shared.wal.discard_stage(transaction_id);
                 return Err(error);
             }
         };
@@ -5932,6 +6404,7 @@ impl Engine {
         behavior: crate::storage::ReplicationSlotBehavior,
     ) -> Result<(), SqlError> {
         let current = self
+            .shared
             .storage
             .replication_slot(name.as_str())
             .ok_or_else(|| {
@@ -5946,10 +6419,10 @@ impl Engine {
         }
         let transaction_id = self.allocate_transaction_id()?;
         let lsn =
-            self.storage.lsn().checked_add(1).ok_or_else(|| {
+            self.shared.storage.lsn().checked_add(1).ok_or_else(|| {
                 sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "WAL LSN space exhausted")
             })?;
-        if let Err(error) = self.wal.stage(
+        if let Err(error) = self.shared.wal.stage(
             transaction_id,
             lsn,
             &WalOp::AlterReplicationSlot {
@@ -5957,13 +6430,17 @@ impl Engine {
                 behavior,
             },
         ) {
-            self.wal.discard_stage(transaction_id);
+            self.shared.wal.discard_stage(transaction_id);
             return Err(error);
         }
-        let commit_lsn = match self.wal.commit_stage(transaction_id, self.storage.lsn()) {
+        let commit_lsn = match self
+            .shared
+            .wal
+            .commit_stage(transaction_id, self.shared.storage.lsn())
+        {
             Ok(lsn) => lsn,
             Err(error) => {
-                self.wal.discard_stage(transaction_id);
+                self.shared.wal.discard_stage(transaction_id);
                 return Err(error);
             }
         };
@@ -5979,7 +6456,9 @@ impl Engine {
         name: &str,
         backend_pid: i32,
     ) -> Result<u64, SqlError> {
-        self.storage.activate_replication_slot(name, backend_pid)
+        self.shared
+            .storage
+            .activate_replication_slot(name, backend_pid)
     }
 
     pub(crate) fn record_replication_slot_transaction(
@@ -5988,15 +6467,20 @@ impl Engine {
         sent_lsn: u64,
         bytes: usize,
     ) {
-        self.storage
+        self.shared
+            .storage
             .record_replication_slot_transaction(name, sent_lsn, bytes);
     }
 
     pub(crate) fn require_replication_privilege(&self, txid: u32) -> Result<(), SqlError> {
-        let allowed = self.storage.current_role_slot(txid).is_some_and(|role| {
-            let attributes = self.storage.role(role).attributes_to(txid);
-            attributes.superuser || attributes.replication
-        });
+        let allowed = self
+            .shared
+            .storage
+            .current_role_slot(txid)
+            .is_some_and(|role| {
+                let attributes = self.shared.storage.role(role).attributes_to(txid);
+                attributes.superuser || attributes.replication
+            });
         if allowed {
             Ok(())
         } else {
@@ -6009,9 +6493,10 @@ impl Engine {
 
     pub(crate) fn require_superuser(&self, txid: u32, function: &str) -> Result<(), SqlError> {
         if self
+            .shared
             .storage
             .current_role_slot(txid)
-            .is_some_and(|role| self.storage.role(role).attributes_to(txid).superuser)
+            .is_some_and(|role| self.shared.storage.role(role).attributes_to(txid).superuser)
         {
             Ok(())
         } else {
@@ -6027,21 +6512,23 @@ impl Engine {
         &mut self,
         name: Option<&str>,
     ) -> Result<(), SqlError> {
-        self.storage
+        self.shared
+            .storage
             .reset_replication_slot_statistics(name, crate::sql::datetime::now_micros())
     }
 
     pub(crate) fn reset_subscription_statistics(&mut self, oid: Option<i32>, txid: u32) {
         let slot = oid.and_then(|oid| {
-            self.storage
+            self.shared
+                .storage
                 .subscriptions_with_slots_visible_to(
-                    Some(self.storage.current_database_oid()),
+                    Some(self.shared.storage.current_database_oid()),
                     txid,
                 )
                 .find_map(|(slot, subscription)| (subscription.oid() == oid).then_some(slot))
         });
         if oid.is_none() || slot.is_some() {
-            self.storage.reset_subscription_statistics(
+            self.shared.storage.reset_subscription_statistics(
                 slot,
                 txid,
                 crate::sql::datetime::now_micros(),
@@ -6050,11 +6537,11 @@ impl Engine {
     }
 
     pub(crate) fn deactivate_replication_slot(&mut self, name: &str) {
-        self.storage.deactivate_replication_slot(name);
+        self.shared.storage.deactivate_replication_slot(name);
     }
 
     pub(crate) fn replication_slot_releases(&self) -> u64 {
-        self.storage.replication_slot_releases()
+        self.shared.storage.replication_slot_releases()
     }
 
     /// Validates pgoutput's publication set before a replication slot is made
@@ -6064,7 +6551,7 @@ impl Engine {
         publication_names: &[SqlName],
     ) -> Result<(), SqlError> {
         for name in publication_names {
-            if self.storage.publication(name.as_str()).is_none() {
+            if self.shared.storage.publication(name.as_str()).is_none() {
                 return Err(sql_err!(
                     sqlstate::UNDEFINED_OBJECT,
                     "publication \"{}\" does not exist",
@@ -6072,20 +6559,24 @@ impl Engine {
                 ));
             }
         }
-        for (table_slot, _) in self.storage.live_tables() {
+        for (table_slot, _) in self.shared.storage.live_tables() {
             let mut selected = None;
             for name in publication_names {
                 let publication = self
+                    .shared
                     .storage
                     .publication(name.as_str())
                     .expect("publication set was validated");
                 let Some(mask) =
-                    publication_projection_mask(&self.storage, &publication, table_slot)
+                    publication_projection_mask(&self.shared.storage, &publication, table_slot)
                 else {
                     continue;
                 };
                 if selected.is_some_and(|selected| selected != mask) {
-                    return Err(mismatched_publication_columns(&self.storage, table_slot));
+                    return Err(mismatched_publication_columns(
+                        &self.shared.storage,
+                        table_slot,
+                    ));
                 }
                 selected = Some(mask);
             }
@@ -6101,9 +6592,11 @@ impl Engine {
         let (_, frontier) = self.replication_identity();
         let confirmed_flush_lsn = confirmed_flush_lsn.min(frontier);
         let advance = self
+            .shared
             .storage
             .prepare_replication_slot_advance(name, confirmed_flush_lsn)?;
         if self
+            .shared
             .storage
             .replication_slot(name)
             .is_some_and(|slot| slot.confirmed_flush_lsn == confirmed_flush_lsn)
@@ -6112,10 +6605,10 @@ impl Engine {
         }
         let transaction_id = self.allocate_transaction_id()?;
         let lsn =
-            self.storage.lsn().checked_add(1).ok_or_else(|| {
+            self.shared.storage.lsn().checked_add(1).ok_or_else(|| {
                 sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "WAL LSN space exhausted")
             })?;
-        self.wal.stage(
+        self.shared.wal.stage(
             transaction_id,
             lsn,
             &WalOp::AdvanceReplicationSlot {
@@ -6123,10 +6616,14 @@ impl Engine {
                 confirmed_flush_lsn,
             },
         )?;
-        let commit_lsn = match self.wal.commit_stage(transaction_id, self.storage.lsn()) {
+        let commit_lsn = match self
+            .shared
+            .wal
+            .commit_stage(transaction_id, self.shared.storage.lsn())
+        {
             Ok(lsn) => lsn,
             Err(error) => {
-                self.wal.discard_stage(transaction_id);
+                self.shared.wal.discard_stage(transaction_id);
                 return Err(error);
             }
         };
@@ -6179,8 +6676,9 @@ impl Engine {
             protocol: proto_version,
         } = emission;
         self.validate_replication_publications(publication_names)?;
-        let ceiling = if self.wal_upload && self.commit_progress == CommitProgressMode::Reactor {
-            self.storage.visible_lsn().min(self.durable_lsn)
+        let ceiling = if self.wal_upload() && self.commit_progress() == CommitProgressMode::Reactor
+        {
+            self.shared.storage.visible_lsn().min(self.durable_lsn())
         } else {
             u64::MAX
         };
@@ -6188,14 +6686,20 @@ impl Engine {
             return Ok(None);
         }
         self.work.reset();
-        let storage = &self.storage;
-        let filter_arena = &self.work;
-        for truncate in self.logical_decoding_truncates.iter_mut() {
+        let (mut maintenance, filter_arena) = self.maintenance_with_work();
+        let shared = maintenance.shared;
+        let storage = &shared.storage;
+        let Publisher {
+            ckpt,
+            logical_decoding_truncates: truncates,
+            logical_decoding_truncate_tables: truncate_tables,
+            logical_decoding_truncate_relations: truncate_relations,
+            ..
+        } = &mut *maintenance.publisher;
+        for truncate in truncates.iter_mut() {
             *truncate = EMPTY_PENDING_TRUNCATE;
         }
-        let truncates = self.logical_decoding_truncates.as_mut_slice();
-        let truncate_tables = &mut self.logical_decoding_truncate_tables;
-        let truncate_relations = &mut self.logical_decoding_truncate_relations;
+        let truncates = truncates.as_mut_slice();
         let mut emitted = false;
         let mut encode = |end_lsn, transaction: &[u8]| {
             truncate_tables.clear();
@@ -6947,7 +7451,7 @@ impl Engine {
             }
             Ok(())
         };
-        if let Some(checkpointer) = self.ckpt.as_mut() {
+        if let Some(checkpointer) = ckpt.as_mut() {
             // The checkpointer owns the object client; its serving cursor is
             // read-only and uses its startup-reserved segment-list scratch.
             if let Some(lsn) =
@@ -6956,7 +7460,7 @@ impl Engine {
                 return Ok(Some((lsn, emitted)));
             }
         }
-        Ok(self
+        Ok(shared
             .wal
             .next_committed_after(floor, ceiling, scratch, encode)?
             .map(|lsn| (lsn, emitted)))
@@ -6978,8 +7482,10 @@ impl Engine {
             return Ok(());
         }
         let (isolation, read_only, deferrable) = guc.transaction_defaults();
-        self.storage.validate_transaction_isolation(isolation)?;
-        txn.txid = self.storage.start_transaction_identity()?;
+        self.shared
+            .storage
+            .validate_transaction_isolation(isolation)?;
+        txn.txid = self.shared.storage.start_transaction_identity()?;
         txn.mode = mode;
         datetime::begin_transaction();
         txn.activate_transaction_clock();
@@ -6990,7 +7496,7 @@ impl Engine {
     }
 
     fn allocate_transaction_id(&self) -> Result<u32, SqlError> {
-        self.storage.reserve_transaction_identity()
+        self.shared.storage.reserve_transaction_identity()
     }
 
     fn begin_command_snapshot(
@@ -7002,8 +7508,10 @@ impl Engine {
         resume_statement: bool,
     ) -> Result<CommandSnapshot, SqlError> {
         self.check_publication_health()?;
-        self.storage.validate_transaction_isolation(txn.isolation)?;
-        txn.publish_foreign_statement_context(&self.storage)?;
+        self.shared
+            .storage
+            .validate_transaction_isolation(txn.isolation)?;
+        txn.publish_foreign_statement_context(&self.shared.storage)?;
         let resumed = if resume_statement {
             txn.resume_statement()
         } else {
@@ -7013,29 +7521,34 @@ impl Engine {
             // A write's progress belongs to the statement that waited.
             txn.release_retained_write();
         }
-        if resume_statement
-            && let (Some(checkpointer), Some(owner)) = (&mut self.ckpt, self.read_owner)
-        {
-            // Rows a resumed write kept move its journal position.
-            checkpointer.begin_statement_reads(
-                owner,
-                resumed.is_some() || txn.commit_preparing(),
-                self.wal.stage_mark(txn.txid),
-            )?;
+        if resume_statement && let Some(owner) = self.read_owner {
+            let stage_mark = self.shared.wal.stage_mark(txn.txid);
+            if let Some(reads) = &self.block_reads {
+                // Rows a resumed write kept move its journal position.
+                reads.begin_statement_reads(
+                    owner,
+                    resumed.is_some() || txn.commit_preparing(),
+                    stage_mark,
+                )?;
+            }
         }
+
         if let Some(lease) = resumed.as_ref().and_then(|state| state.lease.as_ref()) {
-            lease.validate_storage(&self.storage)?;
+            lease.validate_storage(&self.shared.storage)?;
         }
         if advance_command && resumed.is_none() {
             txn.begin_command()?;
         }
-        self.storage.set_read_snapshot(crate::storage::SNAPSHOT_ALL);
+        self.shared
+            .storage
+            .set_read_snapshot(crate::storage::SNAPSHOT_ALL);
         let retained_lease = resumed.and_then(|state| state.lease);
         let lease = if retained_lease.is_some() {
             retained_lease
         } else if takes_snapshot && retain_snapshot {
             Some(
-                self.storage
+                self.shared
+                    .storage
                     .retain_statement_snapshot(txn.txid, |lsn| txn.statement_snapshot(lsn))?,
             )
         } else {
@@ -7045,25 +7558,25 @@ impl Engine {
             let snapshot = if let Some(lease) = &lease {
                 lease.snapshot()
             } else {
-                txn.statement_snapshot(self.storage.statement_snapshot_lsn(txn.txid)?)
+                txn.statement_snapshot(self.shared.storage.statement_snapshot_lsn(txn.txid)?)
             };
             if matches!(
                 txn.isolation,
                 TransactionIsolation::RepeatableRead | TransactionIsolation::Serializable
             ) {
-                self.storage.register_snapshot(txn.txid, snapshot)?;
+                self.shared.storage.register_snapshot(txn.txid, snapshot)?;
             }
             if txn.isolation == TransactionIsolation::Serializable {
-                self.storage.begin_serializable(txn.txid)?;
+                self.shared.storage.begin_serializable(txn.txid)?;
             }
             snapshot
         } else {
-            self.storage.statement_snapshot_lsn(txn.txid)?
+            self.shared.storage.statement_snapshot_lsn(txn.txid)?
         };
-        self.storage.set_commit_snapshot(snapshot);
+        self.shared.storage.set_commit_snapshot(snapshot);
         let files = lease
             .as_ref()
-            .map(|lease| lease.enter_files(&self.storage))
+            .map(|lease| lease.enter_files(&self.shared.storage))
             .transpose()?;
         Ok(CommandSnapshot {
             lease,
@@ -7085,20 +7598,24 @@ impl Engine {
                     }) {
                         continue;
                     }
-                    self.storage.prepare_table_commit_enforcers(change)?;
+                    self.shared.storage.prepare_table_commit_enforcers(change)?;
                 }
-                DdlUndo::IndexCreated(slot) => self.storage.prepare_index_definition_enforcers(
-                    slot as usize,
-                    txn.txid,
-                    crate::storage::IndexBindingOperation::Create,
-                )?,
-                DdlUndo::IndexDropped(slot) => self.storage.prepare_index_definition_enforcers(
-                    slot as usize,
-                    txn.txid,
-                    crate::storage::IndexBindingOperation::Drop,
-                )?,
+                DdlUndo::IndexCreated(slot) => {
+                    self.shared.storage.prepare_index_definition_enforcers(
+                        slot as usize,
+                        txn.txid,
+                        crate::storage::IndexBindingOperation::Create,
+                    )?
+                }
+                DdlUndo::IndexDropped(slot) => {
+                    self.shared.storage.prepare_index_definition_enforcers(
+                        slot as usize,
+                        txn.txid,
+                        crate::storage::IndexBindingOperation::Drop,
+                    )?
+                }
                 DdlUndo::IndexAltered { slot, .. } => {
-                    self.storage.prepare_index_definition_enforcers(
+                    self.shared.storage.prepare_index_definition_enforcers(
                         slot as usize,
                         txn.txid,
                         crate::storage::IndexBindingOperation::State,
@@ -7141,8 +7658,8 @@ impl Engine {
         if !txn.is_active() {
             return Ok(());
         }
-        let mark = txn.begin_commit_admission(target, self.wal.stage_mark(txn.txid));
-        self.wal.truncate_stage(txn.txid, mark);
+        let mark = txn.begin_commit_admission(target, self.shared.wal.stage_mark(txn.txid));
+        self.shared.wal.truncate_stage(txn.txid, mark);
         // The retained admission keeps the completed command's clock on waits.
         datetime::end_transaction();
         if txn.has_deferred_triggers()? {
@@ -7152,31 +7669,37 @@ impl Engine {
             ));
         }
         let query_validation = txn.ddl().iter().try_for_each(|undo| match undo {
-            DdlUndo::Dropped(undo) => self.storage.validate_table_drop(*undo, txn.txid),
-            DdlUndo::MatviewChanged(change) => {
-                self.storage.validate_matview_change(*change, txn.txid)
-            }
-            DdlUndo::RoutineChanged(change) => {
-                self.storage.validate_routine_change(*change, txn.txid)
-            }
-            DdlUndo::SequenceChanged(change) => {
-                self.storage.validate_sequence_change(*change, txn.txid)
-            }
+            DdlUndo::Dropped(undo) => self.shared.storage.validate_table_drop(*undo, txn.txid),
+            DdlUndo::MatviewChanged(change) => self
+                .shared
+                .storage
+                .validate_matview_change(*change, txn.txid),
+            DdlUndo::RoutineChanged(change) => self
+                .shared
+                .storage
+                .validate_routine_change(*change, txn.txid),
+            DdlUndo::SequenceChanged(change) => self
+                .shared
+                .storage
+                .validate_sequence_change(*change, txn.txid),
             DdlUndo::ViewChanged(publication) => self
+                .shared
                 .storage
                 .validate_view_publication(publication.clone(), txn.txid),
-            DdlUndo::ViewDropped(undo) => self.storage.validate_view_drop(*undo, txn.txid),
+            DdlUndo::ViewDropped(undo) => self.shared.storage.validate_view_drop(*undo, txn.txid),
             DdlUndo::RuleChanged { publication, .. } => self
+                .shared
                 .storage
                 .validate_rule_publication(*publication, txn.txid),
-            DdlUndo::RuleAltered(undo) => self.storage.validate_rule_publication(
+            DdlUndo::RuleAltered(undo) => self.shared.storage.validate_rule_publication(
                 crate::storage::RulePublication::Altered(*undo),
                 txn.txid,
             ),
-            DdlUndo::RuleDropped(undo) => self.storage.validate_rule_drop(*undo, txn.txid),
-            DdlUndo::MatviewPopulationChanged(undo) => {
-                self.storage.validate_matview_population(*undo, txn.txid)
-            }
+            DdlUndo::RuleDropped(undo) => self.shared.storage.validate_rule_drop(*undo, txn.txid),
+            DdlUndo::MatviewPopulationChanged(undo) => self
+                .shared
+                .storage
+                .validate_matview_population(*undo, txn.txid),
             _ => Ok(()),
         });
         if let Err(error) = query_validation {
@@ -7198,14 +7721,18 @@ impl Engine {
                 _ => return None,
             })
         });
-        if let Err(error) = self.storage.validate_type_commit(txn.txid, type_changes) {
+        if let Err(error) = self
+            .shared
+            .storage
+            .validate_type_commit(txn.txid, type_changes)
+        {
             self.rollback_txn(txn, guc);
             return Err(error);
         }
         self.work.reset();
         if txn.isolation == TransactionIsolation::Serializable
             && (!txn.touched().is_empty() || !txn.ddl().is_empty())
-            && let Err(error) = self.storage.validate_serializable(txn.txid)
+            && let Err(error) = self.shared.storage.validate_serializable(txn.txid)
         {
             self.rollback_txn(txn, guc);
             return Err(error);
@@ -7218,7 +7745,7 @@ impl Engine {
             }
             return Err(error);
         }
-        if let Err(error) = self.storage.prepare_commit_row_keys(
+        if let Err(error) = self.shared.storage.prepare_commit_row_keys(
             txn.txid,
             txn.touched()
                 .iter()
@@ -7231,18 +7758,20 @@ impl Engine {
             }
             return Err(error);
         }
-        if let Err(error) = self.storage.prepare_definition_publication(
+        if let Err(error) = self.shared.storage.prepare_definition_publication(
             txn.txid,
             txn.table_definition_changes(),
             txn.type_commit_changes(),
         ) {
-            self.storage.rollback_definition_publication(txn.txid);
+            self.shared
+                .storage
+                .rollback_definition_publication(txn.txid);
             if error.sqlstate != sqlstate::INTERNAL_LOCK_WAIT {
                 self.rollback_txn(txn, guc);
             }
             return Err(error);
         }
-        if let Err(error) = self.storage.prepare_commit_generations(
+        if let Err(error) = self.shared.storage.prepare_commit_generations(
             txn.txid,
             txn.touched()
                 .iter()
@@ -7264,7 +7793,7 @@ impl Engine {
             }
             return Err(error);
         }
-        if let Err(error) = self.storage.validate_row_history_publication(
+        if let Err(error) = self.shared.storage.validate_row_history_publication(
             txn.txid,
             txn.touched()
                 .iter()
@@ -7273,8 +7802,8 @@ impl Engine {
             self.rollback_txn(txn, guc);
             return Err(error);
         }
-        let catalog_publication = if self.commit_progress == CommitProgressMode::Reactor
-            || self.commit_queue.is_some()
+        let catalog_publication = if self.commit_progress() == CommitProgressMode::Reactor
+            || self.publisher().commit_queue.is_some()
             || matches!(target, txn::CommitTarget::Prepare { .. })
         {
             crate::storage::CatalogPublication::MayYield
@@ -7283,7 +7812,7 @@ impl Engine {
         };
         if txn.catalog_history.is_none() {
             match catalog_snapshot::capture_transaction(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 catalog_publication,
                 &self.work,
@@ -7303,6 +7832,7 @@ impl Engine {
             let mut durable_table_count = 0usize;
             for target in table_targets {
                 let definition = self
+                    .shared
                     .storage
                     .table_def(usize::from(target.slot), transaction_id);
                 if definition.persistence == crate::storage::RelationPersistence::Temporary {
@@ -7316,8 +7846,8 @@ impl Engine {
             if durable_table_count == 0 {
                 continue;
             }
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(
                 transaction_id,
                 lsn,
                 &WalOp::Truncate {
@@ -7336,13 +7866,20 @@ impl Engine {
         for event_index in 0..txn.truncates().len() {
             for target_index in 0..txn.truncates()[event_index].target_count() {
                 let slot = txn.truncates()[event_index].target_slot(target_index);
-                let stamp = self.storage.transaction_truncate_stamp(txn.txid, slot);
-                if stamp == 0 || !self.storage.table_slot_visible_to(slot, txn.txid) {
+                let stamp = self
+                    .shared
+                    .storage
+                    .transaction_truncate_stamp(txn.txid, slot);
+                if stamp == 0 || !self.shared.storage.table_slot_visible_to(slot, txn.txid) {
                     continue;
                 }
-                if let Err(error) =
-                    exec::reset_truncated_counts(&self.storage, slot, txn.txid, stamp, &self.work)
-                {
+                if let Err(error) = exec::reset_truncated_counts(
+                    &self.shared.storage,
+                    slot,
+                    txn.txid,
+                    stamp,
+                    &self.work,
+                ) {
                     self.rollback_txn(txn, guc);
                     return Err(error);
                 }
@@ -7358,38 +7895,39 @@ impl Engine {
             {
                 continue;
             }
-            let Some(state) = self.storage.row_state(table as usize, rowid)? else {
+            let Some(state) = self.shared.storage.row_state(table as usize, rowid)? else {
                 continue;
             };
             let Some(p) = state.pending_last() else {
                 continue;
             };
-            let t = self.storage.table(table as usize);
+            let t = self.shared.storage.table(table as usize);
             if p.txid != txn.txid || !t.visible_to(txn.txid) {
                 continue;
             }
-            let def = self.storage.table_def(table as usize, txn.txid);
+            let def = self.shared.storage.table_def(table as usize, txn.txid);
             if def.persistence == crate::storage::RelationPersistence::Temporary {
                 continue;
             }
             let name = def.name;
             let schema = def.schema;
             drop(def);
-            let lsn = self.storage.bump_lsn();
+            let lsn = self.shared.storage.bump_lsn();
             let committed = state.committed;
             drop(state);
             let appended = match (p.loc, committed) {
                 (Some(loc), Some(old_home)) => {
-                    self.storage
+                    self.shared
+                        .storage
                         .with_row_bytes(table as usize, rowid, old_home, |old_row| {
-                            self.wal.stage_reserved(
+                            self.shared.wal.stage_reserved(
                                 txn.txid,
                                 lsn,
                                 &WalOp::Upsert {
                                     schema: schema.as_str(),
                                     table: name.as_str(),
                                     rowid,
-                                    row: &self.storage.heap.get(loc)?,
+                                    row: &self.shared.storage.heap.get(loc)?,
                                     is_update: true,
                                     old_row: Some(old_row),
                                     command_id: p.cid,
@@ -7397,23 +7935,24 @@ impl Engine {
                             )
                         })
                 }
-                (Some(loc), None) => self.wal.stage_reserved(
+                (Some(loc), None) => self.shared.wal.stage_reserved(
                     txn.txid,
                     lsn,
                     &WalOp::Upsert {
                         schema: schema.as_str(),
                         table: name.as_str(),
                         rowid,
-                        row: &self.storage.heap.get(loc)?,
+                        row: &self.shared.storage.heap.get(loc)?,
                         is_update: false,
                         old_row: None,
                         command_id: p.cid,
                     },
                 ),
                 (None, Some(old_home)) => {
-                    self.storage
+                    self.shared
+                        .storage
                         .with_row_bytes(table as usize, rowid, old_home, |old_row| {
-                            self.wal.stage_reserved(
+                            self.shared.wal.stage_reserved(
                                 txn.txid,
                                 lsn,
                                 &WalOp::Delete {
@@ -7442,10 +7981,10 @@ impl Engine {
         // transaction left dirty). Absolute positions, like serial advances, are
         // deliberately non-transactional: a `nextval` in a rolled-back
         // transaction still consumes its number, matching PostgreSQL's gaps.
-        for i in 0..self.storage.sequence_count() {
-            let seq = self.storage.sequence_for(i, txn.txid);
+        for i in 0..self.shared.storage.sequence_count() {
+            let seq = self.shared.storage.sequence_for(i, txn.txid);
             let (last, is_called, _, dirty, generation) =
-                self.storage.sequence_value_image_for(i, txn.txid);
+                self.shared.storage.sequence_value_image_for(i, txn.txid);
             if !seq.visible_to(txn.txid) || !dirty {
                 continue;
             }
@@ -7454,12 +7993,12 @@ impl Engine {
             }
             let schema = seq.schema;
             let name = seq.name;
-            let lsn = self.storage.bump_lsn();
-            if let Err(e) = self.wal.stage_reserved(
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(e) = self.shared.wal.stage_reserved(
                 txn.txid,
                 lsn,
                 &WalOp::SequenceAdvance {
-                    identity: self.storage.sequence_position(i),
+                    identity: self.shared.storage.sequence_position(i),
                     schema: schema.as_str(),
                     name: name.as_str(),
                     last,
@@ -7469,30 +8008,31 @@ impl Engine {
                 self.rollback_txn(txn, guc);
                 return Err(e);
             }
-            self.storage
+            self.shared
+                .storage
                 .mark_sequence_value_staged(i, txn.txid, generation);
         }
         // BRIN summarize/desummarize operations are deliberately
         // nontransactional. Publish their absolute state on this or any later
         // successful commit, just like sequence advances.
-        for slot in 0..self.storage.index_count() {
-            let Some(index) = self.storage.index_visible_to(slot, txn.txid) else {
+        for slot in 0..self.shared.storage.index_count() {
+            let Some(index) = self.shared.storage.index_visible_to(slot, txn.txid) else {
                 continue;
             };
-            let (state, unsummarized_ranges) = self.storage.brin_maintenance_image(slot);
+            let (state, unsummarized_ranges) = self.shared.storage.brin_maintenance_image(slot);
             if !state.wal_dirty || state.index_created_at != index.created_at {
                 continue;
             }
-            let Some(table) = self.storage.index_table_slot_to(slot, txn.txid) else {
+            let Some(table) = self.shared.storage.index_table_slot_to(slot, txn.txid) else {
                 continue;
             };
-            if self.storage.table_def(table, txn.txid).persistence
+            if self.shared.storage.table_def(table, txn.txid).persistence
                 == crate::storage::RelationPersistence::Temporary
             {
                 continue;
             }
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(
                 txn.txid,
                 lsn,
                 &WalOp::BrinMaintenance {
@@ -7510,26 +8050,32 @@ impl Engine {
         // Index relation counts change in place, like a table's: a commit
         // journals every visible index's unjournaled counts.
         let mut from = 0;
-        while let Some((slot, revision, image)) = self.storage.next_unjournaled_index_counts(from) {
+        while let Some((slot, revision, image)) =
+            self.shared.storage.next_unjournaled_index_counts(from)
+        {
             from = slot + 1;
-            let Some((owner, database, _)) =
-                crate::sql::catalog::index_statistics_source(&self.storage, txn.txid, image.oid)
-            else {
+            let Some((owner, database, _)) = crate::sql::catalog::index_statistics_source(
+                &self.shared.storage,
+                txn.txid,
+                image.oid,
+            ) else {
                 continue;
             };
-            if database != image.database || database != self.storage.current_database_oid() {
+            if database != image.database || database != self.shared.storage.current_database_oid()
+            {
                 continue;
             }
             let (crate::storage::IndexStatisticsOwner::Implicit(table)
             | crate::storage::IndexStatisticsOwner::Explicit(table)) = owner;
             if self
+                .shared
                 .storage
                 .table_def(usize::from(table), txn.txid)
                 .persistence
                 != crate::storage::RelationPersistence::Temporary
-                && let Err(error) = self.wal.stage_reserved(
+                && let Err(error) = self.shared.wal.stage_reserved(
                     txn.txid,
-                    self.storage.bump_lsn(),
+                    self.shared.storage.bump_lsn(),
                     &WalOp::IndexRelationCounts {
                         oid: image.oid,
                         counts: image.counts,
@@ -7539,7 +8085,9 @@ impl Engine {
                 self.rollback_txn(txn, guc);
                 return Err(error);
             }
-            self.storage.stage_index_counts(slot, revision, txn.txid);
+            self.shared
+                .storage
+                .stage_index_counts(slot, revision, txn.txid);
         }
         // pg_statistic column rows are transactional, but PostgreSQL updates
         // pg_class reltuples/relpages in place. A later commit therefore also
@@ -7553,8 +8101,12 @@ impl Engine {
                 return Err(error);
             }
         };
-        for slot in 0..self.storage.table_count() {
-            let Some(image) = self.storage.capture_statistics_for_wal(slot, txn.txid) else {
+        for slot in 0..self.shared.storage.table_count() {
+            let Some(image) = self
+                .shared
+                .storage
+                .capture_statistics_for_wal(slot, txn.txid)
+            else {
                 continue;
             };
             if let Err(error) = statistics_receipts.retain_image(&image) {
@@ -7564,9 +8116,9 @@ impl Engine {
             if image.persistence == crate::storage::RelationPersistence::Temporary {
                 continue;
             }
-            if let Err(error) = self.wal.stage_reserved(
+            if let Err(error) = self.shared.wal.stage_reserved(
                 txn.txid,
-                self.storage.bump_lsn(),
+                self.shared.storage.bump_lsn(),
                 &WalOp::SetRelationIndexHint {
                     position: image.position,
                     has_index: image.has_index,
@@ -7578,8 +8130,8 @@ impl Engine {
             if !image.statistics.valid {
                 continue;
             }
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(
                 txn.txid,
                 lsn,
                 &WalOp::Analyze {
@@ -7593,25 +8145,27 @@ impl Engine {
                 return Err(error);
             }
         }
-        for slot in 0..self.storage.extended_statistics_count() {
+        for slot in 0..self.shared.storage.extended_statistics_count() {
             let Some(statistics) = self
+                .shared
                 .storage
                 .pending_extended_statistics_data_for(slot, txn.txid)
             else {
                 continue;
             };
-            let table = usize::from(self.storage.extended_statistics(slot).table);
-            if self.storage.table_def(table, txn.txid).persistence
+            let table = usize::from(self.shared.storage.extended_statistics(slot).table);
+            if self.shared.storage.table_def(table, txn.txid).persistence
                 == crate::storage::RelationPersistence::Temporary
             {
                 continue;
             }
             let definition = self
+                .shared
                 .storage
                 .extended_statistics(slot)
                 .definition_for(txn.txid);
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(
                 txn.txid,
                 lsn,
                 &WalOp::AnalyzeExtendedStatistics {
@@ -7644,10 +8198,10 @@ impl Engine {
             }) {
                 continue;
             }
-            let extension = self.storage.extension(slot);
-            let lsn = self.storage.bump_lsn();
+            let extension = self.shared.storage.extension(slot);
+            let lsn = self.shared.storage.bump_lsn();
             let result = if dropping || !extension.visible_to(txn.txid) {
-                self.wal.stage_reserved(
+                self.shared.wal.stage_reserved(
                     txn.txid,
                     lsn,
                     &WalOp::DropExtension {
@@ -7657,6 +8211,7 @@ impl Engine {
             } else {
                 let (namespace, relocatable, version) = extension.definition_to(txn.txid);
                 let schema = self
+                    .shared
                     .storage
                     .schema_def_for(namespace as usize, txn.txid)
                     .name;
@@ -7664,9 +8219,9 @@ impl Engine {
                     class: crate::storage::AccessClass::Extension,
                     slot: slot as u16,
                 };
-                let owner = self.storage.object_owner(object, txn.txid);
-                let owner = self.storage.role_name(owner, txn.txid);
-                self.wal.stage_reserved(
+                let owner = self.shared.storage.object_owner(object, txn.txid);
+                let owner = self.shared.storage.role_name(owner, txn.txid);
+                self.shared.wal.stage_reserved(
                     txn.txid,
                     lsn,
                     &WalOp::UpsertExtension {
@@ -7697,27 +8252,34 @@ impl Engine {
             }) {
                 continue;
             }
-            let dependency = self.storage.extension_dependency(slot as usize);
+            let dependency = self.shared.storage.extension_dependency(slot as usize);
             let exists = dependency.visible_to(txn.txid);
             if dependency.live == exists {
                 continue;
             }
             if !self
+                .shared
                 .storage
                 .extension(dependency.extension as usize)
                 .visible_to(txn.txid)
                 || !self
+                    .shared
                     .storage
                     .access_object_visible_to(dependency.object, txn.txid)
             {
                 continue;
             }
-            let extension = self.storage.extension(dependency.extension as usize).name;
+            let extension = self
+                .shared
+                .storage
+                .extension(dependency.extension as usize)
+                .name;
             let (schema, name) = self
+                .shared
                 .storage
                 .access_object_name_to(dependency.object, txn.txid);
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(
                 txn.txid,
                 lsn,
                 &WalOp::SetExtensionDependency {
@@ -7726,6 +8288,7 @@ impl Engine {
                     object_oid: if dependency.object.class == crate::storage::AccessClass::Routine {
                         crate::storage::routine_oid(
                             &self
+                                .shared
                                 .storage
                                 .routine_for(dependency.object.slot as usize, txn.txid),
                         )
@@ -7755,13 +8318,18 @@ impl Engine {
             }) {
                 continue;
             }
-            let config = self.storage.extension_config(slot as usize);
-            let extension = self.storage.extension(config.extension as usize).name;
+            let config = self.shared.storage.extension_config(slot as usize);
+            let extension = self
+                .shared
+                .storage
+                .extension(config.extension as usize)
+                .name;
             let (schema, name) = self
+                .shared
                 .storage
                 .access_object_name_to(config.relation.access_object(), txn.txid);
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(
                 txn.txid,
                 lsn,
                 &WalOp::SetExtensionConfig {
@@ -7781,7 +8349,7 @@ impl Engine {
         for undo in txn.ddl() {
             let operation = match *undo {
                 DdlUndo::LargeObjectCreated(slot) => {
-                    let object = self.storage.large_object(slot as usize);
+                    let object = self.shared.storage.large_object(slot as usize);
                     WalOp::CreateLargeObject {
                         oid: object.oid.get(),
                         created_at: object.created_at,
@@ -7789,12 +8357,12 @@ impl Engine {
                     }
                 }
                 DdlUndo::LargeObjectDropped(slot) => WalOp::DropLargeObject {
-                    oid: self.storage.large_object(slot as usize).oid.get(),
+                    oid: self.shared.storage.large_object(slot as usize).oid.get(),
                 },
                 _ => continue,
             };
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(txn.txid, lsn, &operation) {
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(txn.txid, lsn, &operation) {
                 self.rollback_txn(txn, guc);
                 return Err(error);
             }
@@ -7865,10 +8433,18 @@ impl Engine {
             let Some(object) = object else {
                 continue;
             };
-            if self.storage.access_object_is_temporary(object, txn.txid) {
+            if self
+                .shared
+                .storage
+                .access_object_is_temporary(object, txn.txid)
+            {
                 continue;
             }
-            if !self.storage.access_object_visible_to(object, txn.txid) {
+            if !self
+                .shared
+                .storage
+                .access_object_visible_to(object, txn.txid)
+            {
                 continue;
             }
             if txn.ddl()[position + 1..].iter().any(|later| {
@@ -7882,11 +8458,11 @@ impl Engine {
             }) {
                 continue;
             }
-            let (schema, name) = self.storage.access_object_name_to(object, txn.txid);
-            let owner = self.storage.object_owner(object, txn.txid);
-            let owner_name = self.storage.role_name(owner, txn.txid);
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(
+            let (schema, name) = self.shared.storage.access_object_name_to(object, txn.txid);
+            let owner = self.shared.storage.object_owner(object, txn.txid);
+            let owner_name = self.shared.storage.role_name(owner, txn.txid);
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(
                 txn.txid,
                 lsn,
                 &WalOp::SetObjectOwner {
@@ -7894,11 +8470,16 @@ impl Engine {
                     object_oid: match object.class {
                         crate::storage::AccessClass::Routine
                         | crate::storage::AccessClass::BuiltinRoutine => self
+                            .shared
                             .storage
                             .access_object_routine_oid(object)
                             .expect("journaled routine object has an OID"),
                         crate::storage::AccessClass::LargeObject => {
-                            self.storage.large_object(object.slot as usize).oid.get() as i32
+                            self.shared
+                                .storage
+                                .large_object(object.slot as usize)
+                                .oid
+                                .get() as i32
                         }
                         _ => 0,
                     },
@@ -7920,15 +8501,23 @@ impl Engine {
             }) {
                 continue;
             }
-            let entry = self.storage.acl_entry(slot as usize);
+            let entry = self.shared.storage.acl_entry(slot as usize);
             let object = entry.object;
-            if self.storage.access_object_is_temporary(object, txn.txid) {
+            if self
+                .shared
+                .storage
+                .access_object_is_temporary(object, txn.txid)
+            {
                 continue;
             }
-            if !self.storage.access_object_visible_to(object, txn.txid) {
+            if !self
+                .shared
+                .storage
+                .access_object_visible_to(object, txn.txid)
+            {
                 continue;
             }
-            let (grantee, grantor) = self.storage.acl_identity(slot as usize, txn.txid);
+            let (grantee, grantor) = self.shared.storage.acl_identity(slot as usize, txn.txid);
             if txn.ddl()[..position].iter().any(|earlier| {
                 let DdlUndo::ObjectAclChanged {
                     slot: earlier_slot, ..
@@ -7939,21 +8528,26 @@ impl Engine {
                 if earlier_slot == slot {
                     return false;
                 }
-                let earlier_entry = self.storage.acl_entry(earlier_slot as usize);
+                let earlier_entry = self.shared.storage.acl_entry(earlier_slot as usize);
                 earlier_entry.object == object
-                    && self.storage.acl_identity(earlier_slot as usize, txn.txid)
+                    && self
+                        .shared
+                        .storage
+                        .acl_identity(earlier_slot as usize, txn.txid)
                         == (grantee, grantor)
             }) {
                 continue;
             }
-            let (privileges, grant_options) =
-                self.storage.acl_from(object, grantee, grantor, txn.txid);
-            let (schema, name) = self.storage.access_object_name_to(object, txn.txid);
+            let (privileges, grant_options) = self
+                .shared
+                .storage
+                .acl_from(object, grantee, grantor, txn.txid);
+            let (schema, name) = self.shared.storage.access_object_name_to(object, txn.txid);
             let grantee_name = (grantee != crate::storage::PUBLIC_ROLE)
-                .then(|| self.storage.role_name(grantee as usize, txn.txid));
-            let grantor_name = self.storage.role_name(grantor as usize, txn.txid);
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(
+                .then(|| self.shared.storage.role_name(grantee as usize, txn.txid));
+            let grantor_name = self.shared.storage.role_name(grantor as usize, txn.txid);
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(
                 txn.txid,
                 lsn,
                 &WalOp::SetObjectAcl {
@@ -7961,11 +8555,16 @@ impl Engine {
                     object_oid: match object.class {
                         crate::storage::AccessClass::Routine
                         | crate::storage::AccessClass::BuiltinRoutine => self
+                            .shared
                             .storage
                             .access_object_routine_oid(object)
                             .expect("journaled routine object has an OID"),
                         crate::storage::AccessClass::LargeObject => {
-                            self.storage.large_object(object.slot as usize).oid.get() as i32
+                            self.shared
+                                .storage
+                                .large_object(object.slot as usize)
+                                .oid
+                                .get() as i32
                         }
                         _ => 0,
                     },
@@ -7976,6 +8575,7 @@ impl Engine {
                     privileges,
                     grant_options,
                     order: self
+                        .shared
                         .storage
                         .object_acl_grant_order(object, grantee, grantor, txn.txid)
                         .expect("staged object ACL has a grant order"),
@@ -7994,15 +8594,26 @@ impl Engine {
             ) {
                 continue;
             }
-            let entry = self.storage.column_acl_entry(slot as usize);
+            let entry = self.shared.storage.column_acl_entry(slot as usize);
             let relation = entry.target.relation();
-            if self.storage.access_object_is_temporary(relation, txn.txid) {
+            if self
+                .shared
+                .storage
+                .access_object_is_temporary(relation, txn.txid)
+            {
                 continue;
             }
-            if !self.storage.access_object_visible_to(relation, txn.txid) {
+            if !self
+                .shared
+                .storage
+                .access_object_visible_to(relation, txn.txid)
+            {
                 continue;
             }
-            let (grantee, grantor) = self.storage.column_acl_identity(slot as usize, txn.txid);
+            let (grantee, grantor) = self
+                .shared
+                .storage
+                .column_acl_identity(slot as usize, txn.txid);
             if txn.ddl()[..position].iter().any(|earlier| {
                 let DdlUndo::ColumnAclChanged {
                     slot: earlier_slot, ..
@@ -8013,9 +8624,10 @@ impl Engine {
                 if earlier_slot == slot {
                     return false;
                 }
-                let earlier_entry = self.storage.column_acl_entry(earlier_slot as usize);
+                let earlier_entry = self.shared.storage.column_acl_entry(earlier_slot as usize);
                 earlier_entry.target == entry.target
                     && self
+                        .shared
                         .storage
                         .column_acl_identity(earlier_slot as usize, txn.txid)
                         == (grantee, grantor)
@@ -8023,15 +8635,19 @@ impl Engine {
                 continue;
             }
             let (privileges, grant_options) =
-                self.storage
+                self.shared
+                    .storage
                     .column_acl_from(entry.target, grantee, grantor, txn.txid);
-            let (schema, name) = self.storage.access_object_name_to(relation, txn.txid);
+            let (schema, name) = self
+                .shared
+                .storage
+                .access_object_name_to(relation, txn.txid);
             let column = entry.target.column();
             let grantee_name = (grantee != crate::storage::PUBLIC_ROLE)
-                .then(|| self.storage.role_name(grantee as usize, txn.txid));
-            let grantor_name = self.storage.role_name(grantor as usize, txn.txid);
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(
+                .then(|| self.shared.storage.role_name(grantee as usize, txn.txid));
+            let grantor_name = self.shared.storage.role_name(grantor as usize, txn.txid);
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(
                 txn.txid,
                 lsn,
                 &WalOp::SetColumnAcl {
@@ -8050,17 +8666,18 @@ impl Engine {
             }
         }
         let parameter_acl_staging = (|| {
-            for (parameter, expected) in self.storage.pending_parameter_acl_rows(txn.txid) {
+            for (parameter, expected) in self.shared.storage.pending_parameter_acl_rows(txn.txid) {
                 let mark = self.work.mark();
                 let result = (|| {
                     let image = self
+                        .shared
                         .storage
                         .snapshot_parameter_acl_row(parameter, txn.txid, &self.work)?;
                     if expected.is_none() && image.is_none() {
                         return Ok(());
                     }
-                    let lsn = self.storage.bump_lsn();
-                    self.wal.stage_reserved(
+                    let lsn = self.shared.storage.bump_lsn();
+                    self.shared.wal.stage_reserved(
                         txn.txid,
                         lsn,
                         &WalOp::SetParameterAcl {
@@ -8089,7 +8706,7 @@ impl Engine {
             }) {
                 continue;
             }
-            let entry = self.storage.builtin_routine_entry(usize::from(slot));
+            let entry = self.shared.storage.builtin_routine_entry(usize::from(slot));
             let image = entry.attributes_to(txn.txid);
             let Some(routine) = entry.routine else {
                 continue;
@@ -8097,8 +8714,8 @@ impl Engine {
             if image == entry.committed {
                 continue;
             }
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(
                 txn.txid,
                 lsn,
                 &WalOp::SetBuiltinRoutine {
@@ -8120,14 +8737,14 @@ impl Engine {
             ) {
                 continue;
             }
-            let entry = self.storage.default_acl_entry(slot as usize);
+            let entry = self.shared.storage.default_acl_entry(slot as usize);
             let expected = entry.committed;
             let image = entry.image_to(txn.txid);
             if expected == image {
                 continue;
             }
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(
                 txn.txid,
                 lsn,
                 &WalOp::SetDefaultAcl {
@@ -8146,7 +8763,7 @@ impl Engine {
                 continue;
             };
             if txn.ddl()[index + 1..].iter().any(|later| matches!(later, DdlUndo::PartitionTriggerAltered {slot: other, ..} if *other == slot)) {continue;}
-            let state = self.storage.partition_trigger_state(slot as usize);
+            let state = self.shared.storage.partition_trigger_state(slot as usize);
             let expected = state.committed;
             let image = state.image_to(txn.txid);
             if expected == image {
@@ -8156,6 +8773,7 @@ impl Engine {
                 .or(expected)
                 .expect("a changed inherited trigger has an image");
             if self
+                .shared
                 .storage
                 .table_def(selected.table.slot(), txn.txid)
                 .persistence
@@ -8163,8 +8781,8 @@ impl Engine {
             {
                 continue;
             }
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(
                 txn.txid,
                 lsn,
                 &WalOp::SetPartitionTrigger { expected, image },
@@ -8179,11 +8797,12 @@ impl Engine {
                 DdlUndo::DefaultAclChanged { .. } | DdlUndo::PartitionTriggerAltered { .. }
             )
         }) {
-            let value = core::num::NonZeroU64::new(self.storage.catalog_identity_sequence())
+            let value = core::num::NonZeroU64::new(self.shared.storage.catalog_identity_sequence())
                 .expect("a catalog change retains a positive creation reservation");
-            let lsn = self.storage.bump_lsn();
+            let lsn = self.shared.storage.bump_lsn();
             if let Err(error) =
-                self.wal
+                self.shared
+                    .wal
                     .stage_reserved(txn.txid, lsn, &WalOp::ReserveCatalogSequence(value))
             {
                 self.rollback_txn(txn, guc);
@@ -8194,13 +8813,14 @@ impl Engine {
         let subscription_origin_lsn = if subscription_advance_count == 0 {
             None
         } else {
-            let (staged_record_count, _) = self.wal.stage_stats(txn.txid);
+            let (staged_record_count, _) = self.shared.wal.stage_stats(txn.txid);
             // Each advance reserves a provisional position and adds a record;
             // a fresh stage also needs its database-scope and COMMIT records.
             let origin = subscription_advance_count
                 .checked_mul(2)
                 .and_then(|advances| {
-                    self.storage
+                    self.shared
+                        .storage
                         .lsn()
                         .checked_add(staged_record_count.max(1))?
                         .checked_add(advances)
@@ -8219,8 +8839,8 @@ impl Engine {
         };
         if let Some(origin_lsn) = subscription_origin_lsn {
             for advance in txn.subscription_advances() {
-                let lsn = self.storage.bump_lsn();
-                if let Err(error) = self.wal.stage_reserved(
+                let lsn = self.shared.storage.bump_lsn();
+                if let Err(error) = self.shared.wal.stage_reserved(
                     txn.txid,
                     lsn,
                     &WalOp::AdvanceSubscription {
@@ -8240,9 +8860,12 @@ impl Engine {
             && let Some(history) = txn.catalog_history.as_ref()
         {
             let staged = history.visit_rows(|relation, row| {
-                let lsn = self.storage.bump_lsn();
-                self.wal
-                    .stage_reserved(txn.txid, lsn, &WalOp::PreparedCatalogRow { relation, row })
+                let lsn = self.shared.storage.bump_lsn();
+                self.shared.wal.stage_reserved(
+                    txn.txid,
+                    lsn,
+                    &WalOp::PreparedCatalogRow { relation, row },
+                )
             });
             if let Err(error) = staged {
                 self.rollback_txn(txn, guc);
@@ -8252,10 +8875,10 @@ impl Engine {
         // Keep the publication object inside its startup-reserved buffer.
         // A full preceding batch is published before adding this transaction;
         // therefore a single transaction is the largest unpublishable unit.
-        let (_, staged_bytes) = self.wal.stage_stats(txn.txid);
+        let (_, staged_bytes) = self.shared.wal.stage_stats(txn.txid);
         let memory_catalog_lsn =
             if prepared_slot.is_none() && staged_bytes == 0 && txn.catalog_history.is_some() {
-                match self.storage.bump_lsn().resolve() {
+                match self.shared.storage.bump_lsn().resolve() {
                     Ok(position) => Some(position),
                     Err(error) => {
                         self.rollback_txn(txn, guc);
@@ -8282,16 +8905,17 @@ impl Engine {
         let boundary_bytes =
             prepared_slot.map_or_else(crate::wal::Wal::commit_boundary_bytes, |slot| {
                 crate::wal::Wal::prepare_boundary_bytes(
-                    self.prepared_transactions.slot(slot).metadata(),
+                    self.prepared_transactions().slot(slot).metadata(),
                 )
             });
         let next_batch_bytes = self
+            .shared
             .wal
             .pending_batch_bytes()
             .saturating_add(staged_bytes)
             .saturating_add(boundary_bytes as u64);
-        if self.wal_upload && next_batch_bytes > self.wal_seg_buf.capacity() as u64 {
-            if self.commit_progress == CommitProgressMode::Reactor {
+        if self.wal_upload() && next_batch_bytes > self.wal_upload_buffer_bytes as u64 {
+            if self.commit_progress() == CommitProgressMode::Reactor {
                 self.rollback_txn(txn, guc);
                 return Err(sql_err!(
                     sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -8303,17 +8927,18 @@ impl Engine {
                 return Err(error);
             }
         }
-        let queued = if self.wal_upload
-            && self.commit_progress == CommitProgressMode::Reactor
+        let queued = if self.wal_upload()
+            && self.commit_progress() == CommitProgressMode::Reactor
             && (prepared_slot.is_some() || staged_bytes != 0)
         {
             let identity = self.execution_identity();
-            match self
+            let reserved = self
+                .publisher()
                 .commit_queue
                 .as_mut()
                 .expect("object commit queue")
-                .reserve(guc, identity)
-            {
+                .reserve(guc, identity);
+            match reserved {
                 Ok(ticket) => Some(ticket),
                 Err(error) => {
                     self.rollback_txn(txn, guc);
@@ -8324,10 +8949,11 @@ impl Engine {
             None
         };
         if prepared_slot.is_none()
-            && let Err(error) = foreign::commit_session(&self.storage, txn.txid)
+            && let Err(error) = foreign::commit_session(&self.shared.storage, txn.txid)
         {
             if let Some(ticket) = queued {
-                self.commit_queue
+                self.publisher()
+                    .commit_queue
                     .as_mut()
                     .expect("reserved commit queue")
                     .cancel_reservation(ticket);
@@ -8337,15 +8963,18 @@ impl Engine {
         }
         let finish_result = match prepared_slot {
             Some(slot) => {
-                let metadata = self.prepared_transactions.slot(slot).metadata();
-                let records = &mut self.prepared_transactions.slot_mut(slot).records;
-                self.wal
-                    .prepare_stage(metadata, self.storage.lsn(), records)
+                let (mut prepared, shared) = self.prepared_with_shared();
+                let metadata = prepared.slot(slot).metadata();
+                let records = &mut prepared.slot_mut(slot).records;
+                shared
+                    .wal
+                    .prepare_stage(metadata, shared.storage.lsn(), records)
             }
-            None => self.wal.commit_stage_with_transaction_identity(
+            None => self.shared.wal.commit_stage_with_transaction_identity(
                 txn.txid,
-                self.storage.lsn(),
-                self.storage
+                self.shared.storage.lsn(),
+                self.shared
+                    .storage
                     .assigned_transaction_identity(txn.txid)
                     .is_some(),
             ),
@@ -8354,7 +8983,8 @@ impl Engine {
             Ok(lsn) => lsn,
             Err(error) => {
                 if let Some(ticket) = queued {
-                    self.commit_queue
+                    self.publisher()
+                        .commit_queue
                         .as_mut()
                         .expect("reserved commit queue")
                         .cancel_reservation(ticket);
@@ -8368,7 +8998,7 @@ impl Engine {
         if prepared_slot.is_none() {
             for undo in txn.ddl() {
                 if let Some(target) = txn::foreign_connection_target(undo) {
-                    self.storage.invalidate_foreign_connections(
+                    self.shared.storage.invalidate_foreign_connections(
                         target,
                         crate::storage::ForeignInvalidation::Everyone,
                     );
@@ -8385,40 +9015,48 @@ impl Engine {
                 "subscription origin WAL must name its transaction commit LSN"
             );
         }
-        self.storage.observe_lsn(commit_lsn);
+        self.shared.storage.observe_lsn(commit_lsn);
         // Acknowledge only the sequence generation this publication captured.
-        for i in 0..self.storage.sequence_count() {
-            self.storage.clear_sequence_value_dirty(i, txn.txid);
+        for i in 0..self.shared.storage.sequence_count() {
+            self.shared.storage.clear_sequence_value_dirty(i, txn.txid);
         }
-        for slot in 0..self.storage.index_count() {
+        for slot in 0..self.shared.storage.index_count() {
             if self
+                .shared
                 .storage
                 .index_visible_to(slot, txn.txid)
                 .is_some_and(|index| {
-                    self.storage.brin_maintenance_state(slot).index_created_at == index.created_at
+                    self.shared
+                        .storage
+                        .brin_maintenance_state(slot)
+                        .index_created_at
+                        == index.created_at
                 })
             {
-                self.storage.clear_brin_maintenance_dirty(slot);
+                self.shared.storage.clear_brin_maintenance_dirty(slot);
             }
         }
-        self.storage.acknowledge_index_counts(txn.txid);
+        self.shared.storage.acknowledge_index_counts(txn.txid);
         statistics_receipts.acknowledge();
-        self.wal.commit();
+        self.shared.wal.commit();
         if let txn::CommitTarget::CommitPrepared { slot, .. }
         | txn::CommitTarget::RollbackPrepared { slot, .. } = target
         {
-            self.prepared_transactions.claim_resolution(slot, txn.txid);
+            self.prepared_transactions()
+                .claim_resolution(slot, txn.txid);
         }
         let journal = prepared_slot.is_some() || staged_bytes != 0;
         let publication_lsn = if let Some(position) = memory_catalog_lsn {
             commit_lsn.max(position)
-        } else if !journal && self.wal_upload && self.commit_progress == CommitProgressMode::Reactor
+        } else if !journal
+            && self.wal_upload()
+            && self.commit_progress() == CommitProgressMode::Reactor
         {
             // Position zero denotes an absent deletion marker. Temporary data
             // needs a real position even before the first durable transaction.
-            let visible = self.storage.visible_lsn();
+            let visible = self.shared.storage.visible_lsn();
             if visible == 0 && (!txn.touched().is_empty() || !txn.ddl().is_empty()) {
-                self.storage.observe_lsn(1);
+                self.shared.storage.observe_lsn(1);
                 1
             } else {
                 visible
@@ -8435,16 +9073,21 @@ impl Engine {
                 txn::CommitBarrier::NoJournal
             },
         );
-        if let Some(ticket) = queued {
-            self.commit_queue
-                .as_mut()
-                .expect("reserved commit queue")
-                .stage(ticket, txn);
+        {
+            let mut publisher = self.publisher();
+            if let Some(ticket) = queued {
+                publisher
+                    .commit_queue
+                    .as_mut()
+                    .expect("reserved commit queue")
+                    .stage(ticket, txn);
+            }
+            publisher.unpromoted_commits = publisher
+                .unpromoted_commits
+                .checked_add(1)
+                .expect("staged commits are bounded by the startup transaction registry");
         }
-        self.unpromoted_commits = self
-            .unpromoted_commits
-            .checked_add(1)
-            .expect("staged commits are bounded by the startup transaction registry");
+
         self.complete_staged_commit(txn, guc)
     }
 
@@ -8460,20 +9103,30 @@ impl Engine {
         let _atomic_reads = self.atomic_block_read_scope();
         let _published = eval::funcs::system::retain_session_evaluation();
         let _evaluation = guc::enter_eval_scope(guc, txn);
-        let role = guc.current_identity().refresh(&self.storage, txn.txid);
-        let session = guc.session_identity().refresh(&self.storage, txn.txid);
+        let role = guc
+            .current_identity()
+            .refresh(&self.shared.storage, txn.txid);
+        let session = guc
+            .session_identity()
+            .refresh(&self.shared.storage, txn.txid);
         eval::funcs::system::set_session_user(session);
         eval::funcs::system::set_current_user(role);
-        let path = self
-            .storage
-            .compute_path(guc.search_path().as_str(), role.as_str(), txn.txid);
-        let prior = self.storage.swap_path(path);
+        let path =
+            self.shared
+                .storage
+                .compute_path(guc.search_path().as_str(), role.as_str(), txn.txid);
+        let prior = self.shared.storage.swap_path(path);
         guc.publish_datetime_input();
         if let Some(database) = self
+            .shared
             .storage
-            .database_slot_by_oid(self.storage.current_database_oid(), txn.txid)
+            .database_slot_by_oid(self.shared.storage.current_database_oid(), txn.txid)
         {
-            let name = self.storage.database_definition(database, txn.txid).name;
+            let name = self
+                .shared
+                .storage
+                .database_definition(database, txn.txid)
+                .name;
             eval::funcs::system::set_current_database(name.as_str());
         }
         let command = txn.concurrent_index.take();
@@ -8485,7 +9138,7 @@ impl Engine {
             Some(target) => self.finish_txn(txn, guc, target),
             None => self.complete_staged_commit(txn, guc),
         };
-        self.storage.swap_path(prior);
+        self.shared.storage.swap_path(prior);
         if result.is_err() {
             txn.concurrent_index = command;
         }
@@ -8509,12 +9162,13 @@ impl Engine {
         }
         if let Some(ticket) = staged.queue {
             self.promote_ready_commits()?;
-            if self
+            let received = self
+                .publisher()
                 .commit_queue
                 .as_mut()
                 .expect("queued commit receipt")
-                .receipt(ticket, txn, guc)?
-            {
+                .receipt(ticket, txn, guc)?;
+            if received {
                 return Ok(());
             }
             query::disarm_timeout();
@@ -8523,10 +9177,10 @@ impl Engine {
                 "commit is waiting for object storage"
             ));
         }
-        if self.wal_upload
-            && self.commit_progress == CommitProgressMode::Reactor
+        if self.wal_upload()
+            && self.commit_progress() == CommitProgressMode::Reactor
             && staged.barrier == txn::CommitBarrier::Journal
-            && staged.lsn > self.durable_lsn
+            && staged.lsn > self.durable_lsn()
         {
             query::disarm_timeout();
             return Err(sql_err!(
@@ -8535,20 +9189,22 @@ impl Engine {
             ));
         }
         let prepared = match staged.target {
-            txn::CommitTarget::CommitPrepared { slot, .. } => {
-                Some((self.prepared_transactions.slot(slot).transaction.txid, true))
-            }
+            txn::CommitTarget::CommitPrepared { slot, .. } => Some((
+                self.prepared_transactions().slot(slot).transaction.txid,
+                true,
+            )),
             txn::CommitTarget::RollbackPrepared { slot, .. } => Some((
-                self.prepared_transactions.slot(slot).transaction.txid,
+                self.prepared_transactions().slot(slot).transaction.txid,
                 false,
             )),
             _ => None,
         };
-        if let Err(error) = self
+        let begun = self
+            .publisher()
             .transaction_publication
-            .begin(txn.txid, prepared, staged.lsn)
-        {
-            self.fatal_commit_failure = Some(SqlError {
+            .begin(txn.txid, prepared, staged.lsn);
+        if let Err(error) = begun {
+            let _ = self.fatal_commit_failure.set(SqlError {
                 sqlstate: error.sqlstate,
                 message: error.message.clone(),
             });
@@ -8556,15 +9212,16 @@ impl Engine {
         }
         let mut installation = None;
         let result = (|| {
-            if self.wal_upload
-                && self.commit_progress == CommitProgressMode::Inline
+            if self.wal_upload()
+                && self.commit_progress() == CommitProgressMode::Inline
                 && staged.barrier == txn::CommitBarrier::Journal
-                && staged.lsn > self.durable_lsn
+                && staged.lsn > self.durable_lsn()
             {
                 self.commit_wal()?;
             }
             installation = Some(
-                self.storage
+                self.shared
+                    .storage
                     .begin_transaction_installation(txn.txid, staged.lsn)?,
             );
             if !matches!(staged.target, txn::CommitTarget::Prepare { .. }) {
@@ -8575,7 +9232,7 @@ impl Engine {
                 }
                 if let txn::CommitTarget::CommitPrepared { slot, .. } = staged.target
                     && let Some(history) = self
-                        .prepared_transactions
+                        .prepared_transactions()
                         .slot_mut(slot)
                         .transaction
                         .catalog_history
@@ -8591,25 +9248,27 @@ impl Engine {
                     txn.take_staged_commit();
                     guc.commit_transaction();
                     let prepared_transaction = txn.txid;
-                    self.storage.prepare_transaction_locks(txn.txid);
+                    self.shared.storage.prepare_transaction_locks(txn.txid);
                     let first_lsn = self
-                        .prepared_transactions
+                        .prepared_transactions()
                         .slot(slot)
                         .first_lsn()
                         .expect("prepared transaction owns its database-scope WAL record");
-                    self.prepared_transactions
+                    self.prepared_transactions()
                         .set_lsn_range(slot, first_lsn, staged.lsn);
                     txn.invalidate_prepared_plan_inputs();
                     txn.swap_prepared_state(
-                        &mut self.prepared_transactions.slot_mut(slot).transaction,
+                        &mut self.prepared_transactions().slot_mut(slot).transaction,
                     );
                     txn.clear();
-                    self.storage.wake_transaction_waiters(prepared_transaction);
+                    self.shared
+                        .storage
+                        .wake_transaction_waiters(prepared_transaction);
                     Ok(())
                 }
                 target => {
                     txn.take_staged_commit();
-                    self.storage.end_transaction_snapshots(
+                    self.shared.storage.end_transaction_snapshots(
                         txn.txid,
                         crate::storage::SnapshotCleanup::Schedule,
                     );
@@ -8643,15 +9302,16 @@ impl Engine {
             if let txn::CommitTarget::CommitPrepared { slot, .. }
             | txn::CommitTarget::RollbackPrepared { slot, .. } = staged.target
             {
-                self.prepared_transactions.release(slot);
+                self.prepared_transactions().release(slot);
             }
-            let publication = self.transaction_publication.complete();
+            let publication = self.publisher().transaction_publication.complete();
             debug_assert_eq!(publication.lsn, staged.lsn);
             if !matches!(staged.target, txn::CommitTarget::Prepare { .. }) {
                 for (transaction, committed) in publication.transactions() {
-                    self.storage
+                    self.shared
+                        .storage
                         .finish_transaction_identity(transaction, committed);
-                    release_transaction_locks(&self.storage, transaction);
+                    release_transaction_locks(&self.shared.storage, transaction);
                 }
             }
             installation
@@ -8659,15 +9319,15 @@ impl Engine {
                 .expect("successful publication owns reader admission")
                 .complete();
         }
-        self.unpromoted_commits -= 1;
+        self.publisher().unpromoted_commits -= 1;
         if let Err(error) = &result {
-            self.transaction_publication.require_recovery();
-            if self.fatal_commit_failure.is_none() {
+            self.publisher().transaction_publication.require_recovery();
+            if self.fatal_commit_failure.get().is_none() {
                 crate::logging::error_args(
                     "committed_state_publication_failed",
                     format_args!("{}: {}", error.sqlstate, error.message.as_str()),
                 );
-                self.fatal_commit_failure = Some(SqlError {
+                let _ = self.fatal_commit_failure.set(SqlError {
                     sqlstate: error.sqlstate,
                     message: error.message.clone(),
                 });
@@ -8677,12 +9337,18 @@ impl Engine {
     }
 
     fn promote_ready_commits(&mut self) -> Result<(), SqlError> {
-        while let Some(ticket) = self
-            .commit_queue
-            .as_ref()
-            .and_then(|queue| queue.next_ready(self.durable_lsn))
-        {
+        loop {
+            let durable = self.durable_lsn();
+            let ready = self
+                .publisher()
+                .commit_queue
+                .as_ref()
+                .and_then(|queue| queue.next_ready(durable));
+            let Some(ticket) = ready else {
+                break;
+            };
             let mut work = self
+                .publisher()
                 .commit_queue
                 .as_mut()
                 .expect("ready commit queue")
@@ -8693,54 +9359,42 @@ impl Engine {
             let result = self.finish_pending_transaction(&mut work.transaction, &work.guc);
             self.restore_execution_identity(prior);
             let _ = self.replace_read_owner(read_owner);
-            self.commit_queue
+            self.publisher()
+                .commit_queue
                 .as_mut()
                 .expect("working commit queue")
                 .finish_work(ticket, work, result);
-            if self.fatal_commit_failure.is_some() {
+            if self.fatal_commit_failure.get().is_some() {
                 return Err(sql_err!(
                     sqlstate::TRANSACTION_RESOLUTION_UNKNOWN,
                     "commit completion requires recovery"
                 ));
             }
         }
-        let frontier = self
-            .commit_queue
-            .as_ref()
-            .and_then(commit::Queue::first_staged_lsn)
-            .map_or(self.durable_lsn, |lsn| self.durable_lsn.min(lsn - 1));
-        let frontier = self
-            .transaction_publication
-            .pending_lsn()
-            .map_or(frontier, |lsn| frontier.min(lsn.saturating_sub(1)));
-        self.storage.advance_visible_lsn(frontier)?;
-        Ok(())
-    }
-
-    pub(crate) fn fatal_commit_failure(&self) -> Option<&SqlError> {
-        self.fatal_commit_failure.as_ref()
-    }
-
-    fn check_publication_health(&self) -> Result<(), SqlError> {
-        if self.fatal_commit_failure.is_some() {
-            return Err(sql_err!(
-                sqlstate::TRANSACTION_RESOLUTION_UNKNOWN,
-                "commit completion requires recovery; connection must close"
-            ));
-        }
+        let durable = self.durable_lsn();
+        let frontier = {
+            let publisher = self.publisher();
+            let frontier = publisher
+                .commit_queue
+                .as_ref()
+                .and_then(commit::Queue::first_staged_lsn)
+                .map_or(durable, |lsn| durable.min(lsn - 1));
+            publisher
+                .transaction_publication
+                .pending_lsn()
+                .map_or(frontier, |lsn| frontier.min(lsn.saturating_sub(1)))
+        };
+        self.shared.storage.advance_visible_lsn(frontier)?;
         Ok(())
     }
 
     #[cfg(test)]
-    fn observe_publication(&self, point: commit::PublicationPoint) -> Result<(), SqlError> {
-        if let Some((observe, transaction)) = self.publication_observer {
+    fn observe_publication(&mut self, point: commit::PublicationPoint) -> Result<(), SqlError> {
+        let observer = self.publisher().publication_observer;
+        if let Some((observe, transaction)) = observer {
             observe(self, point, transaction)?;
         }
         Ok(())
-    }
-
-    pub(crate) fn staged_commits_pending(&self) -> bool {
-        self.unpromoted_commits != 0
     }
 
     /// Promotes an already-durable transaction's live overlays. Ordinary
@@ -8753,28 +9407,32 @@ impl Engine {
         guc: Option<&GucState>,
     ) -> Result<(), SqlError> {
         assert!(
-            self.transaction_publication.owns(txn.txid),
+            self.publisher().transaction_publication.owns(txn.txid),
             "durable promotion retains its transaction owner"
         );
-        self.storage.publish_plan_invalidations(txn.plan_events());
-        self.commit_altered_tables.clear();
-        self.commit_index_tables.clear();
+        self.shared
+            .storage
+            .publish_plan_invalidations(txn.plan_events());
+        self.publisher().commit_altered_tables.clear();
+        self.publisher().commit_index_tables.clear();
         for undo in txn.ddl() {
             let DdlUndo::TableAltered(change) = *undo else {
                 continue;
             };
             let slot = change.table();
             if self
+                .publisher()
                 .commit_altered_tables
                 .iter()
                 .any(|&(existing, _)| existing == slot)
             {
                 continue;
             }
-            let Some(rewrote_rows) = self.storage.commit_table_def(change)? else {
+            let Some(rewrote_rows) = self.shared.storage.commit_table_def(change)? else {
                 continue;
             };
-            self.commit_altered_tables
+            self.publisher()
+                .commit_altered_tables
                 .push((slot, rewrote_rows))
                 .expect("commit table scratch matches transaction DDL capacity");
         }
@@ -8783,14 +9441,17 @@ impl Engine {
         for &(table, rowid, _) in txn.touched() {
             let table = table as usize;
             if self
+                .publisher()
                 .commit_altered_tables
                 .iter()
                 .any(|&(altered, rewrote_rows)| altered == table && rewrote_rows)
             {
-                self.storage
+                self.shared
+                    .storage
                     .publish_row(table, rowid, txn.txid, commit_lsn, true)?;
             } else {
-                self.storage
+                self.shared
+                    .storage
                     .publish_row(table, rowid, txn.txid, commit_lsn, false)?;
             }
             #[cfg(test)]
@@ -8801,8 +9462,8 @@ impl Engine {
                 // Promote the transaction's uncommitted DDL into the committed
                 // catalog now that the journal is durable.
                 DdlUndo::Created(slot) => {
-                    self.storage.commit_create(*slot as usize);
-                    self.storage.commit_object_owner(
+                    self.shared.storage.commit_create(*slot as usize);
+                    self.shared.storage.commit_object_owner(
                         crate::storage::AccessObject {
                             class: crate::storage::AccessClass::Table,
                             slot: *slot as u16,
@@ -8812,115 +9473,150 @@ impl Engine {
                 }
                 DdlUndo::Dropped(undo) => {
                     if self
+                        .shared
                         .storage
                         .finish_table_drop(*undo, crate::storage::CatalogDdlDecision::Commit)
                         .is_some()
                     {
-                        self.storage.commit_indexes_for(undo.slot(), txn.txid)?;
+                        self.shared
+                            .storage
+                            .commit_indexes_for(undo.slot(), txn.txid)?;
                     }
                 }
                 DdlUndo::TableAltered(_) => {}
-                DdlUndo::ViewChanged(publication) => self.storage.finish_view_publication(
+                DdlUndo::ViewChanged(publication) => self.shared.storage.finish_view_publication(
                     publication.clone(),
                     crate::storage::CatalogDdlDecision::Commit,
                 ),
-                DdlUndo::ViewDropped(undo) => self.storage.commit_view_drop(*undo),
+                DdlUndo::ViewDropped(undo) => self.shared.storage.commit_view_drop(*undo),
                 DdlUndo::MatviewPopulationChanged(undo) => self
+                    .shared
                     .storage
                     .finish_matview_population(*undo, crate::storage::CatalogDdlDecision::Commit),
                 DdlUndo::RuleChanged {
                     publication,
                     prior_table_rule_txid,
-                } => self.storage.finish_rule_publication(
+                } => self.shared.storage.finish_rule_publication(
                     *publication,
                     *prior_table_rule_txid,
                     crate::storage::CatalogDdlDecision::Commit,
                 ),
-                DdlUndo::RuleAltered(undo) => self.storage.commit_rule_alter(*undo),
-                DdlUndo::RuleDropped(undo) => self.storage.commit_rule_drop(*undo),
+                DdlUndo::RuleAltered(undo) => self.shared.storage.commit_rule_alter(*undo),
+                DdlUndo::RuleDropped(undo) => self.shared.storage.commit_rule_drop(*undo),
                 DdlUndo::RoutineChanged(change) => self
+                    .shared
                     .storage
                     .finish_routine_change(*change, crate::storage::CatalogDdlDecision::Commit),
-                DdlUndo::CastCreated(slot) => self.storage.commit_cast_create(*slot as usize),
-                DdlUndo::CastDropped(slot) => self.storage.commit_cast_drop(*slot as usize),
+                DdlUndo::CastCreated(slot) => {
+                    self.shared.storage.commit_cast_create(*slot as usize)
+                }
+                DdlUndo::CastDropped(slot) => self.shared.storage.commit_cast_drop(*slot as usize),
                 DdlUndo::OperatorCreated(slot) => {
-                    self.storage.commit_operator_create(*slot as usize)
+                    self.shared.storage.commit_operator_create(*slot as usize)
                 }
                 DdlUndo::CollationCreated(slot) => {
-                    self.storage.commit_collation_create(*slot as usize)
+                    self.shared.storage.commit_collation_create(*slot as usize)
                 }
                 DdlUndo::CollationAltered { slot, .. } => self
+                    .shared
                     .storage
                     .commit_collation_alter(*slot as usize, txn.txid),
                 DdlUndo::CollationDropped(slot) => {
-                    self.storage.commit_collation_drop(*slot as usize)
+                    self.shared.storage.commit_collation_drop(*slot as usize)
                 }
                 DdlUndo::ConversionCreated(slot) => {
-                    self.storage.commit_conversion_create(*slot as usize)
+                    self.shared.storage.commit_conversion_create(*slot as usize)
                 }
                 DdlUndo::ConversionAltered { slot, .. } => self
+                    .shared
                     .storage
                     .commit_conversion_alter(*slot as usize, txn.txid),
                 DdlUndo::ConversionDropped(slot) => {
-                    self.storage.commit_conversion_drop(*slot as usize)
+                    self.shared.storage.commit_conversion_drop(*slot as usize)
                 }
-                DdlUndo::TextSearchCreated(slot) => {
-                    self.storage.commit_text_search_create(*slot as usize)
-                }
+                DdlUndo::TextSearchCreated(slot) => self
+                    .shared
+                    .storage
+                    .commit_text_search_create(*slot as usize),
                 DdlUndo::TextSearchAltered { slot, .. } => self
+                    .shared
                     .storage
                     .commit_text_search_alter(*slot as usize, txn.txid),
                 DdlUndo::TextSearchDropped(slot) => {
-                    self.storage.commit_text_search_drop(*slot as usize)
+                    self.shared.storage.commit_text_search_drop(*slot as usize)
                 }
-                DdlUndo::EventTriggerCreated(slot) => {
-                    self.storage.commit_event_trigger_create(*slot as usize)
-                }
+                DdlUndo::EventTriggerCreated(slot) => self
+                    .shared
+                    .storage
+                    .commit_event_trigger_create(*slot as usize),
                 DdlUndo::EventTriggerAltered { slot, .. } => self
+                    .shared
                     .storage
                     .commit_event_trigger_alter(*slot as usize, txn.txid),
-                DdlUndo::EventTriggerDropped(slot) => {
-                    self.storage.commit_event_trigger_drop(*slot as usize)
+                DdlUndo::EventTriggerDropped(slot) => self
+                    .shared
+                    .storage
+                    .commit_event_trigger_drop(*slot as usize),
+                DdlUndo::OperatorAltered { slot, .. } => self
+                    .shared
+                    .storage
+                    .commit_operator_alter(*slot as usize, txn.txid),
+                DdlUndo::OperatorDropped(slot) => {
+                    self.shared.storage.commit_operator_drop(*slot as usize)
                 }
-                DdlUndo::OperatorAltered { slot, .. } => {
-                    self.storage.commit_operator_alter(*slot as usize, txn.txid)
-                }
-                DdlUndo::OperatorDropped(slot) => self.storage.commit_operator_drop(*slot as usize),
-                DdlUndo::OperatorFamilyCreated(slot) => {
-                    self.storage.commit_operator_family_create(*slot as usize)
-                }
+                DdlUndo::OperatorFamilyCreated(slot) => self
+                    .shared
+                    .storage
+                    .commit_operator_family_create(*slot as usize),
                 DdlUndo::OperatorFamilyAltered { slot, .. } => self
+                    .shared
                     .storage
                     .commit_operator_family_alter(*slot as usize, txn.txid),
-                DdlUndo::OperatorFamilyDropped(slot) => {
-                    self.storage.commit_operator_family_drop(*slot as usize)
-                }
-                DdlUndo::OperatorClassCreated(slot) => {
-                    self.storage.commit_operator_class_create(*slot as usize)
-                }
+                DdlUndo::OperatorFamilyDropped(slot) => self
+                    .shared
+                    .storage
+                    .commit_operator_family_drop(*slot as usize),
+                DdlUndo::OperatorClassCreated(slot) => self
+                    .shared
+                    .storage
+                    .commit_operator_class_create(*slot as usize),
                 DdlUndo::OperatorClassAltered { slot, .. } => self
+                    .shared
                     .storage
                     .commit_operator_class_alter(*slot as usize, txn.txid),
-                DdlUndo::OperatorClassDropped(slot) => {
-                    self.storage.commit_operator_class_drop(*slot as usize)
+                DdlUndo::OperatorClassDropped(slot) => self
+                    .shared
+                    .storage
+                    .commit_operator_class_drop(*slot as usize),
+                DdlUndo::TriggerCreated(slot) => {
+                    self.shared.storage.commit_trigger_create(*slot as usize)
                 }
-                DdlUndo::TriggerCreated(slot) => self.storage.commit_trigger_create(*slot as usize),
-                DdlUndo::TriggerDropped(slot) => self.storage.commit_trigger_drop(*slot as usize),
-                DdlUndo::TriggerAltered { slot, .. } => {
-                    self.storage.commit_trigger_alter(*slot as usize, txn.txid)
+                DdlUndo::TriggerDropped(slot) => {
+                    self.shared.storage.commit_trigger_drop(*slot as usize)
                 }
+                DdlUndo::TriggerAltered { slot, .. } => self
+                    .shared
+                    .storage
+                    .commit_trigger_alter(*slot as usize, txn.txid),
                 DdlUndo::PartitionTriggerAltered { slot, .. } => self
+                    .shared
                     .storage
                     .commit_partition_trigger_state(*slot as usize, txn.txid),
-                DdlUndo::PolicyCreated(slot) => self.storage.commit_policy_create(*slot as usize),
-                DdlUndo::PolicyDropped(slot) => self.storage.commit_policy_drop(*slot as usize),
-                DdlUndo::PolicyAltered { slot, .. } => {
-                    self.storage.commit_policy_alter(*slot as usize, txn.txid)
+                DdlUndo::PolicyCreated(slot) => {
+                    self.shared.storage.commit_policy_create(*slot as usize)
                 }
+                DdlUndo::PolicyDropped(slot) => {
+                    self.shared.storage.commit_policy_drop(*slot as usize)
+                }
+                DdlUndo::PolicyAltered { slot, .. } => self
+                    .shared
+                    .storage
+                    .commit_policy_alter(*slot as usize, txn.txid),
                 DdlUndo::StatisticsCreated(slot) => {
-                    self.storage
+                    self.shared
+                        .storage
                         .commit_extended_statistics_create(*slot as usize);
-                    self.storage.commit_object_owner(
+                    self.shared.storage.commit_object_owner(
                         crate::storage::AccessObject {
                             class: crate::storage::AccessClass::Statistics,
                             slot: *slot as u16,
@@ -8928,132 +9624,162 @@ impl Engine {
                         txn.txid,
                     );
                 }
-                DdlUndo::StatisticsDropped(slot) => {
-                    self.storage.commit_extended_statistics_drop(*slot as usize)
-                }
+                DdlUndo::StatisticsDropped(slot) => self
+                    .shared
+                    .storage
+                    .commit_extended_statistics_drop(*slot as usize),
                 DdlUndo::StatisticsAltered { slot, .. } => self
+                    .shared
                     .storage
                     .commit_extended_statistics_alter(*slot as usize, txn.txid),
                 DdlUndo::StatisticsKeysAltered { slot, .. } => self
+                    .shared
                     .storage
                     .commit_extended_statistics_alter(*slot as usize, txn.txid),
                 DdlUndo::PublicationCreated(slot) => {
                     let slot = *slot as usize;
-                    self.storage.commit_publication_create(slot);
-                    self.storage.commit_publication_owner(slot, txn.txid);
+                    self.shared.storage.commit_publication_create(slot);
+                    self.shared.storage.commit_publication_owner(slot, txn.txid);
                 }
                 DdlUndo::PublicationDropped(slot) => {
-                    self.storage.commit_publication_drop(*slot as usize)
+                    self.shared.storage.commit_publication_drop(*slot as usize)
                 }
                 DdlUndo::PublicationAltered { slot, .. } => self
+                    .shared
                     .storage
                     .commit_publication_alter(*slot as usize, txn.txid),
                 DdlUndo::PublicationOwnerChanged { slot, .. } => self
+                    .shared
                     .storage
                     .commit_publication_owner(*slot as usize, txn.txid),
                 DdlUndo::PublicationRenamed { slot, .. } => self
+                    .shared
                     .storage
                     .commit_publication_rename(*slot as usize, txn.txid),
                 DdlUndo::ForeignDataWrapperCreated(slot) => {
-                    self.storage.foreign_catalog_commit_create(
+                    self.shared.storage.foreign_catalog_commit_create(
                         crate::storage::foreign::ForeignObjectClass::Wrapper,
                         *slot as usize,
                     )
                 }
                 DdlUndo::ForeignDataWrapperAltered { slot, .. } => {
-                    self.storage.foreign_catalog_commit_alter(
+                    self.shared.storage.foreign_catalog_commit_alter(
                         crate::storage::foreign::ForeignObjectClass::Wrapper,
                         *slot as usize,
                         txn.txid,
                     )
                 }
                 DdlUndo::ForeignDataWrapperDropped(slot) => {
-                    self.storage.foreign_catalog_commit_drop(
+                    self.shared.storage.foreign_catalog_commit_drop(
                         crate::storage::foreign::ForeignObjectClass::Wrapper,
                         *slot as usize,
                     )
                 }
-                DdlUndo::ForeignServerCreated(slot) => self.storage.foreign_catalog_commit_create(
-                    crate::storage::foreign::ForeignObjectClass::Server,
-                    *slot as usize,
-                ),
+                DdlUndo::ForeignServerCreated(slot) => {
+                    self.shared.storage.foreign_catalog_commit_create(
+                        crate::storage::foreign::ForeignObjectClass::Server,
+                        *slot as usize,
+                    )
+                }
                 DdlUndo::ForeignServerAltered { slot, .. } => {
-                    self.storage.foreign_catalog_commit_alter(
+                    self.shared.storage.foreign_catalog_commit_alter(
                         crate::storage::foreign::ForeignObjectClass::Server,
                         *slot as usize,
                         txn.txid,
                     )
                 }
-                DdlUndo::ForeignServerDropped(slot) => self.storage.foreign_catalog_commit_drop(
-                    crate::storage::foreign::ForeignObjectClass::Server,
-                    *slot as usize,
-                ),
-                DdlUndo::UserMappingCreated(slot) => self.storage.foreign_catalog_commit_create(
-                    crate::storage::foreign::ForeignObjectClass::Mapping,
-                    *slot as usize,
-                ),
+                DdlUndo::ForeignServerDropped(slot) => {
+                    self.shared.storage.foreign_catalog_commit_drop(
+                        crate::storage::foreign::ForeignObjectClass::Server,
+                        *slot as usize,
+                    )
+                }
+                DdlUndo::UserMappingCreated(slot) => {
+                    self.shared.storage.foreign_catalog_commit_create(
+                        crate::storage::foreign::ForeignObjectClass::Mapping,
+                        *slot as usize,
+                    )
+                }
                 DdlUndo::UserMappingAltered { slot, .. } => {
-                    self.storage.foreign_catalog_commit_alter(
+                    self.shared.storage.foreign_catalog_commit_alter(
                         crate::storage::foreign::ForeignObjectClass::Mapping,
                         *slot as usize,
                         txn.txid,
                     )
                 }
-                DdlUndo::UserMappingDropped(slot) => self.storage.foreign_catalog_commit_drop(
-                    crate::storage::foreign::ForeignObjectClass::Mapping,
-                    *slot as usize,
-                ),
-                DdlUndo::ForeignTableCreated(slot) => self.storage.foreign_catalog_commit_create(
-                    crate::storage::foreign::ForeignObjectClass::Table,
-                    *slot as usize,
-                ),
+                DdlUndo::UserMappingDropped(slot) => {
+                    self.shared.storage.foreign_catalog_commit_drop(
+                        crate::storage::foreign::ForeignObjectClass::Mapping,
+                        *slot as usize,
+                    )
+                }
+                DdlUndo::ForeignTableCreated(slot) => {
+                    self.shared.storage.foreign_catalog_commit_create(
+                        crate::storage::foreign::ForeignObjectClass::Table,
+                        *slot as usize,
+                    )
+                }
                 DdlUndo::ForeignTableAltered { slot, .. } => {
-                    self.storage.foreign_catalog_commit_alter(
+                    self.shared.storage.foreign_catalog_commit_alter(
                         crate::storage::foreign::ForeignObjectClass::Table,
                         *slot as usize,
                         txn.txid,
                     )
                 }
-                DdlUndo::ForeignTableDropped(slot) => self.storage.foreign_catalog_commit_drop(
-                    crate::storage::foreign::ForeignObjectClass::Table,
-                    *slot as usize,
-                ),
+                DdlUndo::ForeignTableDropped(slot) => {
+                    self.shared.storage.foreign_catalog_commit_drop(
+                        crate::storage::foreign::ForeignObjectClass::Table,
+                        *slot as usize,
+                    )
+                }
                 DdlUndo::ForeignOwnerChanged { class, slot, .. } => self
+                    .shared
                     .storage
                     .commit_foreign_catalog_owner(*class, *slot as usize, txn.txid),
-                DdlUndo::SubscriptionCreated(slot) => {
-                    self.storage.commit_subscription_create(*slot as usize)
-                }
+                DdlUndo::SubscriptionCreated(slot) => self
+                    .shared
+                    .storage
+                    .commit_subscription_create(*slot as usize),
                 DdlUndo::SubscriptionDropped(slot) => {
-                    self.storage.commit_subscription_drop(*slot as usize)
+                    self.shared.storage.commit_subscription_drop(*slot as usize)
                 }
                 DdlUndo::SubscriptionEnabled { slot, .. } => self
+                    .shared
                     .storage
                     .commit_subscription_enabled(*slot as usize, txn.txid),
                 DdlUndo::SubscriptionBootstrapChanged { slot, .. } => self
+                    .shared
                     .storage
                     .commit_subscription_bootstrap(*slot as usize, txn.txid),
-                DdlUndo::SubscriptionRelationsChanged => {
-                    self.storage.commit_subscription_relation_refresh(txn.txid)
-                }
+                DdlUndo::SubscriptionRelationsChanged => self
+                    .shared
+                    .storage
+                    .commit_subscription_relation_refresh(txn.txid),
                 DdlUndo::SubscriptionDefinitionChanged { slot, .. } => self
+                    .shared
                     .storage
                     .commit_subscription_definition(*slot as usize, txn.txid),
                 DdlUndo::SubscriptionOwnerChanged { slot, .. } => self
+                    .shared
                     .storage
                     .commit_subscription_owner(*slot as usize, txn.txid),
                 DdlUndo::SubscriptionRenamed { slot, .. } => self
+                    .shared
                     .storage
                     .commit_subscription_rename(*slot as usize, txn.txid),
                 DdlUndo::MatviewChanged(change) => self
+                    .shared
                     .storage
                     .finish_matview_change(*change, crate::storage::CatalogDdlDecision::Commit),
                 DdlUndo::SequenceChanged(change) => self
+                    .shared
                     .storage
                     .finish_sequence_change(*change, crate::storage::CatalogDdlDecision::Commit),
                 DdlUndo::LargeObjectCreated(slot) => {
-                    self.storage.commit_large_object_create(*slot as usize);
-                    self.storage.commit_object_owner(
+                    self.shared
+                        .storage
+                        .commit_large_object_create(*slot as usize);
+                    self.shared.storage.commit_object_owner(
                         crate::storage::AccessObject {
                             class: crate::storage::AccessClass::LargeObject,
                             slot: *slot as u16,
@@ -9062,213 +9788,262 @@ impl Engine {
                     );
                 }
                 DdlUndo::LargeObjectDropped(slot) => {
-                    self.storage.commit_large_object_drop(*slot as usize)
+                    self.shared.storage.commit_large_object_drop(*slot as usize)
                 }
                 DdlUndo::DomainCreated(undo) => {
-                    self.storage
+                    self.shared
+                        .storage
                         .finish_type_ddl(*undo, crate::storage::TypeDdlDecision::Commit);
                 }
                 DdlUndo::DomainDropped(undo) => self
+                    .shared
                     .storage
                     .finish_type_ddl(*undo, crate::storage::TypeDdlDecision::Commit),
                 DdlUndo::DomainAltered(prior) => {
-                    self.storage.commit_domain_alter(prior.target())?
+                    self.shared.storage.commit_domain_alter(prior.target())?
                 }
                 DdlUndo::EnumCreated(undo) => {
-                    self.storage
+                    self.shared
+                        .storage
                         .finish_type_ddl(*undo, crate::storage::TypeDdlDecision::Commit);
                 }
                 DdlUndo::EnumDropped(undo) => self
+                    .shared
                     .storage
                     .finish_type_ddl(*undo, crate::storage::TypeDdlDecision::Commit),
                 DdlUndo::CompositeCreated(undo) => {
-                    self.storage
+                    self.shared
+                        .storage
                         .finish_type_ddl(*undo, crate::storage::TypeDdlDecision::Commit);
                 }
                 DdlUndo::CompositeAltered(prior) => {
-                    self.storage.commit_composite_alter(prior.target())?
+                    self.shared.storage.commit_composite_alter(prior.target())?
                 }
                 DdlUndo::CompositeDropped(undo) => self
+                    .shared
                     .storage
                     .finish_type_ddl(*undo, crate::storage::TypeDdlDecision::Commit),
-                DdlUndo::EnumAltered(prior) => self.storage.commit_enum_alter(prior.target())?,
+                DdlUndo::EnumAltered(prior) => {
+                    self.shared.storage.commit_enum_alter(prior.target())?
+                }
                 DdlUndo::IndexCreated(slot) => {
                     let slot = *slot as usize;
-                    self.storage.publish_index_create(slot, txn.txid)?;
-                    self.storage.commit_object_owner(
+                    self.shared.storage.publish_index_create(slot, txn.txid)?;
+                    self.shared.storage.commit_object_owner(
                         crate::storage::AccessObject {
                             class: crate::storage::AccessClass::Index,
                             slot: slot as u16,
                         },
                         txn.txid,
                     );
-                    if let Some(table) = self.storage.index_table_slot(slot)
-                        && !self.commit_index_tables.contains(&table)
+                    if let Some(table) = self.shared.storage.index_table_slot(slot)
+                        && !self.publisher().commit_index_tables.contains(&table)
                     {
-                        self.commit_index_tables
+                        self.publisher()
+                            .commit_index_tables
                             .push(table)
                             .expect("commit index scratch matches transaction DDL capacity");
                     }
                 }
                 DdlUndo::IndexDropped(slot) => {
                     let slot = *slot as usize;
-                    let table = self.storage.index_table_slot(slot);
-                    self.storage.publish_index_drop(slot, txn.txid)?;
+                    let table = self.shared.storage.index_table_slot(slot);
+                    self.shared.storage.publish_index_drop(slot, txn.txid)?;
                     if let Some(table) = table
-                        && !self.commit_index_tables.contains(&table)
+                        && !self.publisher().commit_index_tables.contains(&table)
                     {
-                        self.commit_index_tables
+                        self.publisher()
+                            .commit_index_tables
                             .push(table)
                             .expect("commit index scratch matches transaction DDL capacity");
                     }
                 }
                 DdlUndo::IndexRenamed { slot, .. } => self
+                    .shared
                     .storage
                     .publish_index_rename(*slot as usize, txn.txid)?,
                 DdlUndo::IndexAltered { slot, .. } => {
                     let slot = *slot as usize;
-                    let table = self.storage.index_table_slot(slot);
-                    self.storage.publish_index_definition(slot, txn.txid)?;
+                    let table = self.shared.storage.index_table_slot(slot);
+                    self.shared
+                        .storage
+                        .publish_index_definition(slot, txn.txid)?;
                     if let Some(table) = table
-                        && !self.commit_index_tables.contains(&table)
+                        && !self.publisher().commit_index_tables.contains(&table)
                     {
-                        self.commit_index_tables
+                        self.publisher()
+                            .commit_index_tables
                             .push(table)
                             .expect("commit index scratch matches transaction DDL capacity");
                     }
                 }
                 DdlUndo::TablespaceCreated(slot) => {
-                    self.storage.commit_tablespace_create(*slot as usize)
+                    self.shared.storage.commit_tablespace_create(*slot as usize)
                 }
                 DdlUndo::TablespaceAltered { slot, .. } => self
+                    .shared
                     .storage
                     .commit_tablespace_alter(*slot as usize, txn.txid),
                 DdlUndo::TablespaceDropped(slot) => {
-                    self.storage.commit_tablespace_drop(*slot as usize)
+                    self.shared.storage.commit_tablespace_drop(*slot as usize)
                 }
-                DdlUndo::AccessMethodCreated(slot) => {
-                    self.storage.commit_access_method_create(*slot as usize)
-                }
-                DdlUndo::AccessMethodDropped(slot) => {
-                    self.storage.commit_access_method_drop(*slot as usize)
-                }
+                DdlUndo::AccessMethodCreated(slot) => self
+                    .shared
+                    .storage
+                    .commit_access_method_create(*slot as usize),
+                DdlUndo::AccessMethodDropped(slot) => self
+                    .shared
+                    .storage
+                    .commit_access_method_drop(*slot as usize),
                 DdlUndo::DatabaseCreated(slot) => {
-                    self.storage.commit_database_create(*slot as usize)
+                    self.shared.storage.commit_database_create(*slot as usize)
                 }
-                DdlUndo::DatabaseAltered { slot, .. } => {
-                    self.storage.commit_database_alter(*slot as usize, txn.txid)
+                DdlUndo::DatabaseAltered { slot, .. } => self
+                    .shared
+                    .storage
+                    .commit_database_alter(*slot as usize, txn.txid),
+                DdlUndo::DatabaseDropped(slot) => {
+                    self.shared.storage.commit_database_drop(*slot as usize)
                 }
-                DdlUndo::DatabaseDropped(slot) => self.storage.commit_database_drop(*slot as usize),
                 // The reset already happened in place; committing keeps it.
                 DdlUndo::TemporaryNamespaceCreated(identity) => {
-                    self.storage.finish_temporary_namespace(
+                    self.shared.storage.finish_temporary_namespace(
                         *identity,
                         txn.txid,
                         crate::storage::CatalogDdlDecision::Commit,
                     )
                 }
                 DdlUndo::SchemaCreated(slot) => {
-                    self.storage.commit_schema_create(*slot as usize);
+                    self.shared.storage.commit_schema_create(*slot as usize);
                 }
-                DdlUndo::SchemaDropped(slot) => self.storage.commit_schema_drop(*slot as usize),
+                DdlUndo::SchemaDropped(slot) => {
+                    self.shared.storage.commit_schema_drop(*slot as usize)
+                }
                 DdlUndo::MatviewQueryChanged(undo) => self
+                    .shared
                     .storage
                     .finish_matview_query(*undo, crate::storage::CatalogDdlDecision::Commit),
                 DdlUndo::SchemaRenamed(undo) => self
+                    .shared
                     .storage
                     .finish_schema_name(*undo, crate::storage::CatalogDdlDecision::Commit)
                     .expect("schema publication retains its selected source"),
                 DdlUndo::ExtensionCreated(slot) => self
+                    .shared
                     .storage
                     .commit_extension_create(*slot as usize, txn.txid),
                 DdlUndo::ExtensionDropped(slot) => {
-                    self.storage.commit_extension_drop(*slot as usize)
+                    self.shared.storage.commit_extension_drop(*slot as usize)
                 }
                 DdlUndo::ExtensionAltered { slot, .. } => self
+                    .shared
                     .storage
                     .commit_extension_alter(*slot as usize, txn.txid),
                 DdlUndo::ExtensionDependencyChanged { slot, .. } => self
+                    .shared
                     .storage
                     .commit_extension_dependency(*slot as usize, txn.txid),
                 DdlUndo::ExtensionConfigChanged { slot, .. } => self
+                    .shared
                     .storage
                     .commit_extension_config(*slot as usize, txn.txid),
                 DdlUndo::RoleChanged { slot, .. } => {
-                    self.storage.commit_role_change(*slot as usize);
+                    self.shared.storage.commit_role_change(*slot as usize);
                 }
                 DdlUndo::RoleMembershipChanged { slot, .. } => {
-                    self.storage.commit_role_membership_change(*slot as usize);
+                    self.shared
+                        .storage
+                        .commit_role_membership_change(*slot as usize);
                 }
                 DdlUndo::RoleSettingChanged { slot, .. } => {
-                    self.storage.commit_role_setting(*slot as usize);
+                    self.shared.storage.commit_role_setting(*slot as usize);
                 }
                 DdlUndo::SystemSettingChanged { slot, .. } => {
-                    self.storage.commit_system_setting(*slot as usize);
+                    self.shared.storage.commit_system_setting(*slot as usize);
                 }
                 DdlUndo::ObjectOwnerChanged { object, .. } => {
-                    self.storage.commit_object_owner(*object, txn.txid);
+                    self.shared.storage.commit_object_owner(*object, txn.txid);
                 }
                 DdlUndo::ObjectAclChanged { slot, .. } => {
-                    self.storage.commit_acl(*slot as usize, txn.txid);
+                    self.shared.storage.commit_acl(*slot as usize, txn.txid);
                 }
                 DdlUndo::ColumnAclChanged { slot, .. } => {
-                    self.storage.commit_column_acl(*slot as usize, txn.txid);
+                    self.shared
+                        .storage
+                        .commit_column_acl(*slot as usize, txn.txid);
                 }
                 DdlUndo::DefaultAclChanged { slot, .. } => {
-                    self.storage.commit_default_acl(*slot as usize, txn.txid);
+                    self.shared
+                        .storage
+                        .commit_default_acl(*slot as usize, txn.txid);
                 }
                 DdlUndo::ParameterAclChanged { .. } => {
-                    self.storage.commit_parameter_acls(txn.txid);
+                    self.shared.storage.commit_parameter_acls(txn.txid);
                 }
                 DdlUndo::BuiltinRoutineChanged { slot, .. } => {
-                    self.storage.commit_builtin_routine(*slot, txn.txid);
+                    self.shared.storage.commit_builtin_routine(*slot, txn.txid);
                 }
                 // Promote the uncommitted comment overlay to committed; its WAL
                 // record was journaled at exec time (like other DDL).
                 DdlUndo::CommentSet { slot, .. } => {
-                    self.storage.commit_comment(*slot as usize, txn.txid);
+                    self.shared.storage.commit_comment(*slot as usize, txn.txid);
                 }
                 DdlUndo::CommentIdentityChanged { slot, .. } => self
+                    .shared
                     .storage
                     .commit_comment_identity(*slot as usize, txn.txid),
             }
         }
-        self.storage.finish_definition_publication(txn.txid)?;
+        self.shared
+            .storage
+            .finish_definition_publication(txn.txid)?;
         for &advance in txn.subscription_advances() {
-            self.storage.apply_subscription_advance(advance, commit_lsn);
+            self.shared
+                .storage
+                .apply_subscription_advance(advance, commit_lsn);
         }
-        for &(table, rewrote_rows) in self.commit_altered_tables.iter() {
-            self.storage.finish_table_def_commit(table, rewrote_rows);
-            if self.storage.table(table).live() {
-                self.storage.finish_bindings(table, txn.txid);
+        {
+            let maintenance = self.maintenance();
+            let publisher = &maintenance.publisher;
+            for &(table, rewrote_rows) in publisher.commit_altered_tables.iter() {
+                maintenance
+                    .storage
+                    .finish_table_def_commit(table, rewrote_rows);
+                if maintenance.storage.table(table).live() {
+                    maintenance.storage.finish_bindings(table, txn.txid);
+                }
+            }
+            for &table in publisher.commit_index_tables.iter() {
+                if publisher
+                    .commit_altered_tables
+                    .iter()
+                    .any(|&(altered, _)| altered == table)
+                {
+                    continue;
+                }
+                maintenance.storage.finish_bindings(table, txn.txid);
             }
         }
-        for &table in self.commit_index_tables.iter() {
-            if self
-                .commit_altered_tables
-                .iter()
-                .any(|&(altered, _)| altered == table)
-            {
-                continue;
-            }
-            self.storage.finish_bindings(table, txn.txid);
+        for slot in 0..self.shared.storage.table_count() {
+            self.shared.storage.commit_table_statistics(slot, txn.txid);
         }
-        for slot in 0..self.storage.table_count() {
-            self.storage.commit_table_statistics(slot, txn.txid);
-        }
-        for slot in 0..self.storage.extended_statistics_count() {
-            self.storage.commit_extended_statistics_data(slot, txn.txid);
+        for slot in 0..self.shared.storage.extended_statistics_count() {
+            self.shared
+                .storage
+                .commit_extended_statistics_data(slot, txn.txid);
         }
         // Delivery state installs after durability, under the same owners as
         // rows and definitions. Failure requires recovery, never row rollback.
         let notify_result = self.flush_committed_notifications(txn);
-        let temporary_result = self.storage.apply_temporary_on_commit();
-        self.storage.release_commit_generations(txn.txid);
+        let temporary_result = self.shared.storage.apply_temporary_on_commit();
+        self.shared.storage.release_commit_generations(txn.txid);
         if let Some(guc) = guc {
             guc.commit_transaction();
         }
-        self.storage.clear_temporary_transaction(txn.txid);
-        self.storage.finish_cumulative_transaction(txn.txid, true);
+        self.shared.storage.clear_temporary_transaction(txn.txid);
+        self.shared
+            .storage
+            .finish_cumulative_transaction(txn.txid, true);
         txn.clear();
         let result = notify_result.and(temporary_result);
         #[cfg(test)]
@@ -9323,7 +10098,7 @@ impl Engine {
             let foreign_table_definition;
             let operation = match class {
                 crate::storage::foreign::ForeignObjectClass::Wrapper => {
-                    let entry = self.storage.foreign_wrapper_entry(slot as usize);
+                    let entry = self.shared.storage.foreign_wrapper_entry(slot as usize);
                     WalOp::SetForeignDataWrapper {
                         slot: slot as u16,
                         created_at: entry.created_at,
@@ -9334,7 +10109,7 @@ impl Engine {
                     }
                 }
                 crate::storage::foreign::ForeignObjectClass::Server => {
-                    let entry = self.storage.foreign_server_entry(slot as usize);
+                    let entry = self.shared.storage.foreign_server_entry(slot as usize);
                     WalOp::SetForeignServer {
                         slot: slot as u16,
                         created_at: entry.created_at,
@@ -9345,7 +10120,7 @@ impl Engine {
                     }
                 }
                 crate::storage::foreign::ForeignObjectClass::Mapping => {
-                    let entry = self.storage.foreign_mapping_entry(slot as usize);
+                    let entry = self.shared.storage.foreign_mapping_entry(slot as usize);
                     WalOp::SetUserMapping {
                         slot: slot as u16,
                         created_at: entry.created_at,
@@ -9355,7 +10130,7 @@ impl Engine {
                     }
                 }
                 crate::storage::foreign::ForeignObjectClass::Table => {
-                    let entry = self.storage.foreign_table_entry(slot as usize);
+                    let entry = self.shared.storage.foreign_table_entry(slot as usize);
                     foreign_table_definition = entry
                         .visible_to(txn.txid)
                         .then(|| *entry.definition_for(txn.txid));
@@ -9366,8 +10141,8 @@ impl Engine {
                     }
                 }
             };
-            let lsn = self.storage.bump_lsn();
-            if let Err(error) = self.wal.stage_reserved(txn.txid, lsn, &operation) {
+            let lsn = self.shared.storage.bump_lsn();
+            if let Err(error) = self.shared.wal.stage_reserved(txn.txid, lsn, &operation) {
                 self.rollback_txn(txn, guc);
                 return Err(error);
             }
@@ -9464,12 +10239,16 @@ impl Engine {
                 }
             }
             if txn.commit_preparing()
-                && let (Some(checkpointer), Some(owner)) = (&mut self.ckpt, self.read_owner)
+                && let Some(owner) = self.read_owner
             {
-                checkpointer
-                    .begin_statement_reads(owner, restarting, self.wal.stage_mark(txn.txid))
-                    .map_err(|error| (false, error))?;
+                let stage_mark = self.shared.wal.stage_mark(txn.txid);
+                if let Some(reads) = &self.block_reads {
+                    reads
+                        .begin_statement_reads(owner, restarting, stage_mark)
+                        .map_err(|error| (false, error))?;
+                }
             }
+
             if txn.commit_preparation_step() == Some(Deferred) {
                 self.commit_constraint_checks(txn, guc, cursors.cursors, arena, responder)
                     .map_err(|error| (is_commit_wait(&error), error))?;
@@ -9575,22 +10354,21 @@ impl Engine {
         result
     }
 
-    fn refresh_prepared_transaction_catalog(&self) -> Result<(), SqlError> {
-        self.storage.replace_prepared_transaction_catalog(
-            self.prepared_transactions
-                .catalog_entries()
-                .map(
-                    |(_, metadata)| crate::storage::PreparedTransactionCatalogEntry {
-                        transaction_id: metadata.transaction_id,
-                        gid: crate::util::StackStr::from_str(metadata.gid.as_str()),
-                        prepared_at: metadata.prepared_at,
-                        owner: metadata.owner,
-                        database: metadata.database,
-                        first_lsn: metadata.first_lsn,
-                        prepared_lsn: metadata.prepared_lsn,
-                    },
-                ),
-        )
+    fn refresh_prepared_transaction_catalog(&mut self) -> Result<(), SqlError> {
+        let (prepared, shared) = self.prepared_with_shared();
+        shared
+            .storage
+            .replace_prepared_transaction_catalog(prepared.catalog_entries().map(
+                |(_, metadata)| crate::storage::PreparedTransactionCatalogEntry {
+                    transaction_id: metadata.transaction_id,
+                    gid: crate::util::StackStr::from_str(metadata.gid.as_str()),
+                    prepared_at: metadata.prepared_at,
+                    owner: metadata.owner,
+                    database: metadata.database,
+                    first_lsn: metadata.first_lsn,
+                    prepared_lsn: metadata.prepared_lsn,
+                },
+            ))
     }
 
     fn prepare_transaction(
@@ -9675,7 +10453,7 @@ impl Engine {
                 ),
             ));
         }
-        if self.prepared_transactions.find(gid).is_some() {
+        if self.prepared_transactions().find(gid).is_some() {
             return Err(fail(
                 self,
                 txn,
@@ -9709,7 +10487,7 @@ impl Engine {
                 ),
             ));
         }
-        if self.storage.has_foreign_session(txn.txid) {
+        if self.shared.storage.has_foreign_session(txn.txid) {
             return Err(fail(
                 self,
                 txn,
@@ -9720,7 +10498,11 @@ impl Engine {
                 ),
             ));
         }
-        if self.storage.transaction_used_temporary_relation(txn.txid) {
+        if self
+            .shared
+            .storage
+            .transaction_used_temporary_relation(txn.txid)
+        {
             return Err(fail(
                 self,
                 txn,
@@ -9731,7 +10513,7 @@ impl Engine {
                 ),
             ));
         }
-        let Some(owner) = self.storage.current_role_slot(txn.txid) else {
+        let Some(owner) = self.shared.storage.current_role_slot(txn.txid) else {
             return Err(fail(
                 self,
                 txn,
@@ -9742,17 +10524,18 @@ impl Engine {
                 ),
             ));
         };
-        let owner = self.storage.role(owner).oid();
+        let owner = self.shared.storage.role(owner).oid();
         let metadata = two_phase::PreparedTransactionMetadata {
             gid,
             transaction_id: txn.txid,
             owner,
-            database: self.storage.current_database_oid(),
+            database: self.shared.storage.current_database_oid(),
             prepared_at: datetime::now_micros(),
             first_lsn: 0,
             prepared_lsn: 0,
         };
-        let reserved = match self.prepared_transactions.reserve(metadata) {
+        let reserved = self.prepared_transactions().reserve(metadata);
+        let reserved = match reserved {
             Ok(reserved) => reserved,
             Err(error) => return Err(fail(self, txn, cursors, error)),
         };
@@ -9775,7 +10558,7 @@ impl Engine {
             responder,
             exec::TriggerQueueBoundary::Transaction,
         ) {
-            self.prepared_transactions.release(slot);
+            self.prepared_transactions().release(slot);
             if is_commit_wait(&error) {
                 return Err(error);
             }
@@ -9784,10 +10567,10 @@ impl Engine {
         // PREPARE TRANSACTION assigns a full XID even when the transaction did
         // no earlier work, so every successfully prepared transaction has the
         // catalog identity required to resolve it later.
-        self.storage.assign_transaction_identity(txn.txid);
+        self.shared.storage.assign_transaction_identity(txn.txid);
         if let Err(error) = self.finish_txn(txn, guc, txn::CommitTarget::Prepare { slot, gid }) {
             if txn.staged_commit().is_none() && txn.commit_admission().is_none() {
-                self.prepared_transactions.release(slot);
+                self.prepared_transactions().release(slot);
             }
             return Err(error);
         }
@@ -9806,20 +10589,21 @@ impl Engine {
         if txn.prepared_locks_staged() {
             return Ok(());
         }
-        self.storage.encode_transaction_locks(
-            txn.txid,
-            &mut self.prepared_transactions.slot_mut(slot).locks,
-        )?;
-        let lock_lsn = self.storage.bump_lsn();
-        self.wal.stage_reserved(
+        let (mut prepared, shared) = self.prepared_with_shared();
+        shared
+            .storage
+            .encode_transaction_locks(txn.txid, &mut prepared.slot_mut(slot).locks)?;
+        let lock_lsn = shared.storage.bump_lsn();
+        shared.wal.stage_reserved(
             txn.txid,
             lock_lsn,
             &WalOp::PreparedLocks {
                 transaction_id: txn.txid,
-                encoded: self.prepared_transactions.slot(slot).locks.readable(),
+                encoded: prepared.slot(slot).locks.readable(),
             },
         )?;
-        txn.mark_prepared_locks_staged(self.wal.stage_mark(txn.txid));
+        drop(prepared);
+        txn.mark_prepared_locks_staged(self.shared.wal.stage_mark(txn.txid));
         Ok(())
     }
 
@@ -9869,28 +10653,33 @@ impl Engine {
             return self.complete_staged_commit(txn, guc);
         }
         let _atomic_reads = self.atomic_block_read_scope();
-        let Some(slot) = self.prepared_transactions.find(gid) else {
+        let Some(slot) = self.prepared_transactions().find(gid) else {
             return Err(sql_err!(
                 sqlstate::UNDEFINED_OBJECT,
                 "prepared transaction with identifier \"{}\" does not exist",
                 gid.as_str()
             ));
         };
-        let metadata = self.prepared_transactions.slot(slot).metadata();
-        if metadata.database != self.storage.current_database_oid() {
+        let metadata = self.prepared_transactions().slot(slot).metadata();
+        if metadata.database != self.shared.storage.current_database_oid() {
             return Err(sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "prepared transaction belongs to another database"
             ));
         }
-        let current_role = self.storage.current_role_slot(txn.txid).ok_or_else(|| {
-            sql_err!(
-                sqlstate::INSUFFICIENT_PRIVILEGE,
-                "permission denied to finish prepared transaction"
-            )
-        })?;
-        if self.storage.role(current_role).oid() != metadata.owner
+        let current_role = self
+            .shared
+            .storage
+            .current_role_slot(txn.txid)
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied to finish prepared transaction"
+                )
+            })?;
+        if self.shared.storage.role(current_role).oid() != metadata.owner
             && !self
+                .shared
                 .storage
                 .role(current_role)
                 .attributes_to(txn.txid)
@@ -9902,11 +10691,13 @@ impl Engine {
             ));
         }
 
-        if let Some(blocker) = self
-            .prepared_transactions
-            .resolution_blocker(slot, txn.txid)
-        {
-            self.storage.wait_for_transaction(txn.txid, blocker)?;
+        let blocker = self
+            .prepared_transactions()
+            .resolution_blocker(slot, txn.txid);
+        if let Some(blocker) = blocker {
+            self.shared
+                .storage
+                .wait_for_transaction(txn.txid, blocker)?;
             return Err(sql_err!(
                 sqlstate::INTERNAL_LOCK_WAIT,
                 "statement is waiting for prepared transaction publication"
@@ -9917,8 +10708,9 @@ impl Engine {
         } else {
             txn::CommitTarget::RollbackPrepared { slot, gid }
         };
-        txn.begin_commit_admission(target, self.wal.stage_mark(txn.txid));
-        self.prepared_transactions.claim_resolution(slot, txn.txid);
+        txn.begin_commit_admission(target, self.shared.wal.stage_mark(txn.txid));
+        self.prepared_transactions()
+            .claim_resolution(slot, txn.txid);
         self.finish_prepared_resolution_admission(txn, guc, target)
     }
 
@@ -9939,40 +10731,42 @@ impl Engine {
             }
         };
         if commit {
-            txn.swap_prepared_state(&mut self.prepared_transactions.slot_mut(slot).transaction);
+            txn.swap_prepared_state(&mut self.prepared_transactions().slot_mut(slot).transaction);
             let prepared_transaction = txn.txid;
             let preparation = (|| {
                 self.prepare_transaction_bindings(txn)?;
-                self.storage.prepare_commit_row_keys(
+                self.shared.storage.prepare_commit_row_keys(
                     txn.txid,
                     txn.touched()
                         .iter()
                         .map(|&(table, rowid, _)| (table as usize, rowid)),
                 )?;
-                self.storage.prepare_definition_publication(
+                self.shared.storage.prepare_definition_publication(
                     txn.txid,
                     txn.table_definition_changes(),
                     txn.type_commit_changes(),
                 )?;
-                self.storage.prepare_commit_generations(
+                self.shared.storage.prepare_commit_generations(
                     txn.txid,
                     txn.touched()
                         .iter()
                         .map(|&(table, rowid, _)| (table as usize, rowid)),
                     txn.index_generation_changes(),
                 )?;
-                self.storage.validate_row_history_publication(
+                self.shared.storage.validate_row_history_publication(
                     txn.txid,
                     txn.touched()
                         .iter()
                         .map(|&(table, rowid, _)| (table as usize, rowid)),
                 )
             })();
-            txn.swap_prepared_state(&mut self.prepared_transactions.slot_mut(slot).transaction);
+            txn.swap_prepared_state(&mut self.prepared_transactions().slot_mut(slot).transaction);
             if let Err(error) = preparation {
-                self.storage
+                self.shared
+                    .storage
                     .rollback_definition_publication(prepared_transaction);
-                self.storage
+                self.shared
+                    .storage
                     .release_commit_generations(prepared_transaction);
                 return Err(error);
             }
@@ -9983,9 +10777,10 @@ impl Engine {
             } else {
                 WalOp::RollbackPrepared { gid: gid.as_str() }
             };
-            self.wal
-                .stage_reserved(txn.txid, self.storage.bump_lsn(), &operation)?;
-            txn.mark_prepared_resolution_staged(self.wal.stage_mark(txn.txid));
+            self.shared
+                .wal
+                .stage_reserved(txn.txid, self.shared.storage.bump_lsn(), &operation)?;
+            txn.mark_prepared_resolution_staged(self.shared.wal.stage_mark(txn.txid));
         }
         self.finish_txn(txn, guc, target)
     }
@@ -10000,20 +10795,21 @@ impl Engine {
         // The resolution record is durable before the detached transaction is
         // released. Recovery therefore reaches the same outcome if the process
         // stops anywhere in the in-memory promotion below.
-        txn.swap_prepared_state(&mut self.prepared_transactions.slot_mut(slot).transaction);
+        txn.swap_prepared_state(&mut self.prepared_transactions().slot_mut(slot).transaction);
         let result = txn.with_detached_plan_owner(|txn| {
             if commit {
                 // Every client sees a server or user-mapping change the
                 // prepared transaction made, as a plain COMMIT's does.
                 for undo in txn.ddl() {
                     if let Some(target) = txn::foreign_connection_target(undo) {
-                        self.storage.invalidate_foreign_connections(
+                        self.shared.storage.invalidate_foreign_connections(
                             target,
                             crate::storage::ForeignInvalidation::Everyone,
                         );
                     }
                 }
-                self.storage
+                self.shared
+                    .storage
                     .end_transaction_snapshots(txn.txid, crate::storage::SnapshotCleanup::Schedule);
                 self.promote_transaction_state(txn, resolution_lsn, None)
             } else {
@@ -10039,7 +10835,7 @@ impl Engine {
         let _atomic_reads = self.atomic_block_read_scope();
         let _settings = guc::enter_settings_scope(guc);
         exec::fire_constraint_triggers(
-            &self.storage,
+            &self.shared.storage,
             txn,
             arena,
             &mut exec::TriggerServices::new(
@@ -10075,8 +10871,12 @@ impl Engine {
             .commit_preparation_step()
             .expect("commit constraint phase");
         let result = loop {
-            match exec::fire_next_commit_foreign_key_check(&self.storage, txn, arena, &mut progress)
-            {
+            match exec::fire_next_commit_foreign_key_check(
+                &self.shared.storage,
+                txn,
+                arena,
+                &mut progress,
+            ) {
                 Ok(true) => self.statement_progressed(),
                 Ok(false) => break Ok(()),
                 Err(error) => break Err(error),
@@ -10091,11 +10891,11 @@ impl Engine {
     /// the commit's durability point.
     fn flush_committed_notifications(&mut self, txn: &TxnState) -> Result<(), SqlError> {
         for &op in txn.pending_listen_ops() {
-            self.notify.apply(op)?;
-            self.storage.apply_backend_listen(op);
+            self.notify().apply(op)?;
+            self.shared.storage.apply_backend_listen(op);
         }
         for i in 0..txn.pending_notify_count() {
-            self.notify.enqueue(txn.pending_notification(i))?;
+            self.notify().enqueue(txn.pending_notification(i))?;
         }
         Ok(())
     }
@@ -10104,7 +10904,7 @@ impl Engine {
     /// savepoint rollback share this choke point so new DDL cannot accidentally
     /// acquire different rollback semantics on the two paths.
     fn rollback_ddl(&mut self, undo: DdlUndo, txid: u32) {
-        rollback_catalog_change(&self.storage, undo, txid);
+        rollback_catalog_change(&self.shared.storage, undo, txid);
     }
 
     /// Discards every uncommitted change and journal byte of the
@@ -10114,36 +10914,40 @@ impl Engine {
             txn.clear();
             return;
         }
-        self.storage.rollback_definition_publication(txn.txid);
+        self.shared
+            .storage
+            .rollback_definition_publication(txn.txid);
         if let Some(txn::CommitTarget::Prepare { slot, .. }) = txn.commit_admission() {
-            self.prepared_transactions.release(slot);
+            self.prepared_transactions().release(slot);
         }
         if let Some(
             txn::CommitTarget::CommitPrepared { slot, .. }
             | txn::CommitTarget::RollbackPrepared { slot, .. },
         ) = txn.commit_admission()
         {
-            let prepared_transaction = self.prepared_transactions.slot(slot).transaction.txid;
-            self.storage
+            let prepared_transaction = self.prepared_transactions().slot(slot).transaction.txid;
+            self.shared
+                .storage
                 .rollback_definition_publication(prepared_transaction);
-            self.storage
+            self.shared
+                .storage
                 .release_commit_generations(prepared_transaction);
-            self.prepared_transactions
+            self.prepared_transactions()
                 .release_resolution(slot, txn.txid);
-            self.storage.wake_transaction_waiters(txn.txid);
+            self.shared.storage.wake_transaction_waiters(txn.txid);
         }
-        foreign::abort_session(&self.storage, txn.txid);
-        rollback_transaction_overlays(&self.storage, txn);
+        foreign::abort_session(&self.shared.storage, txn.txid);
+        rollback_transaction_overlays(&self.shared.storage, txn);
         #[cfg(test)]
         self.observe_publication(commit::PublicationPoint::RollbackRestored)
             .expect("rollback observation cannot fail");
-        self.wal.discard_stage(txn.txid);
-        let release = if self.transaction_publication.owns(txn.txid) {
+        self.shared.wal.discard_stage(txn.txid);
+        let release = if self.publisher().transaction_publication.owns(txn.txid) {
             TransactionIdentityRelease::AfterPublication
         } else {
             TransactionIdentityRelease::Immediate
         };
-        finish_transaction_cleanup(&self.storage, txn, committed, release);
+        finish_transaction_cleanup(&self.shared.storage, txn, committed, release);
     }
 
     pub fn rollback_txn(&mut self, txn: &mut TxnState, guc: &GucState) {
@@ -10154,13 +10958,14 @@ impl Engine {
     /// Rolls back the transaction a procedure's `ROLLBACK` ends. The calling
     /// statement continues, so its effect journal stays for later waits.
     pub(crate) fn rollback_txn_within_statement(&mut self, txn: &mut TxnState, guc: &GucState) {
-        if txn.staged_commit().is_some() || self.transaction_publication.owns(txn.txid) {
+        if txn.staged_commit().is_some() || self.publisher().transaction_publication.owns(txn.txid)
+        {
             crate::logging::error_args(
                 "rollback_after_commit_boundary",
                 format_args!("transaction {} requires recovery", txn.txid),
             );
-            if self.fatal_commit_failure.is_none() {
-                self.fatal_commit_failure = Some(sql_err!(
+            if self.fatal_commit_failure.get().is_none() {
+                let _ = self.fatal_commit_failure.set(sql_err!(
                     sqlstate::TRANSACTION_RESOLUTION_UNKNOWN,
                     "rollback requested after irreversible commit boundary"
                 ));
@@ -10207,7 +11012,8 @@ impl Engine {
         );
         for index in (mark.touched..txn.touched().len()).rev() {
             let (table, rowid, prior) = txn.touched()[index];
-            self.storage
+            self.shared
+                .storage
                 .restore_pending(table as usize, rowid, txn.txid, prior);
         }
         for index in (mark.ddl..txn.ddl().len()).rev() {
@@ -10216,9 +11022,11 @@ impl Engine {
         for index in (mark.statistics..txn.statistics_undo().len()).rev() {
             match txn.statistics_undo()[index] {
                 StatisticsUndo::Table { table, .. } => self
+                    .shared
                     .storage
                     .rollback_table_statistics(table as usize, txn.txid),
                 StatisticsUndo::Extended(statistics) => self
+                    .shared
                     .storage
                     .rollback_extended_statistics_data(statistics as usize, txn.txid),
             }
@@ -10242,7 +11050,7 @@ impl Engine {
             mark.notification_payload,
             mark.listen_ops,
         );
-        self.wal.truncate_stage(txn.txid, mark.wal);
+        self.shared.wal.truncate_stage(txn.txid, mark.wal);
     }
 
     /// Rolls back to the savepoint at `index`: undoes every row write and DDL
@@ -10259,7 +11067,8 @@ impl Engine {
         let sp = txn.savepoint_at(index);
         for i in (sp.touched_mark..txn.touched().len()).rev() {
             let (table, rowid, prior) = txn.touched()[i];
-            self.storage
+            self.shared
+                .storage
                 .restore_pending(table as usize, rowid, txn.txid, prior);
         }
         for i in (sp.ddl_mark..txn.ddl().len()).rev() {
@@ -10268,31 +11077,38 @@ impl Engine {
         for i in (sp.statistics_mark..txn.statistics_undo().len()).rev() {
             match txn.statistics_undo()[i] {
                 StatisticsUndo::Table { table, .. } => self
+                    .shared
                     .storage
                     .rollback_table_statistics(table as usize, txn.txid),
                 StatisticsUndo::Extended(statistics) => self
+                    .shared
                     .storage
                     .rollback_extended_statistics_data(statistics as usize, txn.txid),
             }
         }
-        self.storage
+        self.shared
+            .storage
             .finish_cumulative_subtransactions(txn.txid, index + 2, false);
-        self.storage
+        self.shared
+            .storage
             .set_cumulative_transaction_nest_level(txn.txid, index + 2);
         txn.rewind_to_savepoint(index, &sp);
-        self.storage.rollback_locks_to(txn.txid, sp.lock_mark);
+        self.shared
+            .storage
+            .rollback_locks_to(txn.txid, sp.lock_mark);
         if let Some(mark) = sp.cursor_mark {
             cursors
                 .expect("a cursor savepoint belongs to its frontend pool")
                 .rollback_creations(mark);
         }
-        self.wal.truncate_stage(txn.txid, sp.wal_mark);
+        self.shared.wal.truncate_stage(txn.txid, sp.wal_mark);
         guc.rollback_to_savepoint(index);
         eval::funcs::system::set_session_user(
-            guc.session_identity().refresh(&self.storage, txn.txid),
+            guc.session_identity()
+                .refresh(&self.shared.storage, txn.txid),
         );
         guc.publish_rollback_settings(txn);
-        txn.publish_foreign_statement_context(&self.storage)
+        txn.publish_foreign_statement_context(&self.shared.storage)
     }
 
     /// Publishes every committed journal record accumulated since the prior
@@ -10301,7 +11117,7 @@ impl Engine {
         self.check_publication_health()?;
         // Manual completion explicitly retries now. Reactor turns preserve
         // their backoff deadline and never busy-wait on it.
-        if let Some(pending) = &mut self.inflight_publication {
+        if let Some(pending) = &mut self.publisher().inflight_publication {
             pending.retry_at = None;
         }
         loop {
@@ -10310,32 +11126,19 @@ impl Engine {
             {
                 return Ok(());
             }
-            if let Some(checkpointer) = self.ckpt.as_mut() {
+            if let Some(checkpointer) = self.publisher().ckpt.as_mut() {
                 checkpointer.wait_commit_publication()?;
             }
         }
     }
 
     pub(crate) fn enable_async_durability(&mut self) {
-        assert!(self.inflight_publication.is_none());
-        self.commit_progress = CommitProgressMode::Reactor;
-    }
-
-    pub(crate) fn durable_retry_pending(&self) -> bool {
-        self.wal_upload
-            && (self.inflight_publication.is_some() || self.wal.pending_batch_bytes() != 0)
-    }
-
-    pub(crate) fn publication_failed(&self) -> bool {
-        self.publication_failed
+        assert!(self.publisher().inflight_publication.is_none());
+        self.set_commit_progress(CommitProgressMode::Reactor);
     }
 
     pub(crate) fn journal_lsn(&self) -> u64 {
-        self.wal.last_lsn()
-    }
-
-    pub(crate) fn durable_lsn(&self) -> u64 {
-        self.durable_lsn
+        self.shared.wal.last_lsn()
     }
 
     /// A captured journal range has a distinct owner from records appended
@@ -10346,28 +11149,29 @@ impl Engine {
         progress: CommitProgressMode,
     ) -> Result<bool, SqlError> {
         self.check_publication_health()?;
-        if let Some(checkpointer) = self.ckpt.as_mut() {
+        if let Some(checkpointer) = self.publisher().ckpt.as_mut() {
             checkpointer.advance_background_io(now);
         }
-        self.wal.commit();
-        if !self.wal_upload {
+        self.shared.wal.commit();
+        if !self.wal_upload() {
             // The local journal is the durable copy; no batch awaits
             // publication, so the reactor must not schedule a retry for it.
-            self.wal.clear_batch_marker();
-            self.durable_lsn = self.wal.last_lsn();
+            self.shared.wal.clear_batch_marker();
+            self.durable_lsn
+                .store(self.shared.wal.last_lsn(), Ordering::Release);
             return Ok(true);
         }
-        if let Some(pending) = &mut self.inflight_publication {
+        if let Some(pending) = &mut self.publisher().inflight_publication {
             if pending.retry_at.is_some_and(|deadline| deadline > now) {
                 return Ok(false);
             }
             pending.retry_at = None;
         } else {
-            let Some(batch) = self.wal.last_committed_batch() else {
+            let Some(batch) = self.shared.wal.last_committed_batch() else {
                 return Ok(true);
             };
             if batch.byte_len() == 0 {
-                self.wal.clear_batch_marker();
+                self.shared.wal.clear_batch_marker();
                 return Ok(true);
             }
             // Reactor publication yields while credentials drain. An inline
@@ -10376,61 +11180,71 @@ impl Engine {
             // installed credentials until its owner completes.
             if progress == CommitProgressMode::Reactor
                 && self
+                    .publisher()
                     .ckpt
                     .as_ref()
                     .is_some_and(Checkpointer::credential_install_pending)
             {
                 return Ok(false);
             }
-            self.inflight_publication = Some(InflightPublication {
+            self.publisher().inflight_publication = Some(InflightPublication {
                 batch,
-                through_lsn: self.wal.last_lsn(),
+                through_lsn: self.shared.wal.last_lsn(),
                 retry_at: None,
             });
-            self.wal.clear_batch_marker();
+            self.shared.wal.clear_batch_marker();
         }
-        let result = (|| {
-            let pending = self
-                .inflight_publication
-                .as_ref()
-                .expect("captured committed range");
-            let checkpointer = self
-                .ckpt
-                .as_mut()
-                .expect("object durability has a checkpointer");
-            if !checkpointer.commit_publication_busy() {
-                if pending.batch.byte_len() > self.wal_seg_buf.capacity() {
-                    return Err(sql_err!(
-                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                        "committed upload exceeds wal_upload_buffer_bytes"
-                    ));
+        let result = {
+            let mut maintenance = self.maintenance();
+            let wal = &maintenance.shared.wal;
+            let Publisher {
+                inflight_publication,
+                ckpt,
+                wal_seg_buf,
+                ..
+            } = &mut *maintenance.publisher;
+            (|| {
+                let pending = inflight_publication
+                    .as_ref()
+                    .expect("captured committed range");
+                let checkpointer = ckpt.as_mut().expect("object durability has a checkpointer");
+                if !checkpointer.commit_publication_busy() {
+                    if pending.batch.byte_len() > wal_seg_buf.capacity() {
+                        return Err(sql_err!(
+                            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                            "committed upload exceeds wal_upload_buffer_bytes"
+                        ));
+                    }
+                    wal_seg_buf.resize(pending.batch.byte_len(), 0);
+                    wal.read_range(pending.batch.start(), wal_seg_buf)
+                        .map_err(|_| {
+                            sql_err!(sqlstate::IO_ERROR, "cannot read WAL batch for upload")
+                        })?;
+                    checkpointer
+                        .begin_commit_publication(pending.batch.first_lsn(), wal_seg_buf)?;
                 }
-                self.wal_seg_buf.resize(pending.batch.byte_len(), 0);
-                self.wal
-                    .read_range(pending.batch.start(), &mut self.wal_seg_buf)
-                    .map_err(|_| {
-                        sql_err!(sqlstate::IO_ERROR, "cannot read WAL batch for upload")
-                    })?;
-                checkpointer
-                    .begin_commit_publication(pending.batch.first_lsn(), &self.wal_seg_buf)?;
-            }
-            checkpointer.advance_commit_publication(now)
-        })();
+                checkpointer.advance_commit_publication(now)
+            })()
+        };
+
         match result {
             Ok(true) => {
-                self.publication_failed = false;
+                self.publication_failed.store(false, Ordering::Release);
                 let published = self
+                    .publisher()
                     .inflight_publication
                     .take()
                     .expect("completed publication owns range");
-                self.durable_lsn = self.durable_lsn.max(published.through_lsn);
+                self.durable_lsn
+                    .fetch_max(published.through_lsn, Ordering::AcqRel);
                 self.promote_ready_commits()?;
-                Ok(self.wal.pending_batch_bytes() == 0)
+                Ok(self.shared.wal.pending_batch_bytes() == 0)
             }
             Ok(false) => Ok(false),
             Err(error) => {
-                self.publication_failed = true;
-                self.inflight_publication
+                self.publication_failed.store(true, Ordering::Release);
+                self.publisher()
+                    .inflight_publication
                     .as_mut()
                     .expect("failed publication retains range")
                     .retry_at = Some(now + std::time::Duration::from_secs(1));
@@ -10439,200 +11253,35 @@ impl Engine {
         }
     }
 
-    pub(crate) fn background_io_slots(&self) -> usize {
-        self.ckpt
-            .as_ref()
-            .map_or(0, Checkpointer::background_io_slots)
-    }
-
-    pub(crate) fn pending_background_io_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
-        self.ckpt
-            .as_ref()
-            .and_then(|checkpointer| checkpointer.pending_background_io_fd(slot))
-    }
-
-    pub(crate) fn pending_background_io_wants_write(&self, slot: usize) -> bool {
-        self.ckpt
-            .as_ref()
-            .is_some_and(|checkpointer| checkpointer.pending_background_io_wants_write(slot))
-    }
-
-    pub(crate) fn next_publication_deadline(&self) -> Option<std::time::Instant> {
-        let journal = self
-            .inflight_publication
-            .as_ref()
-            .and_then(|pending| pending.retry_at)
-            .or_else(|| {
-                (self.inflight_publication.is_none()
-                    && self.wal.pending_batch_bytes() != 0
-                    && !self
-                        .ckpt
-                        .as_ref()
-                        .is_some_and(Checkpointer::credential_install_pending))
-                .then(std::time::Instant::now)
-            });
-        [
-            journal,
-            self.ckpt
-                .as_ref()
-                .and_then(Checkpointer::next_background_io_deadline),
-        ]
-        .into_iter()
-        .flatten()
-        .min()
-    }
-
-    pub(crate) fn writer_probe(&mut self) -> Option<&mut crate::checkpoint::WriterProbe> {
-        self.ckpt.as_mut().and_then(Checkpointer::writer_probe)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn verify_writer_ownership(&mut self) -> Result<(), SqlError> {
-        match self.ckpt.as_mut() {
-            Some(checkpointer) => checkpointer.verify_writer(),
-            None => Ok(()),
-        }
-    }
-
-    fn check_writer_fence(&self) -> Result<(), SqlError> {
-        if self
-            .ckpt
-            .as_ref()
-            .is_some_and(Checkpointer::writer_was_fenced)
-        {
-            return Err(sql_err!(
-                sqlstate::SERIALIZATION_FAILURE,
-                "writer was fenced by a newer process"
-            ));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn begin_object_store_credential_reload(
-        &mut self,
-        credentials: crate::object_store::Credentials,
-    ) -> Result<(), SqlError> {
-        let checkpointer = self.ckpt.as_mut().ok_or_else(|| {
-            sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "credential reload requires object_store = on"
-            )
-        })?;
-        checkpointer.begin_credential_reload(credentials)
-    }
-
-    pub(crate) fn advance_object_store_credential_reload(
-        &mut self,
-    ) -> Result<crate::checkpoint::CredentialReloadStep, SqlError> {
-        self.ckpt
-            .as_mut()
-            .expect("credential reload requires a durable target")
-            .advance_credential_reload()
-    }
-
     /// Whether success responses must remain buffered until commit-batch
     /// publication completes.
-    pub(crate) const fn publication_required(&self) -> bool {
-        self.wal_upload
+    pub(crate) fn publication_required(&self) -> bool {
+        self.wal_upload()
     }
 
     /// The shared pool that queues result output for slow clients.
     pub(crate) fn result_spool(&self) -> std::sync::Arc<crate::mem::lease_pool::LeasePool> {
-        std::sync::Arc::clone(self.storage.result_spool())
+        std::sync::Arc::clone(self.shared.storage.result_spool())
     }
 
     /// Makes a previously failed committed batch object-store durable before a
     /// later statement can observe it.
     fn retry_pending_wal_upload(&mut self) -> Result<(), SqlError> {
-        if self.commit_progress == CommitProgressMode::Reactor || !self.durable_retry_pending() {
+        if self.commit_progress() == CommitProgressMode::Reactor
+            || !self.maintenance().durable_retry_pending()
+        {
             return Ok(());
         }
         self.commit_wal()
-    }
-
-    /// Snapshots to object storage, then truncates the journal and compacts
-    /// the heap. The atomic form drives checkpoint beats to completion for
-    /// embedders and shutdown. Reactor SQL commands retain a request instead.
-    /// `Ok(false)` = nothing to do.
-    pub fn checkpoint_enabled(&self) -> bool {
-        self.ckpt.is_some()
-    }
-
-    fn atomic_block_read_scope(&self) -> Option<crate::checkpoint::AtomicBlockReadScope> {
-        self.ckpt
-            .as_ref()
-            .map(Checkpointer::atomic_block_read_scope)
-    }
-
-    /// Reads that yield until `query::protect_statement_effects` activates
-    /// the scope.
-    fn deferred_block_read_scope(&self) -> Option<crate::checkpoint::AtomicBlockReadScope> {
-        self.ckpt
-            .as_ref()
-            .map(Checkpointer::deferred_atomic_block_read_scope)
     }
 
     /// Enables reactor-driven reads for durable blocks. Root and journal
     /// uploads use their separately reserved clients and completion state.
     pub(crate) fn enable_async_block_reads(&mut self) {
         let _ = self.replace_read_owner(Some(self.execution_identity().read_owner()));
-        if let Some(checkpointer) = self.ckpt.as_mut() {
-            checkpointer.enable_async_block_reads();
+        if let Some(reads) = &self.block_reads {
+            reads.enable_async_block_reads();
         }
-    }
-
-    pub(crate) fn block_read_slots(&self) -> usize {
-        self.ckpt
-            .as_ref()
-            .map_or(0, crate::checkpoint::Checkpointer::block_read_slots)
-    }
-
-    pub(crate) fn pending_block_read_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
-        self.ckpt
-            .as_ref()
-            .and_then(|checkpointer| checkpointer.pending_block_read_fd(slot))
-    }
-
-    pub(crate) fn pending_block_read_wants_write(&self, slot: usize) -> bool {
-        self.ckpt
-            .as_ref()
-            .is_some_and(|checkpointer| checkpointer.pending_block_read_wants_write(slot))
-    }
-
-    fn block_reads_pending(&self) -> bool {
-        self.ckpt
-            .as_ref()
-            .is_some_and(crate::checkpoint::Checkpointer::block_reads_busy)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn object_store_io_busy(&self) -> bool {
-        self.ckpt.as_ref().is_some_and(Checkpointer::object_io_busy)
-    }
-
-    /// Advances a pending block read. A completed read or a terminal failure
-    /// both wake parked statements; the retry then consumes the cached block
-    /// or returns the real storage error.
-    pub(crate) fn advance_pending_block_read(
-        &mut self,
-        slot: usize,
-    ) -> Result<bool, crate::store::StoreError> {
-        let Some(checkpointer) = self.ckpt.as_mut() else {
-            return Ok(false);
-        };
-        checkpointer.advance_pending_block_read(slot)
-    }
-
-    pub(crate) fn next_block_read_deadline(&self) -> Option<std::time::Instant> {
-        self.ckpt
-            .as_ref()
-            .and_then(crate::checkpoint::Checkpointer::next_block_read_deadline)
-    }
-
-    pub(crate) fn advance_block_read_deadlines(&mut self, now: std::time::Instant) -> bool {
-        self.ckpt
-            .as_mut()
-            .is_some_and(|checkpointer| checkpointer.advance_block_read_deadlines(now))
     }
 
     fn validate_maintenance_targets(
@@ -10641,17 +11290,20 @@ impl Engine {
         txid: u32,
     ) -> Result<(), SqlError> {
         for target in targets {
-            let root = exec::resolve_dml_table(&self.storage, &target.table, txid)?;
-            for slot in 0..self.storage.table_count() {
-                if !self.storage.table_slot_visible_to(slot, txid)
-                    || !self.storage.relation_visible_to_current_session(slot, txid)
+            let root = exec::resolve_dml_table(&self.shared.storage, &target.table, txid)?;
+            for slot in 0..self.shared.storage.table_count() {
+                if !self.shared.storage.table_slot_visible_to(slot, txid)
+                    || !self
+                        .shared
+                        .storage
+                        .relation_visible_to_current_session(slot, txid)
                     || (slot != root
                         && (target.inheritance == ast::RelationInheritance::Only
-                            || !self.storage.relation_descends_from(slot, root, txid)))
+                            || !self.shared.storage.relation_descends_from(slot, root, txid)))
                 {
                     continue;
                 }
-                let definition = self.storage.table_def(slot, txid);
+                let definition = self.shared.storage.table_def(slot, txid);
                 for column in target.columns {
                     if !definition
                         .columns()
@@ -10677,17 +11329,20 @@ impl Engine {
     /// PostgreSQL's `vacuum_is_permitted_for_relation`: VACUUM and ANALYZE
     /// need the MAINTAIN privilege (owners and pg_maintain have it).
     fn maintenance_permitted(&self, slot: usize, txid: u32) -> bool {
-        self.storage.current_role_slot(txid).is_some_and(|role| {
-            self.storage.has_object_privilege(
-                crate::storage::AccessObject {
-                    class: crate::storage::AccessClass::Table,
-                    slot: slot as u16,
-                },
-                role,
-                crate::storage::PrivilegeSet::MAINTAIN,
-                txid,
-            )
-        })
+        self.shared
+            .storage
+            .current_role_slot(txid)
+            .is_some_and(|role| {
+                self.shared.storage.has_object_privilege(
+                    crate::storage::AccessObject {
+                        class: crate::storage::AccessClass::Table,
+                        slot: slot as u16,
+                    },
+                    role,
+                    crate::storage::PrivilegeSet::MAINTAIN,
+                    txid,
+                )
+            })
     }
 
     /// The tables a VACUUM or ANALYZE processes, in order: every visible
@@ -10699,9 +11354,12 @@ impl Engine {
         mut visit: impl FnMut(usize) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
         if targets.is_empty() {
-            for slot in 0..self.storage.table_count() {
-                if self.storage.table_slot_visible_to(slot, txid)
-                    && self.storage.relation_visible_to_current_session(slot, txid)
+            for slot in 0..self.shared.storage.table_count() {
+                if self.shared.storage.table_slot_visible_to(slot, txid)
+                    && self
+                        .shared
+                        .storage
+                        .relation_visible_to_current_session(slot, txid)
                 {
                     visit(slot)?;
                 }
@@ -10709,13 +11367,16 @@ impl Engine {
             return Ok(());
         }
         for target in targets {
-            let root = exec::resolve_dml_table(&self.storage, &target.table, txid)?;
-            for slot in 0..self.storage.table_count() {
-                if self.storage.table_slot_visible_to(slot, txid)
-                    && self.storage.relation_visible_to_current_session(slot, txid)
+            let root = exec::resolve_dml_table(&self.shared.storage, &target.table, txid)?;
+            for slot in 0..self.shared.storage.table_count() {
+                if self.shared.storage.table_slot_visible_to(slot, txid)
+                    && self
+                        .shared
+                        .storage
+                        .relation_visible_to_current_session(slot, txid)
                     && (slot == root
                         || (target.inheritance == ast::RelationInheritance::Descendants
-                            && self.storage.relation_descends_from(slot, root, txid)))
+                            && self.shared.storage.relation_descends_from(slot, root, txid)))
                 {
                     visit(slot)?;
                 }
@@ -10736,7 +11397,7 @@ impl Engine {
         let mut wire = Ok(());
         let result = self.for_each_maintenance_slot(targets, txid, |slot| {
             if wire.is_ok() && !self.maintenance_permitted(slot, txid) {
-                let name = self.storage.table_def(slot, txid).name;
+                let name = self.shared.storage.table_def(slot, txid).name;
                 wire = responder.warning(
                     sqlstate::WARNING,
                     stack_format!(
@@ -10762,7 +11423,7 @@ impl Engine {
     ) -> Result<(), SqlError> {
         self.for_each_maintenance_slot(targets, txid, |slot| {
             if self.maintenance_permitted(slot, txid) {
-                self.storage.lock_table(txid, slot, mode, false)?;
+                self.shared.storage.lock_table(txid, slot, mode, false)?;
             }
             Ok(())
         })
@@ -10778,13 +11439,14 @@ impl Engine {
         locking: MaintenanceLocking,
     ) -> Result<u64, SqlError> {
         self.validate_maintenance_targets(targets, txn.txid)?;
-        let _snapshot = self.storage.analyze_snapshot();
+        let _snapshot = self.shared.storage.analyze_snapshot();
         let mut total_rows = 0u64;
         if targets.is_empty() {
-            let _maintenance = exec::MaintenancePath::enter(&self.storage, txn.txid)?;
-            for slot in 0..self.storage.table_count() {
-                if self.storage.table_slot_visible_to(slot, txn.txid)
+            let _maintenance = exec::MaintenancePath::enter(&self.shared.storage, txn.txid)?;
+            for slot in 0..self.shared.storage.table_count() {
+                if self.shared.storage.table_slot_visible_to(slot, txn.txid)
                     && self
+                        .shared
                         .storage
                         .relation_visible_to_current_session(slot, txn.txid)
                     && self.maintenance_permitted(slot, txn.txid)
@@ -10798,16 +11460,17 @@ impl Engine {
                     txn.record_statistics(slot as u32)?;
                     self.work.reset();
                     let started = datetime::now_micros();
-                    let previous = self.storage.table_statistics(slot, txn.txid);
+                    let previous = self.shared.storage.table_statistics(slot, txn.txid);
                     let indexes = exec::analyze_indexes::AnalyzedIndexes::of_table(
-                        &self.storage,
+                        &self.shared.storage,
                         slot,
                         txn.txid,
                         guc::default_statistics_target(),
                         &self.work,
                     )?;
-                    let members = analyzed_members(&self.storage, slot, txn.txid, &self.work)?;
-                    let statistics = self.storage.analyze_table(
+                    let members =
+                        analyzed_members(&self.shared.storage, slot, txn.txid, &self.work)?;
+                    let statistics = self.shared.storage.analyze_table(
                         slot,
                         txn.txid,
                         &[],
@@ -10819,7 +11482,7 @@ impl Engine {
                     drop(indexes);
                     if measure_indexes {
                         exec::measure_index_counts(
-                            &self.storage,
+                            &self.shared.storage,
                             slot,
                             txn.txid,
                             exec::IndexSelection::All,
@@ -10830,16 +11493,16 @@ impl Engine {
                         )?;
                     }
                     if statistics.relation_estimates_changed(&previous) {
-                        txn.record_statistics_plan_change(&self.storage, slot as u32);
+                        txn.record_statistics_plan_change(&self.shared.storage, slot as u32);
                     }
-                    self.storage.record_relation_analyze(
+                    self.shared.storage.record_relation_analyze(
                         slot,
                         statistics.rows,
                         datetime::now_micros().saturating_sub(started).max(0) as u64,
                     );
                     total_rows = total_rows.saturating_add(statistics.rows);
                     exec::analyze_extended_statistics(
-                        &self.storage,
+                        &self.shared.storage,
                         txn,
                         slot,
                         &[],
@@ -10850,16 +11513,20 @@ impl Engine {
             return Ok(total_rows);
         }
         for target in targets {
-            let root = exec::resolve_dml_table(&self.storage, &target.table, txn.txid)?;
-            let _maintenance = exec::MaintenancePath::enter(&self.storage, txn.txid)?;
-            for slot in 0..self.storage.table_count() {
-                if !self.storage.table_slot_visible_to(slot, txn.txid)
+            let root = exec::resolve_dml_table(&self.shared.storage, &target.table, txn.txid)?;
+            let _maintenance = exec::MaintenancePath::enter(&self.shared.storage, txn.txid)?;
+            for slot in 0..self.shared.storage.table_count() {
+                if !self.shared.storage.table_slot_visible_to(slot, txn.txid)
                     || !self
+                        .shared
                         .storage
                         .relation_visible_to_current_session(slot, txn.txid)
                     || (slot != root
                         && (target.inheritance == ast::RelationInheritance::Only
-                            || !self.storage.relation_descends_from(slot, root, txn.txid)))
+                            || !self
+                                .shared
+                                .storage
+                                .relation_descends_from(slot, root, txn.txid)))
                     || !self.maintenance_permitted(slot, txn.txid)
                     || !self.maintenance_lock_available(
                         slot,
@@ -10870,7 +11537,7 @@ impl Engine {
                 {
                     continue;
                 }
-                let definition = self.storage.table_def(slot, txn.txid);
+                let definition = self.shared.storage.table_def(slot, txn.txid);
                 let mut selected = [0usize; crate::storage::MAX_COLUMNS];
                 let mut selected_count = 0usize;
                 for column in target.columns {
@@ -10885,16 +11552,16 @@ impl Engine {
                 txn.record_statistics(slot as u32)?;
                 self.work.reset();
                 let started = datetime::now_micros();
-                let previous = self.storage.table_statistics(slot, txn.txid);
+                let previous = self.shared.storage.table_statistics(slot, txn.txid);
                 let indexes = exec::analyze_indexes::AnalyzedIndexes::of_table(
-                    &self.storage,
+                    &self.shared.storage,
                     slot,
                     txn.txid,
                     guc::default_statistics_target(),
                     &self.work,
                 )?;
-                let members = analyzed_members(&self.storage, slot, txn.txid, &self.work)?;
-                let statistics = self.storage.analyze_table(
+                let members = analyzed_members(&self.shared.storage, slot, txn.txid, &self.work)?;
+                let statistics = self.shared.storage.analyze_table(
                     slot,
                     txn.txid,
                     &selected[..selected_count],
@@ -10907,7 +11574,7 @@ impl Engine {
                 let statistics = statistics?;
                 if measure_indexes {
                     exec::measure_index_counts(
-                        &self.storage,
+                        &self.shared.storage,
                         slot,
                         txn.txid,
                         exec::IndexSelection::All,
@@ -10918,16 +11585,16 @@ impl Engine {
                     )?;
                 }
                 if statistics.relation_estimates_changed(&previous) {
-                    txn.record_statistics_plan_change(&self.storage, slot as u32);
+                    txn.record_statistics_plan_change(&self.shared.storage, slot as u32);
                 }
-                self.storage.record_relation_analyze(
+                self.shared.storage.record_relation_analyze(
                     slot,
                     statistics.rows,
                     datetime::now_micros().saturating_sub(started).max(0) as u64,
                 );
                 total_rows = total_rows.saturating_add(statistics.rows);
                 exec::analyze_extended_statistics(
-                    &self.storage,
+                    &self.shared.storage,
                     txn,
                     slot,
                     &selected[..selected_count],
@@ -10942,6 +11609,7 @@ impl Engine {
     /// and leaves its own counts and statistics as they were.
     fn vacuums_storage(&self, slot: usize, txid: u32) -> bool {
         !self
+            .shared
             .storage
             .table_def(slot, txid)
             .partition
@@ -10959,11 +11627,17 @@ impl Engine {
         txid: u32,
         options: ast::VacuumOptions,
     ) -> Result<(), SqlError> {
-        let dead = self.storage.relation_cumulative_statistics(slot).n_dead_tup;
-        let previous_pages = self.storage.table_statistics(slot, txid).pages;
-        self.storage
+        let dead = self
+            .shared
+            .storage
+            .relation_cumulative_statistics(slot)
+            .n_dead_tup;
+        let previous_pages = self.shared.storage.table_statistics(slot, txid).pages;
+        self.shared
+            .storage
             .refresh_relation_counts(slot, txid, &self.work)?;
         let pages = self
+            .shared
             .storage
             .table_statistics(slot, txid)
             .pages
@@ -10975,7 +11649,7 @@ impl Engine {
         };
         if !options.full && dead != 0 && vacuum_indexes {
             exec::measure_index_counts(
-                &self.storage,
+                &self.shared.storage,
                 slot,
                 txid,
                 exec::IndexSelection::All,
@@ -10995,17 +11669,17 @@ impl Engine {
         elapsed_micros: u64,
     ) -> Result<(), SqlError> {
         if targets.is_empty() {
-            for slot in 0..self.storage.table_count() {
+            for slot in 0..self.shared.storage.table_count() {
                 self.vacuum_slot(slot, txid, options, locking, elapsed_micros)?;
             }
             return Ok(());
         }
         for target in targets {
-            let root = exec::resolve_dml_table(&self.storage, &target.table, txid)?;
-            for slot in 0..self.storage.table_count() {
+            let root = exec::resolve_dml_table(&self.shared.storage, &target.table, txid)?;
+            for slot in 0..self.shared.storage.table_count() {
                 if slot == root
                     || (target.inheritance == ast::RelationInheritance::Descendants
-                        && self.storage.relation_descends_from(slot, root, txid))
+                        && self.shared.storage.relation_descends_from(slot, root, txid))
                 {
                     self.vacuum_slot(slot, txid, options, locking, elapsed_micros)?;
                 }
@@ -11029,8 +11703,11 @@ impl Engine {
         } else {
             ast::TableLockMode::ShareUpdateExclusive
         };
-        if !(self.storage.table_slot_visible_to(slot, txid)
-            && self.storage.relation_visible_to_current_session(slot, txid)
+        if !(self.shared.storage.table_slot_visible_to(slot, txid)
+            && self
+                .shared
+                .storage
+                .relation_visible_to_current_session(slot, txid)
             && self.maintenance_permitted(slot, txid)
             && self.vacuums_storage(slot, txid)
             && self.maintenance_lock_available(slot, txid, locking, mode)?)
@@ -11040,13 +11717,15 @@ impl Engine {
         self.work.reset();
         if options.full {
             // VACUUM FULL rebuilds the table's indexes.
-            exec::rebuild_table_index_keys(&self.storage, txid, slot, &self.work)?;
+            exec::rebuild_table_index_keys(&self.shared.storage, txid, slot, &self.work)?;
             self.work.reset();
         }
         self.vacuum_relation_counts(slot, txid, options)?;
-        self.storage.vacuum_relation_index_hint(slot)?;
+        self.shared.storage.vacuum_relation_index_hint(slot)?;
         if !options.full {
-            self.storage.record_relation_vacuum(slot, elapsed_micros);
+            self.shared
+                .storage
+                .record_relation_vacuum(slot, elapsed_micros);
         }
         Ok(())
     }
@@ -11058,10 +11737,11 @@ impl Engine {
     ) -> Result<Result<(), SqlError>, WireFull> {
         if txn.checkpoint_request.is_none()
             && !self
+                .shared
                 .storage
                 .current_role_slot(txn.txid)
                 .is_some_and(|role| {
-                    self.storage.role_has_privileges_of(
+                    self.shared.storage.role_has_privileges_of(
                         role,
                         crate::storage::PredefinedRole::Checkpoint.slot(),
                         txn.txid,
@@ -11078,37 +11758,43 @@ impl Engine {
                 ),
             )));
         }
-        if self.commit_progress == CommitProgressMode::Reactor
-            && let Some(checkpointer) = self.ckpt.as_mut()
-        {
-            let request = match txn.checkpoint_request {
-                Some(request) => request,
-                None => match checkpointer.request_checkpoint() {
-                    Ok(request) => {
-                        txn.checkpoint_request = Some(request);
-                        request
+        if self.commit_progress() == CommitProgressMode::Reactor {
+            let mut publisher = self.publisher();
+            if let Publisher {
+                ckpt: Some(checkpointer),
+                checkpoint_failure,
+                ..
+            } = &mut *publisher
+            {
+                let request = match txn.checkpoint_request {
+                    Some(request) => request,
+                    None => match checkpointer.request_checkpoint() {
+                        Ok(request) => {
+                            txn.checkpoint_request = Some(request);
+                            request
+                        }
+                        Err(error) => return Ok(Err(error)),
+                    },
+                };
+                if !checkpointer.checkpoint_request_satisfied(request) {
+                    if let Some((epoch, error)) = checkpoint_failure
+                        && *epoch >= request.epoch()
+                    {
+                        txn.checkpoint_request = None;
+                        return Ok(Err(SqlError {
+                            sqlstate: error.sqlstate,
+                            message: error.message.clone(),
+                        }));
                     }
-                    Err(error) => return Ok(Err(error)),
-                },
-            };
-            if !checkpointer.checkpoint_request_satisfied(request) {
-                if let Some((epoch, error)) = &self.checkpoint_failure
-                    && *epoch >= request.epoch()
-                {
-                    txn.checkpoint_request = None;
-                    return Ok(Err(SqlError {
-                        sqlstate: error.sqlstate,
-                        message: error.message.clone(),
-                    }));
+                    return Ok(Err(sql_err!(
+                        sqlstate::INTERNAL_IO_WAIT,
+                        "checkpoint publication is pending"
+                    )));
                 }
-                return Ok(Err(sql_err!(
-                    sqlstate::INTERNAL_IO_WAIT,
-                    "checkpoint publication is pending"
-                )));
+                txn.checkpoint_request = None;
+                responder.command_complete("CHECKPOINT")?;
+                return Ok(Ok(()));
             }
-            txn.checkpoint_request = None;
-            responder.command_complete("CHECKPOINT")?;
-            return Ok(Ok(()));
         }
         match self.checkpoint() {
             Ok(_) => {
@@ -11173,7 +11859,7 @@ impl Engine {
         }
         // PROCESS_MAIN false leaves the tables themselves unvacuumed.
         if options.process_main {
-            if self.ckpt.is_some()
+            if self.publisher().ckpt.is_some()
                 && let Err(error) = self.checkpoint()
             {
                 return Ok(Err(error));
@@ -11265,16 +11951,20 @@ impl Engine {
         let mut kept_count = 0usize;
         for target in targets {
             if locking == MaintenanceLocking::SkipUnavailable {
-                let root = match exec::resolve_dml_table(&self.storage, &target.table, txid) {
+                let root = match exec::resolve_dml_table(&self.shared.storage, &target.table, txid)
+                {
                     Ok(root) => root,
                     Err(error) => return Ok(Err(error)),
                 };
                 if self.maintenance_permitted(root, txid) {
-                    let mark = self.storage.lock_mark();
-                    let probe =
-                        self.storage
-                            .lock_table(txid, root, ast::TableLockMode::AccessShare, true);
-                    self.storage.rollback_locks_to(txid, mark);
+                    let mark = self.shared.storage.lock_mark();
+                    let probe = self.shared.storage.lock_table(
+                        txid,
+                        root,
+                        ast::TableLockMode::AccessShare,
+                        true,
+                    );
+                    self.shared.storage.rollback_locks_to(txid, mark);
                     match probe {
                         Ok(()) => {}
                         Err(error) if error.sqlstate == sqlstate::LOCK_NOT_AVAILABLE => {
@@ -11292,7 +11982,8 @@ impl Engine {
             let mut locked = 0usize;
             for index in 0..kept_count {
                 let target = kept[index];
-                let root = match exec::resolve_dml_table(&self.storage, &target.table, txid) {
+                let root = match exec::resolve_dml_table(&self.shared.storage, &target.table, txid)
+                {
                     Ok(root) => root,
                     Err(error) => return Ok(Err(error)),
                 };
@@ -11327,7 +12018,7 @@ impl Engine {
         if locking == MaintenanceLocking::Held {
             return Ok(true);
         }
-        match self.storage.lock_table(txid, slot, mode, true) {
+        match self.shared.storage.lock_table(txid, slot, mode, true) {
             Ok(()) => Ok(true),
             Err(error) if error.sqlstate == sqlstate::LOCK_NOT_AVAILABLE => Ok(false),
             Err(error) => Err(error),
@@ -11412,7 +12103,7 @@ impl Engine {
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
         if let Err(error) =
-            guc::SettingAuthorization::set_in_session(&self.storage, guc, name, txn.txid)
+            guc::SettingAuthorization::set_in_session(&self.shared.storage, guc, name, txn.txid)
         {
             return Ok(Err(error));
         }
@@ -11434,7 +12125,7 @@ impl Engine {
                     Err(error) => return Ok(Err(error)),
                 };
                 if let Err(error) =
-                    apply_current_transaction_setting(&self.storage, txn, characteristics)
+                    apply_current_transaction_setting(&self.shared.storage, txn, characteristics)
                 {
                     return Ok(Err(error));
                 }
@@ -11463,7 +12154,7 @@ impl Engine {
                 Err(error) => return Ok(Err(error)),
             };
             if let Err(error) =
-                apply_current_transaction_setting(&self.storage, txn, characteristics)
+                apply_current_transaction_setting(&self.shared.storage, txn, characteristics)
             {
                 return Ok(Err(error));
             }
@@ -11476,7 +12167,7 @@ impl Engine {
         let value = if syntax == ast::SettingSyntax::DecodedValue
             && name.eq_ignore_ascii_case("default_text_search_config")
         {
-            match canonical_text_search_config(&self.storage, txn.txid, value) {
+            match canonical_text_search_config(&self.shared.storage, txn.txid, value) {
                 Ok(canonical) => {
                     canonical_config = canonical;
                     canonical_config.as_str()
@@ -11522,6 +12213,7 @@ impl Engine {
                         && !tablespace_name.eq_ignore_ascii_case("pg_default")
                         && !tablespace_name.eq_ignore_ascii_case("pg_global")
                         && self
+                            .shared
                             .storage
                             .tablespace_slot(tablespace_name, txn.txid)
                             .is_none()
@@ -11551,7 +12243,7 @@ impl Engine {
     ) -> Result<Result<(), SqlError>, WireFull> {
         if let Some(name) = name
             && let Err(error) =
-                guc::SettingAuthorization::set_in_session(&self.storage, guc, name, txn.txid)
+                guc::SettingAuthorization::set_in_session(&self.shared.storage, guc, name, txn.txid)
         {
             return Ok(Err(error));
         }
@@ -11601,15 +12293,20 @@ impl Engine {
         if mode <= ast::TableLockMode::RowExclusive {
             accepted[5] = PrivilegeSet::INSERT;
         }
-        let object = self.storage.table_access_object(slot, txid);
-        let permitted = self.storage.current_role_slot(txid).is_some_and(|role| {
-            accepted.into_iter().any(|privilege| {
-                privilege.0 != 0
-                    && self
-                        .storage
-                        .has_object_privilege(object, role, privilege, txid)
-            })
-        });
+        let object = self.shared.storage.table_access_object(slot, txid);
+        let permitted = self
+            .shared
+            .storage
+            .current_role_slot(txid)
+            .is_some_and(|role| {
+                accepted.into_iter().any(|privilege| {
+                    privilege.0 != 0
+                        && self
+                            .shared
+                            .storage
+                            .has_object_privilege(object, role, privilege, txid)
+                })
+            });
         if permitted {
             return Ok(());
         }
@@ -11622,7 +12319,7 @@ impl Engine {
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied for {} {}",
             kind,
-            self.storage.table_def(slot, txid).name.as_str()
+            self.shared.storage.table_def(slot, txid).name.as_str()
         ))
     }
 
@@ -11643,7 +12340,7 @@ impl Engine {
         }
         let mut slots = [usize::MAX; parser::MAX_LOCK_TABLES];
         for (index, table) in tables.iter().enumerate() {
-            slots[index] = match exec::resolve_dml_table(&self.storage, table, txn.txid) {
+            slots[index] = match exec::resolve_dml_table(&self.shared.storage, table, txn.txid) {
                 Ok(slot) => slot,
                 Err(error) => return Ok(Err(error)),
             };
@@ -11652,7 +12349,7 @@ impl Engine {
             if let Err(error) = self.require_lock_table_privilege(slot, mode, txn.txid) {
                 return Ok(Err(error));
             }
-            if let Err(error) = self.storage.lock_table(txn.txid, slot, mode, nowait) {
+            if let Err(error) = self.shared.storage.lock_table(txn.txid, slot, mode, nowait) {
                 return Ok(Err(error));
             }
         }
@@ -11710,7 +12407,7 @@ impl Engine {
                 let mut count = 0;
                 for name in names {
                     let matched = match exec::constraints::resolve_constraint_name(
-                        &self.storage,
+                        &self.shared.storage,
                         name,
                         mode,
                         txn.txid,
@@ -11810,7 +12507,7 @@ impl Engine {
             .alloc_slice_with(count, |_| types::oid::TEXT)
             .map_err(|_| eval::arena_full())?;
         for (target, name) in types.iter_mut().zip(names) {
-            let resolved = exec::resolve_routine_type_at(&self.storage, txid, name)?;
+            let resolved = exec::resolve_routine_type_at(&self.shared.storage, txid, name)?;
             if resolved.polymorphic_type().is_some() {
                 return Err(sql_err!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -11819,10 +12516,12 @@ impl Engine {
                 ));
             }
             *target = self
+                .shared
                 .storage
                 .routine_type_oid(resolved.ctype, resolved.user_type, txid)
                 .ok_or_else(|| {
-                    type_name_miss::TypeNameMiss::in_storage(&self.storage, txid, name).error()
+                    type_name_miss::TypeNameMiss::in_storage(&self.shared.storage, txid, name)
+                        .error()
                 })?;
         }
         Ok(types)
@@ -11872,36 +12571,39 @@ impl Engine {
                             sql,
                             bindings,
                             || match statement {
-                                Stmt::Select(select) => {
-                                    query::expand_ctes(select, &self.storage, txn.txid, arena)
-                                        .and_then(|select| {
-                                            let count = query::describe_select(
-                                                select,
-                                                &self.storage,
-                                                txn.txid,
-                                                arena,
-                                                result_columns,
-                                                crate::sql::exec::DescriptionTarget::Sql,
-                                                None,
-                                            )?;
-                                            query::analyse_select(
-                                                select,
-                                                &self.storage,
-                                                txn.txid,
-                                                arena,
-                                                None,
-                                            )?;
-                                            query::analyse_fromless_select(
-                                                select,
-                                                &self.storage,
-                                                txn.txid,
-                                                arena,
-                                            )?;
-                                            Ok(count)
-                                        })
-                                }
+                                Stmt::Select(select) => query::expand_ctes(
+                                    select,
+                                    &self.shared.storage,
+                                    txn.txid,
+                                    arena,
+                                )
+                                .and_then(|select| {
+                                    let count = query::describe_select(
+                                        select,
+                                        &self.shared.storage,
+                                        txn.txid,
+                                        arena,
+                                        result_columns,
+                                        crate::sql::exec::DescriptionTarget::Sql,
+                                        None,
+                                    )?;
+                                    query::analyse_select(
+                                        select,
+                                        &self.shared.storage,
+                                        txn.txid,
+                                        arena,
+                                        None,
+                                    )?;
+                                    query::analyse_fromless_select(
+                                        select,
+                                        &self.shared.storage,
+                                        txn.txid,
+                                        arena,
+                                    )?;
+                                    Ok(count)
+                                }),
                                 Stmt::SetQuery(query) => query::describe_set_query(
-                                    &self.storage,
+                                    &self.shared.storage,
                                     txn.txid,
                                     query,
                                     result_columns,
@@ -11911,7 +12613,7 @@ impl Engine {
                                 .and_then(|count| {
                                     query::analyse_set_query(
                                         query,
-                                        &self.storage,
+                                        &self.shared.storage,
                                         txn.txid,
                                         arena,
                                     )?;
@@ -11938,14 +12640,14 @@ impl Engine {
                                     )?;
                                     query::analyse_dml_condition(
                                         statement,
-                                        &self.storage,
+                                        &self.shared.storage,
                                         txn.txid,
                                         arena,
                                         None,
                                     )?;
                                     query::validate_dml_assignment_casts(
                                         statement,
-                                        &self.storage,
+                                        &self.shared.storage,
                                         txn.txid,
                                         arena,
                                         None,
@@ -11989,7 +12691,7 @@ impl Engine {
         arena: &'a Arena,
         txid: u32,
     ) -> Result<&'a [u8], SqlError> {
-        let catalog = query::storage_catalog(&self.storage, arena, txid);
+        let catalog = query::storage_catalog(&self.shared.storage, arena, txid);
         let hooks = EvalHooks {
             catalog: Some(&catalog),
             ..NO_HOOKS
@@ -12046,7 +12748,8 @@ impl Engine {
                 let type_inputs::CandidateTarget::TypeName(name) = candidate.target else {
                     continue;
                 };
-                let Some(type_oid) = type_inputs::prepared_target_oid(&self.storage, txid, name)
+                let Some(type_oid) =
+                    type_inputs::prepared_target_oid(&self.shared.storage, txid, name)
                 else {
                     continue;
                 };
@@ -12101,7 +12804,7 @@ impl Engine {
                     continue;
                 };
                 let value =
-                    catalog::convert_literal_input(&self.storage, txid, text, target, arena)
+                    catalog::convert_literal_input(&self.shared.storage, txid, text, target, arena)
                         .map_err(|error| error_position::at_subject(error, text))?;
                 let Some(value) = value else {
                     continue;
@@ -12133,7 +12836,7 @@ impl Engine {
         restored
             .next_stmt()
             .map_err(|error| parse_error_to_sql(&error))?;
-        type_inputs::validate_prepared(&restored, &self.storage, txid)?;
+        type_inputs::validate_prepared(&restored, &self.shared.storage, txid)?;
         Ok(bytes)
     }
 
@@ -12202,13 +12905,16 @@ impl Engine {
         if let Err(error) = query::capture_contextual_type_inputs(
             &parser,
             &statement,
-            &self.storage,
+            &self.shared.storage,
             txn.txid,
             arena,
         ) {
             return Ok(Err(error));
         }
-        let mark = txn.statement_mark(self.wal.stage_mark(txn.txid), self.storage.lock_mark());
+        let mark = txn.statement_mark(
+            self.shared.wal.stage_mark(txn.txid),
+            self.shared.storage.lock_mark(),
+        );
         let bindings = match self.bind_type_inputs(
             parser.type_input_candidates(),
             arena,
@@ -12262,7 +12968,9 @@ impl Engine {
             Err(error) => return Ok(Err(error)),
         };
         let (statement, source_copies, literals, candidates) = if bindings.is_empty() {
-            if let Err(error) = type_inputs::validate_restored(&parser, &self.storage, txn.txid) {
+            if let Err(error) =
+                type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)
+            {
                 return Ok(Err(error));
             }
             (
@@ -12283,7 +12991,7 @@ impl Engine {
             match restored.next_stmt() {
                 Ok(Some(statement)) => {
                     if let Err(error) =
-                        type_inputs::validate_restored(&restored, &self.storage, txn.txid)
+                        type_inputs::validate_restored(&restored, &self.shared.storage, txn.txid)
                     {
                         return Ok(Err(error));
                     }
@@ -12335,8 +13043,13 @@ impl Engine {
             sql,
             bindings,
             || -> Result<(), SqlError> {
-                let ambiguity =
-                    param_types::infer(&self.storage, statement, txn.txid, arena, parameter_oids);
+                let ambiguity = param_types::infer(
+                    &self.shared.storage,
+                    statement,
+                    txn.txid,
+                    arena,
+                    parameter_oids,
+                );
                 parameter_oids[..types.len()].copy_from_slice(types);
                 error_position::with_analysis_of_parsed(sql, Some(parser.source_copies()), || {
                     reject_unknown_parameter_fields(parser.parameter_fields(), parameter_oids)
@@ -12436,8 +13149,8 @@ impl Engine {
         ) {
             let outcome = responder.without_command_complete(|responder| {
                 exec::drop_schema(
-                    &self.storage,
-                    &self.wal,
+                    &self.shared.storage,
+                    &self.shared.wal,
                     txn,
                     &mut self.dml_scratch,
                     exec::SchemaDropTarget::TemporaryObjects,
@@ -12455,7 +13168,8 @@ impl Engine {
                 if let Err(error) = cursors.close_all() {
                     return Ok(Err(error));
                 }
-                self.storage
+                self.shared
+                    .storage
                     .release_connection_advisory_locks(self.work.connection_id());
                 sqlprep.clear();
                 sqlprep.routine_inputs.clear();
@@ -12464,13 +13178,15 @@ impl Engine {
                     return Ok(Err(error));
                 }
                 if let Some(role) = self
+                    .shared
                     .storage
                     .session_role_slot(guc.authenticated_identity().source(), 0)
                     && let Err(error) = self.apply_role_settings(role as u16, guc)
                 {
                     return Ok(Err(error));
                 }
-                self.notify.drop_conn(self.work.connection_id());
+                let connection = self.work.connection_id();
+                self.notify().drop_conn(connection);
                 self.protocol_reset = ProtocolReset::All;
             }
             ast::DiscardTarget::Sequences => guc.seq_session().discard(),
@@ -12501,18 +13217,20 @@ impl Engine {
 
     pub fn checkpoint(&mut self) -> Result<bool, SqlError> {
         self.check_publication_health()?;
-        if self.unpromoted_commits != 0 {
+        if self.publisher().unpromoted_commits != 0 {
             return Err(sql_err!(
                 sqlstate::INTERNAL_IO_WAIT,
                 "checkpoint waits for committed transaction publication"
             ));
         }
         self.retry_pending_wal_upload()?;
-        if self.local_cleanup.is_some() {
-            self.finish_local_cleanup()?;
+        if self.publisher().local_cleanup.is_some() {
+            self.maintenance().finish_local_cleanup()?;
         }
         self.refresh_prepared_transaction_catalog()?;
-        let Some(ckpt) = self.ckpt.as_mut() else {
+        let mut maintenance = self.maintenance();
+        let shared = maintenance.shared;
+        let Some(ckpt) = maintenance.publisher.ckpt.as_mut() else {
             // The explicit non-durable test mode has no publication target.
             // PostgreSQL still treats CHECKPOINT as a successful maintenance
             // command, so it is a no-op rather than a client-visible error.
@@ -12520,7 +13238,7 @@ impl Engine {
         };
         // Flush committed records before capture. A covered upload stays
         // pending until its publication retry reconciles the durable root.
-        self.wal.commit();
+        shared.wal.commit();
         if ckpt.block_reads_busy() || !ckpt.maintenance_reads_ready() {
             return Err(sql_err!(
                 sqlstate::INTERNAL_IO_WAIT,
@@ -12530,303 +13248,70 @@ impl Engine {
         // A checkpoint owns the block stack synchronously: its publication
         // state machine cannot be rewound as a client statement can.
         let checkpoint = {
-            let _atomic_reads = ckpt.atomic_block_read_scope();
-            ckpt.checkpoint(&self.storage)
+            let _atomic_reads = ckpt.block_reads().atomic_block_read_scope();
+            ckpt.checkpoint(&shared.storage)
         };
         match checkpoint? {
             Some(lsn) => {
-                self.begin_checkpoint_cleanup(lsn);
-                self.finish_local_cleanup()?;
-                self.finish_checkpoint_maintenance()?;
+                maintenance.begin_checkpoint_cleanup(lsn);
+                maintenance.finish_local_cleanup()?;
+                maintenance.finish_checkpoint_maintenance()?;
                 Ok(true)
             }
             None => Ok(false),
         }
     }
 
-    pub(crate) fn finish_checkpoint_maintenance(&mut self) -> Result<(), SqlError> {
-        let Some(checkpointer) = self.ckpt.as_mut() else {
-            return Ok(());
-        };
-        let _atomic_reads = checkpointer.atomic_block_read_scope();
-        checkpointer.finish_maintenance(&self.storage)
-    }
-
     pub(crate) fn create_backup(&mut self, name: &str) -> Result<u64, SqlError> {
-        let Some(checkpointer) = self.ckpt.as_mut() else {
-            return Err(sql_err!(
-                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                "backup requires object_store = on"
-            ));
-        };
-        checkpointer.preflight_backup(name)?;
+        {
+            let mut publisher = self.publisher();
+            let Some(checkpointer) = publisher.ckpt.as_mut() else {
+                return Err(sql_err!(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    "backup requires object_store = on"
+                ));
+            };
+            checkpointer.preflight_backup(name)?;
+        }
         self.checkpoint()?;
-        self.ckpt
+        self.publisher()
+            .ckpt
             .as_mut()
             .expect("checked above")
             .create_backup(name)
-    }
-
-    pub(crate) fn delete_backup(&mut self, name: &str) -> Result<bool, SqlError> {
-        let Some(checkpointer) = self.ckpt.as_ref() else {
-            return Err(sql_err!(
-                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                "backup deletion requires object_store = on"
-            ));
-        };
-        let retain_through = checkpointer
-            .published_manifest_lsn()
-            .and_then(|lsn| self.published_commit_prune_boundary(lsn));
-        self.ckpt
-            .as_mut()
-            .expect("checked above")
-            .delete_backup(name, retain_through)
-    }
-
-    fn published_commit_prune_boundary(&self, lsn: u64) -> Option<u64> {
-        if !self.wal_upload || self.storage.has_active_snapshots() {
-            return None;
-        }
-        // Keep the segment straddling a logical consumer's restart point and
-        // the journal needed to recover any prepared transaction.
-        Some(
-            self.storage
-                .oldest_replication_restart_lsn()
-                .unwrap_or(lsn)
-                .min(lsn)
-                .min(
-                    self.prepared_transactions
-                        .entries()
-                        .map(|(_, metadata)| metadata.first_lsn.saturating_sub(1))
-                        .min()
-                        .unwrap_or(lsn),
-                ),
-        )
-    }
-
-    /// The published prefix is durable; preserve any later journal suffix.
-    fn prepare_checkpoint_cleanup(&mut self, lsn: u64) {
-        if let Some(retain_through) = self.published_commit_prune_boundary(lsn)
-            && let Some(ckpt) = self.ckpt.as_mut()
-        {
-            ckpt.schedule_commit_prune(retain_through);
-        }
-        if !self.storage.has_active_snapshots() {
-            // A sliced checkpoint can publish a snapshot while later
-            // statements have already appended WAL. Retaining the journal in
-            // that case lets recovery replay the suffix above this manifest;
-            // only a checkpoint at the current tail may restart it. Retain an
-            // unacknowledged batch until its root publication is reconciled.
-            if self.wal.last_lsn() <= lsn && !self.durable_retry_pending() {
-                self.wal.reset_after_checkpoint();
-            }
-        }
-    }
-
-    fn begin_checkpoint_cleanup(&mut self, lsn: u64) {
-        // Cleanup may retry, but publication already marked only the table
-        // generations the manifest captured as clean.
-        assert!(self.local_cleanup.is_none());
-        assert!(!self.compact_scratch.active());
-        self.local_cleanup = Some(LocalCleanup {
-            lsn,
-            source: LocalCleanupSource::Checkpoint,
-            phase: LocalCleanupPhase::Prepare,
-            heap_changed: false,
-        });
-    }
-
-    fn finish_local_cleanup(&mut self) -> Result<(), SqlError> {
-        while self.local_cleanup.is_some() {
-            self.local_cleanup_step(MaintenanceMode::Finish)?;
-        }
-        Ok(())
-    }
-
-    fn local_cleanup_step(&mut self, mode: MaintenanceMode) -> Result<MaintenanceStep, SqlError> {
-        let cleanup = self
-            .local_cleanup
-            .expect("post-publication cleanup has its published LSN");
-        #[cfg(feature = "checkpoint-profile")]
-        let local_profile = self.ckpt.as_ref().map(Checkpointer::profile_start);
-        let heap_bytes = self.storage.heap.used();
-        let result = self.advance_local_cleanup(cleanup, mode);
-        if result.is_ok() {
-            let cleared_failure = self.cache_capacity_failure.take().is_some();
-            if self.local_cleanup.is_none() {
-                // The cleanup released what this checkpoint captured; a
-                // waiting row write runs again and asks anew if still full.
-                self.storage.release_row_capacity_wait();
-            }
-            if self.storage.heap.used() != heap_bytes
-                || self.local_cleanup.is_none()
-                || cleared_failure
-            {
-                self.cache_capacity_generation = self.cache_capacity_generation.wrapping_add(1);
-            }
-        }
-        #[cfg(feature = "checkpoint-profile")]
-        if let (Some(ckpt), Some((started, before))) = (self.ckpt.as_ref(), local_profile) {
-            ckpt.profile_phase("local_cleanup", cleanup.lsn, started, before);
-        }
-        result
-    }
-
-    fn advance_local_cleanup(
-        &mut self,
-        mut cleanup: LocalCleanup,
-        mode: MaintenanceMode,
-    ) -> Result<MaintenanceStep, SqlError> {
-        let next = match cleanup.phase {
-            LocalCleanupPhase::Prepare => {
-                let task = match cleanup.source {
-                    LocalCleanupSource::Checkpoint => {
-                        self.prepare_checkpoint_cleanup(cleanup.lsn);
-                        RowCleanupTask::DurableHistory
-                    }
-                    LocalCleanupSource::TemporaryTable { generation, .. } => {
-                        RowCleanupTask::SavedMarkers {
-                            through_lsn: cleanup.lsn,
-                            generation,
-                        }
-                    }
-                };
-                LocalCleanupPhase::Rows(RowCleanup::new(task, cleanup.source.target()))
-            }
-            LocalCleanupPhase::Rows(mut rows) => {
-                match self.storage.advance_row_cleanup(
-                    &mut rows,
-                    core::num::NonZeroUsize::new(64).unwrap(),
-                    mode,
-                ) {
-                    MaintenanceStep::Complete => {}
-                    pending => {
-                        self.local_cleanup = Some(LocalCleanup {
-                            phase: LocalCleanupPhase::Rows(rows),
-                            ..cleanup
-                        });
-                        return Ok(pending);
-                    }
-                }
-                if matches!(
-                    rows.task(),
-                    RowCleanupTask::DurableHistory
-                        | RowCleanupTask::SnapshotHistory
-                        | RowCleanupTask::HeapRows(_)
-                ) {
-                    cleanup.heap_changed |= rows.changed();
-                }
-                match rows.task() {
-                    RowCleanupTask::SavedMarkers { .. } => LocalCleanupPhase::Rows(
-                        RowCleanup::new(RowCleanupTask::SnapshotHistory, cleanup.source.target()),
-                    ),
-                    RowCleanupTask::DurableHistory => {
-                        let selection = if self.storage.heap.used() * 100
-                            >= self.storage.heap.capacity() * 50
-                        {
-                            HeapCleanup::Durable
-                        } else {
-                            HeapCleanup::PressuredDurable
-                        };
-                        LocalCleanupPhase::Rows(RowCleanup::new(
-                            RowCleanupTask::HeapRows(selection),
-                            cleanup.source.target(),
-                        ))
-                    }
-                    RowCleanupTask::SnapshotHistory => LocalCleanupPhase::Rows(RowCleanup::new(
-                        RowCleanupTask::HeapRows(HeapCleanup::AllSaved),
-                        cleanup.source.target(),
-                    )),
-                    RowCleanupTask::HeapRows(_)
-                        if cleanup.heap_changed
-                            || matches!(cleanup.source, LocalCleanupSource::Checkpoint) =>
-                    {
-                        LocalCleanupPhase::Compact
-                    }
-                    RowCleanupTask::HeapRows(_) => {
-                        LocalCleanupPhase::Rows(cleanup.source.entries())
-                    }
-                    RowCleanupTask::SavedEntries(_) => LocalCleanupPhase::Finish,
-                }
-            }
-            LocalCleanupPhase::Compact => {
-                match self.compact_scratch.compact_step(
-                    &mut self.storage,
-                    core::num::NonZeroUsize::new(64).unwrap(),
-                    core::num::NonZeroUsize::new(64 << 10).unwrap(),
-                    mode,
-                )? {
-                    MaintenanceStep::Complete => {}
-                    pending => return Ok(pending),
-                }
-                LocalCleanupPhase::Rows(cleanup.source.entries())
-            }
-            LocalCleanupPhase::Finish => {
-                self.local_cleanup = None;
-                return Ok(MaintenanceStep::Complete);
-            }
-        };
-        self.local_cleanup = Some(LocalCleanup {
-            phase: next,
-            ..cleanup
-        });
-        Ok(MaintenanceStep::Advanced)
-    }
-
-    pub(crate) fn cache_capacity_generation(&self) -> u64 {
-        self.cache_capacity_generation
-    }
-
-    /// Writers wait for cache space while this holds: the resident heap is
-    /// nearly full, temporary rows crowd the overlay, or a row write waits
-    /// for overlay or history slots.
-    fn cache_space_pressure(&self) -> bool {
-        self.storage.heap.used() * 100 >= self.storage.heap.capacity() * 85
-            || self.storage.temporary_map_pressure()
-            || self.storage.row_capacity_waiting()
-            || self.local_cleanup.is_some_and(|cleanup| {
-                matches!(cleanup.source, LocalCleanupSource::TemporaryTable { .. })
-            })
-    }
-
-    /// Maintenance whose completion can free cache space.
-    fn cache_maintenance_active(&self) -> bool {
-        self.local_cleanup.is_some()
-            || self.ckpt.as_ref().is_some_and(|checkpointer| {
-                checkpointer.sweep_active()
-                    || checkpointer.manifest_publication_pending()
-                    || checkpointer.physical_maintenance_pending(&self.storage)
-                    || checkpointer.merge_work_pending(&self.storage)
-            })
     }
 
     /// Wakes cache-space waiters once their wait can no longer end through
     /// maintenance: the pressure is gone, or no maintenance can relieve it.
     /// A rerun then fits or reports the named capacity error.
     pub(crate) fn observe_cache_capacity(&mut self) {
-        if !self.cache_waiters.get() && !self.storage.row_capacity_waiting() {
+        if !self.cache_waiters.load(Ordering::Acquire)
+            && !self.shared.storage.row_capacity_waiting()
+        {
             return;
         }
-        if self.cache_space_pressure() && self.cache_maintenance_active() {
+        if self.maintenance().cache_space_pressure()
+            && self.maintenance().cache_maintenance_active()
+        {
             return;
         }
-        self.cache_waiters.set(false);
-        self.storage.release_row_capacity_wait();
-        self.cache_capacity_generation = self.cache_capacity_generation.wrapping_add(1);
+        self.cache_waiters.store(false, Ordering::Release);
+        self.shared.storage.release_row_capacity_wait();
+        self.advance_cache_capacity_generation();
     }
 
     pub(crate) fn statement_wait_generation(&self, wait: StatementWait, connection: i32) -> u64 {
         match wait {
-            StatementWait::Lock => self.storage.lock_wait_generation(connection),
+            StatementWait::Lock => self.shared.storage.lock_wait_generation(connection),
             StatementWait::ObjectIo => self.lock_generation(),
             StatementWait::CacheCapacity => self.cache_capacity_generation(),
             StatementWait::ClientOutput | StatementWait::Timer => 0,
-            StatementWait::ReplicationSlot => self.storage.replication_slot_releases(),
+            StatementWait::ReplicationSlot => self.shared.storage.replication_slot_releases(),
         }
     }
 
     fn wait_for_cache_capacity(
-        &self,
+        &mut self,
         statement: &Stmt<'_>,
         txn: &mut TxnState,
         sqlprep: &SqlPreparedPool,
@@ -12839,7 +13324,7 @@ impl Engine {
         if let Some(wait) = &txn.cache_capacity_wait {
             txn.restore_statement_deadline(wait.deadline);
             query::check_timeout()?;
-            if let Some((epoch, error)) = &self.cache_capacity_failure
+            if let Some((epoch, error)) = &self.publisher().cache_capacity_failure
                 && Some(*epoch) != wait.failure_epoch
             {
                 return Err(SqlError {
@@ -12862,7 +13347,7 @@ impl Engine {
         {
             return Ok(false);
         }
-        if !self.cache_space_pressure() {
+        if !self.maintenance().cache_space_pressure() {
             return Ok(false);
         }
         let mut command = statement;
@@ -12883,9 +13368,9 @@ impl Engine {
         // Existing pending writes can pin the very space they would wait for.
         // They keep the normal named capacity error, as does an unreclaimable
         // working set after the current maintenance task has completed.
-        let active = self.cache_maintenance_active();
+        let active = self.maintenance().cache_maintenance_active();
         if active {
-            self.cache_waiters.set(true);
+            self.cache_waiters.store(true, Ordering::Release);
         }
         if active && txn.cache_capacity_wait.is_none() {
             query::check_timeout()?;
@@ -12893,6 +13378,7 @@ impl Engine {
             // new waiter observes only failures raised after it starts waiting.
             txn.cache_capacity_wait = Some(txn::CacheCapacityWait {
                 failure_epoch: self
+                    .publisher()
                     .cache_capacity_failure
                     .as_ref()
                     .map(|(epoch, _)| *epoch),
@@ -12920,24 +13406,29 @@ impl Engine {
 
     /// True if committed notifications await delivery. The server drains them
     /// after each connection's message (see [`Engine::notifications`]).
-    pub fn has_notifications(&self) -> bool {
-        self.notify.has_pending()
+    pub fn has_notifications(&mut self) -> bool {
+        self.notify().has_pending()
     }
 
-    /// The committed notifications awaiting delivery.
-    pub fn notifications(&self) -> &[notify::Notification] {
-        self.notify.outbox()
+    /// How many committed notifications await delivery.
+    pub fn notification_count(&mut self) -> usize {
+        self.notify().outbox().len()
+    }
+
+    /// The committed notification awaiting delivery at `index`.
+    pub fn notification(&mut self, index: usize) -> notify::Notification {
+        self.notify().outbox()[index]
     }
 
     /// True if the connection is registered for the channel.
-    pub fn is_listening(&self, conn_id: i32, channel: &str) -> bool {
-        self.notify.is_listening(conn_id, channel)
+    pub fn is_listening(&mut self, conn_id: i32, channel: &str) -> bool {
+        self.notify().is_listening(conn_id, channel)
     }
 
     /// Discards the delivered notifications (the server calls this after fanning
     /// the outbox out to every listener).
     pub fn clear_notifications(&mut self) {
-        self.notify.clear_outbox();
+        self.notify().clear_outbox();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -12955,7 +13446,7 @@ impl Engine {
         ssl_cipher: Option<&'static str>,
         ssl_bits: Option<i32>,
     ) -> Result<(), SqlError> {
-        self.storage.register_backend(
+        self.shared.storage.register_backend(
             pid,
             database,
             role,
@@ -12972,38 +13463,46 @@ impl Engine {
 
     pub(crate) fn finish_backend_statement(&self, txn: &TxnState, pid: i32) {
         let backend_xid = self
+            .shared
             .storage
             .assigned_transaction_identity(txn.txid)
             .map(|xid| xid as u32);
-        self.storage
+        self.shared
+            .storage
             .finish_backend_statement(pid, txn.is_active(), txn.failed, backend_xid);
     }
 
     pub(crate) fn park_backend_statement(&self, pid: i32, wait: StatementWait) {
-        self.storage.park_backend_statement(pid, wait);
+        self.shared.storage.park_backend_statement(pid, wait);
     }
 
     pub(crate) fn cancel_backend_wait(&self, pid: i32) {
-        self.storage.cancel_backend_wait(pid);
-        self.storage.abandon_subscription_slot_drops(pid);
+        self.shared.storage.cancel_backend_wait(pid);
+        self.shared.storage.abandon_subscription_slot_drops(pid);
     }
 
     pub(crate) fn take_backend_signal(&self) -> Option<crate::storage::BackendSignal> {
-        self.storage.take_backend_signal()
+        self.shared.storage.take_backend_signal()
     }
 
     /// Drops a closing connection's LISTEN registrations.
     pub fn drop_connection(&mut self, conn_id: i32) {
-        self.storage.abandon_subscription_slot_drops(conn_id);
-        foreign::drop_backend_connections(&self.storage, conn_id);
-        self.storage.unregister_backend(conn_id);
-        self.notify.drop_conn(conn_id);
+        self.shared.storage.abandon_subscription_slot_drops(conn_id);
+        foreign::drop_backend_connections(&self.shared.storage, conn_id);
+        self.shared.storage.unregister_backend(conn_id);
+        self.notify().drop_conn(conn_id);
         self.invalidate_replication_snapshot(conn_id);
-        self.storage.release_connection_advisory_locks(conn_id);
-        self.storage.release_connection_object_locks(conn_id);
-        self.storage.drop_connection_temporary_relations(conn_id);
-        if let Some(spiller) = self.temporary_spiller.as_mut() {
-            spiller.cleanup(&self.storage);
+        self.shared
+            .storage
+            .release_connection_advisory_locks(conn_id);
+        self.shared.storage.release_connection_object_locks(conn_id);
+        self.shared
+            .storage
+            .drop_connection_temporary_relations(conn_id);
+        let mut maintenance = self.maintenance();
+        let shared = maintenance.shared;
+        if let Some(spiller) = maintenance.publisher.temporary_spiller.as_mut() {
+            spiller.cleanup(&shared.storage);
         }
     }
 
@@ -13018,7 +13517,7 @@ impl Engine {
     ) -> Result<guc::EvalScope, SqlError> {
         let scope = guc::enter_eval_scope(guc, txn);
         datetime::restore_statement_clock(setup.clock);
-        guc.refresh_identities(&self.storage, txn.txid);
+        guc.refresh_identities(&self.shared.storage, txn.txid);
         eval::funcs::system::set_session_user(guc.session_identity());
         eval::funcs::system::set_current_user(guc.current_identity());
         self.publish_session_context(guc, txn, guc.current_role().as_str())?;
@@ -13038,10 +13537,10 @@ impl Engine {
         let _settings =
             self.enter_copy_session(setup, context.txn, context.guc, context.responder)?;
         query::check_timeout()?;
-        self.check_writer_fence()?;
+        self.maintenance().check_writer_fence()?;
         let _atomic_reads = self.atomic_block_read_scope();
         exec::copy_row(
-            &self.storage,
+            &self.shared.storage,
             context.txn,
             &mut exec::TriggerServices::new(
                 context.guc.seq_session(),
@@ -13066,7 +13565,7 @@ impl Engine {
         frame: &error_context::CopyFrame<'a>,
         arena: &Arena,
     ) -> Result<(), SqlError> {
-        exec::copy_match_header(&self.storage, setup, line, frame, arena)
+        exec::copy_match_header(&self.shared.storage, setup, line, frame, arena)
     }
 
     /// One complete COPY FROM binary row (int16 field count + fields).
@@ -13080,10 +13579,10 @@ impl Engine {
         let _settings =
             self.enter_copy_session(setup, context.txn, context.guc, context.responder)?;
         query::check_timeout()?;
-        self.check_writer_fence()?;
+        self.maintenance().check_writer_fence()?;
         let _atomic_reads = self.atomic_block_read_scope();
         exec::copy_row_binary(
-            &self.storage,
+            &self.shared.storage,
             context.txn,
             &mut exec::TriggerServices::new(
                 context.guc.seq_session(),
@@ -13111,7 +13610,7 @@ impl Engine {
         let _settings = self.enter_copy_session(setup, txn, guc, responder)?;
         let _atomic_reads = self.atomic_block_read_scope();
         exec::copy_statement_begin(
-            &self.storage,
+            &self.shared.storage,
             txn,
             setup,
             &mut exec::TriggerServices::new(
@@ -13131,7 +13630,7 @@ impl Engine {
         columns: &[SqlName],
         txid: u32,
     ) -> Result<exec::CopySetup, SqlError> {
-        exec::subscription_copy_setup(&self.storage, schema, table, columns, txid)
+        exec::subscription_copy_setup(&self.shared.storage, schema, table, columns, txid)
     }
 
     /// Ends a successful COPY FROM: an implicit transaction commits here
@@ -13170,7 +13669,7 @@ impl Engine {
         let result = {
             let (work, row_buffers) = self.work.cursor_parts();
             Self::finish_copy_statement(
-                &self.storage,
+                &self.shared.storage,
                 work,
                 setup,
                 txn,
@@ -13225,7 +13724,7 @@ impl Engine {
             exec::TriggerQueueBoundary::Statement
         };
         Self::finish_copy_statement(
-            &self.storage,
+            &self.shared.storage,
             workspace.arena,
             setup,
             txn,
@@ -13291,291 +13790,23 @@ impl Engine {
         }
     }
 
-    /// The event loop keeps advancing cleanup, checkpoints, and merges between
-    /// messages and while idle until their pending work completes.
-    pub fn checkpoint_work_pending(&self) -> bool {
-        self.storage.history_cleanup_pending()
-            || self.local_cleanup.is_some()
-            || (self.temporary_spiller.is_some() && self.storage.temporary_map_pressure())
-            || self.ckpt.as_ref().is_some_and(|c| {
-                c.sweep_active()
-                    || c.maintenance_pending(&self.storage)
-                    || c.merge_work_pending(&self.storage)
-                    || self.storage.durable_map_pressure()
-            })
-    }
-
-    fn checkpoint_capture_due(&self, checkpointer: &Checkpointer) -> bool {
-        checkpointer.sweep_active()
-            || checkpointer.physical_maintenance_pending(&self.storage)
-            || checkpointer.merge_work_pending(&self.storage)
-            || self.storage.heap.used() * 100 >= self.storage.heap.capacity() * 65
-            || self.wal.used_bytes() * 100 >= self.wal.capacity_bytes() * 50
-            || self.storage.history_pressure()
-            || self.storage.durable_map_pressure()
-            || self.storage.row_capacity_waiting()
-    }
-
-    /// Heap and history cleanup use no object client. Retained output jobs have
-    /// separate read ownership; starting a new capture waits for foreground reads.
-    pub(crate) fn checkpoint_can_progress(&self) -> bool {
-        if self.fatal_commit_failure.is_some() {
-            return false;
-        }
-        if let Some(checkpointer) = self.ckpt.as_ref()
-            && checkpointer.commit_cleanup_pending()
-            && !checkpointer.credential_install_pending()
-            && !checkpointer.physical_maintenance_pending(&self.storage)
-        {
-            if checkpointer.metadata_io_ready() {
-                return true;
-            }
-            if !self.checkpoint_capture_due(checkpointer)
-                && !checkpointer.manifest_publication_pending()
-                && !checkpointer.physical_output_pending()
-            {
-                return self.local_cleanup.is_some() || self.storage.history_cleanup_pending();
-            }
-        }
-        if let Some(checkpointer) = self.ckpt.as_ref()
-            && checkpointer.manifest_publication_pending()
-        {
-            return checkpointer.manifest_publication_ready(std::time::Instant::now())
-                || self.storage.history_cleanup_pending();
-        }
-        if let Some(checkpointer) = self.ckpt.as_ref()
-            && checkpointer.credential_install_pending()
-        {
-            return self.local_cleanup.is_some()
-                || self.storage.history_cleanup_pending()
-                || (checkpointer.physical_output_pending()
-                    && (checkpointer.physical_output_ready(std::time::Instant::now())
-                        || checkpointer.physical_output_stale(&self.storage)));
-        }
-        if let Some(checkpointer) = self.ckpt.as_ref()
-            && checkpointer.published_maintenance_pending()
-            && !checkpointer.file_io_ready()
-        {
-            return self.local_cleanup.is_some() || self.storage.history_cleanup_pending();
-        }
-        if let Some(checkpointer) = self.ckpt.as_ref() {
-            if checkpointer.independent_output_ready(&self.storage) {
-                return true;
-            }
-            if !checkpointer.maintenance_reads_ready() {
-                return self.local_cleanup.is_some() || self.storage.history_cleanup_pending();
-            }
-        }
-        let output_ready = self.ckpt.as_ref().is_none_or(|checkpointer| {
-            checkpointer.physical_output_ready(std::time::Instant::now())
-                || checkpointer.physical_output_stale(&self.storage)
-        });
-        self.local_cleanup.is_some()
-            || self.storage.history_cleanup_pending()
-            || (self
-                .ckpt
-                .as_ref()
-                .is_some_and(|checkpointer| checkpointer.physical_output_pending())
-                && output_ready)
-            || (output_ready
-                && !self.block_reads_pending()
-                && self
-                    .ckpt
-                    .as_ref()
-                    .is_some_and(Checkpointer::retained_output_ready))
-            || (output_ready
-                && !self.block_reads_pending()
-                && self.unpromoted_commits == 0
-                && !(self.commit_progress == CommitProgressMode::Reactor
-                    && self.durable_retry_pending()))
-    }
-
     /// Advances one maintenance turn; false requests retry backoff.
     pub fn maybe_checkpoint(&mut self) -> bool {
         !self.checkpoint_beat().failed()
     }
 
-    fn remember_checkpoint_failure(&mut self, error: &SqlError) {
-        self.cache_capacity_generation = self.cache_capacity_generation.wrapping_add(1);
-        self.cache_capacity_failure = Some((
-            self.cache_capacity_generation,
-            SqlError {
-                sqlstate: error.sqlstate,
-                message: error.message.clone(),
-            },
-        ));
-        if let Some(checkpointer) = self.ckpt.as_ref() {
-            self.checkpoint_failure = Some((
-                checkpointer.requested_checkpoint_epoch(),
-                SqlError {
-                    sqlstate: error.sqlstate,
-                    message: error.message.clone(),
-                },
-            ));
-        }
-    }
-
     pub(crate) fn checkpoint_beat(&mut self) -> CheckpointBeat {
-        if self.fatal_commit_failure.is_some() {
-            return CheckpointBeat::LocalFailure;
-        }
-        let journal_progress = if let Some(checkpointer) = self.ckpt.as_mut()
-            && checkpointer.commit_cleanup_pending()
-            && !checkpointer.credential_install_pending()
-            && !checkpointer.physical_maintenance_pending(&self.storage)
-        {
-            if !checkpointer.metadata_io_ready() {
-                CheckpointBeat::WaitingForReads
-            } else {
-                match checkpointer.advance_commit_cleanup() {
-                    Ok(true) => CheckpointBeat::Durable,
-                    Ok(false) if !checkpointer.metadata_io_ready() => {
-                        CheckpointBeat::WaitingForReads
-                    }
-                    Ok(false) => CheckpointBeat::Advanced,
-                    Err(error) => {
-                        self.remember_checkpoint_failure(&error);
-                        crate::logging::error_args(
-                            "checkpoint_commit_cleanup_failed",
-                            format_args!("{}: {}", error.sqlstate, error.message.as_str()),
-                        );
-                        return CheckpointBeat::StorageFailure;
-                    }
-                }
-            }
-        } else {
-            CheckpointBeat::Idle
+        let state = match self.maintenance().beat_before_upload_retry() {
+            Ok(state) => state,
+            Err(beat) => return beat,
         };
-        if let Some(checkpointer) = self.ckpt.as_mut()
-            && checkpointer.manifest_publication_pending()
-        {
-            if !checkpointer.manifest_publication_ready(std::time::Instant::now()) {
-                return match self
-                    .storage
-                    .advance_history_cleanup(core::num::NonZeroUsize::new(64).unwrap())
-                {
-                    crate::storage::HistoryReclamation::Idle => {
-                        if journal_progress == CheckpointBeat::Idle {
-                            CheckpointBeat::WaitingForReads
-                        } else {
-                            journal_progress
-                        }
-                    }
-                    crate::storage::HistoryReclamation::Advanced => CheckpointBeat::Advanced,
-                    crate::storage::HistoryReclamation::WaitingForOwner => {
-                        CheckpointBeat::WaitingForOwner
-                    }
-                };
-            }
-            return match checkpointer.advance_manifest_publication(&self.storage) {
-                Ok(CheckpointStep::Published { lsn }) => {
-                    self.begin_checkpoint_cleanup(lsn);
-                    CheckpointBeat::Durable
-                }
-                Ok(CheckpointStep::Working) => CheckpointBeat::Advanced,
-                Ok(CheckpointStep::Idle) => unreachable!("retained manifest publication"),
-                Err(error) => {
-                    crate::logging::error_args(
-                        "checkpoint_manifest_failed",
-                        format_args!("{}: {}", error.sqlstate, error.message.as_str()),
-                    );
-                    let durable = checkpointer.manifest_installing();
-                    self.remember_checkpoint_failure(&error);
-                    if durable {
-                        CheckpointBeat::DurableWithLocalFailure
-                    } else {
-                        CheckpointBeat::StorageFailure
-                    }
-                }
-            };
-        }
-        if let Some(checkpointer) = self.ckpt.as_mut()
-            && checkpointer.physical_output_pending()
-            && (checkpointer.physical_output_ready(std::time::Instant::now())
-                || checkpointer.physical_output_stale(&self.storage))
-        {
-            return match checkpointer.advance_physical_output(&self.storage) {
-                Ok(_) => CheckpointBeat::Advanced,
-                Err(error) => {
-                    self.remember_checkpoint_failure(&error);
-                    crate::logging::error_args(
-                        "checkpoint_upload_failed",
-                        format_args!("{}: {}", error.sqlstate, error.message.as_str()),
-                    );
-                    CheckpointBeat::StorageFailure
-                }
-            };
-        }
-        let credential_draining = self
-            .ckpt
-            .as_ref()
-            .is_some_and(Checkpointer::credential_install_pending);
-        let journal_pending = self.unpromoted_commits != 0
-            || (self.commit_progress == CommitProgressMode::Reactor
-                && self.durable_retry_pending());
-        let independent_output = self
-            .ckpt
-            .as_ref()
-            .is_some_and(|checkpointer| checkpointer.independent_output_ready(&self.storage));
-        if (journal_pending || independent_output)
-            && !credential_draining
-            && self.local_cleanup.is_none()
-            && (!self.block_reads_pending() || independent_output)
-            && let Some(checkpointer) = self.ckpt.as_mut()
-            && checkpointer.retained_output_ready()
-        {
-            if self.storage.history_cleanup_pending() {
-                let _ = self
-                    .storage
-                    .advance_history_cleanup(core::num::NonZeroUsize::new(64).unwrap());
-            }
-            let result = checkpointer.advance_retained_output(&self.storage);
-            return match result {
-                Ok(()) if !checkpointer.maintenance_reads_ready() => {
-                    CheckpointBeat::WaitingForReads
-                }
-                Ok(()) => CheckpointBeat::Advanced,
-                Err(error) => {
-                    self.remember_checkpoint_failure(&error);
-                    crate::logging::error_args(
-                        "checkpoint_output_failed",
-                        format_args!("{}: {}", error.sqlstate, error.message.as_str()),
-                    );
-                    CheckpointBeat::StorageFailure
-                }
-            };
-        }
-        let file_cleanup_waiting = self.ckpt.as_ref().is_some_and(|checkpointer| {
-            checkpointer.published_maintenance_pending() && !checkpointer.file_io_ready()
-        });
-        let maintenance_waiting = self
-            .ckpt
-            .as_ref()
-            .is_some_and(|checkpointer| !checkpointer.maintenance_reads_ready());
-        let reads_pending = credential_draining
-            || file_cleanup_waiting
-            || maintenance_waiting
-            || self.block_reads_pending()
-            || self
-                .ckpt
-                .as_ref()
-                .is_some_and(Checkpointer::physical_output_pending)
-            || self.unpromoted_commits != 0
-            || (self.commit_progress == CommitProgressMode::Reactor
-                && self.durable_retry_pending());
-        let history_pending = self.storage.history_cleanup_pending();
-        if reads_pending && self.local_cleanup.is_none() && !history_pending {
-            return if journal_progress == CheckpointBeat::Idle {
-                CheckpointBeat::WaitingForReads
-            } else {
-                journal_progress
-            };
-        }
         // Preserve the durable retry barrier whenever storage work can run.
         // With an owned GET, only already-published local cleanup may advance.
-        let retried_upload = !reads_pending && self.durable_retry_pending();
-        if !reads_pending && let Err(error) = self.retry_pending_wal_upload() {
-            self.remember_checkpoint_failure(&error);
+        let retried_upload = !state.reads_pending && self.maintenance().durable_retry_pending();
+        if !state.reads_pending
+            && let Err(error) = self.retry_pending_wal_upload()
+        {
+            self.maintenance().remember_checkpoint_failure(&error);
             let message = stack_format!(
                 512,
                 "auto-checkpoint failed ({}): {}\n",
@@ -13585,180 +13816,8 @@ impl Engine {
             crate::util::stderr_line(message.as_str());
             return CheckpointBeat::StorageFailure;
         }
-        let history = if history_pending {
-            self.storage
-                .advance_history_cleanup(core::num::NonZeroUsize::new(64).unwrap())
-        } else {
-            crate::storage::HistoryReclamation::Idle
-        };
-        if self.local_cleanup.is_some() {
-            let cleanup = self.local_cleanup_step(MaintenanceMode::Background);
-            return match cleanup {
-                Ok(MaintenanceStep::WaitingForOwner) if !retried_upload => {
-                    CheckpointBeat::WaitingForOwner
-                }
-                Ok(_) => {
-                    if retried_upload {
-                        CheckpointBeat::Durable
-                    } else {
-                        CheckpointBeat::Advanced
-                    }
-                }
-                Err(e) => {
-                    self.remember_checkpoint_failure(&e);
-                    let message = stack_format!(
-                        512,
-                        "post-checkpoint bookkeeping failed ({}): {}\n",
-                        e.sqlstate,
-                        e.message.as_str()
-                    );
-                    crate::util::stderr_line(message.as_str());
-                    if retried_upload {
-                        CheckpointBeat::DurableWithLocalFailure
-                    } else {
-                        CheckpointBeat::LocalFailure
-                    }
-                }
-            };
-        }
-        let progress = if retried_upload || journal_progress == CheckpointBeat::Durable {
-            CheckpointBeat::Durable
-        } else {
-            match history {
-                crate::storage::HistoryReclamation::Idle => journal_progress,
-                crate::storage::HistoryReclamation::Advanced => CheckpointBeat::Advanced,
-                crate::storage::HistoryReclamation::WaitingForOwner => {
-                    CheckpointBeat::WaitingForOwner
-                }
-            }
-        };
-        if reads_pending {
-            return match history {
-                crate::storage::HistoryReclamation::Idle => {
-                    if progress == CheckpointBeat::Idle {
-                        CheckpointBeat::WaitingForReads
-                    } else {
-                        progress
-                    }
-                }
-                crate::storage::HistoryReclamation::Advanced => CheckpointBeat::Advanced,
-                crate::storage::HistoryReclamation::WaitingForOwner => {
-                    CheckpointBeat::WaitingForOwner
-                }
-            };
-        }
-        let heap_full = self.storage.heap.used() * 100 >= self.storage.heap.capacity() * 65;
-        let history_full = self.storage.history_pressure();
-        let temporary_map_full = self.storage.temporary_map_pressure();
-        if (heap_full || history_full || temporary_map_full)
-            && let Some(spiller) = self.temporary_spiller.as_mut()
-            && let Some(slot) = match spiller.spill_step(&self.storage, &mut self.scratch) {
-                Ok(slot) => slot,
-                Err(error) => {
-                    self.remember_checkpoint_failure(&error);
-                    let message = stack_format!(
-                        512,
-                        "temporary spill failed ({}): {}\n",
-                        error.sqlstate,
-                        error.message.as_str()
-                    );
-                    crate::util::stderr_line(message.as_str());
-                    return if retried_upload {
-                        CheckpointBeat::DurableWithLocalFailure
-                    } else {
-                        CheckpointBeat::LocalFailure
-                    };
-                }
-            }
-        {
-            assert!(self.local_cleanup.is_none());
-            assert!(!self.compact_scratch.active());
-            self.local_cleanup = Some(LocalCleanup {
-                lsn: self.storage.lsn(),
-                source: LocalCleanupSource::TemporaryTable {
-                    slot,
-                    generation: self.storage.table(slot).generation(),
-                },
-                phase: LocalCleanupPhase::Prepare,
-                heap_changed: false,
-            });
-            return if retried_upload {
-                CheckpointBeat::Durable
-            } else {
-                CheckpointBeat::Advanced
-            };
-        }
-        let capture_due = self
-            .ckpt
-            .as_ref()
-            .is_some_and(|c| self.checkpoint_capture_due(c));
-        let cache_pressure = self.cache_space_pressure();
-        let Some(ckpt) = self.ckpt.as_mut() else {
-            return progress;
-        };
-        if !capture_due {
-            return progress;
-        }
-        self.wal.commit();
-        if ckpt.block_reads_busy() {
-            return CheckpointBeat::WaitingForReads;
-        }
-        let remote_maintenance_was_pending = ckpt.published_maintenance_pending();
-        let priority = if cache_pressure {
-            crate::checkpoint::CapturePriority::CacheWaiters
-        } else {
-            crate::checkpoint::CapturePriority::Ordinary
-        };
-        let checkpoint = ckpt.checkpoint_step(&self.storage, priority);
-        let remote_maintenance_finished =
-            remote_maintenance_was_pending && !ckpt.published_maintenance_pending();
-        match checkpoint {
-            Ok(CheckpointStep::Published { lsn }) => {
-                self.begin_checkpoint_cleanup(lsn);
-                let cleanup = self
-                    .local_cleanup_step(MaintenanceMode::Background)
-                    .map(|_| ());
-                if let Err(e) = cleanup {
-                    self.remember_checkpoint_failure(&e);
-                    let message = stack_format!(
-                        512,
-                        "post-checkpoint bookkeeping failed ({}): {}\n",
-                        e.sqlstate,
-                        e.message.as_str()
-                    );
-                    crate::util::stderr_line(message.as_str());
-                    return CheckpointBeat::DurableWithLocalFailure;
-                }
-                CheckpointBeat::Durable
-            }
-            Ok(CheckpointStep::Working) => {
-                if retried_upload || remote_maintenance_finished {
-                    CheckpointBeat::Durable
-                } else if !ckpt.file_io_ready() || !ckpt.maintenance_reads_ready() {
-                    CheckpointBeat::WaitingForReads
-                } else {
-                    CheckpointBeat::Advanced
-                }
-            }
-            Ok(CheckpointStep::Idle) => {
-                if remote_maintenance_finished {
-                    CheckpointBeat::Durable
-                } else {
-                    progress
-                }
-            }
-            Err(e) => {
-                self.remember_checkpoint_failure(&e);
-                let message = stack_format!(
-                    512,
-                    "auto-checkpoint failed ({}): {}\n",
-                    e.sqlstate,
-                    e.message.as_str()
-                );
-                crate::util::stderr_line(message.as_str());
-                CheckpointBeat::StorageFailure
-            }
-        }
+        self.maintenance()
+            .beat_after_upload_retry(state, retried_upload)
     }
 
     /// Executes a simple-query string (possibly several statements).
@@ -13813,7 +13872,7 @@ impl Engine {
         conn_id: i32,
         lock_timeout_expired: bool,
     ) -> Result<ExecutionStatus, WireFull> {
-        let workspace = self.work.for_connection(conn_id);
+        let workspace = self.workspace_pool.for_connection(conn_id);
         self.select_query_workspace(workspace);
         let result = self.execute_simple_from_selected(
             text,
@@ -13951,10 +14010,11 @@ impl Engine {
             }
             let application_name = guc.get_owned("application_name").unwrap_or_default();
             let backend_xid = self
+                .shared
                 .storage
                 .assigned_transaction_identity(txn.txid)
                 .map(|xid| xid as u32);
-            self.storage.begin_backend_statement(
+            self.shared.storage.begin_backend_statement(
                 conn_id,
                 text,
                 application_name.as_str(),
@@ -14099,7 +14159,11 @@ impl Engine {
                                 .ok_or_else(|| {
                                     sql_err!(sqlstate::INTERNAL_ERROR, "bound SQL command is empty")
                                 })?;
-                            type_inputs::validate_restored(&parser, &self.storage, txn.txid)?;
+                            type_inputs::validate_restored(
+                                &parser,
+                                &self.shared.storage,
+                                txn.txid,
+                            )?;
                             arena
                                 .alloc(statement)
                                 .map(|statement| &*statement)
@@ -14173,15 +14237,20 @@ impl Engine {
                     arena,
                     guc.seq_session(),
                     txn.suspended_statement_context().is_some(),
-                    Some(self.storage.advisory_journal()),
+                    Some(self.shared.storage.advisory_journal()),
                 );
                 let output_mark = responder.mark();
                 responder.hold_command_complete();
-                let statement_mark =
-                    txn.statement_mark(self.wal.stage_mark(txn.txid), self.storage.lock_mark());
-                let plan_owner = sqlprep
-                    .transient_owner(statement_index)
-                    .and_then(|owner| self.storage.begin_advisory_statement().map(|()| owner));
+                let statement_mark = txn.statement_mark(
+                    self.shared.wal.stage_mark(txn.txid),
+                    self.shared.storage.lock_mark(),
+                );
+                let plan_owner = sqlprep.transient_owner(statement_index).and_then(|owner| {
+                    self.shared
+                        .storage
+                        .begin_advisory_statement()
+                        .map(|()| owner)
+                });
                 let stream_owner = plan_owner.as_ref().ok().copied();
                 let fetch_stream = self.arm_result_stream(
                     statement,
@@ -14311,7 +14380,7 @@ impl Engine {
                     {
                         e = error;
                     }
-                    if self.fatal_commit_failure.is_some() {
+                    if self.fatal_commit_failure.get().is_some() {
                         responder.error(
                             sqlstate::TRANSACTION_RESOLUTION_UNKNOWN,
                             "commit completion requires recovery; connection must close",
@@ -14334,7 +14403,7 @@ impl Engine {
                                         routine_transaction_context,
                                     );
                                 }
-                                self.storage.preserve_advisory_statement();
+                                self.shared.storage.preserve_advisory_statement();
                                 return Ok(ExecutionStatus::Blocked {
                                     completed_statements: statement_index,
                                     output_mark: responder.mark(),
@@ -14345,7 +14414,7 @@ impl Engine {
                             txn.release_suspended_statement();
                             procedure_timed_out = true;
                         } else if txn.retains_statement_progress() && !lock_timeout_expired {
-                            self.storage.preserve_advisory_statement();
+                            self.shared.storage.preserve_advisory_statement();
                             return Ok(ExecutionStatus::Blocked {
                                 completed_statements: statement_index,
                                 output_mark: responder.mark(),
@@ -14354,7 +14423,7 @@ impl Engine {
                         }
                         if txn.commit_pending() {
                             if txn.concurrent_index.is_some() {
-                                self.storage.preserve_advisory_statement();
+                                self.shared.storage.preserve_advisory_statement();
                             } else {
                                 sequence_scope.discard(guc.seq_session());
                             }
@@ -14373,7 +14442,7 @@ impl Engine {
                             });
                         }
                         if txn.concurrent_index.is_some() && !lock_timeout_expired {
-                            self.storage.preserve_advisory_statement();
+                            self.shared.storage.preserve_advisory_statement();
                             return Ok(ExecutionStatus::Blocked {
                                 completed_statements: statement_index,
                                 output_mark,
@@ -14398,7 +14467,7 @@ impl Engine {
                                     routine_transaction_context,
                                 );
                             }
-                            self.storage.preserve_advisory_statement();
+                            self.shared.storage.preserve_advisory_statement();
                             self.rollback_waiting_statement(txn, statement_mark);
                             if !lock_timeout_expired {
                                 return Ok(ExecutionStatus::Blocked {
@@ -14407,7 +14476,8 @@ impl Engine {
                                     wait: StatementWait::of_internal(e.sqlstate),
                                 });
                             }
-                            self.storage
+                            self.shared
+                                .storage
                                 .rollback_locks_to(txn.txid, statement_mark.lock);
                             e = sql_err!(
                                 sqlstate::LOCK_NOT_AVAILABLE,
@@ -14422,7 +14492,7 @@ impl Engine {
                         }
                     }
                     if e.sqlstate == sqlstate::DEADLOCK_DETECTED {
-                        self.storage.record_deadlock();
+                        self.shared.storage.record_deadlock();
                     }
                     sequence_scope.discard(guc.seq_session());
                     if txn.is_explicit() && e.sqlstate == sqlstate::DEADLOCK_DETECTED {
@@ -14563,7 +14633,7 @@ impl Engine {
     }
 
     pub fn lock_generation(&self) -> u64 {
-        self.storage.lock_generation()
+        self.shared.storage.lock_generation()
     }
 
     /// Extended-protocol Execute: exactly one statement, already-validated
@@ -14585,7 +14655,7 @@ impl Engine {
         lock_timeout_expired: bool,
     ) -> Result<ExtendedExecutionStatus, WireFull> {
         let _deadline_scope = query::enter_deadline_scope();
-        let workspace = self.work.for_connection(conn_id);
+        let workspace = self.workspace_pool.for_connection(conn_id);
         self.select_query_workspace(workspace);
         let bound_inputs = match self.admit_type_input_source(
             type_inputs::Source::RootCommand { statement: 0 },
@@ -14746,7 +14816,7 @@ impl Engine {
                             }
                             Err(e) => {
                                 if e.sqlstate == sqlstate::DEADLOCK_DETECTED {
-                                    self.storage.record_deadlock();
+                                    self.shared.storage.record_deadlock();
                                 }
                                 if txn.is_explicit() && e.sqlstate == sqlstate::DEADLOCK_DETECTED {
                                     self.abort_explicit_txn(txn, guc);
@@ -14796,7 +14866,7 @@ impl Engine {
                         }
                         if !resuming_utility
                             && let Err(error) =
-                                bound_inputs.validate(&parser, &self.storage, txn.txid)
+                                bound_inputs.validate(&parser, &self.shared.storage, txn.txid)
                         {
                             responder.error(error.sqlstate, error.message.as_str())?;
                             return Ok(ExtendedExecutionStatus::Complete(false));
@@ -14817,10 +14887,11 @@ impl Engine {
                         let application_name =
                             guc.get_owned("application_name").unwrap_or_default();
                         let backend_xid = self
+                            .shared
                             .storage
                             .assigned_transaction_identity(txn.txid)
                             .map(|xid| xid as u32);
-                        self.storage.begin_backend_statement(
+                        self.shared.storage.begin_backend_statement(
                             conn_id,
                             text,
                             application_name.as_str(),
@@ -14860,11 +14931,11 @@ impl Engine {
                             arena,
                             guc.seq_session(),
                             txn.suspended_statement_context().is_some(),
-                            Some(self.storage.advisory_journal()),
+                            Some(self.shared.storage.advisory_journal()),
                         );
                         let statement_mark = txn.statement_mark(
-                            self.wal.stage_mark(txn.txid),
-                            self.storage.lock_mark(),
+                            self.shared.wal.stage_mark(txn.txid),
+                            self.shared.storage.lock_mark(),
                         );
                         emit_parse_warnings(&mut parser, responder)?;
                         let output_mark = responder.mark();
@@ -14885,7 +14956,7 @@ impl Engine {
                             )
                             .and_then(|()| sequence_scope.finish(guc.seq_session()))
                         } else {
-                            match self.storage.begin_advisory_statement() {
+                            match self.shared.storage.begin_advisory_statement() {
                                 Ok(()) => {
                                     let streamable =
                                         immediate.is_none() && index_completion.is_none();
@@ -15093,7 +15164,7 @@ impl Engine {
                                 {
                                     e = error;
                                 }
-                                if self.fatal_commit_failure.is_some() {
+                                if self.fatal_commit_failure.get().is_some() {
                                     responder.error(
                                     sqlstate::TRANSACTION_RESOLUTION_UNKNOWN,
                                     "commit completion requires recovery; connection must close",
@@ -15115,7 +15186,7 @@ impl Engine {
                                                     routine_transaction_context,
                                                 );
                                             }
-                                            self.storage.preserve_advisory_statement();
+                                            self.shared.storage.preserve_advisory_statement();
                                             return Ok(ExtendedExecutionStatus::Blocked {
                                                 wait: StatementWait::of_internal(e.sqlstate),
                                             });
@@ -15126,14 +15197,14 @@ impl Engine {
                                     } else if txn.retains_statement_progress()
                                         && !lock_timeout_expired
                                     {
-                                        self.storage.preserve_advisory_statement();
+                                        self.shared.storage.preserve_advisory_statement();
                                         return Ok(ExtendedExecutionStatus::Blocked {
                                             wait: StatementWait::of_internal(e.sqlstate),
                                         });
                                     }
                                     if txn.commit_pending() {
                                         if txn.concurrent_index.is_some() {
-                                            self.storage.preserve_advisory_statement();
+                                            self.shared.storage.preserve_advisory_statement();
                                         } else {
                                             sequence_scope.discard(guc.seq_session());
                                         }
@@ -15146,7 +15217,7 @@ impl Engine {
                                         });
                                     }
                                     if txn.concurrent_index.is_some() && !lock_timeout_expired {
-                                        self.storage.preserve_advisory_statement();
+                                        self.shared.storage.preserve_advisory_statement();
                                         return Ok(ExtendedExecutionStatus::Blocked {
                                             wait: StatementWait::of_internal(e.sqlstate),
                                         });
@@ -15167,7 +15238,7 @@ impl Engine {
                                                 routine_transaction_context,
                                             );
                                         }
-                                        self.storage.preserve_advisory_statement();
+                                        self.shared.storage.preserve_advisory_statement();
                                         self.rollback_waiting_statement(txn, statement_mark);
                                         // The statement runs again from its start, so
                                         // its earlier attempt's output is withdrawn.
@@ -15177,7 +15248,8 @@ impl Engine {
                                                 wait: StatementWait::of_internal(e.sqlstate),
                                             });
                                         }
-                                        self.storage
+                                        self.shared
+                                            .storage
                                             .rollback_locks_to(txn.txid, statement_mark.lock);
                                         e = withdrawn.err().unwrap_or_else(|| {
                                             sql_err!(
@@ -15194,7 +15266,7 @@ impl Engine {
                                     }
                                 }
                                 if e.sqlstate == sqlstate::DEADLOCK_DETECTED {
-                                    self.storage.record_deadlock();
+                                    self.shared.storage.record_deadlock();
                                 }
                                 sequence_scope.discard(guc.seq_session());
                                 if txn.is_explicit() && e.sqlstate == sqlstate::DEADLOCK_DETECTED {
@@ -15248,10 +15320,8 @@ impl Engine {
             timeout_ms: guc.statement_timeout_ms(),
         });
         let outcome = (|| {
-            if let Err(error) = self
-                .check_writer_fence()
-                .and_then(|()| self.ensure_txn(txn, TxnMode::Implicit, guc))
-            {
+            let fence = self.maintenance().check_writer_fence();
+            if let Err(error) = fence.and_then(|()| self.ensure_txn(txn, TxnMode::Implicit, guc)) {
                 txn.release_suspended_statement();
                 responder.error(error.sqlstate, error.message.as_str())?;
                 responder.ready_for_query(txn.status_byte())?;
@@ -15295,14 +15365,17 @@ impl Engine {
                 }
             };
             txn.release_suspended_statement();
-            let mark = txn.statement_mark(self.wal.stage_mark(txn.txid), self.storage.lock_mark());
+            let mark = txn.statement_mark(
+                self.shared.wal.stage_mark(txn.txid),
+                self.shared.storage.lock_mark(),
+            );
             let result = if arguments.iter().any(Datum::is_null) {
                 Ok(Datum::Null)
             } else {
                 if large_object::is_mutating(function_oid) {
-                    self.storage.assign_transaction_identity(txn.txid);
+                    self.shared.storage.assign_transaction_identity(txn.txid);
                 }
-                large_object::execute(function_oid, arguments, &self.storage, txn, arena)
+                large_object::execute(function_oid, arguments, &self.shared.storage, txn, arena)
             };
             let result = result.and_then(|value| {
                 query::check_timeout()?;
@@ -15457,7 +15530,7 @@ impl Engine {
                 if let Err(error) = parser.record_source_copies() {
                     return Ok(Err(parse_error_to_sql(&error)));
                 }
-                guc.refresh_identities(&self.storage, txn.txid);
+                guc.refresh_identities(&self.shared.storage, txn.txid);
                 eval::funcs::system::set_session_user(guc.session_identity());
                 eval::funcs::system::set_current_user(guc.current_identity());
                 let role = guc.current_role();
@@ -15478,7 +15551,7 @@ impl Engine {
                                     query::capture_contextual_type_inputs(
                                         &parser,
                                         &statement,
-                                        &self.storage,
+                                        &self.shared.storage,
                                         txn.txid,
                                         arena,
                                     )
@@ -15492,7 +15565,8 @@ impl Engine {
                     }
                 }
                 if parser.type_input_candidates().iter().all(|candidate| {
-                    type_inputs::candidate_target_oid(&self.storage, txn.txid, candidate).is_none()
+                    type_inputs::candidate_target_oid(&self.shared.storage, txn.txid, candidate)
+                        .is_none()
                 }) {
                     return Ok(Ok(&[]));
                 }
@@ -15504,8 +15578,10 @@ impl Engine {
                     waiting: None,
                     complete: false,
                     deadline: admission_deadline.expect("input admission owns its deadline"),
-                    mark: txn
-                        .statement_mark(self.wal.stage_mark(txn.txid), self.storage.lock_mark()),
+                    mark: txn.statement_mark(
+                        self.shared.wal.stage_mark(txn.txid),
+                        self.shared.storage.lock_mark(),
+                    ),
                 });
                 if !txn.owns_statement_mark(progress.mark) {
                     return Ok(Err(sql_err!(
@@ -15536,14 +15612,14 @@ impl Engine {
                 }
                 bindings[..previous.len()].copy_from_slice(previous);
                 let mut count = previous.len();
-                let effect_reads = self
-                    .ckpt
-                    .as_ref()
-                    .map(Checkpointer::deferred_atomic_block_read_scope);
+                let effect_reads = self.deferred_block_read_scope();
                 let _effects = query::enter_statement_read_effect_scope(effect_reads.as_ref());
                 for (index, candidate) in candidates.iter().enumerate().skip(progress.next) {
-                    let target =
-                        type_inputs::candidate_target_oid(&self.storage, txn.txid, candidate);
+                    let target = type_inputs::candidate_target_oid(
+                        &self.shared.storage,
+                        txn.txid,
+                        candidate,
+                    );
                     let pending = target.map(|target| prep::PendingTypeInput {
                         start: candidate.start,
                         end: candidate.end,
@@ -15562,8 +15638,10 @@ impl Engine {
                     if target.is_none() {
                         continue;
                     }
-                    let mark =
-                        txn.statement_mark(self.wal.stage_mark(txn.txid), self.storage.lock_mark());
+                    let mark = txn.statement_mark(
+                        self.shared.wal.stage_mark(txn.txid),
+                        self.shared.storage.lock_mark(),
+                    );
                     let settings = guc.statement_settings();
                     let descriptors = match txn.statement_large_object_descriptors(arena) {
                         Ok(descriptors) => descriptors,
@@ -15577,7 +15655,7 @@ impl Engine {
                         arena,
                         guc.seq_session(),
                         progress.waiting.is_some(),
-                        Some(self.storage.advisory_journal()),
+                        Some(self.shared.storage.advisory_journal()),
                     );
                     let output_mark = responder.mark();
                     let result = if lock_timeout_expired {
@@ -15586,7 +15664,7 @@ impl Engine {
                             "canceling statement due to lock timeout"
                         )))
                     } else if let Err(error) = query::check_timeout()
-                        .and_then(|()| self.storage.begin_advisory_statement())
+                        .and_then(|()| self.shared.storage.begin_advisory_statement())
                     {
                         Ok(Err(error))
                     } else {
@@ -15652,7 +15730,7 @@ impl Engine {
                             if error.sqlstate == sqlstate::INTERNAL_IO_WAIT
                                 || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT
                             {
-                                self.storage.preserve_advisory_statement();
+                                self.shared.storage.preserve_advisory_statement();
                                 self.rollback_waiting_statement(txn, mark);
                                 guc.restore_statement_settings(settings);
                                 txn.restore_statement_large_object_descriptors(descriptors);
@@ -15724,7 +15802,7 @@ impl Engine {
         txn: &TxnState,
         guc: &GucState,
     ) -> Result<(), SqlError> {
-        guc.refresh_identities(&self.storage, txn.txid);
+        guc.refresh_identities(&self.shared.storage, txn.txid);
         eval::funcs::system::set_session_user(guc.session_identity());
         eval::funcs::system::set_current_user(guc.current_identity());
         self.publish_session_context(guc, txn, guc.current_role().as_str())?;
@@ -15831,10 +15909,13 @@ impl Engine {
                 Ok(None) => return Ok(Ok(())),
                 Err(error) => return Ok(Err(parse_error_to_sql(&error))),
             };
-            if let Err(error) = bound_inputs.validate(&parser, &self.storage, txn.txid) {
+            if let Err(error) = bound_inputs.validate(&parser, &self.shared.storage, txn.txid) {
                 return Ok(Err(error));
             }
-            let mark = txn.statement_mark(self.wal.stage_mark(txn.txid), self.storage.lock_mark());
+            let mark = txn.statement_mark(
+                self.shared.wal.stage_mark(txn.txid),
+                self.shared.storage.lock_mark(),
+            );
             let settings = guc.statement_settings();
             let descriptors = match txn.statement_large_object_descriptors(arena) {
                 Ok(descriptors) => descriptors,
@@ -15844,16 +15925,13 @@ impl Engine {
                 arena,
                 guc.seq_session(),
                 resumed,
-                Some(self.storage.advisory_journal()),
+                Some(self.shared.storage.advisory_journal()),
             );
             let output_mark = responder.mark();
-            let effect_reads = self
-                .ckpt
-                .as_ref()
-                .map(Checkpointer::deferred_atomic_block_read_scope);
+            let effect_reads = self.deferred_block_read_scope();
             let _effects = query::enter_statement_read_effect_scope(effect_reads.as_ref());
             let planned = if let Err(error) =
-                query::check_timeout().and_then(|()| self.storage.begin_advisory_statement())
+                query::check_timeout().and_then(|()| self.shared.storage.begin_advisory_statement())
             {
                 Ok(Err(error))
             } else {
@@ -15904,7 +15982,7 @@ impl Engine {
                     if error.sqlstate == sqlstate::INTERNAL_IO_WAIT
                         || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT
                     {
-                        self.storage.preserve_advisory_statement();
+                        self.shared.storage.preserve_advisory_statement();
                         self.rollback_waiting_statement(txn, mark);
                         guc.restore_statement_settings(settings);
                         txn.restore_statement_large_object_descriptors(descriptors);
@@ -15967,11 +16045,11 @@ impl Engine {
             Ok(snapshot) => snapshot,
             Err(error) => return Ok(Err(error)),
         };
-        let source_snapshot = self.storage.read_snapshot();
+        let source_snapshot = self.shared.storage.read_snapshot();
         let mut count = 0;
         for candidate in candidates {
             let Some(target) =
-                type_inputs::candidate_target_oid(&self.storage, txn.txid, candidate)
+                type_inputs::candidate_target_oid(&self.shared.storage, txn.txid, candidate)
             else {
                 continue;
             };
@@ -16100,7 +16178,7 @@ impl Engine {
         ) {
             return Ok(type_inputs::BoundInputs::Admitted(admitted));
         }
-        type_inputs::validate_restored(&parser, &self.storage, txn.txid)?;
+        type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
         let statement = &*arena.alloc(statement).map_err(|_| eval::arena_full())?;
         let mut result_columns = [ColDesc::new("", 0, 0); MAX_PROJ];
         let source_copies = parser.source_copies();
@@ -16163,8 +16241,8 @@ impl Engine {
             .next_stmt()
             .map_err(|error| parse_error_to_sql(&error))?
         {
-            bound_inputs.validate(&parser, &self.storage, txn.txid)?;
-            ambiguity = param_types::infer(&self.storage, &statement, txn.txid, arena, oids);
+            bound_inputs.validate(&parser, &self.shared.storage, txn.txid)?;
+            ambiguity = param_types::infer(&self.shared.storage, &statement, txn.txid, arena, oids);
         }
         // A client's explicit (non-zero) parameter type overrides inference.
         for (i, bytes) in client_oid_bytes.as_chunks::<4>().0.iter().enumerate() {
@@ -16187,7 +16265,7 @@ impl Engine {
         description_target: crate::sql::exec::DescriptionTarget,
     ) -> Result<usize, SqlError> {
         exec::describe_data_modification_columns(
-            &self.storage,
+            &self.shared.storage,
             statement,
             arena,
             txn.txid,
@@ -16266,7 +16344,7 @@ impl Engine {
                 return Ok(false);
             }
         };
-        if let Err(error) = bound_inputs.validate(&parser, &self.storage, txn.txid) {
+        if let Err(error) = bound_inputs.validate(&parser, &self.shared.storage, txn.txid) {
             responder.error(error.sqlstate, error.message.as_str())?;
             return Ok(false);
         }
@@ -16293,7 +16371,7 @@ impl Engine {
             }
             Stmt::Select(s) => {
                 // Describe the CTE-expanded query so derived columns resolve.
-                let s = match query::expand_ctes(s, &self.storage, txn.txid, arena) {
+                let s = match query::expand_ctes(s, &self.shared.storage, txn.txid, arena) {
                     Ok(x) => x,
                     Err(e) => {
                         responder.error(e.sqlstate, e.message.as_str())?;
@@ -16303,7 +16381,7 @@ impl Engine {
                 let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
                 let described = query::describe_select(
                     s,
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     arena,
                     &mut columns,
@@ -16324,7 +16402,7 @@ impl Engine {
             Stmt::SetQuery(q) => {
                 let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
                 match query::describe_set_query(
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     q,
                     &mut columns,
@@ -16362,7 +16440,7 @@ impl Engine {
                         return Ok(false);
                     }
                 };
-                let routine = self.storage.routine_for(slot, txn.txid);
+                let routine = self.shared.storage.routine_for(slot, txn.txid);
                 let mut columns =
                     [ColDesc::new("", types::oid::TEXT, -1); crate::storage::MAX_ROUTINE_ARGUMENTS];
                 let mut count = 0usize;
@@ -16370,7 +16448,7 @@ impl Engine {
                     if !parameter.mode.is_output() {
                         continue;
                     }
-                    let Some(type_oid) = self.storage.routine_type_oid(
+                    let Some(type_oid) = self.shared.storage.routine_type_oid(
                         parameter.ctype,
                         parameter.user_type,
                         txn.txid,
@@ -16484,7 +16562,7 @@ impl Engine {
         for cte in with {
             if let Some(dml) = cte.dml {
                 rule_rewrite::check_with_query(
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     guc.session_replication_role(),
                     dml,
@@ -16497,7 +16575,7 @@ impl Engine {
         })
         .is_some();
         // All of this statement's sub-parts share one command snapshot.
-        self.storage.set_read_snapshot(txn.command_id());
+        self.shared.storage.set_read_snapshot(txn.command_id());
         let mut mats = ArenaList::new(arena);
         for cte_index in 0..with.len() {
             if with[cte_index].dml.is_none()
@@ -16516,7 +16594,7 @@ impl Engine {
                     let connection_id = self.work.connection_id();
                     let (work, row_buffers) = self.work.cursor_parts();
                     Self::execute_dml_cte(
-                        &self.storage,
+                        &self.shared.storage,
                         &mut self.dml_scratch,
                         work,
                         connection_id,
@@ -16573,7 +16651,7 @@ impl Engine {
         params: &[Datum<'a>],
     ) -> Result<(&'a Stmt<'a>, ast::MaterializedCte<'a>), SqlError> {
         analyze_dml_cte(
-            &self.storage,
+            &self.shared.storage,
             with,
             cte_index,
             earlier,
@@ -16690,12 +16768,12 @@ impl Engine {
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
         let key = write.key();
-        let snapshot = self.storage.read_snapshot();
-        let pool = std::sync::Arc::clone(&self.storage.execution_control);
+        let snapshot = self.shared.storage.read_snapshot();
+        let pool = std::sync::Arc::clone(&self.shared.storage.execution_control);
         // SAFETY: the loop completing this call still executes the statement.
         let (with, _) = unsafe { write.statement() };
         let mut progress = match invocations.take_producer_progress(key, &pool, with.len(), || {
-            exec::RowProgress::new(&self.storage)
+            exec::RowProgress::new(&self.shared.storage)
         }) {
             Ok(progress) => progress,
             Err(error) => return Ok(Err(error)),
@@ -16750,7 +16828,7 @@ impl Engine {
             }
             Err(error) => Err(error),
         };
-        self.storage.set_read_snapshot(snapshot);
+        self.shared.storage.set_read_snapshot(snapshot);
         // SAFETY: the step's rows were copied to the retained tail.
         unsafe { arena.rewind_to(step_mark) };
         let returned = invocations.return_producer_progress(key, progress);
@@ -16819,7 +16897,10 @@ impl Engine {
             }
             return Ok(None);
         };
-        let (wal, lock) = (self.wal.stage_mark(txn.txid), self.storage.lock_mark());
+        let (wal, lock) = (
+            self.shared.wal.stage_mark(txn.txid),
+            self.shared.storage.lock_mark(),
+        );
         progress.begin_attempt(wal, lock);
         let boundary = txn.write_completion_boundary.take();
         let mut region_start = start;
@@ -16900,7 +16981,7 @@ impl Engine {
         // SAFETY: the statement's syntax and parameters outlive its log.
         let (with, params): (&'static [ast::Cte<'static>], &'static [Datum<'static>]) =
             unsafe { core::mem::transmute((with, params)) };
-        self.storage.set_read_snapshot(txn.command_id());
+        self.shared.storage.set_read_snapshot(txn.command_id());
         let mut earlier = ArenaList::new(block);
         for prior in 0..index {
             if with[prior].dml.is_none() {
@@ -16919,7 +17000,7 @@ impl Engine {
         let (dml, _) = self.analyze_dml_cte(with, index, earlier.as_slice(), txn, block, params)?;
         let (work, buffers) = self.work.cursor_parts();
         DrivenInsert::open(
-            &self.storage,
+            &self.shared.storage,
             txn,
             dml,
             block,
@@ -16958,7 +17039,7 @@ impl Engine {
         // SAFETY: the loop completing this call still executes the statement.
         let (with, params) = unsafe { write.statement() };
         let key = write.key();
-        let snapshot = self.storage.read_snapshot();
+        let snapshot = self.shared.storage.read_snapshot();
         let calls = invocations.write_query_child(arena);
         let attempt_mark = arena.mark();
         // An `INSERT ... VALUES`, `UPDATE`, `DELETE` or `MERGE` writes its
@@ -16981,7 +17062,10 @@ impl Engine {
             unsafe { arena.rewind_to(attempt_mark) };
             sequence::rewind_replay_cursor(start)?;
             calls.begin_attempt();
-            let (wal, lock) = (self.wal.stage_mark(txn.txid), self.storage.lock_mark());
+            let (wal, lock) = (
+                self.shared.wal.stage_mark(txn.txid),
+                self.shared.storage.lock_mark(),
+            );
             let mark = txn.statement_mark(wal, lock);
             let effects = txn.transaction_effect_mark();
             progress.begin_attempt(wal, lock);
@@ -17011,7 +17095,7 @@ impl Engine {
                     )
                 },
             );
-            self.storage.set_read_snapshot(snapshot);
+            self.shared.storage.set_read_snapshot(snapshot);
             modify.rows(rows.len() as u64);
             for row in rows {
                 invocations.add_produced_row(key, row, query::StepRegion::unfinished(), arena)?;
@@ -17079,7 +17163,7 @@ impl Engine {
         responder: &mut Responder,
         progress: &mut exec::RowProgress,
     ) -> (&'a [&'a [u8]], Result<(), SqlError>) {
-        self.storage.set_read_snapshot(txn.command_id());
+        self.shared.storage.set_read_snapshot(txn.command_id());
         let analysed = (|| {
             let mut earlier = ArenaList::new(arena);
             for prior in 0..index {
@@ -17107,7 +17191,7 @@ impl Engine {
         let connection_id = self.work.connection_id();
         let (work, row_buffers) = self.work.cursor_parts();
         Self::execute_write_step(
-            &self.storage,
+            &self.shared.storage,
             &mut self.dml_scratch,
             work,
             connection_id,
@@ -17217,7 +17301,7 @@ impl Engine {
             }
             return Ok(());
         }
-        self.storage.set_read_snapshot(txn.command_id());
+        self.shared.storage.set_read_snapshot(txn.command_id());
         let mut mats = ArenaList::new(arena);
         for materialized in bound {
             mats.push(*materialized)
@@ -17235,7 +17319,7 @@ impl Engine {
                 let connection_id = self.work.connection_id();
                 let (work, row_buffers) = self.work.cursor_parts();
                 Self::execute_dml_cte(
-                    &self.storage,
+                    &self.shared.storage,
                     &mut self.dml_scratch,
                     work,
                     connection_id,
@@ -19163,8 +19247,8 @@ impl Engine {
             );
         }
         let source_snapshot = txn.command_id().saturating_add(1);
-        self.storage.set_read_snapshot(source_snapshot);
-        let catalog = query::storage_catalog(&self.storage, &self.work, txn.txid);
+        self.shared.storage.set_read_snapshot(source_snapshot);
+        let catalog = query::storage_catalog(&self.shared.storage, &self.work, txn.txid);
         let can_handoff = statement.items.iter().any(|item| match item {
             ast::SelectItem::Expr { expression, .. } | ast::SelectItem::RecordStar(expression) => {
                 eval::routine_input_handoff(expression, Some(&catalog))
@@ -19178,7 +19262,7 @@ impl Engine {
         if can_handoff {
             let mark = arena.mark();
             let retained = match query::RetainedSelect::open_statement(
-                &self.storage,
+                &self.shared.storage,
                 txn.txid,
                 statement,
                 params,
@@ -19258,7 +19342,7 @@ impl Engine {
                 return Ok(Err(error));
             }
             self.work.reset();
-            self.storage.set_read_snapshot(source_snapshot);
+            self.shared.storage.set_read_snapshot(source_snapshot);
             invocations.begin_attempt();
             query::instrument::restart();
             let output_mark = responder.attempt_mark();
@@ -19377,15 +19461,23 @@ impl Engine {
                     return Ok(Err(error));
                 }
                 self.work.reset();
-                self.storage.set_read_snapshot(source_snapshot);
+                self.shared.storage.set_read_snapshot(source_snapshot);
                 invocations.begin_attempt();
                 let output_mark = responder.attempt_mark();
                 let outcome = {
                     let sequence =
-                        sequence::SeqEval::new(&self.storage, guc.seq_session(), txn.txid);
+                        sequence::SeqEval::new(&self.shared.storage, guc.seq_session(), txn.txid);
                     query::with_routine_invocation_scope(
                         Some(query::RoutineInvocationContext::new(&invocations, owner)),
-                        || evaluate(&self.storage, &self.work, &sequence, &invocations, cursors),
+                        || {
+                            evaluate(
+                                &self.shared.storage,
+                                &self.work,
+                                &sequence,
+                                &invocations,
+                                cursors,
+                            )
+                        },
                     )
                 };
                 let Err(error) = outcome else {
@@ -19527,11 +19619,11 @@ impl Engine {
     ) -> Result<Result<Option<u64>, SqlError>, WireFull> {
         let mut emitted = 0u64;
         loop {
-            self.storage.set_read_snapshot(source_snapshot);
+            self.shared.storage.set_read_snapshot(source_snapshot);
             let next = {
                 let (work, buffers) = self.work.cursor_parts();
                 source.prepare_statement_row(
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     datetime::now_micros(),
                     arena,
@@ -19655,9 +19747,9 @@ impl Engine {
                 if skipped {
                     return Ok(Ok(false));
                 }
-                self.storage.set_read_snapshot(source_snapshot);
+                self.shared.storage.set_read_snapshot(source_snapshot);
                 match query::emit_data_row(
-                    &self.storage,
+                    &self.shared.storage,
                     txid,
                     frame,
                     responder,
@@ -19711,9 +19803,13 @@ impl Engine {
             }
             after_steps = true;
         }
-        if let Err(error) =
-            query::validate_dml_assignment_casts(statement, &self.storage, txn.txid, arena, None)
-        {
+        if let Err(error) = query::validate_dml_assignment_casts(
+            statement,
+            &self.shared.storage,
+            txn.txid,
+            arena,
+            None,
+        ) {
             return Ok(Err(error));
         }
         // A write that waited inside its rows continues with the progress
@@ -19725,7 +19821,7 @@ impl Engine {
         } = match txn.take_retained_write() {
             Some(write) => write,
             None => match sequence::begin_replay_cursor()
-                .and_then(|replay| Ok((replay, exec::RowProgress::retained(&self.storage)?)))
+                .and_then(|replay| Ok((replay, exec::RowProgress::retained(&self.shared.storage)?)))
             {
                 Ok((replay, progress)) => exec::RetainedWrite {
                     progress,
@@ -19809,6 +19905,7 @@ impl Engine {
         };
         let rule_table = direct_relation.and_then(|relation| {
             match self
+                .shared
                 .storage
                 .resolve_relation(relation.schema, relation.name, txn.txid)
             {
@@ -19818,7 +19915,8 @@ impl Engine {
         });
         let has_rules = |event| {
             rule_table.is_some_and(|table| {
-                self.storage
+                self.shared
+                    .storage
                     .firing_rules_for(
                         crate::storage::RuleTarget::Table(table as u16),
                         event,
@@ -19850,6 +19948,7 @@ impl Engine {
         // Every attempt reads under the statement's snapshot: a routine
         // completed between attempts must not show its changes to the next.
         let source_snapshot = self
+            .shared
             .storage
             .read_snapshot()
             .min(txn.command_id().saturating_add(1));
@@ -19858,13 +19957,16 @@ impl Engine {
                 return Ok(Err(error));
             }
             self.work.reset();
-            self.storage.set_read_snapshot(source_snapshot);
+            self.shared.storage.set_read_snapshot(source_snapshot);
             invocations.begin_attempt();
             query::instrument::restart();
             let attempt_arena_mark = arena.mark();
             let attempt_mark = responder.attempt_mark();
             let output_mark = attempt_mark.output();
-            let (wal, lock) = (self.wal.stage_mark(txn.txid), self.storage.lock_mark());
+            let (wal, lock) = (
+                self.shared.wal.stage_mark(txn.txid),
+                self.shared.storage.lock_mark(),
+            );
             let statement_mark = txn.statement_mark(wal, lock);
             let effects = txn.transaction_effect_mark();
             progress.begin_attempt(wal, lock);
@@ -19910,7 +20012,7 @@ impl Engine {
                                 let connection_id = self.work.connection_id();
                                 let (work, row_buffers) = self.work.cursor_parts();
                                 Self::execute_data_modification(
-                                    &self.storage,
+                                    &self.shared.storage,
                                     &mut self.dml_scratch,
                                     work,
                                     statement,
@@ -19927,7 +20029,7 @@ impl Engine {
                                 )
                             }?,
                             Stmt::Merge(_) => Self::execute_merge(
-                                &self.storage,
+                                &self.shared.storage,
                                 arena,
                                 statement,
                                 txn,
@@ -20130,7 +20232,7 @@ impl Engine {
                 // Rows already sent cannot be withdrawn for another run.
                 return Ok(Err(error));
             }
-            write.progress = match write.progress.restarted(&self.storage) {
+            write.progress = match write.progress.restarted(&self.shared.storage) {
                 Ok(progress) => progress,
                 Err(error) => return Ok(Err(error)),
             };
@@ -20260,7 +20362,7 @@ impl Engine {
                             && !statistics_intrinsic
                             && large_object::is_mutating(oid)
                         {
-                            self.storage.assign_transaction_identity(txn.txid);
+                            self.shared.storage.assign_transaction_identity(txn.txid);
                         }
                         let value = if statistics_intrinsic {
                             statistics::execute(oid, arguments, self, txn, scratch)
@@ -20286,13 +20388,20 @@ impl Engine {
                             } else {
                                 lock::AdvisoryMode::Exclusive
                             };
-                            let unlocked = self.storage.unlock_advisory_session(key, mode)?;
+                            let unlocked =
+                                self.shared.storage.unlock_advisory_session(key, mode)?;
                             if !unlocked {
                                 unlock_warning = Some(mode);
                             }
                             Ok(Datum::Bool(unlocked))
                         } else {
-                            large_object::execute(oid, arguments, &self.storage, txn, scratch)
+                            large_object::execute(
+                                oid,
+                                arguments,
+                                &self.shared.storage,
+                                txn,
+                                scratch,
+                            )
                         }?;
                         exec::encode_projected_pub(&[value], scratch)
                     });
@@ -20321,14 +20430,18 @@ impl Engine {
                     ));
                 }
             };
-            let Some(slot) = self.storage.routine_slot_by_oid(contract.oid, txn.txid) else {
+            let Some(slot) = self
+                .shared
+                .storage
+                .routine_slot_by_oid(contract.oid, txn.txid)
+            else {
                 return Ok(Err(sql_err!(
                     sqlstate::UNDEFINED_FUNCTION,
                     "pending function with OID {} does not exist",
                     contract.oid
                 )));
             };
-            let mut routine = self.storage.routine_for(slot, txn.txid);
+            let mut routine = self.shared.storage.routine_for(slot, txn.txid);
             if let Err(error) = contract.bind(&mut routine, arena) {
                 return Ok(Err(error));
             }
@@ -20339,7 +20452,7 @@ impl Engine {
                 }
                 guc::TrackFunctions::All => true,
             };
-            let snapshot = self.storage.read_snapshot();
+            let snapshot = self.shared.storage.read_snapshot();
             let mut suspended = None;
             let timed = match statistics::begin_function_timing(track) {
                 Ok(timed) => timed,
@@ -20347,6 +20460,7 @@ impl Engine {
             };
             if track
                 && let Err(error) = self
+                    .shared
                     .storage
                     .ensure_function_statistics(crate::storage::routine_oid(&routine))
             {
@@ -20423,7 +20537,7 @@ impl Engine {
             if let Some((total, own)) = timed.finish()
                 && succeeded
                 && let Err(error) = statistics::record_completed_call(
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     crate::storage::routine_oid(&routine),
                     (total, own),
@@ -20486,7 +20600,7 @@ impl Engine {
         };
         let oid = body.oid();
         let outcome = type_input_plans::with_owner(plan_owner, || {
-            self.storage.set_read_snapshot(snapshot);
+            self.shared.storage.set_read_snapshot(snapshot);
             let retained = work.with_remaining_retained_bytes(owner, |scratch| {
                 match body.poll(
                     self,
@@ -20529,7 +20643,7 @@ impl Engine {
             if let Some((total, own)) = timed.finish()
                 && retained.is_ok()
                 && let Err(error) = statistics::record_completed_call(
-                    &self.storage,
+                    &self.shared.storage,
                     transaction.txid,
                     oid,
                     (total, own),
@@ -20560,7 +20674,7 @@ impl Engine {
     ) -> Result<Result<(), SqlError>, WireFull> {
         let role = eval::funcs::system::current_identity();
         let role = if matches!(outcome, Ok(Ok(()))) {
-            role.refresh(&self.storage, txn.txid)
+            role.refresh(&self.shared.storage, txn.txid)
         } else {
             role
         };
@@ -20744,7 +20858,7 @@ impl Engine {
                 return Ok(Some(Err(error)));
             }
         }
-        self.storage.set_read_snapshot(txn.command_id());
+        self.shared.storage.set_read_snapshot(txn.command_id());
         Ok(Some(Ok(())))
     }
 
@@ -20795,7 +20909,7 @@ impl Engine {
         if let [query] = queries
             && query.limit.is_none()
             && query.offset.is_none()
-            && query::select_reads_repeatably(query, &self.storage, txn.txid)
+            && query::select_reads_repeatably(query, &self.shared.storage, txn.txid)
         {
             return Ok(None);
         }
@@ -20811,7 +20925,14 @@ impl Engine {
                 })
                 .map_err(|_| query::arena_full_pub())?;
             let expanded = {
-                query::expand_ctes_exec(query, &self.storage, txn.txid, arena, params, dml_mats)?
+                query::expand_ctes_exec(
+                    query,
+                    &self.shared.storage,
+                    txn.txid,
+                    arena,
+                    params,
+                    dml_mats,
+                )?
             };
             reads_writes |= expanded.from.as_ref().is_some_and(|from| {
                 from.base
@@ -20819,7 +20940,7 @@ impl Engine {
                     .is_some_and(|cte| matches!(cte.source, ast::MaterializedCteSource::Write(_)))
             });
             let reader = match query::RetainedSelect::open_statement(
-                &self.storage,
+                &self.shared.storage,
                 txn.txid,
                 expanded,
                 params,
@@ -20871,7 +20992,7 @@ impl Engine {
         invocations: Option<&'statement query::RoutineInvocationState>,
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
-        let sequence = sequence::SeqEval::new(&self.storage, guc.seq_session(), txn.txid);
+        let sequence = sequence::SeqEval::new(&self.shared.storage, guc.seq_session(), txn.txid);
         // A top-level set query runs as one, so its CTEs keep their own
         // reference counts.
         if let Some(body) = statement.set_body {
@@ -20885,7 +21006,7 @@ impl Engine {
                 locking: statement.locking,
             };
             return query::set_query(
-                &self.storage,
+                &self.shared.storage,
                 txn.txid,
                 &set,
                 &self.work,
@@ -20897,7 +21018,7 @@ impl Engine {
         }
         let statement = match query::expand_ctes_exec(
             statement,
-            &self.storage,
+            &self.shared.storage,
             txn.txid,
             &self.work,
             params,
@@ -20906,13 +21027,14 @@ impl Engine {
             Ok(expanded) => expanded,
             Err(error) => return Ok(Err(error)),
         };
-        if let Err(error) = query::validate_locking(statement, &self.storage, txn.txid, &self.work)
+        if let Err(error) =
+            query::validate_locking(statement, &self.shared.storage, txn.txid, &self.work)
         {
             return Ok(Err(error));
         }
         if statement.from.is_none() {
             query::constant_select_resumable(
-                &self.storage,
+                &self.shared.storage,
                 txn.txid,
                 statement,
                 &self.work,
@@ -20924,7 +21046,7 @@ impl Engine {
             )
         } else {
             query::select_query_resumable(
-                &self.storage,
+                &self.shared.storage,
                 txn.txid,
                 statement,
                 &self.work,
@@ -20949,7 +21071,7 @@ impl Engine {
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
         let routine = &match exec::resolve_routine_type_references(
-            &self.storage,
+            &self.shared.storage,
             txn.txid,
             routine,
             arena,
@@ -20958,17 +21080,17 @@ impl Engine {
             Ok(routine) => routine,
             Err(error) => return Ok(Err(error)),
         };
-        let declaration = match exec::resolve_routine_declaration(&self.storage, txn, routine, guc)
-        {
-            Ok(declaration) => declaration,
-            Err(error) => return Ok(Err(error)),
-        };
+        let declaration =
+            match exec::resolve_routine_declaration(&self.shared.storage, txn, routine, guc) {
+                Ok(declaration) => declaration,
+                Err(error) => return Ok(Err(error)),
+            };
         // A C routine's body is its link symbol, checked as it resolved.
         let check_body = guc.check_function_bodies() && routine.language != ast::RoutineLanguage::C;
         let result = (|| {
             let _config = if declaration.body_kind == crate::storage::RoutineBodyKind::String {
                 match guc.enter_routine_configs(
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     &declaration.configs[..declaration.config_count],
                 ) {
@@ -20989,7 +21111,11 @@ impl Engine {
             {
                 let _formals = match exec::enter_routine_parameter_types(
                     &declaration.arguments[..declaration.argument_count],
-                    Some(&query::storage_catalog(&self.storage, arena, txn.txid)),
+                    Some(&query::storage_catalog(
+                        &self.shared.storage,
+                        arena,
+                        txn.txid,
+                    )),
                     ast::Collation::None,
                 ) {
                     Ok(scope) => scope,
@@ -21024,7 +21150,7 @@ impl Engine {
                         query::capture_contextual_type_inputs(
                             &parser,
                             &statement,
-                            &self.storage,
+                            &self.shared.storage,
                             txn.txid,
                             arena,
                         )?;
@@ -21034,7 +21160,7 @@ impl Engine {
                             error_position::with_internal_source(body, || {
                                 query::analyse_routine_statement(
                                     statement,
-                                    &self.storage,
+                                    &self.shared.storage,
                                     txn.txid,
                                     arena,
                                 )
@@ -21083,7 +21209,7 @@ impl Engine {
                 &[]
             };
             Ok(exec::validate_routine_body(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 routine,
                 &declaration,
@@ -21110,8 +21236,8 @@ impl Engine {
         let output_mark = responder.mark();
         let mut created = None;
         let outcome = exec::create_routine(
-            &self.storage,
-            &self.wal,
+            &self.shared.storage,
+            &self.shared.wal,
             txn,
             routine,
             declaration,
@@ -21129,7 +21255,7 @@ impl Engine {
             && routine.language == ast::RoutineLanguage::PlPgSql
             && let Some(slot) = created
         {
-            let definition = self.storage.routine_for(slot, txn.txid);
+            let definition = self.shared.storage.routine_for(slot, txn.txid);
             if matches!(
                 definition.kind,
                 crate::storage::RoutineKind::Function { .. }
@@ -21171,7 +21297,7 @@ impl Engine {
         arena
             .with_remaining_region(|scratch| {
                 let canonical = routine_input_identity::canonical(
-                    &self.storage,
+                    &self.shared.storage,
                     routine,
                     input_collation,
                     RoutineInputKind::Plpgsql,
@@ -21184,16 +21310,17 @@ impl Engine {
                     routine.version,
                     canonical,
                     |validity| match validity {
-                        Some(validity) => validity.matches(&self.storage, txn.txid),
+                        Some(validity) => validity.matches(&self.shared.storage, txn.txid),
                         None => Err(sql_err!(
                             sqlstate::INTERNAL_ERROR,
                             "PL/pgSQL instance has no validity image"
                         )),
                     },
-                    |bytes| self.storage.freeze_runtime_input_key(bytes),
+                    |bytes| self.shared.storage.freeze_runtime_input_key(bytes),
                 )?;
                 if let Some(plan) = admission.reserved {
                     let validity = match self
+                        .shared
                         .storage
                         .capture_runtime_routine_validity(txn, crate::storage::routine_oid(routine))
                     {
@@ -21261,10 +21388,11 @@ impl Engine {
             None
         } else {
             let parsed = (|| {
-                let mut dependencies = self.storage.empty_stored_query_dependencies(arena)?;
+                let mut dependencies =
+                    self.shared.storage.empty_stored_query_dependencies(arena)?;
                 let parser = plpgsql_inputs::parse(
                     site,
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     row,
                     relations,
@@ -21282,7 +21410,8 @@ impl Engine {
         if replayed.is_none() {
             let (parser, _) = parsed.as_ref().expect("a new site has parsed its inputs");
             let checked = parser.type_input_candidates().iter().any(|candidate| {
-                type_inputs::candidate_target_oid(&self.storage, txn.txid, candidate).is_some()
+                type_inputs::candidate_target_oid(&self.shared.storage, txn.txid, candidate)
+                    .is_some()
             });
             if !checked {
                 let captured = match self.capture_plpgsql_planner_inputs(
@@ -21316,7 +21445,7 @@ impl Engine {
             None => match sqlprep
                 .routine_inputs
                 .find_validated(key, |validity| match validity {
-                    Some(validity) => validity.matches(&self.storage, txn.txid),
+                    Some(validity) => validity.matches(&self.shared.storage, txn.txid),
                     None => Err(sql_err!(
                         sqlstate::INTERNAL_ERROR,
                         "PL/pgSQL statement plan has no validity image"
@@ -21334,7 +21463,7 @@ impl Engine {
             let admitted = (|| {
                 let (_, dependencies) =
                     parsed.as_ref().expect("new site captured its dependencies");
-                let validity = self.storage.capture_runtime_input_validity(
+                let validity = self.shared.storage.capture_runtime_input_validity(
                     dependencies,
                     txn,
                     source.routine_definition().map(|(oid, _)| oid),
@@ -21484,7 +21613,7 @@ impl Engine {
         );
         let (key, reserved) = if routine.body_kind == crate::storage::RoutineBodyKind::String {
             let canonical = match routine_input_identity::canonical(
-                &self.storage,
+                &self.shared.storage,
                 routine,
                 input_collation,
                 type_inputs::RoutineInputKind::Sql,
@@ -21500,13 +21629,13 @@ impl Engine {
                 routine.version,
                 canonical,
                 |validity| match validity {
-                    Some(validity) => validity.matches(&self.storage, txn.txid),
+                    Some(validity) => validity.matches(&self.shared.storage, txn.txid),
                     None => Err(sql_err!(
                         sqlstate::INTERNAL_ERROR,
                         "SQL routine input plan has no validity image"
                     )),
                 },
-                |bytes| self.storage.freeze_runtime_input_key(bytes),
+                |bytes| self.shared.storage.freeze_runtime_input_key(bytes),
             ) {
                 Ok(admission) => admission,
                 Err(error) => return Ok(Err(error)),
@@ -21538,7 +21667,7 @@ impl Engine {
         let mut parser = None;
         if !ready {
             if routine.body_kind != crate::storage::RoutineBodyKind::String {
-                let dependencies = self.storage.routine_dependencies_for(slot, txn.txid);
+                let dependencies = self.shared.storage.routine_dependencies_for(slot, txn.txid);
                 captured = Some(InputImage::Stored(
                     dependencies
                         .view()
@@ -21558,7 +21687,8 @@ impl Engine {
                         })
                         .map_err(|error| parse_error_to_sql(&error))?;
                     parser.capture_type_inputs();
-                    let mut dependencies = self.storage.empty_stored_query_dependencies(arena)?;
+                    let mut dependencies =
+                        self.shared.storage.empty_stored_query_dependencies(arena)?;
                     while let Some(statement) = parser
                         .next_stmt()
                         .map_err(|error| parse_error_to_sql(&error))?
@@ -21566,13 +21696,13 @@ impl Engine {
                         query::capture_contextual_type_inputs(
                             &parser,
                             &statement,
-                            &self.storage,
+                            &self.shared.storage,
                             txn.txid,
                             arena,
                         )?;
                         query::collect_runtime_statement(
                             &statement,
-                            &self.storage,
+                            &self.shared.storage,
                             txn.txid,
                             &mut dependencies,
                             arena,
@@ -21580,7 +21710,7 @@ impl Engine {
                         )?;
                     }
                     if let Some(plan) = reserved {
-                        let validity = self.storage.capture_runtime_input_validity(
+                        let validity = self.shared.storage.capture_runtime_input_validity(
                             &dependencies,
                             txn,
                             Some(routine_oid),
@@ -21651,10 +21781,11 @@ impl Engine {
             sqlprep
                 .routine_inputs
                 .retire_invalid_definitions(|oid, version| {
-                    self.storage
+                    self.shared
+                        .storage
                         .routine_slot_by_oid(oid, txn.txid)
                         .is_some_and(|slot| {
-                            self.storage.routine_for(slot, txn.txid).version == version
+                            self.shared.storage.routine_for(slot, txn.txid).version == version
                         })
                 });
         }
@@ -21698,7 +21829,8 @@ impl Engine {
             let bindings = match captured {
                 Some(image) => image.bindings(arena),
                 None if candidates.iter().any(|candidate| {
-                    type_inputs::candidate_target_oid(&self.storage, txn.txid, candidate).is_some()
+                    type_inputs::candidate_target_oid(&self.shared.storage, txn.txid, candidate)
+                        .is_some()
                 }) =>
                 {
                     Err(sql_err!(
@@ -21745,7 +21877,7 @@ impl Engine {
             || {
                 let before = txn.transaction_effect_mark();
                 let settings = guc.statement_settings();
-                let advisory = self.storage.advisory_statement_mark();
+                let advisory = self.shared.storage.advisory_statement_mark();
                 let descriptors = match txn.statement_large_object_descriptors(arena) {
                     Ok(descriptors) => descriptors,
                     Err(error) => {
@@ -21784,14 +21916,17 @@ impl Engine {
                                     (binding.start, binding.end, binding.kind)
                                 });
                                 InputImage::Runtime(
-                                    self.storage
+                                    self.shared
+                                        .storage
                                         .freeze_runtime_type_inputs(text, ordered, txn.txid)?,
                                 )
                             }
                         };
-                        sqlprep
-                            .routine_inputs
-                            .finish_preparation(plan, &self.storage, txn.txid)?;
+                        sqlprep.routine_inputs.finish_preparation(
+                            plan,
+                            &self.shared.storage,
+                            txn.txid,
+                        )?;
                         sqlprep.routine_inputs.complete(plan, image)
                     },
                 );
@@ -21799,7 +21934,7 @@ impl Engine {
                     && (txn.transaction_effect_mark() != before
                         || !guc.matches_statement_settings(&settings)
                         || !txn.matches_statement_large_object_descriptors(descriptors)
-                        || self.storage.advisory_statement_mark() != advisory);
+                        || self.shared.storage.advisory_statement_mark() != advisory);
                 if matches!(&prepared, Err(error) if error.sqlstate == sqlstate::INTERNAL_IO_WAIT
                     || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
                 {
@@ -21870,7 +22005,7 @@ impl Engine {
             )));
         };
         if let Err(error) = query::require_routine_call_access(
-            &self.storage,
+            &self.shared.storage,
             crate::storage::routine_oid(routine),
             txn.txid,
             pending.access,
@@ -21878,6 +22013,7 @@ impl Engine {
             return Ok(Err(error));
         }
         let owner = match self
+            .shared
             .storage
             .capture_role_slot(routine.ownership.owner_to(txn.txid).into(), txn.txid)
         {
@@ -21888,14 +22024,19 @@ impl Engine {
             .attributes
             .security_definer
             .then(|| eval::funcs::system::enter_current_user(owner));
-        let config = match guc.enter_routine_configs(&self.storage, txn.txid, routine.configs()) {
-            Ok(scope) => scope,
-            Err(error) => return Ok(Err(error)),
-        };
+        let config =
+            match guc.enter_routine_configs(&self.shared.storage, txn.txid, routine.configs()) {
+                Ok(scope) => scope,
+                Err(error) => return Ok(Err(error)),
+            };
         let environment = exec::CallEnvironment::new(Some(config), security);
         let _formal_scope = match exec::enter_routine_parameter_types(
             routine.arguments(),
-            Some(&query::storage_catalog(&self.storage, arena, txn.txid)),
+            Some(&query::storage_catalog(
+                &self.shared.storage,
+                arena,
+                txn.txid,
+            )),
             pending.input_collation,
         ) {
             Ok(scope) => scope,
@@ -22131,7 +22272,7 @@ impl Engine {
     ) -> Result<Result<(), SqlError>, WireFull> {
         if let Err(error) = query::validate_dml_assignment_casts(
             &Stmt::With { ctes, statement },
-            &self.storage,
+            &self.shared.storage,
             txn.txid,
             arena,
             None,
@@ -22236,7 +22377,7 @@ impl Engine {
                     affected: 0,
                 }],
                 arena,
-                &self.storage.row_work,
+                &self.shared.storage.row_work,
             )
         {
             return Ok(Err(kept));
@@ -22337,9 +22478,9 @@ impl Engine {
             // that calls one materializes, its output calls still running
             // as each row is written.
             None => {
-                !query::select_reads_repeatably(select, &self.storage, txn.txid)
-                    && query::select_streams_with_calls(select, &self.storage, txn.txid)
-                    && !query::select_calls_user_routines(select, &self.storage, txn.txid)
+                !query::select_reads_repeatably(select, &self.shared.storage, txn.txid)
+                    && query::select_streams_with_calls(select, &self.shared.storage, txn.txid)
+                    && !query::select_calls_user_routines(select, &self.shared.storage, txn.txid)
             }
         };
         if !driven {
@@ -22354,7 +22495,7 @@ impl Engine {
                 match query::expand_dml_ctes(
                     statement,
                     ctes,
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     block,
                     params,
@@ -22369,7 +22510,7 @@ impl Engine {
         let opened = {
             let (work, buffers) = self.work.cursor_parts();
             DrivenInsert::open(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 expanded,
                 block,
@@ -22427,7 +22568,7 @@ impl Engine {
         let statement = match query::expand_dml_ctes(
             statement,
             ctes,
-            &self.storage,
+            &self.shared.storage,
             txn.txid,
             work,
             params,
@@ -22438,7 +22579,7 @@ impl Engine {
         };
         match statement {
             Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => Self::execute_data_modification(
-                &self.storage,
+                &self.shared.storage,
                 &mut self.dml_scratch,
                 work,
                 statement,
@@ -22454,7 +22595,7 @@ impl Engine {
                 connection_id,
             ),
             Stmt::Merge(_) => Self::execute_merge(
-                &self.storage,
+                &self.shared.storage,
                 work,
                 statement,
                 txn,
@@ -22496,16 +22637,16 @@ impl Engine {
             {
                 continue;
             }
-            let Some(state) = self.storage.row_state(table as usize, rowid)? else {
+            let Some(state) = self.shared.storage.row_state(table as usize, rowid)? else {
                 continue;
             };
             let Some(pending) = state.pending_last() else {
                 continue;
             };
-            let table_definition = self.storage.table_def(table as usize, txn.txid);
+            let table_definition = self.shared.storage.table_def(table as usize, txn.txid);
             let pending_row = pending
                 .loc
-                .map(|location| self.storage.heap.get(location))
+                .map(|location| self.shared.storage.heap.get(location))
                 .transpose()?;
             let operation = match pending_row.as_deref() {
                 Some(row) => WalOp::Upsert {
@@ -22545,7 +22686,11 @@ impl Engine {
         responder: &mut Responder,
         retention: Option<&mut Option<exec::SuspendedProcedure>>,
     ) -> Result<Result<(), SqlError>, WireFull> {
-        if let Err(error) = self.storage.require_language_usage("plpgsql", txn.txid) {
+        if let Err(error) = self
+            .shared
+            .storage
+            .require_language_usage("plpgsql", txn.txid)
+        {
             return Ok(Err(error));
         }
         let executed = match retention {
@@ -22598,14 +22743,15 @@ impl Engine {
         }
         let mut types = [types::oid::UNKNOWN; crate::storage::MAX_ROUTINE_ARGUMENTS];
         for (output, argument) in types.iter_mut().zip(arguments) {
-            *output = exec::infer_type_catalog(argument, None, &self.storage, txid, arena)?.0;
+            *output =
+                exec::infer_type_catalog(argument, None, &self.shared.storage, txid, arena)?.0;
         }
         let qualified = match name.schema {
             Some(schema) => stack_format!(260, "{}.{}", schema, name.name),
             None => stack_format!(260, "{}", name.name),
         };
         let qualified = qualified.as_str();
-        match self.storage.select_routine_call(
+        match self.shared.storage.select_routine_call(
             qualified,
             argument_names,
             &types[..arguments.len()],
@@ -22622,7 +22768,7 @@ impl Engine {
                     definition: None,
                     alias: None,
                     output_aliases: &[],
-                    storage: &self.storage,
+                    storage: &self.shared.storage,
                     txid,
                     arena,
                 };
@@ -22707,14 +22853,15 @@ impl Engine {
                 Ok(selected) => selected,
                 Err(error) => return Ok(Err(error)),
             };
-            let catalog = query::storage_catalog(&self.storage, &self.work, txn.txid);
-            let sequences = sequence::SeqEval::new(&self.storage, guc.seq_session(), txn.txid);
+            let catalog = query::storage_catalog(&self.shared.storage, &self.work, txn.txid);
+            let sequences =
+                sequence::SeqEval::new(&self.shared.storage, guc.seq_session(), txn.txid);
             let hooks = EvalHooks {
                 catalog: Some(&catalog),
                 sequences: Some(&sequences),
                 ..NO_HOOKS
             };
-            let mut declared = self.storage.routine_for(slot, txn.txid);
+            let mut declared = self.shared.storage.routine_for(slot, txn.txid);
             if let Some(capture) = capture.as_deref_mut()
                 && let Err(error) =
                     capture.bind(&declared, argument_names, arguments.len(), variadic)
@@ -22753,6 +22900,7 @@ impl Engine {
             let completed = completed.values;
             let routine = &declared;
             let owner = match self
+                .shared
                 .storage
                 .capture_role_slot(routine.ownership.owner_to(txn.txid).into(), txn.txid)
             {
@@ -22766,7 +22914,7 @@ impl Engine {
             let config = if resuming {
                 None
             } else {
-                match guc.enter_routine_configs(&self.storage, txn.txid, routine.configs()) {
+                match guc.enter_routine_configs(&self.shared.storage, txn.txid, routine.configs()) {
                     Ok(scope) => Some(scope),
                     Err(error) => return Ok(Err(error)),
                 }
@@ -22796,7 +22944,10 @@ impl Engine {
             };
             if track
                 && !resuming
-                && let Err(error) = self.storage.ensure_function_statistics(procedure_oid)
+                && let Err(error) = self
+                    .shared
+                    .storage
+                    .ensure_function_statistics(procedure_oid)
             {
                 return Ok(Err(error));
             }
@@ -22854,7 +23005,7 @@ impl Engine {
                         if let Err(error) = capture.record(
                             routine,
                             &output_values.values[..output_count],
-                            &self.storage,
+                            &self.shared.storage,
                             txn.txid,
                             arena,
                         ) {
@@ -22870,7 +23021,7 @@ impl Engine {
                             if !parameter.mode.is_output() {
                                 continue;
                             }
-                            let type_oid = match self.storage.routine_type_oid(
+                            let type_oid = match self.shared.storage.routine_type_oid(
                                 parameter.ctype,
                                 parameter.user_type,
                                 txn.txid,
@@ -22924,7 +23075,11 @@ impl Engine {
                 };
                 let _formal_scope = match exec::enter_routine_parameter_types(
                     routine.arguments(),
-                    Some(&query::storage_catalog(&self.storage, arena, txn.txid)),
+                    Some(&query::storage_catalog(
+                        &self.shared.storage,
+                        arena,
+                        txn.txid,
+                    )),
                     input_collation,
                 ) {
                     Ok(scope) => scope,
@@ -22986,17 +23141,21 @@ impl Engine {
                             statements[statement_count] = Some(statement);
                             statement_count += 1;
                         }
-                        let validated =
-                            if routine.body_kind == crate::storage::RoutineBodyKind::String {
-                                type_inputs::validate_restored(&parser, &self.storage, txn.txid)
-                            } else {
-                                query::validate_stored_type_inputs(
-                                    &parser,
-                                    &self.storage,
-                                    txn.txid,
-                                    self.storage.routine_dependencies_for(slot, txn.txid).view(),
-                                )
-                            };
+                        let validated = if routine.body_kind
+                            == crate::storage::RoutineBodyKind::String
+                        {
+                            type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)
+                        } else {
+                            query::validate_stored_type_inputs(
+                                &parser,
+                                &self.shared.storage,
+                                txn.txid,
+                                self.shared
+                                    .storage
+                                    .routine_dependencies_for(slot, txn.txid)
+                                    .view(),
+                            )
+                        };
                         if let Err(error) = validated {
                             return Ok(Err(error));
                         }
@@ -23071,7 +23230,7 @@ impl Engine {
                             }
                             let statement = match query::bind_stored_routine_statement(
                                 statement,
-                                &self.storage,
+                                &self.shared.storage,
                                 slot,
                                 routine,
                                 txn.txid,
@@ -23097,14 +23256,14 @@ impl Engine {
                             };
                             if let Some(output_query) = output_query {
                                 let sequence = sequence::SeqEval::new(
-                                    &self.storage,
+                                    &self.shared.storage,
                                     guc.seq_session(),
                                     txn.txid,
                                 );
                                 if let Err(error) = error_context::within(&frame, || {
                                     query::execute_bound_routine_query(
                                         &output_query,
-                                        &self.storage,
+                                        &self.shared.storage,
                                         slot,
                                         routine,
                                         txn.txid,
@@ -23163,7 +23322,7 @@ impl Engine {
                             if let Err(error) = capture.record(
                                 routine,
                                 &output_values[..output_count],
-                                &self.storage,
+                                &self.shared.storage,
                                 txn.txid,
                                 arena,
                             ) {
@@ -23176,7 +23335,7 @@ impl Engine {
                                 crate::storage::MAX_ROUTINE_ARGUMENTS];
                             for index in 0..output_count {
                                 let parameter = output_parameters[index];
-                                let type_oid = match self.storage.routine_type_oid(
+                                let type_oid = match self.shared.storage.routine_type_oid(
                                     parameter.ctype,
                                     parameter.user_type,
                                     txn.txid,
@@ -23219,7 +23378,7 @@ impl Engine {
             if let Some((total, own)) = timed.and_then(statistics::FunctionTiming::finish)
                 && matches!(executed, Ok(Ok(())))
                 && let Err(error) = statistics::record_completed_call(
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     procedure_oid,
                     (total, own),
@@ -23232,7 +23391,7 @@ impl Engine {
         })();
         let role = eval::funcs::system::current_identity();
         let role = if matches!(outcome, Ok(Ok(()))) {
-            role.refresh(&self.storage, txn.txid)
+            role.refresh(&self.shared.storage, txn.txid)
         } else {
             role
         };
@@ -23278,6 +23437,7 @@ impl Engine {
         };
         let mut last_name = None;
         while let Some((definition, routine)) = self
+            .shared
             .storage
             .event_triggers_visible_to(txn.txid)
             .filter(|(_, trigger)| {
@@ -23290,14 +23450,15 @@ impl Engine {
             .map(|(_, trigger)| {
                 (
                     trigger,
-                    self.storage
+                    self.shared
+                        .storage
                         .routine_for(usize::from(trigger.function), txn.txid),
                 )
             })
         {
             last_name = Some(definition.name);
             let owner =
-                crate::storage::SessionIdentity::bound(self.storage.capture_role_slot(
+                crate::storage::SessionIdentity::bound(self.shared.storage.capture_role_slot(
                     usize::from(routine.ownership.owner_to(txn.txid)),
                     txn.txid,
                 )?);
@@ -23307,7 +23468,11 @@ impl Engine {
                 .then(|| eval::funcs::system::enter_current_user(owner));
             let _configuration = (!routine.configs().is_empty())
                 .then(|| {
-                    guc::enter_active_routine_configs(&self.storage, txn.txid, routine.configs())
+                    guc::enter_active_routine_configs(
+                        &self.shared.storage,
+                        txn.txid,
+                        routine.configs(),
+                    )
                 })
                 .transpose()?;
             exec::execute_event_trigger(
@@ -23340,23 +23505,28 @@ impl Engine {
         let result = (|| {
             let _guc_scope = guc::enter_eval_scope(guc, txn);
             let database = self
+                .shared
                 .storage
-                .database_slot_by_oid(self.storage.current_database_oid(), txn.txid)
+                .database_slot_by_oid(self.shared.storage.current_database_oid(), txn.txid)
                 .ok_or_else(|| {
                     sql_err!(sqlstate::INVALID_CATALOG_NAME, "database does not exist")
                 })?;
-            let database_name = self.storage.database_definition(database, txn.txid).name;
+            let database_name = self
+                .shared
+                .storage
+                .database_definition(database, txn.txid)
+                .name;
             eval::funcs::system::set_current_database(database_name.as_str());
-            guc.refresh_identities(&self.storage, txn.txid);
+            guc.refresh_identities(&self.shared.storage, txn.txid);
             eval::funcs::system::set_session_user(guc.session_identity());
             let current_role = guc.current_role();
             eval::funcs::system::set_current_user(guc.current_identity());
-            let path = self.storage.compute_path(
+            let path = self.shared.storage.compute_path(
                 guc.search_path().as_str(),
                 current_role.as_str(),
                 txn.txid,
             );
-            self.storage.swap_path(path);
+            self.shared.storage.swap_path(path);
             self.fire_event_triggers(
                 EventTriggerInvocation::Login,
                 EventTriggerExecution {
@@ -23380,7 +23550,7 @@ impl Engine {
                 arena,
                 responder,
             )?;
-            if self.commit_progress == CommitProgressMode::Inline {
+            if self.commit_progress() == CommitProgressMode::Inline {
                 self.commit_wal()?;
             }
             Ok(())
@@ -23442,7 +23612,7 @@ impl Engine {
                 "prepared statement must contain exactly one statement"
             ));
         }
-        type_inputs::validate_prepared(&parser, &self.storage, txid)?;
+        type_inputs::validate_prepared(&parser, &self.shared.storage, txid)?;
         arena
             .alloc(statement)
             .map(|statement| &*statement)
@@ -23482,8 +23652,8 @@ impl Engine {
         let values = arena
             .alloc_slice_with(arguments.len(), |_| Datum::Null)
             .map_err(|_| eval::arena_full())?;
-        let catalog = query::storage_catalog(&self.storage, arena, txid);
-        let sequences = sequence::SeqEval::new(&self.storage, sequence_session, txid);
+        let catalog = query::storage_catalog(&self.shared.storage, arena, txid);
+        let sequences = sequence::SeqEval::new(&self.shared.storage, sequence_session, txid);
         let hooks = EvalHooks {
             catalog: Some(&catalog),
             sequences: Some(&sequences),
@@ -23501,10 +23671,11 @@ impl Engine {
                     subquery,
                 ));
             }
-            let source = exec::infer_type_catalog(argument, None, &self.storage, txid, arena)?.0;
+            let source =
+                exec::infer_type_catalog(argument, None, &self.shared.storage, txid, arena)?.0;
             let value = eval::eval_full(argument, arena, outer_params, &NoColumns, &hooks)?;
             values[index] = prep::coerce_argument(
-                &self.storage,
+                &self.shared.storage,
                 txid,
                 index,
                 value,
@@ -23582,10 +23753,16 @@ impl Engine {
     /// a checkpoint has published and the statement still does not fit, only
     /// uncommitted rows fill the memtable and the error stands.
     fn wait_for_memtable_room(&mut self, txn: &mut TxnState, full: SqlError) -> SqlError {
-        if self.commit_progress != CommitProgressMode::Reactor {
+        if self.commit_progress() != CommitProgressMode::Reactor {
             return full;
         }
-        let Some(checkpointer) = self.ckpt.as_mut() else {
+        let mut publisher = self.publisher();
+        let Publisher {
+            ckpt: Some(checkpointer),
+            checkpoint_failure,
+            ..
+        } = &mut *publisher
+        else {
             return full;
         };
         let request = match txn.memtable_wait() {
@@ -23598,7 +23775,7 @@ impl Engine {
                 Err(error) => return error,
             },
         };
-        if let Some((epoch, error)) = &self.checkpoint_failure
+        if let Some((epoch, error)) = checkpoint_failure
             && *epoch >= request.epoch()
         {
             txn.set_memtable_wait(None);
@@ -23619,8 +23796,11 @@ impl Engine {
 
     /// Whether the current role may set the superuser-only parameter `name`.
     fn may_set_parameter(&self, name: &str, txid: u32) -> bool {
-        self.storage
-            .current_role_has_parameter_privilege(name, ast::ParameterPrivileges::SET, txid)
+        self.shared.storage.current_role_has_parameter_privilege(
+            name,
+            ast::ParameterPrivileges::SET,
+            txid,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -23642,7 +23822,7 @@ impl Engine {
             arena,
             guc.seq_session(),
             txn.suspended_statement_context().is_some(),
-            Some(self.storage.advisory_journal()),
+            Some(self.shared.storage.advisory_journal()),
         );
         let routine_transaction_context = txn
             .suspended_statement_context()
@@ -23879,10 +24059,11 @@ impl Engine {
         {
             return Ok(Err(error));
         }
-        if let Some((slot, reason)) = table_rewrite_target(statement, &self.storage, txn.txid)
+        if let Some((slot, reason)) =
+            table_rewrite_target(statement, &self.shared.storage, txn.txid)
             && let Err(error) = self.fire_event_triggers(
                 EventTriggerInvocation::TableRewrite {
-                    relation_oid: catalog::user_table_oid(&self.storage, slot),
+                    relation_oid: catalog::user_table_oid(&self.shared.storage, slot),
                     reason,
                 },
                 EventTriggerExecution {
@@ -23898,12 +24079,12 @@ impl Engine {
             return Ok(Err(error));
         }
         let event_ddl_mark = txn.ddl().len();
-        let event_catalog_stamp = self.storage.catalog_identity_sequence();
+        let event_catalog_stamp = self.shared.storage.catalog_identity_sequence();
         let event_ddl_origin = txn.ddl_origin();
         let event_drop = event_tag.is_some_and(|tag| {
             event_trigger_drop_command(statement)
                 && has_event_trigger(
-                    &self.storage,
+                    &self.shared.storage,
                     txn,
                     guc,
                     ast::EventTriggerEvent::SqlDrop,
@@ -23912,7 +24093,7 @@ impl Engine {
         });
         let event_end = event_tag.is_some_and(|tag| {
             has_event_trigger(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 guc,
                 ast::EventTriggerEvent::DdlCommandEnd,
@@ -23920,7 +24101,7 @@ impl Engine {
             )
         });
         let event_before = if event_drop || event_end {
-            match event_trigger::capture_before(&self.storage, txn.txid, statement, arena) {
+            match event_trigger::capture_before(&self.shared.storage, txn.txid, statement, arena) {
                 Ok(before) => before,
                 Err(error) => return Ok(Err(error)),
             }
@@ -23942,6 +24123,7 @@ impl Engine {
         if matches!(outcome, Ok(Ok(())))
             && event_tag.is_some()
             && let Err(error) = self
+                .shared
                 .storage
                 .reconcile_partition_triggers(txn, event_ddl_mark)
         {
@@ -23950,15 +24132,16 @@ impl Engine {
         // A statement that created indexes leaves them measured as built.
         if matches!(outcome, Ok(Ok(())))
             && event_tag.is_some()
-            && let Err(error) = exec::measure_unmeasured_indexes(&self.storage, txn.txid, arena)
+            && let Err(error) =
+                exec::measure_unmeasured_indexes(&self.shared.storage, txn.txid, arena)
         {
             return Ok(Err(error));
         }
         if matches!(outcome, Ok(Ok(())))
             && event_tag.is_some()
             && let Err(error) = exec::reconcile_foreign_key_clones(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 event_ddl_mark,
                 event_catalog_stamp,
@@ -24022,7 +24205,7 @@ impl Engine {
         }
         if !matches!(statement, Stmt::Rollback | Stmt::RollbackToSavepoint(_))
             && txn.staged_commit().is_none()
-            && let Err(error) = self.check_writer_fence()
+            && let Err(error) = self.maintenance().check_writer_fence()
         {
             return Ok(Err(error));
         }
@@ -24043,16 +24226,12 @@ impl Engine {
                     | Stmt::With { .. }
             );
         let _atomic_reads = if statement_writes(statement) && !yields_before_effects {
-            self.ckpt
-                .as_ref()
-                .map(Checkpointer::atomic_block_read_scope)
+            self.atomic_block_read_scope()
         } else {
             None
         };
         let effect_reads = if reset_workspace {
-            self.ckpt
-                .as_ref()
-                .map(Checkpointer::deferred_atomic_block_read_scope)
+            self.deferred_block_read_scope()
         } else {
             None
         };
@@ -24080,25 +24259,34 @@ impl Engine {
             event_trigger::clear_drop_order();
         }
         exec::reset_record_shapes();
-        for (_, composite) in self.storage.composites_with_slots_visible_to(txn.txid) {
+        for (_, composite) in self
+            .shared
+            .storage
+            .composites_with_slots_visible_to(txn.txid)
+        {
             if let Err(error) = exec::register_named_composite_shape(
                 Some(composite.creation()),
                 composite.name.as_str(),
                 composite.fields(),
-                &self.storage,
+                &self.shared.storage,
                 txn.txid,
             ) {
                 return Ok(Err(error));
             }
         }
         let database = self
+            .shared
             .storage
-            .database_slot_by_oid(self.storage.current_database_oid(), txn.txid)
+            .database_slot_by_oid(self.shared.storage.current_database_oid(), txn.txid)
             .expect("selected database remains visible");
-        let database_name = self.storage.database_definition(database, txn.txid).name;
+        let database_name = self
+            .shared
+            .storage
+            .database_definition(database, txn.txid)
+            .name;
         eval::funcs::system::set_current_database(database_name.as_str());
         let current_role = if reset_workspace {
-            guc.refresh_identities(&self.storage, txn.txid);
+            guc.refresh_identities(&self.shared.storage, txn.txid);
             eval::funcs::system::set_session_user(guc.session_identity());
             let current_role = guc.current_role();
             eval::funcs::system::set_current_user(guc.current_identity());
@@ -24198,7 +24386,7 @@ impl Engine {
         // it runs; the execution arena is only their scratch space.
         let prebuilt = query::prebuild_statement_catalog_images(
             statement,
-            &self.storage,
+            &self.shared.storage,
             txn.txid,
             &self.work,
         );
@@ -24348,12 +24536,17 @@ impl Engine {
         for at in from..txn.touched().len() {
             let (table, rowid, _) = txn.touched()[at];
             let table = table as usize;
-            if !self.storage.indexes_for_slot(table, txn.txid).any(|index| {
-                index.predicate.is_some()
-                    || index.expressions[..index.n_cols]
-                        .iter()
-                        .any(Option::is_some)
-            }) {
+            if !self
+                .shared
+                .storage
+                .indexes_for_slot(table, txn.txid)
+                .any(|index| {
+                    index.predicate.is_some()
+                        || index.expressions[..index.n_cols]
+                            .iter()
+                            .any(Option::is_some)
+                })
+            {
                 continue;
             }
             let invocations = query::RoutineInvocationState::for_engine_calls(arena);
@@ -24362,7 +24555,8 @@ impl Engine {
                 let prepared = query::with_routine_invocation_scope(
                     Some(query::RoutineInvocationContext::new(&invocations, arena)),
                     || {
-                        self.storage
+                        self.shared
+                            .storage
                             .prepare_commit_row_keys(txn.txid, core::iter::once((table, rowid)))
                     },
                 );
@@ -24438,7 +24632,7 @@ impl Engine {
                 Err(error) => return Ok(Err(error)),
             };
             let maintenance = if call.restricted {
-                match exec::MaintenancePath::enter(&self.storage, txn.txid) {
+                match exec::MaintenancePath::enter(&self.shared.storage, txn.txid) {
                     Ok(scope) => Some(scope),
                     Err(error) => return Ok(Err(error)),
                 }
@@ -24494,7 +24688,10 @@ impl Engine {
             Ok(replay) => replay,
             Err(error) => return Ok(Err(error)),
         };
-        let mark = txn.statement_mark(self.wal.stage_mark(txn.txid), self.storage.lock_mark());
+        let mark = txn.statement_mark(
+            self.shared.wal.stage_mark(txn.txid),
+            self.shared.storage.lock_mark(),
+        );
         loop {
             if let Err(error) = sequence::rewind_replay_cursor(replay) {
                 return Ok(Err(error));
@@ -24565,7 +24762,7 @@ impl Engine {
                 self.rollback_waiting_statement(txn, mark);
             }
             let maintenance = if restricted {
-                match exec::MaintenancePath::enter(&self.storage, txn.txid) {
+                match exec::MaintenancePath::enter(&self.shared.storage, txn.txid) {
                     Ok(scope) => Some(scope),
                     Err(error) => return Ok(Err(error)),
                 }
@@ -24632,7 +24829,7 @@ impl Engine {
                 | Stmt::Merge(_)
         ) {
             if let Err(error) =
-                exec::reject_dml_target_references(&self.storage, txn.txid, statement)
+                exec::reject_dml_target_references(&self.shared.storage, txn.txid, statement)
             {
                 return Ok(Err(error));
             }
@@ -24646,7 +24843,7 @@ impl Engine {
             }
         }
         if statement_writes(statement) {
-            self.storage.assign_transaction_identity(txn.txid);
+            self.shared.storage.assign_transaction_identity(txn.txid);
         }
         let event_tag = event_trigger_tag(statement);
         if let Some(tag) = event_tag
@@ -24665,10 +24862,11 @@ impl Engine {
         {
             return Ok(Err(error));
         }
-        if let Some((slot, reason)) = table_rewrite_target(statement, &self.storage, txn.txid)
+        if let Some((slot, reason)) =
+            table_rewrite_target(statement, &self.shared.storage, txn.txid)
             && let Err(error) = self.fire_event_triggers(
                 EventTriggerInvocation::TableRewrite {
-                    relation_oid: catalog::user_table_oid(&self.storage, slot),
+                    relation_oid: catalog::user_table_oid(&self.shared.storage, slot),
                     reason,
                 },
                 EventTriggerExecution {
@@ -24687,12 +24885,12 @@ impl Engine {
         // command. DDL executed by a start trigger has already completed its
         // own nested invocation and must not leak into the outer command set.
         let event_ddl_mark = txn.ddl().len();
-        let event_catalog_stamp = self.storage.catalog_identity_sequence();
+        let event_catalog_stamp = self.shared.storage.catalog_identity_sequence();
         let event_ddl_origin = txn.ddl_origin();
         let event_drop = event_tag.is_some_and(|tag| {
             event_trigger_drop_command(statement)
                 && has_event_trigger(
-                    &self.storage,
+                    &self.shared.storage,
                     txn,
                     guc,
                     ast::EventTriggerEvent::SqlDrop,
@@ -24701,7 +24899,7 @@ impl Engine {
         });
         let event_end = event_tag.is_some_and(|tag| {
             has_event_trigger(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 guc,
                 ast::EventTriggerEvent::DdlCommandEnd,
@@ -24709,7 +24907,7 @@ impl Engine {
             )
         });
         let event_before = if event_drop || event_end {
-            match event_trigger::capture_before(&self.storage, txn.txid, statement, arena) {
+            match event_trigger::capture_before(&self.shared.storage, txn.txid, statement, arena) {
                 Ok(before) => before,
                 Err(error) => return Ok(Err(error)),
             }
@@ -24864,7 +25062,7 @@ impl Engine {
                 // A statement a rewrite rule changes is explained as the
                 // queries the rule produces.
                 let mut rewritten = match explain::rewritten_queries(
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     planned_statement,
                     arena,
@@ -24878,7 +25076,7 @@ impl Engine {
                         let plan = with_prepared_parameter_types(parameter_types, || {
                             let plan = || {
                                 explain::plan_statement(
-                                    &self.storage,
+                                    &self.shared.storage,
                                     txn.txid,
                                     planned_statement,
                                     query::instrument::BlockId::ROOT,
@@ -24893,7 +25091,12 @@ impl Engine {
                         });
                         let plan = plan.and_then(|plan| {
                             if scrollable {
-                                explain::scrollable_plan(plan, &self.storage, txn.txid, arena)
+                                explain::scrollable_plan(
+                                    plan,
+                                    &self.shared.storage,
+                                    txn.txid,
+                                    arena,
+                                )
                             } else {
                                 Ok(plan)
                             }
@@ -24905,7 +25108,8 @@ impl Engine {
                     }
                 };
                 let actual = if options.analyze {
-                    let (before_wal_records, before_wal_bytes) = self.wal.stage_stats(txn.txid);
+                    let (before_wal_records, before_wal_bytes) =
+                        self.shared.wal.stage_stats(txn.txid);
                     let touched_mark = txn.touched().len();
                     let started = std::time::Instant::now();
                     responder.begin_discard_query_output(options.serialize);
@@ -24966,7 +25170,8 @@ impl Engine {
                     }
                     let elapsed_micros =
                         started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                    let (after_wal_records, after_wal_bytes) = self.wal.stage_stats(txn.txid);
+                    let (after_wal_records, after_wal_bytes) =
+                        self.shared.wal.stage_stats(txn.txid);
                     let (row_wal_records, row_wal_bytes) =
                         match self.explained_row_wal_stats(txn, touched_mark) {
                             Ok(stats) => stats,
@@ -25021,12 +25226,17 @@ impl Engine {
                     .execute_select(select, arena, params, txn, sqlprep, cursors, guc, responder),
                 Err(error) => Ok(Err(error)),
             },
-            Stmt::CreateTable(c) => {
-                exec::create_table(&self.storage, &self.wal, txn, c, arena, responder)
-            }
+            Stmt::CreateTable(c) => exec::create_table(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                c,
+                arena,
+                responder,
+            ),
             Stmt::DropTable(d) => exec::drop_table(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 d,
@@ -25045,8 +25255,8 @@ impl Engine {
                 option_order,
                 sql,
             } => exec::create_view(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::CreateViewCommand {
                     name,
@@ -25070,8 +25280,8 @@ impl Engine {
                 if_exists,
                 action,
             } => exec::alter_view(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::AlterViewCommand {
                     name: *name,
@@ -25086,8 +25296,8 @@ impl Engine {
                 if_exists,
                 action,
             } => exec::alter_materialized_view(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 *name,
@@ -25098,8 +25308,8 @@ impl Engine {
                 responder,
             ),
             Stmt::CreateRule(rule) => exec::create_rule(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 rule,
                 guc.search_path().as_str(),
@@ -25111,29 +25321,43 @@ impl Engine {
                 table,
                 new_name,
             } => exec::alter_rule(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 *table,
                 new_name,
                 responder,
             ),
-            Stmt::DropRule(rule) => {
-                exec::drop_rule(&self.storage, &self.wal, txn, *rule, arena, responder)
-            }
+            Stmt::DropRule(rule) => exec::drop_rule(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                *rule,
+                arena,
+                responder,
+            ),
             Stmt::CreateRoutine(routine) => {
                 self.execute_create_routine(routine, arena, txn, sqlprep, cursors, guc, responder)
             }
-            Stmt::CreateAggregate(aggregate) => {
-                exec::create_aggregate(&self.storage, &self.wal, txn, aggregate, arena, responder)
-            }
+            Stmt::CreateAggregate(aggregate) => exec::create_aggregate(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                aggregate,
+                arena,
+                responder,
+            ),
             Stmt::CreateCast(cast) => {
-                exec::create_cast(&self.storage, &self.wal, txn, cast, responder)
+                exec::create_cast(&self.shared.storage, &self.shared.wal, txn, cast, responder)
             }
-            Stmt::DropCast(cast) => {
-                exec::drop_cast(&self.storage, &self.wal, txn, *cast, responder)
-            }
+            Stmt::DropCast(cast) => exec::drop_cast(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                *cast,
+                responder,
+            ),
             Stmt::CreateTransform(_) | Stmt::DropTransform(_) => Ok(Err(sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "transforms require procedural-language type hooks, which pos3ql does not host"
@@ -25146,19 +25370,28 @@ impl Engine {
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "SECURITY LABEL requires a native security label provider, which pos3ql does not host"
             ))),
-            Stmt::CreateOperator(operator) => {
-                exec::create_operator(&self.storage, &self.wal, txn, operator, responder)
-            }
-            Stmt::AlterOperator { identity, action } => {
-                exec::alter_operator(&self.storage, &self.wal, txn, *identity, *action, responder)
-            }
+            Stmt::CreateOperator(operator) => exec::create_operator(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                operator,
+                responder,
+            ),
+            Stmt::AlterOperator { identity, action } => exec::alter_operator(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                *identity,
+                *action,
+                responder,
+            ),
             Stmt::DropOperator {
                 identities,
                 if_exists,
                 cascade,
             } => exec::drop_operators(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25168,12 +25401,16 @@ impl Engine {
                 arena,
                 responder,
             ),
-            Stmt::CreateOperatorFamily { name, .. } => {
-                exec::create_operator_family(&self.storage, &self.wal, txn, *name, responder)
-            }
+            Stmt::CreateOperatorFamily { name, .. } => exec::create_operator_family(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                *name,
+                responder,
+            ),
             Stmt::AlterOperatorFamily { name, action, .. } => exec::alter_operator_family(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 *name,
                 *action,
@@ -25185,28 +25422,37 @@ impl Engine {
                 cascade,
                 ..
             } => exec::drop_operator_families(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 names,
                 *if_exists,
                 *cascade,
                 responder,
             ),
-            Stmt::CreateOperatorClass(class) => {
-                exec::create_operator_class(&self.storage, &self.wal, txn, class, responder)
-            }
-            Stmt::AlterOperatorClass { name, action, .. } => {
-                exec::alter_operator_class(&self.storage, &self.wal, txn, *name, *action, responder)
-            }
+            Stmt::CreateOperatorClass(class) => exec::create_operator_class(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                class,
+                responder,
+            ),
+            Stmt::AlterOperatorClass { name, action, .. } => exec::alter_operator_class(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                *name,
+                *action,
+                responder,
+            ),
             Stmt::DropOperatorClass {
                 names,
                 if_exists,
                 cascade,
                 ..
             } => exec::drop_operator_classes(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25264,8 +25510,13 @@ impl Engine {
             ),
             Stmt::AlterExtension { name, action } => match action {
                 ast::AlterExtensionAction::Member { add, object } => {
-                    match exec::alter_extension_membership(&self.storage, txn, name, *add, *object)
-                    {
+                    match exec::alter_extension_membership(
+                        &self.shared.storage,
+                        txn,
+                        name,
+                        *add,
+                        *object,
+                    ) {
                         Ok(()) => {
                             responder.command_complete("ALTER EXTENSION")?;
                             Ok(Ok(()))
@@ -25278,11 +25529,15 @@ impl Engine {
                 ),
                 ast::AlterExtensionAction::Update { version } => {
                     let owner = guc.current_role();
-                    let plan =
-                        match exec::prepare_update_extension(&self.storage, txn, name, *version) {
-                            Ok(plan) => plan,
-                            Err(error) => return Ok(Err(error)),
-                        };
+                    let plan = match exec::prepare_update_extension(
+                        &self.shared.storage,
+                        txn,
+                        name,
+                        *version,
+                    ) {
+                        Ok(plan) => plan,
+                        Err(error) => return Ok(Err(error)),
+                    };
                     let final_package = match self.execute_extension_plan(
                         plan,
                         owner.as_str(),
@@ -25300,8 +25555,8 @@ impl Engine {
                     if !final_package.comment.as_str().is_empty() {
                         let outcome = responder.without_command_complete(|responder| {
                             exec::comment(
-                                &self.storage,
-                                &self.wal,
+                                &self.shared.storage,
+                                &self.shared.wal,
                                 txn,
                                 &ast::CommentTarget::Extension(name),
                                 Some(final_package.comment.as_str()),
@@ -25329,7 +25584,7 @@ impl Engine {
                 extension,
                 enabled,
             } => exec::alter_materialized_view_extension_dependency(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 name,
                 extension,
@@ -25406,8 +25661,8 @@ impl Engine {
                 routine,
                 actions,
             } => exec::alter_routine(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::AlterRoutineCommand {
                     kind: *kind,
@@ -25419,8 +25674,8 @@ impl Engine {
                 responder,
             ),
             Stmt::AlterAggregate { aggregate, action } => exec::alter_aggregate(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 aggregate,
                 *action,
@@ -25432,8 +25687,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_routine(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25451,8 +25706,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_routine(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25470,8 +25725,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_routine(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25489,8 +25744,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_aggregate(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25505,8 +25760,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_view(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 names,
@@ -25516,19 +25771,28 @@ impl Engine {
                 guc.seq_session(),
                 responder,
             ),
-            Stmt::CreateCollation(command) => {
-                exec::create_collation(&self.storage, &self.wal, txn, command, responder)
-            }
-            Stmt::AlterCollation { name, action } => {
-                exec::alter_collation(&self.storage, &self.wal, txn, name, *action, responder)
-            }
+            Stmt::CreateCollation(command) => exec::create_collation(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                command,
+                responder,
+            ),
+            Stmt::AlterCollation { name, action } => exec::alter_collation(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                name,
+                *action,
+                responder,
+            ),
             Stmt::DropCollation {
                 name,
                 if_exists,
                 cascade,
             } => exec::drop_collation(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 name,
@@ -25538,40 +25802,66 @@ impl Engine {
                 guc.seq_session(),
                 responder,
             ),
-            Stmt::CreateConversion(command) => {
-                exec::create_conversion(&self.storage, &self.wal, txn, command, responder)
-            }
-            Stmt::AlterConversion { name, action } => {
-                exec::alter_conversion(&self.storage, &self.wal, txn, name, *action, responder)
-            }
+            Stmt::CreateConversion(command) => exec::create_conversion(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                command,
+                responder,
+            ),
+            Stmt::AlterConversion { name, action } => exec::alter_conversion(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                name,
+                *action,
+                responder,
+            ),
             Stmt::DropConversion {
                 name,
                 if_exists,
                 cascade,
             } => exec::drop_conversion(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 *if_exists,
                 *cascade,
                 responder,
             ),
-            Stmt::CreateForeignDataWrapper(command) => {
-                exec::create_foreign_data_wrapper(&self.storage, &self.wal, txn, command, responder)
-            }
-            Stmt::CreateForeignServer(command) => {
-                exec::create_foreign_server(&self.storage, &self.wal, txn, command, responder)
-            }
-            Stmt::CreateUserMapping(command) => {
-                exec::create_user_mapping(&self.storage, &self.wal, txn, command, responder)
-            }
-            Stmt::CreateForeignTable(command) => {
-                exec::create_foreign_table(&self.storage, &self.wal, txn, command, arena, responder)
-            }
+            Stmt::CreateForeignDataWrapper(command) => exec::create_foreign_data_wrapper(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                command,
+                responder,
+            ),
+            Stmt::CreateForeignServer(command) => exec::create_foreign_server(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                command,
+                responder,
+            ),
+            Stmt::CreateUserMapping(command) => exec::create_user_mapping(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                command,
+                responder,
+            ),
+            Stmt::CreateForeignTable(command) => exec::create_foreign_table(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                command,
+                arena,
+                responder,
+            ),
             Stmt::AlterForeignDataWrapper { name, action } => exec::alter_foreign_data_wrapper(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 *action,
@@ -25582,8 +25872,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_foreign_data_wrapper(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25593,16 +25883,21 @@ impl Engine {
                 arena,
                 responder,
             ),
-            Stmt::AlterForeignServer { name, action } => {
-                exec::alter_foreign_server(&self.storage, &self.wal, txn, name, *action, responder)
-            }
+            Stmt::AlterForeignServer { name, action } => exec::alter_foreign_server(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                name,
+                *action,
+                responder,
+            ),
             Stmt::DropForeignServer {
                 names,
                 if_exists,
                 cascade,
             } => exec::drop_foreign_server(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25612,15 +25907,23 @@ impl Engine {
                 arena,
                 responder,
             ),
-            Stmt::AlterUserMapping(command) => {
-                exec::alter_user_mapping(&self.storage, &self.wal, txn, command, responder)
-            }
-            Stmt::DropUserMapping(command) => {
-                exec::drop_user_mapping(&self.storage, &self.wal, txn, command, responder)
-            }
+            Stmt::AlterUserMapping(command) => exec::alter_user_mapping(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                command,
+                responder,
+            ),
+            Stmt::DropUserMapping(command) => exec::drop_user_mapping(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                command,
+                responder,
+            ),
             Stmt::DropForeignTable(command) => exec::drop_foreign_table(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 command,
@@ -25629,16 +25932,16 @@ impl Engine {
                 responder,
             ),
             Stmt::ImportForeignSchema(command) => exec::import_foreign_schema(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 command,
                 arena,
                 responder,
             ),
             Stmt::AlterForeignTable(command) => exec::alter_foreign_table(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 command,
                 exec::ForeignTableAlterRuntime {
@@ -25648,29 +25951,37 @@ impl Engine {
                 },
                 responder,
             ),
-            Stmt::CreateTextSearchParser(command) => {
-                exec::create_text_search_parser(&self.storage, &self.wal, txn, command, responder)
-            }
-            Stmt::CreateTextSearchTemplate(command) => {
-                exec::create_text_search_template(&self.storage, &self.wal, txn, command, responder)
-            }
+            Stmt::CreateTextSearchParser(command) => exec::create_text_search_parser(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                command,
+                responder,
+            ),
+            Stmt::CreateTextSearchTemplate(command) => exec::create_text_search_template(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                command,
+                responder,
+            ),
             Stmt::CreateTextSearchDictionary(command) => exec::create_text_search_dictionary(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 command,
                 responder,
             ),
             Stmt::CreateTextSearchConfiguration(command) => exec::create_text_search_configuration(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 command,
                 responder,
             ),
             Stmt::AlterTextSearch { kind, name, action } => exec::alter_text_search(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 *kind,
                 name,
@@ -25683,8 +25994,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_text_search(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25695,19 +26006,28 @@ impl Engine {
                 arena,
                 responder,
             ),
-            Stmt::CreateEventTrigger(command) => {
-                exec::create_event_trigger(&self.storage, &self.wal, txn, command, responder)
-            }
-            Stmt::AlterEventTrigger { name, action } => {
-                exec::alter_event_trigger(&self.storage, &self.wal, txn, name, *action, responder)
-            }
+            Stmt::CreateEventTrigger(command) => exec::create_event_trigger(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                command,
+                responder,
+            ),
+            Stmt::AlterEventTrigger { name, action } => exec::alter_event_trigger(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                name,
+                *action,
+                responder,
+            ),
             Stmt::DropEventTrigger {
                 name,
                 if_exists,
                 cascade,
             } => exec::drop_event_trigger(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 *if_exists,
@@ -25723,8 +26043,8 @@ impl Engine {
                 publish_via_partition_root,
                 publish_generated_columns,
             } => exec::create_publication(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 *all_tables,
@@ -25737,25 +26057,30 @@ impl Engine {
                 arena,
             ),
             Stmt::AlterPublication { name, action } => exec::alter_publication(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 *action,
                 responder,
                 arena,
             ),
-            Stmt::DropPublication { names, if_exists } => {
-                exec::drop_publication(&self.storage, &self.wal, txn, names, *if_exists, responder)
-            }
+            Stmt::DropPublication { names, if_exists } => exec::drop_publication(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                names,
+                *if_exists,
+                responder,
+            ),
             Stmt::CreateSubscription {
                 name,
                 connection,
                 publications,
                 options,
             } => exec::create_subscription(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::CreateSubscriptionCommand {
                     name,
@@ -25770,12 +26095,17 @@ impl Engine {
                 },
                 responder,
             ),
-            Stmt::AlterSubscription { name, action } => {
-                exec::alter_subscription(&self.storage, &self.wal, txn, name, *action, responder)
-            }
+            Stmt::AlterSubscription { name, action } => exec::alter_subscription(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                name,
+                *action,
+                responder,
+            ),
             Stmt::DropSubscription { name, if_exists } => exec::drop_subscription(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 *if_exists,
@@ -25786,57 +26116,87 @@ impl Engine {
                 },
                 responder,
             ),
-            Stmt::CreateTrigger(trigger) => {
-                exec::create_trigger(&self.storage, &self.wal, txn, trigger, arena, responder)
-            }
+            Stmt::CreateTrigger(trigger) => exec::create_trigger(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                trigger,
+                arena,
+                responder,
+            ),
             Stmt::DropTrigger {
                 trigger,
                 if_exists,
                 cascade,
             } => exec::drop_trigger(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 trigger,
                 *if_exists,
                 *cascade,
                 responder,
             ),
-            Stmt::AlterTrigger { trigger, action } => {
-                exec::alter_trigger(&self.storage, &self.wal, txn, trigger, *action, responder)
-            }
-            Stmt::CreatePolicy(policy) => {
-                exec::create_policy(&self.storage, &self.wal, txn, policy, arena, responder)
-            }
-            Stmt::AlterPolicy(policy) => {
-                exec::alter_policy(&self.storage, &self.wal, txn, policy, arena, responder)
-            }
+            Stmt::AlterTrigger { trigger, action } => exec::alter_trigger(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                trigger,
+                *action,
+                responder,
+            ),
+            Stmt::CreatePolicy(policy) => exec::create_policy(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                policy,
+                arena,
+                responder,
+            ),
+            Stmt::AlterPolicy(policy) => exec::alter_policy(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                policy,
+                arena,
+                responder,
+            ),
             Stmt::DropPolicy {
                 policy,
                 if_exists,
                 cascade,
             } => exec::drop_policy(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 policy,
                 *if_exists,
                 *cascade,
                 responder,
             ),
-            Stmt::CreateStatistics(statistics) => {
-                exec::create_statistics(&self.storage, &self.wal, txn, statistics, arena, responder)
-            }
-            Stmt::AlterStatistics { name, action } => {
-                exec::alter_statistics(&self.storage, &self.wal, txn, name, *action, responder)
-            }
+            Stmt::CreateStatistics(statistics) => exec::create_statistics(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                statistics,
+                arena,
+                responder,
+            ),
+            Stmt::AlterStatistics { name, action } => exec::alter_statistics(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                name,
+                *action,
+                responder,
+            ),
             Stmt::DropStatistics {
                 names,
                 if_exists,
                 cascade,
             } => exec::drop_statistics(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 names,
                 *if_exists,
@@ -25853,8 +26213,8 @@ impl Engine {
                 options,
                 persistence,
             } => exec::create_table_as(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 columns,
@@ -25871,8 +26231,8 @@ impl Engine {
                 responder,
             ),
             Stmt::RefreshMaterializedView { name } => exec::refresh_materialized_view(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 guc.seq_session(),
@@ -25885,8 +26245,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_materialized_view(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 names,
@@ -25902,8 +26262,8 @@ impl Engine {
                 options,
                 persistence,
             } => exec::create_sequence(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::CreateSequenceCommand {
                     name,
@@ -25918,8 +26278,8 @@ impl Engine {
                 if_exists,
                 action,
             } => exec::alter_sequence(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::AlterSequenceCommand {
                     name,
@@ -25935,8 +26295,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_sequence(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -25946,12 +26306,17 @@ impl Engine {
                 arena,
                 responder,
             ),
-            Stmt::CreateDomain(d) => {
-                exec::create_domain(&self.storage, &self.wal, txn, d, arena, responder)
-            }
+            Stmt::CreateDomain(d) => exec::create_domain(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                d,
+                arena,
+                responder,
+            ),
             Stmt::AlterDomain { name, action } => exec::alter_domain(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 action,
@@ -25963,8 +26328,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_domain(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 names,
@@ -25975,20 +26340,25 @@ impl Engine {
                 responder,
             ),
             Stmt::CreateEnum { name, labels } => exec::create_enum(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 labels,
                 arena,
                 responder,
             ),
-            Stmt::CreateComposite { name, fields } => {
-                exec::create_composite(&self.storage, &self.wal, txn, name, fields, responder)
-            }
+            Stmt::CreateComposite { name, fields } => exec::create_composite(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                name,
+                fields,
+                responder,
+            ),
             Stmt::AlterType { name, action } => exec::alter_type(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 action,
@@ -26000,8 +26370,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_type(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 names,
@@ -26043,8 +26413,8 @@ impl Engine {
             } => {
                 let default_tablespace = guc.default_tablespace();
                 exec::create_index(
-                    &self.storage,
-                    &self.wal,
+                    &self.shared.storage,
+                    &self.shared.wal,
                     txn,
                     exec::CreateIndexCommand {
                         name: *name,
@@ -26074,8 +26444,8 @@ impl Engine {
                 if_exists,
                 action,
             } => exec::alter_index(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 *if_exists,
@@ -26089,8 +26459,8 @@ impl Engine {
                 target,
                 nowait,
             } => exec::alter_indexes_tablespace(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::AlterIndexesTablespaceCommand {
                     source,
@@ -26106,8 +26476,8 @@ impl Engine {
                 target,
                 nowait,
             } => exec::alter_tables_tablespace(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::AlterTablesTablespaceCommand {
                     source,
@@ -26124,8 +26494,8 @@ impl Engine {
                 build,
                 cascade,
             } => exec::drop_index(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::DropIndexCommand {
                     names,
@@ -26148,8 +26518,8 @@ impl Engine {
                 name,
                 options,
             } => exec::reindex(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::ReindexCommand {
                     target: *target,
@@ -26160,8 +26530,8 @@ impl Engine {
                 responder,
             ),
             Stmt::Cluster { target, verbose } => exec::cluster(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 *target,
                 *verbose,
@@ -26174,8 +26544,8 @@ impl Engine {
                 location,
                 options,
             } => exec::create_tablespace(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::CreateTablespaceCommand {
                     name,
@@ -26185,19 +26555,29 @@ impl Engine {
                 },
                 responder,
             ),
-            Stmt::AlterTablespace { name, action } => {
-                exec::alter_tablespace(&self.storage, &self.wal, txn, name, *action, responder)
-            }
-            Stmt::DropTablespace { name, if_exists } => {
-                exec::drop_tablespace(&self.storage, &self.wal, txn, name, *if_exists, responder)
-            }
+            Stmt::AlterTablespace { name, action } => exec::alter_tablespace(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                name,
+                *action,
+                responder,
+            ),
+            Stmt::DropTablespace { name, if_exists } => exec::drop_tablespace(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                name,
+                *if_exists,
+                responder,
+            ),
             Stmt::CreateAccessMethod {
                 name,
                 method_type,
                 handler,
             } => exec::create_access_method(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 *method_type,
@@ -26209,8 +26589,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_access_method(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 guc.seq_session(),
@@ -26224,17 +26604,18 @@ impl Engine {
                 let template = options.template.unwrap_or("template1");
                 let mut connections = self.database_connection_count(template, txn.txid);
                 if self
+                    .shared
                     .storage
                     .database_named(template, txn.txid)
                     .is_some_and(|(_, database)| {
-                        database.oid == self.storage.current_database_oid()
+                        database.oid == self.shared.storage.current_database_oid()
                     })
                 {
                     connections = connections.saturating_sub(1);
                 }
                 exec::create_database(
-                    &self.storage,
-                    &self.wal,
+                    &self.shared.storage,
+                    &self.shared.wal,
                     txn,
                     name,
                     *options,
@@ -26245,8 +26626,8 @@ impl Engine {
             Stmt::AlterDatabase { name, action } => {
                 let connections = self.database_connection_count(name, txn.txid);
                 exec::alter_database(
-                    &self.storage,
-                    &self.wal,
+                    &self.shared.storage,
+                    &self.shared.wal,
                     txn,
                     exec::AlterDatabaseCommand {
                         name,
@@ -26267,8 +26648,8 @@ impl Engine {
             } => {
                 let connections = self.database_connection_count(name, txn.txid);
                 exec::drop_database(
-                    &self.storage,
-                    &self.wal,
+                    &self.shared.storage,
+                    &self.shared.wal,
                     txn,
                     exec::DropDatabaseCommand {
                         name,
@@ -26302,7 +26683,7 @@ impl Engine {
                 let connection_id = self.work.connection_id();
                 let (work, row_buffers) = self.work.cursor_parts();
                 Self::execute_data_modification(
-                    &self.storage,
+                    &self.shared.storage,
                     &mut self.dml_scratch,
                     work,
                     statement,
@@ -26319,7 +26700,7 @@ impl Engine {
                 )
             }
             Stmt::Merge(_) => Self::execute_merge(
-                &self.storage,
+                &self.shared.storage,
                 arena,
                 statement,
                 txn,
@@ -26332,8 +26713,8 @@ impl Engine {
                 None,
             ),
             Stmt::Comment { target, text } => exec::comment(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 target,
                 *text,
@@ -26345,7 +26726,7 @@ impl Engine {
                 restart_identity,
                 cascade,
             } => exec::truncate(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 arena,
                 &mut exec::TriggerServices::new(
@@ -26376,8 +26757,8 @@ impl Engine {
                     };
                     let name = resolved.name.as_str();
                     let out = exec::create_schema(
-                        &self.storage,
-                        &self.wal,
+                        &self.shared.storage,
+                        &self.shared.wal,
                         txn,
                         name,
                         resolved.authorization.as_ref().map(|role| role.as_str()),
@@ -26390,7 +26771,8 @@ impl Engine {
                     let prior_role = guc.current_identity();
                     let prior_user = eval::funcs::system::current_identity();
                     if let Some(owner) = resolved.authorization.as_ref() {
-                        let owner = match self.storage.capture_role(owner.as_str(), txn.txid) {
+                        let owner = match self.shared.storage.capture_role(owner.as_str(), txn.txid)
+                        {
                             Ok(role) => crate::storage::SessionIdentity::bound(role),
                             Err(error) => return Ok(Err(error)),
                         };
@@ -26426,13 +26808,15 @@ impl Engine {
                                     Err(e) => return Ok(Err(e)),
                                 };
                                 let role = guc.current_role();
-                                let path =
-                                    self.storage
-                                        .compute_path(schema_path, role.as_str(), txn.txid);
-                                let old_path = self.storage.swap_path(path);
+                                let path = self.shared.storage.compute_path(
+                                    schema_path,
+                                    role.as_str(),
+                                    txn.txid,
+                                );
+                                let old_path = self.shared.storage.swap_path(path);
                                 let result = exec::create_view(
-                                    &self.storage,
-                                    &self.wal,
+                                    &self.shared.storage,
+                                    &self.shared.wal,
                                     txn,
                                     exec::CreateViewCommand {
                                         name,
@@ -26451,7 +26835,7 @@ impl Engine {
                                     arena,
                                     responder,
                                 );
-                                self.storage.swap_path(old_path);
+                                self.shared.storage.swap_path(old_path);
                                 result
                             } else {
                                 self.execute_stmt(
@@ -26490,8 +26874,8 @@ impl Engine {
                 if_exists,
                 cascade,
             } => exec::drop_schema(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 exec::SchemaDropTarget::Named {
@@ -26504,8 +26888,8 @@ impl Engine {
                 responder,
             ),
             Stmt::AlterSchema { name, action } => exec::alter_schema(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 name,
                 *action,
@@ -26517,17 +26901,25 @@ impl Engine {
                 name,
                 role,
                 if_exists,
-            } => exec::alter_owner(&self.storage, txn, *kind, name, role, *if_exists, responder),
+            } => exec::alter_owner(
+                &self.shared.storage,
+                txn,
+                *kind,
+                name,
+                role,
+                *if_exists,
+                responder,
+            ),
             Stmt::AlterLargeObjectOwner { oid, role } => {
-                exec::alter_large_object_owner(&self.storage, txn, *oid, role, responder)
+                exec::alter_large_object_owner(&self.shared.storage, txn, *oid, role, responder)
             }
             Stmt::CreateRole {
                 name,
                 options,
                 memberships,
             } => exec::create_role(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::CreateRoleRequest {
                     name,
@@ -26538,24 +26930,29 @@ impl Engine {
                 responder,
             ),
             Stmt::AlterRole { role, options } => exec::alter_role(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 *role,
                 options,
                 guc,
                 responder,
             ),
-            Stmt::AlterRoleRename { role, new_name } => {
-                exec::rename_role(&self.storage, &self.wal, txn, *role, new_name, responder)
-            }
+            Stmt::AlterRoleRename { role, new_name } => exec::rename_role(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                *role,
+                new_name,
+                responder,
+            ),
             Stmt::AlterRoleSetting {
                 role,
                 database,
                 action,
             } => exec::alter_role_setting(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 *role,
                 *database,
@@ -26564,8 +26961,8 @@ impl Engine {
                 responder,
             ),
             Stmt::DropRole { names, if_exists } => exec::drop_role(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 guc,
                 names,
@@ -26573,12 +26970,18 @@ impl Engine {
                 arena,
                 responder,
             ),
-            Stmt::SetRole { role, local, reset } => {
-                exec::set_role(&self.storage, txn, guc, *role, *local, *reset, responder)
-            }
+            Stmt::SetRole { role, local, reset } => exec::set_role(
+                &self.shared.storage,
+                txn,
+                guc,
+                *role,
+                *local,
+                *reset,
+                responder,
+            ),
             Stmt::SetSessionAuthorization { role, local, reset } => {
                 exec::set_session_authorization(
-                    &self.storage,
+                    &self.shared.storage,
                     txn,
                     guc,
                     *role,
@@ -26594,8 +26997,8 @@ impl Engine {
                 options,
                 grantor,
             } => exec::grant_role(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::GrantRoleRequest {
                     syntax: *syntax,
@@ -26615,8 +27018,8 @@ impl Engine {
                 grantor,
                 cascade,
             } => exec::revoke_role(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 exec::RevokeRoleRequest {
                     syntax: *syntax,
@@ -26636,7 +27039,7 @@ impl Engine {
                 grant_option,
                 grantor,
             } => exec::grant_privileges(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 arena,
                 privileges,
@@ -26654,7 +27057,7 @@ impl Engine {
                 grantor,
                 cascade,
             } => exec::revoke_privileges(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 arena,
                 *grant_option_only,
@@ -26672,7 +27075,7 @@ impl Engine {
                 grant_option,
                 grantor,
             } => exec::grant_parameter_privileges(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 exec::ParameterGrantCommand {
                     target: exec::ParameterPrivilegeTarget {
@@ -26693,7 +27096,7 @@ impl Engine {
                 grantor,
                 cascade,
             } => exec::revoke_parameter_privileges(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 arena,
                 exec::ParameterRevokeCommand {
@@ -26713,7 +27116,7 @@ impl Engine {
                 schemas,
                 action,
             } => exec::alter_default_privileges(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 roles,
                 schemas,
@@ -26722,8 +27125,8 @@ impl Engine {
                 responder,
             ),
             Stmt::ReassignOwned { roles, new_owner } => exec::reassign_owned(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 roles,
                 new_owner,
@@ -26731,8 +27134,8 @@ impl Engine {
                 responder,
             ),
             Stmt::DropOwned { roles, cascade } => exec::drop_owned(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 roles,
@@ -26765,7 +27168,10 @@ impl Engine {
                     return Ok(Ok(()));
                 }
                 if let Some(isolation) = characteristics.isolation
-                    && let Err(error) = self.storage.validate_transaction_isolation(isolation)
+                    && let Err(error) = self
+                        .shared
+                        .storage
+                        .validate_transaction_isolation(isolation)
                 {
                     return Ok(Err(error));
                 }
@@ -26870,9 +27276,9 @@ impl Engine {
                         "SAVEPOINT can only be used in transaction blocks"
                     )));
                 }
-                let mark = self.wal.stage_mark(txn.txid);
+                let mark = self.shared.wal.stage_mark(txn.txid);
                 if let Err(e) = txn::establish_savepoint(
-                    &self.storage,
+                    &self.shared.storage,
                     txn,
                     guc,
                     name,
@@ -26893,7 +27299,9 @@ impl Engine {
                 }
                 match txn.savepoint_index(name) {
                     Some(index) => {
-                        if let Err(error) = txn::release_savepoint(&self.storage, txn, guc, index) {
+                        if let Err(error) =
+                            txn::release_savepoint(&self.shared.storage, txn, guc, index)
+                        {
                             return Ok(Err(error));
                         }
                         responder.command_complete("RELEASE")?;
@@ -26920,7 +27328,9 @@ impl Engine {
                         name
                     )));
                 };
-                if let Err(error) = foreign::rollback_to_savepoint(&self.storage, txn.txid, name) {
+                if let Err(error) =
+                    foreign::rollback_to_savepoint(&self.shared.storage, txn.txid, name)
+                {
                     return Ok(Err(error));
                 }
                 if let Err(error) = self.rollback_to_savepoint(txn, index, guc, Some(cursors)) {
@@ -26959,9 +27369,15 @@ impl Engine {
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "current database cannot be changed"
             ))),
-            Stmt::AlterSystem { name, value } => {
-                exec::alter_system(&self.storage, &self.wal, txn, *name, *value, guc, responder)
-            }
+            Stmt::AlterSystem { name, value } => exec::alter_system(
+                &self.shared.storage,
+                &self.shared.wal,
+                txn,
+                *name,
+                *value,
+                guc,
+                responder,
+            ),
             Stmt::Reset(name) => self.execute_reset_statement(*name, txn, guc, responder),
             Stmt::SetTransaction {
                 target,
@@ -26983,7 +27399,7 @@ impl Engine {
                     return Ok(Ok(()));
                 }
                 if let Err(error) =
-                    apply_current_transaction_setting(&self.storage, txn, *characteristics)
+                    apply_current_transaction_setting(&self.shared.storage, txn, *characteristics)
                 {
                     return Ok(Err(error));
                 }
@@ -27004,10 +27420,11 @@ impl Engine {
             Stmt::Copy(c) => {
                 // COPY (query) TO STDOUT streams a query's rows, not a table's.
                 if let Some(sql) = c.query {
-                    let seq = sequence::SeqEval::new(&self.storage, guc.seq_session(), txn.txid);
+                    let seq =
+                        sequence::SeqEval::new(&self.shared.storage, guc.seq_session(), txn.txid);
                     return Ok(
                         match exec::copy_out_query(
-                            &self.storage,
+                            &self.shared.storage,
                             txn.txid,
                             sql,
                             &c.options,
@@ -27027,7 +27444,7 @@ impl Engine {
                     );
                 }
                 // PostgreSQL enters copy-in before it refuses these targets.
-                let refused = match exec::copy_from_refusal(&self.storage, c, txn.txid) {
+                let refused = match exec::copy_from_refusal(&self.shared.storage, c, txn.txid) {
                     Ok(refused) => refused,
                     Err(error) => return Ok(Err(error)),
                 };
@@ -27040,7 +27457,7 @@ impl Engine {
                         Some((refused.refusal, query::statement_deadline()));
                     return Ok(Ok(()));
                 }
-                let mut setup = match exec::copy_begin(&self.storage, c, txn.txid, arena) {
+                let mut setup = match exec::copy_begin(&self.shared.storage, c, txn.txid, arena) {
                     Ok(s) => s,
                     Err(e) => return Ok(Err(e)),
                 };
@@ -27050,24 +27467,27 @@ impl Engine {
                     ast::TableLockMode::RowExclusive
                 };
                 if let Err(error) =
-                    self.storage
+                    self.shared
+                        .storage
                         .lock_table(txn.txid, setup.table_index, mode, false)
                 {
                     return Ok(Err(error));
                 }
                 if c.to {
                     // A table's rows are its query's rows, in scan order.
-                    let sql = match exec::copy_select_text(&self.storage, &setup, txn.txid, arena) {
-                        Ok(sql) => sql,
-                        Err(error) => return Ok(Err(error)),
-                    };
+                    let sql =
+                        match exec::copy_select_text(&self.shared.storage, &setup, txn.txid, arena)
+                        {
+                            Ok(sql) => sql,
+                            Err(error) => return Ok(Err(error)),
+                        };
                     match exec::copy_out_query(
-                        &self.storage,
+                        &self.shared.storage,
                         txn.txid,
                         sql,
                         &c.options,
                         Some(&sequence::SeqEval::new(
-                            &self.storage,
+                            &self.shared.storage,
                             guc.seq_session(),
                             txn.txid,
                         )),
@@ -27092,11 +27512,16 @@ impl Engine {
                         return Ok(Err(error));
                     }
                     if self
+                        .shared
                         .storage
                         .matview_slot_for_table(setup.table_index, txn.txid)
                         .is_some()
                     {
-                        let name = self.storage.table_def(setup.table_index, txn.txid).name;
+                        let name = self
+                            .shared
+                            .storage
+                            .table_def(setup.table_index, txn.txid)
+                            .name;
                         responder.copy_in_response(setup.n_targets, setup.fmt.binary)?;
                         self.pending_copy_refusal = Some((
                             exec::CopyRefusal::MaterializedView(name),
@@ -27136,8 +27561,8 @@ impl Engine {
                 self.execute_notify_statement(channel, *payload, txn, responder)
             }
             Stmt::AlterTable(a) => exec::alter_table(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 &mut self.dml_scratch,
                 a,
@@ -27230,9 +27655,11 @@ impl Engine {
                         source_bindings,
                         || match inner.next_stmt() {
                             Ok(Some(statement)) => {
-                                if let Err(error) =
-                                    type_inputs::validate_prepared(&inner, &self.storage, txn.txid)
-                                {
+                                if let Err(error) = type_inputs::validate_prepared(
+                                    &inner,
+                                    &self.shared.storage,
+                                    txn.txid,
+                                ) {
                                     return Ok(Err(error));
                                 }
                                 let choice = sqlprep.choose_plan(name, guc.plan_cache_mode());
@@ -27291,6 +27718,7 @@ impl Engine {
         if matches!(outcome, Ok(Ok(())))
             && event_tag.is_some()
             && let Err(error) = self
+                .shared
                 .storage
                 .reconcile_partition_triggers(txn, event_ddl_mark)
         {
@@ -27299,15 +27727,16 @@ impl Engine {
         // A statement that created indexes leaves them measured as built.
         if matches!(outcome, Ok(Ok(())))
             && event_tag.is_some()
-            && let Err(error) = exec::measure_unmeasured_indexes(&self.storage, txn.txid, arena)
+            && let Err(error) =
+                exec::measure_unmeasured_indexes(&self.shared.storage, txn.txid, arena)
         {
             return Ok(Err(error));
         }
         if matches!(outcome, Ok(Ok(())))
             && event_tag.is_some()
             && let Err(error) = exec::reconcile_foreign_key_clones(
-                &self.storage,
-                &self.wal,
+                &self.shared.storage,
+                &self.shared.wal,
                 txn,
                 event_ddl_mark,
                 event_catalog_stamp,
@@ -27385,7 +27814,7 @@ impl Engine {
             .and_then(concurrent_index::Command::reindex_replacements);
         let graphs = match completed_replacements {
             Some(replacements) => event_trigger::completed_reindex_graphs(
-                &self.storage,
+                &self.shared.storage,
                 txn.txid,
                 replacements,
                 tag,
@@ -27393,7 +27822,7 @@ impl Engine {
                 arena,
             )?,
             None => event_trigger::collect(
-                &self.storage,
+                &self.shared.storage,
                 txn.txid,
                 statement,
                 tag,
@@ -27456,7 +27885,11 @@ impl Engine {
             guc.set_role(crate::storage::SessionIdentity::bootstrap(), true);
         }
         for script in &plan.scripts[..plan.script_count] {
-            let effective = self.storage.extension_script(*script as usize).effective;
+            let effective = self
+                .shared
+                .storage
+                .extension_script(*script as usize)
+                .effective;
             if let Err(error) =
                 self.reconcile_extension_requirements(plan.extension, effective, txn)
             {
@@ -27500,6 +27933,7 @@ impl Engine {
             guc.set_role(prior_role, true);
         }
         Ok(Ok(self
+            .shared
             .storage
             .extension_script(plan.scripts[plan.script_count - 1] as usize)
             .effective))
@@ -27513,7 +27947,7 @@ impl Engine {
         params: &[Datum],
         txn: &mut TxnState,
     ) -> Result<(), SqlError> {
-        let catalog = query::storage_catalog(&self.storage, &self.work, txn.txid);
+        let catalog = query::storage_catalog(&self.shared.storage, &self.work, txn.txid);
         let hooks = EvalHooks {
             catalog: Some(&catalog),
             ..NO_HOOKS
@@ -27530,7 +27964,7 @@ impl Engine {
                 ..
             } => referenced_oid,
             Datum::Text(name) | Datum::Bpchar(name) => {
-                catalog::reloid_of_name(&self.storage, txn.txid, name)?.ok_or_else(|| {
+                catalog::reloid_of_name(&self.shared.storage, txn.txid, name)?.ok_or_else(|| {
                     sql_err!(
                         sqlstate::UNDEFINED_TABLE,
                         "relation \"{}\" does not exist",
@@ -27554,7 +27988,7 @@ impl Engine {
             }
         };
         let relation =
-            catalog::extension_config_relation_by_oid(&self.storage, txn.txid, relation_oid)
+            catalog::extension_config_relation_by_oid(&self.shared.storage, txn.txid, relation_oid)
                 .ok_or_else(|| {
                     sql_err!(
                         sqlstate::WRONG_OBJECT_TYPE,
@@ -27571,7 +28005,7 @@ impl Engine {
                 ));
             }
         };
-        exec::set_extension_config(&self.storage, txn, extension, relation, condition)
+        exec::set_extension_config(&self.shared.storage, txn, extension, relation, condition)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -27590,7 +28024,7 @@ impl Engine {
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
         use core::fmt::Write as _;
-        let script = self.storage.extension_script(script_slot);
+        let script = self.shared.storage.extension_script(script_slot);
         let package_definition = script.effective;
         let mut required_names =
             [crate::storage::SqlName::EMPTY; crate::storage::MAX_EXTENSION_REQUIRES];
@@ -27598,7 +28032,10 @@ impl Engine {
             [crate::storage::SqlName::EMPTY; crate::storage::MAX_EXTENSION_REQUIRES];
         let mut required_schemas = [""; crate::storage::MAX_EXTENSION_REQUIRES];
         for (index, required) in package_definition.requires().iter().enumerate() {
-            let Some(required_slot) = self.storage.extension_slot(required.as_str(), txn.txid)
+            let Some(required_slot) = self
+                .shared
+                .storage
+                .extension_slot(required.as_str(), txn.txid)
             else {
                 return Ok(Err(sql_err!(
                     sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -27607,12 +28044,14 @@ impl Engine {
                 )));
             };
             let namespace = self
+                .shared
                 .storage
                 .extension(required_slot)
                 .definition_to(txn.txid)
                 .0 as usize;
             required_names[index] = *required;
-            required_schema_names[index] = self.storage.schema_def_for(namespace, txn.txid).name;
+            required_schema_names[index] =
+                self.shared.storage.schema_def_for(namespace, txn.txid).name;
         }
         let required_count = package_definition.requires().len();
         for (schema, name) in required_schemas[..required_count]
@@ -27621,11 +28060,16 @@ impl Engine {
         {
             *schema = name.as_str();
         }
-        let namespace = self.storage.extension(extension).definition_to(txn.txid).0 as usize;
-        let schema_name = self.storage.schema_def_for(namespace, txn.txid).name;
+        let namespace = self
+            .shared
+            .storage
+            .extension(extension)
+            .definition_to(txn.txid)
+            .0 as usize;
+        let schema_name = self.shared.storage.schema_def_for(namespace, txn.txid).name;
         let schema = schema_name.as_str();
         debug_assert_eq!(script.package as usize, package);
-        let source = self.storage.extension_script_source(script);
+        let source = self.shared.storage.extension_script_source(script);
         if let Err(error) =
             validate_extension_script_substitutions(source, &required_names[..required_count])
         {
@@ -27774,7 +28218,7 @@ impl Engine {
             for index in ddl_start..ddl_end {
                 if let Some(object) = created_access_object(txn.ddl()[index].clone())
                     && let Err(error) =
-                        exec::record_extension_member(&self.storage, txn, extension, object)
+                        exec::record_extension_member(&self.shared.storage, txn, extension, object)
                 {
                     let _ = guc.set_config("search_path", Some(old_path.as_str()), true);
                     return Ok(Err(error));
@@ -27800,7 +28244,11 @@ impl Engine {
         };
         let mut existing = [usize::MAX; crate::storage::MAX_EXTENSION_REQUIRES];
         let mut existing_count = 0usize;
-        for (slot, dependency) in self.storage.extension_dependencies_visible_to(txn.txid) {
+        for (slot, dependency) in self
+            .shared
+            .storage
+            .extension_dependencies_visible_to(txn.txid)
+        {
             if dependency.object == object
                 && dependency.kind == crate::storage::ExtensionDependencyKind::Required
             {
@@ -27809,12 +28257,16 @@ impl Engine {
             }
         }
         for slot in &existing[..existing_count] {
-            let dependency = self.storage.extension_dependency(*slot);
-            let required = self.storage.extension(dependency.extension as usize).name;
+            let dependency = self.shared.storage.extension_dependency(*slot);
+            let required = self
+                .shared
+                .storage
+                .extension(dependency.extension as usize)
+                .name;
             if package.requires().contains(&required) {
                 continue;
             }
-            let (changed, prior) = self.storage.change_extension_dependency(
+            let (changed, prior) = self.shared.storage.change_extension_dependency(
                 dependency.extension as usize,
                 object,
                 crate::storage::ExtensionDependencyKind::Required,
@@ -27822,18 +28274,21 @@ impl Engine {
                 txn.txid,
             )?;
             if let Err(error) = txn.record_ddl(
-                &self.storage,
+                &self.shared.storage,
                 DdlUndo::ExtensionDependencyChanged {
                     slot: changed as u32,
                     prior,
                 },
             ) {
-                self.storage.rollback_extension_dependency(changed, prior);
+                self.shared
+                    .storage
+                    .rollback_extension_dependency(changed, prior);
                 return Err(error);
             }
         }
         for required in package.requires() {
             let required_extension = self
+                .shared
                 .storage
                 .extension_slot(required.as_str(), txn.txid)
                 .ok_or_else(|| {
@@ -27844,6 +28299,7 @@ impl Engine {
                     )
                 })?;
             if self
+                .shared
                 .storage
                 .extension_dependencies_visible_to(txn.txid)
                 .any(|(_, dependency)| {
@@ -27855,7 +28311,7 @@ impl Engine {
                 continue;
             }
             exec::set_extension_dependency(
-                &self.storage,
+                &self.shared.storage,
                 txn,
                 required.as_str(),
                 object,
@@ -27880,22 +28336,35 @@ impl Engine {
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
         use core::fmt::Write as _;
-        let Some(extension) = self.storage.extension_slot(name, txn.txid) else {
+        let Some(extension) = self.shared.storage.extension_slot(name, txn.txid) else {
             return Ok(Err(sql_err!(
                 sqlstate::UNDEFINED_OBJECT,
                 "extension \"{}\" does not exist",
                 name
             )));
         };
-        let old_namespace = self.storage.extension(extension).definition_to(txn.txid).0 as usize;
-        let old_schema = self.storage.schema_def_for(old_namespace, txn.txid).name;
+        let old_namespace = self
+            .shared
+            .storage
+            .extension(extension)
+            .definition_to(txn.txid)
+            .0 as usize;
+        let old_schema = self
+            .shared
+            .storage
+            .schema_def_for(old_namespace, txn.txid)
+            .name;
         let mut objects = [crate::storage::AccessObject {
             class: crate::storage::AccessClass::Table,
             slot: 0,
         }; crate::storage::MAX_EXTENSION_DEPENDENCIES];
         let mut count = 0usize;
         let mut covered_by_relation_move = [false; crate::storage::MAX_EXTENSION_DEPENDENCIES];
-        for (_, dependency) in self.storage.extension_dependencies_visible_to(txn.txid) {
+        for (_, dependency) in self
+            .shared
+            .storage
+            .extension_dependencies_visible_to(txn.txid)
+        {
             if dependency.extension as usize == extension
                 && dependency.kind == crate::storage::ExtensionDependencyKind::Member
             {
@@ -27904,7 +28373,8 @@ impl Engine {
             }
         }
         for (index, object) in objects[..count].iter().enumerate() {
-            let (schema, object_name) = self.storage.access_object_name_to(*object, txn.txid);
+            let (schema, object_name) =
+                self.shared.storage.access_object_name_to(*object, txn.txid);
             if object.class != crate::storage::AccessClass::Schema
                 && !schema.as_str().is_empty()
                 && schema != old_schema
@@ -27930,7 +28400,10 @@ impl Engine {
             if object.class == crate::storage::AccessClass::MaterializedView {
                 covered_by_relation_move[index] = objects[..count].iter().any(|candidate| {
                     candidate.class == crate::storage::AccessClass::Table
-                        && self.storage.access_object_name_to(*candidate, txn.txid)
+                        && self
+                            .shared
+                            .storage
+                            .access_object_name_to(*candidate, txn.txid)
                             == (schema, object_name)
                 });
             }
@@ -27948,11 +28421,13 @@ impl Engine {
                 continue;
             }
             if object.class == crate::storage::AccessClass::View {
-                let (schema, object_name) = self.storage.access_object_name_to(*object, txn.txid);
-                if self
-                    .storage
-                    .relation_name_taken(new_schema, object_name.as_str(), txn.txid)
-                {
+                let (schema, object_name) =
+                    self.shared.storage.access_object_name_to(*object, txn.txid);
+                if self.shared.storage.relation_name_taken(
+                    new_schema,
+                    object_name.as_str(),
+                    txn.txid,
+                ) {
                     return Ok(Err(sql_err!(
                         sqlstate::DUPLICATE_TABLE,
                         "relation \"{}\" already exists in schema \"{}\"",
@@ -27965,21 +28440,24 @@ impl Engine {
                     Err(error) => return Ok(Err(error)),
                 };
                 let edit_target = match self
+                    .shared
                     .storage
                     .prepare_view_edit(object.slot as usize, txn.txid)
                 {
                     Ok(selected) => selected,
                     Err(error) => return Ok(Err(error)),
                 };
-                let prior = match self
-                    .storage
-                    .stage_view_schema(edit_target, target, txn.txid)
-                {
-                    Ok(prior) => prior,
-                    Err(error) => return Ok(Err(error)),
-                };
-                let lsn = self.storage.bump_lsn();
-                if let Err(error) = self.wal.stage_reserved(
+                let prior =
+                    match self
+                        .shared
+                        .storage
+                        .stage_view_schema(edit_target, target, txn.txid)
+                    {
+                        Ok(prior) => prior,
+                        Err(error) => return Ok(Err(error)),
+                    };
+                let lsn = self.shared.storage.bump_lsn();
+                if let Err(error) = self.shared.wal.stage_reserved(
                     txn.txid,
                     lsn,
                     &WalOp::SetViewSchema {
@@ -27988,20 +28466,21 @@ impl Engine {
                         new_schema,
                     },
                 ) {
-                    self.storage.rollback_view_alter(prior);
+                    self.shared.storage.rollback_view_alter(prior);
                     return Ok(Err(error));
                 }
                 if let Err(error) = txn.record_ddl(
-                    &self.storage,
+                    &self.shared.storage,
                     DdlUndo::ViewChanged(crate::storage::ViewPublication::Altered(prior.clone())),
                 ) {
-                    self.storage.rollback_view_alter(prior);
+                    self.shared.storage.rollback_view_alter(prior);
                     return Ok(Err(error));
                 }
                 continue;
             }
             if object.class == crate::storage::AccessClass::Index {
                 let Some(table_slot) = self
+                    .shared
                     .storage
                     .index_table_slot_to(object.slot as usize, txn.txid)
                 else {
@@ -28010,7 +28489,10 @@ impl Engine {
                         "extension index member has no table"
                     )));
                 };
-                let table_object = self.storage.table_access_object(table_slot, txn.txid);
+                let table_object = self
+                    .shared
+                    .storage
+                    .table_access_object(table_slot, txn.txid);
                 if !objects[..count].contains(&table_object) {
                     return Ok(Err(sql_err!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -28019,11 +28501,17 @@ impl Engine {
                 }
                 continue;
             }
-            let (schema, object_name) = self.storage.access_object_name_to(*object, txn.txid);
+            let (schema, object_name) =
+                self.shared.storage.access_object_name_to(*object, txn.txid);
             let mut command = crate::util::StackStr::<1024>::new();
             let keyword = match object.class {
                 crate::storage::AccessClass::Table => {
-                    if self.storage.foreign_table(object.slot, txn.txid).is_some() {
+                    if self
+                        .shared
+                        .storage
+                        .foreign_table(object.slot, txn.txid)
+                        .is_some()
+                    {
                         "ALTER FOREIGN TABLE "
                     } else {
                         "ALTER TABLE "
@@ -28037,6 +28525,7 @@ impl Engine {
                 }
                 crate::storage::AccessClass::Routine => {
                     match self
+                        .shared
                         .storage
                         .routine_for(object.slot as usize, txn.txid)
                         .kind
@@ -28059,9 +28548,12 @@ impl Engine {
                 return Ok(Err(error));
             }
             if object.class == crate::storage::AccessClass::Routine {
-                let routine = self.storage.routine_for(object.slot as usize, txn.txid);
+                let routine = self
+                    .shared
+                    .storage
+                    .routine_for(object.slot as usize, txn.txid);
                 let arguments = match catalog::function_arguments_text(
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     crate::storage::routine_oid(&routine),
                     true,
@@ -28123,7 +28615,7 @@ impl Engine {
                 return Ok(Err(error));
             }
         }
-        match exec::set_extension_schema(&self.storage, txn, name, new_schema) {
+        match exec::set_extension_schema(&self.shared.storage, txn, name, new_schema) {
             Ok(()) => {
                 responder.command_complete("ALTER EXTENSION")?;
                 Ok(Ok(()))
@@ -28149,14 +28641,23 @@ impl Engine {
         // object (for example a table-owned sequence or index). All extension
         // edges were detached before the first DROP, so there is no dangling
         // catalog state to clean up here.
-        if !self.storage.access_object_visible_to(object, txn.txid) {
+        if !self
+            .shared
+            .storage
+            .access_object_visible_to(object, txn.txid)
+        {
             return Ok(Ok(()));
         }
-        let (schema, name) = self.storage.access_object_name_to(object, txn.txid);
+        let (schema, name) = self.shared.storage.access_object_name_to(object, txn.txid);
         let mut command = crate::util::StackStr::<1024>::new();
         let keyword = match object.class {
             crate::storage::AccessClass::Table => {
-                if self.storage.foreign_table(object.slot, txn.txid).is_some() {
+                if self
+                    .shared
+                    .storage
+                    .foreign_table(object.slot, txn.txid)
+                    .is_some()
+                {
                     "DROP FOREIGN TABLE "
                 } else {
                     "DROP TABLE "
@@ -28174,14 +28675,14 @@ impl Engine {
             crate::storage::AccessClass::Schema => "DROP SCHEMA ",
             crate::storage::AccessClass::Statistics => "DROP STATISTICS ",
             crate::storage::AccessClass::Trigger => {
-                let trigger = self.storage.trigger(object.slot as usize);
+                let trigger = self.shared.storage.trigger(object.slot as usize);
                 let (relation_schema, relation_name) = match trigger.target {
                     crate::storage::TriggerTarget::Table(table) => {
-                        let definition = self.storage.table_def(table as usize, txn.txid);
+                        let definition = self.shared.storage.table_def(table as usize, txn.txid);
                         (definition.schema, definition.name)
                     }
                     crate::storage::TriggerTarget::View(view) => {
-                        let definition = self.storage.view(view as usize);
+                        let definition = self.shared.storage.view(view as usize);
                         (definition.schema, definition.name)
                     }
                 };
@@ -28230,9 +28731,12 @@ impl Engine {
             return Ok(Err(error));
         }
         if object.class == crate::storage::AccessClass::Routine {
-            let routine = self.storage.routine_for(object.slot as usize, txn.txid);
+            let routine = self
+                .shared
+                .storage
+                .routine_for(object.slot as usize, txn.txid);
             let arguments = match catalog::function_arguments_text(
-                &self.storage,
+                &self.shared.storage,
                 txn.txid,
                 crate::storage::routine_oid(&routine),
                 true,
@@ -28316,11 +28820,11 @@ impl Engine {
             [catalog::dependencies::ObjectAddress::new(0, 0, 0); crate::storage::MAX_EXTENSIONS];
         let mut count = 0usize;
         for name in names {
-            match self.storage.extension_slot(name, txn.txid) {
+            match self.shared.storage.extension_slot(name, txn.txid) {
                 Some(slot) if count < originals.len() => {
                     originals[count] = catalog::dependencies::ObjectAddress::new(
                         catalog::PG_EXTENSION_OID,
-                        self.storage.extension(slot).oid(),
+                        self.shared.storage.extension(slot).oid(),
                         0,
                     );
                     count += 1;
@@ -28343,7 +28847,7 @@ impl Engine {
             }
         }
         let report = exec::dependency_report::report_drop(
-            &self.storage,
+            &self.shared.storage,
             txn.txid,
             &originals[..count],
             cascade,
@@ -28378,7 +28882,7 @@ impl Engine {
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
         for name in names {
-            let Some(extension) = self.storage.extension_slot(name, txn.txid) else {
+            let Some(extension) = self.shared.storage.extension_slot(name, txn.txid) else {
                 if if_exists {
                     responder.notice(
                         sqlstate::SUCCESSFUL_COMPLETION,
@@ -28396,13 +28900,20 @@ impl Engine {
             let mut dependent_extensions =
                 [crate::storage::SqlName::EMPTY; crate::storage::MAX_EXTENSIONS];
             let mut dependent_count = 0usize;
-            for (_, dependency) in self.storage.extension_dependencies_visible_to(txn.txid) {
+            for (_, dependency) in self
+                .shared
+                .storage
+                .extension_dependencies_visible_to(txn.txid)
+            {
                 if dependency.extension as usize == extension
                     && dependency.kind == crate::storage::ExtensionDependencyKind::Required
                     && dependency.object.class == crate::storage::AccessClass::Extension
                 {
-                    dependent_extensions[dependent_count] =
-                        self.storage.extension(dependency.object.slot as usize).name;
+                    dependent_extensions[dependent_count] = self
+                        .shared
+                        .storage
+                        .extension(dependency.object.slot as usize)
+                        .name;
                     dependent_count += 1;
                 }
             }
@@ -28424,7 +28935,11 @@ impl Engine {
             let mut kinds = [crate::storage::ExtensionDependencyKind::Member;
                 crate::storage::MAX_EXTENSION_DEPENDENCIES];
             let mut object_count = 0usize;
-            for (_, dependency) in self.storage.extension_dependencies_visible_to(txn.txid) {
+            for (_, dependency) in self
+                .shared
+                .storage
+                .extension_dependencies_visible_to(txn.txid)
+            {
                 if dependency.extension as usize == extension
                     && matches!(
                         dependency.kind,
@@ -28442,17 +28957,24 @@ impl Engine {
                 if objects[index].class != crate::storage::AccessClass::Table {
                     continue;
                 }
-                let identity = self.storage.access_object_name_to(objects[index], txn.txid);
+                let identity = self
+                    .shared
+                    .storage
+                    .access_object_name_to(objects[index], txn.txid);
                 covered_by_matview[index] = objects[..object_count].iter().any(|candidate| {
                     candidate.class == crate::storage::AccessClass::MaterializedView
-                        && self.storage.access_object_name_to(*candidate, txn.txid) == identity
+                        && self
+                            .shared
+                            .storage
+                            .access_object_name_to(*candidate, txn.txid)
+                            == identity
                 });
             }
             // Detach the entire member set before executing a cascading DROP.
             // Ordinary dependency processing may sweep several members at
             // once, but cannot then leave extension edges aimed at dead slots.
             for index in 0..object_count {
-                let (dependency, prior) = match self.storage.change_extension_dependency(
+                let (dependency, prior) = match self.shared.storage.change_extension_dependency(
                     extension,
                     objects[index],
                     kinds[index],
@@ -28463,13 +28985,14 @@ impl Engine {
                     Err(error) => return Ok(Err(error)),
                 };
                 if let Err(error) = txn.record_ddl(
-                    &self.storage,
+                    &self.shared.storage,
                     DdlUndo::ExtensionDependencyChanged {
                         slot: dependency as u32,
                         prior,
                     },
                 ) {
-                    self.storage
+                    self.shared
+                        .storage
                         .rollback_extension_dependency(dependency, prior);
                     return Ok(Err(error));
                 }
@@ -28499,7 +29022,11 @@ impl Engine {
             };
             let mut requirement_slots = [usize::MAX; crate::storage::MAX_EXTENSION_REQUIRES];
             let mut requirement_count = 0usize;
-            for (slot, dependency) in self.storage.extension_dependencies_visible_to(txn.txid) {
+            for (slot, dependency) in self
+                .shared
+                .storage
+                .extension_dependencies_visible_to(txn.txid)
+            {
                 if dependency.object == extension_object
                     && dependency.kind == crate::storage::ExtensionDependencyKind::Required
                 {
@@ -28508,8 +29035,8 @@ impl Engine {
                 }
             }
             for slot in &requirement_slots[..requirement_count] {
-                let dependency = self.storage.extension_dependency(*slot);
-                let (changed, prior) = match self.storage.change_extension_dependency(
+                let dependency = self.shared.storage.extension_dependency(*slot);
+                let (changed, prior) = match self.shared.storage.change_extension_dependency(
                     dependency.extension as usize,
                     dependency.object,
                     dependency.kind,
@@ -28520,25 +29047,27 @@ impl Engine {
                     Err(error) => return Ok(Err(error)),
                 };
                 if let Err(error) = txn.record_ddl(
-                    &self.storage,
+                    &self.shared.storage,
                     DdlUndo::ExtensionDependencyChanged {
                         slot: changed as u32,
                         prior,
                     },
                 ) {
-                    self.storage.rollback_extension_dependency(changed, prior);
+                    self.shared
+                        .storage
+                        .rollback_extension_dependency(changed, prior);
                     return Ok(Err(error));
                 }
             }
             if let Err(error) =
-                exec::drop_extension_catalog(&self.storage, txn, name, false, cascade)
+                exec::drop_extension_catalog(&self.shared.storage, txn, name, false, cascade)
             {
                 return Ok(Err(error));
             }
         }
         if let Err(error) = exec::drop_dangling_table_expressions(
-            &self.storage,
-            &self.wal,
+            &self.shared.storage,
+            &self.shared.wal,
             txn,
             &mut self.dml_scratch,
             guc.seq_session(),
@@ -28624,7 +29153,7 @@ impl Engine {
             )));
         }
         installing[depth] = parsed_name;
-        if self.storage.extension_slot(name, txn.txid).is_some() {
+        if self.shared.storage.extension_slot(name, txn.txid).is_some() {
             if if_not_exists {
                 responder.notice(
                     sqlstate::DUPLICATE_OBJECT,
@@ -28639,7 +29168,11 @@ impl Engine {
                 name
             )));
         }
-        let package = match self.storage.extension_package_for_version(name, version) {
+        let package = match self
+            .shared
+            .storage
+            .extension_package_for_version(name, version)
+        {
             Ok((_, _, package)) => package,
             Err(error) => return Ok(Err(error)),
         };
@@ -28650,7 +29183,7 @@ impl Engine {
                     Ok(schema) => schema,
                     Err(error) => return Ok(Err(error)),
                 },
-                None => match self.storage.creation_schema(
+                None => match self.shared.storage.creation_schema(
                     None,
                     name,
                     txn.txid,
@@ -28663,6 +29196,7 @@ impl Engine {
         };
         for required in package.requires() {
             if self
+                .shared
                 .storage
                 .extension_slot(required.as_str(), txn.txid)
                 .is_none()
@@ -28684,6 +29218,7 @@ impl Engine {
                     .as_str(),
                 )?;
                 let required_package = match self
+                    .shared
                     .storage
                     .extension_package_for_version(required.as_str(), None)
                 {
@@ -28716,14 +29251,15 @@ impl Engine {
         }
         if let Some(fixed_schema) = package.schema
             && self
+                .shared
                 .storage
                 .find_schema_visible(fixed_schema.as_str(), txn.txid)
                 .is_none()
         {
             let outcome = responder.without_command_complete(|responder| {
                 exec::create_schema(
-                    &self.storage,
-                    &self.wal,
+                    &self.shared.storage,
+                    &self.shared.wal,
                     txn,
                     fixed_schema.as_str(),
                     None,
@@ -28737,7 +29273,7 @@ impl Engine {
         }
         let owner = guc.current_role();
         let plan = match exec::prepare_create_extension(
-            &self.storage,
+            &self.shared.storage,
             txn,
             name,
             if_not_exists,
@@ -28759,21 +29295,30 @@ impl Engine {
             return Ok(Err(error));
         }
         if let Some(fixed_schema) = package.schema
-            && let Some(schema_object) = self.storage.resolve_access_object(
+            && let Some(schema_object) = self.shared.storage.resolve_access_object(
                 crate::storage::AccessClass::Schema,
                 "",
                 fixed_schema.as_str(),
                 txn.txid,
             )
-            && let Err(error) =
-                exec::record_extension_member(&self.storage, txn, plan.extension, schema_object)
+            && let Err(error) = exec::record_extension_member(
+                &self.shared.storage,
+                txn,
+                plan.extension,
+                schema_object,
+            )
         {
             return Ok(Err(error));
         }
         for script in &plan.scripts[..plan.script_count] {
-            let effective = self.storage.extension_script(*script as usize).effective;
+            let effective = self
+                .shared
+                .storage
+                .extension_script(*script as usize)
+                .effective;
             for required in effective.requires() {
                 if self
+                    .shared
                     .storage
                     .extension_slot(required.as_str(), txn.txid)
                     .is_some()
@@ -28797,12 +29342,14 @@ impl Engine {
                     .as_str(),
                 )?;
                 let namespace = self
+                    .shared
                     .storage
                     .extension(plan.extension)
                     .definition_to(txn.txid)
                     .0 as usize;
-                let cascade_schema = self.storage.schema_def_for(namespace, txn.txid).name;
+                let cascade_schema = self.shared.storage.schema_def_for(namespace, txn.txid).name;
                 let required_package = match self
+                    .shared
                     .storage
                     .extension_package_for_version(required.as_str(), None)
                 {
@@ -28850,8 +29397,8 @@ impl Engine {
         if !package.comment.as_str().is_empty() {
             let outcome = responder.without_command_complete(|responder| {
                 exec::comment(
-                    &self.storage,
-                    &self.wal,
+                    &self.shared.storage,
+                    &self.shared.wal,
                     txn,
                     &ast::CommentTarget::Extension(name),
                     Some(package.comment.as_str()),
@@ -28917,7 +29464,15 @@ impl Engine {
             let bound = (|| {
                 let inputs =
                     type_inputs::bindings_for_active_source(sql, &self.work)?.unwrap_or(&[]);
-                cursors.bind_query(at, sql, params, locals, inputs, &self.storage, txn.txid)
+                cursors.bind_query(
+                    at,
+                    sql,
+                    params,
+                    locals,
+                    inputs,
+                    &self.shared.storage,
+                    txn.txid,
+                )
             })();
             // The cursor copied SQL, values, descriptors, and input payload bytes.
             unsafe { self.work.rewind_to(input_mark) };
@@ -28936,12 +29491,12 @@ impl Engine {
         })?;
         error_position::with_copied_source(sql, copy, || {
             let txid = txn.txid;
-            let command = cursor_snapshot_command(&self.storage, txn.command_id());
+            let command = cursor_snapshot_command(&self.shared.storage, txn.command_id());
             if let Err(error) =
                 cursors
                     .execution_parts(at)
                     .0
-                    .retain_snapshot(&self.storage, txid, command)
+                    .retain_snapshot(&self.shared.storage, txid, command)
             {
                 cursors.abandon_attempt(attempt)?;
                 return Err(error);
@@ -29003,11 +29558,11 @@ impl Engine {
                 if materialize || cursors.execution_parts(at).0.source().is_none() {
                     break;
                 }
-                self.storage.set_read_snapshot(command);
+                self.shared.storage.set_read_snapshot(command);
                 let built = {
                     let (work, buffers) = self.work.cursor_parts();
                     cursors.execution_parts(at).0.build_tables(
-                        &self.storage,
+                        &self.shared.storage,
                         txid,
                         datetime::now_micros(),
                         work,
@@ -29072,7 +29627,7 @@ impl Engine {
                         planner_inputs::capture_planner_inputs(
                             &statement,
                             None,
-                            &self.storage,
+                            &self.shared.storage,
                             txid,
                             frame,
                         )
@@ -29167,18 +29722,18 @@ impl Engine {
                 .advance_locking_cursor(at, saved, arena, txn, sqlprep, cursors, guc, responder);
         }
         let owner = cursors.plan_owner(at)?;
-        let source_snapshot = self.storage.read_snapshot();
+        let source_snapshot = self.shared.storage.read_snapshot();
         self.sort_cursor_inputs(at, arena, txn, sqlprep, cursors, guc, responder)?;
         let sorted = cursors.sorted_source(at);
         loop {
-            self.storage.set_read_snapshot(source_snapshot);
+            self.shared.storage.set_read_snapshot(source_snapshot);
             let ready = if sorted {
                 cursors.prepare_sorted_row(at)?
             } else {
                 let (work, buffers) = self.work.cursor_parts();
                 let (query, _, _) = cursors.execution_parts(at);
                 query.prepare_row(
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     datetime::now_micros(),
                     work,
@@ -29235,17 +29790,23 @@ impl Engine {
         responder: &mut Responder,
     ) -> Result<(), SqlError> {
         let owner = cursors.plan_owner(at)?;
-        let source_snapshot = self.storage.read_snapshot();
+        let source_snapshot = self.shared.storage.read_snapshot();
         let txid = txn.txid;
         while cursors.sort_pending(at) {
-            self.storage.set_read_snapshot(source_snapshot);
+            self.shared.storage.set_read_snapshot(source_snapshot);
             let ready = {
                 let (work, buffers) = self.work.cursor_parts();
                 let (query, _, _) = cursors.execution_parts(at);
-                query.prepare_row(&self.storage, txid, datetime::now_micros(), work, buffers)?
+                query.prepare_row(
+                    &self.shared.storage,
+                    txid,
+                    datetime::now_micros(),
+                    work,
+                    buffers,
+                )?
             };
             if !ready {
-                cursors.finish_sorting(at, &self.storage, txid)?;
+                cursors.finish_sorting(at, &self.shared.storage, txid)?;
                 break;
             }
             let passed = self.evaluate_cursor_row(
@@ -29291,19 +29852,25 @@ impl Engine {
         responder: &mut Responder,
     ) -> Result<bool, SqlError> {
         let owner = cursors.plan_owner(at)?;
-        let source_snapshot = self.storage.read_snapshot();
+        let source_snapshot = self.shared.storage.read_snapshot();
         let txid = txn.txid;
         self.sort_cursor_inputs(at, arena, txn, sqlprep, cursors, guc, responder)?;
         let sorted = cursors.sorted_source(at);
         loop {
-            self.storage.set_read_snapshot(source_snapshot);
+            self.shared.storage.set_read_snapshot(source_snapshot);
             if cursors.locked_output(at).is_none() {
                 let ready = if sorted {
                     cursors.prepare_sorted_row(at)?
                 } else {
                     let (work, buffers) = self.work.cursor_parts();
                     let (query, _, _) = cursors.execution_parts(at);
-                    query.prepare_row(&self.storage, txid, datetime::now_micros(), work, buffers)?
+                    query.prepare_row(
+                        &self.shared.storage,
+                        txid,
+                        datetime::now_micros(),
+                        work,
+                        buffers,
+                    )?
                 };
                 if !ready {
                     return Ok(false);
@@ -29333,12 +29900,12 @@ impl Engine {
             let locked = cursors
                 .execution_parts(at)
                 .0
-                .lock_pending(&self.storage, txid)?;
+                .lock_pending(&self.shared.storage, txid)?;
             let recheck = if locked {
                 cursors
                     .execution_parts(at)
                     .0
-                    .recheck_pending(&self.storage, txid)?
+                    .recheck_pending(&self.shared.storage, txid)?
             } else {
                 query::LockedRow::Skip
             };
@@ -29510,7 +30077,7 @@ impl Engine {
                 }
                 if output == CursorRowSink::Emit {
                     return match query::emit_data_row(
-                        &self.storage,
+                        &self.shared.storage,
                         txid,
                         frame,
                         responder,
@@ -29538,7 +30105,7 @@ impl Engine {
                 let mut capture = Responder::for_cursor(description, sink);
                 capture.set_render(guc.render());
                 match query::emit_data_row(
-                    &self.storage,
+                    &self.shared.storage,
                     txid,
                     frame,
                     &mut capture,
@@ -29581,7 +30148,7 @@ impl Engine {
         responder: &mut Responder,
     ) -> Result<u64, SqlError> {
         let owner = cursors.plan_owner(at)?;
-        let source_snapshot = self.storage.read_snapshot();
+        let source_snapshot = self.shared.storage.read_snapshot();
         loop {
             match cursors.scroll_next(at)? {
                 cursor::ScrollAction::Done(count) => return Ok(count),
@@ -29597,7 +30164,7 @@ impl Engine {
                     filter,
                     keep,
                 } => {
-                    self.storage.set_read_snapshot(source_snapshot);
+                    self.shared.storage.set_read_snapshot(source_snapshot);
                     let source = input == cursor::ScrollInput::Source;
                     // An ordered cursor sorts at its first read, after the
                     // Limit node's bounds; its sorted inputs are then its
@@ -29605,7 +30172,7 @@ impl Engine {
                     // the next of them.
                     if source {
                         self.sort_cursor_inputs(at, arena, txn, sqlprep, cursors, guc, responder)?;
-                        self.storage.set_read_snapshot(source_snapshot);
+                        self.shared.storage.set_read_snapshot(source_snapshot);
                     }
                     let sorted = cursors.sorted_source(at);
                     match input {
@@ -29620,7 +30187,7 @@ impl Engine {
                                 let (work, buffers) = self.work.cursor_parts();
                                 let (query, _, _) = cursors.execution_parts(at);
                                 query.prepare_row(
-                                    &self.storage,
+                                    &self.shared.storage,
                                     txn.txid,
                                     datetime::now_micros(),
                                     work,
@@ -29794,6 +30361,7 @@ impl Engine {
     ) -> Result<(), SqlError> {
         let source_snapshot = snapshot.0;
         let _commit_snapshot = self
+            .shared
             .storage
             .cursor_snapshot(crate::storage::SNAPSHOT_ALL, snapshot.1);
         let invocations = query::RoutineInvocationState::new(
@@ -29805,12 +30373,14 @@ impl Engine {
         loop {
             sequence::rewind_replay_cursor(replay)?;
             self.work.reset();
-            self.storage.set_read_snapshot(source_snapshot);
+            self.shared.storage.set_read_snapshot(source_snapshot);
             invocations.begin_attempt();
             rows.clear();
             let attempt_arena_mark = arena.mark();
-            let statement_mark =
-                txn.statement_mark(self.wal.stage_mark(txn.txid), self.storage.lock_mark());
+            let statement_mark = txn.statement_mark(
+                self.shared.wal.stage_mark(txn.txid),
+                self.shared.storage.lock_mark(),
+            );
             let outcome = query::with_routine_invocation_scope(
                 Some(query::RoutineInvocationContext::new(&invocations, arena)),
                 || {
@@ -30073,7 +30643,11 @@ impl Engine {
                             if !formats.is_binary(index) {
                                 continue;
                             }
-                            match exec::binary_output_capability(&self.storage, *oid, txn.txid) {
+                            match exec::binary_output_capability(
+                                &self.shared.storage,
+                                *oid,
+                                txn.txid,
+                            ) {
                                 exec::BinaryOutputCapability::Supported
                                 | exec::BinaryOutputCapability::MissingAclItemElementSend => {}
                                 exec::BinaryOutputCapability::MissingAclItemSend => {
@@ -30097,7 +30671,7 @@ impl Engine {
                                 let mut values = [Datum::Null; crate::pg::respond::MAX_RESULT_COLS];
                                 match cursors.copy_row(name, row, arena, &mut values) {
                                     Ok(width) => query::emit_data_row(
-                                        &self.storage,
+                                        &self.shared.storage,
                                         txn.txid,
                                         arena,
                                         responder,
@@ -30233,9 +30807,16 @@ impl Engine {
         if name.eq_ignore_ascii_case("is_superuser") {
             let role = crate::sql::eval::funcs::system::current_user_owned();
             let superuser = self
+                .shared
                 .storage
                 .find_role_visible(role.as_str(), txn.txid)
-                .is_some_and(|slot| self.storage.role(slot).attributes_to(txn.txid).superuser);
+                .is_some_and(|slot| {
+                    self.shared
+                        .storage
+                        .role(slot)
+                        .attributes_to(txn.txid)
+                        .superuser
+                });
             return Some(crate::util::StackStr::from_str(if superuser {
                 "on"
             } else {
@@ -30255,7 +30836,11 @@ impl Engine {
             return Some(stack_format!(256, "{}", self.max_sql_workers));
         }
         if name.eq_ignore_ascii_case("sql_workers") {
-            return Some(stack_format!(256, "{}", self.sql_workers));
+            return Some(stack_format!(
+                256,
+                "{}",
+                self.sql_workers.load(Ordering::Acquire)
+            ));
         }
         fixed_setting(name).map(crate::util::StackStr::from_str)
     }
@@ -30274,6 +30859,1029 @@ impl Engine {
                     format_args!("unrecognized configuration parameter \"{}\"", name),
                 )
             })
+    }
+}
+
+impl Maintenance<'_> {
+    /// The maintenance turn up to the journal upload retry, which needs the
+    /// handle: the work it finishes or the state the rest of the turn uses.
+    fn beat_before_upload_retry(&mut self) -> Result<BeatState, CheckpointBeat> {
+        if self.shared.fatal_commit_failure.get().is_some() {
+            return Err(CheckpointBeat::LocalFailure);
+        }
+        let journal_progress = if let Some(checkpointer) = self.publisher.ckpt.as_mut()
+            && checkpointer.commit_cleanup_pending()
+            && !checkpointer.credential_install_pending()
+            && !checkpointer.physical_maintenance_pending(&self.shared.storage)
+        {
+            if !checkpointer.metadata_io_ready() {
+                CheckpointBeat::WaitingForReads
+            } else {
+                match checkpointer.advance_commit_cleanup() {
+                    Ok(true) => CheckpointBeat::Durable,
+                    Ok(false) if !checkpointer.metadata_io_ready() => {
+                        CheckpointBeat::WaitingForReads
+                    }
+                    Ok(false) => CheckpointBeat::Advanced,
+                    Err(error) => {
+                        self.remember_checkpoint_failure(&error);
+                        crate::logging::error_args(
+                            "checkpoint_commit_cleanup_failed",
+                            format_args!("{}: {}", error.sqlstate, error.message.as_str()),
+                        );
+                        return Err(CheckpointBeat::StorageFailure);
+                    }
+                }
+            }
+        } else {
+            CheckpointBeat::Idle
+        };
+        if let Some(checkpointer) = self.publisher.ckpt.as_mut()
+            && checkpointer.manifest_publication_pending()
+        {
+            if !checkpointer.manifest_publication_ready(std::time::Instant::now()) {
+                return Err(
+                    match self
+                        .shared
+                        .storage
+                        .advance_history_cleanup(core::num::NonZeroUsize::new(64).unwrap())
+                    {
+                        crate::storage::HistoryReclamation::Idle => {
+                            if journal_progress == CheckpointBeat::Idle {
+                                CheckpointBeat::WaitingForReads
+                            } else {
+                                journal_progress
+                            }
+                        }
+                        crate::storage::HistoryReclamation::Advanced => CheckpointBeat::Advanced,
+                        crate::storage::HistoryReclamation::WaitingForOwner => {
+                            CheckpointBeat::WaitingForOwner
+                        }
+                    },
+                );
+            }
+            return Err(
+                match checkpointer.advance_manifest_publication(&self.shared.storage) {
+                    Ok(CheckpointStep::Published { lsn }) => {
+                        self.begin_checkpoint_cleanup(lsn);
+                        CheckpointBeat::Durable
+                    }
+                    Ok(CheckpointStep::Working) => CheckpointBeat::Advanced,
+                    Ok(CheckpointStep::Idle) => unreachable!("retained manifest publication"),
+                    Err(error) => {
+                        crate::logging::error_args(
+                            "checkpoint_manifest_failed",
+                            format_args!("{}: {}", error.sqlstate, error.message.as_str()),
+                        );
+                        let durable = checkpointer.manifest_installing();
+                        self.remember_checkpoint_failure(&error);
+                        if durable {
+                            CheckpointBeat::DurableWithLocalFailure
+                        } else {
+                            CheckpointBeat::StorageFailure
+                        }
+                    }
+                },
+            );
+        }
+        if let Some(checkpointer) = self.publisher.ckpt.as_mut()
+            && checkpointer.physical_output_pending()
+            && (checkpointer.physical_output_ready(std::time::Instant::now())
+                || checkpointer.physical_output_stale(&self.shared.storage))
+        {
+            return Err(
+                match checkpointer.advance_physical_output(&self.shared.storage) {
+                    Ok(_) => CheckpointBeat::Advanced,
+                    Err(error) => {
+                        self.remember_checkpoint_failure(&error);
+                        crate::logging::error_args(
+                            "checkpoint_upload_failed",
+                            format_args!("{}: {}", error.sqlstate, error.message.as_str()),
+                        );
+                        CheckpointBeat::StorageFailure
+                    }
+                },
+            );
+        }
+        let credential_draining = self
+            .publisher
+            .ckpt
+            .as_ref()
+            .is_some_and(Checkpointer::credential_install_pending);
+        let journal_pending = self.publisher.unpromoted_commits != 0
+            || (self.shared.commit_progress() == CommitProgressMode::Reactor
+                && self.durable_retry_pending());
+        let independent_output = self.publisher.ckpt.as_ref().is_some_and(|checkpointer| {
+            checkpointer.independent_output_ready(&self.shared.storage)
+        });
+        if (journal_pending || independent_output)
+            && !credential_draining
+            && self.publisher.local_cleanup.is_none()
+            && (!self.block_reads_pending() || independent_output)
+            && let Some(checkpointer) = self.publisher.ckpt.as_mut()
+            && checkpointer.retained_output_ready()
+        {
+            if self.shared.storage.history_cleanup_pending() {
+                let _ = self
+                    .shared
+                    .storage
+                    .advance_history_cleanup(core::num::NonZeroUsize::new(64).unwrap());
+            }
+            let result = checkpointer.advance_retained_output(&self.shared.storage);
+            return Err(match result {
+                Ok(()) if !checkpointer.maintenance_reads_ready() => {
+                    CheckpointBeat::WaitingForReads
+                }
+                Ok(()) => CheckpointBeat::Advanced,
+                Err(error) => {
+                    self.remember_checkpoint_failure(&error);
+                    crate::logging::error_args(
+                        "checkpoint_output_failed",
+                        format_args!("{}: {}", error.sqlstate, error.message.as_str()),
+                    );
+                    CheckpointBeat::StorageFailure
+                }
+            });
+        }
+        let file_cleanup_waiting = self.publisher.ckpt.as_ref().is_some_and(|checkpointer| {
+            checkpointer.published_maintenance_pending() && !checkpointer.file_io_ready()
+        });
+        let maintenance_waiting = self
+            .publisher
+            .ckpt
+            .as_ref()
+            .is_some_and(|checkpointer| !checkpointer.maintenance_reads_ready());
+        let reads_pending = credential_draining
+            || file_cleanup_waiting
+            || maintenance_waiting
+            || self.block_reads_pending()
+            || self
+                .publisher
+                .ckpt
+                .as_ref()
+                .is_some_and(Checkpointer::physical_output_pending)
+            || self.publisher.unpromoted_commits != 0
+            || (self.shared.commit_progress() == CommitProgressMode::Reactor
+                && self.durable_retry_pending());
+        let history_pending = self.shared.storage.history_cleanup_pending();
+        if reads_pending && self.publisher.local_cleanup.is_none() && !history_pending {
+            return Err(if journal_progress == CheckpointBeat::Idle {
+                CheckpointBeat::WaitingForReads
+            } else {
+                journal_progress
+            });
+        }
+        Ok(BeatState {
+            journal_progress,
+            reads_pending,
+            history_pending,
+        })
+    }
+
+    /// The maintenance turn after the journal upload retry.
+    fn beat_after_upload_retry(
+        &mut self,
+        state: BeatState,
+        retried_upload: bool,
+    ) -> CheckpointBeat {
+        let BeatState {
+            journal_progress,
+            reads_pending,
+            history_pending,
+        } = state;
+        let history = if history_pending {
+            self.shared
+                .storage
+                .advance_history_cleanup(core::num::NonZeroUsize::new(64).unwrap())
+        } else {
+            crate::storage::HistoryReclamation::Idle
+        };
+        if self.publisher.local_cleanup.is_some() {
+            let cleanup = self.local_cleanup_step(MaintenanceMode::Background);
+            return match cleanup {
+                Ok(MaintenanceStep::WaitingForOwner) if !retried_upload => {
+                    CheckpointBeat::WaitingForOwner
+                }
+                Ok(_) => {
+                    if retried_upload {
+                        CheckpointBeat::Durable
+                    } else {
+                        CheckpointBeat::Advanced
+                    }
+                }
+                Err(e) => {
+                    self.remember_checkpoint_failure(&e);
+                    let message = stack_format!(
+                        512,
+                        "post-checkpoint bookkeeping failed ({}): {}\n",
+                        e.sqlstate,
+                        e.message.as_str()
+                    );
+                    crate::util::stderr_line(message.as_str());
+                    if retried_upload {
+                        CheckpointBeat::DurableWithLocalFailure
+                    } else {
+                        CheckpointBeat::LocalFailure
+                    }
+                }
+            };
+        }
+        let progress = if retried_upload || journal_progress == CheckpointBeat::Durable {
+            CheckpointBeat::Durable
+        } else {
+            match history {
+                crate::storage::HistoryReclamation::Idle => journal_progress,
+                crate::storage::HistoryReclamation::Advanced => CheckpointBeat::Advanced,
+                crate::storage::HistoryReclamation::WaitingForOwner => {
+                    CheckpointBeat::WaitingForOwner
+                }
+            }
+        };
+        if reads_pending {
+            return match history {
+                crate::storage::HistoryReclamation::Idle => {
+                    if progress == CheckpointBeat::Idle {
+                        CheckpointBeat::WaitingForReads
+                    } else {
+                        progress
+                    }
+                }
+                crate::storage::HistoryReclamation::Advanced => CheckpointBeat::Advanced,
+                crate::storage::HistoryReclamation::WaitingForOwner => {
+                    CheckpointBeat::WaitingForOwner
+                }
+            };
+        }
+        let heap_full =
+            self.shared.storage.heap.used() * 100 >= self.shared.storage.heap.capacity() * 65;
+        let history_full = self.shared.storage.history_pressure();
+        let temporary_map_full = self.shared.storage.temporary_map_pressure();
+        let spilled = if heap_full || history_full || temporary_map_full {
+            let Publisher {
+                temporary_spiller,
+                scratch,
+                ..
+            } = &mut *self.publisher;
+            temporary_spiller
+                .as_mut()
+                .map(|spiller| spiller.spill_step(&self.shared.storage, scratch))
+        } else {
+            None
+        };
+        if let Some(spilled) = spilled
+            && let Some(slot) = match spilled {
+                Ok(slot) => slot,
+                Err(error) => {
+                    self.remember_checkpoint_failure(&error);
+                    let message = stack_format!(
+                        512,
+                        "temporary spill failed ({}): {}\n",
+                        error.sqlstate,
+                        error.message.as_str()
+                    );
+                    crate::util::stderr_line(message.as_str());
+                    return if retried_upload {
+                        CheckpointBeat::DurableWithLocalFailure
+                    } else {
+                        CheckpointBeat::LocalFailure
+                    };
+                }
+            }
+        {
+            assert!(self.publisher.local_cleanup.is_none());
+            assert!(!self.publisher.compact_scratch.active());
+            self.publisher.local_cleanup = Some(LocalCleanup {
+                lsn: self.shared.storage.lsn(),
+                source: LocalCleanupSource::TemporaryTable {
+                    slot,
+                    generation: self.shared.storage.table(slot).generation(),
+                },
+                phase: LocalCleanupPhase::Prepare,
+                heap_changed: false,
+            });
+            return if retried_upload {
+                CheckpointBeat::Durable
+            } else {
+                CheckpointBeat::Advanced
+            };
+        }
+        let capture_due = self
+            .publisher
+            .ckpt
+            .as_ref()
+            .is_some_and(|c| self.shared.checkpoint_capture_due(c));
+        let cache_pressure = self.cache_space_pressure();
+        let Some(ckpt) = self.publisher.ckpt.as_mut() else {
+            return progress;
+        };
+        if !capture_due {
+            return progress;
+        }
+        self.shared.wal.commit();
+        if ckpt.block_reads_busy() {
+            return CheckpointBeat::WaitingForReads;
+        }
+        let remote_maintenance_was_pending = ckpt.published_maintenance_pending();
+        let priority = if cache_pressure {
+            crate::checkpoint::CapturePriority::CacheWaiters
+        } else {
+            crate::checkpoint::CapturePriority::Ordinary
+        };
+        let checkpoint = ckpt.checkpoint_step(&self.shared.storage, priority);
+        let remote_maintenance_finished =
+            remote_maintenance_was_pending && !ckpt.published_maintenance_pending();
+        match checkpoint {
+            Ok(CheckpointStep::Published { lsn }) => {
+                self.begin_checkpoint_cleanup(lsn);
+                let cleanup = self
+                    .local_cleanup_step(MaintenanceMode::Background)
+                    .map(|_| ());
+                if let Err(e) = cleanup {
+                    self.remember_checkpoint_failure(&e);
+                    let message = stack_format!(
+                        512,
+                        "post-checkpoint bookkeeping failed ({}): {}\n",
+                        e.sqlstate,
+                        e.message.as_str()
+                    );
+                    crate::util::stderr_line(message.as_str());
+                    return CheckpointBeat::DurableWithLocalFailure;
+                }
+                CheckpointBeat::Durable
+            }
+            Ok(CheckpointStep::Working) => {
+                if retried_upload || remote_maintenance_finished {
+                    CheckpointBeat::Durable
+                } else if !ckpt.file_io_ready() || !ckpt.maintenance_reads_ready() {
+                    CheckpointBeat::WaitingForReads
+                } else {
+                    CheckpointBeat::Advanced
+                }
+            }
+            Ok(CheckpointStep::Idle) => {
+                if remote_maintenance_finished {
+                    CheckpointBeat::Durable
+                } else {
+                    progress
+                }
+            }
+            Err(e) => {
+                self.remember_checkpoint_failure(&e);
+                let message = stack_format!(
+                    512,
+                    "auto-checkpoint failed ({}): {}\n",
+                    e.sqlstate,
+                    e.message.as_str()
+                );
+                crate::util::stderr_line(message.as_str());
+                CheckpointBeat::StorageFailure
+            }
+        }
+    }
+
+    /// Takes the prepared transaction lock while the publisher is held: the
+    /// publisher lock is taken first.
+    fn published_commit_prune_boundary(&self, lsn: u64) -> Option<u64> {
+        if !self.wal_upload() || self.shared.storage.has_active_snapshots() {
+            return None;
+        }
+        // Keep the segment straddling a logical consumer's restart point and
+        // the journal needed to recover any prepared transaction.
+        Some(
+            self.shared
+                .storage
+                .oldest_replication_restart_lsn()
+                .unwrap_or(lsn)
+                .min(lsn)
+                .min(
+                    self.shared
+                        .prepared_transactions
+                        .lock()
+                        .expect("prepared transaction lock poisoned")
+                        .entries()
+                        .map(|(_, metadata)| metadata.first_lsn.saturating_sub(1))
+                        .min()
+                        .unwrap_or(lsn),
+                ),
+        )
+    }
+}
+
+impl Maintenance<'_> {
+    pub(crate) fn staged_commits_pending(&self) -> bool {
+        self.publisher.unpromoted_commits != 0
+    }
+
+    pub(crate) fn durable_retry_pending(&self) -> bool {
+        self.wal_upload()
+            && (self.publisher.inflight_publication.is_some()
+                || self.shared.wal.pending_batch_bytes() != 0)
+    }
+
+    pub(crate) fn background_io_slots(&self) -> usize {
+        self.publisher
+            .ckpt
+            .as_ref()
+            .map_or(0, Checkpointer::background_io_slots)
+    }
+
+    pub(crate) fn pending_background_io_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
+        self.publisher
+            .ckpt
+            .as_ref()
+            .and_then(|checkpointer| checkpointer.pending_background_io_fd(slot))
+    }
+
+    pub(crate) fn pending_background_io_wants_write(&self, slot: usize) -> bool {
+        self.publisher
+            .ckpt
+            .as_ref()
+            .is_some_and(|checkpointer| checkpointer.pending_background_io_wants_write(slot))
+    }
+
+    pub(crate) fn next_publication_deadline(&self) -> Option<std::time::Instant> {
+        let journal = self
+            .publisher
+            .inflight_publication
+            .as_ref()
+            .and_then(|pending| pending.retry_at)
+            .or_else(|| {
+                (self.publisher.inflight_publication.is_none()
+                    && self.shared.wal.pending_batch_bytes() != 0
+                    && !self
+                        .publisher
+                        .ckpt
+                        .as_ref()
+                        .is_some_and(Checkpointer::credential_install_pending))
+                .then(std::time::Instant::now)
+            });
+        [
+            journal,
+            self.publisher
+                .ckpt
+                .as_ref()
+                .and_then(Checkpointer::next_background_io_deadline),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+    }
+
+    pub(crate) fn writer_probe(&mut self) -> Option<&mut crate::checkpoint::WriterProbe> {
+        self.publisher
+            .ckpt
+            .as_mut()
+            .and_then(Checkpointer::writer_probe)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn verify_writer_ownership(&mut self) -> Result<(), SqlError> {
+        match self.publisher.ckpt.as_mut() {
+            Some(checkpointer) => checkpointer.verify_writer(),
+            None => Ok(()),
+        }
+    }
+
+    fn check_writer_fence(&self) -> Result<(), SqlError> {
+        if self
+            .publisher
+            .ckpt
+            .as_ref()
+            .is_some_and(Checkpointer::writer_was_fenced)
+        {
+            return Err(sql_err!(
+                sqlstate::SERIALIZATION_FAILURE,
+                "writer was fenced by a newer process"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn begin_object_store_credential_reload(
+        &mut self,
+        credentials: crate::object_store::Credentials,
+    ) -> Result<(), SqlError> {
+        let checkpointer = self.publisher.ckpt.as_mut().ok_or_else(|| {
+            sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "credential reload requires object_store = on"
+            )
+        })?;
+        checkpointer.begin_credential_reload(credentials)
+    }
+
+    pub(crate) fn advance_object_store_credential_reload(
+        &mut self,
+    ) -> Result<crate::checkpoint::CredentialReloadStep, SqlError> {
+        self.publisher
+            .ckpt
+            .as_mut()
+            .expect("credential reload requires a durable target")
+            .advance_credential_reload()
+    }
+
+    /// Snapshots to object storage, then truncates the journal and compacts
+    /// the heap. The atomic form drives checkpoint beats to completion for
+    /// embedders and shutdown. Reactor SQL commands retain a request instead.
+    /// `Ok(false)` = nothing to do.
+    pub(crate) fn checkpoint_enabled(&self) -> bool {
+        self.publisher.ckpt.is_some()
+    }
+
+    pub(crate) fn block_read_slots(&self) -> usize {
+        self.publisher
+            .ckpt
+            .as_ref()
+            .map_or(0, crate::checkpoint::Checkpointer::block_read_slots)
+    }
+
+    pub(crate) fn pending_block_read_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
+        self.publisher
+            .ckpt
+            .as_ref()
+            .and_then(|checkpointer| checkpointer.pending_block_read_fd(slot))
+    }
+
+    pub(crate) fn pending_block_read_wants_write(&self, slot: usize) -> bool {
+        self.publisher
+            .ckpt
+            .as_ref()
+            .is_some_and(|checkpointer| checkpointer.pending_block_read_wants_write(slot))
+    }
+
+    fn block_reads_pending(&self) -> bool {
+        self.publisher
+            .ckpt
+            .as_ref()
+            .is_some_and(crate::checkpoint::Checkpointer::block_reads_busy)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn object_store_io_busy(&self) -> bool {
+        self.publisher
+            .ckpt
+            .as_ref()
+            .is_some_and(Checkpointer::object_io_busy)
+    }
+
+    /// Advances a pending block read. A completed read or a terminal failure
+    /// both wake parked statements; the retry then consumes the cached block
+    /// or returns the real storage error.
+    pub(crate) fn advance_pending_block_read(
+        &mut self,
+        slot: usize,
+    ) -> Result<bool, crate::store::StoreError> {
+        let Some(checkpointer) = self.publisher.ckpt.as_mut() else {
+            return Ok(false);
+        };
+        checkpointer.advance_pending_block_read(slot)
+    }
+
+    pub(crate) fn next_block_read_deadline(&self) -> Option<std::time::Instant> {
+        self.publisher
+            .ckpt
+            .as_ref()
+            .and_then(crate::checkpoint::Checkpointer::next_block_read_deadline)
+    }
+
+    pub(crate) fn advance_block_read_deadlines(&mut self, now: std::time::Instant) -> bool {
+        self.publisher
+            .ckpt
+            .as_mut()
+            .is_some_and(|checkpointer| checkpointer.advance_block_read_deadlines(now))
+    }
+
+    pub(crate) fn finish_checkpoint_maintenance(&mut self) -> Result<(), SqlError> {
+        let Some(checkpointer) = self.publisher.ckpt.as_mut() else {
+            return Ok(());
+        };
+        let _atomic_reads = checkpointer.block_reads().atomic_block_read_scope();
+        checkpointer.finish_maintenance(&self.shared.storage)
+    }
+
+    pub(crate) fn delete_backup(&mut self, name: &str) -> Result<bool, SqlError> {
+        let Some(checkpointer) = self.publisher.ckpt.as_ref() else {
+            return Err(sql_err!(
+                sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                "backup deletion requires object_store = on"
+            ));
+        };
+        let retain_through = checkpointer
+            .published_manifest_lsn()
+            .and_then(|lsn| self.published_commit_prune_boundary(lsn));
+        self.publisher
+            .ckpt
+            .as_mut()
+            .expect("checked above")
+            .delete_backup(name, retain_through)
+    }
+
+    /// The published prefix is durable; preserve any later journal suffix.
+    fn prepare_checkpoint_cleanup(&mut self, lsn: u64) {
+        if let Some(retain_through) = self.published_commit_prune_boundary(lsn)
+            && let Some(ckpt) = self.publisher.ckpt.as_mut()
+        {
+            ckpt.schedule_commit_prune(retain_through);
+        }
+        if !self.shared.storage.has_active_snapshots() {
+            // A sliced checkpoint can publish a snapshot while later
+            // statements have already appended WAL. Retaining the journal in
+            // that case lets recovery replay the suffix above this manifest;
+            // only a checkpoint at the current tail may restart it. Retain an
+            // unacknowledged batch until its root publication is reconciled.
+            if self.shared.wal.last_lsn() <= lsn && !self.durable_retry_pending() {
+                self.shared.wal.reset_after_checkpoint();
+            }
+        }
+    }
+
+    fn begin_checkpoint_cleanup(&mut self, lsn: u64) {
+        // Cleanup may retry, but publication already marked only the table
+        // generations the manifest captured as clean.
+        assert!(self.publisher.local_cleanup.is_none());
+        assert!(!self.publisher.compact_scratch.active());
+        self.publisher.local_cleanup = Some(LocalCleanup {
+            lsn,
+            source: LocalCleanupSource::Checkpoint,
+            phase: LocalCleanupPhase::Prepare,
+            heap_changed: false,
+        });
+    }
+
+    fn finish_local_cleanup(&mut self) -> Result<(), SqlError> {
+        while self.publisher.local_cleanup.is_some() {
+            self.local_cleanup_step(MaintenanceMode::Finish)?;
+        }
+        Ok(())
+    }
+
+    fn local_cleanup_step(&mut self, mode: MaintenanceMode) -> Result<MaintenanceStep, SqlError> {
+        let cleanup = self
+            .publisher
+            .local_cleanup
+            .expect("post-publication cleanup has its published LSN");
+        #[cfg(feature = "checkpoint-profile")]
+        let local_profile = self
+            .publisher
+            .ckpt
+            .as_ref()
+            .map(Checkpointer::profile_start);
+        let heap_bytes = self.shared.storage.heap.used();
+        let result = self.advance_local_cleanup(cleanup, mode);
+        if result.is_ok() {
+            let cleared_failure = self.publisher.cache_capacity_failure.take().is_some();
+            if self.publisher.local_cleanup.is_none() {
+                // The cleanup released what this checkpoint captured; a
+                // waiting row write runs again and asks anew if still full.
+                self.shared.storage.release_row_capacity_wait();
+            }
+            if self.shared.storage.heap.used() != heap_bytes
+                || self.publisher.local_cleanup.is_none()
+                || cleared_failure
+            {
+                self.advance_cache_capacity_generation();
+            }
+        }
+        #[cfg(feature = "checkpoint-profile")]
+        if let (Some(ckpt), Some((started, before))) = (self.publisher.ckpt.as_ref(), local_profile)
+        {
+            ckpt.profile_phase("local_cleanup", cleanup.lsn, started, before);
+        }
+        result
+    }
+
+    fn advance_local_cleanup(
+        &mut self,
+        mut cleanup: LocalCleanup,
+        mode: MaintenanceMode,
+    ) -> Result<MaintenanceStep, SqlError> {
+        let next = match cleanup.phase {
+            LocalCleanupPhase::Prepare => {
+                let task = match cleanup.source {
+                    LocalCleanupSource::Checkpoint => {
+                        self.prepare_checkpoint_cleanup(cleanup.lsn);
+                        RowCleanupTask::DurableHistory
+                    }
+                    LocalCleanupSource::TemporaryTable { generation, .. } => {
+                        RowCleanupTask::SavedMarkers {
+                            through_lsn: cleanup.lsn,
+                            generation,
+                        }
+                    }
+                };
+                LocalCleanupPhase::Rows(RowCleanup::new(task, cleanup.source.target()))
+            }
+            LocalCleanupPhase::Rows(mut rows) => {
+                match self.shared.storage.advance_row_cleanup(
+                    &mut rows,
+                    core::num::NonZeroUsize::new(64).unwrap(),
+                    mode,
+                ) {
+                    MaintenanceStep::Complete => {}
+                    pending => {
+                        self.publisher.local_cleanup = Some(LocalCleanup {
+                            phase: LocalCleanupPhase::Rows(rows),
+                            ..cleanup
+                        });
+                        return Ok(pending);
+                    }
+                }
+                if matches!(
+                    rows.task(),
+                    RowCleanupTask::DurableHistory
+                        | RowCleanupTask::SnapshotHistory
+                        | RowCleanupTask::HeapRows(_)
+                ) {
+                    cleanup.heap_changed |= rows.changed();
+                }
+                match rows.task() {
+                    RowCleanupTask::SavedMarkers { .. } => LocalCleanupPhase::Rows(
+                        RowCleanup::new(RowCleanupTask::SnapshotHistory, cleanup.source.target()),
+                    ),
+                    RowCleanupTask::DurableHistory => {
+                        let selection = if self.shared.storage.heap.used() * 100
+                            >= self.shared.storage.heap.capacity() * 50
+                        {
+                            HeapCleanup::Durable
+                        } else {
+                            HeapCleanup::PressuredDurable
+                        };
+                        LocalCleanupPhase::Rows(RowCleanup::new(
+                            RowCleanupTask::HeapRows(selection),
+                            cleanup.source.target(),
+                        ))
+                    }
+                    RowCleanupTask::SnapshotHistory => LocalCleanupPhase::Rows(RowCleanup::new(
+                        RowCleanupTask::HeapRows(HeapCleanup::AllSaved),
+                        cleanup.source.target(),
+                    )),
+                    RowCleanupTask::HeapRows(_)
+                        if cleanup.heap_changed
+                            || matches!(cleanup.source, LocalCleanupSource::Checkpoint) =>
+                    {
+                        LocalCleanupPhase::Compact
+                    }
+                    RowCleanupTask::HeapRows(_) => {
+                        LocalCleanupPhase::Rows(cleanup.source.entries())
+                    }
+                    RowCleanupTask::SavedEntries(_) => LocalCleanupPhase::Finish,
+                }
+            }
+            LocalCleanupPhase::Compact => {
+                match self.publisher.compact_scratch.compact_step(
+                    &self.shared.storage,
+                    core::num::NonZeroUsize::new(64).unwrap(),
+                    core::num::NonZeroUsize::new(64 << 10).unwrap(),
+                    mode,
+                )? {
+                    MaintenanceStep::Complete => {}
+                    pending => return Ok(pending),
+                }
+                LocalCleanupPhase::Rows(cleanup.source.entries())
+            }
+            LocalCleanupPhase::Finish => {
+                self.publisher.local_cleanup = None;
+                return Ok(MaintenanceStep::Complete);
+            }
+        };
+        self.publisher.local_cleanup = Some(LocalCleanup {
+            phase: next,
+            ..cleanup
+        });
+        Ok(MaintenanceStep::Advanced)
+    }
+
+    /// Writers wait for cache space while this holds: the resident heap is
+    /// nearly full, temporary rows crowd the overlay, or a row write waits
+    /// for overlay or history slots.
+    fn cache_space_pressure(&self) -> bool {
+        self.shared.storage.heap.used() * 100 >= self.shared.storage.heap.capacity() * 85
+            || self.shared.storage.temporary_map_pressure()
+            || self.shared.storage.row_capacity_waiting()
+            || self.publisher.local_cleanup.is_some_and(|cleanup| {
+                matches!(cleanup.source, LocalCleanupSource::TemporaryTable { .. })
+            })
+    }
+
+    /// Maintenance whose completion can free cache space.
+    fn cache_maintenance_active(&self) -> bool {
+        self.publisher.local_cleanup.is_some()
+            || self.publisher.ckpt.as_ref().is_some_and(|checkpointer| {
+                checkpointer.sweep_active()
+                    || checkpointer.manifest_publication_pending()
+                    || checkpointer.physical_maintenance_pending(&self.shared.storage)
+                    || checkpointer.merge_work_pending(&self.shared.storage)
+            })
+    }
+
+    /// The event loop keeps advancing cleanup, checkpoints, and merges between
+    /// messages and while idle until their pending work completes.
+    pub(crate) fn checkpoint_work_pending(&self) -> bool {
+        self.shared.storage.history_cleanup_pending()
+            || self.publisher.local_cleanup.is_some()
+            || (self.publisher.temporary_spiller.is_some()
+                && self.shared.storage.temporary_map_pressure())
+            || self.publisher.ckpt.as_ref().is_some_and(|c| {
+                c.sweep_active()
+                    || c.maintenance_pending(&self.shared.storage)
+                    || c.merge_work_pending(&self.shared.storage)
+                    || self.shared.storage.durable_map_pressure()
+            })
+    }
+
+    /// Heap and history cleanup use no object client. Retained output jobs have
+    /// separate read ownership; starting a new capture waits for foreground reads.
+    pub(crate) fn checkpoint_can_progress(&self) -> bool {
+        if self.fatal_commit_failure.get().is_some() {
+            return false;
+        }
+        if let Some(checkpointer) = self.publisher.ckpt.as_ref()
+            && checkpointer.commit_cleanup_pending()
+            && !checkpointer.credential_install_pending()
+            && !checkpointer.physical_maintenance_pending(&self.shared.storage)
+        {
+            if checkpointer.metadata_io_ready() {
+                return true;
+            }
+            if !self.checkpoint_capture_due(checkpointer)
+                && !checkpointer.manifest_publication_pending()
+                && !checkpointer.physical_output_pending()
+            {
+                return self.publisher.local_cleanup.is_some()
+                    || self.shared.storage.history_cleanup_pending();
+            }
+        }
+        if let Some(checkpointer) = self.publisher.ckpt.as_ref()
+            && checkpointer.manifest_publication_pending()
+        {
+            return checkpointer.manifest_publication_ready(std::time::Instant::now())
+                || self.shared.storage.history_cleanup_pending();
+        }
+        if let Some(checkpointer) = self.publisher.ckpt.as_ref()
+            && checkpointer.credential_install_pending()
+        {
+            return self.publisher.local_cleanup.is_some()
+                || self.shared.storage.history_cleanup_pending()
+                || (checkpointer.physical_output_pending()
+                    && (checkpointer.physical_output_ready(std::time::Instant::now())
+                        || checkpointer.physical_output_stale(&self.shared.storage)));
+        }
+        if let Some(checkpointer) = self.publisher.ckpt.as_ref()
+            && checkpointer.published_maintenance_pending()
+            && !checkpointer.file_io_ready()
+        {
+            return self.publisher.local_cleanup.is_some()
+                || self.shared.storage.history_cleanup_pending();
+        }
+        if let Some(checkpointer) = self.publisher.ckpt.as_ref() {
+            if checkpointer.independent_output_ready(&self.shared.storage) {
+                return true;
+            }
+            if !checkpointer.maintenance_reads_ready() {
+                return self.publisher.local_cleanup.is_some()
+                    || self.shared.storage.history_cleanup_pending();
+            }
+        }
+        let output_ready = self.publisher.ckpt.as_ref().is_none_or(|checkpointer| {
+            checkpointer.physical_output_ready(std::time::Instant::now())
+                || checkpointer.physical_output_stale(&self.shared.storage)
+        });
+        self.publisher.local_cleanup.is_some()
+            || self.shared.storage.history_cleanup_pending()
+            || (self
+                .publisher
+                .ckpt
+                .as_ref()
+                .is_some_and(|checkpointer| checkpointer.physical_output_pending())
+                && output_ready)
+            || (output_ready
+                && !self.block_reads_pending()
+                && self
+                    .publisher
+                    .ckpt
+                    .as_ref()
+                    .is_some_and(Checkpointer::retained_output_ready))
+            || (output_ready
+                && !self.block_reads_pending()
+                && self.publisher.unpromoted_commits == 0
+                && !(self.commit_progress() == CommitProgressMode::Reactor
+                    && self.durable_retry_pending()))
+    }
+
+    fn remember_checkpoint_failure(&mut self, error: &SqlError) {
+        self.advance_cache_capacity_generation();
+        self.publisher.cache_capacity_failure = Some((
+            self.cache_capacity_generation(),
+            SqlError {
+                sqlstate: error.sqlstate,
+                message: error.message.clone(),
+            },
+        ));
+        if let Some(checkpointer) = self.publisher.ckpt.as_ref() {
+            self.publisher.checkpoint_failure = Some((
+                checkpointer.requested_checkpoint_epoch(),
+                SqlError {
+                    sqlstate: error.sqlstate,
+                    message: error.message.clone(),
+                },
+            ));
+        }
+    }
+}
+
+impl EngineShared {
+    /// The owner's session ended: its statement's download history is freed.
+    pub(crate) fn forget_statement_reads(&self, owner: crate::store::ReadOwner) {
+        if let Some(reads) = &self.block_reads {
+            reads.forget_statement_reads(owner);
+        }
+    }
+
+    pub(crate) fn cancel_read_owner(&self, owner: crate::store::ReadOwner) {
+        if let Some(reads) = &self.block_reads {
+            reads.cancel_read_owner(owner);
+        }
+    }
+
+    pub(crate) fn read_capacity_generation(&self) -> u64 {
+        self.block_reads
+            .as_ref()
+            .map_or(0, crate::checkpoint::BlockReads::read_capacity_generation)
+    }
+
+    fn atomic_block_read_scope(&self) -> Option<crate::checkpoint::AtomicBlockReadScope> {
+        self.block_reads
+            .as_ref()
+            .map(crate::checkpoint::BlockReads::atomic_block_read_scope)
+    }
+
+    /// Reads that yield until `query::protect_statement_effects` activates
+    /// the scope.
+    fn deferred_block_read_scope(&self) -> Option<crate::checkpoint::AtomicBlockReadScope> {
+        self.block_reads
+            .as_ref()
+            .map(crate::checkpoint::BlockReads::deferred_atomic_block_read_scope)
+    }
+
+    pub(crate) fn fatal_commit_failure(&self) -> Option<&SqlError> {
+        self.fatal_commit_failure.get()
+    }
+
+    fn check_publication_health(&self) -> Result<(), SqlError> {
+        if self.fatal_commit_failure.get().is_some() {
+            return Err(sql_err!(
+                sqlstate::TRANSACTION_RESOLUTION_UNKNOWN,
+                "commit completion requires recovery; connection must close"
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn publication_failed(&self) -> bool {
+        self.publication_failed.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn durable_lsn(&self) -> u64 {
+        self.durable_lsn.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn cache_capacity_generation(&self) -> u64 {
+        self.cache_capacity_generation.load(Ordering::Acquire)
+    }
+
+    /// Moves the cache-capacity generation so statements parked on cache
+    /// space run again.
+    fn advance_cache_capacity_generation(&self) -> u64 {
+        self.cache_capacity_generation
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub(crate) fn commit_progress(&self) -> CommitProgressMode {
+        match self.commit_progress.load(Ordering::Acquire) {
+            mode if mode == CommitProgressMode::Inline as u8 => CommitProgressMode::Inline,
+            _ => CommitProgressMode::Reactor,
+        }
+    }
+
+    /// Chooses who drives commit publication. Startup and tests only.
+    pub(crate) fn set_commit_progress(&self, mode: CommitProgressMode) {
+        self.commit_progress.store(mode as u8, Ordering::Release);
+    }
+
+    pub(crate) fn wal_upload(&self) -> bool {
+        self.wal_upload.load(Ordering::Acquire)
+    }
+
+    fn checkpoint_capture_due(&self, checkpointer: &Checkpointer) -> bool {
+        checkpointer.sweep_active()
+            || checkpointer.physical_maintenance_pending(&self.storage)
+            || checkpointer.merge_work_pending(&self.storage)
+            || self.storage.heap.used() * 100 >= self.storage.heap.capacity() * 65
+            || self.wal.used_bytes() * 100 >= self.wal.capacity_bytes() * 50
+            || self.storage.history_pressure()
+            || self.storage.durable_map_pressure()
+            || self.storage.row_capacity_waiting()
     }
 }
 
@@ -30609,6 +32217,7 @@ impl Engine {
         if let Stmt::AlterTable(alter) | Stmt::AlterForeignTable(alter) = statement
             && !alter.if_exists
             && self
+                .shared
                 .storage
                 .resolve_relation(alter.table.schema, alter.table.name, txid)
                 .is_none()
@@ -30633,7 +32242,7 @@ impl Engine {
                 let mut columns = [ColDesc::new("", 0, 0); exec::MAX_PROJ];
                 let described = query::describe_select(
                     select,
-                    &self.storage,
+                    &self.shared.storage,
                     txid,
                     arena,
                     &mut columns,
@@ -30656,7 +32265,7 @@ impl Engine {
             return described;
         }
         if let Some(type_name) = type_name
-            && let Err(error) = exec::resolve_routine_type(&self.storage, txid, type_name)
+            && let Err(error) = exec::resolve_routine_type(&self.shared.storage, txid, type_name)
             && type_name_miss::is_type_name_miss(&error)
         {
             if let Some(deferred_at) = deferred_at {
@@ -35294,7 +36903,7 @@ pub(crate) fn test_engine_budget(config: &Config, fixture_bytes: usize) -> Budge
 #[cfg(test)]
 impl Engine {
     pub(crate) fn publication_storage_for_tests(&self) -> &Storage {
-        &self.storage
+        &self.shared.storage
     }
 }
 

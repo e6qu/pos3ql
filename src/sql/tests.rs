@@ -1830,7 +1830,7 @@ fn constraint_identity_prepared_changes_survive_commit_and_rollback_with_empty_d
                     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
                     let mut cold = Engine::new(&config, &mut budget).unwrap();
                     let gid = ast::PreparedTransactionId::parse("constraint-pending").unwrap();
-                    assert!(cold.prepared_transactions.find(gid).is_some());
+                    assert!(cold.test_prepared_transactions().find(gid).is_some());
                     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
                     assert_eq!(
                         data_rows(&session.success(&mut cold, INVENTORY, true)),
@@ -1861,7 +1861,7 @@ fn constraint_identity_prepared_changes_survive_commit_and_rollback_with_empty_d
                         )),
                         ["7"]
                     );
-                    assert!(cold.prepared_transactions.find(gid).is_none());
+                    assert!(cold.test_prepared_transactions().find(gid).is_none());
                 }
                 std::fs::remove_dir_all(&config.data_dir).unwrap();
                 crate::object_store::sim::drop_namespace(&config.object_store_bucket);
@@ -4346,9 +4346,9 @@ fn metadata_prepared_restart_and_definitions_survive_empty_disk_recovery() {
                     test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
                 let mut cold = Engine::new(&config, &mut cold_budget).unwrap();
                 let gid = ast::PreparedTransactionId::parse("metadata-pending").unwrap();
-                let prepared = cold.prepared_transactions.find(gid).unwrap();
+                let prepared = cold.test_prepared_transactions().find(gid).unwrap();
                 let transaction = cold
-                    .prepared_transactions
+                    .test_prepared_transactions()
                     .slot(prepared)
                     .metadata()
                     .transaction_id;
@@ -5627,7 +5627,7 @@ fn shared_log_positions_exhaustion_uses_statement_rollback_and_keeps_catalogs_va
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(&mut engine, "CREATE TABLE position_base(id integer); INSERT INTO position_base VALUES (1); CREATE VIEW position_view AS SELECT id FROM position_base", true);
     let original = engine.storage.lsn();
-    engine.storage.set_lsn(u64::MAX);
+    engine.test_storage_mut().set_lsn(u64::MAX);
     for sql in [
         "CREATE TABLE position_rejected(id integer)",
         "CREATE TABLE position_rejected_identity(id integer GENERATED ALWAYS AS IDENTITY)",
@@ -5651,7 +5651,7 @@ fn shared_log_positions_exhaustion_uses_statement_rollback_and_keeps_catalogs_va
             "SELECT id FROM position_base; SELECT id FROM position_view; SELECT count(*) FROM pg_class WHERE relname LIKE 'position_rejected%'", true)), ["1", "1", "0"]);
     }
     // Remove only the artificial test injection; failed operations published no log.
-    engine.storage.set_lsn(original);
+    engine.test_storage_mut().set_lsn(original);
     session.success(
         &mut engine,
         "CREATE TABLE position_rejected(id integer); INSERT INTO position_rejected VALUES (3)",
@@ -5748,7 +5748,7 @@ fn shared_log_positions_last_commit_survives_journal_and_checkpoint_cold_recover
         false,
     );
     // One provisional reservation, database-scope and row records, then COMMIT.
-    engine.storage.set_lsn(u64::MAX - 4);
+    engine.test_storage_mut().set_lsn(u64::MAX - 4);
     session.success(
         &mut engine,
         "INSERT INTO terminal_position VALUES (7)",
@@ -6565,75 +6565,58 @@ fn query_workspaces_are_startup_bounded_and_isolated() {
     config.work_arena_bytes = 256;
     let mut one = config.clone();
     one.query_workspace_slots = 1;
-    let dml_workspace_bytes = core::mem::size_of::<exec::DmlScratch>();
     assert_eq!(
         Engine::extra_budget_bytes(&config) - Engine::extra_budget_bytes(&one),
         2 * (config.work_arena_bytes
             + config.catalog_image_bytes
             + crate::storage::RowCursorBuffers::allocation_bytes(&config)
-            + core::mem::size_of::<QueryWorkspace>()
-            + dml_workspace_bytes)
+            + core::mem::size_of::<Option<(QueryWorkspace, exec::DmlScratch)>>())
             + Storage::extra_budget_bytes(&config)
             - Storage::extra_budget_bytes(&one)
             + crate::storage::StatisticsReceiptPool::budget_bytes(&config)
             - crate::storage::StatisticsReceiptPool::budget_bytes(&one)
-    );
-    let bytes = config.query_workspace_slots
-        * (config.work_arena_bytes
-            + config.catalog_image_bytes
-            + crate::storage::RowCursorBuffers::allocation_bytes(&config)
-            + core::mem::size_of::<QueryWorkspace>());
-    let mut budget = Budget::new(bytes);
-    let mut workspaces = QueryWorkspaces::new(&config, &mut budget).unwrap();
-    assert_eq!(budget.remaining(), 0);
-
-    workspaces.select(QueryWorkspaceId::from_index(0));
-    workspaces.bind_connection(41);
-    workspaces.bind_database_oid(crate::storage::DatabaseOid::parse(16_384).unwrap());
-    workspaces.alloc_slice_with(7, |_| 1u8).unwrap();
-    let first_used = workspaces.used();
-    assert!(first_used >= 7);
-
-    workspaces.select(QueryWorkspaceId::from_index(1));
-    workspaces.bind_connection(73);
-    workspaces.bind_database_oid(crate::storage::DatabaseOid::parse(16_385).unwrap());
-    assert_eq!(workspaces.used(), 0);
-    workspaces.alloc_slice_with(19, |_| 2u8).unwrap();
-
-    workspaces.select(QueryWorkspaceId::from_index(0));
-    assert_eq!(workspaces.used(), first_used);
-    assert_eq!(workspaces.connection_id(), 41);
-    assert_eq!(workspaces.database_oid().get(), 16_384);
-    assert_eq!(execution_database_oid().get(), 16_384);
-    workspaces.select(QueryWorkspaceId::from_index(1));
-    assert_eq!(workspaces.connection_id(), 73);
-    assert_eq!(workspaces.database_oid().get(), 16_385);
-    assert_eq!(execution_database_oid().get(), 16_385);
-    workspaces.select(QueryWorkspaceId::from_index(2));
-    assert_eq!(workspaces.used(), 0);
-    assert_eq!(workspaces.connection_id(), 0);
-    assert_eq!(
-        workspaces.database_oid(),
-        crate::storage::DatabaseOid::POSTGRES
     );
 
     let mut shared_budget = Budget::new(crate::mem::lease_pool::LeasePool::budget_bytes(
         config.row_work_bytes,
         config.row_work_leases,
     ));
-    let shared = crate::mem::lease_pool::LeasePool::new(
-        &mut shared_budget,
-        crate::mem::lease_pool::Purpose::ROW_WORK,
-        config.row_work_bytes,
-        config.row_work_leases,
-    )
-    .unwrap();
+    let shared = std::sync::Arc::new(
+        crate::mem::lease_pool::LeasePool::new(
+            &mut shared_budget,
+            crate::mem::lease_pool::Purpose::ROW_WORK,
+            config.row_work_bytes,
+            config.row_work_leases,
+        )
+        .unwrap(),
+    );
     assert_eq!(shared_budget.remaining(), 0);
-    let mut budget = Budget::new(config.query_workspace_slots * dml_workspace_bytes);
-    let mut dml_workspaces = DmlWorkspaces::new(&config, &mut budget, &shared).unwrap();
+    let mut budget = Budget::new(QueryWorkspacePool::budget_bytes(&config));
+    let pool = QueryWorkspacePool::new(&config, &mut budget, &shared).unwrap();
     assert_eq!(budget.remaining(), 0);
 
-    workspaces.select(QueryWorkspaceId::from_index(0));
+    // A handle holds one workspace at a time; selecting another returns the
+    // held one to the pool, as `Engine::select_query_workspace` does.
+    let mut workspaces = QueryWorkspaces::none();
+    let mut dml_workspaces = DmlWorkspaces { held: None };
+    let select =
+        |workspaces: &mut QueryWorkspaces, dml_workspaces: &mut DmlWorkspaces, index: usize| {
+            if let Some((id, held)) = workspaces.held.take() {
+                pool.put(id, (held, dml_workspaces.held.take().unwrap()));
+            }
+            let id = QueryWorkspaceId::from_index(index);
+            let (held, dml) = pool.take(id);
+            workspaces.held = Some((id, held));
+            dml_workspaces.held = Some(dml);
+            workspaces.publish();
+        };
+
+    select(&mut workspaces, &mut dml_workspaces, 0);
+    workspaces.bind_connection(41);
+    workspaces.bind_database_oid(crate::storage::DatabaseOid::parse(16_384).unwrap());
+    workspaces.alloc_slice_with(7, |_| 1u8).unwrap();
+    let first_used = workspaces.used();
+    assert!(first_used >= 7);
     dml_workspaces
         .push(exec::PhysicalRow::Foreign {
             table_index: 1,
@@ -6646,12 +6629,34 @@ fn query_workspaces_are_startup_bounded_and_isolated() {
         shared.max_entries::<exec::PhysicalRow>()
     );
 
-    workspaces.select(QueryWorkspaceId::from_index(1));
+    select(&mut workspaces, &mut dml_workspaces, 1);
+    workspaces.bind_connection(73);
+    workspaces.bind_database_oid(crate::storage::DatabaseOid::parse(16_385).unwrap());
+    assert_eq!(workspaces.used(), 0);
     assert!(dml_workspaces.is_empty());
-    workspaces.select(QueryWorkspaceId::from_index(0));
+    workspaces.alloc_slice_with(19, |_| 2u8).unwrap();
+
+    select(&mut workspaces, &mut dml_workspaces, 0);
+    assert_eq!(workspaces.used(), first_used);
     assert_eq!(dml_workspaces.len(), 1);
-    workspaces.select(QueryWorkspaceId::from_index(2));
+    assert_eq!(workspaces.connection_id(), 41);
+    assert_eq!(workspaces.database_oid().get(), 16_384);
+    assert_eq!(execution_database_oid().get(), 16_384);
+    select(&mut workspaces, &mut dml_workspaces, 1);
+    assert_eq!(workspaces.connection_id(), 73);
+    assert_eq!(workspaces.database_oid().get(), 16_385);
+    assert_eq!(execution_database_oid().get(), 16_385);
+    select(&mut workspaces, &mut dml_workspaces, 2);
+    assert_eq!(workspaces.used(), 0);
     assert!(dml_workspaces.is_empty());
+    assert_eq!(workspaces.connection_id(), 0);
+    assert_eq!(
+        workspaces.database_oid(),
+        crate::storage::DatabaseOid::POSTGRES
+    );
+    // The held workspace is out of the pool, so no other handle can take it.
+    assert!(pool.lock()[2].is_none());
+    assert!(pool.lock()[0].is_some());
 }
 
 #[test]
@@ -12611,12 +12616,12 @@ fn prepared_transactions_survive_checkpoint_and_object_cold_recovery() {
     let mut recovered = Engine::new(&config, &mut recovered_budget).unwrap();
     let recovered_gid = ast::PreparedTransactionId::parse("object-cold").unwrap();
     let recovered_slot = recovered
-        .prepared_transactions
+        .test_prepared_transactions()
         .find(recovered_gid)
         .expect("prepared transaction recovered");
     let mut recovered_lock_bytes = 0usize;
     recovered
-        .prepared_transactions
+        .test_prepared_transactions()
         .slot(recovered_slot)
         .visit_records(|_, raw| {
             if let Some(WalOp::PreparedLocks { encoded, .. }) = crate::wal::decode_record(raw) {
@@ -12641,7 +12646,7 @@ fn prepared_transactions_survive_checkpoint_and_object_cold_recovery() {
             .any(|(_, state)| state.pending_last().is_some_and(|pending| {
                 pending.txid
                     == recovered
-                        .prepared_transactions
+                        .test_prepared_transactions()
                         .slot(recovered_slot)
                         .metadata()
                         .transaction_id
@@ -13705,12 +13710,9 @@ fn rewrite_rule_set_queries_notify_recursion_and_command_counts() {
         "{}",
         String::from_utf8_lossy(&sequence)
     );
-    assert_eq!(engine.notifications().len(), 1);
-    assert_eq!(
-        engine.notifications()[0].channel.as_str(),
-        "rule_set_changed"
-    );
-    assert_eq!(engine.notifications()[0].payload.as_str(), "rewritten");
+    assert_eq!(engine.notification_count(), 1);
+    assert_eq!(engine.notification(0).channel.as_str(), "rule_set_changed");
+    assert_eq!(engine.notification(0).payload.as_str(), "rewritten");
     engine.clear_notifications();
 
     let setup = run_with(
@@ -18725,7 +18727,7 @@ fn run_with_fixed_memory_and_ddl_capacity(
 ) -> Vec<u8> {
     // Requests and resumed commits stay guarded; the simulated remote store
     // allocates its fixtures only while publication advances between turns.
-    let commit_progress = engine.commit_progress;
+    let commit_progress = engine.commit_progress();
     engine.enable_async_durability();
     let mut request_budget = Budget::new(budget.remaining());
     let mut buffer = crate::mem::FixedBuf::new(&mut request_budget, "send", 1 << 18).unwrap();
@@ -18771,7 +18773,7 @@ fn run_with_fixed_memory_and_ddl_capacity(
         }
     }
     assert!(completed, "fixed-memory request did not finish publication");
-    engine.commit_progress = commit_progress;
+    engine.set_commit_progress(commit_progress);
     buffer.readable().to_vec()
 }
 
@@ -20279,7 +20281,7 @@ fn stage_without_publication(
     session: &mut ConfiguredTransactionSession,
     sql_text: &str,
 ) {
-    assert!(engine.commit_progress == CommitProgressMode::Reactor);
+    assert!(engine.commit_progress() == CommitProgressMode::Reactor);
     session.send.clear();
     session.arena.reset();
     let status = engine
@@ -25431,7 +25433,7 @@ fn catalog_snapshot_capture_fits_two_megabyte_work_arena() {
     config.sql_arena_bytes = 4 << 20;
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     for sql in [
         "CREATE TABLE catalog_small_orders(id bigint PRIMARY KEY, tenant text, payload text)",
@@ -25447,7 +25449,7 @@ fn catalog_snapshot_capture_fits_two_megabyte_work_arena() {
 #[test]
 fn catalog_snapshot_role_capture_keeps_internal_access_private() {
     let (mut engine, mut budget) = test_engine();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let setup = run_with(
         &mut engine,
         &mut budget,
@@ -25472,7 +25474,7 @@ fn catalog_snapshot_role_capture_keeps_internal_access_private() {
 #[test]
 fn catalog_snapshot_view_columns_survive_table_column_rename() {
     let (mut engine, mut budget) = test_engine();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     for sql in [
         "CREATE TABLE catalog_small_orders(id bigint PRIMARY KEY, tenant text, payload text)",
         "CREATE VIEW catalog_small_report AS SELECT id, tenant, payload FROM catalog_small_orders",
@@ -36045,9 +36047,10 @@ fn sequence_wal_recovery_rejects_wrong_names_slots_and_reused_lifetimes() {
         .sequence_slot("public", "serial_replay", 0)
         .unwrap();
     let position = engine.storage.sequence_position(slot);
+    let (storage, work) = engine.test_replay_parts();
     crate::mem::guard::forbid_alloc(|| {
         apply_wal_op(
-            &mut engine.storage,
+            storage,
             1,
             WalOp::SequenceAdvance {
                 identity: position,
@@ -36056,7 +36059,7 @@ fn sequence_wal_recovery_rejects_wrong_names_slots_and_reused_lifetimes() {
                 last: 81,
                 is_called: true,
             },
-            &engine.work,
+            work,
         )
         .unwrap();
         for (identity, name) in [
@@ -36073,7 +36076,7 @@ fn sequence_wal_recovery_rejects_wrong_names_slots_and_reused_lifetimes() {
         ] {
             assert_eq!(
                 apply_wal_op(
-                    &mut engine.storage,
+                    storage,
                     2,
                     WalOp::SequenceAdvance {
                         identity,
@@ -36082,14 +36085,14 @@ fn sequence_wal_recovery_rejects_wrong_names_slots_and_reused_lifetimes() {
                         last: 99,
                         is_called: true,
                     },
-                    &engine.work
+                    work
                 )
                 .unwrap_err()
                 .sqlstate,
                 sqlstate::DATA_EXCEPTION
             );
         }
-        assert_eq!(engine.storage.sequence_value_for(slot, 0), (81, true));
+        assert_eq!(storage.sequence_value_for(slot, 0), (81, true));
     });
 }
 
@@ -56185,22 +56188,24 @@ fn nested_loops_parameterize_plain_column_btree_probes() {
 
     // UPDATE FROM and DELETE USING evaluate their auxiliary source once per
     // target row. That source can probe an index with the target row supplied
-    // through the executor's outer lookup.
-    // PostgreSQL costs that probe against its other joins, which pos3ql's
-    // write join does not, so EXPLAIN refuses the plan.
+    // through the executor's outer lookup, and EXPLAIN shows that plan.
     for explain in [
         "EXPLAIN (COSTS OFF) UPDATE probe_keys p SET label = e.payload FROM indexed_events e
            WHERE p.tenant = 2 AND e.tenant = p.tenant AND e.event_id = p.wanted",
         "EXPLAIN (COSTS OFF) DELETE FROM probe_keys p USING indexed_events e
            WHERE p.tenant = 2 AND e.tenant = p.tenant AND e.event_id = p.wanted",
     ] {
-        let output = run_with(&mut engine, &mut budget, explain);
+        let plan = data_rows(&run_with(&mut engine, &mut budget, explain));
         assert!(
-            String::from_utf8_lossy(&output).contains("joining through an index"),
-            "{}",
-            String::from_utf8_lossy(&output)
+            plan.iter().any(|row| row.contains("Nested Loop"))
+                && plan
+                    .iter()
+                    .any(|row| row
+                        .contains("Index Scan using indexed_events_key on indexed_events e")),
+            "{plan:?}"
         );
     }
+
     assert_eq!(
         data_rows(&run_with(
             &mut engine,
@@ -75336,6 +75341,7 @@ fn checkpoint_does_not_carry_spilled_rows_across_reused_table_slots() {
     assert_eq!(recovered_retired_slot, retired_slot);
     assert!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -75368,6 +75374,7 @@ fn checkpoint_does_not_carry_spilled_rows_across_reused_table_slots() {
     assert_eq!(engine.storage.spill_generation_count(replacement_slot), 0);
     assert!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -75449,6 +75456,7 @@ fn configured_spill_generation_rosters_survive_more_than_eight_cold_deltas() {
     assert_eq!(engine.storage.spill_generation_count(table), 10);
     assert_eq!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -75526,13 +75534,13 @@ fn temporary_rows_spill_locally_without_object_publication() {
         );
         assert!(engine.maybe_checkpoint());
         for _ in 0..128 {
-            if engine.local_cleanup.is_none() {
+            if engine.test_publisher().local_cleanup.is_none() {
                 break;
             }
             assert!(engine.maybe_checkpoint());
         }
         assert!(
-            engine.local_cleanup.is_none(),
+            engine.test_publisher().local_cleanup.is_none(),
             "bounded temporary cleanup completes"
         );
     }
@@ -75548,7 +75556,15 @@ fn temporary_rows_spill_locally_without_object_publication() {
         engine.storage.spill_generation_count(table) > 1,
         "fixture must exercise both the initial local spill and a delta"
     );
-    assert!(engine.temporary_spiller.as_ref().unwrap().block_count() > 0);
+    assert!(
+        engine
+            .test_publisher()
+            .temporary_spiller
+            .as_ref()
+            .unwrap()
+            .block_count()
+            > 0
+    );
     assert_eq!(
         namespace.borrow().object_count(),
         ownership_objects,
@@ -75608,19 +75624,29 @@ fn temporary_rows_spill_locally_without_object_publication() {
         assert!(!String::from_utf8_lossy(&inserted).contains("ERROR"));
         assert!(engine.maybe_checkpoint());
         for _ in 0..128 {
-            if engine.local_cleanup.is_none() {
+            if engine.test_publisher().local_cleanup.is_none() {
                 break;
             }
             assert!(engine.maybe_checkpoint());
         }
         assert!(
-            engine.local_cleanup.is_none(),
+            engine.test_publisher().local_cleanup.is_none(),
             "bounded temporary cleanup completes"
         );
     }
-    let blocks_before_disconnect = engine.temporary_spiller.as_ref().unwrap().block_count();
+    let blocks_before_disconnect = engine
+        .test_publisher()
+        .temporary_spiller
+        .as_ref()
+        .unwrap()
+        .block_count();
     engine.drop_connection(41);
-    let blocks_after_disconnect = engine.temporary_spiller.as_ref().unwrap().block_count();
+    let blocks_after_disconnect = engine
+        .test_publisher()
+        .temporary_spiller
+        .as_ref()
+        .unwrap()
+        .block_count();
     assert!(blocks_after_disconnect > 0);
     assert!(blocks_after_disconnect < blocks_before_disconnect);
     assert_eq!(
@@ -75633,7 +75659,15 @@ fn temporary_rows_spill_locally_without_object_publication() {
         ["720"]
     );
     engine.drop_connection(42);
-    assert_eq!(engine.temporary_spiller.as_ref().unwrap().block_count(), 0);
+    assert_eq!(
+        engine
+            .test_publisher()
+            .temporary_spiller
+            .as_ref()
+            .unwrap()
+            .block_count(),
+        0
+    );
     drop(engine);
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
     std::fs::remove_dir_all(&config.data_dir).unwrap();
@@ -75670,13 +75704,13 @@ fn temporary_rows_spill_with_durable_object_storage_disabled() {
         );
         assert!(engine.maybe_checkpoint());
         for _ in 0..128 {
-            if engine.local_cleanup.is_none() {
+            if engine.test_publisher().local_cleanup.is_none() {
                 break;
             }
             assert!(engine.maybe_checkpoint());
         }
         assert!(
-            engine.local_cleanup.is_none(),
+            engine.test_publisher().local_cleanup.is_none(),
             "bounded temporary cleanup completes"
         );
     }
@@ -75710,12 +75744,12 @@ fn temporary_rows_spill_with_durable_object_storage_disabled() {
     assert!(error_sqlstates(&changed).is_empty());
     assert!(engine.maybe_checkpoint());
     for _ in 0..128 {
-        if engine.local_cleanup.is_none() {
+        if engine.test_publisher().local_cleanup.is_none() {
             break;
         }
         assert!(engine.maybe_checkpoint());
     }
-    assert!(engine.local_cleanup.is_none());
+    assert!(engine.test_publisher().local_cleanup.is_none());
     assert_eq!(engine.storage.lsn(), 0);
     assert_eq!(
         data_rows(&run_as(
@@ -75729,7 +75763,15 @@ fn temporary_rows_spill_with_durable_object_storage_disabled() {
         ["changed", "0", "719"]
     );
     engine.drop_connection(51);
-    assert_eq!(engine.temporary_spiller.as_ref().unwrap().block_count(), 0);
+    assert_eq!(
+        engine
+            .test_publisher()
+            .temporary_spiller
+            .as_ref()
+            .unwrap()
+            .block_count(),
+        0
+    );
     drop(engine);
     std::fs::remove_dir_all(&config.data_dir).unwrap();
 }
@@ -83245,13 +83287,15 @@ fn retained_sst_durable_reader_survives_retirement_and_releases_garbage() {
     assert_eq!(seen, [1, 2]);
     cursor.reset();
     assert!(
-        engine.checkpoint_work_pending(),
+        engine.test_maintenance().checkpoint_work_pending(),
         "reader release schedules reclamation without another write"
     );
-    let checkpointer = engine.ckpt.as_mut().unwrap();
-    checkpointer.disable_async_block_reads();
+    let mut checkpointer_publisher = engine.test_publisher();
+    let checkpointer = checkpointer_publisher.ckpt.as_mut().unwrap();
+    checkpointer.block_reads().disable_async_block_reads();
     checkpointer.finish_maintenance(&engine.storage).unwrap();
-    checkpointer.enable_async_block_reads();
+    checkpointer.block_reads().enable_async_block_reads();
+    drop(checkpointer_publisher);
     assert!(
         namespace.borrow().object_bytes(&key).is_none(),
         "released roots are reclaimed"
@@ -83411,6 +83455,7 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
 
     // Complete the reader-triggered pass first. The backup still owns the files.
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -83418,6 +83463,7 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
         .unwrap();
     assert!(
         !engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -83427,12 +83473,20 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
     assert!(namespace.borrow().object_bytes(&old_batch).is_some());
     let live_batch = batch_key("commit-head");
     assert_ne!(live_batch, old_batch);
-    assert!(engine.delete_backup("reader-ownership").unwrap());
-    let checkpointer = engine.ckpt.as_ref().unwrap();
+    assert!(
+        engine
+            .test_maintenance()
+            .delete_backup("reader-ownership")
+            .unwrap()
+    );
+    let checkpointer_publisher = engine.test_publisher();
+    let checkpointer = checkpointer_publisher.ckpt.as_ref().unwrap();
     assert!(checkpointer.published_maintenance_pending());
     assert!(checkpointer.commit_cleanup_pending());
+    drop(checkpointer_publisher);
     for _ in 0..256 {
         if !engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -83444,6 +83498,7 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
     }
     assert!(
         !engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -83478,15 +83533,20 @@ fn retained_sst_temporary_reader_survives_retirement_and_releases_blocks() {
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     assert!(!message_types(&run_as(&mut engine, &mut budget, 51,
         "CREATE TEMP TABLE retained_temp_sst(id integer PRIMARY KEY); INSERT INTO retained_temp_sst VALUES (1), (2)")).contains(&b'E'));
-    assert!(
-        engine
-            .temporary_spiller
+    assert!({
+        let mut publisher = engine.test_publisher();
+        let Publisher {
+            temporary_spiller,
+            scratch,
+            ..
+        } = &mut *publisher;
+        temporary_spiller
             .as_mut()
             .unwrap()
-            .spill_step(&engine.storage, &mut engine.scratch)
+            .spill_step(&engine.storage, scratch)
             .unwrap()
             .is_some()
-    );
+    });
     let crate::storage::ResolvedRelation::Table(slot) = engine
         .storage
         .resolve_relation(None, "retained_temp_sst", 0)
@@ -83520,25 +83580,44 @@ fn retained_sst_temporary_reader_survives_retirement_and_releases_blocks() {
     assert!(!retained_sst_next(&mut cursor, &mut arena, &mut seen));
     assert!(!message_types(&run_as(&mut engine, &mut budget, 51,
         "DROP TABLE retained_temp_sst; CREATE TEMP TABLE retained_temp_sst(id text PRIMARY KEY); INSERT INTO retained_temp_sst VALUES ('new')")).contains(&b'E'));
-    assert!(
-        engine
-            .temporary_spiller
+    assert!({
+        let mut publisher = engine.test_publisher();
+        let Publisher {
+            temporary_spiller,
+            scratch,
+            ..
+        } = &mut *publisher;
+        temporary_spiller
             .as_mut()
             .unwrap()
-            .spill_step(&engine.storage, &mut engine.scratch)
+            .spill_step(&engine.storage, scratch)
             .unwrap()
             .is_some()
-    );
-    let before = engine.temporary_spiller.as_ref().unwrap().block_count();
+    });
+    let before = engine
+        .test_publisher()
+        .temporary_spiller
+        .as_ref()
+        .unwrap()
+        .block_count();
     while !retained_sst_next(&mut cursor, &mut arena, &mut seen) {}
     assert_eq!(seen, [1, 2]);
     cursor.reset();
     engine
+        .test_publisher()
         .temporary_spiller
         .as_mut()
         .unwrap()
         .cleanup(&engine.storage);
-    assert!(engine.temporary_spiller.as_ref().unwrap().block_count() < before);
+    assert!(
+        engine
+            .test_publisher()
+            .temporary_spiller
+            .as_ref()
+            .unwrap()
+            .block_count()
+            < before
+    );
     assert_eq!(
         data_rows(&run_as(
             &mut engine,
@@ -83550,11 +83629,20 @@ fn retained_sst_temporary_reader_survives_retirement_and_releases_blocks() {
     );
     run_as(&mut engine, &mut budget, 51, "DROP TABLE retained_temp_sst");
     engine
+        .test_publisher()
         .temporary_spiller
         .as_mut()
         .unwrap()
         .cleanup(&engine.storage);
-    assert_eq!(engine.temporary_spiller.as_ref().unwrap().block_count(), 0);
+    assert_eq!(
+        engine
+            .test_publisher()
+            .temporary_spiller
+            .as_ref()
+            .unwrap()
+            .block_count(),
+        0
+    );
     drop(engine);
     std::fs::remove_dir_all(&config.data_dir).unwrap();
 }
@@ -83650,9 +83738,15 @@ fn checkpoint_value_source_resumes_inside_a_spilled_pax_block() {
     );
     let mut value_beats = 0usize;
     let published_lsn = loop {
-        let value_beat = engine.ckpt.as_ref().unwrap().value_index_job_active();
+        let value_beat = engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .value_index_job_active();
         let before = engine.storage.block_io_stats();
         let step = engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -83678,9 +83772,12 @@ fn checkpoint_value_source_resumes_inside_a_spilled_pax_block() {
         }
     };
     assert!(value_beats > 1, "the PAX source walk must span beats");
-    engine.begin_checkpoint_cleanup(published_lsn);
-    engine.finish_local_cleanup().unwrap();
     engine
+        .test_maintenance()
+        .begin_checkpoint_cleanup(published_lsn);
+    engine.test_maintenance().finish_local_cleanup().unwrap();
+    engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -83776,6 +83873,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
     }
     assert!(matches!(
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -83786,10 +83884,18 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
             .unwrap(),
         crate::checkpoint::CheckpointStep::Working
     ));
-    assert!(engine.ckpt.as_ref().unwrap().value_index_job_active());
+    assert!(
+        engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .value_index_job_active()
+    );
 
     let mut preparation_beats = 0usize;
     while !engine
+        .test_publisher()
         .ckpt
         .as_ref()
         .unwrap()
@@ -83803,6 +83909,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
         let before = engine.storage.block_io_stats();
         assert!(matches!(
             engine
+                .test_publisher()
                 .ckpt
                 .as_mut()
                 .unwrap()
@@ -83823,6 +83930,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
     let before = engine.storage.block_io_stats();
     assert!(matches!(
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -83839,7 +83947,12 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
         "one value-index writer beat exceeded its object-I/O bound: {first_write:?}"
     );
     assert!(
-        engine.ckpt.as_ref().unwrap().value_index_job_active(),
+        engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .value_index_job_active(),
         "the fixture must require more than one writer beat"
     );
 
@@ -83853,6 +83966,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
     assert!(!message_types(&interleaved).contains(&b'E'));
     assert!(matches!(
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -83864,11 +83978,17 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
         crate::checkpoint::CheckpointStep::Working
     ));
     assert!(
-        !engine.ckpt.as_ref().unwrap().value_index_job_active(),
+        !engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .value_index_job_active(),
         "an indexed commit must invalidate the older retained source"
     );
     assert!(matches!(
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -83879,7 +83999,14 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
             .unwrap(),
         crate::checkpoint::CheckpointStep::Working
     ));
-    assert!(engine.ckpt.as_ref().unwrap().value_index_job_active());
+    assert!(
+        engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .value_index_job_active()
+    );
 
     let slot = engine
         .storage
@@ -83895,6 +84022,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
     assert_eq!(engine.storage.value_binding_dirty_lsn(slot, 0), dirty_lsn);
     assert!(matches!(
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -83906,11 +84034,17 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
         crate::checkpoint::CheckpointStep::Working
     ));
     assert!(
-        !engine.ckpt.as_ref().unwrap().value_index_job_active(),
+        !engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .value_index_job_active(),
         "a table change must restart a partially walked physical source"
     );
     assert!(matches!(
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -83921,9 +84055,17 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
             .unwrap(),
         crate::checkpoint::CheckpointStep::Working
     ));
-    assert!(engine.ckpt.as_ref().unwrap().value_index_job_active());
+    assert!(
+        engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .value_index_job_active()
+    );
 
     while !engine
+        .test_publisher()
         .ckpt
         .as_ref()
         .unwrap()
@@ -83931,6 +84073,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
     {
         assert!(matches!(
             engine
+                .test_publisher()
                 .ckpt
                 .as_mut()
                 .unwrap()
@@ -83948,6 +84091,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
     let before_failure = engine.storage.block_io_stats();
     assert!(
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -83966,7 +84110,14 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
         failed_write.object_puts <= 4 && failed_write.object_gets <= 8,
         "a failed writer beat exceeded its object-I/O bound: {failed_write:?}"
     );
-    assert!(engine.ckpt.as_ref().unwrap().value_index_job_active());
+    assert!(
+        engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .value_index_job_active()
+    );
     namespace.borrow_mut().faults.transient_per_mille = 0;
 
     let mut writer_beats = 2usize;
@@ -83974,9 +84125,15 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
     let published_lsn = loop {
         dispatch_beats += 1;
         assert!(dispatch_beats < 256, "paced checkpoint did not converge");
-        let writer_beat = engine.ckpt.as_ref().unwrap().value_index_job_active();
+        let writer_beat = engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .value_index_job_active();
         let before = engine.storage.block_io_stats();
         let step = engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -84005,9 +84162,12 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
         writer_beats > 3,
         "value-index output was not split across beats"
     );
-    engine.begin_checkpoint_cleanup(published_lsn);
-    engine.finish_local_cleanup().unwrap();
     engine
+        .test_maintenance()
+        .begin_checkpoint_cleanup(published_lsn);
+    engine.test_maintenance().finish_local_cleanup().unwrap();
+    engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -84031,6 +84191,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
     assert!(!message_types(&changed).contains(&b'E'));
     let mut preparation_beats = 0usize;
     while !engine
+        .test_publisher()
         .ckpt
         .as_ref()
         .unwrap()
@@ -84043,6 +84204,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
         );
         assert!(matches!(
             engine
+                .test_publisher()
                 .ckpt
                 .as_mut()
                 .unwrap()
@@ -84062,6 +84224,7 @@ fn checkpoint_value_index_writes_are_bounded_restartable_and_recoverable() {
     assert!(!message_types(&unrelated).contains(&b'E'));
     assert!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -84207,9 +84370,15 @@ fn checkpoint_value_index_merges_changed_rows_with_cold_navigation_base() {
     let mut value_gets = 0u64;
     let mut value_puts = 0u64;
     let published_lsn = loop {
-        let active_before = engine.ckpt.as_ref().unwrap().value_index_job_active();
+        let active_before = engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .value_index_job_active();
         let before = engine.storage.block_io_stats();
         let step = engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -84218,7 +84387,12 @@ fn checkpoint_value_index_merges_changed_rows_with_cold_navigation_base() {
                 crate::checkpoint::CapturePriority::Ordinary,
             )
             .unwrap();
-        let active_after = engine.ckpt.as_ref().unwrap().value_index_job_active();
+        let active_after = engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .value_index_job_active();
         let beat = engine.storage.block_io_stats().saturating_sub(before);
         if active_before || active_after {
             value_gets += beat.object_gets;
@@ -84244,9 +84418,12 @@ fn checkpoint_value_index_merges_changed_rows_with_cold_navigation_base() {
         value_puts <= 12,
         "incremental navigation rewrote the complete generation: {value_puts} PUTs"
     );
-    engine.begin_checkpoint_cleanup(published_lsn);
-    engine.finish_local_cleanup().unwrap();
     engine
+        .test_maintenance()
+        .begin_checkpoint_cleanup(published_lsn);
+    engine.test_maintenance().finish_local_cleanup().unwrap();
+    engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -84703,6 +84880,7 @@ fn checkpoint_reslice_reuses_unchanged_staged_value_indexes() {
     assert!(!message_types(&reslice).contains(&b'E'));
     assert!(matches!(
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -84727,6 +84905,7 @@ fn checkpoint_reslice_reuses_unchanged_staged_value_indexes() {
     let staged = (0..16)
         .find_map(|_| {
             let step = engine
+                .test_publisher()
                 .ckpt
                 .as_mut()
                 .unwrap()
@@ -84737,6 +84916,7 @@ fn checkpoint_reslice_reuses_unchanged_staged_value_indexes() {
                 .unwrap();
             assert!(matches!(step, crate::checkpoint::CheckpointStep::Working));
             engine
+                .test_publisher()
                 .ckpt
                 .as_ref()
                 .unwrap()
@@ -84753,6 +84933,7 @@ fn checkpoint_reslice_reuses_unchanged_staged_value_indexes() {
     assert!(!message_types(&changed_again).contains(&b'E'));
     assert!(matches!(
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -84765,6 +84946,7 @@ fn checkpoint_reslice_reuses_unchanged_staged_value_indexes() {
     ));
     assert_eq!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -84846,8 +85028,8 @@ fn local_journal_commits_leave_no_publication_deadline_for_an_idle_reactor() {
             .unwrap()
     );
     assert_eq!(engine.wal.pending_batch_bytes(), 0);
-    assert_eq!(engine.next_publication_deadline(), None);
-    assert!(!engine.durable_retry_pending());
+    assert_eq!(engine.test_maintenance().next_publication_deadline(), None);
+    assert!(!engine.test_maintenance().durable_retry_pending());
     assert_eq!(engine.durable_lsn(), engine.journal_lsn());
     drop(engine);
     let _ = std::fs::remove_dir_all(&config.data_dir);
@@ -84889,6 +85071,7 @@ fn one_protocol_flush_publishes_many_commits_as_one_immutable_batch() {
 
     let mut count = 0;
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -84904,6 +85087,7 @@ fn one_protocol_flush_publishes_many_commits_as_one_immutable_batch() {
 
     let mut first_lsn = None;
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -84927,6 +85111,7 @@ fn one_protocol_flush_publishes_many_commits_as_one_immutable_batch() {
     let mut replayed = Vec::new();
     let mut transactions = 0;
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -84957,6 +85142,7 @@ fn one_protocol_flush_publishes_many_commits_as_one_immutable_batch() {
     let mut batches = 0;
     let mut descriptors = 0;
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -85050,6 +85236,7 @@ fn configured_commit_chain_capacity_controls_object_cold_recovery() {
     assert!(recovered.checkpoint().unwrap());
     let mut retained_batches = 0;
     recovered
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -85090,6 +85277,7 @@ fn checkpoint_garbage_is_drained_in_configured_batches_before_success() {
     assert!(!message_types(&created).contains(&b'E'));
     for index in 0..5 {
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -85101,6 +85289,7 @@ fn checkpoint_garbage_is_drained_in_configured_batches_before_success() {
             )
             .unwrap();
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -85116,6 +85305,7 @@ fn checkpoint_garbage_is_drained_in_configured_batches_before_success() {
 
     let mut obsolete = 0;
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -85123,6 +85313,7 @@ fn checkpoint_garbage_is_drained_in_configured_batches_before_success() {
         .list("sst/", |_| obsolete += 1)
         .unwrap();
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -85181,6 +85372,7 @@ fn automatic_checkpoint_deletes_at_most_one_configured_object_per_beat() {
     drop(session);
     for index in 0..3 {
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -85192,6 +85384,7 @@ fn automatic_checkpoint_deletes_at_most_one_configured_object_per_beat() {
             )
             .unwrap();
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -85206,6 +85399,7 @@ fn automatic_checkpoint_deletes_at_most_one_configured_object_per_beat() {
 
     let published_lsn = loop {
         match engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -85222,12 +85416,15 @@ fn automatic_checkpoint_deletes_at_most_one_configured_object_per_beat() {
             }
         }
     };
-    engine.begin_checkpoint_cleanup(published_lsn);
-    engine.finish_local_cleanup().unwrap();
+    engine
+        .test_maintenance()
+        .begin_checkpoint_cleanup(published_lsn);
+    engine.test_maintenance().finish_local_cleanup().unwrap();
     let namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 0);
 
     fn obsolete_objects(engine: &mut Engine) -> usize {
-        let ckpt = engine.ckpt.as_mut().unwrap();
+        let mut ckpt_publisher = engine.test_publisher();
+        let ckpt = ckpt_publisher.ckpt.as_mut().unwrap();
         let mut commit_objects = 0usize;
         let mut legacy_objects = 0usize;
         let mut block_objects = 0usize;
@@ -85250,6 +85447,7 @@ fn automatic_checkpoint_deletes_at_most_one_configured_object_per_beat() {
 
     let mut block_count = 0usize;
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -85269,6 +85467,7 @@ fn automatic_checkpoint_deletes_at_most_one_configured_object_per_beat() {
     let mut beats = 0usize;
     let mut maintenance_lists = 0u64;
     while engine
+        .test_publisher()
         .ckpt
         .as_ref()
         .unwrap()
@@ -85409,6 +85608,7 @@ fn checkpoint_reports_publication_before_paced_maintenance() {
 
     let published_lsn = loop {
         let step = engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -85421,6 +85621,7 @@ fn checkpoint_reports_publication_before_paced_maintenance() {
             crate::checkpoint::CheckpointStep::Published { lsn } => break lsn,
             crate::checkpoint::CheckpointStep::Working => assert!(
                 !engine
+                    .test_publisher()
                     .ckpt
                     .as_ref()
                     .unwrap()
@@ -85432,8 +85633,10 @@ fn checkpoint_reports_publication_before_paced_maintenance() {
             }
         }
     };
-    engine.begin_checkpoint_cleanup(published_lsn);
-    engine.finish_local_cleanup().unwrap();
+    engine
+        .test_maintenance()
+        .begin_checkpoint_cleanup(published_lsn);
+    engine.test_maintenance().finish_local_cleanup().unwrap();
 
     let second = run_with(
         &mut engine,
@@ -85496,6 +85699,7 @@ fn checkpoint_publishes_final_slices_after_upload_completion() {
     let mut beats = 0usize;
     loop {
         let step = engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -85505,10 +85709,24 @@ fn checkpoint_publishes_final_slices_after_upload_completion() {
             )
             .unwrap();
         beats += 1;
-        if engine.ckpt.as_ref().unwrap().sliced_generation(first) == first_generation {
+        if engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .sliced_generation(first)
+            == first_generation
+        {
             first_sliced = true;
         }
-        if engine.ckpt.as_ref().unwrap().sliced_generation(final_slot) == final_generation {
+        if engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .sliced_generation(final_slot)
+            == final_generation
+        {
             assert!(matches!(step, crate::checkpoint::CheckpointStep::Working));
             break;
         }
@@ -85607,6 +85825,7 @@ fn checkpoint_reslice_appends_only_commits_after_the_prior_slice() {
         first_beats += 1;
         assert!(first_beats < 16, "initial paced slice did not converge");
         let step = engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -85616,7 +85835,14 @@ fn checkpoint_reslice_appends_only_commits_after_the_prior_slice() {
             )
             .unwrap();
         assert!(matches!(step, crate::checkpoint::CheckpointStep::Working));
-        if engine.ckpt.as_ref().unwrap().sliced_generation(table) == first_generation {
+        if engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .sliced_generation(table)
+            == first_generation
+        {
             break engine
                 .storage
                 .block_io_stats()
@@ -85637,6 +85863,7 @@ fn checkpoint_reslice_appends_only_commits_after_the_prior_slice() {
         reslice_beats += 1;
         assert!(reslice_beats < 16, "incremental reslice did not converge");
         let step = engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -85646,7 +85873,14 @@ fn checkpoint_reslice_appends_only_commits_after_the_prior_slice() {
             )
             .unwrap();
         assert!(matches!(step, crate::checkpoint::CheckpointStep::Working));
-        if engine.ckpt.as_ref().unwrap().sliced_generation(table) == reslice_generation {
+        if engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .sliced_generation(table)
+            == reslice_generation
+        {
             break engine
                 .storage
                 .block_io_stats()
@@ -85673,6 +85907,7 @@ fn checkpoint_reslice_appends_only_commits_after_the_prior_slice() {
     assert!(engine.checkpoint().unwrap());
     assert_eq!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -85763,6 +85998,7 @@ fn failed_full_roster_merge_keeps_the_prior_slice_for_retry() {
     for _ in 0..16 {
         assert!(matches!(
             engine
+                .test_publisher()
                 .ckpt
                 .as_mut()
                 .unwrap()
@@ -85773,7 +86009,14 @@ fn failed_full_roster_merge_keeps_the_prior_slice_for_retry() {
                 .unwrap(),
             crate::checkpoint::CheckpointStep::Working
         ));
-        if engine.ckpt.as_ref().unwrap().sliced_generation(table) == generation {
+        if engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .sliced_generation(table)
+            == generation
+        {
             sliced = true;
             break;
         }
@@ -85791,6 +86034,7 @@ fn failed_full_roster_merge_keeps_the_prior_slice_for_retry() {
     assert!(!message_types(&changed_again).contains(&b'E'));
     namespace.borrow_mut().faults.transient_per_mille = 1000;
     let error = engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -85953,6 +86197,7 @@ fn dirty_full_roster_merges_across_bounded_checkpoint_beats() {
     assert!(engine.checkpoint().unwrap());
     assert_eq!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -85961,6 +86206,7 @@ fn dirty_full_roster_merges_across_bounded_checkpoint_beats() {
     );
     assert_eq!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -85979,6 +86225,7 @@ fn dirty_full_roster_merges_across_bounded_checkpoint_beats() {
     let published_lsn = loop {
         let before = engine.storage.block_io_stats();
         let step = engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -86018,9 +86265,12 @@ fn dirty_full_roster_merges_across_bounded_checkpoint_beats() {
         beats > 3,
         "full roster was not paced across checkpoint beats"
     );
-    engine.begin_checkpoint_cleanup(published_lsn);
-    engine.finish_local_cleanup().unwrap();
     engine
+        .test_maintenance()
+        .begin_checkpoint_cleanup(published_lsn);
+    engine.test_maintenance().finish_local_cleanup().unwrap();
+    engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -86028,6 +86278,7 @@ fn dirty_full_roster_merges_across_bounded_checkpoint_beats() {
         .unwrap();
     assert_eq!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -86037,6 +86288,7 @@ fn dirty_full_roster_merges_across_bounded_checkpoint_beats() {
     );
     assert_eq!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -86134,6 +86386,7 @@ fn row_merge_reuses_unchanged_wide_pax_groups_across_beats() {
     let published_lsn = loop {
         let before_beat = engine.storage.block_io_stats();
         let step = engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -86172,9 +86425,12 @@ fn row_merge_reuses_unchanged_wide_pax_groups_across_beats() {
         "one merge beat read too much: {max_beat_gets}"
     );
     assert!(beats > 2, "the wide merge must cross dispatch beats");
-    engine.begin_checkpoint_cleanup(published_lsn);
-    engine.finish_local_cleanup().unwrap();
     engine
+        .test_maintenance()
+        .begin_checkpoint_cleanup(published_lsn);
+    engine.test_maintenance().finish_local_cleanup().unwrap();
+    engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -86629,6 +86885,7 @@ fn historical_sst_reads_survive_paced_roster_replacement_and_cold_recovery() {
         .unwrap();
     assert_eq!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -86872,6 +87129,7 @@ fn published_checkpoint_maintenance_retries_without_fencing_reads() {
     drop(session);
     let published_lsn = loop {
         match engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -86888,13 +87146,15 @@ fn published_checkpoint_maintenance_retries_without_fencing_reads() {
             }
         }
     };
-    engine.begin_checkpoint_cleanup(published_lsn);
-    engine.finish_local_cleanup().unwrap();
-    assert!(engine.checkpoint_work_pending());
+    engine
+        .test_maintenance()
+        .begin_checkpoint_cleanup(published_lsn);
+    engine.test_maintenance().finish_local_cleanup().unwrap();
+    assert!(engine.test_maintenance().checkpoint_work_pending());
 
     namespace.borrow_mut().faults.transient_per_mille = 1000;
     assert!(!engine.maybe_checkpoint());
-    assert!(engine.checkpoint_work_pending());
+    assert!(engine.test_maintenance().checkpoint_work_pending());
     // The saved row is read from the object store once it answers again,
     // while the failed maintenance is still pending.
     namespace.borrow_mut().faults.transient_per_mille = 0;
@@ -86905,18 +87165,18 @@ fn published_checkpoint_maintenance_retries_without_fencing_reads() {
         String::from_utf8_lossy(&read)
     );
     assert_eq!(data_rows(&read), ["1"]);
-    assert!(engine.checkpoint_work_pending());
+    assert!(engine.test_maintenance().checkpoint_work_pending());
 
     // Resumption now separates inventory reads, listing and deletion. Bound
     // turns by fixture size while retaining the original network deadlines.
     let max_turns = 2 * namespace.borrow().object_count() + 16;
     for _ in 0..max_turns {
-        if !engine.checkpoint_work_pending() {
+        if !engine.test_maintenance().checkpoint_work_pending() {
             break;
         }
         assert!(engine.maybe_checkpoint());
     }
-    assert!(!engine.checkpoint_work_pending());
+    assert!(!engine.test_maintenance().checkpoint_work_pending());
     let writable = run_with(
         &mut engine,
         &mut budget,
@@ -88241,7 +88501,7 @@ fn current_manifest_cold_recovery_rejects_invalid_roots_without_publication_body
                 crate::object_store::Precondition::IfMatch(&changed),
             )
             .unwrap();
-        engine.verify_writer_ownership().unwrap();
+        engine.test_maintenance().verify_writer_ownership().unwrap();
     }
     drop(client);
     drop(engine);
@@ -88336,17 +88596,22 @@ fn writer_promotion_fences_old_and_delayed_publications_body() {
     );
     assert!(!message_types(&setup).contains(&b'E'));
     assert!(first.checkpoint().unwrap());
-    let (stale_manifest, stale_head) = first.ckpt.as_ref().unwrap().root_etags_for_test();
+    let (stale_manifest, stale_head) = first
+        .test_publisher()
+        .ckpt
+        .as_ref()
+        .unwrap()
+        .root_etags_for_test();
 
     let namespace = crate::object_store::sim::open_namespace(&first_config.object_store_bucket, 17);
     namespace.borrow_mut().faults.fail_from_op = Some(0);
-    assert!(first.verify_writer_ownership().is_err());
+    assert!(first.test_maintenance().verify_writer_ownership().is_err());
     assert_eq!(
         data_rows(&run_with(&mut first, &mut first_budget, "SELECT 1")),
         ["1"]
     );
     namespace.borrow_mut().faults.fail_from_op = None;
-    first.verify_writer_ownership().unwrap();
+    first.test_maintenance().verify_writer_ownership().unwrap();
 
     let mut pending =
         ConfiguredTransactionSession::new(&first_config, &mut first_budget).with_connection_id(2);
@@ -88359,12 +88624,13 @@ fn writer_promotion_fences_old_and_delayed_publications_body() {
     second_config.data_dir = format!("{}-successor", first_config.data_dir);
     let mut second_budget = test_engine_budget(&second_config, test_engine_budget_bytes(1 << 28));
     let mut second = Engine::new(&second_config, &mut second_budget).unwrap();
-    assert!(first.verify_writer_ownership().is_err());
-    assert!(second.verify_writer_ownership().is_ok());
+    assert!(first.test_maintenance().verify_writer_ownership().is_err());
+    assert!(second.test_maintenance().verify_writer_ownership().is_ok());
     pending.success(&mut first, "ROLLBACK", false);
     assert!(!pending.transaction.is_active());
 
-    let old_client = &mut first.ckpt.as_mut().unwrap().client;
+    let mut first_publisher = first.test_publisher();
+    let old_client = &mut first_publisher.ckpt.as_mut().unwrap().client;
     assert!(
         old_client
             .put(
@@ -88385,6 +88651,7 @@ fn writer_promotion_fences_old_and_delayed_publications_body() {
             .unwrap_err()
             .is_precondition_failed()
     );
+    drop(first_publisher);
     let fenced_lsn = first.journal_lsn();
     let displaced = run_with(
         &mut first,
@@ -88411,8 +88678,8 @@ fn writer_promotion_fences_old_and_delayed_publications_body() {
     third_config.data_dir = format!("{}-restart", first_config.data_dir);
     let mut third_budget = test_engine_budget(&third_config, test_engine_budget_bytes(1 << 28));
     let mut third = Engine::new(&third_config, &mut third_budget).unwrap();
-    assert!(second.verify_writer_ownership().is_err());
-    assert!(third.verify_writer_ownership().is_ok());
+    assert!(second.test_maintenance().verify_writer_ownership().is_err());
+    assert!(third.test_maintenance().verify_writer_ownership().is_ok());
     let restart_loser = run_with(
         &mut second,
         &mut second_budget,
@@ -88494,6 +88761,7 @@ fn named_backup_restores_an_older_point_through_empty_local_caches_body() {
     assert_eq!(full.sqlstate.as_str(), "54000");
     let mut second_objects = 0;
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -88561,8 +88829,18 @@ fn named_backup_restores_an_older_point_through_empty_local_caches_body() {
     );
     assert!(!message_types(&branched).contains(&b'E'));
     assert!(restored.checkpoint().unwrap());
-    assert!(restored.delete_backup("before-change").unwrap());
-    assert!(!restored.delete_backup("before-change").unwrap());
+    assert!(
+        restored
+            .test_maintenance()
+            .delete_backup("before-change")
+            .unwrap()
+    );
+    assert!(
+        !restored
+            .test_maintenance()
+            .delete_backup("before-change")
+            .unwrap()
+    );
     drop(restored);
 
     std::fs::remove_file(&extension_file).unwrap();
@@ -88737,7 +89015,7 @@ fn named_backup_recovers_to_retained_lsn_and_timestamp_boundaries_body() {
     );
     assert!(!message_types(&branch_write).contains(&b'E'));
     assert!(branch.checkpoint().unwrap());
-    assert!(branch.delete_backup("timeline").unwrap());
+    assert!(branch.test_maintenance().delete_backup("timeline").unwrap());
     drop(branch);
 
     std::fs::remove_dir_all(&config.data_dir).unwrap();
@@ -88827,6 +89105,7 @@ fn named_backup_exports_to_an_independent_prefix_and_resumes_after_outage_body()
     assert!(source_engine.checkpoint().unwrap());
     let large_export_object = vec![0x5a; 512 << 10];
     source_engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -88965,7 +89244,12 @@ fn named_backup_exports_to_an_independent_prefix_and_resumes_after_outage_body()
     );
     assert!(!message_types(&branch).contains(&b'E'));
     assert!(exported.checkpoint().unwrap());
-    assert!(exported.delete_backup("independent").unwrap());
+    assert!(
+        exported
+            .test_maintenance()
+            .delete_backup("independent")
+            .unwrap()
+    );
     drop(exported);
 
     std::fs::remove_dir_all(&destination.data_dir).unwrap();
@@ -92898,8 +93182,8 @@ fn listen_notify_engine_semantics() {
     // it, stamped with connection 2's PID. A channel nobody listens on still
     // enqueues (delivery filters by listener, not the raise).
     run_as(&mut engine, &mut budget, 2, "NOTIFY a, 'hi'");
-    assert_eq!(engine.notifications().len(), 1);
-    let n = &engine.notifications()[0];
+    assert_eq!(engine.notification_count(), 1);
+    let n = &engine.notification(0);
     assert_eq!(n.pid, 2);
     assert_eq!(n.channel.as_str(), "a");
     assert_eq!(n.payload.as_str(), "hi");
@@ -92913,14 +93197,14 @@ fn listen_notify_engine_semantics() {
         2,
         "BEGIN; NOTIFY b, 'x'; ROLLBACK",
     );
-    assert_eq!(engine.notifications().len(), 0);
+    assert_eq!(engine.notification_count(), 0);
     run_as(
         &mut engine,
         &mut budget,
         2,
         "BEGIN; NOTIFY b, 'y'; NOTIFY b, 'y'; NOTIFY b, 'z'; COMMIT",
     );
-    assert_eq!(engine.notifications().len(), 2);
+    assert_eq!(engine.notification_count(), 2);
     engine.clear_notifications();
 
     // UNLISTEN drops one channel; UNLISTEN * drops the rest.
@@ -97098,8 +97382,9 @@ fn assert_owned_rewrite_inputs_released(engine: &mut Engine) {
         for _ in 0..2 {
             let probe = engine.storage.heap.append_image(b"release probe").unwrap();
             engine
+                .test_publisher()
                 .compact_scratch
-                .compact_exclusive(&mut engine.storage)
+                .compact_exclusive(&engine.storage)
                 .unwrap();
             drop(probe);
         }
@@ -97141,7 +97426,7 @@ fn sliced_cleanup_fixture_with_wal(
 fn prepare_sliced_cleanup(engine: &mut Engine) {
     for _ in 0..64 {
         if matches!(
-            engine.local_cleanup.unwrap().phase,
+            engine.test_publisher().local_cleanup.unwrap().phase,
             LocalCleanupPhase::Compact
         ) {
             return;
@@ -97153,22 +97438,22 @@ fn prepare_sliced_cleanup(engine: &mut Engine) {
 
 fn start_sliced_cleanup(engine: &mut Engine, lsn: u64) {
     crate::mem::guard::forbid_alloc(|| {
-        engine.begin_checkpoint_cleanup(lsn);
+        engine.test_maintenance().begin_checkpoint_cleanup(lsn);
         prepare_sliced_cleanup(engine);
         assert!(engine.maybe_checkpoint());
-        assert!(engine.compact_scratch.active());
+        assert!(engine.test_publisher().compact_scratch.active());
     });
 }
 
 fn finish_sliced_cleanup(engine: &mut Engine) -> usize {
     let mut turns = 0;
     crate::mem::guard::forbid_alloc(|| {
-        while engine.local_cleanup.is_some() {
+        while engine.test_publisher().local_cleanup.is_some() {
             assert!(turns < 64, "bounded fixture cleanup did not finish");
             assert!(engine.maybe_checkpoint());
             turns += 1;
         }
-        assert!(!engine.compact_scratch.active());
+        assert!(!engine.test_publisher().compact_scratch.active());
     });
     turns
 }
@@ -97201,7 +97486,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_log_deletion() {
     let mut io_budget = Budget::new(crate::checkpoint::Checkpointer::budget_bytes(&config));
     let mut checkpointer = crate::checkpoint::Checkpointer::new(&config, &mut io_budget).unwrap();
     checkpointer.schedule_commit_prune(0);
-    engine.ckpt = Some(checkpointer);
+    engine.test_install_checkpointer(Some(checkpointer));
     let empty = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
     let orphan = format!(
         "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>{}commits/00000000000000000000-00000000.batch</Key></Contents></ListBucketResult>",
@@ -97216,7 +97501,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_log_deletion() {
                 "cleanup did not start its request"
             );
             assert!(!crate::mem::guard::forbid_alloc(|| engine.checkpoint_beat()).failed());
-            if !engine.checkpoint_can_progress() {
+            if !engine.test_maintenance().checkpoint_can_progress() {
                 break;
             }
         }
@@ -97264,7 +97549,14 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_log_deletion() {
             // Releasing a statement reader may queue CPU-only history cleanup.
             // It must finish in bounded turns without polling the held socket.
             for _ in 0..64 {
-                assert!(!engine.ckpt.as_ref().unwrap().metadata_io_ready());
+                assert!(
+                    !engine
+                        .test_publisher()
+                        .ckpt
+                        .as_ref()
+                        .unwrap()
+                        .metadata_io_ready()
+                );
                 let history = engine.storage.history_cleanup_pending();
                 let beat = crate::mem::guard::forbid_alloc(|| engine.checkpoint_beat());
                 if beat == CheckpointBeat::WaitingForReads {
@@ -97273,7 +97565,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_log_deletion() {
                 assert_eq!(beat, CheckpointBeat::Advanced);
                 assert!(history, "only local reader-history work may advance here");
             }
-            assert!(!engine.checkpoint_can_progress());
+            assert!(!engine.test_maintenance().checkpoint_can_progress());
         }
         write!(
             stream,
@@ -97281,7 +97573,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_log_deletion() {
             response.len()
         )
         .unwrap();
-        while !engine.checkpoint_can_progress() {
+        while !engine.test_maintenance().checkpoint_can_progress() {
             assert!(
                 Instant::now() < deadline,
                 "cleanup did not wake after its response"
@@ -97294,7 +97586,14 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_log_deletion() {
         }
     }
     assert!(!crate::mem::guard::forbid_alloc(|| engine.checkpoint_beat()).failed());
-    assert!(!engine.ckpt.as_ref().unwrap().commit_cleanup_pending());
+    assert!(
+        !engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .commit_cleanup_pending()
+    );
 }
 
 #[test]
@@ -97325,7 +97624,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_file_deletion() 
     let mut io_budget = Budget::new(crate::checkpoint::Checkpointer::budget_bytes(&config));
     let mut checkpointer = crate::checkpoint::Checkpointer::new(&config, &mut io_budget).unwrap();
     checkpointer.schedule_file_cleanup(0);
-    engine.ckpt = Some(checkpointer);
+    engine.test_install_checkpointer(Some(checkpointer));
     let empty = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
     let orphan = format!(
         "<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>{}blocks/0000000000000000000000000000000000000000000000000000000000000000</Key></Contents></ListBucketResult>",
@@ -97340,7 +97639,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_file_deletion() 
                 "cleanup did not start its request"
             );
             assert!(!crate::mem::guard::forbid_alloc(|| engine.checkpoint_beat()).failed());
-            if !engine.checkpoint_can_progress() {
+            if !engine.test_maintenance().checkpoint_can_progress() {
                 break;
             }
         }
@@ -97388,7 +97687,14 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_file_deletion() 
             // Releasing a statement reader may queue CPU-only history cleanup.
             // It must finish in bounded turns without polling the held socket.
             for _ in 0..64 {
-                assert!(!engine.ckpt.as_ref().unwrap().file_io_ready());
+                assert!(
+                    !engine
+                        .test_publisher()
+                        .ckpt
+                        .as_ref()
+                        .unwrap()
+                        .file_io_ready()
+                );
                 let history = engine.storage.history_cleanup_pending();
                 let beat = crate::mem::guard::forbid_alloc(|| engine.checkpoint_beat());
                 if beat == CheckpointBeat::WaitingForReads {
@@ -97397,7 +97703,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_file_deletion() 
                 assert_eq!(beat, CheckpointBeat::Advanced);
                 assert!(history, "only local reader-history work may advance here");
             }
-            assert!(!engine.checkpoint_can_progress());
+            assert!(!engine.test_maintenance().checkpoint_can_progress());
         }
         write!(
             stream,
@@ -97405,7 +97711,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_file_deletion() 
             response.len()
         )
         .unwrap();
-        while !engine.checkpoint_can_progress() {
+        while !engine.test_maintenance().checkpoint_can_progress() {
             assert!(
                 Instant::now() < deadline,
                 "cleanup did not wake after its response"
@@ -97419,6 +97725,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_file_deletion() 
     }
     for _ in 0..4 {
         if !engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -97430,6 +97737,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_file_deletion() 
     }
     assert!(
         !engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -97464,6 +97772,7 @@ fn maintenance_metadata_reader_release_shares_the_configured_deletion_limit() {
     let namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 0);
     for digest in 1..=4 {
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -97476,6 +97785,7 @@ fn maintenance_metadata_reader_release_shares_the_configured_deletion_limit() {
             .unwrap();
     }
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -97488,15 +97798,24 @@ fn maintenance_metadata_reader_release_shares_the_configured_deletion_limit() {
         }
     }
     assert_eq!(namespace.borrow().object_count(), before - 1);
-    assert!(engine.ckpt.as_ref().unwrap().commit_cleanup_pending());
+    assert!(
+        engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .commit_cleanup_pending()
+    );
     assert!(
         !engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
             .published_maintenance_pending()
     );
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -97544,6 +97863,7 @@ fn maintenance_metadata_reader_release_shares_the_configured_deletion_limit() {
     );
     for _ in 0..64 {
         if !engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -97555,6 +97875,7 @@ fn maintenance_metadata_reader_release_shares_the_configured_deletion_limit() {
     }
     assert!(
         !engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -97627,7 +97948,8 @@ fn maintenance_metadata_cache_admission_waits_before_sequences_and_triggers_in_b
                     );
                     assert!(engine.checkpoint().unwrap());
                 }
-                let checkpointer = engine.ckpt.as_ref().unwrap();
+                let checkpointer_publisher = engine.test_publisher();
+                let checkpointer = checkpointer_publisher.ckpt.as_ref().unwrap();
                 assert!(checkpointer.merge_work_pending(&engine.storage));
                 assert!(!checkpointer.sweep_active());
                 assert!(!checkpointer.manifest_publication_pending());
@@ -97641,17 +97963,19 @@ fn maintenance_metadata_cache_admission_waits_before_sequences_and_triggers_in_b
             });
             let lsn = engine.storage.lsn();
             if physical_cleanup {
-                let checkpointer = engine.ckpt.as_mut().unwrap();
+                let mut checkpointer_publisher = engine.test_publisher();
+                let checkpointer = checkpointer_publisher.ckpt.as_mut().unwrap();
                 checkpointer.schedule_file_cleanup(lsn);
                 assert!(!checkpointer.sweep_active());
                 assert!(!checkpointer.manifest_publication_pending());
-                assert!(engine.local_cleanup.is_none());
+                assert!(checkpointer_publisher.local_cleanup.is_none());
             } else if !durable {
                 start_sliced_cleanup(&mut engine, lsn);
             }
             // A recovered storage failure must not poison a later request when
             // that request first reaches the heap-pressure admission boundary.
             engine
+                .test_maintenance()
                 .remember_checkpoint_failure(&sql_err!(sqlstate::IO_ERROR, "old storage failure"));
             let skip = usize::from(!extended);
             assert!(matches!(execute(&mut engine, &mut writer, extended, 0),
@@ -97678,10 +98002,12 @@ fn maintenance_metadata_cache_admission_waits_before_sequences_and_triggers_in_b
                 assert_eq!(datetime::statement_micros(), clock);
             }
             if fail {
-                engine.remember_checkpoint_failure(&sql_err!(
-                    sqlstate::IO_ERROR,
-                    "new storage failure"
-                ));
+                engine
+                    .test_maintenance()
+                    .remember_checkpoint_failure(&sql_err!(
+                        sqlstate::IO_ERROR,
+                        "new storage failure"
+                    ));
                 assert_eq!(
                     execute(&mut engine, &mut writer, extended, skip),
                     ExecutionStatus::Complete
@@ -97714,11 +98040,17 @@ fn maintenance_metadata_cache_admission_waits_before_sequences_and_triggers_in_b
             let prepared_report = reader.success(&mut engine,
             "PREPARE admission_report AS SELECT count(*) FROM cleanup_orders; EXECUTE admission_report", true);
             assert_eq!(data_rows(&prepared_report), ["80"]);
-            assert_eq!(engine.compact_scratch.active(), !durable);
+            assert_eq!(engine.test_publisher().compact_scratch.active(), !durable);
             if durable {
                 // Simulated PUTs grow fixture storage. Persist and reclaim outside
                 // the allocation guard; statement execution remains guarded.
-                engine.ckpt.as_mut().unwrap().request_checkpoint().unwrap();
+                engine
+                    .test_publisher()
+                    .ckpt
+                    .as_mut()
+                    .unwrap()
+                    .request_checkpoint()
+                    .unwrap();
                 assert!(engine.checkpoint().unwrap());
             } else {
                 assert!(finish_sliced_cleanup(&mut engine) > 1);
@@ -97781,7 +98113,7 @@ fn sliced_heap_cleanup_queries_and_late_writes_progress_between_server_turns() {
         )),
         ["80|3240"]
     );
-    assert!(engine.compact_scratch.active());
+    assert!(engine.test_publisher().compact_scratch.active());
     let mut request_budget = Budget::new(budget.remaining());
     let arena = Arena::new(&mut request_budget, "sliced extended query", 4 << 20).unwrap();
     let mut send =
@@ -97813,7 +98145,7 @@ fn sliced_heap_cleanup_queries_and_late_writes_progress_between_server_turns() {
     }
     crate::mem::guard::forbid_alloc(|| engine.commit_txn(&mut txn, &guc)).unwrap();
     assert_eq!(data_rows(send.readable()), ["80"]);
-    assert!(engine.compact_scratch.active());
+    assert!(engine.test_publisher().compact_scratch.active());
     let changed = run_with_fixed_memory(
         &mut engine,
         &budget,
@@ -97822,7 +98154,7 @@ fn sliced_heap_cleanup_queries_and_late_writes_progress_between_server_turns() {
         4 << 20,
     );
     assert!(!message_types(&changed).contains(&b'E'));
-    assert!(engine.compact_scratch.active());
+    assert!(engine.test_publisher().compact_scratch.active());
     assert!(finish_sliced_cleanup(&mut engine) > 1);
     assert_eq!(
         data_rows(&run_with_fixed_memory(
@@ -97855,8 +98187,8 @@ fn sliced_heap_cleanup_explicit_checkpoint_finishes_a_paused_copy() {
     );
     assert!(!message_types(&output).contains(&b'E'));
     assert_eq!(data_rows(&output), ["80|655360"]);
-    assert!(engine.local_cleanup.is_none());
-    assert!(!engine.compact_scratch.active());
+    assert!(engine.test_publisher().local_cleanup.is_none());
+    assert!(!engine.test_publisher().compact_scratch.active());
 }
 
 #[test]
@@ -97886,15 +98218,17 @@ fn sliced_heap_cleanup_retained_buffers_fail_explicitly_and_resume_after_release
     finish_sliced_cleanup(&mut engine);
     let current = retain_row(&engine);
     crate::mem::guard::forbid_alloc(|| {
-        engine.begin_checkpoint_cleanup(lsn);
+        engine.test_maintenance().begin_checkpoint_cleanup(lsn);
         assert_eq!(
             engine
+                .test_maintenance()
                 .local_cleanup_step(MaintenanceMode::Background)
                 .unwrap(),
             MaintenanceStep::Advanced
         );
         prepare_sliced_cleanup(&mut engine);
         let error = engine
+            .test_maintenance()
             .local_cleanup_step(MaintenanceMode::Background)
             .unwrap_err();
         assert_eq!(error.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
@@ -97902,7 +98236,7 @@ fn sliced_heap_cleanup_retained_buffers_fail_explicitly_and_resume_after_release
             error.message.as_str(),
             "row heap relocation buffers are retained by readers"
         );
-        assert!(!engine.compact_scratch.active());
+        assert!(!engine.test_publisher().compact_scratch.active());
     });
     assert_eq!(engine.checkpoint_beat(), CheckpointBeat::LocalFailure);
     let report = run_with_fixed_memory(
@@ -97924,7 +98258,7 @@ fn sliced_heap_cleanup_retained_buffers_fail_explicitly_and_resume_after_release
         )),
         ["80"]
     );
-    assert!(engine.compact_scratch.active());
+    assert!(engine.test_publisher().compact_scratch.active());
     finish_sliced_cleanup(&mut engine);
     let mut values = [Datum::Null; 2];
     crate::storage::rowenc::decode(&current, &[ColType::Int4, ColType::Text], &mut values).unwrap();
@@ -97948,7 +98282,7 @@ fn sliced_heap_cleanup_savepoint_and_rollback_preserve_captured_versions() {
         "ROLLBACK TO before_insert; UPDATE cleanup_orders SET note = 'again' WHERE id = 1",
         true,
     );
-    assert!(engine.compact_scratch.active());
+    assert!(engine.test_publisher().compact_scratch.active());
     session.success(&mut engine, "ROLLBACK", true);
     finish_sliced_cleanup(&mut engine);
     assert_eq!(
@@ -97967,6 +98301,7 @@ fn sliced_heap_cleanup_preserves_journal_suffix_and_empty_cache_recovery() {
     engine.wal.commit();
     let published = loop {
         match engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -97989,7 +98324,7 @@ fn sliced_heap_cleanup_preserves_journal_suffix_and_empty_cache_recovery() {
          UPDATE cleanup_orders SET note = 'after copy began' WHERE id = 1",
     );
     assert!(!message_types(&changed).contains(&b'E'));
-    assert!(engine.compact_scratch.active());
+    assert!(engine.test_publisher().compact_scratch.active());
     finish_sliced_cleanup(&mut engine);
     assert!(engine.wal.last_lsn() > published);
     drop(engine);
@@ -98160,8 +98495,10 @@ fn check_cleanup_during_download(
     config.block_cache_bytes = 2 * crate::store::MAX_PAYLOAD;
     config.disk_cache_bytes = 0;
     let mut io_budget = Budget::new(256 << 20);
-    engine.ckpt = Some(crate::checkpoint::Checkpointer::new(&config, &mut io_budget).unwrap());
-    let blocks = engine.ckpt.as_ref().unwrap().block_stack();
+    engine.test_install_checkpointer(Some(
+        crate::checkpoint::Checkpointer::new(&config, &mut io_budget).unwrap(),
+    ));
+    let blocks = engine.test_publisher().ckpt.as_ref().unwrap().block_stack();
     engine.enable_async_block_reads();
     assert!(blocks.lock().unwrap().async_gets_enabled());
     // The suspended reader is a different backend from the cached commands.
@@ -98181,7 +98518,10 @@ fn check_cleanup_during_download(
     listener.set_nonblocking(true).unwrap();
     let deadline = crate::test_wait::deadline();
     let (mut stream, _) = loop {
-        engine.advance_pending_block_read(0).unwrap();
+        engine
+            .test_maintenance()
+            .advance_pending_block_read(0)
+            .unwrap();
         match listener.accept() {
             Ok(connection) => break connection,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -98192,7 +98532,10 @@ fn check_cleanup_during_download(
         }
     };
     stream.set_nonblocking(false).unwrap();
-    engine.advance_pending_block_read(0).unwrap();
+    engine
+        .test_maintenance()
+        .advance_pending_block_read(0)
+        .unwrap();
     stream
         .set_read_timeout(Some(crate::test_wait::HANG))
         .unwrap();
@@ -98207,35 +98550,38 @@ fn check_cleanup_during_download(
         received += n;
     }
     assert!(request[..received].starts_with(b"GET "));
-    let fd = engine.pending_block_read_fd(0).expect("GET is suspended");
+    let fd = engine
+        .test_maintenance()
+        .pending_block_read_fd(0)
+        .expect("GET is suspended");
     let mut reactor = Reactor::new(&mut io_budget, 4).unwrap();
     reactor.register_read(fd, 7).unwrap();
     crate::mem::guard::forbid_alloc(|| {
-        engine.begin_checkpoint_cleanup(lsn);
-        assert!(engine.checkpoint_can_progress());
+        engine.test_maintenance().begin_checkpoint_cleanup(lsn);
+        assert!(engine.test_maintenance().checkpoint_can_progress());
         assert_eq!(engine.checkpoint_beat(), CheckpointBeat::Advanced);
         assert_eq!(reactor.poll(Some(Duration::ZERO)).unwrap(), 0);
         if retain_both {
             prepare_sliced_cleanup(&mut engine);
             assert_eq!(engine.checkpoint_beat(), CheckpointBeat::LocalFailure);
-            assert!(!engine.compact_scratch.active());
-            assert_eq!(engine.pending_block_read_fd(0), Some(fd));
+            assert!(!engine.test_publisher().compact_scratch.active());
+            assert_eq!(engine.test_maintenance().pending_block_read_fd(0), Some(fd));
         }
     });
     drop(older);
     let mut turns = 0;
     crate::mem::guard::forbid_alloc(|| {
-        while engine.local_cleanup.is_some() {
+        while engine.test_publisher().local_cleanup.is_some() {
             assert!(turns < 64, "cleanup must finish without the GET response");
-            assert!(engine.checkpoint_can_progress());
+            assert!(engine.test_maintenance().checkpoint_can_progress());
             assert_eq!(engine.checkpoint_beat(), CheckpointBeat::Advanced);
-            assert_eq!(engine.pending_block_read_fd(0), Some(fd));
-            assert!(engine.object_store_io_busy());
+            assert_eq!(engine.test_maintenance().pending_block_read_fd(0), Some(fd));
+            assert!(engine.test_maintenance().object_store_io_busy());
             turns += 1;
         }
         assert!(turns > 2, "the fixture must exercise sliced copying");
-        assert!(!engine.compact_scratch.active());
-        assert!(!engine.checkpoint_can_progress());
+        assert!(!engine.test_publisher().compact_scratch.active());
+        assert!(!engine.test_maintenance().checkpoint_can_progress());
         assert_eq!(engine.checkpoint_beat(), CheckpointBeat::WaitingForReads);
         assert_eq!(reactor.poll(Some(Duration::ZERO)).unwrap(), 0);
         let stats = blocks.lock().unwrap().io_stats();
@@ -98256,7 +98602,7 @@ fn check_cleanup_during_download(
         ["80|655360"]
     );
     during(&mut engine, &budget);
-    assert_eq!(engine.pending_block_read_fd(0), Some(fd));
+    assert_eq!(engine.test_maintenance().pending_block_read_fd(0), Some(fd));
     assert!(blocks.lock().unwrap().async_gets_enabled());
     let mut values = [Datum::Null; 2];
     crate::storage::rowenc::decode(&current, &[ColType::Int4, ColType::Text], &mut values).unwrap();
@@ -98281,7 +98627,12 @@ fn check_cleanup_during_download(
         loop {
             assert!(Instant::now() < deadline, "released GET did not complete");
             let count = reactor.poll(Some(Duration::from_millis(10))).unwrap();
-            if count != 0 && engine.advance_pending_block_read(0).unwrap() {
+            if count != 0
+                && engine
+                    .test_maintenance()
+                    .advance_pending_block_read(0)
+                    .unwrap()
+            {
                 break;
             }
         }
@@ -98297,7 +98648,7 @@ fn check_cleanup_during_download(
             );
             assert_eq!(&output[..payload.len()], payload);
         }
-        assert!(!engine.object_store_io_busy());
+        assert!(!engine.test_maintenance().object_store_io_busy());
     });
 }
 
@@ -98331,7 +98682,8 @@ fn cleanup_download_overlap_distinguishes_publication_local_cleanup_and_remote_r
         match engine.checkpoint_beat() {
             CheckpointBeat::Advanced => {}
             CheckpointBeat::WaitingForReads => {
-                let checkpointer = engine.ckpt.as_ref().unwrap();
+                let checkpointer_publisher = engine.test_publisher();
+                let checkpointer = checkpointer_publisher.ckpt.as_ref().unwrap();
                 assert!(
                     checkpointer.physical_output_pending()
                         || checkpointer.manifest_publication_pending()
@@ -98345,14 +98697,15 @@ fn cleanup_download_overlap_distinguishes_publication_local_cleanup_and_remote_r
         }
     }
     assert!(published);
-    assert!(engine.local_cleanup.is_some());
+    assert!(engine.test_publisher().local_cleanup.is_some());
     crate::mem::guard::forbid_alloc(|| {
-        while engine.local_cleanup.is_some() {
+        while engine.test_publisher().local_cleanup.is_some() {
             assert_eq!(engine.checkpoint_beat(), CheckpointBeat::Advanced);
         }
     });
     assert!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -98378,6 +98731,7 @@ fn cleanup_download_overlap_distinguishes_publication_local_cleanup_and_remote_r
     );
     assert!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -98388,6 +98742,7 @@ fn cleanup_download_overlap_distinguishes_publication_local_cleanup_and_remote_r
     for _ in 0..64 {
         let beat = engine.checkpoint_beat();
         if !engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -98430,7 +98785,7 @@ fn cleanup_download_overlap_confirmed_publication_survives_local_buffer_exhausti
     let older = retain_row(&engine);
     let lsn = engine.storage.lsn();
     start_sliced_cleanup(&mut engine, lsn);
-    crate::mem::guard::forbid_alloc(|| engine.finish_local_cleanup())
+    crate::mem::guard::forbid_alloc(|| engine.test_maintenance().finish_local_cleanup())
         .expect("initial setup has a spare buffer for its single heap move");
     let current = retain_row(&engine);
     crate::mem::guard::forbid_alloc(|| {
@@ -98466,8 +98821,8 @@ fn cleanup_download_overlap_confirmed_publication_survives_local_buffer_exhausti
         published && failed,
         "bounded turns must publish before reporting the retained-buffer failure"
     );
-    assert!(engine.local_cleanup.is_some());
-    assert!(!engine.compact_scratch.active());
+    assert!(engine.test_publisher().local_cleanup.is_some());
+    assert!(!engine.test_publisher().compact_scratch.active());
     drop(older);
     finish_sliced_cleanup(&mut engine);
     assert_eq!(
@@ -98492,6 +98847,7 @@ fn cleanup_download_overlap_confirmed_publication_survives_local_buffer_exhausti
 fn publish_cleanup_fixture(engine: &mut Engine) -> u64 {
     for _ in 0..64 {
         match engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -98523,7 +98879,9 @@ fn cleanup_download_overlap_wal_retry_precedes_cleanup_and_preserves_pending_pre
         let before = namespace.borrow().object_bytes(&head_key).unwrap().to_vec();
         let published = publish_cleanup_fixture(&mut engine);
         if cleanup_started {
-            engine.begin_checkpoint_cleanup(published);
+            engine
+                .test_maintenance()
+                .begin_checkpoint_cleanup(published);
         }
         let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
         session.success(
@@ -98544,7 +98902,7 @@ fn cleanup_download_overlap_wal_retry_precedes_cleanup_and_preserves_pending_pre
         };
         assert_eq!(wait, StatementWait::ObjectIo);
         assert_eq!(error_sqlstates(session.send.readable()), ["58030"]);
-        assert!(engine.durable_retry_pending());
+        assert!(engine.test_maintenance().durable_retry_pending());
         assert!(session.transaction.staged_commit().is_some());
         assert!(engine.fatal_commit_failure().is_none());
         assert_eq!(
@@ -98552,19 +98910,22 @@ fn cleanup_download_overlap_wal_retry_precedes_cleanup_and_preserves_pending_pre
             sqlstate::INTERNAL_IO_WAIT
         );
         if !cleanup_started {
-            engine.begin_checkpoint_cleanup(published);
+            engine
+                .test_maintenance()
+                .begin_checkpoint_cleanup(published);
         }
         assert_eq!(engine.commit_wal().unwrap_err().sqlstate, "58030");
         assert!(matches!(
-            engine.local_cleanup.unwrap().phase,
+            engine.test_publisher().local_cleanup.unwrap().phase,
             LocalCleanupPhase::Prepare
         ));
-        assert!(!engine.compact_scratch.active());
+        assert!(!engine.test_publisher().compact_scratch.active());
         let pending_bytes = engine.wal.pending_batch_bytes();
         crate::mem::guard::forbid_alloc(|| {
             // Exercise the CPU-only turn used while an object GET owns I/O.
             assert_eq!(
                 engine
+                    .test_maintenance()
                     .local_cleanup_step(MaintenanceMode::Background)
                     .unwrap(),
                 MaintenanceStep::Advanced
@@ -98593,10 +98954,10 @@ fn cleanup_download_overlap_wal_retry_precedes_cleanup_and_preserves_pending_pre
         assert!(error_sqlstates(session.send.readable()).is_empty());
         assert_eq!(command_tags(session.send.readable()), ["COMMIT"]);
         assert!(session.transaction.staged_commit().is_none());
-        assert!(!engine.durable_retry_pending());
+        assert!(!engine.test_maintenance().durable_retry_pending());
         prepare_sliced_cleanup(&mut engine);
         assert!(engine.maybe_checkpoint());
-        assert!(engine.compact_scratch.active());
+        assert!(engine.test_publisher().compact_scratch.active());
         assert_ne!(
             namespace.borrow().object_bytes(&head_key).unwrap(),
             before.as_slice()
@@ -98630,6 +98991,7 @@ fn cleanup_download_overlap_commit_pruning_ignores_newer_unpublished_orphans() {
     let orphan_head = format!("commits/{orphan_first:020}-ffffffff.head");
     for key in [&orphan_batch, &orphan_head] {
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -99511,7 +99873,7 @@ fn bounded_snapshot_history_advances_between_queries_without_object_store() {
         4 << 20,
     );
     assert!(!message_types(&output).contains(&b'E'));
-    assert!(!engine.checkpoint_enabled());
+    assert!(!engine.test_maintenance().checkpoint_enabled());
     let reader = engine
         .storage
         .retain_statement_snapshot(99, |lsn| lsn)
@@ -99545,8 +99907,8 @@ fn bounded_snapshot_history_advances_between_queries_without_object_store() {
             256
         );
         drop(reader);
-        assert!(engine.checkpoint_work_pending());
-        assert!(engine.checkpoint_can_progress());
+        assert!(engine.test_maintenance().checkpoint_work_pending());
+        assert!(engine.test_maintenance().checkpoint_can_progress());
         assert_eq!(engine.checkpoint_beat(), CheckpointBeat::Advanced);
         assert_eq!(
             engine
@@ -99585,7 +99947,7 @@ fn bounded_snapshot_history_advances_between_queries_without_object_store() {
             }
             assert!(engine.maybe_checkpoint());
         }
-        assert!(!engine.checkpoint_work_pending());
+        assert!(!engine.test_maintenance().checkpoint_work_pending());
         assert_eq!(
             engine
                 .storage
@@ -99621,7 +99983,7 @@ fn bounded_snapshot_history_progresses_while_unrelated_download_waits() {
                 .storage
                 .find_table("public", "cleanup_orders")
                 .unwrap();
-            let fd = engine.pending_block_read_fd(0).unwrap();
+            let fd = engine.test_maintenance().pending_block_read_fd(0).unwrap();
             crate::mem::guard::forbid_alloc(|| {
                 assert_eq!(
                     engine
@@ -99633,7 +99995,7 @@ fn bounded_snapshot_history_progresses_while_unrelated_download_waits() {
                     80
                 );
                 drop(reader);
-                assert!(engine.checkpoint_can_progress());
+                assert!(engine.test_maintenance().checkpoint_can_progress());
                 assert_eq!(engine.checkpoint_beat(), CheckpointBeat::Advanced);
                 assert_eq!(
                     engine
@@ -99644,14 +100006,14 @@ fn bounded_snapshot_history_progresses_while_unrelated_download_waits() {
                         .count(),
                     16
                 );
-                assert_eq!(engine.pending_block_read_fd(0), Some(fd));
+                assert_eq!(engine.test_maintenance().pending_block_read_fd(0), Some(fd));
                 for _ in 0..16 {
                     if !engine.storage.history_cleanup_pending() {
                         break;
                     }
                     assert_eq!(engine.checkpoint_beat(), CheckpointBeat::Advanced);
-                    assert_eq!(engine.pending_block_read_fd(0), Some(fd));
-                    assert!(engine.object_store_io_busy());
+                    assert_eq!(engine.test_maintenance().pending_block_read_fd(0), Some(fd));
+                    assert!(engine.test_maintenance().object_store_io_busy());
                 }
                 assert!(!engine.storage.history_cleanup_pending());
                 assert_eq!(
@@ -99663,7 +100025,7 @@ fn bounded_snapshot_history_progresses_while_unrelated_download_waits() {
                         .count(),
                     0
                 );
-                assert!(!engine.checkpoint_can_progress());
+                assert!(!engine.test_maintenance().checkpoint_can_progress());
                 assert_eq!(engine.checkpoint_beat(), CheckpointBeat::WaitingForReads);
             });
         },
@@ -99692,11 +100054,13 @@ fn sliced_heap_capture_queries_and_writes_run_between_one_slot_turns() {
     let retained = engine.storage.heap.get(original).unwrap();
     crate::mem::guard::forbid_alloc(|| {
         engine
+            .test_publisher()
             .compact_scratch
             .begin(&engine.storage, MaintenanceMode::Background)
             .unwrap();
         assert_eq!(
             engine
+                .test_publisher()
                 .compact_scratch
                 .step(
                     &engine.storage,
@@ -99725,12 +100089,13 @@ fn sliced_heap_capture_queries_and_writes_run_between_one_slot_turns() {
         4 << 20,
     );
     assert!(!message_types(&output).contains(&b'E'));
-    assert!(engine.compact_scratch.active());
+    assert!(engine.test_publisher().compact_scratch.active());
     crate::mem::guard::forbid_alloc(|| {
         let bound = config.max_tables + config.row_overlay_slots + 32;
         let mut finished = false;
         for _ in 0..bound {
             if engine
+                .test_publisher()
                 .compact_scratch
                 .step(
                     &engine.storage,
@@ -99824,11 +100189,13 @@ fn sliced_heap_capture_database_clone_behind_cursor_survives_source_removal() {
     assert!(!message_types(&output).contains(&b'E'));
     crate::mem::guard::forbid_alloc(|| {
         engine
+            .test_publisher()
             .compact_scratch
             .begin(&engine.storage, MaintenanceMode::Background)
             .unwrap();
         assert_eq!(
             engine
+                .test_publisher()
                 .compact_scratch
                 .step(
                     &engine.storage,
@@ -99872,6 +100239,7 @@ fn sliced_heap_capture_database_clone_behind_cursor_survives_source_removal() {
         let mut finished = false;
         for _ in 0..config.max_tables + config.row_overlay_slots + 32 {
             if engine
+                .test_publisher()
                 .compact_scratch
                 .step(
                     &engine.storage,
@@ -100119,7 +100487,7 @@ fn parallel_commit_prepared_receipts_survive_slot_release_and_reuse() {
         .unwrap_err();
         assert_eq!(error.sqlstate, sqlstate::INTERNAL_IO_WAIT);
         publish(&mut engine);
-        assert!(engine.prepared_transactions.find(gid).is_none());
+        assert!(engine.test_prepared_transactions().find(gid).is_none());
 
         // Another connection can reuse the only prepared slot before either
         // older connection receives its completion response.
@@ -100142,7 +100510,7 @@ fn parallel_commit_prepared_receipts_survive_slot_release_and_reuse() {
         .unwrap_err();
         assert_eq!(error.sqlstate, sqlstate::INTERNAL_IO_WAIT);
         publish(&mut engine);
-        assert_eq!(engine.prepared_transactions.find(next_gid), Some(0));
+        assert_eq!(engine.test_prepared_transactions().find(next_gid), Some(0));
 
         engine.bind_query_connection(preparing.connection_id);
         crate::mem::guard::forbid_alloc(|| {
@@ -100168,7 +100536,7 @@ fn parallel_commit_prepared_receipts_survive_slot_release_and_reuse() {
         .unwrap();
         assert!(!preparing.transaction.is_active());
         assert!(!resolving.transaction.is_active());
-        assert_eq!(engine.prepared_transactions.find(next_gid), Some(0));
+        assert_eq!(engine.test_prepared_transactions().find(next_gid), Some(0));
 
         engine.bind_query_connection(replacement.connection_id);
         engine
@@ -100203,7 +100571,7 @@ fn parallel_commit_prepared_receipts_survive_slot_release_and_reuse() {
                 &preparing.guc,
             )
             .unwrap();
-        assert!(engine.prepared_transactions.find(next_gid).is_none());
+        assert!(engine.test_prepared_transactions().find(next_gid).is_none());
         let expected = if commit { "1" } else { "0" };
         assert_eq!(
             data_rows(&preparing.success(&mut engine, "SELECT count(*) FROM receipt_orders", true)),
@@ -100523,6 +100891,7 @@ fn parallel_physical_table_slices_preserve_interleaved_changes_in_both_modes() {
         for _ in 0..2 {
             assert!(matches!(
                 engine
+                    .test_publisher()
                     .ckpt
                     .as_mut()
                     .unwrap()
@@ -100534,7 +100903,14 @@ fn parallel_physical_table_slices_preserve_interleaved_changes_in_both_modes() {
                 crate::checkpoint::CheckpointStep::Working
             ));
         }
-        assert!(engine.ckpt.as_ref().unwrap().retained_output_pending());
+        assert!(
+            engine
+                .test_publisher()
+                .ckpt
+                .as_ref()
+                .unwrap()
+                .retained_output_pending()
+        );
         let changes = run_with(
             &mut engine,
             &mut budget,
@@ -100554,6 +100930,7 @@ fn parallel_physical_table_slices_preserve_interleaved_changes_in_both_modes() {
             .unwrap();
         assert_eq!(
             engine
+                .test_publisher()
                 .ckpt
                 .as_ref()
                 .unwrap()
@@ -100607,6 +100984,7 @@ fn parallel_physical_table_slices_discard_replaced_encodings_and_keep_truncation
         assert!(error_sqlstates(&setup).is_empty());
         assert!(matches!(
             engine
+                .test_publisher()
                 .ckpt
                 .as_mut()
                 .unwrap()
@@ -100617,7 +100995,14 @@ fn parallel_physical_table_slices_discard_replaced_encodings_and_keep_truncation
                 .unwrap(),
             crate::checkpoint::CheckpointStep::Working
         ));
-        assert!(engine.ckpt.as_ref().unwrap().retained_output_pending());
+        assert!(
+            engine
+                .test_publisher()
+                .ckpt
+                .as_ref()
+                .unwrap()
+                .retained_output_pending()
+        );
         let sql = match change {
             0 => "ALTER TABLE replaced_output ALTER COLUMN qty TYPE integer USING qty + 1000",
             1 => {
@@ -100640,6 +101025,7 @@ fn parallel_physical_table_slices_discard_replaced_encodings_and_keep_truncation
         if change < 2 {
             assert_eq!(
                 engine
+                    .test_publisher()
                     .ckpt
                     .as_ref()
                     .unwrap()
@@ -100688,10 +101074,15 @@ fn parallel_physical_table_write_capacity_names_the_limit_before_publication() {
         "CREATE TABLE output_capacity(id integer); INSERT INTO output_capacity VALUES(1),(2)",
     );
     assert!(error_sqlstates(&setup).is_empty());
-    let error = match engine.ckpt.as_mut().unwrap().checkpoint_step(
-        &engine.storage,
-        crate::checkpoint::CapturePriority::Ordinary,
-    ) {
+    let error = match engine
+        .test_publisher()
+        .ckpt
+        .as_mut()
+        .unwrap()
+        .checkpoint_step(
+            &engine.storage,
+            crate::checkpoint::CapturePriority::Ordinary,
+        ) {
         Err(error) => error,
         Ok(_) => panic!("overfull checkpoint version schedule was accepted"),
     };
@@ -100703,13 +101094,21 @@ fn parallel_physical_table_write_capacity_names_the_limit_before_publication() {
             .contains("checkpoint_write_entries exhausted (1)"),
         "{error:?}"
     );
-    assert!(!engine.ckpt.as_ref().unwrap().retained_output_pending());
+    assert!(
+        !engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .retained_output_pending()
+    );
     let table = engine
         .storage
         .find_table("public", "output_capacity")
         .unwrap();
     assert_eq!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
@@ -100805,7 +101204,8 @@ fn parallel_physical_table_handles_stay_private_until_uploads_complete() {
     let mut pending_seen = false;
     let mut published = None;
     for _ in 0..64 {
-        let checkpointer = engine.ckpt.as_mut().unwrap();
+        let mut checkpointer_publisher = engine.test_publisher();
+        let checkpointer = checkpointer_publisher.ckpt.as_mut().unwrap();
         if checkpointer.physical_output_pending() {
             pending_seen = true;
             assert!(checkpointer.retained_output_pending());
@@ -100837,15 +101237,17 @@ fn parallel_physical_table_handles_stay_private_until_uploads_complete() {
     let lsn = published.expect("checkpoint must finish after uploads complete");
     assert_eq!(
         engine
+            .test_publisher()
             .ckpt
             .as_ref()
             .unwrap()
             .published_spill_generation_count(table),
         1
     );
-    engine.begin_checkpoint_cleanup(lsn);
-    engine.finish_local_cleanup().unwrap();
+    engine.test_maintenance().begin_checkpoint_cleanup(lsn);
+    engine.test_maintenance().finish_local_cleanup().unwrap();
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -100894,10 +101296,15 @@ fn parallel_physical_table_capture_releases_deletion_owners_on_failure_and_drop(
             .storage
             .find_table("public", "deletion_owner")
             .unwrap();
-        let capture = engine.ckpt.as_mut().unwrap().checkpoint_step(
-            &engine.storage,
-            crate::checkpoint::CapturePriority::Ordinary,
-        );
+        let capture = engine
+            .test_publisher()
+            .ckpt
+            .as_mut()
+            .unwrap()
+            .checkpoint_step(
+                &engine.storage,
+                crate::checkpoint::CapturePriority::Ordinary,
+            );
         if captured {
             assert!(matches!(
                 capture.unwrap(),
@@ -100923,7 +101330,7 @@ fn parallel_physical_table_capture_releases_deletion_owners_on_failure_and_drop(
             if captured { 2 } else { 1 },
             "only an owned capture requires an unpublished deletion marker"
         );
-        drop(engine.ckpt.take());
+        engine.test_install_checkpointer(None);
         let deleted = run_with(
             &mut engine,
             &mut budget,
@@ -100988,7 +101395,8 @@ fn parallel_physical_index_files_wait_for_uploads_and_recover_without_caches() {
         let mut pending_index = false;
         let mut published = None;
         for _ in 0..4096 {
-            let checkpointer = engine.ckpt.as_mut().unwrap();
+            let mut checkpointer_publisher = engine.test_publisher();
+            let checkpointer = checkpointer_publisher.ckpt.as_mut().unwrap();
             if checkpointer.value_index_job_active() && checkpointer.physical_output_pending() {
                 pending_index = true;
             }
@@ -101035,9 +101443,10 @@ fn parallel_physical_index_files_wait_for_uploads_and_recover_without_caches() {
                     .is_some()
             );
         }
-        engine.begin_checkpoint_cleanup(lsn);
-        engine.finish_local_cleanup().unwrap();
+        engine.test_maintenance().begin_checkpoint_cleanup(lsn);
+        engine.test_maintenance().finish_local_cleanup().unwrap();
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -101112,6 +101521,7 @@ fn parallel_physical_merge_source_failures_retry_the_same_pair_without_losing_ro
         assert!(error_sqlstates(&changed).is_empty());
         assert!(matches!(
             engine
+                .test_publisher()
                 .ckpt
                 .as_mut()
                 .unwrap()
@@ -101125,12 +101535,19 @@ fn parallel_physical_merge_source_failures_retry_the_same_pair_without_losing_ro
         if writing {
             let mut ready = false;
             for _ in 0..64 {
-                if engine.ckpt.as_ref().unwrap().merge_source_read_ready() {
+                if engine
+                    .test_publisher()
+                    .ckpt
+                    .as_ref()
+                    .unwrap()
+                    .merge_source_read_ready()
+                {
                     ready = true;
                     break;
                 }
                 assert!(matches!(
                     engine
+                        .test_publisher()
                         .ckpt
                         .as_mut()
                         .unwrap()
@@ -101146,6 +101563,7 @@ fn parallel_physical_merge_source_failures_retry_the_same_pair_without_losing_ro
         }
         namespace.borrow_mut().faults.transient_per_mille = 1000;
         let error = engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -101157,7 +101575,12 @@ fn parallel_physical_merge_source_failures_retry_the_same_pair_without_losing_ro
             .expect("source read must report storage failure");
         assert_eq!(error.sqlstate, "58030");
         assert!(
-            engine.ckpt.as_ref().unwrap().retained_output_pending(),
+            engine
+                .test_publisher()
+                .ckpt
+                .as_ref()
+                .unwrap()
+                .retained_output_pending(),
             "a source failure must retain its merge pair for retry"
         );
         namespace.borrow_mut().faults.transient_per_mille = 0;
@@ -101180,6 +101603,15 @@ fn parallel_physical_merge_source_failures_retry_the_same_pair_without_losing_ro
         std::fs::remove_dir_all(&config.data_dir).unwrap();
         crate::object_store::sim::drop_namespace(&config.object_store_bucket);
     }
+}
+
+/// Both block read slots' pending sockets, read under one publisher lock.
+fn maintenance_read_fds(engine: &Engine) -> [Option<std::os::fd::RawFd>; 2] {
+    let maintenance = engine.test_maintenance();
+    [
+        maintenance.pending_block_read_fd(0),
+        maintenance.pending_block_read_fd(1),
+    ]
 }
 
 fn held_maintenance_read(mode: crate::config::TransactionMode, phase: &str) {
@@ -101249,7 +101681,13 @@ fn held_maintenance_read(mode: crate::config::TransactionMode, phase: &str) {
         "CREATE TABLE cached_order(id integer); INSERT INTO cached_order VALUES(42)",
         false,
     );
-    engine.ckpt.as_mut().unwrap().request_checkpoint().unwrap();
+    engine
+        .test_publisher()
+        .ckpt
+        .as_mut()
+        .unwrap()
+        .request_checkpoint()
+        .unwrap();
     let selected = |checkpoint: &Checkpointer| match phase {
         "schedule" => checkpoint.retained_output_pending(),
         "columns" => checkpoint.merge_source_read_ready(),
@@ -101262,13 +101700,13 @@ fn held_maintenance_read(mode: crate::config::TransactionMode, phase: &str) {
     };
     for _ in 0..128 {
         advance(&mut engine);
-        if selected(engine.ckpt.as_ref().unwrap()) {
+        if selected(engine.test_publisher().ckpt.as_ref().unwrap()) {
             break;
         }
         assert!(!engine.checkpoint_beat().failed());
     }
     assert!(
-        selected(engine.ckpt.as_ref().unwrap()),
+        selected(engine.test_publisher().ckpt.as_ref().unwrap()),
         "selected phase {phase} must be reached"
     );
     let table = engine.storage.find_table("public", "merge_wait").unwrap();
@@ -101286,12 +101724,12 @@ fn held_maintenance_read(mode: crate::config::TransactionMode, phase: &str) {
     network.object_store_endpoint = listener.local_addr().unwrap().to_string();
     network.object_store_access_key = "test-access".to_owned();
     network.object_store_secret_key = "test-secret".to_owned();
-    let blocks = engine.ckpt.as_ref().unwrap().block_stack();
+    let blocks = engine.test_publisher().ckpt.as_ref().unwrap().block_stack();
     replace_uncached_blocks(&mut engine, &network);
     let prefix = format!("/{}/", config.object_store_bucket);
     let mut held = None;
     for _ in 0..32 {
-        if engine.checkpoint_can_progress() {
+        if engine.test_maintenance().checkpoint_can_progress() {
             assert!(!crate::mem::guard::forbid_alloc(|| engine.checkpoint_beat()).failed());
         }
         let (mut stream, request) = accept(&mut engine, &listener);
@@ -101318,7 +101756,7 @@ fn held_maintenance_read(mode: crate::config::TransactionMode, phase: &str) {
         }
         reply(&mut stream, &request, &body);
         let deadline = crate::test_wait::deadline();
-        while engine.block_reads_pending() {
+        while engine.test_maintenance().block_reads_pending() {
             advance(&mut engine);
             assert!(
                 Instant::now() < deadline,
@@ -101333,27 +101771,21 @@ fn held_maintenance_read(mode: crate::config::TransactionMode, phase: &str) {
         blocks.lock().unwrap().base_mut().read_owner(),
         engine.read_owner
     );
-    let maintenance_fds = [
-        engine.pending_block_read_fd(0),
-        engine.pending_block_read_fd(1),
-    ];
+    let maintenance_fds = maintenance_read_fds(&engine);
     crate::mem::guard::forbid_alloc(|| {
         for _ in 0..64 {
-            if !engine.checkpoint_can_progress() {
+            if !engine.test_maintenance().checkpoint_can_progress() {
                 break;
             }
             assert!(!engine.checkpoint_beat().failed());
             assert_eq!(
-                [
-                    engine.pending_block_read_fd(0),
-                    engine.pending_block_read_fd(1)
-                ],
+                maintenance_read_fds(&engine),
                 maintenance_fds,
                 "local cleanup must preserve the held maintenance request"
             );
         }
     });
-    assert!(!engine.checkpoint_can_progress());
+    assert!(!engine.test_maintenance().checkpoint_can_progress());
     let mut foreground_bytes = [0; crate::store::MAX_PAYLOAD];
     let foreground_owner =
         ExecutionIdentity::new(12, engine.execution_identity().database_oid).read_owner();
@@ -101381,10 +101813,7 @@ fn held_maintenance_read(mode: crate::config::TransactionMode, phase: &str) {
         .object_bytes(foreground_key)
         .unwrap()
         .to_vec();
-    let fds = [
-        engine.pending_block_read_fd(0),
-        engine.pending_block_read_fd(1),
-    ];
+    let fds = maintenance_read_fds(&engine);
     assert!(fds.iter().all(Option::is_some));
     assert_eq!(
         data_rows(&session.success(&mut engine, "SELECT id FROM cached_order", true)),
@@ -101414,14 +101843,10 @@ fn held_maintenance_read(mode: crate::config::TransactionMode, phase: &str) {
         for _ in 0..64 {
             let beat = engine.checkpoint_beat();
             assert!(!beat.failed());
-            assert_eq!(
-                [
-                    engine.pending_block_read_fd(0),
-                    engine.pending_block_read_fd(1)
-                ],
-                fds
-            );
-            if beat == CheckpointBeat::WaitingForReads && !engine.checkpoint_can_progress() {
+            assert_eq!(maintenance_read_fds(&engine), fds);
+            if beat == CheckpointBeat::WaitingForReads
+                && !engine.test_maintenance().checkpoint_can_progress()
+            {
                 waiting = true;
                 break;
             }
@@ -101432,14 +101857,8 @@ fn held_maintenance_read(mode: crate::config::TransactionMode, phase: &str) {
         );
         for _ in 0..3 {
             assert_eq!(engine.checkpoint_beat(), CheckpointBeat::WaitingForReads);
-            assert!(!engine.checkpoint_can_progress());
-            assert_eq!(
-                [
-                    engine.pending_block_read_fd(0),
-                    engine.pending_block_read_fd(1)
-                ],
-                fds
-            );
+            assert!(!engine.test_maintenance().checkpoint_can_progress());
+            assert_eq!(maintenance_read_fds(&engine), fds);
         }
     });
     let canceled = phase.starts_with("index_cancel_");
@@ -101448,20 +101867,30 @@ fn held_maintenance_read(mode: crate::config::TransactionMode, phase: &str) {
         // Simulator publication grows fixture inventory outside the runtime guard.
         session.success(&mut engine, "COMMIT", false);
         assert!(
-            engine.checkpoint_can_progress(),
+            engine.test_maintenance().checkpoint_can_progress(),
             "changed inputs must wake a waiting job"
         );
         for _ in 0..64 {
-            if !engine.ckpt.as_ref().unwrap().value_index_job_active() {
+            if !engine
+                .test_publisher()
+                .ckpt
+                .as_ref()
+                .unwrap()
+                .value_index_job_active()
+            {
                 break;
             }
             assert!(!crate::mem::guard::forbid_alloc(|| engine.checkpoint_beat()).failed());
         }
-        assert!(!engine.ckpt.as_ref().unwrap().value_index_job_active());
-        let remaining = [
-            engine.pending_block_read_fd(0),
-            engine.pending_block_read_fd(1),
-        ];
+        assert!(
+            !engine
+                .test_publisher()
+                .ckpt
+                .as_ref()
+                .unwrap()
+                .value_index_job_active()
+        );
+        let remaining = maintenance_read_fds(&engine);
         assert_eq!(
             remaining.iter().filter(|fd| fd.is_some()).count(),
             1,
@@ -101503,24 +101932,42 @@ fn held_maintenance_read(mode: crate::config::TransactionMode, phase: &str) {
         std::thread::yield_now();
     }
     if canceled {
-        assert!(!engine.block_reads_pending());
+        assert!(!engine.test_maintenance().block_reads_pending());
     } else {
-        assert!(engine.checkpoint_can_progress());
+        assert!(engine.test_maintenance().checkpoint_can_progress());
         assert_eq!(
             crate::mem::guard::forbid_alloc(|| engine.checkpoint_beat()),
             CheckpointBeat::WaitingForReads
         );
-        assert!(!engine.checkpoint_can_progress());
+        assert!(!engine.test_maintenance().checkpoint_can_progress());
         reply(stream.as_mut().unwrap(), &request, &body);
     }
     let deadline = crate::test_wait::deadline();
-    while engine.ckpt.as_ref().unwrap().retained_output_pending() {
+    while engine
+        .test_publisher()
+        .ckpt
+        .as_ref()
+        .unwrap()
+        .retained_output_pending()
+    {
         advance(&mut engine);
-        if !engine.ckpt.as_ref().unwrap().retained_output_pending() {
+        if !engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .retained_output_pending()
+        {
             break;
         }
-        if engine.checkpoint_can_progress() {
-            let beat = if engine.ckpt.as_ref().unwrap().physical_output_pending() {
+        if engine.test_maintenance().checkpoint_can_progress() {
+            let beat = if engine
+                .test_publisher()
+                .ckpt
+                .as_ref()
+                .unwrap()
+                .physical_output_pending()
+            {
                 // Simulator uploads grow fixture inventories outside the runtime guard.
                 engine.checkpoint_beat()
             } else {
@@ -101549,27 +101996,34 @@ fn held_maintenance_read(mode: crate::config::TransactionMode, phase: &str) {
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => panic!("accept maintenance resumption: {error}"),
         }
-        assert!(
-            Instant::now() < deadline,
-            "maintenance did not resume: runnable={}, output={}, output_ready={}, reads_ready={}, read_generation={}, sockets={:?}",
-            engine.checkpoint_can_progress(),
-            engine.ckpt.as_ref().unwrap().physical_output_pending(),
-            engine
-                .ckpt
-                .as_ref()
-                .unwrap()
-                .physical_output_ready(Instant::now()),
-            engine.ckpt.as_ref().unwrap().maintenance_reads_ready(),
-            engine.read_capacity_generation(),
-            [
-                engine.pending_block_read_fd(0),
-                engine.pending_block_read_fd(1)
-            ],
-        );
+        if Instant::now() >= deadline {
+            let runnable = engine.test_maintenance().checkpoint_can_progress();
+            let (output, output_ready, reads_ready) = {
+                let publisher = engine.test_publisher();
+                let checkpointer = publisher.ckpt.as_ref().unwrap();
+                (
+                    checkpointer.physical_output_pending(),
+                    checkpointer.physical_output_ready(Instant::now()),
+                    checkpointer.maintenance_reads_ready(),
+                )
+            };
+            panic!(
+                "maintenance did not resume: runnable={runnable}, output={output}, output_ready={output_ready}, reads_ready={reads_ready}, read_generation={}, sockets={:?}",
+                engine.read_capacity_generation(),
+                maintenance_read_fds(&engine),
+            );
+        }
         std::thread::yield_now();
     }
-    assert!(!engine.ckpt.as_ref().unwrap().retained_output_pending());
-    assert!(!engine.block_reads_pending());
+    assert!(
+        !engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .retained_output_pending()
+    );
+    assert!(!engine.test_maintenance().block_reads_pending());
     replace_uncached_blocks(&mut engine, &config);
     assert!(engine.checkpoint().unwrap());
     let query = "SELECT count(*),sum(qty) FROM merge_wait; SELECT qty FROM merge_wait WHERE id=7; SELECT id FROM cached_order ORDER BY id";
@@ -101733,7 +102187,8 @@ fn parallel_physical_index_changes_cancel_unready_uploads_in_both_modes() {
         assert!(error_sqlstates(&setup).is_empty());
         let mut queued = false;
         for _ in 0..64 {
-            let checkpointer = engine.ckpt.as_mut().unwrap();
+            let mut checkpointer_publisher = engine.test_publisher();
+            let checkpointer = checkpointer_publisher.ckpt.as_mut().unwrap();
             if checkpointer.value_index_job_active() && checkpointer.physical_output_pending() {
                 assert!(
                     !checkpointer
@@ -101766,17 +102221,25 @@ fn parallel_physical_index_changes_cancel_unready_uploads_in_both_modes() {
         assert!(error_sqlstates(&changed).is_empty());
         assert!(
             engine
+                .test_publisher()
                 .ckpt
                 .as_ref()
                 .unwrap()
                 .physical_output_stale(&engine.storage)
         );
         assert!(
-            engine.checkpoint_can_progress(),
+            engine.test_maintenance().checkpoint_can_progress(),
             "stale output must not wait for a socket"
         );
         assert!(engine.maybe_checkpoint());
-        assert!(!engine.ckpt.as_ref().unwrap().physical_output_pending());
+        assert!(
+            !engine
+                .test_publisher()
+                .ckpt
+                .as_ref()
+                .unwrap()
+                .physical_output_pending()
+        );
         assert!(engine.checkpoint().unwrap());
         let query = "SELECT id FROM cancel_index WHERE code='after'; \
                      SELECT count(*) FROM cancel_index WHERE code='one'; \
@@ -101840,7 +102303,8 @@ fn parallel_physical_manifest_completion_preserves_later_rows_and_indexes() {
             .find_table("public", "manifest_rows")
             .unwrap();
         for _ in 0..128 {
-            let checkpoint = engine.ckpt.as_mut().unwrap();
+            let mut checkpoint_publisher = engine.test_publisher();
+            let checkpoint = checkpoint_publisher.ckpt.as_mut().unwrap();
             if checkpoint.manifest_publication_pending() {
                 break;
             }
@@ -101854,7 +102318,14 @@ fn parallel_physical_manifest_completion_preserves_later_rows_and_indexes() {
                 crate::checkpoint::CheckpointStep::Working
             ));
         }
-        assert!(engine.ckpt.as_ref().unwrap().manifest_publication_pending());
+        assert!(
+            engine
+                .test_publisher()
+                .ckpt
+                .as_ref()
+                .unwrap()
+                .manifest_publication_pending()
+        );
         let saved_lsn = engine.storage.lsn();
         namespace.borrow_mut().faults.ambiguous_put_per_mille = 1000;
         assert!(
@@ -101875,7 +102346,13 @@ fn parallel_physical_manifest_completion_preserves_later_rows_and_indexes() {
                     crate::sql::CommitProgressMode::Reactor,
                 )
                 .unwrap();
-            let progress = if engine.ckpt.as_ref().unwrap().manifest_installing() {
+            let progress = if engine
+                .test_publisher()
+                .ckpt
+                .as_ref()
+                .unwrap()
+                .manifest_installing()
+            {
                 crate::mem::guard::forbid_alloc(|| engine.checkpoint_beat())
             } else {
                 engine.checkpoint_beat()
@@ -101903,8 +102380,9 @@ fn parallel_physical_manifest_completion_preserves_later_rows_and_indexes() {
             (0..engine.storage.value_binding_count(table))
                 .any(|binding| engine.storage.value_binding_needs_publish(table, binding))
         );
-        engine.finish_local_cleanup().unwrap();
+        engine.test_maintenance().finish_local_cleanup().unwrap();
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -101960,7 +102438,8 @@ fn parallel_physical_manifest_completion_skips_rewritten_and_replaced_tables() {
             .is_empty()
         );
         for _ in 0..128 {
-            let checkpoint = engine.ckpt.as_mut().unwrap();
+            let mut checkpoint_publisher = engine.test_publisher();
+            let checkpoint = checkpoint_publisher.ckpt.as_mut().unwrap();
             if checkpoint.manifest_publication_pending() {
                 break;
             }
@@ -101974,7 +102453,14 @@ fn parallel_physical_manifest_completion_skips_rewritten_and_replaced_tables() {
                 crate::checkpoint::CheckpointStep::Working
             ));
         }
-        assert!(engine.ckpt.as_ref().unwrap().manifest_publication_pending());
+        assert!(
+            engine
+                .test_publisher()
+                .ckpt
+                .as_ref()
+                .unwrap()
+                .manifest_publication_pending()
+        );
         let change = if replacement {
             "DROP TABLE manifest_layout; \
              CREATE TABLE manifest_layout(id integer PRIMARY KEY, code text); \
@@ -101997,7 +102483,13 @@ fn parallel_physical_manifest_completion_skips_rewritten_and_replaced_tables() {
                     crate::sql::CommitProgressMode::Reactor,
                 )
                 .unwrap();
-            let progress = if engine.ckpt.as_ref().unwrap().manifest_installing() {
+            let progress = if engine
+                .test_publisher()
+                .ckpt
+                .as_ref()
+                .unwrap()
+                .manifest_installing()
+            {
                 crate::mem::guard::forbid_alloc(|| engine.checkpoint_beat())
             } else {
                 engine.checkpoint_beat()
@@ -102012,8 +102504,9 @@ fn parallel_physical_manifest_completion_skips_rewritten_and_replaced_tables() {
             }
         }
         assert!(completed);
-        engine.finish_local_cleanup().unwrap();
+        engine.test_maintenance().finish_local_cleanup().unwrap();
         engine
+            .test_publisher()
             .ckpt
             .as_mut()
             .unwrap()
@@ -102071,6 +102564,7 @@ fn parallel_physical_explicit_reindex_does_not_read_the_retired_corrupt_roster()
         .find_table("public", "repair_roster")
         .unwrap();
     let roster = engine
+        .test_publisher()
         .ckpt
         .as_ref()
         .unwrap()
@@ -102189,7 +102683,8 @@ fn parallel_physical_manifest_install_failure_resumes_without_republishing_or_re
         .is_empty()
     );
     for _ in 0..128 {
-        let checkpoint = engine.ckpt.as_mut().unwrap();
+        let mut checkpoint_publisher = engine.test_publisher();
+        let checkpoint = checkpoint_publisher.ckpt.as_mut().unwrap();
         if checkpoint.manifest_publication_pending() {
             break;
         }
@@ -102203,7 +102698,14 @@ fn parallel_physical_manifest_install_failure_resumes_without_republishing_or_re
             crate::checkpoint::CheckpointStep::Working
         ));
     }
-    assert!(engine.ckpt.as_ref().unwrap().manifest_publication_pending());
+    assert!(
+        engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .manifest_publication_pending()
+    );
     // Occupy the second roster's last slot after capture to inject a local
     // capacity failure after the first table has installed successfully.
     engine
@@ -102212,10 +102714,15 @@ fn parallel_physical_manifest_install_failure_resumes_without_republishing_or_re
         .unwrap();
     let mut failure = None;
     for _ in 0..128 {
-        match engine.ckpt.as_mut().unwrap().checkpoint_step(
-            &engine.storage,
-            crate::checkpoint::CapturePriority::Ordinary,
-        ) {
+        match engine
+            .test_publisher()
+            .ckpt
+            .as_mut()
+            .unwrap()
+            .checkpoint_step(
+                &engine.storage,
+                crate::checkpoint::CapturePriority::Ordinary,
+            ) {
             Ok(crate::checkpoint::CheckpointStep::Working) => {}
             Err(error) => {
                 failure = Some(error);
@@ -102228,9 +102735,21 @@ fn parallel_physical_manifest_install_failure_resumes_without_republishing_or_re
         failure.expect("full local roster must fail").sqlstate,
         sqlstate::PROGRAM_LIMIT_EXCEEDED
     );
-    assert!(engine.ckpt.as_ref().unwrap().manifest_installing());
+    assert!(
+        engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .manifest_installing()
+    );
     assert_eq!(engine.storage.spill_generation_count(first), 2);
-    let roots = engine.ckpt.as_ref().unwrap().root_etags_for_test();
+    let roots = engine
+        .test_publisher()
+        .ckpt
+        .as_ref()
+        .unwrap()
+        .root_etags_for_test();
     let target = engine
         .storage
         .capture_spill_publication(
@@ -102245,7 +102764,12 @@ fn parallel_physical_manifest_install_failure_resumes_without_republishing_or_re
         .unwrap();
     assert!(engine.checkpoint().unwrap());
     assert_eq!(
-        engine.ckpt.as_ref().unwrap().root_etags_for_test(),
+        engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .root_etags_for_test(),
         roots,
         "retry local installation without publishing the durable root again"
     );
@@ -102310,9 +102834,15 @@ fn parallel_checkpoint_requests_finish_their_own_snapshot_without_chasing_later_
         send.readable().is_empty(),
         "a pending command has no success response"
     );
-    assert!(engine.checkpoint_work_pending());
+    assert!(engine.test_maintenance().checkpoint_work_pending());
     for _ in 0..128 {
-        if engine.ckpt.as_ref().unwrap().manifest_publication_pending() {
+        if engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .manifest_publication_pending()
+        {
             break;
         }
         engine
@@ -102323,7 +102853,14 @@ fn parallel_checkpoint_requests_finish_their_own_snapshot_without_chasing_later_
             .unwrap();
         assert!(!engine.checkpoint_beat().failed());
     }
-    assert!(engine.ckpt.as_ref().unwrap().manifest_publication_pending());
+    assert!(
+        engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .manifest_publication_pending()
+    );
     let mut writer = ConfiguredTransactionSession::new(&config, &mut budget);
     let sql =
         "INSERT INTO requested_checkpoint VALUES(2); SELECT count(*) FROM requested_checkpoint";
@@ -102508,8 +103045,9 @@ fn parallel_checkpoint_failures_reach_waiters_and_do_not_poison_new_or_cancelled
         }
     }
     assert!(saved);
-    engine.finish_local_cleanup().unwrap();
+    engine.test_maintenance().finish_local_cleanup().unwrap();
     engine
+        .test_publisher()
         .ckpt
         .as_mut()
         .unwrap()
@@ -102550,7 +103088,14 @@ fn parallel_checkpoint_failures_reach_waiters_and_do_not_poison_new_or_cancelled
         );
     }
     assert_eq!(engine.checkpoint_beat(), CheckpointBeat::Advanced);
-    assert!(engine.ckpt.as_ref().unwrap().value_index_job_active());
+    assert!(
+        engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .value_index_job_active()
+    );
     namespace.borrow_mut().faults.transient_per_mille = 1000;
     assert_eq!(
         engine.checkpoint_beat(),
@@ -102738,13 +103283,14 @@ fn atomic_block_reads_function_and_sequence_effects_survive_cold_http_reads_once
             config.max_spill_generations_per_table,
             Some(Arc::clone(&blocks)),
             engine
+                .test_publisher()
                 .temporary_spiller
                 .as_ref()
                 .map(TemporarySpiller::block_store),
         )
         .unwrap();
-        engine.storage.attach_spill(reader);
-        engine.ckpt = Some(checkpoint);
+        engine.test_storage_mut().attach_spill(reader);
+        engine.test_install_checkpointer(Some(checkpoint));
         engine.enable_async_block_reads();
 
         if extended {
@@ -102902,10 +103448,14 @@ fn atomic_block_reads_function_and_sequence_effects_survive_cold_http_reads_once
             crate::mem::guard::forbid_alloc(|| blocks.lock().unwrap().get(&roster, &mut output)),
             Err(crate::store::StoreError::NotReady)
         );
-        assert!(engine.pending_block_read_fd(0).is_some());
+        assert!(engine.test_maintenance().pending_block_read_fd(0).is_some());
         hold_response.store(false, Ordering::Release);
         let deadline = crate::test_wait::deadline();
-        while !engine.advance_pending_block_read(0).unwrap() {
+        while !engine
+            .test_maintenance()
+            .advance_pending_block_read(0)
+            .unwrap()
+        {
             assert!(
                 std::time::Instant::now() < deadline,
                 "pure read did not complete"
@@ -103068,10 +103618,12 @@ fn bounded_local_cleanup_row_stages_allow_queries_and_rollback_between_batches()
     );
     assert!(error_sqlstates(&setup).is_empty());
     let published = publish_cleanup_fixture(&mut engine);
-    engine.begin_checkpoint_cleanup(published);
+    engine
+        .test_maintenance()
+        .begin_checkpoint_cleanup(published);
     let mut partial = [false; 3];
     for _ in 0..256 {
-        let Some(cleanup) = engine.local_cleanup else {
+        let Some(cleanup) = engine.test_publisher().local_cleanup else {
             break;
         };
         let task = if let LocalCleanupPhase::Rows(rows) = cleanup.phase {
@@ -103080,17 +103632,20 @@ fn bounded_local_cleanup_row_stages_allow_queries_and_rollback_between_batches()
             None
         };
         let progress = crate::mem::guard::forbid_alloc(|| {
-            engine.local_cleanup_step(MaintenanceMode::Background)
+            engine
+                .test_maintenance()
+                .local_cleanup_step(MaintenanceMode::Background)
         })
         .unwrap();
         assert_ne!(progress, MaintenanceStep::WaitingForOwner);
+        let cleanup = engine.test_publisher().local_cleanup;
         if let (
             Some(task),
             Some(LocalCleanup {
                 phase: LocalCleanupPhase::Rows(after),
                 ..
             }),
-        ) = (task, engine.local_cleanup)
+        ) = (task, cleanup)
             && after.task() == task
         {
             let index = match task {
@@ -103127,8 +103682,8 @@ fn bounded_local_cleanup_row_stages_allow_queries_and_rollback_between_batches()
         partial.iter().all(|&seen| seen),
         "all row walks must span turns: {partial:?}"
     );
-    assert!(engine.local_cleanup.is_none());
-    assert!(!engine.compact_scratch.active());
+    assert!(engine.test_publisher().local_cleanup.is_none());
+    assert!(!engine.test_publisher().compact_scratch.active());
     assert_eq!(
         data_rows(&run_with_fixed_memory(
             &mut engine,
@@ -103179,7 +103734,8 @@ fn bounded_local_cleanup_checkpoint_markers_preserve_later_deletes_and_cold_reco
     );
     assert!(error_sqlstates(&deleted).is_empty());
     for _ in 0..512 {
-        let checkpoint = engine.ckpt.as_mut().unwrap();
+        let mut checkpoint_publisher = engine.test_publisher();
+        let checkpoint = checkpoint_publisher.ckpt.as_mut().unwrap();
         if checkpoint.manifest_installing() {
             break;
         }
@@ -103193,7 +103749,14 @@ fn bounded_local_cleanup_checkpoint_markers_preserve_later_deletes_and_cold_reco
             crate::checkpoint::CheckpointStep::Working,
         ));
     }
-    assert!(engine.ckpt.as_ref().unwrap().manifest_installing());
+    assert!(
+        engine
+            .test_publisher()
+            .ckpt
+            .as_ref()
+            .unwrap()
+            .manifest_installing()
+    );
     let marker_count = |engine: &Engine| {
         engine
             .storage
@@ -103209,6 +103772,7 @@ fn bounded_local_cleanup_checkpoint_markers_preserve_later_deletes_and_cold_reco
         let before = marker_count(&engine);
         let step = crate::mem::guard::forbid_alloc(|| {
             engine
+                .test_publisher()
                 .ckpt
                 .as_mut()
                 .unwrap()
@@ -103237,8 +103801,8 @@ fn bounded_local_cleanup_checkpoint_markers_preserve_later_deletes_and_cold_reco
     assert!(inserted_later_delete);
     assert_eq!(marker_count(&engine), 1);
     let lsn = published.expect("bounded installation completes");
-    engine.begin_checkpoint_cleanup(lsn);
-    engine.finish_local_cleanup().unwrap();
+    engine.test_maintenance().begin_checkpoint_cleanup(lsn);
+    engine.test_maintenance().finish_local_cleanup().unwrap();
     let query = "SELECT count(*) FROM bounded_markers; SELECT id FROM bounded_other";
     assert_eq!(
         data_rows(&run_with(&mut engine, &mut budget, query)),
@@ -103610,7 +104174,7 @@ fn a_write_that_finds_the_memtable_full_waits_for_a_checkpoint_to_spill_committe
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session =
         ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(11);
     session.success(
@@ -103710,7 +104274,7 @@ fn a_statement_rerun_after_the_memtable_wait_repeats_no_sequence_value_or_notice
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session =
         ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(11);
     session.success(

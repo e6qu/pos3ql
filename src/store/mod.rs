@@ -35,6 +35,7 @@ macro_rules! delegate_async_block_reads {
             self.inner.enable_async_gets();
         }
 
+        #[cfg(test)]
         fn disable_async_gets(&mut self) {
             self.inner.disable_async_gets();
         }
@@ -436,6 +437,7 @@ pub(crate) trait BlockStore {
     /// resulting socket readiness registration.
     fn enable_async_gets(&mut self) {}
 
+    #[cfg(test)]
     fn disable_async_gets(&mut self) {}
 
     /// Whether this stack currently turns GETs into reactor-owned requests.

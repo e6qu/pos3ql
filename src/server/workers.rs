@@ -24,7 +24,7 @@ use crate::mem::mutex::Mutex;
 /// One step of a batch, run on a worker with the execution gate held.
 pub(super) trait BatchStep: Sync {
     /// Runs item `index`. Each index of a batch runs exactly once.
-    fn run(&self, index: usize);
+    fn run(&self, worker: usize, index: usize);
 }
 
 const PARKED: u8 = 0;
@@ -291,7 +291,7 @@ fn work(shared: &'static Shared, index: usize) {
             let abort = AbortOnUnwind;
             let _gate = shared.gate.lock().expect("execution gate poisoned");
             // The reactor waits in `run_batch` until `remaining` reaches zero.
-            unsafe { (*step).run(item) };
+            unsafe { (*step).run(index, item) };
             core::mem::forget(abort);
         }
         let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -343,7 +343,7 @@ mod tests {
     }
 
     impl BatchStep for Counting {
-        fn run(&self, index: usize) {
+        fn run(&self, _worker: usize, index: usize) {
             if self.inside.fetch_add(1, Ordering::AcqRel) != 0 {
                 self.overlapped.fetch_add(1, Ordering::Relaxed);
             }

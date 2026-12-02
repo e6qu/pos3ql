@@ -1643,16 +1643,10 @@ pub(crate) fn record_cte_storage(block: instrument::BlockId, rows: &[&[u8]]) {
     }
     let mut store = postgres_memory::Tuplestore::new();
     for row in rows {
-        match postgres_memory::projected_tuple_len(None, row, None) {
-            Some(length) => store.put(length),
-            None => {
-                instrument::cte_stored(block, instrument::StoredSpace::Unsized);
-                return;
-            }
-        }
+        store.put(postgres_memory::projected_tuple_len(None, row, None));
     }
     let (disk, bytes) = store.finish();
-    instrument::cte_stored(block, instrument::StoredSpace::Sized { disk, bytes });
+    instrument::cte_stored(block, instrument::StoredSpace { disk, bytes });
 }
 
 /// Ends the attempt of a data-modifying `WITH` query's step at the start of
@@ -16672,8 +16666,8 @@ pub(crate) fn constant_select_resumable<'a>(
         let bounded = group::sort_bound(statement, limit, offset).filter(|_| !statement.distinct);
         let tuples =
             match instrument::SortTuples::new(Some(&columns[..count]), 0, bounded.is_some()) {
-                Some(tuples) => tuples.computed(sole_item_computed(statement.items)),
-                None => return sql_fail(instrument::unsized_value()),
+                Ok(tuples) => tuples.computed(sole_item_computed(statement.items)),
+                Err(error) => return sql_fail(error),
             };
         let space = match tuples.sort_rows(
             postgres_memory::SizeSource { storage, txid },

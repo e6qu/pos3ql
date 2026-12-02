@@ -1479,7 +1479,7 @@ Constraint triggers deferred to `COMMIT` also return `0A000` for a reached
 literal of an array of a named domain, such as
 `PERFORM cardinality('{1}'::positive_integer[])`. The
 [execution model](architecture.md#execution-model) lists which paths pause;
-[PLAN.md](../PLAN.md#pause-and-resume-every-query-path) tracks the rest.
+[PLAN.md](../PLAN.md#pause-and-resume-the-remaining-paths) tracks the rest.
 
 ## Full-text search languages
 
@@ -1622,8 +1622,17 @@ models the same forms:
   the written forms in `NEW`. A row moved to another partition carries its
   value forms into the destination's insert triggers (`1014`).
 
-Forms pos3ql does not carry yet fail with `0A000` wherever the form decides a
-size; [PLAN.md](../PLAN.md#close-application-compatibility-gaps) lists them.
+Stored sizes are not part of the
+[public interface](../PLAN.md#the-public-interface). A value whose form
+pos3ql does not track, such as an aggregate's result (`SELECT
+pg_column_size(max(a)) FROM t`) or a value `GROUP BY` passes on, is sized as
+formed: `pg_column_size`, `relpages`, `ANALYZE`, sorts, hashes and
+`EXPLAIN ANALYZE` report pos3ql's own size for it instead of failing, and
+PostgreSQL may report a smaller one. One refusal remains because it decides
+an error: a btree entry over 2,704 bytes that fits only if PostgreSQL
+compresses a value whose compression pos3ql does not model fails with
+`0A000` (`an entry of index "i" that fits only if PostgreSQL compresses a
+value whose compression is not modelled is not supported`).
 
 ## Physical access paths
 
@@ -1914,10 +1923,11 @@ PostgreSQL physical standby cannot replay pos3ql's journal.
   expected-failure budget.
 
 Unfinished work is tracked in PLAN.md:
-[running SQL on several CPU workers](../PLAN.md#run-sql-on-several-cpu-workers)
+[matching PostgreSQL at the public interface](../PLAN.md#match-postgresql-at-the-public-interface),
+[running SQL on a reloadable pool of CPU workers](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)
 (SQL currently uses one CPU worker while object-store I/O overlaps),
-[pausing every query path](../PLAN.md#pause-and-resume-every-query-path), and
-[closing application compatibility gaps](../PLAN.md#close-application-compatibility-gaps).
+[pausing the remaining paths](../PLAN.md#pause-and-resume-the-remaining-paths), and
+[implementing refused features](../PLAN.md#implement-refused-features).
 
 ## Extensions
 

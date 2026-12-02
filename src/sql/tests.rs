@@ -18415,7 +18415,7 @@ fn ordered_catalog_query_recycles_correlated_subquery_scratch() {
 }
 
 #[test]
-fn toast_forms_the_executor_does_not_carry_fail_where_they_are_observed() {
+fn toast_forms_the_executor_does_not_carry_are_sized_as_formed() {
     let (mut engine, mut budget) = test_engine();
     let setup = run_with(
         &mut engine,
@@ -18432,19 +18432,21 @@ fn toast_forms_the_executor_does_not_carry_fail_where_they_are_observed() {
         "{}",
         String::from_utf8_lossy(&setup)
     );
-    for sql in [
-        "SELECT pg_column_size(max(a)) FROM toasted",
-        "SELECT pg_column_size((SELECT a FROM toasted))",
-        "SELECT pg_column_size(a) FROM toasted GROUP BY a",
+    // Stored sizes are not part of the public interface: a value whose
+    // form the model does not track is sized as formed, never refused.
+    for (sql, size) in [
+        ("SELECT pg_column_size(max(a)) FROM toasted", "1504"),
+        ("SELECT pg_column_size((SELECT a FROM toasted))", "1504"),
+        ("SELECT pg_column_size(a) FROM toasted GROUP BY a", "1504"),
     ] {
+        let output = run_with(&mut engine, &mut budget, sql);
         assert_eq!(
-            error_sqlstates(&run_with(&mut engine, &mut budget, sql)),
-            ["0A000"],
-            "{sql}"
+            data_rows(&output),
+            [size],
+            "{sql}: {}",
+            String::from_utf8_lossy(&output)
         );
     }
-    // A grouped value the statement may pass on is stored in a form the
-    // model does not know: reading its size or the table's pages fails.
     let stored = run_with(
         &mut engine,
         &mut budget,
@@ -18456,11 +18458,25 @@ fn toast_forms_the_executor_does_not_carry_fail_where_they_are_observed() {
         "{}",
         String::from_utf8_lossy(&stored)
     );
-    for sql in ["SELECT pg_column_size(a) FROM copied", "ANALYZE copied"] {
-        assert_eq!(
-            error_sqlstates(&run_with(&mut engine, &mut budget, sql)),
-            ["0A000"],
-            "{sql}"
+    // Sorting, hashing, joining and grouping such values charges them at
+    // pos3ql's own size; so does `EXPLAIN ANALYZE` over a materialized
+    // `WITH` query of values (`jsonpath`) sized without a catalog.
+    for sql in [
+        "SELECT pg_column_size(a) > 0 FROM copied",
+        "ANALYZE copied",
+        "SELECT length(a) FROM copied ORDER BY a",
+        "SELECT length(a), count(*) FROM copied GROUP BY a",
+        "SELECT count(*) FROM copied c1 JOIN copied c2 USING (a)",
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) \
+         SELECT a FROM copied ORDER BY a",
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) \
+         WITH c AS MATERIALIZED (SELECT '$.a'::jsonpath AS p) SELECT p FROM c",
+    ] {
+        let output = run_with(&mut engine, &mut budget, sql);
+        assert!(
+            error_sqlstates(&output).is_empty(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&output)
         );
     }
 }

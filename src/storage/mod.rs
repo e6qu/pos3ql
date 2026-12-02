@@ -40010,14 +40010,14 @@ impl Storage {
                 total_width += match form {
                     rowenc::StoredForm::Compressed(size) => size as usize,
                     rowenc::StoredForm::External { .. } => crate::sql::toast::TOAST_POINTER_SIZE,
-                    rowenc::StoredForm::Unmodelled => {
-                        return Err(crate::sql_err!(
-                            crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                            "ANALYZE of a value whose TOAST form is not modelled is not supported"
-                        ));
+                    // A form the model does not size counts as stored
+                    // uncompressed.
+                    rowenc::StoredForm::Inline | rowenc::StoredForm::Unmodelled if computed => {
+                        raw + 4
                     }
-                    rowenc::StoredForm::Inline if computed => raw + 4,
-                    rowenc::StoredForm::Inline => statistics::scalar::stored_value_width(raw),
+                    rowenc::StoredForm::Inline | rowenc::StoredForm::Unmodelled => {
+                        statistics::scalar::stored_value_width(raw)
+                    }
                 } as f64;
                 if raw + 4 > statistics::scalar::WIDTH_THRESHOLD {
                     toowide_count += 1;

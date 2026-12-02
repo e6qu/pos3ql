@@ -502,13 +502,7 @@ impl<'a> Step<'_, '_, 'a> {
             None,
             key.iter().copied(),
             0,
-        )
-        .ok_or_else(|| {
-            crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "a Memoize key with no PostgreSQL size here is not supported"
-            )
-        })?;
+        );
         let stored = cache.store.save_values(cx, key)?;
         let entry = Entry {
             hash,

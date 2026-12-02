@@ -443,6 +443,7 @@ jobs:
           tools/tests/test_generate_snowball_stemmers.py
           tools/tests/test_postgres_regress_diff.py
           tools/tests/test_differential_diagnostics.py
+          tools/tests/test_result_order.py
           tools/tests/test_s3_audit.py
           tools/tests/test_benchmark.py
           tools/tests/test_benchmark_environment.py

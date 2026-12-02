@@ -308,8 +308,7 @@ impl<'a> SortState<'a> {
                     *position - width
                 };
             }
-            let tuples = super::instrument::SortTuples::new(Some(&positions[..count]), 0, false)
-                .ok_or_else(super::instrument::unsized_value)?
+            let tuples = super::instrument::SortTuples::new(Some(&positions[..count]), 0, false)?
                 .computed(super::sole_item_computed(statement.items));
             Some(&*arena.alloc(tuples).map_err(|_| arena_full())?)
         };

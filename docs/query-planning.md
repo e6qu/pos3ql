@@ -10,8 +10,15 @@ pos3ql ports PostgreSQL 18's planner for the shapes listed here, from the
 statistics `ANALYZE` gathers. For those shapes `EXPLAIN` prints the same plan,
 costs and row estimates, and the query returns its rows in the same order.
 A plan with costs that pos3ql cannot reproduce fails with `0A000` naming the
-shape rather than printing invented figures. Shapes still missing are listed
-in [PLAN.md](../PLAN.md#close-application-compatibility-gaps).
+shape rather than printing invented figures.
+
+This guide describes current behavior. Plans, costs, `EXPLAIN` figures and
+row order without `ORDER BY` are not part of pos3ql's
+[public interface](../PLAN.md#the-public-interface): pos3ql will plan for
+object storage, and `EXPLAIN` will print the plan pos3ql runs instead of
+refusing shapes ([PLAN.md](../PLAN.md#match-postgresql-at-the-public-interface)).
+Do not depend on a query returning rows in PostgreSQL's order unless it has an
+`ORDER BY`.
 
 **User example:** after `ANALYZE orders`, `SELECT * FROM orders WHERE
 customer = 17 OR id = 5` reads a bitmap heap scan over a `BitmapOr` of two
@@ -245,7 +252,7 @@ so more than 64 of them fail with `54000`. The genetic search's pool,
 shared by the server's connections one search at a time.
 
 **Outside the search** (never-analyzed tables, row locks, and the shapes
-listed in [PLAN.md](../PLAN.md#close-application-compatibility-gaps)), pos3ql
+listed in [PLAN.md](../PLAN.md#plan-queries-for-object-storage)), pos3ql
 runs its own join order: FROM order, or selectivity order for comma lists; two
 items joined by equalities hash the second (`811`); later items join in
 nested loops. `EXPLAIN` with costs of such a join fails with `0A000` naming the
@@ -345,7 +352,7 @@ index scan read in part counts the rows its filter removed before each row
 the join fetched (`1002`); with `BUFFERS` such a filtered scan, and a join
 stopping early in a `LATERAL` subquery it read whole, fail with `0A000`. Joins outside the search run in the retained reader's own
 nested-loop and hash levels, in FROM order, up to eight items.
-[PLAN.md](../PLAN.md#pause-and-resume-every-query-path) lists the work
+[PLAN.md](../PLAN.md#pause-and-resume-the-remaining-paths) lists the work
 that moves every plan onto pull nodes.
 
 ## Sorting, hashing and memory figures

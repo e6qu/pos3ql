@@ -2027,8 +2027,7 @@ fn first_clause_sort<'a>(
 /// input target and the results of the clauses below) is charged as it
 /// arrives; a sort that outgrows `work_mem` forms its runs where
 /// `dumptuples` does and merges them as `mergeruns` does, which is where
-/// rows with equal keys come out in PostgreSQL's order. A tuple with a value
-/// of no PostgreSQL size here fails with `0A000`.
+/// rows with equal keys come out in PostgreSQL's order.
 #[allow(clippy::too_many_arguments)]
 fn sort_clause_input<'a>(
     order: &mut [usize],
@@ -2074,7 +2073,7 @@ fn sort_clause_input<'a>(
         );
         // SAFETY: only the size escapes the values allocated since `mark`.
         unsafe { arena.rewind_to(mark) };
-        let size = size?.ok_or_else(figures::unsized_row)?;
+        let size = size?;
         if let Some(rows) = sort.push_run(&size) {
             runs[run_count] = rows as u32;
             run_count += 1;
@@ -2218,7 +2217,7 @@ fn window_figures<'a>(
             );
             // SAFETY: only the sizes escape the values allocated since `mark`.
             unsafe { arena.rewind_to(mark) };
-            let size = size?.ok_or_else(figures::unsized_row)?;
+            let size = size?;
             sort.push(&size);
             lengths[row] = size.length;
         }
@@ -2412,15 +2411,10 @@ pub(crate) fn project_window_rows<'a>(
             );
             // SAFETY: only the size escapes the values allocated since `mark`.
             unsafe { arena.rewind_to(mark) };
-            match size? {
-                Some(size) => {
-                    sort.push(&size);
-                    if sort.spilled() {
-                        spills = true;
-                        return Ok(false);
-                    }
-                }
-                None => return Err(figures::unsized_row()),
+            sort.push(&size?);
+            if sort.spilled() {
+                spills = true;
+                return Ok(false);
             }
         }
         Ok(true)
@@ -2749,12 +2743,6 @@ impl<'a> WindowRows<'a> {
         use super::postgres_memory::{
             SortTuples, TuplesortModel, minimal_tuple_len_with_tids, value_written_size,
         };
-        let unsized_value = || {
-            sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "sorting a value with no PostgreSQL size here is not supported"
-            )
-        };
         let count = rows.len();
         let first = rows.start;
         let width = self.rows.first().map_or(0, |row| row.len());
@@ -2782,26 +2770,20 @@ impl<'a> WindowRows<'a> {
             model = model.reuse_array();
         }
         for (row, length) in lengths.iter_mut().enumerate() {
-            let (size, written) = source
-                .with(|sizing| {
-                    let size = minimal_tuple_len_with_tids(
-                        Some(sizing),
-                        self.tuple_columns.iter().map(|&column| value(row, column)),
-                        0,
-                    )?;
-                    let written = match self.tuple_columns {
-                        [only] => {
-                            4 + value_written_size(
-                                Some(sizing),
-                                &value(row, *only),
-                                self.sole_computed,
-                            )?
-                        }
-                        _ => size - 10 + 4,
-                    };
-                    Some((size, written))
-                })
-                .ok_or_else(unsized_value)?;
+            let (size, written) = source.with(|sizing| {
+                let size = minimal_tuple_len_with_tids(
+                    Some(sizing),
+                    self.tuple_columns.iter().map(|&column| value(row, column)),
+                    0,
+                );
+                let written = match self.tuple_columns {
+                    [only] => {
+                        4 + value_written_size(Some(sizing), &value(row, *only), self.sole_computed)
+                    }
+                    _ => size - 10 + 4,
+                };
+                (size, written)
+            });
             *length = size;
             if let Some(run) = model.push(*length, written) {
                 if runs.is_empty() {

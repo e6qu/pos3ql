@@ -1784,8 +1784,7 @@ fn modeled_distinct<'a>(
             ),
             0,
             false,
-        )
-        .ok_or_else(instrument::unsized_value)?
+        )?
         .sort_rows(
             super::postgres_memory::SizeSource { storage, txid },
             arena,
@@ -1863,8 +1862,7 @@ fn modeled_distinct<'a>(
             .alloc_slice_with(held.len(), |_| 0usize)
             .map_err(|_| arena_full())?;
         for (length, row) in lens.iter_mut().zip(held.iter()) {
-            *length = super::postgres_memory::projected_tuple_len(None, row, None)
-                .ok_or_else(instrument::unsized_value)?;
+            *length = super::postgres_memory::projected_tuple_len(None, row, None);
         }
         let order = arena
             .alloc_slice_with(held.len(), |_| 0u32)
@@ -2451,8 +2449,7 @@ pub(crate) fn materialized_rows<'a>(
                 Some(&sort_columns[..sort_column_count]),
                 n_identities,
                 true,
-            )
-            .ok_or_else(instrument::unsized_value)?
+            )?
             .computed(super::sole_item_computed(statement.items)),
         ),
         None => None,
@@ -2836,8 +2833,7 @@ pub(crate) fn materialized_rows<'a>(
         // The tuples PostgreSQL's sort holds: the output columns, the keys
         // that are not among them and the row identities a lock reads.
         let tuples =
-            instrument::SortTuples::new(Some(&columns[..count]), n_identities, bounded.is_some())
-                .ok_or_else(instrument::unsized_value)?
+            instrument::SortTuples::new(Some(&columns[..count]), n_identities, bounded.is_some())?
                 .computed(super::sole_item_computed(statement.items));
         // An incremental sort's batches, which it reports instead of one
         // sort's method and memory.
@@ -3564,11 +3560,8 @@ pub(crate) fn external_materialized_into<'a>(
             && !statement.distinct
             && plan.n_on == 0;
         sorter.size_as_postgres(
-            Some(
-                instrument::SortTuples::new(Some(&columns[..count]), plan.n_identities, bounded)
-                    .ok_or_else(instrument::unsized_value)?
-                    .computed(super::sole_item_computed(statement.items)),
-            ),
+            instrument::SortTuples::new(Some(&columns[..count]), plan.n_identities, bounded)?
+                .computed(super::sole_item_computed(statement.items)),
             (bounded && statement.locking.is_empty() && plan.n_order > 0)
                 .then(|| offset.saturating_add(limit).min(usize::MAX as u64) as usize),
             txid,

@@ -3383,21 +3383,15 @@ pub(crate) fn dispatch<'a>(
             }
             // The bytes a value takes in a tuple (`toast_raw_datum_size`'s
             // stored size): a stored column's short varlena has a one-byte
-            // header, a computed value the four-byte one. A column long
-            // enough to be compressed is refused, as its size depends on
-            // pglz.
+            // header, a computed value the four-byte one. Sizes are pos3ql's
+            // own, not part of the public interface: a value whose TOAST form
+            // or source the model does not track is sized as computed.
             "pg_column_size" => {
                 arity(1)?;
                 let value = eval_full(args[0], arena, params, row, hooks)?;
                 if value.is_null() {
                     return Ok(Datum::Null);
                 }
-                let unsized_value = || {
-                    sql_err!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "pg_column_size of a value with no PostgreSQL size here is not supported"
-                    )
-                };
                 let hint = match super::super::expression_type_identity(args[0], row, hooks)? {
                     super::super::ExpressionTypeIdentity::Known(oid) => Some(oid),
                     super::super::ExpressionTypeIdentity::Unresolved => None,
@@ -3429,8 +3423,7 @@ pub(crate) fn dispatch<'a>(
                     _ => value,
                 };
                 let stored =
-                    crate::sql::query::postgres_memory::stored(Some(&sizing), hint, &sized)
-                        .ok_or_else(unsized_value)?;
+                    crate::sql::query::postgres_memory::stored(Some(&sizing), hint, &sized);
                 let layout = stored.layout;
                 // `toast_datum_size`: a stored datum TOAST compressed or saved
                 // out of line has that size.
@@ -3439,13 +3432,8 @@ pub(crate) fn dispatch<'a>(
                     | crate::storage::rowenc::StoredForm::External { saved: size, .. } => {
                         return Ok(Datum::Int4(size as i32));
                     }
-                    crate::storage::rowenc::StoredForm::Unmodelled => {
-                        return Err(sql_err!(
-                            sqlstate::FEATURE_NOT_SUPPORTED,
-                            "pg_column_size of a value whose TOAST form is not modelled is not supported"
-                        ));
-                    }
-                    crate::storage::rowenc::StoredForm::Inline => {}
+                    crate::storage::rowenc::StoredForm::Unmodelled
+                    | crate::storage::rowenc::StoredForm::Inline => {}
                 }
                 let size = if layout.length > 0 {
                     layout.length as usize
@@ -3455,19 +3443,16 @@ pub(crate) fn dispatch<'a>(
                     let packs = layout.storage != b'p' && stored.payload < 127;
                     let stored_datum = packs
                         && crate::sql::toast::reads_stored_datum(args[0], source, &value)?
-                            .ok_or_else(|| {
-                                sql_err!(
-                                    sqlstate::FEATURE_NOT_SUPPORTED,
-                                    "pg_column_size of a value an aggregate, window function, subquery or function call may pass on from a stored row is not supported"
-                                )
-                            })?;
+                            .unwrap_or(false);
                     if stored_datum {
                         stored.payload + 1
                     } else {
                         stored.payload + 4
                     }
                 } else {
-                    return Err(unsized_value());
+                    // A C string (`cstring`, `unknown`): its bytes and the
+                    // terminator.
+                    crate::storage::statistics::scalar::raw_value_length(&value) + 1
                 };
                 Ok(Datum::Int4(size as i32))
             }

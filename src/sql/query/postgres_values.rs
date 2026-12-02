@@ -6,7 +6,7 @@
 
 use crate::sql::types::{ArrElem, Datum, RangeKind};
 
-use super::postgres_memory::{Sizing, Stored, maxalign, stored};
+use super::postgres_memory::{Sizing, Stored, maxalign, postgres_stored};
 
 /// The bytes of a `jsonb` value after its varlena header. `text` is the
 /// canonical rendering, whose members come in storage order. `None` for text
@@ -644,7 +644,7 @@ pub(crate) fn array_payload(
             nulls = true;
             return Some(());
         }
-        let Stored { payload, .. } = stored(sizing, None, &value)?;
+        let Stored { payload, .. } = postgres_stored(sizing, None, &value)?;
         data = data.next_multiple_of(align)
             + if element_layout.length > 0 {
                 element_layout.length as usize

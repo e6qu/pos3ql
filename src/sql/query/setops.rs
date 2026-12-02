@@ -932,7 +932,7 @@ pub(crate) fn external_set_body_into<'a>(
                 None,
                 0,
                 set_sort_bound(limit_written, with_ties, limit, offset).is_some(),
-            ),
+            )?,
             set_sort_bound(limit_written, with_ties, limit, offset),
             txid,
         );
@@ -1076,12 +1076,16 @@ fn external_set_query<'a>(
             Err(error) => return sql_fail(error),
         };
         sorter.reset();
+        let tuples = match instrument::SortTuples::new(
+            None,
+            0,
+            set_sort_bound(query.limit.is_some(), query.with_ties, limit, offset).is_some(),
+        ) {
+            Ok(tuples) => tuples,
+            Err(error) => return sql_fail(error),
+        };
         sorter.size_as_postgres(
-            instrument::SortTuples::new(
-                None,
-                0,
-                set_sort_bound(query.limit.is_some(), query.with_ties, limit, offset).is_some(),
-            ),
+            tuples,
             set_sort_bound(query.limit.is_some(), query.with_ties, limit, offset),
             txid,
         );
@@ -2696,8 +2700,7 @@ pub(crate) fn sort_set_rows<'a>(
     let keys = &keys[..nk];
     // The sort holds every column of a row; past twice its limit's bound it
     // keeps only a heap of the rows the limit returns, as PostgreSQL's does.
-    let tuples = instrument::SortTuples::new(None, 0, bound.is_some())
-        .ok_or_else(instrument::unsized_value)?;
+    let tuples = instrument::SortTuples::new(None, 0, bound.is_some())?;
     let (_, space) = tuples.sort_rows(
         super::postgres_memory::SizeSource { storage, txid },
         arena,

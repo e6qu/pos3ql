@@ -53,7 +53,7 @@ moving on an idle server.
 
 All SQL CPU work runs on **one SQL CPU worker**. Adding connections or
 `query_workspace_slots` adds concurrent sessions and workspaces, not CPU
-execution workers ([several workers are planned](../PLAN.md#run-sql-on-several-cpu-workers)).
+execution workers ([several workers are planned](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)).
 
 When a command needs an object that is not cached, it can **yield**: it keeps
 its read requests, data owners and original command deadline, and the worker
@@ -321,7 +321,7 @@ cold block of `orders`, other connections run. In object-store mode `SELECT
 | Large-object fast-path calls, login event triggers, manual `CHECKPOINT` | Blocks |
 
 Converting the blocking paths is tracked in
-[PLAN.md](../PLAN.md#pause-and-resume-every-query-path).
+[PLAN.md](../PLAN.md#pause-and-resume-the-remaining-paths).
 
 **Example:** while one connection waits for a cold `orders` column, another
 connection's cached lookup and a third connection's commit can finish. Had

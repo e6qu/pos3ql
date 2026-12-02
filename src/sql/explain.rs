@@ -677,15 +677,6 @@ impl<'a> Plan<'a> {
         mirror_passthrough(nodes, counters);
         buffers_counted(nodes, counters, options.buffers)?;
         self.measured = Some(counters);
-        if counters
-            .iter()
-            .any(|counters| counters.cte_stored == Some(query::instrument::StoredSpace::Unsized))
-        {
-            return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "EXPLAIN ANALYZE of a WITH query returning values without a PostgreSQL storage size is not supported"
-            ));
-        }
         Ok(result)
     }
 
@@ -706,10 +697,8 @@ impl<'a> Plan<'a> {
                 .find_map(|at| measured[at].cte_stored)
         });
         Some(match stored {
-            Some(query::instrument::StoredSpace::Sized { disk, bytes }) => (disk, bytes),
-            Some(query::instrument::StoredSpace::Unsized) | None => {
-                (false, query::postgres_memory::Tuplestore::new().finish().1)
-            }
+            Some(query::instrument::StoredSpace { disk, bytes }) => (disk, bytes),
+            None => (false, query::postgres_memory::Tuplestore::new().finish().1),
         })
     }
 

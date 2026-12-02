@@ -2485,8 +2485,9 @@ pub(crate) enum HeapTuple {
 /// value sized as its declared type in `hints` where that differs from the
 /// datum's own (`name`): a value longer than `TOAST_INDEX_TARGET` is
 /// compressed when pglz shortens it enough, a short one takes a one-byte
-/// header. `None` when a value has no PostgreSQL size here, or the tuple
-/// could only fit after compressing bytes the model does not have.
+/// header. `None` when the tuple could only fit after compressing bytes the
+/// pglz model does not have: whether PostgreSQL raises its size error then
+/// is unknown.
 pub(super) fn btree_tuple_size(
     key: &[Datum],
     hints: &[Option<i32>],
@@ -2505,10 +2506,7 @@ pub(super) fn btree_tuple_size(
         if value.is_null() {
             continue;
         }
-        let Some(stored) = crate::sql::query::postgres_memory::stored(Some(&sizing), *hint, value)
-        else {
-            return Ok(None);
-        };
+        let stored = crate::sql::query::postgres_memory::stored(Some(&sizing), *hint, value);
         let layout = stored.layout;
         let aligned = |offset: usize| {
             offset.next_multiple_of(match layout.alignment {
@@ -2522,16 +2520,11 @@ pub(super) fn btree_tuple_size(
             data = aligned(data) + layout.length as usize;
             continue;
         }
-        // A `name` key is stored as `cstring` (`name_ops`' `opckeytype`).
-        if layout.length == -2 {
-            let Datum::Text(text) = value else {
-                return Ok(None);
-            };
-            data += text.len() + 1;
-            continue;
-        }
+        // A `name` key is stored as `cstring` (`name_ops`' `opckeytype`):
+        // its bytes and the terminator.
         if layout.length != -1 {
-            return Ok(None);
+            data += crate::storage::statistics::scalar::raw_value_length(value) + 1;
+            continue;
         }
         let payload = stored.payload;
         if payload + 4 > TOAST_INDEX_TARGET && matches!(layout.storage, b'x' | b'm') {
@@ -2580,7 +2573,7 @@ fn check_btree_item_size(
     let Some(size) = btree_tuple_size(entry, hints, storage, txid, arena)? else {
         return Err(sql_err!(
             sqlstate::FEATURE_NOT_SUPPORTED,
-            "sizing a btree entry of index \"{}\" holding a value with no PostgreSQL size here is not supported",
+            "an entry of index \"{}\" that fits only if PostgreSQL compresses a value whose compression is not modelled is not supported",
             index_name
         ));
     };

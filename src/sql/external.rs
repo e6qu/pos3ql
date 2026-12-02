@@ -346,11 +346,11 @@ impl ExternalSorter {
     /// rows when a limit bounds it; set after [`Self::reset`].
     pub(crate) fn size_as_postgres(
         &mut self,
-        tuples: Option<crate::sql::query::instrument::SortTuples>,
+        tuples: crate::sql::query::instrument::SortTuples,
         bound: Option<usize>,
         txid: u32,
     ) {
-        self.postgres = tuples;
+        self.postgres = Some(tuples);
         self.bound = bound;
         self.txid = txid;
     }

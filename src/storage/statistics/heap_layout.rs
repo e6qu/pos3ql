@@ -31,7 +31,8 @@ pub(crate) fn tuple_length(values: &[Datum<'_>], schema: &[ColType]) -> usize {
 
 /// [`tuple_length`] of the stored row `bytes`, whose values are `values`: a
 /// value TOAST compressed takes its compressed size, one saved out of line
-/// its 18-byte pointer. A value in a form the model does not size fails.
+/// its 18-byte pointer, and one in a form the model does not size its
+/// uncompressed size (page counts are pos3ql's own, not public interface).
 pub(crate) fn stored_tuple_length(
     bytes: &[u8],
     values: &[Datum<'_>],
@@ -40,12 +41,6 @@ pub(crate) fn stored_tuple_length(
     let mut forms = [StoredForm::Inline; crate::storage::MAX_COLUMNS];
     let forms = &mut forms[..schema.len()];
     crate::storage::rowenc::stored_forms(bytes, schema, forms)?;
-    if forms.contains(&StoredForm::Unmodelled) {
-        return Err(crate::sql_err!(
-            crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-            "sizing the heap pages of a row holding a value whose TOAST form is not modelled is not supported"
-        ));
-    }
     Ok(tuple_length_in_forms(values, schema, forms))
 }
 
@@ -84,8 +79,7 @@ pub(crate) fn tuple_length_in_forms(
                 data += 18;
                 continue;
             }
-            StoredForm::Inline => {}
-            StoredForm::Unmodelled => unreachable!("stored_tuple_length rejects it"),
+            StoredForm::Inline | StoredForm::Unmodelled => {}
         }
         let raw = super::scalar::raw_value_length(value);
         if raw < 0x7f {

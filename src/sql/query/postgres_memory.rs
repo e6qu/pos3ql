@@ -263,13 +263,11 @@ pub(crate) fn varlena_payload(sizing: Option<&Sizing<'_>>, value: &Datum<'_>) ->
         Datum::Int2Vector { raw, .. } => values::vector_payload(raw.len() / 2, 2),
         Datum::OidVector { raw, .. } => values::vector_payload(raw.len() / 4, 4),
         Datum::Record(fields) | Datum::Composite { fields, .. } => {
-            composite_length(fields.iter().map(|field| {
-                if field.value.is_null() {
-                    Some(None)
-                } else {
-                    field_stored(sizing, field).map(Some)
-                }
-            }))? - 4
+            composite_length(
+                fields
+                    .iter()
+                    .map(|field| (!field.value.is_null()).then(|| field_stored(sizing, field))),
+            ) - 4
         }
         _ => return None,
     })
@@ -277,21 +275,19 @@ pub(crate) fn varlena_payload(sizing: Option<&Sizing<'_>>, value: &Datum<'_>) ->
 
 /// The stored form of a composite datum's non-null `field` in the TOAST
 /// form it holds it in: a compressed varlena is stored whole with its
-/// four-byte header, a TOAST pointer with its one-byte header.
-fn field_stored(
-    sizing: Option<&Sizing<'_>>,
-    field: &crate::sql::types::RecordField<'_>,
-) -> Option<Stored> {
+/// four-byte header, a TOAST pointer with its one-byte header, and a form
+/// the model does not size as formed.
+fn field_stored(sizing: Option<&Sizing<'_>>, field: &crate::sql::types::RecordField<'_>) -> Stored {
     use crate::storage::StoredForm;
-    let formed = stored(sizing, Some(field.type_oid), &field.value)?;
+    let formed = stored(sizing, Some(field.type_oid), &field.value);
     let unpacked = |layout: crate::sql::type_layouts::PhysicalLayout| {
         crate::sql::type_layouts::PhysicalLayout {
             storage: b'p',
             ..layout
         }
     };
-    Some(match field.form {
-        StoredForm::Inline => formed,
+    match field.form {
+        StoredForm::Inline | StoredForm::Unmodelled => formed,
         StoredForm::Compressed(size) => Stored {
             layout: unpacked(formed.layout),
             payload: size as usize - 4,
@@ -304,13 +300,33 @@ fn field_stored(
             },
             payload: crate::sql::toast::TOAST_POINTER_SIZE - 1,
         },
-        StoredForm::Unmodelled => return None,
-    })
+    }
 }
 
 /// The stored form of a non-null `value`; `hint` is its type's OID when the
 /// caller knows it (a record's field), which tells a `name` from `text`.
-pub(crate) fn stored(
+///
+/// Sizes are pos3ql's own: they drive its memory accounting and `EXPLAIN`
+/// figures, which are not part of the public interface. A value whose
+/// PostgreSQL layout or size the model does not cover is sized as a plain
+/// varlena of its data ([`raw_value_length`]), so no statement depends on
+/// PostgreSQL's size being modelled.
+///
+/// [`raw_value_length`]: crate::storage::statistics::scalar::raw_value_length
+pub(crate) fn stored(sizing: Option<&Sizing<'_>>, hint: Option<i32>, value: &Datum<'_>) -> Stored {
+    match postgres_stored(sizing, hint, value) {
+        Some(stored) => stored,
+        None => Stored {
+            layout: UNMODELLED_VARLENA,
+            payload: crate::storage::statistics::scalar::raw_value_length(value),
+        },
+    }
+}
+
+/// [`stored`] where the model covers PostgreSQL's layout and size of
+/// `value`, else `None`. Only the TOAST form model, which must not guess
+/// PostgreSQL's choices, needs the distinction.
+pub(crate) fn postgres_stored(
     sizing: Option<&Sizing<'_>>,
     hint: Option<i32>,
     value: &Datum<'_>,
@@ -326,6 +342,15 @@ pub(crate) fn stored(
     };
     Some(Stored { layout, payload })
 }
+
+/// The layout of a value the PostgreSQL model does not size: a varlena with
+/// a four-byte header, `int` aligned.
+const UNMODELLED_VARLENA: PhysicalLayout = PhysicalLayout {
+    length: -1,
+    by_value: false,
+    alignment: b'i',
+    storage: b'p',
+};
 
 /// What a tuple's data holds so far (`heap_compute_data_size`).
 #[derive(Default)]
@@ -369,25 +394,24 @@ impl TupleData {
 /// datum (`heap_form_tuple`, then `HeapTupleHeaderSetDatumLength`).
 const COMPOSITE_HEADER: usize = 23;
 
-/// The length of the composite datum of `fields`: a field is `None` when it
-/// has no PostgreSQL size here and `Some(None)` for NULL.
-fn composite_length(fields: impl Iterator<Item = Option<Option<Stored>>>) -> Option<usize> {
+/// The length of the composite datum of `fields`, `None` for NULL.
+fn composite_length(fields: impl Iterator<Item = Option<Stored>>) -> usize {
     let mut tuple = TupleData::default();
     for field in fields {
-        tuple.push(field?);
+        tuple.push(field);
     }
-    Some(tuple.length(COMPOSITE_HEADER))
+    tuple.length(COMPOSITE_HEADER)
 }
 
 /// The stored form of the value at byte `at` of an encoded row, whose tag is
-/// `tag`: `None` when it has no PostgreSQL size here, `Some(None)` for NULL.
+/// `tag`: `None` for NULL.
 fn stored_projected(
     sizing: Option<&Sizing<'_>>,
     row: &[u8],
     tag: u8,
     at: usize,
     hint: Option<i32>,
-) -> Option<Option<Stored>> {
+) -> Option<Stored> {
     stored_projected_sized(sizing, row, tag, at, hint).0
 }
 
@@ -399,7 +423,7 @@ fn stored_projected_sized(
     tag: u8,
     at: usize,
     hint: Option<i32>,
-) -> (Option<Option<Stored>>, usize) {
+) -> (Option<Stored>, usize) {
     // A value passed on from a stored row is the stored datum: a compressed
     // varlena with its four-byte header, or an 18-byte TOAST pointer.
     let size = || crate::sql::exec::projected_value_size(row, tag, at);
@@ -407,7 +431,7 @@ fn stored_projected_sized(
         crate::storage::rowenc::StoredForm::Inline => {}
         crate::storage::rowenc::StoredForm::Compressed(compressed) => {
             return (
-                Some(Some(Stored {
+                Some(Stored {
                     layout: crate::sql::type_layouts::PhysicalLayout {
                         length: -1,
                         by_value: false,
@@ -415,13 +439,13 @@ fn stored_projected_sized(
                         storage: b'p',
                     },
                     payload: compressed as usize - 4,
-                })),
+                }),
                 size(),
             );
         }
         crate::storage::rowenc::StoredForm::External { .. } => {
             return (
-                Some(Some(Stored {
+                Some(Stored {
                     layout: crate::sql::type_layouts::PhysicalLayout {
                         length: crate::sql::toast::TOAST_POINTER_SIZE as i16,
                         by_value: false,
@@ -429,54 +453,48 @@ fn stored_projected_sized(
                         storage: b'p',
                     },
                     payload: crate::sql::toast::TOAST_POINTER_SIZE,
-                })),
+                }),
                 size(),
             );
         }
-        crate::storage::rowenc::StoredForm::Unmodelled => return (None, size()),
+        // A form the model does not size is sized as formed, below.
+        crate::storage::rowenc::StoredForm::Unmodelled => {}
     }
     if matches!(tag, 19 | 51 | 202 | 204) {
         let size = crate::sql::exec::projected_value_size(row, tag, at);
-        let mut fields = [None::<Stored>; crate::sql::exec::MAX_PROJ];
-        let mut count = 0usize;
-        let stored =
-            crate::sql::exec::try_each_record_field(row, tag, at, &mut |type_oid, tag, at| {
-                *fields.get_mut(count)? = stored_projected(sizing, row, tag, at, Some(type_oid))?;
-                count += 1;
-                Some(())
-            })
-            .and_then(|()| composite_length(fields[..count].iter().map(|&field| Some(field))))
-            .and_then(|length| {
-                Some(Some(Stored {
-                    layout: crate::sql::type_layouts::builtin(2249)?,
-                    payload: length - 4,
-                }))
-            });
-        return (stored, size);
+        let mut tuple = TupleData::default();
+        crate::sql::exec::try_each_record_field(row, tag, at, &mut |type_oid, tag, at| {
+            tuple.push(stored_projected(sizing, row, tag, at, Some(type_oid)));
+            Some(())
+        })
+        .expect("a record tag lists its fields");
+        let stored = Stored {
+            layout: crate::sql::type_layouts::builtin(2249).expect("record has a layout"),
+            payload: tuple.length(COMPOSITE_HEADER) - 4,
+        };
+        return (Some(stored), size);
     }
     if tag == crate::sql::exec::PROJECTED_TEXT_TAG && hint.is_none() {
         let size = crate::sql::exec::projected_value_size(row, tag, at);
-        let stored = crate::sql::type_layouts::builtin(25).map(|layout| {
-            Some(Stored {
-                layout,
-                payload: size - 4,
-            })
-        });
-        return (stored, size);
+        let stored = Stored {
+            layout: crate::sql::type_layouts::builtin(25).expect("text has a layout"),
+            payload: size - 4,
+        };
+        return (Some(stored), size);
     }
     let (value, size) = crate::sql::exec::decode_projected_value(row, tag, at);
     if value.is_null() {
-        return (Some(None), size);
+        return (None, size);
     }
-    (stored(sizing, hint, &value).map(Some), size)
+    (Some(stored(sizing, hint, &value)), size)
 }
 
-/// The stored form of column `column` of an encoded row.
+/// The stored form of column `column` of an encoded row, `None` for NULL.
 pub(crate) fn stored_column(
     sizing: Option<&Sizing<'_>>,
     row: &[u8],
     column: usize,
-) -> Option<Option<Stored>> {
+) -> Option<Stored> {
     let mut at = 2usize;
     for _ in 0..column {
         let tag = row[at];
@@ -489,39 +507,29 @@ pub(crate) fn stored_column(
 
 /// The `t_len` of the minimal tuple (`heap_form_minimal_tuple`) of `values`,
 /// each sized by its own type, followed by `tids` row identities (`ctid`
-/// junk columns a row lock adds); `None` when a value has no PostgreSQL size
-/// here.
+/// junk columns a row lock adds).
 pub(crate) fn minimal_tuple_len_with_tids<'a>(
     sizing: Option<&Sizing<'_>>,
     values: impl Iterator<Item = Datum<'a>>,
     tids: usize,
-) -> Option<usize> {
+) -> usize {
     minimal_tuple_len(
-        values.map(|value| {
-            if value.is_null() {
-                Some(None)
-            } else {
-                stored(sizing, None, &value).map(Some)
-            }
-        }),
+        values.map(|value| (!value.is_null()).then(|| stored(sizing, None, &value))),
         tids,
     )
 }
 
 /// [`minimal_tuple_len_with_tids`] of columns already sized.
-fn minimal_tuple_len(
-    columns: impl Iterator<Item = Option<Option<Stored>>>,
-    tids: usize,
-) -> Option<usize> {
+fn minimal_tuple_len(columns: impl Iterator<Item = Option<Stored>>, tids: usize) -> usize {
     let mut tuple = TupleData::default();
     for column in columns {
-        tuple.push(column?);
+        tuple.push(column);
     }
     for _ in 0..tids {
         tuple.columns += 1;
         tuple.data = align_to(tuple.data, b's') + 6;
     }
-    Some(tuple.length(MINIMAL_TUPLE_HEADER))
+    tuple.length(MINIMAL_TUPLE_HEADER)
 }
 
 /// The `t_len` of the minimal tuple of a projected row's values at
@@ -530,7 +538,7 @@ pub(crate) fn projected_tuple_len(
     sizing: Option<&Sizing<'_>>,
     row: &[u8],
     columns: Option<&[usize]>,
-) -> Option<usize> {
+) -> usize {
     projected_tuple_len_with_tids(sizing, row, columns, 0)
 }
 
@@ -540,7 +548,7 @@ pub(crate) fn projected_tuple_len_with_tids<C: Copy + Into<usize>>(
     row: &[u8],
     columns: Option<&[C]>,
     tids: usize,
-) -> Option<usize> {
+) -> usize {
     if let Some(columns) = columns {
         // One walk over the row for ascending columns: the walk restarts
         // only at a column before the previous one.
@@ -597,33 +605,27 @@ pub(crate) fn datum_written_size(value: Option<Stored>, computed: bool) -> usize
     }
 }
 
-/// [`datum_written_size`] of `value`; `None` when it has no PostgreSQL size
-/// here.
+/// [`datum_written_size`] of `value`.
 pub(crate) fn value_written_size(
     sizing: Option<&Sizing<'_>>,
     value: &Datum<'_>,
     computed: bool,
-) -> Option<usize> {
-    let stored = if value.is_null() {
-        None
-    } else {
-        Some(stored(sizing, None, value)?)
-    };
-    Some(datum_written_size(stored, computed))
+) -> usize {
+    datum_written_size(
+        (!value.is_null()).then(|| stored(sizing, None, value)),
+        computed,
+    )
 }
 
 /// [`datum_written_size`] of the value at `column` of a projected row (the
-/// first when `None`); `None` when it has no PostgreSQL size here.
+/// first when `None`).
 pub(crate) fn sorted_datum_size(
     sizing: Option<&Sizing<'_>>,
     row: &[u8],
     column: Option<usize>,
     computed: bool,
-) -> Option<usize> {
-    Some(datum_written_size(
-        stored_column(sizing, row, column.unwrap_or(0))?,
-        computed,
-    ))
+) -> usize {
+    datum_written_size(stored_column(sizing, row, column.unwrap_or(0)), computed)
 }
 
 /// `work_mem` in bytes, the memory a sort or tuplestore may use.

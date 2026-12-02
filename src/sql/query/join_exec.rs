@@ -961,7 +961,8 @@ impl<'r, 'a> JoinContext<'r, 'a> {
         id: u32,
         extra: &[(usize, usize)],
     ) -> Result<(usize, usize), SqlError> {
-        let mut values = [Datum::Null; 128];
+        // A sorted row holds at most a result's columns.
+        let mut values = [Datum::Null; crate::sql::exec::MAX_PROJ];
         let mut width = 0;
         let mut fits = true;
         self.sort_columns(id, extra, &mut |member| {
@@ -972,38 +973,31 @@ impl<'r, 'a> JoinContext<'r, 'a> {
                 fits = false;
             }
         });
+        if !fits {
+            return Err(crate::sql_err!(
+                crate::sql::eval::sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "a sorted join row holds more than {} columns",
+                crate::sql::exec::MAX_PROJ
+            ));
+        }
         let datum = !extra.is_empty() && width == 1;
-        let sizes = fits
-            .then(|| {
-                super::postgres_memory::SizeSource {
-                    storage: self.storage,
-                    txid: self.txid,
-                }
-                .with(|sizing| {
-                    let length = super::postgres_memory::minimal_tuple_len_with_tids(
-                        Some(sizing),
-                        values[..width].iter().copied(),
-                        0,
-                    )?;
-                    let written = if datum {
-                        4 + super::postgres_memory::value_written_size(
-                            Some(sizing),
-                            &values[0],
-                            false,
-                        )?
-                    } else {
-                        length - 10 + 4
-                    };
-                    Some((length, written))
-                })
-            })
-            .flatten();
-        sizes.ok_or_else(|| {
-            crate::sql_err!(
-                crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                "a join whose rows have no PostgreSQL size here is not supported"
-            )
-        })
+        Ok(super::postgres_memory::SizeSource {
+            storage: self.storage,
+            txid: self.txid,
+        }
+        .with(|sizing| {
+            let length = super::postgres_memory::minimal_tuple_len_with_tids(
+                Some(sizing),
+                values[..width].iter().copied(),
+                0,
+            );
+            let written = if datum {
+                4 + super::postgres_memory::value_written_size(Some(sizing), &values[0], false)
+            } else {
+                length - 10 + 4
+            };
+            (length, written)
+        }))
     }
 }
 
@@ -1791,8 +1785,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
                 None,
                 keys[row].iter().copied(),
                 0,
-            )
-            .ok_or_else(super::instrument::unsized_value)?;
+            );
         }
         let order = workspace
             .alloc_slice_with(keys.len(), |_| 0u32)

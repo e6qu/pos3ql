@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Compare psql data verbatim and diagnostics of every severity with their SQL source positions.
+"""Compare psql data and diagnostics of every severity with their SQL source positions.
+
+Result tables whose row order SQL leaves unspecified are compared as sets
+(`result_order`); every other byte of stdout is compared verbatim.
 
 `sqlstate` compares each diagnostic's severity and SQLSTATE, `verbose` adds
 its primary message and COPY context, and `full` adds every DETAIL, HINT,
@@ -13,6 +16,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from result_order import sort_unordered_tables
 from sql_script import split_sql
 
 
@@ -139,17 +143,26 @@ def normalize_diagnostics(stderr, diagnostics, copy_positions, *, input_diagnost
 
 
 def write_transcript(stdout, byte_count, stderr, diagnostics, copy_positions, output, *,
-                     input_diagnostics):
+                     input_diagnostics, source):
     records = normalize_diagnostics(stderr, diagnostics, copy_positions,
                                     input_diagnostics=input_diagnostics)
-    # Length framing keeps data that resembles these markers unambiguous.
-    output.write(f"STDOUT {byte_count} bytes\n".encode())
+    chunks = []
     copied = 0
     while chunk := stdout.read(64 * 1024):
-        output.write(chunk)
+        chunks.append(chunk)
         copied += len(chunk)
     if copied != byte_count:
         raise ValueError("corpus stdout changed while capturing its transcript")
+    # Sorting an unordered table's records moves whole lines, so the length
+    # is unchanged.
+    text = sort_unordered_tables(
+        b"".join(chunks).decode("utf-8", errors="surrogateescape"), source)
+    data = text.encode("utf-8", errors="surrogateescape")
+    if len(data) != byte_count:
+        raise ValueError("sorting unordered result rows changed the transcript's length")
+    # Length framing keeps data that resembles these markers unambiguous.
+    output.write(f"STDOUT {byte_count} bytes\n".encode())
+    output.write(data)
     output.write(b"\nDIAGNOSTICS\n")
     for record in records:
         output.write((json.dumps(record, ensure_ascii=True) + "\n").encode())
@@ -164,18 +177,17 @@ def main():
     parser.add_argument("--input-diagnostics", choices=("sqlstate", "verbose"), required=True)
     arguments = parser.parse_args()
     try:
+        source = Path(arguments.source).read_bytes().decode("utf-8", errors="surrogateescape")
         with arguments.stdout.open("rb") as stdout:
             write_transcript(
                 stdout,
                 arguments.stdout.stat().st_size,
                 arguments.stderr.read_bytes().decode("utf-8", errors="surrogateescape"),
                 arguments.diagnostics,
-                copy_line_positions(
-                    Path(arguments.source).read_bytes().decode("utf-8", errors="surrogateescape"),
-                    arguments.source,
-                ),
+                copy_line_positions(source, arguments.source),
                 sys.stdout.buffer,
                 input_diagnostics=arguments.input_diagnostics,
+                source=source,
             )
     except (OSError, ValueError) as error:
         parser.exit(1, f"FAIL: corpus transcript: {error}\n")

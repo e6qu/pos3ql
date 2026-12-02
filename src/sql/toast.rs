@@ -1608,7 +1608,7 @@ pub(crate) fn row_forms_as(
         let mut bound = (HEAP_TUPLE_HEADER + values.len().div_ceil(8)).div_ceil(8) * 8;
         let mut sized = true;
         for value in values.iter().filter(|value| !value.is_null()) {
-            match crate::sql::query::postgres_memory::stored(Some(sizing), None, value) {
+            match crate::sql::query::postgres_memory::postgres_stored(Some(sizing), None, value) {
                 Some(stored) if stored.layout.length > 0 => {
                     bound += stored.layout.length as usize + 7;
                 }
@@ -1641,7 +1641,7 @@ pub(crate) fn row_forms_as(
                 continue;
             }
             let Some(stored) =
-                crate::sql::query::postgres_memory::stored(Some(sizing), None, value)
+                crate::sql::query::postgres_memory::postgres_stored(Some(sizing), None, value)
             else {
                 modelled = false;
                 break;

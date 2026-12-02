@@ -22,11 +22,6 @@ fn unsupported(what: &str) -> SqlError {
     )
 }
 
-/// A window whose input tuple pos3ql cannot charge against `work_mem`.
-fn refused(what: &str) -> SqlError {
-    sql_err!(sqlstate::FEATURE_NOT_SUPPORTED, "{what} is not supported")
-}
-
 /// One column of the tuple a window's input sort holds.
 #[derive(Clone, Copy)]
 pub(crate) enum InputColumn<'a> {
@@ -392,13 +387,13 @@ pub(crate) struct RowSize {
 }
 
 /// Sizes the input row `value` yields the columns of, as the sort and the
-/// window's buffer hold it; `None` when a value has no PostgreSQL size here.
+/// window's buffer hold it.
 pub(crate) fn row_size<'a>(
     source: super::postgres_memory::SizeSource<'_>,
     target: &[InputColumn<'a>],
     arena: &'a Arena,
     mut value: impl FnMut(&InputColumn<'a>) -> Result<Datum<'a>, SqlError>,
-) -> Result<Option<RowSize>, SqlError> {
+) -> Result<RowSize, SqlError> {
     let values = arena
         .alloc_slice_with(target.len(), |_| Datum::Null)
         .map_err(|_| arena_full())?;
@@ -406,23 +401,18 @@ pub(crate) fn row_size<'a>(
         *slot = value(column)?;
     }
     Ok(source.with(|sizing| {
-        let length = minimal_tuple_len_with_tids(Some(sizing), values.iter().copied(), 0)?;
+        let length = minimal_tuple_len_with_tids(Some(sizing), values.iter().copied(), 0);
         let written = if let [only] = &*values {
             4 + value_written_size(
                 Some(sizing),
                 only,
                 matches!(target[0], InputColumn::Expression(_)),
-            )?
+            )
         } else {
             length - 10 + 4
         };
-        Some(RowSize { length, written })
+        RowSize { length, written }
     }))
-}
-
-/// The error of `EXPLAIN ANALYZE` over a row with no PostgreSQL size here.
-pub(crate) fn unsized_row() -> SqlError {
-    refused("a window over a value with no PostgreSQL size here")
 }
 
 /// A sort's accounting of a window's input, fed in the scan's order.

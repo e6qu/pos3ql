@@ -87,7 +87,7 @@ an optimistic 200 committed transactions/s; one per batch gives 25. The server
 promises neither these rates nor any batch occupancy.
 
 **CPU.** SQL runs on one CPU worker
-([several workers are planned](../PLAN.md#run-sql-on-several-cpu-workers)). If
+([several workers are planned](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). If
 processing costs an assumed 2 ms per operation, that worker completes at most
 500 operations/s before maintenance and scheduling. Network and CPU ceilings
 cannot simply be added.

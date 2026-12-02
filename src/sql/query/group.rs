@@ -250,7 +250,7 @@ pub(super) fn groups_for_mask<'a>(
         if input_sort.measured() {
             let columns: [usize; GROUPING_INPUT_WIDTH] = core::array::from_fn(|column| column);
             sorter.size_as_postgres(
-                instrument::SortTuples::new(Some(&columns[..sorted_width]), 0, false),
+                instrument::SortTuples::new(Some(&columns[..sorted_width]), 0, false)?,
                 None,
                 txid,
             );
@@ -1295,17 +1295,8 @@ pub(super) fn hashed_order(
         scratch: arena,
     };
     for (length, key) in entry_lens.iter_mut().zip(keys) {
-        *length = super::postgres_memory::projected_tuple_len(
-            Some(&value_sizing),
-            key,
-            Some(positions),
-        )
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "a hash aggregate grouping by a value without a PostgreSQL storage size is not supported"
-                )
-            })?;
+        *length =
+            super::postgres_memory::projected_tuple_len(Some(&value_sizing), key, Some(positions));
     }
     super::hashagg::hashed_group_order(
         storage.plan_build(),
@@ -2558,9 +2549,9 @@ pub(super) fn grouped_rows<'a>(
         // So is the `Sort` over a one-table grouping returned in its hash
         // table's order.
         if modeled || hash_ordered {
-            let tuples = instrument::SortTuples::new(Some(&columns[..count]), 0, bounded.is_some())
-                .ok_or_else(instrument::unsized_value)?
-                .computed(computed);
+            let tuples =
+                instrument::SortTuples::new(Some(&columns[..count]), 0, bounded.is_some())?
+                    .computed(computed);
             let (_, space) = tuples.sort_rows(source, arena, out_rows, bounded, &mut |a, b| {
                 compare(&a, &b)
             })?;

@@ -824,17 +824,11 @@ impl GroupKeys for ProjectedKeys<'_> {
             catalog: Some(&catalog),
             scratch: self.arena,
         };
-        crate::sql::query::postgres_memory::projected_tuple_len(
+        Ok(crate::sql::query::postgres_memory::projected_tuple_len(
             Some(&sizing),
             row,
             Some(self.columns),
-        )
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "a hash aggregate grouping by a value without a PostgreSQL storage size is not supported"
-                )
-            })
+        ))
     }
 
     fn spill_len(&mut self, row: &[u8]) -> Result<usize, SqlError> {

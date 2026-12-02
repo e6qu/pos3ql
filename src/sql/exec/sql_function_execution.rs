@@ -5,7 +5,6 @@ use super::function_execution::FunctionOwner;
 use super::*;
 use crate::mem::lease_pool::SharedSlice;
 use crate::sql::{query, sequence, type_input_plans, type_inputs};
-use crate::storage::StoredForm;
 
 struct StoredSource {
     path: crate::storage::PathContext,
@@ -233,7 +232,6 @@ impl SqlResult {
         txid: u32,
         sequences: &dyn crate::sql::eval::SequenceAccess,
         write: bool,
-        row_form: crate::sql::toast::DatumForm,
         arena: &Arena,
     ) -> Result<(), SqlError> {
         match self {
@@ -248,20 +246,12 @@ impl SqlResult {
                         || source.declared_result(storage, txid, arena),
                         arena,
                     )?;
-                    let (captured, form) = if write {
-                        let coerced = coerce_sql_result(
-                            captured,
-                            source,
-                            storage,
-                            txid,
-                            arena,
-                            Some(sequences),
-                        )?;
-                        (coerced, row_form.converted(&captured, &coerced))
+                    let captured = if write {
+                        coerce_sql_result(captured, source, storage, txid, arena, Some(sequences))?
                     } else {
-                        (captured, row_form)
+                        captured
                     };
-                    value.replace_held(&[captured], &[form])?;
+                    value.replace(&[captured])?;
                     *present = true;
                     *checked = write;
                 }
@@ -290,7 +280,6 @@ impl SqlResult {
                     }
                     let fields = arena
                         .alloc_slice_with(values.len(), |index| crate::sql::types::RecordField {
-                            form: crate::storage::StoredForm::Inline,
                             name: "",
                             type_oid: values[index].type_oid(),
                             type_mod: -1,
@@ -711,37 +700,11 @@ impl SqlExecution {
             } => {
                 let arena = context.arena;
                 if !*present {
-                    return Ok(FunctionOutput::Scalar(
-                        Datum::Null,
-                        crate::sql::toast::DatumForm::Formed,
-                    ));
+                    return Ok(FunctionOutput::Scalar(Datum::Null));
                 }
-                let mut row_form = [crate::sql::toast::DatumForm::Unknown];
-                value.held_forms(&mut row_form)?;
-                let form = match (row_form[0], parsed.program.result) {
-                    (
-                        crate::sql::toast::DatumForm::Stored(stored),
-                        query::RoutineFunctionResult::Query(result),
-                    ) => {
-                        // The caller's argument forms do not reach a body
-                        // run here.
-                        let form = query::sql_function_result_form(
-                            self.source.inlining(&parsed.program),
-                            result,
-                            Some(stored),
-                            &crate::sql::toast::UNRECORDED_ARGUMENTS,
-                        );
-                        if self.source.planned_with_constants {
-                            crate::sql::toast::DatumForm::Formed
-                        } else {
-                            form
-                        }
-                    }
-                    (form, _) => form,
-                };
                 let value = value.read(0, arena)?;
                 if *checked {
-                    return Ok(FunctionOutput::Scalar(value, form));
+                    return Ok(FunctionOutput::Scalar(value));
                 }
                 let txid = context.txn.txid;
                 execute_procedural_query(
@@ -760,9 +723,7 @@ impl SqlExecution {
                         )
                     },
                 )
-                .map(|converted| {
-                    FunctionOutput::Scalar(converted, form.converted(&value, &converted))
-                })
+                .map(FunctionOutput::Scalar)
             }
         };
         if output.is_ok() {
@@ -843,7 +804,7 @@ impl SqlExecution {
                         .as_ref()
                         .map(|saved| (saved.path, saved.view()));
                     let scalar = capture && !self.source.kind.is_set_returning();
-                    let mut emit = |values: &[Datum], forms: &[StoredForm]| {
+                    let mut emit = |values: &[Datum]| {
                         if capture {
                             self.result.capture(
                                 &self.source,
@@ -853,9 +814,6 @@ impl SqlExecution {
                                 txid,
                                 sequences,
                                 false,
-                                crate::sql::toast::DatumForm::Stored(
-                                    forms.first().copied().unwrap_or(StoredForm::Inline),
-                                ),
                                 arena,
                             )
                         } else {
@@ -1007,8 +965,6 @@ impl SqlExecution {
                          sequences: &dyn crate::sql::eval::SequenceAccess,
                          values: &[Datum]| {
                             if capture {
-                                // A `RETURNING` row does not carry its
-                                // values' forms.
                                 self.result.capture(
                                     &self.source,
                                     shape,
@@ -1017,7 +973,6 @@ impl SqlExecution {
                                     txid,
                                     sequences,
                                     true,
-                                    crate::sql::toast::DatumForm::Unknown,
                                     arena,
                                 )
                             } else {

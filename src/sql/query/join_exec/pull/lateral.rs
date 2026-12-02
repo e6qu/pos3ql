@@ -42,9 +42,6 @@ impl<'a> LateralScan<'a> {
                 outer: arena
                     .alloc_slice_with(layout.width, |_| Datum::Null)
                     .map_err(|_| arena_full())?,
-                outer_forms: arena
-                    .alloc_slice_with(layout.width, |_| StoredForm::Inline)
-                    .map_err(|_| arena_full())?,
             },
             offset,
             limit,
@@ -78,19 +75,13 @@ impl<'a> Step<'_, '_, 'a> {
         if record.remaining == 0 {
             return Ok(false);
         }
-        let ScanRecord {
-            node,
-            param,
-            outer,
-            outer_forms,
-        } = &mut record.scan;
-        cx.fill_parameter_row(self.bound, *param, outer, outer_forms);
+        let ScanRecord { node, param, outer } = &mut record.scan;
+        cx.fill_parameter_row(self.bound, *param, outer);
         let outer_row = JoinRow {
             scope: cx.scope,
             values: JoinRowValues::Flat {
                 values: outer,
                 offsets: cx.offsets,
-                forms: Some(outer_forms),
             },
             rowids: &[],
             visible: cx.scope.n,
@@ -119,7 +110,6 @@ impl<'a> Step<'_, '_, 'a> {
             record.projecting = true;
         }
         let mut values = [Datum::Null; crate::sql::query::MAX_PROJ];
-        let mut forms = [StoredForm::Inline; crate::sql::query::MAX_PROJ];
         let row = node.row();
         let width = crate::sql::query::project_row(
             relation.select.items,
@@ -129,7 +119,6 @@ impl<'a> Step<'_, '_, 'a> {
             &[],
             cx.hooks,
             &mut values,
-            &mut forms,
             Some(&outer_row),
         )?;
         debug_assert_eq!(width, relation.widths.len());
@@ -139,13 +128,8 @@ impl<'a> Step<'_, '_, 'a> {
                 values[..width].get(index).copied().unwrap_or(Datum::Null)
             })
             .map_err(|_| arena_full())?;
-        let forms = cx
-            .arena
-            .alloc_slice_copy(&forms[..width])
-            .map_err(|_| arena_full())?;
         self.bound[table] = Some(BaseRow {
             values: output,
-            forms,
             rowid: None,
         });
         record.projecting = false;

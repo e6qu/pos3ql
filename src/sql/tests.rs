@@ -11158,10 +11158,9 @@ fn full_text_values_use_statement_memory_beyond_former_inline_limits() {
 }
 
 #[test]
-fn checkpointed_rows_sort_distinct_with_their_stored_forms() {
-    // Rows read back from checkpointed objects carry their values' stored
-    // forms into a materialized sort; a sort with no ORDER BY keys reads
-    // its keys from the end of each row.
+fn checkpointed_rows_sort_distinct_with_wide_values() {
+    // Rows read back from checkpointed objects feed a materialized sort; a
+    // sort with no ORDER BY keys reads its keys from the end of each row.
     let mut config = test_config("checkpointed-distinct-forms");
     config.memtable_bytes = 256 << 10;
     config.object_store_on = true;
@@ -11193,7 +11192,7 @@ fn checkpointed_rows_sort_distinct_with_their_stored_forms() {
     );
     assert_eq!(
         data_rows(&output),
-        ["2|30", "2|40", "1|82", "2|82", "3|82"],
+        ["2|30", "2|40", "1|3204", "2|3204", "3|3204"],
         "{}",
         String::from_utf8_lossy(&output)
     );
@@ -18415,7 +18414,7 @@ fn ordered_catalog_query_recycles_correlated_subquery_scratch() {
 }
 
 #[test]
-fn toast_forms_the_executor_does_not_carry_are_sized_as_formed() {
+fn pg_column_size_reports_the_formed_size_of_wide_values() {
     let (mut engine, mut budget) = test_engine();
     let setup = run_with(
         &mut engine,
@@ -18425,15 +18424,16 @@ fn toast_forms_the_executor_does_not_carry_are_sized_as_formed() {
          CREATE TABLE copied (a text); \
          SELECT pg_column_size(a), pg_column_size(b) FROM toasted",
     );
-    // The first value is stored compressed, the second as formed.
+    // pos3ql keeps no compressed or out-of-line forms: a value reports its
+    // payload plus the 4-byte length header, however PostgreSQL stored it.
     assert_eq!(
         data_rows(&setup),
-        ["28|1504"],
+        ["1504|1504"],
         "{}",
         String::from_utf8_lossy(&setup)
     );
-    // Stored sizes are not part of the public interface: a value whose
-    // form the model does not track is sized as formed, never refused.
+    // Sizes are not part of the public interface: every value is sized as
+    // formed, never refused.
     for (sql, size) in [
         ("SELECT pg_column_size(max(a)) FROM toasted", "1504"),
         ("SELECT pg_column_size((SELECT a FROM toasted))", "1504"),
@@ -18458,7 +18458,7 @@ fn toast_forms_the_executor_does_not_carry_are_sized_as_formed() {
         "{}",
         String::from_utf8_lossy(&stored)
     );
-    // Sorting, hashing, joining and grouping such values charges them at
+    // Sorting, hashing, joining and grouping wide values charges them at
     // pos3ql's own size; so does `EXPLAIN ANALYZE` over a materialized
     // `WITH` query of values (`jsonpath`) sized without a catalog.
     for sql in [
@@ -63087,7 +63087,7 @@ fn enum_value_identity_legacy_rows_arrays_and_records_keep_original_members() {
         .creation();
     let record = crate::mem::guard::forbid_alloc(|| {
         crate::sql::exec::decode_stored_composite_text(
-            crate::sql::types::CompositeSpelling::plain("(old,old)"),
+            "(old,old)",
             composite_slot,
             2,
             &engine.storage,

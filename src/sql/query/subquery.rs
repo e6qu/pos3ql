@@ -17,7 +17,6 @@ use crate::sql::types::{ColType, Datum, RecordField};
 use crate::sql_err;
 use crate::stack_format;
 use crate::storage::Storage;
-use crate::storage::StoredForm;
 
 use super::{
     AggState, CatalogScopeCols, Chained, QueryScope, SUBQUERY_DEPTH, ScopeCols, ScopeSchema,
@@ -266,7 +265,6 @@ fn composite_slot_witness<'a>(
         )
     })?;
     let mut fields = [RecordField {
-        form: crate::storage::StoredForm::Inline,
         name: "",
         type_oid: 0,
         type_mod: -1,
@@ -276,7 +274,6 @@ fn composite_slot_witness<'a>(
     let mut count = 0;
     for field in definition.active_fields() {
         fields[count] = RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: arena
                 .alloc_str(field.name.as_str())
                 .map_err(|_| arena_full())?,
@@ -349,7 +346,6 @@ fn scope_record_witness<'a>(
         let source = scope.source(table_name)?;
         let columns = scope.source_columns(source);
         let mut fields = [RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -358,7 +354,6 @@ fn scope_record_witness<'a>(
         let mut collations = [Collation::None; MAX_PROJ];
         for (index, column) in columns.iter().enumerate() {
             fields[index] = RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: scope.defs.column_name(source.table, source.first + index),
                 type_oid: storage
                     .routine_type_oid(column.ctype, column.user_type, txid)
@@ -471,7 +466,7 @@ fn external_list_subquery<'a>(
         params,
         outer,
         sequences,
-        &mut |values, _| {
+        &mut |values| {
             if values.len() != projected_columns {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -482,7 +477,6 @@ fn external_list_subquery<'a>(
                 values[0]
             } else {
                 let mut fields = [RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "",
                     type_oid: 0,
                     type_mod: -1,
@@ -490,7 +484,6 @@ fn external_list_subquery<'a>(
                 }; MAX_PROJ];
                 for (column, field) in fields.iter_mut().enumerate().take(row_arity) {
                     *field = RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "",
                         type_oid: row_witness_fields
                             .and_then(|fields| fields.get(column))
@@ -509,13 +502,7 @@ fn external_list_subquery<'a>(
             }
             storage
                 .with_block_store(|blocks| {
-                    sorter.push_projected_by(
-                        storage,
-                        blocks,
-                        1,
-                        |_| Ok((value, StoredForm::Inline)),
-                        &mut compare,
-                    )
+                    sorter.push_projected_by(storage, blocks, 1, |_| Ok(value), &mut compare)
                 })
                 .expect("external subquery run has a block store")
         },
@@ -649,7 +636,7 @@ fn streaming_scalar_subquery<'a>(
         params,
         outer,
         sequences,
-        &mut |values, _| {
+        &mut |values| {
             if values.len() != 1 {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -671,13 +658,7 @@ fn streaming_scalar_subquery<'a>(
             let value = values[0];
             storage
                 .with_block_store(|blocks| {
-                    sorter.push_projected_by(
-                        storage,
-                        blocks,
-                        1,
-                        |_| Ok((value, StoredForm::Inline)),
-                        &mut compare,
-                    )
+                    sorter.push_projected_by(storage, blocks, 1, |_| Ok(value), &mut compare)
                 })
                 .expect("external scalar-subquery run has a block store")
         },
@@ -733,7 +714,7 @@ fn streaming_array_subquery<'a>(
         params,
         outer,
         sequences,
-        &mut |values, _| {
+        &mut |values| {
             if values.len() != 1 {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -743,13 +724,7 @@ fn streaming_array_subquery<'a>(
             count += 1;
             storage
                 .with_block_store(|blocks| {
-                    sorter.push_projected_by(
-                        storage,
-                        blocks,
-                        1,
-                        |_| Ok((values[0], StoredForm::Inline)),
-                        &mut compare,
-                    )
+                    sorter.push_projected_by(storage, blocks, 1, |_| Ok(values[0]), &mut compare)
                 })
                 .expect("external array-subquery run has a block store")
         },
@@ -1255,16 +1230,6 @@ struct SubqueryCollationLookup<'scope, 'definition, 'outer, 'row> {
 }
 
 impl<'a> ColumnLookup<'a> for SubqueryCollationLookup<'_, 'a, '_, 'a> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
-
     fn whole_row_field_metadata(
         &self,
         table: &str,
@@ -1514,7 +1479,6 @@ fn row_subquery_witness<'a>(
     outer: Option<&dyn ColumnLookup<'a>>,
 ) -> Result<Datum<'a>, SqlError> {
     let mut fields = [RecordField {
-        form: crate::storage::StoredForm::Inline,
         name: "",
         type_oid: 0,
         type_mod: -1,
@@ -1540,7 +1504,6 @@ fn row_subquery_witness<'a>(
         for (index, column) in columns[..count].iter().enumerate() {
             let value = catalog_type_witness(storage, txid, column.type_oid)?;
             fields[index] = RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: arena.alloc_str(column.name).map_err(|_| arena_full())?,
                 type_oid: column.type_oid,
                 type_mod: column.type_mod,
@@ -1569,7 +1532,6 @@ fn row_subquery_witness<'a>(
         )?;
         for (index, column) in columns[..count].iter().enumerate() {
             fields[index] = RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: arena.alloc_str(column.name).map_err(|_| arena_full())?,
                 type_oid: column.type_oid,
                 type_mod: column.type_mod,
@@ -1594,7 +1556,6 @@ fn row_subquery_witness<'a>(
             subquery_item_type(storage, txid, expression, scope.as_ref(), outer, arena)?;
         let generated = stack_format!(12, "f{}", index + 1);
         fields[index] = RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: match alias {
                 Some(alias) => alias,
                 None => arena
@@ -2178,7 +2139,7 @@ fn subquery_exists<'a>(
             params,
             outer,
             sequences,
-            &mut |_, _| {
+            &mut |_| {
                 found = true;
                 Ok(())
             },
@@ -4265,7 +4226,7 @@ fn run_scalar_record_subquery<'a>(
         params,
         outer,
         sequences,
-        &mut |row, _| {
+        &mut |row| {
             if row.len() != row_arity {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -4279,7 +4240,6 @@ fn run_scalar_record_subquery<'a>(
                 ));
             }
             let mut fields = [RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "",
                 type_oid: 0,
                 type_mod: -1,
@@ -4287,7 +4247,6 @@ fn run_scalar_record_subquery<'a>(
             }; MAX_PROJ];
             for (column, field_value) in row.iter().copied().enumerate() {
                 fields[column] = RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: witness_fields[column].name,
                     type_oid: witness_fields[column].type_oid,
                     type_mod: witness_fields[column].type_mod,
@@ -4353,7 +4312,7 @@ fn run_record_subquery<'a>(
         params,
         outer,
         sequences,
-        &mut |values, _| {
+        &mut |values| {
             if values.len() != row_arity {
                 return Err(sql_err!(
                     sqlstate::SYNTAX_ERROR,
@@ -4361,7 +4320,6 @@ fn run_record_subquery<'a>(
                 ));
             }
             let mut fields = [RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "",
                 type_oid: 0,
                 type_mod: -1,
@@ -4369,7 +4327,6 @@ fn run_record_subquery<'a>(
             }; MAX_PROJ];
             for (column, value) in values.iter().copied().enumerate() {
                 fields[column] = RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: witness_fields[column].name,
                     type_oid: witness_fields[column].type_oid,
                     type_mod: witness_fields[column].type_mod,
@@ -4537,7 +4494,7 @@ fn run_subquery<'a>(
             params,
             outer,
             sequences,
-            &mut |vals, _| {
+            &mut |vals| {
                 if vals.len() != 1 {
                     return Err(sql_err!(
                         sqlstate::SYNTAX_ERROR,
@@ -5142,7 +5099,7 @@ fn set_record_rows<'a>(
     }
     let record = |values: &mut dyn FnMut(usize) -> Result<Datum<'a>, SqlError>|
      -> Result<Datum<'a>, SqlError> {
-        let mut fields = [RecordField { form: crate::storage::StoredForm::Inline,
+        let mut fields = [RecordField {
             name: "",
             type_oid: 0,
             type_mod: -1,
@@ -5150,7 +5107,7 @@ fn set_record_rows<'a>(
         }; MAX_PROJ];
         for (column, field) in fields[..target.len()].iter_mut().enumerate() {
             let value = values(column)?;
-            *field = RecordField { form: crate::storage::StoredForm::Inline,
+            *field = RecordField {
                 name: names[column],
                 type_oid: target[column].oid(),
                 type_mod: -1,

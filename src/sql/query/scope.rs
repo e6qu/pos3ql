@@ -1039,17 +1039,6 @@ fn left_items<'s, 'd>(
 }
 
 impl<'a> ColumnLookup<'a> for DerivedTableOuter<'_, '_, '_, 'a> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        if let Some(qualifier) = self.sibling_qualifier(qualifier, name) {
-            return left_items(self).stored_form(qualifier, name);
-        }
-        self.answer(qualifier, name, self.target().stored_form(qualifier, name))
-    }
-
     fn suggest_columns(
         &self,
         suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,
@@ -1272,16 +1261,6 @@ pub(crate) struct OuterColumnTypes<'s, 'row>(pub(crate) &'s dyn ColumnLookup<'ro
 pub(crate) struct ResolverColumns<'s>(pub(crate) &'s dyn crate::sql::exec::ColTypeResolver);
 
 impl<'a> ColumnLookup<'a> for ResolverColumns<'_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
-
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
         self.0.resolve(qualifier, name).map(|_| Datum::Null)
     }
@@ -1322,16 +1301,6 @@ impl<'a> ColumnLookup<'a> for ResolverColumns<'_> {
 }
 
 impl<'a> ColumnLookup<'a> for OuterColumnTypes<'_, '_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
-
     fn suggest_columns(
         &self,
         suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,
@@ -1436,16 +1405,6 @@ impl<'a> ColumnLookup<'a> for OuterColumnTypes<'_, '_> {
 }
 
 impl<'a> ColumnLookup<'a> for ScopeTypes<'_, '_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
-
     fn suggest_columns(
         &self,
         suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,
@@ -2788,14 +2747,14 @@ impl<'d> QueryScope<'d> {
             let mut compare = |_left: &[u8], _right: &[u8]| Ok(core::cmp::Ordering::Equal);
             let mut sorter = storage.external_sorter()?;
             sorter.reset();
-            select_rows(&mut |values, forms| {
+            select_rows(&mut |values| {
                 storage
                     .with_block_store(|blocks| {
                         sorter.push_projected_by(
                             storage,
                             blocks,
                             values.len(),
-                            |column| Ok((values[column], forms[column])),
+                            |column| Ok(values[column]),
                             &mut compare,
                         )
                     })
@@ -2812,8 +2771,8 @@ impl<'d> QueryScope<'d> {
             let mut store: *mut &[u8] = core::ptr::null_mut();
             let mut len = 0usize;
             let mut cap = 0usize;
-            select_rows(&mut |values, forms| {
-                let encoded = crate::sql::exec::encode_projected_formed(values, forms, arena)?;
+            select_rows(&mut |values| {
+                let encoded = crate::sql::exec::encode_projected_pub(values, arena)?;
                 if len == cap {
                     let new_cap = if cap == 0 { 8 } else { cap * 2 };
                     let fresh: &mut [&[u8]] = arena

@@ -16,7 +16,7 @@
 //! Thread-locals a scope sets and restores within one call are not carried:
 //! no scope spans a handoff, which happens only between steps.
 
-use crate::sql::{error_position, error_text, eval, exec, guc, query, toast, tzif};
+use crate::sql::{error_position, error_text, eval, exec, guc, query, tzif};
 
 /// The carried values while no thread holds them.
 pub(crate) struct ThreadState {
@@ -36,7 +36,6 @@ pub(crate) struct ThreadState {
     cache: crate::store::cache::ThreadCarry,
     query: query::ThreadCarry,
     write_orders: exec::ThreadCarry,
-    call_results: toast::call_results::ThreadCarry,
 }
 
 // SAFETY: the raw pointers inside are record shape fields in the startup
@@ -68,7 +67,6 @@ impl ThreadState {
             cache: crate::store::cache::take_thread_carry(),
             query: query::take_thread_carry(),
             write_orders: exec::take_thread_carry(),
-            call_results: toast::call_results::take_thread_carry(),
         }
     }
 
@@ -90,7 +88,6 @@ impl ThreadState {
         crate::store::cache::put_thread_carry(self.cache);
         query::put_thread_carry(self.query);
         exec::put_thread_carry(self.write_orders);
-        toast::call_results::put_thread_carry(self.call_results);
     }
 }
 

@@ -251,9 +251,10 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `YAML`. Plan shape, costs, rows, `BUFFERS`, memory and sort figures are not
   compared with PostgreSQL. Fixtures that only compared figures are deleted;
   pos3ql's own plans are covered by tests of its planner.
-- [ ] Fixtures that compare `pg_column_size` of stored values, `relpages`,
-  `reltuples`, `ctid` values, generated OIDs or the physical order of
-  catalog rows check pos3ql's documented values instead.
+- [ ] Fixtures that compare `relpages`, `reltuples`, `ctid` values, generated
+  OIDs or the physical order of catalog rows check pos3ql's documented values
+  instead. (Done: fixtures no longer compare `pg_column_size` of stored
+  values; it reports pos3ql's formed size.)
 
 **Remove refusals that guard only an internal figure:**
 
@@ -298,17 +299,18 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   btree version 4 maximum 2704`, `989`; the partner row of a GiST exclusion
   violation) always appear and name pos3ql's position and scan order.
 - [ ] Delete the code that exists only to reproduce internal figures, once no
-  public behavior depends on it: TOAST stored-form tracking for sizes (with a
-  durable format version change, as rows record the forms), btree
+  public behavior depends on it: btree
   page-split and placement models (`nbtsort`, `nbtsplitloc`), heap placement
   and free-space-map order, `BUFFERS` page models,
   index `relpages` and `reltuples` counting, and tie order in external sorts.
   Keep statistics, the join search and the estimates the planner uses to
   choose plans.
-- [ ] Rewrite the [query planning guide](docs/query-planning.md) and the
-  stored-forms section of the
-  [compatibility guide](docs/postgresql-18-compatibility.md#stored-value-forms-toast)
-  to describe pos3ql's own plans, figures and sizes.
+- [ ] Rewrite the [query planning guide](docs/query-planning.md) to describe
+  pos3ql's own plans, figures and sizes. (The compatibility guide's
+  [large values section](docs/postgresql-18-compatibility.md#large-values-and-their-size-toast)
+  is done: TOAST stored forms are gone; the row-too-big and btree entry
+  errors are decided from the values, and `pg_column_size` reports the formed
+  size.)
 
 **Fix results that differ without an error:**
 

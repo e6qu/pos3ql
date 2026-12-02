@@ -826,13 +826,7 @@ impl CursorQuery {
         sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
         invocations: Option<&crate::sql::query::RoutineInvocationState>,
         frame: &'frame Arena,
-    ) -> Result<
-        (
-            &'frame [Datum<'frame>],
-            &'frame [crate::storage::rowenc::StoredForm],
-        ),
-        SqlError,
-    > {
+    ) -> Result<&'frame [Datum<'frame>], SqlError> {
         let bound = self.bound.as_ref().expect("bound cursor query");
         crate::sql::type_input_plans::with_owner(self.owner, || {
             crate::sql::exec::with_bound_parameter_types(bound.parameter_types, || {
@@ -939,7 +933,6 @@ mod tests {
         let mut source = String::from("SELECT $1, $2");
         let mut text = String::from("captured");
         let fields = [crate::sql::types::RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "label",
             type_oid: crate::sql::types::oid::TEXT,
             type_mod: -1,
@@ -1064,7 +1057,6 @@ mod tests {
         let mut query = CursorQuery::new(&mut budget, 64 << 10).unwrap();
         let mut text = String::from("opening value");
         let fields = [RecordField {
-            form: crate::storage::StoredForm::Inline,
             name: "label",
             type_oid: oid::TEXT,
             type_mod: -1,
@@ -1142,7 +1134,6 @@ mod tests {
         let fields: Vec<_> = names
             .iter()
             .map(|name| RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name,
                 type_oid: oid::TEXT,
                 type_mod: -1,

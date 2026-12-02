@@ -1,7 +1,6 @@
 //! Saved values own reusable byte ranges independently of every statement arena.
 
 use super::*;
-use crate::sql::toast::DatumForm;
 pub(super) struct SavedValues {
     bytes: MutableSlice<u8>,
     length: usize,
@@ -25,47 +24,6 @@ impl SavedValues {
         self.replace_indexed(values.len(), |index| values[index])
     }
 
-    /// Saves a routine's inputs with how each holds its value, which
-    /// [`Self::held_forms`] reads back.
-    pub(super) fn replace_held(
-        &mut self,
-        values: &[Datum<'_>],
-        forms: &[DatumForm],
-    ) -> Result<(), SqlError> {
-        if values.len() != forms.len() {
-            return Err(layout_changed());
-        }
-        let length = projected_row_len_held(values, forms)?;
-        let capacity = length
-            .checked_next_power_of_two()
-            .ok_or_else(full)?
-            .min(self.bytes.max_entries())
-            .max(length);
-        self.bytes.reserve_exact(capacity).map_err(exhausted)?;
-        const ZEROES: [u8; 4096] = [0; 4096];
-        while self.bytes.len() < length {
-            super::super::query::check_timeout()?;
-            let count = (length - self.bytes.len()).min(ZEROES.len());
-            self.bytes
-                .extend_from_slice(&ZEROES[..count])
-                .map_err(exhausted)?;
-        }
-        encode_projected_held_into(values, forms, &mut self.bytes[..length])?;
-        self.length = length;
-        self.width = Some(values.len());
-        Ok(())
-    }
-
-    /// How each saved input holds its value, into `forms`.
-    pub(super) fn held_forms(&self, forms: &mut [DatumForm]) -> Result<(), SqlError> {
-        let width = self.width.ok_or_else(inactive)?;
-        let forms = forms.get_mut(..width).ok_or_else(layout_changed)?;
-        for (column, form) in forms.iter_mut().enumerate() {
-            *form = projected_datum_form(&self.bytes[..self.length], column);
-        }
-        Ok(())
-    }
-
     /// Reads already evaluated values by index, without staging a maximum-width
     /// array when a saved call combines arguments and both transition rows.
     pub(super) fn replace_indexed<'value>(
@@ -79,10 +37,8 @@ impl SavedValues {
             self.width = Some(0);
             return Ok(());
         }
-        // A local value keeps no stored form: its readers treat a value TOAST
-        // may have stored otherwise as not modelled.
-        let formed = |column| Ok((value_at(column), StoredForm::Inline));
-        let length = projected_row_len_by(width, formed)?;
+        let value = |column| Ok(value_at(column));
+        let length = projected_row_len_by(width, value)?;
         let capacity = length
             .checked_next_power_of_two()
             .ok_or_else(full)?
@@ -99,7 +55,7 @@ impl SavedValues {
         }
         // Encoding repeats the same validation before its first write. After
         // successful sizing there is no fallible conversion or helper call.
-        encode_projected_by_into(width, formed, &mut self.bytes[..length])?;
+        encode_projected_by_into(width, value, &mut self.bytes[..length])?;
         self.length = length;
         self.width = Some(width);
         Ok(())
@@ -244,43 +200,11 @@ impl ExpressionProgress {
     }
 }
 
-/// A PL/pgSQL variable's value and how it holds it.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct LocalSlot<'a> {
-    pub(crate) value: Datum<'a>,
-    pub(crate) form: DatumForm,
-}
-
-// The execution control pool's documented per-variable cost: a 32-byte
-// value and its 8-byte form.
-const _: () = assert!(core::mem::size_of::<LocalSlot<'static>>() == 40);
-
-impl<'a> LocalSlot<'a> {
-    pub(crate) const NULL: Self = Self {
-        value: Datum::Null,
-        form: DatumForm::Formed,
-    };
-
-    pub(crate) const fn formed(value: Datum<'a>) -> Self {
-        Self {
-            value,
-            form: DatumForm::Formed,
-        }
-    }
-}
-
-#[cfg(test)]
-impl<'a> PartialEq<Datum<'a>> for LocalSlot<'_> {
-    fn eq(&self, other: &Datum<'a>) -> bool {
-        self.value == *other
-    }
-}
-
 /// Active slots may borrow workspace payloads; suspension saves those bytes and
 /// clears every reference while keeping the original slot reservation and
-/// each variable's form.
+/// each variable's slot.
 pub(super) struct LocalValues<'a> {
-    slots: MutableSlice<LocalSlot<'a>>,
+    slots: MutableSlice<Datum<'a>>,
     saved: SavedValues,
 }
 
@@ -303,7 +227,7 @@ impl<'a> LocalValues<'a> {
     pub(super) fn capture(&mut self) -> Result<(), SqlError> {
         let slots = &self.slots;
         self.saved
-            .replace_indexed(slots.len(), |index| slots[index].value)
+            .replace_indexed(slots.len(), |index| slots[index])
     }
 
     pub(super) fn restore(&mut self, output: &'a Arena) -> Result<(), SqlError> {
@@ -312,7 +236,7 @@ impl<'a> LocalValues<'a> {
             return Err(layout_changed());
         }
         for (slot, value) in self.slots.iter_mut().zip(values.iter()) {
-            slot.value = *value;
+            *slot = *value;
         }
         Ok(())
     }
@@ -324,22 +248,16 @@ impl<'a> LocalValues<'a> {
     pub(super) fn suspend(self) -> LocalValues<'static> {
         assert_eq!(self.saved.width, Some(self.slots.len()));
         LocalValues {
-            slots: self.slots.map_in_place(|slot| LocalSlot {
-                value: Datum::Null,
-                form: slot.form,
-            }),
+            slots: self.slots.map_in_place(|_| Datum::Null),
             saved: self.saved,
         }
     }
 
     pub(super) fn suspend_unused(mut self) -> LocalValues<'static> {
-        assert!(self.slots.iter().all(|slot| slot.value.is_null()));
+        assert!(self.slots.iter().all(|slot| slot.is_null()));
         self.saved.clear();
         LocalValues {
-            slots: self.slots.map_in_place(|slot| LocalSlot {
-                value: Datum::Null,
-                form: slot.form,
-            }),
+            slots: self.slots.map_in_place(|_| Datum::Null),
             saved: self.saved,
         }
     }
@@ -349,10 +267,7 @@ impl LocalValues<'static> {
     pub(super) fn rebind_saved<'out>(self) -> LocalValues<'out> {
         assert_eq!(self.saved.width, Some(self.slots.len()));
         LocalValues {
-            slots: self.slots.map_in_place(|slot| LocalSlot {
-                value: Datum::Null,
-                form: slot.form,
-            }),
+            slots: self.slots.map_in_place(|_| Datum::Null),
             saved: self.saved,
         }
     }
@@ -360,17 +275,14 @@ impl LocalValues<'static> {
     pub(super) fn rebind_unused<'out>(self) -> LocalValues<'out> {
         assert!(self.saved.width.is_none());
         LocalValues {
-            slots: self.slots.map_in_place(|slot| LocalSlot {
-                value: Datum::Null,
-                form: slot.form,
-            }),
+            slots: self.slots.map_in_place(|_| Datum::Null),
             saved: self.saved,
         }
     }
 }
 
 impl<'a> core::ops::Deref for LocalValues<'a> {
-    type Target = [LocalSlot<'a>];
+    type Target = [Datum<'a>];
     fn deref(&self) -> &Self::Target {
         &self.slots
     }

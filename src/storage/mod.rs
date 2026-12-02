@@ -266,7 +266,6 @@ use crate::store::BlockStore;
 use crate::util::StackStr;
 use crate::{sql_err, stack_format};
 
-pub(crate) use rowenc::StoredForm;
 pub(crate) use rowenc::{MAX_COLUMNS, MAX_RELATION_COLUMNS};
 
 const COLUMN_SET_WORDS: usize = MAX_COLUMNS.div_ceil(u64::BITS as usize);
@@ -718,7 +717,7 @@ pub(crate) enum SpilledRowRepresentation<'a> {
 }
 
 /// A PAX row's decoded columns and the table encoding of those leading
-/// columns, which records each value's stored form.
+/// columns.
 #[derive(Clone, Copy)]
 pub(crate) struct SpilledValues<'a> {
     pub(crate) values: &'a [Datum<'a>],
@@ -39280,16 +39279,13 @@ impl Storage {
                         rowenc::decode(bytes, schema, &mut decoded)?;
                         (
                             bytes.len(),
-                            heap_layout::stored_tuple_length(bytes, &decoded[..n_columns], schema)?,
+                            heap_layout::tuple_length(&decoded[..n_columns], schema),
                         )
                     }
                     SpilledRowRepresentation::Values(&crate::storage::SpilledValues {
                         values,
                         encoded,
-                    }) => (
-                        encoded.len(),
-                        heap_layout::stored_tuple_length(encoded, values, schema)?,
-                    ),
+                    }) => (encoded.len(), heap_layout::tuple_length(values, schema)),
                 };
                 packing.add(tuple);
                 rows = rows.saturating_add(1);
@@ -39302,11 +39298,7 @@ impl Storage {
             self.with_row_bytes(table_slot, rowid, home, |bytes| {
                 let mut values = [Datum::Null; MAX_COLUMNS];
                 rowenc::decode(bytes, schema, &mut values)?;
-                packing.add(heap_layout::stored_tuple_length(
-                    bytes,
-                    &values[..n_columns],
-                    schema,
-                )?);
+                packing.add(heap_layout::tuple_length(&values[..n_columns], schema));
                 rows = rows.saturating_add(1);
                 row_bytes = row_bytes.saturating_add(bytes.len() as u64);
                 Ok(())
@@ -39638,11 +39630,10 @@ impl Storage {
         for (position, &row) in sample_rows.iter().enumerate() {
             let mut values = [Datum::Null; MAX_COLUMNS];
             rowenc::decode(row, &schema[..n_columns], &mut values)?;
-            let page = packing.add(heap_layout::stored_tuple_length(
-                row,
+            let page = packing.add(heap_layout::tuple_length(
                 &values[..n_columns],
                 &schema[..n_columns],
-            )?);
+            ));
             if position as u64 == first_new_row && first_new_page.is_none() {
                 first_new_page = Some(page);
             }
@@ -39678,9 +39669,7 @@ impl Storage {
                 &mut |row| {
                     let mut decoded = [Datum::Null; MAX_COLUMNS];
                     rowenc::decode(sample_rows[row], &schema[..n_columns], &mut decoded)?;
-                    let mut forms = [rowenc::StoredForm::Inline; MAX_COLUMNS];
-                    rowenc::stored_forms(sample_rows[row], &schema[..n_columns], &mut forms)?;
-                    Ok((decoded[column], forms[column]))
+                    Ok(decoded[column])
                 },
                 arena,
             )?;
@@ -39744,7 +39733,7 @@ impl Storage {
                     kept,
                     index_total,
                     true,
-                    &mut |row| Ok((keyed[row * width + at], rowenc::StoredForm::Inline)),
+                    &mut |row| Ok(keyed[row * width + at]),
                     arena,
                 )?;
                 let record = AnalyzedColumn::of_index(indexes.stamp(index), key.attribute, image)?
@@ -39781,9 +39770,7 @@ impl Storage {
                 &mut |row| {
                     let mut decoded = [Datum::Null; MAX_COLUMNS];
                     rowenc::decode(inherited_rows[row], &schema[..n_columns], &mut decoded)?;
-                    let mut forms = [rowenc::StoredForm::Inline; MAX_COLUMNS];
-                    rowenc::stored_forms(inherited_rows[row], &schema[..n_columns], &mut forms)?;
-                    Ok((decoded[column], forms[column]))
+                    Ok(decoded[column])
                 },
                 arena,
             )?;
@@ -39953,7 +39940,7 @@ impl Storage {
         sampled: usize,
         total_rows: u64,
         computed: bool,
-        value_at: &mut dyn FnMut(usize) -> Result<(Datum<'w>, rowenc::StoredForm), SqlError>,
+        value_at: &mut dyn FnMut(usize) -> Result<Datum<'w>, SqlError>,
         arena: &'w crate::mem::arena::Arena,
     ) -> Result<(ColumnStatistics, &'w [u8]), SqlError> {
         const REGISTERS: usize = 64;
@@ -40000,7 +39987,7 @@ impl Storage {
         let mut registers = [0u8; REGISTERS];
         for row in 0..sampled {
             crate::sql::query::check_timeout()?;
-            let (value, form) = value_at(row)?;
+            let value = value_at(row)?;
             if value.is_null() {
                 null_count += 1;
                 continue;
@@ -40022,19 +40009,10 @@ impl Storage {
                     crate::sql::query::postgres_memory::varlena_payload(Some(sizing), &value)
                 })
                 .unwrap_or_else(|| statistics::scalar::raw_value_length(&value));
-                // `VARSIZE_ANY` of the datum as stored: a compressed value's
-                // compressed size, a value saved out of line its pointer's.
-                total_width += match form {
-                    rowenc::StoredForm::Compressed(size) => size as usize,
-                    rowenc::StoredForm::External { .. } => crate::sql::toast::TOAST_POINTER_SIZE,
-                    // A form the model does not size counts as stored
-                    // uncompressed.
-                    rowenc::StoredForm::Inline | rowenc::StoredForm::Unmodelled if computed => {
-                        raw + 4
-                    }
-                    rowenc::StoredForm::Inline | rowenc::StoredForm::Unmodelled => {
-                        statistics::scalar::stored_value_width(raw)
-                    }
+                total_width += if computed {
+                    raw + 4
+                } else {
+                    statistics::scalar::stored_value_width(raw)
                 } as f64;
                 if raw + 4 > statistics::scalar::WIDTH_THRESHOLD {
                     toowide_count += 1;
@@ -40057,7 +40035,7 @@ impl Storage {
             let elements = match ctype {
                 ColType::Array(element) if element.to_coltype().has_builtin_ordering() => {
                     statistics::elements::compute(
-                        &mut |row| value_at(row).map(|(value, _)| value),
+                        &mut |row| value_at(row),
                         sampled,
                         target,
                         element,
@@ -40154,7 +40132,7 @@ impl Storage {
             // `compute_tsvector_stats`: the most common lexemes.
             if ctype == ColType::TsVector
                 && let Some(set) = statistics::elements::compute_lexemes(
-                    &mut |row| value_at(row).map(|(value, _)| value),
+                    &mut |row| value_at(row),
                     sampled,
                     target,
                     arena,

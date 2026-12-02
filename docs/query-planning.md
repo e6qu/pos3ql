@@ -316,7 +316,7 @@ general executor restarts the statement.
   row under the snapshot captured when it opened. A rescan finds the
   candidates for the new outer row in the node's own storage, which grows to
   at most twice the most candidates one execution found.
-- A `Materialize` keeps its input's rows, with their stored forms, encoded in
+- A `Materialize` keeps its input's rows encoded in
   `plan_build_bytes` leases and reads them again at each rescan.
 - A hash join keeps its table there too: inner rows and the outer rows it
   saves to later batches are encoded in its store, and its skew buckets,

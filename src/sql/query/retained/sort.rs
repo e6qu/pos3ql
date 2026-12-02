@@ -619,19 +619,16 @@ impl<'a> SortState<'a> {
             ..crate::sql::eval::NO_HOOKS
         };
         let mut values = crate::mem::arena::ArenaList::new(work);
-        let mut forms = crate::mem::arena::ArenaList::new(work);
         for key in self.keys {
             let value = eval_full(key.expression, work, params, row, &hooks)?;
             storage.validate_text_collation(key.collation, &value)?;
             values.push(value).map_err(|_| arena_full())?;
-            forms.push(StoredForm::Inline).map_err(|_| arena_full())?;
         }
         for index in 0..self.outputs.len() {
             if self.postponed(index) {
                 continue;
             }
             let mut projected = [Datum::Null; MAX_PROJ];
-            let mut projected_forms = [StoredForm::Inline; MAX_PROJ];
             let width = project_row(
                 &self.outputs[index..index + 1],
                 scope,
@@ -640,7 +637,6 @@ impl<'a> SortState<'a> {
                 params,
                 &hooks,
                 &mut projected,
-                &mut projected_forms,
                 None,
             )?;
             if width != self.saved_width(index) {
@@ -649,9 +645,8 @@ impl<'a> SortState<'a> {
                     "retained sort item width changed"
                 ));
             }
-            for (value, form) in projected[..width].iter().zip(&projected_forms[..width]) {
+            for value in &projected[..width] {
                 values.push(*value).map_err(|_| arena_full())?;
-                forms.push(*form).map_err(|_| arena_full())?;
             }
         }
         if self.keeps_inputs {
@@ -663,38 +658,27 @@ impl<'a> SortState<'a> {
                 {
                     Some(columns) if !columns.is_empty() || width == 0 => {
                         values.push(Datum::Bool(true)).map_err(|_| arena_full())?;
-                        forms.push(StoredForm::Inline).map_err(|_| arena_full())?;
                         for column in 0..width {
                             values
                                 .push(columns.get(column).copied().unwrap_or(Datum::Null))
                                 .map_err(|_| arena_full())?;
-                            let form = if column < columns.len() {
-                                row.column_form(table, column)?
-                                    .unwrap_or(StoredForm::Inline)
-                            } else {
-                                StoredForm::Inline
-                            };
-                            forms.push(form).map_err(|_| arena_full())?;
                         }
                     }
                     _ => {
                         values.push(Datum::Bool(false)).map_err(|_| arena_full())?;
-                        forms.push(StoredForm::Inline).map_err(|_| arena_full())?;
                         for _ in 0..width {
                             values.push(Datum::Null).map_err(|_| arena_full())?;
-                            forms.push(StoredForm::Inline).map_err(|_| arena_full())?;
                         }
                     }
                 }
             }
         }
         let values = values.as_slice();
-        let forms = forms.as_slice();
-        let length = crate::sql::exec::projected_row_len_formed(values, forms)?;
+        let length = crate::sql::exec::projected_row_len(values)?;
         let bytes = work
             .alloc_slice_with(length, |_| 0u8)
             .map_err(|_| arena_full())?;
-        crate::sql::exec::encode_projected_formed_into(values, forms, bytes)?;
+        crate::sql::exec::encode_projected_into(values, bytes)?;
         Ok(&*bytes)
     }
 
@@ -718,7 +702,7 @@ impl<'a> SortState<'a> {
         &self,
         index: usize,
         frame: &'frame Arena,
-    ) -> Result<(&'frame [Datum<'frame>], &'frame [StoredForm]), SqlError> {
+    ) -> Result<&'frame [Datum<'frame>], SqlError> {
         let ItemPlace::Saved { start, width } = self.items[index] else {
             return Err(sql_err!(
                 sqlstate::INTERNAL_ERROR,
@@ -729,17 +713,13 @@ impl<'a> SortState<'a> {
         let values = frame
             .alloc_slice_with(width, |_| Datum::Null)
             .map_err(|_| arena_full())?;
-        let forms = frame
-            .alloc_slice_with(width, |_| StoredForm::Inline)
-            .map_err(|_| arena_full())?;
-        for (offset, (value, form)) in values.iter_mut().zip(forms.iter_mut()).enumerate() {
+        for (offset, value) in values.iter_mut().enumerate() {
             *value = crate::sql::exec::detach_routine_datum(
                 crate::sql::exec::decode_projected_col_record(row, start + offset, frame)?,
                 frame,
             )?;
-            *form = crate::sql::exec::projected_stored_form(row, start + offset);
         }
-        Ok((values, forms))
+        Ok(values)
     }
 
     /// The current row's input columns as a joined row, for postponed items.
@@ -771,20 +751,11 @@ impl<'a> SortState<'a> {
                 let values = work
                     .alloc_slice_with(scope.row_width(table), |_| Datum::Null)
                     .map_err(|_| arena_full())?;
-                let forms = work
-                    .alloc_slice_with(width, |_| StoredForm::Inline)
-                    .map_err(|_| arena_full())?;
-                for (offset, (value, form)) in
-                    values[..width].iter_mut().zip(forms.iter_mut()).enumerate()
-                {
+                for (offset, value) in values[..width].iter_mut().enumerate() {
                     *value =
                         crate::sql::exec::decode_projected_col_record(row, column + offset, work)?;
-                    *form = crate::sql::exec::projected_stored_form(row, column + offset);
                 }
-                *target = Some(scan::BoundRow::Values {
-                    values,
-                    forms: scan::RowForms::Listed(forms),
-                });
+                *target = Some(scan::BoundRow::Values { values });
             }
             column += width;
         }

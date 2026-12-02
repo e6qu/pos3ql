@@ -20,7 +20,7 @@ use crate::mem::arena::Arena;
 use crate::sql::ast::Collation;
 use crate::sql::eval::{ColumnLookup, EvalHooks, SqlError};
 use crate::sql::types::Datum;
-use crate::storage::{Storage, StoredForm};
+use crate::storage::Storage;
 
 use super::index_paths::join_query::{ModeledJoin, PlannedJoin};
 use super::index_paths::joins::{
@@ -30,9 +30,8 @@ use super::index_paths::joins::{
 use super::scan::{JoinRow, JoinRowValues, PaxReadDemand};
 use super::{QueryScope, arena_full};
 
-/// A flat outer row: its values, each table's offset in them and each
-/// value's stored form.
-type OuterValues<'a> = (&'a [Datum<'a>], &'a [usize], &'a [StoredForm]);
+/// A flat outer row: its values and each table's offset in them.
+type OuterValues<'a> = (&'a [Datum<'a>], &'a [usize]);
 
 mod pull;
 pub(crate) use pull::{ModeledPull, pulls};
@@ -59,9 +58,6 @@ fn node(role: impl FnOnce(u16) -> super::instrument::Role, path: u32) -> super::
 #[derive(Clone, Copy)]
 struct BaseRow<'a> {
     values: &'a [Datum<'a>],
-    /// The stored forms of the relation's columns; empty when every one is
-    /// as `heap_form_tuple` forms it.
-    forms: &'a [StoredForm],
     rowid: Option<u64>,
 }
 
@@ -219,7 +215,7 @@ pub(crate) fn key_hash(
             text,
         } => {
             let decoded = crate::sql::exec::decode_stored_composite_text(
-                *text,
+                text,
                 *slot,
                 *physical_fields,
                 storage,
@@ -411,9 +407,8 @@ pub(super) struct JoinLayout<'a> {
     /// another row leaves the join.
     failed: core::cell::Cell<Option<SqlError>>,
     /// The flat row an expression of several relations is evaluated over,
-    /// allocated once, and its values' stored forms.
+    /// allocated once.
     scratch: core::cell::RefCell<&'a mut [Datum<'a>]>,
-    form_scratch: core::cell::RefCell<&'a mut [StoredForm]>,
 }
 
 impl<'a> JoinLayout<'a> {
@@ -454,11 +449,6 @@ impl<'a> JoinLayout<'a> {
                     .alloc_slice_with(width, |_| Datum::Null)
                     .map_err(|_| arena_full())?,
             ),
-            form_scratch: core::cell::RefCell::new(
-                arena
-                    .alloc_slice_with(width, |_| StoredForm::Inline)
-                    .map_err(|_| arena_full())?,
-            ),
         })
     }
 }
@@ -479,7 +469,6 @@ pub(super) struct JoinContext<'r, 'a> {
     nulls: &'a [&'a [Datum<'a>]],
     failed: &'r core::cell::Cell<Option<SqlError>>,
     scratch: &'r core::cell::RefCell<&'a mut [Datum<'a>]>,
-    form_scratch: &'r core::cell::RefCell<&'a mut [StoredForm]>,
 }
 
 impl<'r, 'a> JoinContext<'r, 'a> {
@@ -488,7 +477,6 @@ impl<'r, 'a> JoinContext<'r, 'a> {
         bound: &[Option<BaseRow<'a>>],
         parameterized_by: Relids,
         values: &mut [Datum<'a>],
-        forms: &mut [StoredForm],
     ) {
         values.fill(Datum::Null);
         for (table, bound) in bound.iter().enumerate().take(self.scope.n) {
@@ -500,7 +488,6 @@ impl<'r, 'a> JoinContext<'r, 'a> {
                 values[start..start + columns.len()].copy_from_slice(columns);
             }
         }
-        self.flat_forms(bound, Some(parameterized_by), forms);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -527,7 +514,6 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             nulls: layout.nulls,
             failed: &layout.failed,
             scratch: &layout.scratch,
-            form_scratch: &layout.form_scratch,
         }
     }
 
@@ -648,28 +634,8 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             if relids.contains(table as u32) {
                 *slot = Some(BaseRow {
                     values: nulls,
-                    forms: &[],
                     rowid: None,
                 });
-            }
-        }
-    }
-
-    /// The stored forms of the bound rows of `relids` (all when `None`) at
-    /// their places in a flat row, into `forms`; every other entry `Inline`.
-    fn flat_forms(
-        &self,
-        bound: &[Option<BaseRow<'a>>],
-        relids: Option<Relids>,
-        forms: &mut [StoredForm],
-    ) {
-        forms.fill(StoredForm::Inline);
-        for (table, row) in bound.iter().enumerate().take(self.scope.n) {
-            if let Some(row) = row
-                && relids.is_none_or(|relids| relids.contains(table as u32))
-            {
-                let start = self.offsets[table];
-                forms[start..start + row.forms.len()].copy_from_slice(row.forms);
             }
         }
     }
@@ -690,14 +656,11 @@ impl<'r, 'a> JoinContext<'r, 'a> {
                 values[start..start + columns.len()].copy_from_slice(columns);
             }
         }
-        let mut forms = self.form_scratch.borrow_mut();
-        self.flat_forms(bound, None, &mut forms);
         let row = JoinRow {
             scope: self.scope,
             values: JoinRowValues::Flat {
                 values,
                 offsets: self.offsets,
-                forms: Some(&forms),
             },
             rowids: &[],
             visible: self.scope.n,
@@ -723,17 +686,11 @@ impl<'r, 'a> JoinContext<'r, 'a> {
                 values[start..start + columns.len()].copy_from_slice(columns);
             }
         }
-        let forms = self
-            .arena
-            .alloc_slice_with(self.width, |_| StoredForm::Inline)
-            .map_err(|_| arena_full())?;
-        self.flat_forms(bound, None, forms);
         let row = JoinRow {
             scope: self.scope,
             values: JoinRowValues::Flat {
                 values,
                 offsets: self.offsets,
-                forms: Some(forms),
             },
             rowids: &[],
             visible: self.scope.n,
@@ -1107,10 +1064,9 @@ fn run_modeled_sorted<'a>(
             let JoinRowValues::Flat {
                 values,
                 offsets: row_offsets,
-                forms: Some(row_forms),
             } = row.values
             else {
-                unreachable!("a modeled join's rows are flat, with their forms")
+                unreachable!("a modeled join's rows are flat")
             };
             offsets = arena
                 .alloc_slice_copy(row_offsets)
@@ -1133,13 +1089,10 @@ fn run_modeled_sorted<'a>(
                 };
             }
             let values = arena.alloc_slice_copy(values).map_err(|_| arena_full())?;
-            let forms = arena
-                .alloc_slice_copy(row_forms)
-                .map_err(|_| arena_full())?;
             let rowids = arena
                 .alloc_slice_copy(row.rowids)
                 .map_err(|_| arena_full())?;
-            held.push((&*values, &*forms, &*rowids, &*key_values))
+            held.push((&*values, &*rowids, &*key_values))
                 .map_err(|_| arena_full())?;
             Ok(true)
         },
@@ -1147,7 +1100,7 @@ fn run_modeled_sorted<'a>(
     let rows = held.as_slice();
     let compare_key = |at: usize, left: u32, right: u32| {
         let (_, collation, flags) = keys[at];
-        let (left, right) = (&rows[left as usize].3[at], &rows[right as usize].3[at]);
+        let (left, right) = (&rows[left as usize].2[at], &rows[right as usize].2[at]);
         let nulls_first = flags & super::index_paths::joins::KEY_NULLS_FIRST != 0;
         Ok::<_, SqlError>(match (left.is_null(), right.is_null()) {
             (true, true) => Ordering::Equal,
@@ -1209,14 +1162,10 @@ fn run_modeled_sorted<'a>(
         out
     };
     for &at in order {
-        let (values, forms, rowids, _) = rows[at as usize];
+        let (values, rowids, _) = rows[at as usize];
         if !visit(&JoinRow {
             scope,
-            values: JoinRowValues::Flat {
-                values,
-                offsets,
-                forms: Some(forms),
-            },
+            values: JoinRowValues::Flat { values, offsets },
             rowids,
             visible: scope.n,
         })? {
@@ -1264,11 +1213,9 @@ pub(super) struct OutputRow<'a> {
     offsets: &'a [usize],
     widths: &'a [usize],
     values: &'a mut [Datum<'a>],
-    forms: &'a mut [StoredForm],
     rowids: &'a mut [Option<u64>],
     written_offsets: &'a [usize],
     written_values: &'a mut [Datum<'a>],
-    written_forms: &'a mut [StoredForm],
     written_rowids: &'a mut [Option<u64>],
 }
 
@@ -1307,18 +1254,12 @@ impl<'a> OutputRow<'a> {
             values: arena
                 .alloc_slice_with(width, |_| Datum::Null)
                 .map_err(|_| arena_full())?,
-            forms: arena
-                .alloc_slice_with(width, |_| StoredForm::Inline)
-                .map_err(|_| arena_full())?,
             rowids: arena
                 .alloc_slice_with(n, |_| None::<u64>)
                 .map_err(|_| arena_full())?,
             written_offsets,
             written_values: arena
                 .alloc_slice_with(written_width, |_| Datum::Null)
-                .map_err(|_| arena_full())?,
-            written_forms: arena
-                .alloc_slice_with(written_width, |_| StoredForm::Inline)
                 .map_err(|_| arena_full())?,
             written_rowids: arena
                 .alloc_slice_with(written.n, |_| None::<u64>)
@@ -1338,15 +1279,12 @@ impl<'a> OutputRow<'a> {
             offsets,
             widths,
             values,
-            forms,
             rowids,
             written_offsets,
             written_values,
-            written_forms,
             written_rowids,
         } = self;
         let n = offsets.len();
-        forms.fill(StoredForm::Inline);
         for table in 0..n {
             let start = offsets[table];
             let columns = widths[table];
@@ -1355,7 +1293,6 @@ impl<'a> OutputRow<'a> {
             if let Some(kept) = model.kept_for[table] {
                 let row = bound[usize::from(kept)].expect("the top join binds every relation");
                 values[start..start + columns].copy_from_slice(&row.values[..columns]);
-                forms[start..start + row.forms.len()].copy_from_slice(row.forms);
                 rowids[table] = row.rowid;
                 continue;
             }
@@ -1367,7 +1304,6 @@ impl<'a> OutputRow<'a> {
             }
             let row = bound[table].expect("the top join binds every relation");
             values[start..start + columns].copy_from_slice(&row.values[..columns]);
-            forms[start..start + row.forms.len()].copy_from_slice(row.forms);
             rowids[table] = row.rowid;
         }
         let Some(nested) = model.nested.as_ref() else {
@@ -1387,8 +1323,6 @@ impl<'a> OutputRow<'a> {
                 let width = widths[members.start];
                 written_values[at..at + width]
                     .copy_from_slice(&values[offsets[members.start]..][..width]);
-                written_forms[at..at + width]
-                    .copy_from_slice(&forms[offsets[members.start]..][..width]);
                 written_rowids[table] = rowids[members.start];
                 continue;
             }
@@ -1398,8 +1332,6 @@ impl<'a> OutputRow<'a> {
                     let width = widths[member];
                     written_values[at..at + width]
                         .copy_from_slice(&values[offsets[member]..][..width]);
-                    written_forms[at..at + width]
-                        .copy_from_slice(&forms[offsets[member]..][..width]);
                     at += width;
                 }
             }
@@ -1407,7 +1339,6 @@ impl<'a> OutputRow<'a> {
                 let nulled =
                     bound[member].is_none_or(|row| core::ptr::eq(row.values, nulls[member]));
                 written_values[at] = Datum::Int4(i32::from(nulled));
-                written_forms[at] = StoredForm::Inline;
                 at += 1;
             }
         }
@@ -1426,7 +1357,6 @@ impl<'a> OutputRow<'a> {
                 values: JoinRowValues::Flat {
                     values: self.values,
                     offsets: self.offsets,
-                    forms: Some(self.forms),
                 },
                 rowids: self.rowids,
                 visible: written.n,
@@ -1436,7 +1366,6 @@ impl<'a> OutputRow<'a> {
                 values: JoinRowValues::Flat {
                     values: self.written_values,
                     offsets: self.written_offsets,
-                    forms: Some(self.written_forms),
                 },
                 rowids: self.written_rowids,
                 visible: written.n,
@@ -1450,10 +1379,9 @@ struct ScanRecord<'a> {
     node: super::scan::PathScan<'a>,
     /// The relations whose values the scan's condition reads.
     param: Relids,
-    /// Their bound values, flat by the query's FROM positions, and those
-    /// values' stored forms; the other relations' values are NULL.
+    /// Their bound values, flat by the query's FROM positions; the other
+    /// relations' values are NULL.
     outer: &'a mut [Datum<'a>],
-    outer_forms: &'a mut [StoredForm],
 }
 
 fn node_pool_full(error: crate::mem::lease_pool::LeaseError) -> SqlError {
@@ -1497,12 +1425,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
                 values[offsets[table]..offsets[table] + columns.len()].copy_from_slice(columns);
             }
         }
-        let forms = self
-            .arena
-            .alloc_slice_with(width, |_| StoredForm::Inline)
-            .map_err(|_| arena_full())?;
-        self.flat_forms(bound, Some(relids), forms);
-        Ok((values, offsets, forms))
+        Ok((values, offsets))
     }
 
     /// How the index scan of `rel` by its path `path`, read in part by a

@@ -1577,62 +1577,52 @@ Differential fixture
 sample words of every language, configurations, dictionary DDL and psql's
 describe output with PostgreSQL 18.6.
 
-## Stored value forms (TOAST)
+## Large values and their size (TOAST)
 
-PostgreSQL stores a wide value compressed (pglz) or out of line (TOAST, "The
-Oversized-Attribute Storage Technique"), and passes that stored datum on
-unchanged; functions such as `pg_column_size` report its stored size. pos3ql
-models the same forms:
+PostgreSQL stores a wide value compressed (pglz or lz4) or out of line in a
+side table (TOAST, "The Oversized-Attribute Storage Technique"). Which of
+those it chose is an internal detail: it never changes a query's result.
+pos3ql does not track it. A value is the same value wherever it came from,
+and every function sees only its contents.
 
-- A stored row over 2032 bytes keeps its widest values compressed or out of
-  line as `heap_toast_insert_or_update` stores them; `pg_column_size`,
-  `relpages` and `ANALYZE` read the stored forms (`966`). A row too wide for a
-  heap page after toasting fails with `row is too big` (`986`). A `tsquery`
-  has plain storage and stays as formed.
-- A stored value keeps its form through column references, binary-coercible
-  casts, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `CASE`, derived tables,
-  sorts, joins, partition scans, `INSERT ... SELECT`, `CREATE TABLE AS`,
-  `REFRESH MATERIALIZED VIEW`, `MERGE` and `UPDATE` (`967`-`969`). pglz reads
-  a `tsvector`, `path` or `polygon` in its stored binary form. A PL/pgSQL
-  special variable such as `TG_TABLE_NAME` and a scalar subquery's value are
-  formed anew, and a datum of unknown form that neither pglz nor lz4 could
-  compress is stored as one formed anew (`981`, `239`).
-- A whole-row reference, `ROW(...)`, a field of either, and a stored
-  composite with its fields (nested composites and array elements included)
-  keep their stored forms (`987`, `990`). A dropped column of a table row type
-  stored before `ALTER TABLE ... DROP COLUMN` is sized by the layout the table
-  keeps when it was fixed-width by-value.
-- A PL/pgSQL variable keeps the datum it is given (`datumTransfer`): a simple
-  expression's result keeps the header the expression gave it (`y := 'lit'`
-  reads 7 bytes, `z := v || ''` 9), a copy of a variable keeps that variable's
-  form, and a query's result (`SELECT INTO`, a `FOR` or `FETCH` row, a
-  procedure's outputs) is read from a result tuple, which packs a short value
-  (`SELECT 'lit' INTO a` reads 4) and keeps a stored value's form (`SELECT big
-  INTO w` reads 44). Records keep their fields' forms, and `FOR` loops over
-  static or `EXECUTE` queries keep each row's forms (`992`).
-- A routine's parameters hold the datums their caller passes (`psize(s)`
-  reads 6, `psize('lit')` 7, `psize(big)` 44), also across retained inputs,
-  saved invocation logs and suspended calls; a binary-coercible conversion
-  keeps the form and a cast function forms a new datum (`psize(c)` of a
-  `char(3)` reads 6). A value a query forms anew, such as `SELECT big || ''
-  INTO w`, reads 3004 through `FOR`, `EXECUTE ... INTO` and `FETCH`, and a
-  cursor's rows keep the forms its query gave them (`992`).
-- `UPDATE ... FROM` and `MERGE` keep the source column's stored form as it
-  reaches a row trigger. View triggers receive a flattened `OLD` row and
-  the written forms in `NEW`. A row moved to another partition carries its
-  value forms into the destination's insert triggers (`1014`).
+What pos3ql keeps from PostgreSQL's behavior is what a client can observe:
 
-Stored sizes are not part of the
-[public interface](../PLAN.md#the-public-interface). A value whose form
-pos3ql does not track, such as an aggregate's result (`SELECT
-pg_column_size(max(a)) FROM t`) or a value `GROUP BY` passes on, is sized as
-formed: `pg_column_size`, `relpages`, `ANALYZE`, sorts, hashes and
-`EXPLAIN ANALYZE` report pos3ql's own size for it instead of failing, and
-PostgreSQL may report a smaller one. One refusal remains because it decides
-an error: a btree entry over 2,704 bytes that fits only if PostgreSQL
-compresses a value whose compression pos3ql does not model fails with
-`0A000` (`an entry of index "i" that fits only if PostgreSQL compresses a
-value whose compression is not modelled is not supported`).
+- A row whose values do not fit a heap page even after PostgreSQL would
+  compress and move them out of line fails with `row is too big` (SQLSTATE
+  `54000`, `986`). pos3ql decides this when the row is written, from the
+  values themselves: it sizes each value as PostgreSQL would form it, applies
+  the `heap_toast_insert_or_update` rules (the 2032-byte threshold, pglz
+  compression, `ALTER TABLE ... SET STORAGE` and `SET COMPRESSION`), and
+  fails if the row still exceeds a page. A column set to `lz4`, whose
+  compressed size pos3ql does not compute, is never refused.
+- A btree entry over 2,704 bytes fails with `index row size ... exceeds btree
+  version 4 maximum 2704` (`989`), also decided from the entry's value. An
+  entry that fits only if PostgreSQL compresses a value whose compression
+  pos3ql does not model fails with `0A000`.
+
+### What `pg_column_size` reports
+
+`pg_column_size(x)` reports the size pos3ql holds the value in, not the size
+PostgreSQL stored. For a fixed-width type that is its width (4 for `int4`).
+For a variable-length type such as `text`, `bytea` or `numeric` it is the
+payload plus a 4-byte length header, and for a `cstring` the raw length plus
+one. A value is never reported compressed or as a pointer to a side table.
+
+PostgreSQL reports the stored size, which is smaller when the value was
+compressed or short enough for a 1-byte header:
+
+```sql
+CREATE TABLE t (v text);
+INSERT INTO t VALUES (repeat('x', 3000));
+SELECT pg_column_size(v), length(v) FROM t;
+-- PostgreSQL: far under 3000 | 3000  (pglz compressed the value)
+-- pos3ql:     3004 | 3000
+```
+
+Use `length`, `octet_length` or `pg_column_size(x) > 0` to test a value, not
+an exact `pg_column_size` of a stored column. Sizes are not part of the
+[public interface](../PLAN.md#the-public-interface); `relpages`, the sizes in
+`ANALYZE`, and the figures of `EXPLAIN ANALYZE` are likewise pos3ql's own.
 
 ## Physical access paths
 

@@ -633,7 +633,7 @@ impl Storage {
 
 impl Storage {
     pub(crate) fn create_routine(
-        &mut self,
+        &self,
         spec: RoutineSpec,
         txid: u32,
     ) -> Result<RoutineChange, SqlError> {

@@ -1138,7 +1138,7 @@ impl DecodedEnum<'_> {
 }
 
 pub(crate) fn apply_enum_payload(
-    storage: &mut crate::storage::Storage,
+    storage: &crate::storage::Storage,
     payload: &[u8],
 ) -> Result<(), SqlError> {
     let definition = decode_enum_payload(payload)?;

@@ -31071,7 +31071,7 @@ fn decode_wal_routine_signature(
 
 // Live rollback, savepoints, and recovered prepared resolution share the
 // exhaustive catalog undo boundary.
-fn rollback_catalog_change(storage: &mut Storage, undo: DdlUndo, txid: u32) {
+fn rollback_catalog_change(storage: &Storage, undo: DdlUndo, txid: u32) {
     match undo {
         DdlUndo::Created(slot) => storage.rollback_create(slot as usize),
         DdlUndo::Dropped(undo) => {

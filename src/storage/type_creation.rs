@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn shared_type_creation_uses_names_without_waiting_for_unrelated_definitions() {
         for kind in KINDS {
-            let mut storage = fixture(TransactionMode::Mvcc);
+            let storage = fixture(TransactionMode::Mvcc);
             let table = storage
                 .create_table(make_def("unrelated_name", &[("id", ColType::Int4, false)]))
                 .unwrap();
@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn shared_type_creation_keeps_retiring_names_until_comment_cleanup() {
         for kind in KINDS {
-            let mut storage = fixture(TransactionMode::Mvcc);
+            let storage = fixture(TransactionMode::Mvcc);
             let table = storage
                 .create_table(make_def("cleanup_name", &[("id", ColType::Int4, false)]))
                 .unwrap();

@@ -1506,7 +1506,7 @@ mod tests {
 
     #[test]
     fn restored_type_identity_rejects_duplicate_births_without_leaking_images() {
-        let mut storage = fixture(1);
+        let storage = fixture(1);
         let schema = SqlName::parse("public").unwrap();
         let name = SqlName::parse("original_domain").unwrap();
         let enumeration = SqlName::parse("restored_enum").unwrap();

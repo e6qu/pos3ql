@@ -85,7 +85,7 @@ impl Storage {
     }
 
     pub(crate) fn replay_sequence_definition(
-        &mut self,
+        &self,
         create: SequenceCreateSpec,
         restart: Option<i64>,
         transaction: u32,
@@ -432,7 +432,7 @@ impl Storage {
     }
 
     pub(crate) fn create_sequence(
-        &mut self,
+        &self,
         create: SequenceCreateSpec,
         transaction: u32,
     ) -> Result<SequenceChange, SqlError> {

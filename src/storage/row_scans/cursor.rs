@@ -554,7 +554,7 @@ mod tests {
         assert_eq!(error.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
         // The pending row must own its bytes across movement and another edit.
         let mut query = Box::new(query);
-        let mut storage = Box::new(storage);
+        let storage = Box::new(storage);
         // A retained plan must not borrow the Storage object or its movable heap.
         storage
             .create_table(make_def("another_relation", &[("n", ColType::Int4, true)]))

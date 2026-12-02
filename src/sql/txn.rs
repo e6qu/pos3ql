@@ -3809,7 +3809,7 @@ impl TxnState {
 
     pub(crate) fn record_catalog_change(
         &mut self,
-        storage: &mut crate::storage::Storage,
+        storage: &crate::storage::Storage,
         undo: DdlUndo,
     ) -> Result<(), SqlError> {
         if let Err(error) = self.record_ddl(storage, undo.clone()) {

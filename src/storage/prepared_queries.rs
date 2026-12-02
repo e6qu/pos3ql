@@ -255,7 +255,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_prepared_trigger(
-        &mut self,
+        &self,
         identity: CatalogPosition,
         spec: TriggerSpec,
         transaction: u32,
@@ -318,7 +318,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_prepared_partition_trigger(
-        &mut self,
+        &self,
         expected: Option<PartitionTriggerImage>,
         image: Option<PartitionTriggerImage>,
         transaction: u32,
@@ -502,7 +502,7 @@ mod tests {
     fn stored_relation_sources_follow_renames_and_reject_unbound_or_reused_lifetimes() {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("bound_items", &[("id", ColType::Int4, false)]))
             .unwrap();
@@ -637,7 +637,7 @@ mod tests {
         config.table_metadata_bytes = 64 << 10;
         config.table_metadata_leases = 128;
         let mut first_budget = test_budget(&config);
-        let mut first = Storage::new(&config, &mut first_budget, 0).unwrap();
+        let first = Storage::new(&config, &mut first_budget, 0).unwrap();
         let first_slot = first
             .create_table(make_def("same_items", &[("id", ColType::Int4, false)]))
             .unwrap();
@@ -656,7 +656,7 @@ mod tests {
             referenced_name: SqlName::parse("same_items").unwrap(),
         };
         let mut second_budget = test_budget(&config);
-        let mut second = Storage::new(&config, &mut second_budget, 0).unwrap();
+        let second = Storage::new(&config, &mut second_budget, 0).unwrap();
         let second_slot = second
             .create_table(make_def("same_items", &[("id", ColType::Int4, false)]))
             .unwrap();

@@ -638,7 +638,7 @@ mod tests {
 
     fn fixture(config: &Config) -> (Storage, usize) {
         let mut budget = test_budget(config);
-        let mut storage = Storage::new(config, &mut budget, 0).unwrap();
+        let storage = Storage::new(config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("publication", &[("id", ColType::Int4, false)]))
             .unwrap();
@@ -854,7 +854,7 @@ mod tests {
     fn statement_row_source_rejects_foreign_storage_before_indexing_its_table_slot() {
         let mut config = test_config();
         config.max_tables = 3;
-        let (mut first, _) = fixture(&config);
+        let (first, _) = fixture(&config);
         first
             .create_table(make_def("second_source", &[("id", ColType::Int4, false)]))
             .unwrap();
@@ -999,7 +999,7 @@ mod tests {
 
     #[test]
     fn row_definition_admission_uses_private_column_count_and_allows_unrelated_edits() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let other = storage
             .create_table(make_def(
                 "other_definition",
@@ -1151,7 +1151,7 @@ mod tests {
 
     #[test]
     fn row_undo_source_wait_releases_owners_and_preserves_unrelated_progress() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let other = storage
             .create_table(make_def("undo_progress", &[("id", ColType::Int4, false)]))
             .unwrap();
@@ -1217,7 +1217,7 @@ mod tests {
 
     #[test]
     fn row_undo_source_survives_definition_changes_but_rejects_retirement_and_database_rebinding() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         crate::mem::guard::forbid_alloc(|| {
             let image = storage.heap.append_row_image(&[Datum::Int4(1)]).unwrap();
             let undo = storage
@@ -1791,7 +1791,7 @@ mod tests {
 
     #[test]
     fn shared_row_publication_defers_definition_waits_without_reserving_other_tables() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let other = storage
             .create_table(make_def(
                 "unrelated_admission",
@@ -2268,7 +2268,7 @@ mod tests {
 
     #[test]
     fn shared_row_publication_rejects_retired_table_preparations() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let location = storage.heap.append_row(&[Datum::Int4(1)]).unwrap();
         let stale = storage
             .prepare_pending_write(table, 1, 7, 1, Some(location), true)

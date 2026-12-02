@@ -704,7 +704,7 @@ mod tests {
 
     #[test]
     fn catalog_lifetime_executable_replay_rejects_invalid_births_before_mutation() {
-        let mut storage = storage();
+        let storage = storage();
         crate::mem::guard::forbid_alloc(|| {
             for birth in [0, MAX_CATALOG_CREATION + 1, u64::MAX] {
                 let mut cast = CastDef::EMPTY;
@@ -888,7 +888,7 @@ mod tests {
 
     #[test]
     fn catalog_lifetime_text_exhaustion_preserves_empty_roots() {
-        let mut storage = storage();
+        let storage = storage();
         let name = SqlName::parse("exhausted_text").unwrap();
         let schema = SqlName::parse("public").unwrap();
         let collation = CollationDefinition {
@@ -959,7 +959,7 @@ mod tests {
 
     #[test]
     fn catalog_lifetime_text_replay_rejects_invalid_births_before_mutation() {
-        let mut storage = storage();
+        let storage = storage();
         let schema = SqlName::parse("public").unwrap();
         let name = SqlName::parse("bad_text_birth").unwrap();
         let collation = CollationDefinition {
@@ -1107,7 +1107,7 @@ mod tests {
 
     #[test]
     fn catalog_lifetime_database_scopes_preserve_clones_and_shared_identifiers() {
-        let mut storage = storage();
+        let storage = storage();
         for (slot, database) in [DatabaseOid::POSTGRES, DatabaseOid::TEMPLATE1]
             .into_iter()
             .enumerate()

@@ -2284,7 +2284,7 @@ mod tests {
             StoredQueryDependencyOwner,
         };
         for kind in KINDS {
-            let (mut storage, related, _, movement) = fixture(kind);
+            let (storage, related, _, movement) = fixture(kind);
             let database = storage.current_database_oid();
             let mut dependencies = StoredQueryDependencies::EMPTY;
             dependencies
@@ -2769,7 +2769,7 @@ mod tests {
     #[test]
     fn captured_type_references_reject_other_catalogs_and_invalid_representations() {
         for kind in KINDS {
-            let (mut storage, table, _, _) = fixture(kind);
+            let (storage, table, _, _) = fixture(kind);
             let (other, _, _, _) = fixture(kind);
             let definition = TableDefBuilder::from_definition(&storage.table_def(table, 0));
             crate::mem::guard::forbid_alloc(|| {
@@ -3031,7 +3031,7 @@ mod tests {
     #[test]
     fn shared_type_move_later_table_wait_releases_earlier_definitions() {
         for kind in KINDS {
-            let (mut storage, first, _, movement) = fixture(kind);
+            let (storage, first, _, movement) = fixture(kind);
             let source = TypePublicationSource::committed(
                 &storage.type_catalog.lock().unwrap(),
                 movement.identity.slot(),
@@ -3358,7 +3358,7 @@ mod tests {
     #[test]
     fn shared_type_move_updates_references_found_only_in_pending_versions() {
         for kind in KINDS {
-            let (mut storage, related, _, movement) = fixture(kind);
+            let (storage, related, _, movement) = fixture(kind);
             let source = TypePublicationSource::committed(
                 &storage.type_catalog.lock().unwrap(),
                 movement.identity.slot(),

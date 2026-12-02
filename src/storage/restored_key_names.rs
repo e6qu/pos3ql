@@ -554,7 +554,7 @@ mod tests {
         config.max_tables = 1;
         config.max_indexes = 1;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             let mut definition = make_def("prepared_key_owner", &[("id", ColType::Int4, false)]);
             definition.columns[0].unique = true;

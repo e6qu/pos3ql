@@ -102,7 +102,7 @@ mod tests {
         config.max_operator_families = 4;
         config.max_operator_classes = 4;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             let schema = SqlName::parse("public").unwrap();
             let name = SqlName::parse("private_key").unwrap();
@@ -244,7 +244,7 @@ mod tests {
         config.max_operator_families = 4;
         config.max_operator_classes = 4;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             let schema = SqlName::parse("public").unwrap();
             let owner = storage.role(0).oid().get();
@@ -374,7 +374,7 @@ mod tests {
         let mut config = test_config();
         config.max_operator_families = 4;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             let schema = SqlName::parse("public").unwrap();
             let owner = storage.role(0).oid().get();

@@ -20858,7 +20858,7 @@ mod stored_dependency_tests {
 
     #[test]
     fn manifest_round_trip_preserves_independent_inline_and_named_key_identities() {
-        let (mut checkpoint, mut storage, inline, config) =
+        let (mut checkpoint, storage, inline, config) =
             index_gc_fixture("constraint-identity-manifest", 16);
         let mut definition = TableDefBuilder::empty();
         definition.schema = SqlName::parse("public").unwrap();
@@ -21617,7 +21617,7 @@ mod stored_dependency_tests {
 
     #[test]
     fn index_file_owners_garbage_collection_retains_old_graph_until_last_owner_and_backup() {
-        let (mut checkpoint, mut storage, table, config) =
+        let (mut checkpoint, storage, table, config) =
             index_gc_fixture("index-gc-retention", 4);
         let old = write_gc_index(&checkpoint, b"old");
         let new = write_gc_index(&checkpoint, b"new");
@@ -21912,7 +21912,7 @@ mod stored_dependency_tests {
 
     #[test]
     fn index_file_owners_garbage_collection_errors_precede_any_deletion() {
-        let (mut checkpoint, mut storage, table, config) = index_gc_fixture("index-gc-errors", 1);
+        let (mut checkpoint, storage, table, config) = index_gc_fixture("index-gc-errors", 1);
         let live = write_gc_index(&checkpoint, b"live");
         let orphan = write_gc_index(&checkpoint, b"orphan");
         storage
@@ -23405,7 +23405,7 @@ mod stored_dependency_tests {
                     + (1 << 20);
                 let saved = {
                     let mut budget = Budget::new(bytes);
-                    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+                    let storage = Storage::new(&config, &mut budget, 0).unwrap();
                     let mut checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
                     let mut definition = TableDefBuilder::empty();
                     definition.schema = SqlName::parse("public").unwrap();

@@ -23,7 +23,7 @@ fn restored_casts_reject_duplicate_births_across_distinct_type_pairs() {
     let mut config = test_config();
     config.max_casts = 8;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let first = CastDef {
         created_at: 41,
         source: RoutineResult::builtin(ColType::Text),
@@ -237,7 +237,7 @@ fn prepared_catalog_rejects_dropped_sources_and_duplicate_lifetimes_atomically()
     let mut config = test_config();
     config.max_collations = 8;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     crate::mem::guard::forbid_alloc(|| {
         let definition = collation(&storage, "saved_collation");
         let undo = storage
@@ -534,7 +534,7 @@ fn restoring_prepared_large_objects_does_not_reserve_a_fresh_identity() {
     let mut config = test_config();
     config.max_large_objects = 2;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     crate::mem::guard::forbid_alloc(|| {
         storage.replace_catalog_sequence_for_test(u64::MAX);
         let oid = LargeObjectOid::parse(40_000).unwrap();
@@ -592,7 +592,7 @@ fn restored_subscription_owners_require_a_role_visible_to_the_reference_transact
     config.max_roles = 4;
     config.max_subscriptions = 1;
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     crate::mem::guard::forbid_alloc(|| {
         let publications = [SqlName::parse("saved_publication").unwrap()];
         let slot = storage

@@ -1282,7 +1282,7 @@ mod tests {
     fn fixture() -> (Storage, usize, usize, usize) {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let parent = storage
             .create_table(make_def(
                 "publication_parent",
@@ -1401,7 +1401,7 @@ mod tests {
 
     #[test]
     fn dependent_publication_composes_two_sources_into_one_target_generation() {
-        let (mut storage, parent, child, other) = fixture();
+        let (storage, parent, child, other) = fixture();
         {
             let revision = storage.reserve_table_definition_revision().unwrap();
             let mut owner = storage.tables[child].definition_mut(revision);
@@ -2050,7 +2050,7 @@ mod tests {
         }
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let child = storage
             .create_table(make_def(
                 "publication_release_child",

@@ -646,7 +646,7 @@ mod tests {
         config.max_tables = 1;
         config.max_indexes = 2;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             let owner = storage
                 .create_table(make_def("toast_owner", &[("value", ColType::Text, false)]))
@@ -741,7 +741,7 @@ mod tests {
         config.max_tables = 1;
         config.max_indexes = 2;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             let (owner, _) = storage
                 .create_role(
@@ -840,7 +840,7 @@ mod tests {
     fn private_index_names_reserve_schema_moves_and_restore_comments_without_partial_edits() {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let target_schema = SqlName::parse("binding_destination").unwrap();
         storage.create_schema(target_schema).unwrap();
         let source = make_def(
@@ -998,9 +998,9 @@ mod tests {
     fn private_index_bindings_do_not_select_a_reused_table_or_another_storage() {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let mut other_budget = test_budget(&config);
-        let mut other = Storage::new(&config, &mut other_budget, 0).unwrap();
+        let other = Storage::new(&config, &mut other_budget, 0).unwrap();
         let definition = make_def(
             "binding_source",
             &[
@@ -1049,7 +1049,7 @@ mod tests {
         for replace in [false, true] {
             let config = test_config();
             let mut budget = test_budget(&config);
-            let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+            let storage = Storage::new(&config, &mut budget, 0).unwrap();
             let definition = make_def(
                 "binding_source",
                 &[
@@ -1152,7 +1152,7 @@ mod tests {
     fn private_index_bindings_follow_their_selected_definition_through_rollback_and_commit() {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def(
                 "binding_source",
@@ -1257,7 +1257,7 @@ mod tests {
     fn prepared_bindings_project_committed_indexes_through_table_moves_and_reordering() {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let destination = SqlName::parse("binding_destination").unwrap();
         storage.create_schema(destination).unwrap();
         let table = storage

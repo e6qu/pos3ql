@@ -1457,6 +1457,9 @@ Background maintenance runs between client messages and while idle, yields to
 queries while it waits for storage, and never removes data active readers,
 prepared transactions or backups need. At 85% heap use eligible writes can wait
 (`Extension`/`CacheCapacity`) for space; reads and commits keep running.
+A read that ran beside other reads on the [SQL workers](operations.md#sql-workers)
+and reaches a volatile call, a commit or a write briefly waits
+(`Extension`/`ExclusiveStep`) to rerun alone; its results are unchanged.
 Journal positions and internal counters never wrap: running out of journal
 positions returns `54000` (`WAL LSN space exhausted`) and catalog reservation
 errors name the exhausted OID range; the [durable format guide](durable-format.md)

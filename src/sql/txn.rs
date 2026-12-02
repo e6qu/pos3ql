@@ -479,6 +479,9 @@ pub struct TxnState {
     /// bookkeeping and target checks require it. Trigger, rule and foreign key
     /// selection follow the worker's `session_replication_role` instead.
     pub replication_apply: bool,
+    /// An exclusive step worked in this transaction, so it may hold effects;
+    /// every later step of it runs exclusively too (see `sql::step_gate`).
+    exclusive_work: bool,
     extension_script: bool,
     snapshot_lsn: Option<u64>,
     snapshot_taken: bool,
@@ -1477,6 +1480,7 @@ impl TxnState {
             deferrable: false,
             sources: TransactionSources::default(),
             replication_apply: false,
+            exclusive_work: false,
             extension_script: false,
             snapshot_lsn: None,
             snapshot_taken: false,
@@ -1784,6 +1788,23 @@ impl TxnState {
         }
     }
 
+    /// Records that an exclusive step works in this transaction, if one is
+    /// active.
+    pub(crate) fn note_exclusive_step(&mut self) {
+        if self.is_active() {
+            self.exclusive_work = true;
+        }
+    }
+
+    /// Whether only an exclusive step may continue this transaction: one
+    /// worked in it, or its commit is under way.
+    pub(crate) fn needs_exclusive_step(&self) -> bool {
+        self.is_active() && self.exclusive_work
+            || self.staged_commit.is_some()
+            || self.commit_admission.is_some()
+            || self.commit_preparation.is_some()
+    }
+
     pub(crate) fn activate_transaction_clock(&mut self) {
         let start = *self
             .transaction_start
@@ -1818,6 +1839,7 @@ impl TxnState {
         self.read_only = control.read_only;
         self.deferrable = control.deferrable;
         self.replication_apply = control.replication_apply;
+        self.exclusive_work = true;
         self.snapshot_lsn = control.snapshot_lsn;
         self.snapshot_taken = control.snapshot_taken;
         self.transaction_start = control.transaction_start;
@@ -3296,6 +3318,11 @@ impl TxnState {
         self.trigger_events.end()
     }
 
+    /// No row event or trigger event was ever queued in this transaction.
+    pub(crate) fn trigger_queue_is_empty(&self) -> bool {
+        self.pending_row_events.entries.is_empty() && self.trigger_events.end() == 0
+    }
+
     pub(crate) fn has_deferred_triggers(&mut self) -> Result<bool, SqlError> {
         Ok(!self.pending_row_events.entries.is_empty() || self.trigger_events.has_waiting()?)
     }
@@ -4051,6 +4078,7 @@ impl TxnState {
         self.deferrable = false;
         self.sources = TransactionSources::default();
         self.replication_apply = false;
+        self.exclusive_work = false;
         self.extension_script = false;
         self.snapshot_lsn = None;
         self.snapshot_taken = false;

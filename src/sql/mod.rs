@@ -86,8 +86,10 @@ pub(crate) mod snowball;
 mod spgist_catalog;
 pub(crate) mod stack_depth;
 pub(crate) mod statistics;
+pub(crate) mod step_gate;
 pub(crate) mod text_parser;
 pub(crate) mod thread_carry;
+
 pub mod timezone;
 mod timezone_abbreviation_data;
 mod timezone_data;
@@ -514,13 +516,13 @@ impl QueryWorkspacePool {
                             config.catalog_image_bytes,
                         )?,
                         row_cursor_buffers: crate::storage::RowCursorBuffers::new(config, budget)?,
-                    record_shapes: {
-                        budget.draw(
-                            exec::record_shape_pool_bytes(config.max_composites),
-                            "query_workspace_record_shapes",
-                        )?;
-                        exec::describe::RecordShapes::new(config.max_composites)
-                    },
+                        record_shapes: {
+                            budget.draw(
+                                exec::record_shape_pool_bytes(config.max_composites),
+                                "query_workspace_record_shapes",
+                            )?;
+                            exec::describe::RecordShapes::new(config.max_composites)
+                        },
 
                         connection_id: 0,
                         database_oid: crate::storage::DatabaseOid::POSTGRES,
@@ -1226,6 +1228,9 @@ pub enum StatementWait {
     Timer,
     /// `DROP_REPLICATION_SLOT ... WAIT` waits for the slot's release.
     ReplicationSlot,
+    /// A shared step stopped before what only an exclusive step may do; the
+    /// statement reruns as an exclusive step.
+    ExclusiveStep,
 }
 
 impl StatementWait {
@@ -1235,6 +1240,8 @@ impl StatementWait {
             Self::Lock
         } else if state.awaits_cache_space() {
             Self::CacheCapacity
+        } else if state.awaits_exclusive_step() {
+            Self::ExclusiveStep
         } else {
             debug_assert!(state == sqlstate::INTERNAL_IO_WAIT);
             Self::ObjectIo
@@ -1340,6 +1347,22 @@ fn calls_routines_outside_queries(statement: &Stmt<'_>, txn: &TxnState) -> bool 
             .actions
             .iter()
             .any(|action| matches!(action, ast::AlterAction::DetachPartition { .. })),
+        _ => false,
+    }
+}
+
+/// Statements a shared step may run (see [`step_gate`]): queries without
+/// row locks or data-modifying `WITH`, and `SHOW`. What they call that only
+/// an exclusive step may do stops them when they reach it.
+fn shared_step_statement(statement: &Stmt<'_>) -> bool {
+    let reads = |with: &[ast::Cte<'_>], locking: &[ast::LockClause<'_>]| {
+        locking.is_empty() && with.iter().all(|cte| cte.dml.is_none())
+    };
+    match statement {
+        Stmt::Select(select) => reads(select.with, select.locking),
+        Stmt::SetQuery(query) => reads(query.with, query.locking),
+        Stmt::Explain { statement, .. } => shared_step_statement(statement),
+        Stmt::Show(_) | Stmt::ShowAll => true,
         _ => false,
     }
 }
@@ -5465,11 +5488,13 @@ impl Engine {
                 crate::storage::SpillReader::budget_bytes(
                     true,
                     config.max_spill_generations_per_table,
+                    config.max_sql_workers,
                 )
             } else if config.temporary_spill_bytes != 0 {
                 crate::storage::SpillReader::budget_bytes(
                     false,
                     config.max_spill_generations_per_table,
+                    config.max_sql_workers,
                 )
             } else {
                 0
@@ -5554,6 +5579,7 @@ impl Engine {
             let reader = crate::storage::SpillReader::new(
                 budget,
                 config.max_spill_generations_per_table,
+                config.max_sql_workers,
                 ckpt.as_ref().map(Checkpointer::block_stack),
                 temporary_spiller
                     .as_ref()
@@ -7627,6 +7653,7 @@ impl Engine {
         guc: &GucState,
         target: txn::CommitTarget,
     ) -> Result<(), SqlError> {
+        step_gate::assert_exclusive("a commit");
         self.check_publication_health()?;
         if txn.concurrent_index.is_some() {
             return Err(sql_err!(
@@ -10824,6 +10851,14 @@ impl Engine {
         responder: &mut Responder,
         boundary: exec::TriggerQueueBoundary,
     ) -> Result<(), SqlError> {
+        // A shared step's reads queue no trigger events; any queued event
+        // fires in an exclusive step.
+        if step_gate::in_shared_step() {
+            if txn.trigger_queue_is_empty() {
+                return Ok(());
+            }
+            step_gate::require_exclusive()?;
+        }
         let _atomic_reads = self.atomic_block_read_scope();
         let _settings = guc::enter_settings_scope(guc);
         exec::fire_constraint_triggers(
@@ -11129,6 +11164,7 @@ impl Engine {
         self.set_commit_progress(CommitProgressMode::Reactor);
     }
 
+    #[cfg(test)]
     pub(crate) fn journal_lsn(&self) -> u64 {
         self.shared.wal.last_lsn()
     }
@@ -13297,7 +13333,7 @@ impl Engine {
             StatementWait::Lock => self.shared.storage.lock_wait_generation(connection),
             StatementWait::ObjectIo => self.lock_generation(),
             StatementWait::CacheCapacity => self.cache_capacity_generation(),
-            StatementWait::ClientOutput | StatementWait::Timer => 0,
+            StatementWait::ClientOutput | StatementWait::Timer | StatementWait::ExclusiveStep => 0,
             StatementWait::ReplicationSlot => self.shared.storage.replication_slot_releases(),
         }
     }
@@ -14558,6 +14594,15 @@ impl Engine {
                     None => report_parse_error(responder, error, text)?,
                 }
                 return Ok(ExecutionStatus::Complete);
+            }
+            // A commit runs alone: a shared step stops before it, and its
+            // exclusive rerun resumes after the last statement.
+            if txn.is_implicit() && self.pending_copy.is_none() && step_gate::in_shared_step() {
+                return Ok(ExecutionStatus::Blocked {
+                    completed_statements: statement_count,
+                    output_mark: responder.mark(),
+                    wait: StatementWait::ExclusiveStep,
+                });
             }
             if !executed_any {
                 responder.empty_query_response()?;
@@ -16713,6 +16758,9 @@ impl Engine {
         guc: &GucState,
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
+        if let Err(error) = step_gate::require_exclusive() {
+            return Ok(Err(error));
+        }
         query::protect_statement_effects();
         let key = write.key();
         loop {
@@ -20258,6 +20306,11 @@ impl Engine {
         guc: &GucState,
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
+        // The attempt that called the routine was rolled back; a shared step
+        // reruns it exclusively before the routine runs.
+        if let Err(error) = step_gate::require_exclusive() {
+            return Ok(Err(error));
+        }
         if let Err(error) = invocations.require_replay() {
             return Ok(Err(error));
         }
@@ -24188,6 +24241,13 @@ impl Engine {
         reset_workspace: bool,
         capture: Option<&'capture mut ReturningCapture<'capture>>,
     ) -> Result<Result<(), SqlError>, WireFull> {
+        // Only queries run in a shared step; anything else stops here, before
+        // it starts, for an exclusive step.
+        if !shared_step_statement(statement)
+            && let Err(error) = step_gate::require_exclusive()
+        {
+            return Ok(Err(error));
+        }
         if reset_workspace {
             self.dml_scratch.clear();
         }
@@ -31802,6 +31862,9 @@ impl EngineShared {
     }
 
     fn atomic_block_read_scope(&self) -> Option<crate::checkpoint::AtomicBlockReadScope> {
+        // An atomic scope never yields, so nothing after it could stop for
+        // an exclusive step.
+        step_gate::assert_exclusive("an atomic block-read scope");
         self.block_reads
             .as_ref()
             .map(crate::checkpoint::BlockReads::atomic_block_read_scope)

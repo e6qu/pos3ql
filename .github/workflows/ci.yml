@@ -328,6 +328,102 @@ jobs:
           if-no-files-found: warn
           retention-days: 1
 
+  # SQL workers run shared statement steps on several threads at once. The
+  # library tests built with ThreadSanitizer (and an instrumented standard
+  # library) check the engine state those steps share; the shards keep each
+  # run inside the 15-minute budget.
+  thread-sanitizer-build:
+    needs: formatting
+    name: thread sanitizer build
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: -Zsanitizer=thread
+      NATIVE_TARGET: aarch64-unknown-linux-gnu
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Cache Rust dependencies
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-tsan-dependencies-${{ hashFiles('Cargo.lock') }}
+      - name: Build the instrumented library test executable
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --no-run --lib --locked --profile native-ci --jobs 4 \
+            --features unit-suite -Zbuild-std --target "$NATIVE_TARGET" \
+            --message-format=json-render-diagnostics \
+            | tee "$RUNNER_TEMP/tsan-test-build.jsonl"
+      - name: Prepare the instrumented test executable
+        run: >-
+          python3 tools/native-test-artifact.py prepare
+          "$RUNNER_TEMP/tsan-test-build.jsonl" "$RUNNER_TEMP/tsan-test-artifact"
+          "$GITHUB_SHA" "$NATIVE_TARGET"
+      - name: Retain the instrumented test executable
+        uses: actions/upload-artifact@v6
+        with:
+          name: tsan-tests-${{ github.sha }}
+          path: ${{ runner.temp }}/tsan-test-artifact/
+          if-no-files-found: error
+          compression-level: 6
+          retention-days: 1
+
+  thread-sanitizer:
+    needs: thread-sanitizer-build
+    name: thread sanitizer (${{ matrix.shard }})
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [workers, storage-rows, storage, runtime]
+    env:
+      NATIVE_TARGET: aarch64-unknown-linux-gnu
+      TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v8
+        with:
+          name: tsan-tests-${{ github.sha }}
+          path: ${{ runner.temp }}/tsan-test-artifact
+      - name: Restore the configured test stack
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import tomllib
+          configuration = tomllib.loads(Path(".cargo/config.toml").read_text())
+          stack = configuration["env"]["RUST_MIN_STACK"]["value"]
+          if not isinstance(stack, str) or not stack.isdecimal() or int(stack) <= 0:
+              raise SystemExit("RUST_MIN_STACK must be an explicit positive byte count")
+          with open(os.environ["GITHUB_ENV"], "a") as environment:
+              environment.write(f"RUST_MIN_STACK={stack}\n")
+          PY
+      - name: Run the shard under ThreadSanitizer
+        shell: bash
+        run: |
+          binary=$(python3 tools/native-test-artifact.py verify \
+            "$RUNNER_TEMP/tsan-test-artifact" "$GITHUB_SHA" "$NATIVE_TARGET")
+          # Server tests share process signals, so they run one at a time.
+          case "${{ matrix.shard }}" in
+            workers) filters=(server:: sql::thread_carry --test-threads=1) ;;
+            storage-rows) filters=(storage::row_ storage::heap_ storage::snapshot_
+                                   --test-threads=2) ;;
+            storage) filters=(storage:: --skip storage::row_ --skip storage::heap_
+                              --skip storage::snapshot_ --test-threads=2) ;;
+            runtime) filters=(mem:: store:: checkpoint:: object_store:: pg:: --test-threads=2) ;;
+          esac
+          python3 tools/test_command.py "$binary" "${filters[@]}"
+
   heap-aliasing:
     needs: formatting
     runs-on: ubuntu-latest

@@ -7860,30 +7860,30 @@ fn reader_scratch_is_synchronized_and_startup_bounded() {
     });
 
     let max_spill_generations = 1;
-    let expected_budget = SpillReader::budget_bytes(false, max_spill_generations);
+    let expected_budget = SpillReader::budget_bytes(false, max_spill_generations, 1);
     let mut spill_budget = Budget::new(expected_budget);
-    let spill = SpillReader::new(&mut spill_budget, max_spill_generations, None, None).unwrap();
+    let spill = SpillReader::new(&mut spill_budget, max_spill_generations, 1, None, None).unwrap();
     assert_eq!(spill_budget.used(), expected_budget);
-    assert_eq!(spill.scratch.len(), 2);
-    assert_eq!(spill.scan_contexts.len(), SCAN_CONTEXTS);
-    assert_eq!(spill.cursor_contexts.len(), MAX_ROW_WALK_NESTING);
+    assert_eq!(spill.local().scratch.len(), 2);
+    assert_eq!(spill.local().scan_contexts.len(), SCAN_CONTEXTS);
+    assert_eq!(spill.local().cursor_contexts.len(), MAX_ROW_WALK_NESTING);
     std::thread::scope(|scope| {
         for worker in 0..4 {
             let spill = &spill;
             scope.spawn(move || {
                 for _ in 0..1_000 {
-                    let mut scratch = spill.scratch[worker % 2]
+                    let mut scratch = spill.local().scratch[worker % 2]
                         .lock()
                         .expect("spill row scratch lock poisoned");
                     scratch.index_buf[worker] = scratch.index_buf[worker].wrapping_add(1);
                     drop(scratch);
-                    let mut context = spill.scan_contexts[0]
+                    let mut context = spill.local().scan_contexts[0]
                         .lock()
                         .expect("spill scan context lock poisoned");
                     let count = u64::from_le_bytes(context.index_buf[..8].try_into().unwrap());
                     context.index_buf[..8].copy_from_slice(&(count + 1).to_le_bytes());
                     drop(context);
-                    spill.cursor_contexts[worker]
+                    spill.local().cursor_contexts[worker]
                         .lock()
                         .expect("spill cursor lock poisoned")[0]
                         .ordinal += 1;
@@ -7901,7 +7901,7 @@ fn reader_scratch_is_synchronized_and_startup_bounded() {
     );
     assert_eq!(
         u64::from_le_bytes(
-            spill.scan_contexts[0]
+            spill.local().scan_contexts[0]
                 .lock()
                 .expect("spill scan context lock poisoned")
                 .index_buf[..8]
@@ -7912,14 +7912,14 @@ fn reader_scratch_is_synchronized_and_startup_bounded() {
     );
     for worker in 0..4 {
         assert_eq!(
-            spill.scratch[worker % 2]
+            spill.local().scratch[worker % 2]
                 .lock()
                 .expect("spill row scratch lock poisoned")
                 .index_buf[worker],
             232
         );
         assert_eq!(
-            spill.cursor_contexts[worker]
+            spill.local().cursor_contexts[worker]
                 .lock()
                 .expect("spill cursor lock poisoned")[0]
                 .ordinal,
@@ -7930,8 +7930,8 @@ fn reader_scratch_is_synchronized_and_startup_bounded() {
 
 #[test]
 fn atomic_block_reads_scan_images_resume_without_any_backing_store() {
-    let mut budget = Budget::new(SpillReader::budget_bytes(false, 2));
-    let reader = SpillReader::new(&mut budget, 2, None, None).unwrap();
+    let mut budget = Budget::new(SpillReader::budget_bytes(false, 2, 1));
+    let reader = SpillReader::new(&mut budget, 2, 1, None, None).unwrap();
     let handle = |byte| crate::store::SstHandle {
         index: crate::store::BlockId([byte; 32]),
         filter: crate::store::BlockId([byte + 1; 32]),
@@ -7957,7 +7957,7 @@ fn atomic_block_reads_scan_images_resume_without_any_backing_store() {
     }
     let first_relation = relation(&first_handles);
     let second_relation = relation(&second_handles);
-    let mut context = reader.scan_contexts[0].lock().unwrap();
+    let mut context = reader.local().scan_contexts[0].lock().unwrap();
     crate::mem::guard::forbid_alloc(|| {
         for (handle, rowid, lsn, value) in [(first, 1u64, 7u64, b"one"), (second, 2, 9, b"two")] {
             let slot = context.reserve_image(ScanBlockImage {
@@ -8021,7 +8021,7 @@ fn atomic_block_reads_scan_images_resume_without_any_backing_store() {
             Some((crate::store::SstKey::at(3, 11), false, 3))
         );
     });
-    assert_eq!(budget.used(), SpillReader::budget_bytes(false, 2));
+    assert_eq!(budget.used(), SpillReader::budget_bytes(false, 2, 1));
 }
 
 #[test]
@@ -8086,35 +8086,35 @@ fn atomic_block_reads_scan_frame_reuse_invalidates_cursor_and_column_claims() {
 
 #[test]
 fn atomic_block_reads_scratch_reuses_two_sources_and_preserves_live_leases() {
-    let mut budget = Budget::new(SpillReader::budget_bytes(false, 1));
-    let reader = SpillReader::new(&mut budget, 1, None, None).unwrap();
+    let mut budget = Budget::new(SpillReader::budget_bytes(false, 1, 1));
+    let reader = SpillReader::new(&mut budget, 1, 1, None, None).unwrap();
     let first = Some(crate::store::BlockId([1; 32]));
     let second = Some(crate::store::BlockId([2; 32]));
     crate::mem::guard::forbid_alloc(|| {
-        let mut lease = try_source_scratch(&reader.scratch, "row scratch", first).unwrap();
+        let mut lease = try_source_scratch(&reader.local().scratch, "row scratch", first).unwrap();
         lease.index_buf[0] = 11;
         drop(lease);
-        let mut lease = try_source_scratch(&reader.scratch, "row scratch", second).unwrap();
+        let mut lease = try_source_scratch(&reader.local().scratch, "row scratch", second).unwrap();
         lease.index_buf[0] = 22;
         drop(lease);
-        let first_lease = try_source_scratch(&reader.scratch, "row scratch", first).unwrap();
+        let first_lease = try_source_scratch(&reader.local().scratch, "row scratch", first).unwrap();
         assert_eq!(first_lease.index_buf[0], 11);
-        let second_lease = try_source_scratch(&reader.scratch, "row scratch", second).unwrap();
+        let second_lease = try_source_scratch(&reader.local().scratch, "row scratch", second).unwrap();
         assert_eq!(second_lease.index_buf[0], 22);
-        assert!(try_source_scratch(&reader.scratch, "row scratch", first).is_none());
-        assert!(try_source_scratch(&reader.scratch, "row scratch", None).is_none());
+        assert!(try_source_scratch(&reader.local().scratch, "row scratch", first).is_none());
+        assert!(try_source_scratch(&reader.local().scratch, "row scratch", None).is_none());
         drop(first_lease);
-        let mut available = try_source_scratch(&reader.scratch, "row scratch", None).unwrap();
+        let mut available = try_source_scratch(&reader.local().scratch, "row scratch", None).unwrap();
         available.index_buf[0] = 33;
         assert_eq!(second_lease.index_buf[0], 22);
     });
-    assert_eq!(budget.used(), SpillReader::budget_bytes(false, 1));
+    assert_eq!(budget.used(), SpillReader::budget_bytes(false, 1, 1));
 }
 
 #[test]
 fn spill_walk_identity_exhaustion_preserves_pending_scan_images() {
-    let mut budget = Budget::new(SpillReader::budget_bytes(false, 1));
-    let spill = SpillReader::new(&mut budget, 1, None, None).unwrap();
+    let mut budget = Budget::new(SpillReader::budget_bytes(false, 1, 1));
+    let spill = SpillReader::new(&mut budget, 1, 1, None, None).unwrap();
     crate::mem::guard::forbid_alloc(|| {
         *spill.next_walk_id.lock().unwrap() = u64::MAX - 1;
         assert_eq!(spill.next_walk_id().unwrap(), u64::MAX - 1);
@@ -8124,7 +8124,7 @@ fn spill_walk_identity_exhaustion_preserves_pending_scan_images() {
             roster: crate::store::BlockId([3; 32]),
             format: crate::store::RowSstFormat::CURRENT,
         };
-        let mut context = spill.scan_contexts[0].lock().unwrap();
+        let mut context = spill.local().scan_contexts[0].lock().unwrap();
         let slot = context.reserve_image(ScanBlockImage {
             handle,
             ordinal: 0,
@@ -8137,7 +8137,7 @@ fn spill_walk_identity_exhaustion_preserves_pending_scan_images() {
         let error = spill.next_walk_id().unwrap_err();
         assert_eq!(error.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
         assert_eq!(*spill.next_walk_id.lock().unwrap(), u64::MAX);
-        let context = spill.scan_contexts[0].lock().unwrap();
+        let context = spill.local().scan_contexts[0].lock().unwrap();
         assert_eq!(context.find_image(handle, 0), Some(slot));
         assert!(context.member_images[slot].unwrap().bytes.is_none());
         assert_eq!(context.member_blocks[slot][0], 1);
@@ -8155,7 +8155,7 @@ fn index_expression_scratch_is_synchronized_and_startup_bounded() {
     let storage = Storage::new(&config, &mut budget, 0).unwrap();
     std::thread::scope(|scope| {
         for worker in 0..4u8 {
-            let arena = &storage.index_arena;
+            let arena = storage.index_arena.local();
             scope.spawn(move || {
                 for _ in 0..1_000 {
                     let arena = arena.lock().expect("index expression arena lock poisoned");
@@ -8173,6 +8173,7 @@ fn index_expression_scratch_is_synchronized_and_startup_bounded() {
     });
     let arena = storage
         .index_arena
+        .local()
         .lock()
         .expect("index expression arena lock poisoned");
     assert_eq!(arena.capacity(), INDEX_ARENA_BYTES);

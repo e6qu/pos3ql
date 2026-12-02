@@ -89,7 +89,6 @@ impl ThreadState {
         }
     }
 
-
     /// Moves the calling thread's values out; the thread must not run SQL
     /// until a state enters it again.
     pub(crate) fn leave() -> Self {

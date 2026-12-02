@@ -245,6 +245,9 @@ enum ErrorOrigin {
     /// An [`InternalControl::IoWait`] for cache space that checkpoint cleanup
     /// frees, rather than for an object read.
     CacheSpaceWait,
+    /// An [`InternalControl::IoWait`] that stops a shared step before what
+    /// only an exclusive step may do; the statement reruns exclusively.
+    ExclusiveStepWait,
     /// A retained plan node's build did not fit `plan_build_bytes`; the
     /// statement can still run the general executor's way.
     PlanBuild,
@@ -320,10 +323,18 @@ impl SqlState {
         self.1 == ErrorOrigin::CacheSpaceWait
     }
 
+    /// Whether this internal I/O wait reruns its statement as an exclusive
+    /// step.
+    pub(crate) fn awaits_exclusive_step(self) -> bool {
+        self.1 == ErrorOrigin::ExclusiveStepWait
+    }
+
     pub(crate) fn internal_control(self) -> Option<InternalControl> {
         match self.1 {
             ErrorOrigin::Control(control) => Some(control),
-            ErrorOrigin::CacheSpaceWait => Some(InternalControl::IoWait),
+            ErrorOrigin::CacheSpaceWait | ErrorOrigin::ExclusiveStepWait => {
+                Some(InternalControl::IoWait)
+            }
             ErrorOrigin::Sql
             | ErrorOrigin::InputExpression
             | ErrorOrigin::TypeModifierCoercion
@@ -478,6 +489,20 @@ impl SqlError {
         // A message the error text pool cannot hold stays its own `54000`.
         if error.sqlstate == sqlstate::INTERNAL_IO_WAIT {
             error.sqlstate.1 = ErrorOrigin::CacheSpaceWait;
+        }
+        error
+    }
+
+    /// An internal I/O wait that reruns the statement as an exclusive step.
+    /// Every path treats it as [`InternalControl::IoWait`]; only the parked
+    /// connection's wake condition differs.
+    pub(crate) fn exclusive_step_wait() -> Self {
+        let mut error = Self::formatted(
+            sqlstate::INTERNAL_IO_WAIT.into(),
+            format_args!("statement waits for an exclusive step"),
+        );
+        if error.sqlstate == sqlstate::INTERNAL_IO_WAIT {
+            error.sqlstate.1 = ErrorOrigin::ExclusiveStepWait;
         }
         error
     }
@@ -12014,12 +12039,14 @@ fn call<'a>(
                 .unwrap_or(written_name)
         })
     };
-    // Sequence calls replay from the statement's log, so they protect
-    // themselves as replayable effects.
-    if super::ast::is_volatile_function(name)
-        && !matches!(name, "nextval" | "setval" | "currval" | "lastval")
-    {
-        super::query::protect_unreplayable_effect();
+    // A volatile built-in may change shared state, so a shared step reruns
+    // exclusively before calling one. Sequence calls replay from the
+    // statement's log, so they protect themselves as replayable effects.
+    if super::ast::is_volatile_function(name) {
+        crate::sql::step_gate::require_exclusive()?;
+        if !matches!(name, "nextval" | "setval" | "currval" | "lastval") {
+            super::query::protect_unreplayable_effect();
+        }
     }
     if let Some((oid, _)) = builtin
         && let Some(result) = builtin_operator_function(oid, args, arena, params, row, hooks)

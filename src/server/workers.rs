@@ -3,8 +3,10 @@
 //! `max_sql_workers` threads start before the allocator freezes, each with
 //! the fixed query stack. The reactor hands them one batch of queued
 //! connection steps at a time and waits for the batch to finish, so no step
-//! runs while the reactor touches the engine or a connection. Steps take the
-//! execution gate, which today admits one step at a time.
+//! runs while the reactor touches the engine or a connection. Steps pass the
+//! execution gate: shared steps run together, an exclusive step runs alone
+//! (see `crate::sql::step_gate`). With one active worker every step is
+//! exclusive, since nothing could run beside it.
 //!
 //! `sql_workers` (1 to `max_sql_workers`) says how many workers take steps.
 //! The count changes only between batches, so a worker retiring from the
@@ -23,6 +25,10 @@ use crate::mem::mutex::Mutex;
 
 /// One step of a batch, run on a worker with the execution gate held.
 pub(super) trait BatchStep: Sync {
+    /// Whether item `index` must run alone. The worker that claimed the item
+    /// asks once, before it passes the gate.
+    fn exclusive(&self, index: usize) -> bool;
+
     /// Runs item `index`. Each index of a batch runs exactly once.
     fn run(&self, worker: usize, index: usize);
 }
@@ -36,6 +42,8 @@ const RUNNING: u8 = 2;
 pub(super) struct WorkerSample {
     pub(super) busy_nanoseconds: u64,
     pub(super) steps: u64,
+    /// Steps that ran beside other steps.
+    pub(super) shared_steps: u64,
     pub(super) parked: bool,
 }
 
@@ -44,6 +52,7 @@ struct Worker {
     state: AtomicU8,
     busy_nanoseconds: AtomicU64,
     steps: AtomicU64,
+    shared_steps: AtomicU64,
 }
 
 /// A batch's items, published to the workers while the reactor waits.
@@ -67,8 +76,11 @@ struct Shared {
     active: AtomicUsize,
     batch: Mutex<Batch>,
     remaining: AtomicUsize,
-    /// Admits steps to the engine. It is exclusive: one step at a time.
-    gate: Mutex<()>,
+    /// Admits steps to the engine: shared steps read together, an exclusive
+    /// step writes alone. A step takes the gate before it starts and keeps
+    /// it to its end, so it never waits for the gate while it holds an
+    /// engine lock, and the gate cannot deadlock.
+    gate: std::sync::RwLock<()>,
     started: AtomicUsize,
     shutdown: AtomicBool,
 }
@@ -109,6 +121,7 @@ impl SqlWorkers {
                     state: AtomicU8::new(SEEKING),
                     busy_nanoseconds: AtomicU64::new(0),
                     steps: AtomicU64::new(0),
+                    shared_steps: AtomicU64::new(0),
                 })
                 .expect("sized to max_sql_workers");
         }
@@ -123,7 +136,7 @@ impl SqlWorkers {
                 waiter: Some(std::thread::current()),
             }),
             remaining: AtomicUsize::new(0),
-            gate: Mutex::new(()),
+            gate: std::sync::RwLock::new(()),
             started: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
         }));
@@ -178,6 +191,7 @@ impl SqlWorkers {
         WorkerSample {
             busy_nanoseconds: worker.busy_nanoseconds.load(Ordering::Relaxed),
             steps: worker.steps.load(Ordering::Relaxed),
+            shared_steps: worker.shared_steps.load(Ordering::Relaxed),
             parked: worker.state.load(Ordering::Acquire) == PARKED,
         }
     }
@@ -251,6 +265,7 @@ impl Drop for AbortOnUnwind {
 }
 
 fn work(shared: &'static Shared, index: usize) {
+    crate::mem::per_worker::enter_worker(index);
     let starter = shared
         .batch
         .lock()
@@ -289,11 +304,22 @@ fn work(shared: &'static Shared, index: usize) {
         let started = Instant::now();
         {
             let abort = AbortOnUnwind;
-            let _gate = shared.gate.lock().expect("execution gate poisoned");
-            // The reactor waits in `run_batch` until `remaining` reaches zero.
-            unsafe { (*step).run(index, item) };
+            // The reactor waits in `run_batch` until `remaining` reaches zero,
+            // so the step outlives every use here.
+            let exclusive =
+                shared.active.load(Ordering::Acquire) == 1 || unsafe { (*step).exclusive(item) };
+            if exclusive {
+                let _gate = shared.gate.write().expect("execution gate poisoned");
+                unsafe { (*step).run(index, item) };
+            } else {
+                let _gate = shared.gate.read().expect("execution gate poisoned");
+                let _shared = crate::sql::step_gate::SharedStep::enter();
+                unsafe { (*step).run(index, item) };
+                worker.shared_steps.fetch_add(1, Ordering::Relaxed);
+            }
             core::mem::forget(abort);
         }
+
         let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         worker
             .busy_nanoseconds
@@ -322,34 +348,58 @@ mod tests {
         MARK.with(|mark| core::ptr::from_ref(mark).addr())
     }
 
-    /// Counts how often each item ran and on which thread, and checks that
-    /// the gate admits one step at a time.
+    /// Counts how often each item ran and on which thread, and checks what
+    /// ran beside an exclusive item. Items below `shared` are shared.
     struct Counting {
+        shared: usize,
         runs: [AtomicU32; 64],
         threads: [AtomicUsize; 64],
         inside: AtomicUsize,
         overlapped: AtomicUsize,
+        exclusive_overlapped: AtomicUsize,
+        shared_flag_wrong: AtomicUsize,
     }
 
     impl Counting {
         fn new() -> Self {
+            Self::with_shared(0)
+        }
+
+        fn with_shared(shared: usize) -> Self {
             Self {
+                shared,
                 runs: core::array::from_fn(|_| AtomicU32::new(0)),
                 threads: core::array::from_fn(|_| AtomicUsize::new(0)),
                 inside: AtomicUsize::new(0),
                 overlapped: AtomicUsize::new(0),
+                exclusive_overlapped: AtomicUsize::new(0),
+                shared_flag_wrong: AtomicUsize::new(0),
             }
         }
     }
 
     impl BatchStep for Counting {
+        fn exclusive(&self, index: usize) -> bool {
+            index >= self.shared
+        }
+
         fn run(&self, _worker: usize, index: usize) {
+            let exclusive = index >= self.shared;
+            if exclusive == crate::sql::step_gate::in_shared_step() {
+                self.shared_flag_wrong.fetch_add(1, Ordering::Relaxed);
+            }
             if self.inside.fetch_add(1, Ordering::AcqRel) != 0 {
                 self.overlapped.fetch_add(1, Ordering::Relaxed);
             }
             self.runs[index].fetch_add(1, Ordering::Relaxed);
             self.threads[index].store(thread_mark(), Ordering::Relaxed);
-            std::thread::yield_now();
+            // Linger so concurrent items can meet.
+            for _ in 0..50 {
+                std::thread::yield_now();
+            }
+            if exclusive && self.inside.load(Ordering::Acquire) != 1 {
+                self.exclusive_overlapped.fetch_add(1, Ordering::Relaxed);
+            }
             self.inside.fetch_sub(1, Ordering::AcqRel);
         }
     }
@@ -412,6 +462,37 @@ mod tests {
             assert_eq!(runs.load(Ordering::Relaxed), 220);
         }
         assert_eq!(step.overlapped.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn shared_steps_run_together_and_exclusive_steps_alone() {
+        let (workers, _budget) = start(4, 4);
+        let step = Counting::with_shared(48);
+        for _ in 0..40 {
+            crate::mem::guard::forbid_alloc(|| workers.run_batch(&step, 64));
+        }
+        for runs in &step.runs {
+            assert_eq!(runs.load(Ordering::Relaxed), 40);
+        }
+        assert_eq!(step.shared_flag_wrong.load(Ordering::Relaxed), 0);
+        assert_eq!(step.exclusive_overlapped.load(Ordering::Relaxed), 0);
+        assert!(
+            step.overlapped.load(Ordering::Relaxed) > 0,
+            "shared steps ran beside each other"
+        );
+        let shared: u64 = (0..4).map(|index| workers.sample(index).shared_steps).sum();
+        assert_eq!(shared, 40 * 48);
+    }
+
+    #[test]
+    fn one_active_worker_runs_every_step_exclusively() {
+        let (workers, _budget) = start(2, 1);
+        let step = Counting::with_shared(8);
+        workers.run_batch(&step, 8);
+        assert_eq!(workers.sample(0).shared_steps, 0);
+        assert_eq!(step.overlapped.load(Ordering::Relaxed), 0);
+        // Every item ran exclusively, though it asked to share.
+        assert_eq!(step.shared_flag_wrong.load(Ordering::Relaxed), 8);
     }
 
     #[test]

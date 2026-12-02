@@ -37,6 +37,8 @@ pub(crate) fn lock_selected_row(
     strength: LockStrength,
     wait: LockWait,
 ) -> Result<Option<LockedVersion>, SqlError> {
+    // A row lock outlives the statement, so only an exclusive step takes one.
+    crate::sql::step_gate::require_exclusive()?;
     match storage.acquire_row_lock(table, rowid, txid, strength, wait)? {
         LockDecision::Acquired => {}
         LockDecision::Skipped => return Ok(None),

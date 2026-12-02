@@ -27,6 +27,24 @@ use crate::util::StackStr;
 
 use crc32c::crc32c;
 
+thread_local! {
+    /// The journal position of the last commit the calling thread journaled
+    /// since [`begin_thread_commits`], or 0.
+    static THREAD_COMMIT_LSN: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Starts recording the commits the calling thread journals. A statement
+/// step runs on one thread, so what it records is the step's own commits.
+pub(crate) fn begin_thread_commits() {
+    THREAD_COMMIT_LSN.with(|lsn| lsn.set(0));
+}
+
+/// The journal position of the last commit the calling thread journaled
+/// since [`begin_thread_commits`].
+pub(crate) fn thread_commit_lsn() -> Option<u64> {
+    Some(THREAD_COMMIT_LSN.with(core::cell::Cell::get)).filter(|lsn| *lsn != 0)
+}
+
 /// On-disk record header length shared by recovery and logical decoding.
 pub(crate) const HEADER_LEN: usize = 24;
 pub(crate) const RECORD_VERSION: u8 = 36;
@@ -3246,6 +3264,7 @@ impl Wal {
         provisional_lsn: u64,
         operation: &WalOp,
     ) -> Result<(), SqlError> {
+        crate::sql::step_gate::assert_exclusive("a journal record");
         let fresh = self.stage_index(transaction_id).is_none();
         let (_, mut state) = self.claim_stage(transaction_id)?;
         if fresh {
@@ -3273,6 +3292,8 @@ impl Wal {
         lsn_floor: u64,
         assigned_transaction_identity: bool,
     ) -> Result<u64, SqlError> {
+        crate::sql::step_gate::assert_exclusive("a journal commit");
+
         self.finish_stage(
             transaction_id,
             lsn_floor,
@@ -3449,6 +3470,7 @@ impl Wal {
         journal.dirty = true;
         drop(journal);
         self.release_stage(index, &mut stage);
+        THREAD_COMMIT_LSN.with(|lsn| lsn.set(lsn.get().max(final_lsn)));
         Ok(final_lsn)
     }
 

@@ -5940,7 +5940,7 @@ mod tests {
     /// The startup reservation of the default `max_join_relations`.
     fn test_pool() -> JoinSearchPool {
         let mut budget = crate::mem::budget::Budget::new(1 << 20);
-        JoinSearchPool::new(&mut budget, 128).expect("a join search pool")
+        JoinSearchPool::new(&mut budget, 128, 1).expect("a join search pool")
     }
 
     /// A sequential scan of `rows` rows over `total` cost.

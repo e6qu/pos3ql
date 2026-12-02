@@ -2684,7 +2684,6 @@ pub(crate) struct RecordShapes(Option<Box<ShapePool>>);
 // thread alone.
 unsafe impl Send for RecordShapes {}
 
-
 impl RecordShapes {
     /// Startup only: allocates the registry.
     pub(crate) fn new(named_capacity: usize) -> Self {
@@ -2697,7 +2696,6 @@ impl RecordShapes {
 pub(crate) fn swap_record_shapes(shapes: &mut RecordShapes) {
     RECORD_SHAPES.with(|slot| core::mem::swap(&mut *slot.borrow_mut(), &mut shapes.0));
 }
-
 
 fn empty_shape_pool(named_capacity: usize) -> Box<ShapePool> {
     Box::new(ShapePool {

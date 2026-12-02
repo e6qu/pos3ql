@@ -2671,6 +2671,7 @@ pub(crate) fn protect_unreplayable_effect() {
 /// rolls back or replays when a wait rolls the row back: a sequence call, a
 /// trigger body, a nested write. Inside such a row it leaves reads yielding.
 pub(crate) fn protect_replayable_effect() {
+    super::step_gate::assert_exclusive("a statement effect");
     if RESUMABLE_ROW.with(Cell::get) {
         STATEMENT_EFFECT_EPOCH.with(|epoch| epoch.set(next_effect_epoch()));
     } else {
@@ -2753,7 +2754,9 @@ pub(crate) fn enter_statement_read_effect_scope(
 /// A statement can yield before its first effect. After an effect starts,
 /// remaining reads use the atomic client until that whole statement ends.
 pub(crate) fn protect_statement_effects() {
+    super::step_gate::assert_exclusive("a statement effect");
     STATEMENT_EFFECT_EPOCH.with(|epoch| epoch.set(next_effect_epoch()));
+
     ACTIVE_READ_EFFECTS.with(|active| {
         if let Some(reads) = active.get() {
             // The scope's borrow pins this stack value through every nested

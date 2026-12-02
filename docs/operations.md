@@ -57,9 +57,19 @@ connection is not tied to a worker: each step of its work (a protocol
 message, or resuming a statement that waited for storage or a lock) runs on
 whichever active worker is free.
 
-**Current behavior:** statement steps still run one at a time, so more
-workers do not yet make queries faster; they prepare the server for steps
-that run side by side ([PLAN.md](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)).
+**Current behavior:** with more than one active worker, reads run side by
+side: an autocommit `SELECT`, `VALUES`, set operation, `SHOW` or `EXPLAIN`
+without `FOR UPDATE`/`FOR SHARE`, a data-modifying `WITH`, or a volatile or
+user-defined function call. Its commit, and every write, DDL statement,
+`COPY`, transaction block and replication step, still runs alone, one at a
+time ([shared and exclusive steps](architecture.md#execution-model);
+[PLAN.md](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)). A read
+that turns out to call a volatile function, such as `random()` or
+`nextval`, reruns alone before the call; its result is the same.
+
+**Example:** two clients each run `SELECT count(*) FROM orders` while a third
+runs `INSERT INTO orders ...`. With `sql_workers = 2` or more, the two counts
+run at the same time; the insert waits until they finish and then runs alone.
 
 **Example:** start with
 
@@ -205,8 +215,10 @@ Scrape `/metrics` from the private network. Suggested first alerts:
 
 SQL worker series: `pos3ql_sql_workers_max` (`max_sql_workers`),
 `pos3ql_sql_workers` (`sql_workers` in effect), `pos3ql_sql_workers_parked`
-(threads waiting for work), `pos3ql_sql_worker_busy_seconds_total{worker="N"}`
-and `pos3ql_sql_worker_steps_total{worker="N"}` per worker, and
+(threads waiting for work), `pos3ql_sql_worker_busy_seconds_total{worker="N"}`,
+`pos3ql_sql_worker_steps_total{worker="N"}` and
+`pos3ql_sql_worker_shared_steps_total{worker="N"}` (steps that ran beside
+others) per worker, and
 `pos3ql_sql_workers_reload_successes_total` and `_failures_total`.
 
 Counters reset at process start. Block-object request counters cover

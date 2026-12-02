@@ -57,9 +57,32 @@ startup, of which `sql_workers` take work (a reload changes that count; see
 connection **steps** it queued (a ready protocol message, or a parked
 statement whose wait ended) to the workers as one batch and waits until the
 batch finishes; any active worker takes the next step, so a connection's
-steps may run on different workers. An execution gate still admits one step
-at a time, so statements do not yet run side by side
-([planned](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)).
+steps may run on different workers.
+
+**Shared and exclusive steps.** An execution gate decides which steps run
+side by side. A **shared** step runs beside other shared steps; an
+**exclusive** step runs alone. Only a read can be shared: a `SELECT`,
+`VALUES`, set operation, `SHOW` or `EXPLAIN` without `FOR UPDATE`/`FOR
+SHARE` and without a data-modifying `WITH`, outside a transaction block, sent
+as a simple query or through the extended protocol. Everything else is
+exclusive: writes, DDL, `COPY`, transaction control and every commit
+(a commit, even of a read, also records sequence advances, statistics and
+other shared state in the journal), the rest of a transaction block once one
+of its steps ran exclusively, replication, and any step of a connection that
+is not between messages. With one active worker every step is exclusive.
+
+A shared step that reaches something only an exclusive step may do (a
+volatile function or a user routine body, `nextval`, a row lock, nested data
+modification, a commit, or a protocol message other than a query message)
+stops before it, as it would for a storage wait, and the step reruns
+exclusively. That is sound because a shared step has had no effect yet: it
+writes nothing to the client until it ends (large results move to a result
+stream, as they do before any effect), and every effect, journal record and
+atomic block-read scope checks that it runs exclusively, so a missed path
+aborts instead of racing. An autocommit `SELECT` therefore runs its query in
+a shared step and its commit in a short exclusive one. A step takes the gate
+before it starts and keeps it to its end, so the gate cannot deadlock; an
+exclusive step waits for running shared steps to finish.
 
 Storage and the journal take shared references: their catalogs, table
 definitions and counters have their own locks and atomics, the durable
@@ -79,16 +102,19 @@ Each thread's block reads carry that thread's read owner and atomic read
 scopes, so steps on different workers keep their own.
 
 The pinned time zone table is one read-only process table, and each SQL
-worker installs the engine's error text pool when it starts. Other engine
-state lives in thread-locals: the record shape registry, the published
-execution identity, clocks and diagnostics, and counters and memos that a
-later step compares against (statement effect epochs, remembered write scan
-orders, UUIDv7 time). It moves with the engine:
-
-the thread that gives up the engine moves these values out and the next one
-moves them in (`src/sql/thread_carry.rs`), so each step sees what one SQL
-thread would have seen. Running steps side by side needs owners for this
-state instead (the transaction, the session or the worker).
+worker installs the engine's error text pool when it starts. Per-connection
+engine state lives in thread-locals: the published execution identity,
+search path, clocks and diagnostics, and counters and memos that a later step
+compares against (statement effect epochs, remembered write scan orders,
+UUIDv7 time). Each connection owns these values between its steps: the
+thread that works for the connection, a worker or the reactor, moves them in
+first and back out afterwards (`src/sql/thread_carry.rs`), so a connection
+sees only its own values on any thread. The record shape registry belongs to
+the query workspace a step holds. Scratch that serves one step at a time
+(Storage's spill readers, scan and cursor contexts, value scratch, external
+sort readers, index and comparison arenas, and the genetic join search pool)
+is reserved once per SQL worker at startup (`src/mem/per_worker.rs`); the
+reactor and startup use worker 0's copy, which never overlaps a batch.
 
 When a command needs an object that is not cached, it can **yield**: it keeps
 its read requests, data owners and original command deadline, and the worker

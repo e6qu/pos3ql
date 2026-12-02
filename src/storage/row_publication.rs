@@ -929,7 +929,7 @@ mod tests {
 
     #[test]
     fn row_definition_admission_retry_keeps_the_original_schema_after_relocation_and_wait() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let input = storage.heap.append_row_image(&[Datum::Int4(1)]).unwrap();
         let mut scratch = relocation_scratch();
         crate::mem::guard::forbid_alloc(|| {
@@ -1388,7 +1388,7 @@ mod tests {
     #[test]
     fn owned_write_inputs_mixed_allocations_publish_and_release_with_fixed_memory() {
         for tracked in [true, false] {
-            let (mut storage, table) = fixture(&test_config());
+            let (storage, table) = fixture(&test_config());
             let mut scratch = relocation_scratch();
             let mut budget = Budget::new(4096);
             let arena = crate::mem::arena::Arena::new(&mut budget, "owned writes", 4096).unwrap();
@@ -1464,7 +1464,7 @@ mod tests {
     fn owned_write_inputs_failed_publication_drops_unconsumed_rewrite_images() {
         let mut config = test_config();
         config.max_row_versions_per_row = 1;
-        let (mut storage, table) = fixture(&config);
+        let (storage, table) = fixture(&config);
         let mut scratch = relocation_scratch();
         let mut budget = Budget::new(4096);
         let arena =
@@ -1517,7 +1517,7 @@ mod tests {
 
     #[test]
     fn pending_image_ownership_insert_survives_relocation_before_publication() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let mut scratch = relocation_scratch();
         storage.heap.append_bytes(b"unpublished garbage").unwrap();
         let location = storage.heap.append_row(&[Datum::Int4(41)]).unwrap();
@@ -1617,7 +1617,7 @@ mod tests {
     fn pending_image_ownership_capacity_error_releases_old_allocation() {
         let mut config = test_config();
         config.memtable_bytes = 128;
-        let (mut storage, table) = fixture(&config);
+        let (storage, table) = fixture(&config);
         let mut scratch = relocation_scratch();
         let filler = [0u8; 128];
         let location = storage.heap.append_row(&[Datum::Int4(41)]).unwrap();
@@ -1665,7 +1665,7 @@ mod tests {
 
     #[test]
     fn pending_image_ownership_reused_target_rejects_before_relocation_retry() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let mut scratch = relocation_scratch();
         let location = storage.heap.append_row(&[Datum::Int4(41)]).unwrap();
         crate::mem::guard::forbid_alloc(|| {

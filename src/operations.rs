@@ -97,15 +97,19 @@ pub fn delete_backup(config: &Config, name: &str) -> Result<bool, String> {
     let mut engine = Engine::new(config, &mut budget)
         .map_err(|error| format!("backup deletion startup failed: {error}"))?;
     let deleted = engine
+        .maintenance()
         .delete_backup(name)
         .map_err(|error| format!("backup deletion failed: {}", error.message.as_str()))?;
     if deleted {
-        engine.finish_checkpoint_maintenance().map_err(|error| {
-            format!(
-                "backup {name} deleted, but cleanup failed: {}",
-                error.message.as_str()
-            )
-        })?;
+        engine
+            .maintenance()
+            .finish_checkpoint_maintenance()
+            .map_err(|error| {
+                format!(
+                    "backup {name} deleted, but cleanup failed: {}",
+                    error.message.as_str()
+                )
+            })?;
     }
     Ok(deleted)
 }

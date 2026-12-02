@@ -875,7 +875,7 @@ impl Engine {
                 Some(relations) => query::bind_materialized_expression(
                     expression,
                     relations,
-                    &self.storage,
+                    &self.shared.storage,
                     transaction,
                     arena,
                 )?,
@@ -883,7 +883,7 @@ impl Engine {
             };
             let expression = query::bind_expression_wildcards(
                 expression,
-                &self.storage,
+                &self.shared.storage,
                 transaction,
                 arena,
                 row,
@@ -891,7 +891,7 @@ impl Engine {
             let mark = arena.mark();
             let captured = query::visit_planner_expression(
                 expression,
-                &self.storage,
+                &self.shared.storage,
                 transaction,
                 arena,
                 row,
@@ -899,7 +899,7 @@ impl Engine {
                     capture_expression_into(
                         expression,
                         columns,
-                        &self.storage,
+                        &self.shared.storage,
                         transaction,
                         arena,
                         &mut candidates,
@@ -920,7 +920,7 @@ impl Engine {
                     Some(relations) => query::bind_materialized_statement(
                         statement,
                         relations,
-                        &self.storage,
+                        &self.shared.storage,
                         transaction,
                         arena,
                     )?,
@@ -928,7 +928,7 @@ impl Engine {
                 };
                 let statement = query::bind_variable_wildcards(
                     statement,
-                    &self.storage,
+                    &self.shared.storage,
                     transaction,
                     arena,
                     row,
@@ -936,7 +936,7 @@ impl Engine {
                 let captured = capture_planner_inputs(
                     statement,
                     Some(row),
-                    &self.storage,
+                    &self.shared.storage,
                     transaction,
                     arena,
                 )?;
@@ -947,7 +947,7 @@ impl Engine {
                 }
             }
         }
-        type_inputs::validate_restored(&parser, &self.storage, transaction)?;
+        type_inputs::validate_restored(&parser, &self.shared.storage, transaction)?;
         Ok(CapturedPlannerInputs {
             candidates: candidates.as_slice(),
         })
@@ -1066,7 +1066,8 @@ impl Engine {
                 statement,
                 Stmt::Select(_) | Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
             );
-        let capture = || capture_planner_inputs(statement, outer, &self.storage, txn.txid, arena);
+        let capture =
+            || capture_planner_inputs(statement, outer, &self.shared.storage, txn.txid, arena);
         let captured = if folds {
             super::eval::defer_fold_errors(capture)
         } else {
@@ -1127,10 +1128,11 @@ impl Engine {
     ) -> Result<Result<(), SqlError>, WireFull> {
         let result = (|| {
             let slot = self
+                .shared
                 .storage
                 .routine_slot_by_oid(candidate.oid, txn.txid)
                 .ok_or_else(missing_contract)?;
-            let declared = self.storage.routine_for(slot, txn.txid);
+            let declared = self.shared.storage.routine_for(slot, txn.txid);
             let mut inputs = [super::types::oid::UNKNOWN; crate::storage::MAX_ROUTINE_ARGUMENTS];
             for (output, input) in inputs.iter_mut().zip(candidate.arguments) {
                 *output = input.type_oid;
@@ -1142,6 +1144,7 @@ impl Engine {
                 )
             });
             let routine = self
+                .shared
                 .storage
                 .function_for_captured_call(
                     candidate.oid,
@@ -1227,7 +1230,7 @@ impl Engine {
             if let Some((parser, statements)) = &raw
                 && statements.len() == 1
             {
-                let catalog = query::storage_catalog(&self.storage, arena, txn.txid);
+                let catalog = query::storage_catalog(&self.shared.storage, arena, txn.txid);
                 let _parameters = super::exec::enter_routine_parameter_types(
                     routine.arguments(),
                     Some(&catalog),
@@ -1236,7 +1239,7 @@ impl Engine {
                 query::capture_contextual_type_inputs(
                     parser,
                     &statements[0],
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     arena,
                 )?;
@@ -1283,8 +1286,8 @@ impl Engine {
                     .finish_inline_attempt(plan, InlineDisposition::Rejected)?;
                 return Ok((false, statements));
             }
-            type_inputs::validate_restored(&parser, &self.storage, txn.txid)?;
-            let catalog = query::storage_catalog(&self.storage, arena, txn.txid);
+            type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
+            let catalog = query::storage_catalog(&self.shared.storage, arena, txn.txid);
             let _parameters = super::exec::enter_routine_parameter_types(
                 routine.arguments(),
                 Some(&catalog),
@@ -1295,7 +1298,7 @@ impl Engine {
                 definition: None,
                 alias: None,
                 output_aliases: &[],
-                storage: &self.storage,
+                storage: &self.shared.storage,
                 txid: txn.txid,
                 arena,
             };
@@ -1305,7 +1308,7 @@ impl Engine {
                     *target = argument.type_oid;
                 }
                 super::exec::check_inlined_polymorphic_result(
-                    &self.storage,
+                    &self.shared.storage,
                     txn.txid,
                     &routine,
                     &argument_oids[..candidate.arguments.len()],
@@ -1320,7 +1323,7 @@ impl Engine {
                 statements,
                 candidate.arguments,
                 &inline::Context {
-                    storage: &self.storage,
+                    storage: &self.shared.storage,
                     txid: txn.txid,
                     arena,
                     body_columns: &columns,
@@ -1345,7 +1348,7 @@ impl Engine {
         };
         if accepted {
             let parameters = {
-                let catalog = query::storage_catalog(&self.storage, arena, txn.txid);
+                let catalog = query::storage_catalog(&self.shared.storage, arena, txn.txid);
                 super::exec::enter_routine_parameter_types(
                     routine.arguments(),
                     Some(&catalog),

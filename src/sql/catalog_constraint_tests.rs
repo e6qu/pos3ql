@@ -90,7 +90,7 @@ fn catalog_constraint_nodes_copy_as_nodes_and_reject_text_input() {
     let config = test_config("constraint-node-input");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(&mut engine,
         "CREATE TABLE node_source(a integer CONSTRAINT node_positive CHECK(a>0));
@@ -181,7 +181,7 @@ fn catalog_constraint_internal_statistics_types_reject_client_values() {
     let config = test_config("catalog-statistics-input");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -253,7 +253,7 @@ fn catalog_constraint_default_identifiers_do_not_overlap_on_wide_tables() {
     let config = test_config("constraint-default-identifiers");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     let columns = (0..101)
         .map(|column| format!("c{column} integer DEFAULT 1"))
@@ -277,7 +277,7 @@ fn catalog_constraint_dropped_columns_keep_numbers_and_retained_expression_bindi
     config.transaction_mode = crate::config::TransactionMode::Mvcc;
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut writer = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
     let mut reader = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(2);
     writer.success(
@@ -360,7 +360,7 @@ fn catalog_constraint_key_reports_preserve_order_duplicates_and_selected_columns
         config.transaction_mode = crate::config::TransactionMode::Mvcc;
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut writer =
             ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
         let mut reader =
@@ -421,7 +421,7 @@ fn catalog_constraint_index_columns_are_strict_and_cover_expressions_and_include
     let config = test_config("constraint-index-columns");
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
     session.success(
         &mut engine,
@@ -487,7 +487,7 @@ fn catalog_constraint_check_nodes_use_current_columns_and_strict_arguments() {
     config.transaction_mode = crate::config::TransactionMode::Mvcc;
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut writer = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
     let mut reader = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(2);
     writer.success(
@@ -550,7 +550,7 @@ fn catalog_constraint_domains_keep_selected_names_and_current_type_permissions()
         config.transaction_mode = crate::config::TransactionMode::Mvcc;
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut writer =
             ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
         let mut reader =
@@ -616,7 +616,7 @@ fn catalog_constraint_reports_keep_selected_names_and_private_edits() {
         config.transaction_mode = crate::config::TransactionMode::Mvcc;
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut writer =
             ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
         let mut reader =
@@ -674,7 +674,7 @@ fn catalog_constraint_reports_use_postgresql_visibility_and_declared_types() {
     config.transaction_mode = crate::config::TransactionMode::Mvcc;
     let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
-    engine.commit_progress = CommitProgressMode::Reactor;
+    engine.set_commit_progress(CommitProgressMode::Reactor);
     let mut owner = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(1);
     let mut reader = ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(2);
     owner.success(&mut engine, SETUP, true);
@@ -719,7 +719,7 @@ fn catalog_constraint_null_modes_cover_writes_conflicts_like_and_rewrites() {
         }
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
         session.success(&mut engine,
             "CREATE TABLE null_distinct(a integer UNIQUE NULLS DISTINCT);
@@ -799,7 +799,7 @@ fn catalog_constraint_null_modes_keep_deferred_savepoint_semantics() {
         }
         let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
         let mut engine = Engine::new(&config, &mut budget).unwrap();
-        engine.commit_progress = CommitProgressMode::Reactor;
+        engine.set_commit_progress(CommitProgressMode::Reactor);
         let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
         session.success(&mut engine,
             "CREATE TABLE null_deferred(a integer CONSTRAINT null_deferred_key UNIQUE NULLS NOT DISTINCT DEFERRABLE INITIALLY DEFERRED)", true);

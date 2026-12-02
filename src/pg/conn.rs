@@ -12264,8 +12264,12 @@ mod tests {
                     "{outcome}: no commit GET reached the server"
                 );
                 crate::mem::guard::forbid_alloc(|| {
-                    for slot in 0..engine.block_read_slots() {
-                        engine.advance_pending_block_read(slot).unwrap();
+                    let slots = engine.maintenance().block_read_slots();
+                    for slot in 0..slots {
+                        engine
+                            .maintenance()
+                            .advance_pending_block_read(slot)
+                            .unwrap();
                     }
                 });
                 std::thread::yield_now();
@@ -12287,8 +12291,12 @@ mod tests {
                 while conn.txn.staged_commit().is_none() {
                     assert!(conn.parked && std::time::Instant::now() < deadline);
                     crate::mem::guard::forbid_alloc(|| {
-                        for slot in 0..engine.block_read_slots() {
-                            engine.advance_pending_block_read(slot).unwrap();
+                        let slots = engine.maintenance().block_read_slots();
+                        for slot in 0..slots {
+                            engine
+                                .maintenance()
+                                .advance_pending_block_read(slot)
+                                .unwrap();
                         }
                         let _ = conn.retry_parked(&mut engine, &[0; 16], 0, true);
                     });

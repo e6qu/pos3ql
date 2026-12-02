@@ -40,7 +40,7 @@ fn transaction_publication_rows_definitions_indexes_and_comments_match_postgresq
 }
 
 fn observe_owners(engine: &Engine, point: PublicationPoint, observer: u32) -> Result<(), SqlError> {
-    match engine.transaction_publication {
+    match engine.test_publisher().transaction_publication {
         PublicationState::Installing(_) => assert_eq!(
             engine
                 .storage
@@ -61,19 +61,21 @@ fn observe_owners(engine: &Engine, point: PublicationPoint, observer: u32) -> Re
         ),
         PublicationState::Idle => {}
     }
-    if let PublicationState::Installing(publication) = engine.transaction_publication {
+    if let PublicationState::Installing(publication) =
+        engine.test_publisher().transaction_publication
+    {
         if publication.transactions().count() == 2 {
             assert_eq!(
                 engine
-                    .prepared_transactions
+                    .test_prepared_transactions()
                     .find(ast::PreparedTransactionId::parse("publication-order").unwrap()),
                 Some(0),
                 "prepared slot became reusable before its decision was visible at {point:?}"
             );
         }
-        if engine.wal_upload {
+        if engine.wal_upload() {
             assert!(
-                engine.durable_lsn >= publication.lsn,
+                engine.durable_lsn() >= publication.lsn,
                 "data installation preceded object-store durability at {point:?}"
             );
         }
@@ -517,12 +519,13 @@ fn transaction_publication_keeps_row_catalog_and_advisory_owners_until_visible()
         writer.success(&mut engine, CHANGE, true);
         let transaction = writer.transaction.txid;
         observer.success(&mut engine, "BEGIN; SELECT 1", true);
-        engine.publication_observer = Some((observe_owners, observer.transaction.txid));
+        engine.test_publisher().publication_observer =
+            Some((observe_owners, observer.transaction.txid));
         crate::mem::guard::forbid_alloc(|| engine.commit_txn(&mut writer.transaction, &writer.guc))
             .unwrap();
-        engine.publication_observer = None;
+        engine.test_publisher().publication_observer = None;
         assert!(matches!(
-            engine.transaction_publication,
+            engine.test_publisher().transaction_publication,
             PublicationState::Idle
         ));
         assert_eq!(
@@ -582,7 +585,7 @@ fn transaction_publication_partial_failure_requires_recovery_without_undoing_dur
                 let transaction = writer.transaction.txid;
                 observer.success(&mut engine, "BEGIN; SELECT 1", !remote);
                 let observer_id = observer.transaction.txid;
-                engine.publication_observer = Some((fault, observer_id));
+                engine.test_publisher().publication_observer = Some((fault, observer_id));
                 let mut commit = || engine.commit_txn(&mut writer.transaction, &writer.guc);
                 let error = if remote {
                     commit()
@@ -593,15 +596,20 @@ fn transaction_publication_partial_failure_requires_recovery_without_undoing_dur
                 assert_eq!(error.sqlstate, sqlstate::INTERNAL_ERROR);
                 assert!(error.message.as_str().starts_with("injected "));
                 assert!(matches!(
-                    engine.transaction_publication,
+                    engine.test_publisher().transaction_publication,
                     PublicationState::RecoveryRequired(_)
                 ));
-                assert!(engine.transaction_publication.owns(transaction));
-                engine.publication_observer = None;
+                assert!(
+                    engine
+                        .test_publisher()
+                        .transaction_publication
+                        .owns(transaction)
+                );
+                engine.test_publisher().publication_observer = None;
                 engine.rollback_txn(&mut writer.transaction, &writer.guc);
                 assert_eq!(engine.checkpoint().unwrap_err().sqlstate, "08007");
                 assert_eq!(engine.commit_wal().unwrap_err().sqlstate, "08007");
-                assert!(!engine.checkpoint_can_progress());
+                assert!(!engine.test_maintenance().checkpoint_can_progress());
                 assert_eq!(engine.checkpoint_beat(), CheckpointBeat::LocalFailure);
                 assert_eq!(
                     engine.fatal_commit_failure().unwrap().message,
@@ -704,7 +712,8 @@ fn transaction_publication_prepared_owners_survive_live_and_recovered_resolution
                     .unwrap();
                 let coordinator = resolving.transaction.txid;
                 engine.storage.assign_transaction_identity(coordinator);
-                engine.publication_observer = Some((observe_owners, observer.transaction.txid));
+                engine.test_publisher().publication_observer =
+                    Some((observe_owners, observer.transaction.txid));
                 engine
                     .resolve_prepared_transaction(
                         ast::PreparedTransactionId::parse("publication-order").unwrap(),
@@ -713,7 +722,7 @@ fn transaction_publication_prepared_owners_survive_live_and_recovered_resolution
                         &resolving.guc,
                     )
                     .unwrap();
-                engine.publication_observer = None;
+                engine.test_publisher().publication_observer = None;
                 assert_eq!(
                     engine
                         .storage
@@ -729,7 +738,7 @@ fn transaction_publication_prepared_owners_survive_live_and_recovered_resolution
                     Some(if commit { "committed" } else { "aborted" })
                 );
                 assert!(matches!(
-                    engine.transaction_publication,
+                    engine.test_publisher().transaction_publication,
                     PublicationState::Idle
                 ));
                 let sql = if commit {
@@ -767,11 +776,12 @@ fn transaction_publication_rollback_restores_rows_and_definitions_before_unlocki
         writer.success(&mut engine, CHANGE, true);
         let transaction = writer.transaction.txid;
         observer.success(&mut engine, "BEGIN; SELECT 1", true);
-        engine.publication_observer = Some((observe_owners, observer.transaction.txid));
+        engine.test_publisher().publication_observer =
+            Some((observe_owners, observer.transaction.txid));
         crate::mem::guard::forbid_alloc(|| {
             engine.rollback_txn(&mut writer.transaction, &writer.guc)
         });
-        engine.publication_observer = None;
+        engine.test_publisher().publication_observer = None;
         assert_eq!(
             engine
                 .storage
@@ -850,7 +860,8 @@ fn transaction_publication_queued_failure_preserves_later_durable_work_for_recov
             sqlstate::INTERNAL_IO_WAIT
         );
         let frontier = engine.storage.visible_lsn();
-        engine.publication_observer = Some((inject_row, observer.transaction.txid));
+        engine.test_publisher().publication_observer =
+            Some((inject_row, observer.transaction.txid));
         let mut failed = false;
         for _ in 0..16 {
             if let Err(error) = engine
@@ -863,10 +874,15 @@ fn transaction_publication_queued_failure_preserves_later_durable_work_for_recov
         }
         assert!(failed, "injected publication failure was not reached");
         assert_eq!(engine.storage.visible_lsn(), frontier);
-        assert!(engine.durable_lsn >= later.transaction.staged_commit().unwrap().lsn);
+        assert!(engine.durable_lsn() >= later.transaction.staged_commit().unwrap().lsn);
         assert!(writer.transaction.staged_commit().is_some());
-        assert!(engine.transaction_publication.owns(transaction));
-        engine.publication_observer = None;
+        assert!(
+            engine
+                .test_publisher()
+                .transaction_publication
+                .owns(transaction)
+        );
+        engine.test_publisher().publication_observer = None;
         engine.rollback_txn(&mut writer.transaction, &writer.guc);
         engine.rollback_txn(&mut later.transaction, &later.guc);
         assert_eq!(
@@ -952,7 +968,8 @@ fn transaction_publication_failed_prepared_resolution_keeps_owners_and_recovers_
                     .unwrap();
                 let coordinator = resolving.transaction.txid;
                 engine.storage.assign_transaction_identity(coordinator);
-                engine.publication_observer = Some((inject_prepared, observer.transaction.txid));
+                engine.test_publisher().publication_observer =
+                    Some((inject_prepared, observer.transaction.txid));
                 let gid = ast::PreparedTransactionId::parse("publication-order").unwrap();
                 let error = engine
                     .resolve_prepared_transaction(
@@ -963,10 +980,20 @@ fn transaction_publication_failed_prepared_resolution_keeps_owners_and_recovers_
                     )
                     .unwrap_err();
                 assert_eq!(error.sqlstate, sqlstate::INTERNAL_ERROR);
-                assert_eq!(engine.prepared_transactions.find(gid), Some(0));
-                assert!(engine.transaction_publication.owns(prepared));
-                assert!(engine.transaction_publication.owns(coordinator));
-                engine.publication_observer = None;
+                assert_eq!(engine.test_prepared_transactions().find(gid), Some(0));
+                assert!(
+                    engine
+                        .test_publisher()
+                        .transaction_publication
+                        .owns(prepared)
+                );
+                assert!(
+                    engine
+                        .test_publisher()
+                        .transaction_publication
+                        .owns(coordinator)
+                );
+                engine.test_publisher().publication_observer = None;
                 engine.rollback_txn(&mut resolving.transaction, &resolving.guc);
                 for transaction in [prepared, coordinator] {
                     assert_eq!(
@@ -991,7 +1018,7 @@ fn transaction_publication_failed_prepared_resolution_keeps_owners_and_recovers_
                 let mut cold_budget = test_engine_budget(&config, 1 << 29);
                 let mut cold = Engine::new(&config, &mut cold_budget).unwrap();
                 let mut session = ConfiguredTransactionSession::new(&config, &mut cold_budget);
-                assert!(cold.prepared_transactions.find(gid).is_none());
+                assert!(cold.test_prepared_transactions().find(gid).is_none());
                 let sql = if commit {
                     "SELECT amount FROM publication_orders; SELECT total FROM publication_invoices"
                 } else {

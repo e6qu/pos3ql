@@ -116,9 +116,22 @@ pub(super) fn advance(engine: &mut Engine) {
     engine
         .advance_wal_publication(Instant::now(), CommitProgressMode::Inline)
         .unwrap();
-    for slot in 0..engine.ckpt.as_ref().unwrap().block_read_slots() {
-        if engine.pending_block_read_fd(slot).is_some() {
-            crate::mem::guard::forbid_alloc(|| engine.advance_pending_block_read(slot)).unwrap();
+    let slots = engine
+        .test_publisher()
+        .ckpt
+        .as_ref()
+        .unwrap()
+        .block_read_slots();
+    for slot in 0..slots {
+        if engine
+            .test_maintenance()
+            .pending_block_read_fd(slot)
+            .is_some()
+        {
+            crate::mem::guard::forbid_alloc(|| {
+                engine.test_maintenance().advance_pending_block_read(slot)
+            })
+            .unwrap();
         }
     }
 }
@@ -198,7 +211,7 @@ pub(super) fn replace_uncached_blocks(engine: &mut Engine, config: &Config) {
 /// endpoint through a RAM cache of `cache_bytes` and no disk tier.
 pub(super) fn replace_blocks(engine: &mut Engine, config: &Config, cache_bytes: usize) {
     use crate::store::{OwnedObjectStore, StackPlan};
-    let blocks = engine.ckpt.as_ref().unwrap().block_stack();
+    let blocks = engine.test_publisher().ckpt.as_ref().unwrap().block_stack();
     let plan = StackPlan::resolve(cache_bytes, 0);
     let mut budget = Budget::new(OwnedObjectStore::budget_bytes(config) + plan.ram_budget_bytes());
     let provider = OwnedObjectStore::new(config, &mut budget, "blocks/").unwrap();

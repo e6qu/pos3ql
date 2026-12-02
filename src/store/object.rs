@@ -160,9 +160,35 @@ enum ObjectReadMode {
     Restartable,
 }
 
-struct AtomicReadScopes {
-    owners: usize,
-    enclosing_mode: ObjectReadMode,
+/// The calling thread's read context: the owner of the statement whose
+/// reads it starts, and how many atomic read scopes it is inside. Each SQL
+/// thread runs one step at a time and sets both for that step, so steps on
+/// different threads read the shared store with their own contexts.
+#[derive(Clone, Copy)]
+struct ReadContext {
+    owner: Option<ReadOwner>,
+    atomic_scopes: usize,
+}
+
+std::thread_local! {
+    static READ_CONTEXT: core::cell::Cell<ReadContext> = const {
+        core::cell::Cell::new(ReadContext {
+            owner: None,
+            atomic_scopes: 0,
+        })
+    };
+}
+
+fn read_context() -> ReadContext {
+    READ_CONTEXT.with(core::cell::Cell::get)
+}
+
+fn update_read_context(update: impl FnOnce(&mut ReadContext)) {
+    READ_CONTEXT.with(|cell| {
+        let mut context = cell.get();
+        update(&mut context);
+        cell.set(context);
+    });
 }
 
 /// The namespace store that owns its client and scratch — the long-lived form a
@@ -173,11 +199,11 @@ pub(crate) struct OwnedObjectStore {
     prefix: &'static str,
     scratch: Vec<u8>,
     stats: BlockIoStats,
-    read_mode: ObjectReadMode,
-    atomic_reads: AtomicReadScopes,
+    /// Whether reads outside atomic scopes may yield; the calling thread's
+    /// scopes ([`ReadContext`]) can still make them synchronous.
+    async_gets: bool,
     admission: crate::object_store::RequestAdmission,
     hedge_after: Option<Duration>,
-    read_owner: Option<ReadOwner>,
     read_capacity_generation: u64,
     restart_reads: FixedVec<RestartReads>,
 }
@@ -218,8 +244,17 @@ struct ObjectReadSlot {
 }
 
 impl OwnedObjectStore {
+    /// The owner of the reads the calling thread starts.
     pub(crate) fn read_owner(&self) -> Option<ReadOwner> {
-        self.read_owner
+        read_context().owner
+    }
+
+    fn read_mode(&self) -> ObjectReadMode {
+        if self.async_gets && read_context().atomic_scopes == 0 {
+            ObjectReadMode::Restartable
+        } else {
+            ObjectReadMode::Atomic
+        }
     }
 
     pub(crate) fn budget_bytes(config: &crate::config::Config) -> usize {
@@ -236,7 +271,6 @@ impl OwnedObjectStore {
                     + config.statement_restart_waits * core::mem::size_of::<(BlockId, u8)>(),
             ))
             .saturating_add(super::BLOCK_SIZE)
-            .saturating_add(core::mem::size_of::<AtomicReadScopes>())
     }
 
     fn owner_capacity(config: &crate::config::Config) -> usize {
@@ -258,12 +292,6 @@ impl OwnedObjectStore {
                 "object_store_get_slots must be at least 1",
             ));
         }
-        budget
-            .draw(
-                core::mem::size_of::<AtomicReadScopes>(),
-                "atomic read owners",
-            )
-            .map_err(crate::object_store::SetupError::Budget)?;
         // A completed async read retains its response until its consumer
         // verifies it. Atomic reads and writes use another client so they
         // cannot replace a response still owned by a suspended reader.
@@ -327,13 +355,8 @@ impl OwnedObjectStore {
             prefix,
             scratch: vec![0u8; super::BLOCK_SIZE],
             stats: BlockIoStats::default(),
-            read_mode: ObjectReadMode::Atomic,
-            atomic_reads: AtomicReadScopes {
-                owners: 0,
-                enclosing_mode: ObjectReadMode::Atomic,
-            },
+            async_gets: false,
             admission: crate::object_store::RequestAdmission::Open,
-            read_owner: None,
             read_capacity_generation: 0,
             hedge_after: (config.object_store_hedge_after_ms != 0)
                 .then(|| Duration::from_millis(config.object_store_hedge_after_ms)),
@@ -361,9 +384,7 @@ impl OwnedObjectStore {
         for slot in self.slots.as_mut_slice() {
             slot.client.enable_async_gets();
         }
-        if self.atomic_reads.owners == 0 {
-            self.read_mode = ObjectReadMode::Restartable;
-        }
+        self.async_gets = true;
     }
 
     fn finish_read(
@@ -540,24 +561,24 @@ impl OwnedObjectStore {
         }
     }
 
+    /// Makes the calling thread's reads synchronous until the matching
+    /// [`Self::leave_atomic_reads`]. Scopes nest.
     pub(crate) fn enter_atomic_reads(&mut self) {
-        if self.atomic_reads.owners == 0 {
-            self.atomic_reads.enclosing_mode = self.read_mode;
-        }
-        self.atomic_reads.owners = self
-            .atomic_reads
-            .owners
-            .checked_add(1)
-            .expect("atomic read owners are bounded by the execution stack");
-        self.disable_async_gets();
+        update_read_context(|context| {
+            context.atomic_scopes = context
+                .atomic_scopes
+                .checked_add(1)
+                .expect("atomic read scopes are bounded by the execution stack");
+        });
     }
 
     pub(crate) fn leave_atomic_reads(&mut self) {
-        assert!(self.atomic_reads.owners != 0, "atomic read owner underflow");
-        self.atomic_reads.owners -= 1;
-        if self.atomic_reads.owners == 0 {
-            self.read_mode = self.atomic_reads.enclosing_mode;
-        }
+        update_read_context(|context| {
+            context.atomic_scopes = context
+                .atomic_scopes
+                .checked_sub(1)
+                .expect("atomic read scope underflow");
+        });
     }
 
     fn pending_read_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
@@ -619,10 +640,10 @@ impl OwnedObjectStore {
     }
 
     fn request_owner(&self) -> Result<Option<ReadOwner>, StoreError> {
-        if self.read_mode == ObjectReadMode::Atomic {
+        if self.read_mode() == ObjectReadMode::Atomic {
             Ok(None)
         } else {
-            self.read_owner
+            self.read_owner()
                 .map(Some)
                 .ok_or(StoreError::ReadOwnerRequired)
         }
@@ -672,7 +693,7 @@ impl OwnedObjectStore {
 
     fn consume(&mut self, index: usize, owner: Option<ReadOwner>) {
         let slot = &mut self.slots[index];
-        let owner = owner.or(self.read_owner);
+        let owner = owner.or(read_context().owner);
         if let Some(owner) = owner
             && let Some(index) = slot.owners.iter().position(|existing| *existing == owner)
         {
@@ -873,7 +894,7 @@ impl BlockStore for OwnedObjectStore {
             self.consume(winner, owner);
             return result;
         }
-        if self.read_mode == ObjectReadMode::Restartable
+        if self.read_mode() == ObjectReadMode::Restartable
             && self.statement_reads_synchronously(owner)
         {
             self.release_owner_reads(owner, id, false);
@@ -881,7 +902,7 @@ impl BlockStore for OwnedObjectStore {
             let read = get_block(&mut self.atomic_client, self.prefix, id, into);
             return self.finish_read(started, read);
         }
-        if self.read_mode == ObjectReadMode::Restartable
+        if self.read_mode() == ObjectReadMode::Restartable
             && self
                 .slots
                 .iter()
@@ -908,16 +929,16 @@ impl BlockStore for OwnedObjectStore {
             self.consume(winner, owner);
             return Err(error);
         }
-        if self.read_mode == ObjectReadMode::Restartable
+        if self.read_mode() == ObjectReadMode::Restartable
             && self.admission == crate::object_store::RequestAdmission::Draining
         {
             return Err(StoreError::NotReady);
         }
-        let synchronous = self.read_mode == ObjectReadMode::Restartable
+        let synchronous = self.read_mode() == ObjectReadMode::Restartable
             && self.statement_repeats_download(owner, id);
         let started = Instant::now();
         let prefix = self.prefix;
-        let read = if self.read_mode == ObjectReadMode::Atomic || synchronous {
+        let read = if self.read_mode() == ObjectReadMode::Atomic || synchronous {
             get_block(&mut self.atomic_client, prefix, id, into)
         } else {
             let Some(index) = self.demand_slot(owner) else {
@@ -964,7 +985,7 @@ impl BlockStore for OwnedObjectStore {
             self.consume(winner, owner);
             return result;
         }
-        if self.read_mode == ObjectReadMode::Restartable
+        if self.read_mode() == ObjectReadMode::Restartable
             && self.statement_reads_synchronously(owner)
         {
             self.release_owner_reads(owner, expected, true);
@@ -979,7 +1000,7 @@ impl BlockStore for OwnedObjectStore {
             );
             return self.finish_read(started, read);
         }
-        if self.read_mode == ObjectReadMode::Restartable
+        if self.read_mode() == ObjectReadMode::Restartable
             && self
                 .slots
                 .iter()
@@ -1000,16 +1021,16 @@ impl BlockStore for OwnedObjectStore {
             self.consume(winner, owner);
             return Err(error);
         }
-        if self.read_mode == ObjectReadMode::Restartable
+        if self.read_mode() == ObjectReadMode::Restartable
             && self.admission == crate::object_store::RequestAdmission::Draining
         {
             return Err(StoreError::NotReady);
         }
-        let synchronous = self.read_mode == ObjectReadMode::Restartable
+        let synchronous = self.read_mode() == ObjectReadMode::Restartable
             && self.statement_repeats_download(owner, expected);
         let started = Instant::now();
         let prefix = self.prefix;
-        let read = if self.read_mode == ObjectReadMode::Atomic || synchronous {
+        let read = if self.read_mode() == ObjectReadMode::Atomic || synchronous {
             get_packed_block(
                 &mut self.atomic_client,
                 prefix,
@@ -1120,7 +1141,7 @@ impl BlockStore for OwnedObjectStore {
     }
 
     fn set_read_owner(&mut self, owner: Option<ReadOwner>) {
-        self.read_owner = owner;
+        update_read_context(|context| context.owner = owner);
     }
 
     fn cancel_read_owner(&mut self, owner: ReadOwner) {
@@ -1137,7 +1158,7 @@ impl BlockStore for OwnedObjectStore {
     }
 
     fn release_read(&mut self, id: &BlockId) {
-        let Some(owner) = self.read_owner else {
+        let Some(owner) = self.read_owner() else {
             return;
         };
         for index in 0..self.slots.len() {
@@ -1176,14 +1197,15 @@ impl BlockStore for OwnedObjectStore {
         self.enable_async_gets();
     }
 
+    #[cfg(test)]
     fn disable_async_gets(&mut self) {
         // Atomic misses use the separate synchronous client. An existing
         // reactor request keeps its socket, body, error and demand ownership.
-        self.read_mode = ObjectReadMode::Atomic;
+        self.async_gets = false;
     }
 
     fn async_gets_enabled(&self) -> bool {
-        self.read_mode == ObjectReadMode::Restartable
+        self.read_mode() == ObjectReadMode::Restartable
     }
 
     fn async_read_slots(&self) -> usize {

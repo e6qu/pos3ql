@@ -1816,7 +1816,7 @@ mod tests {
 
     #[test]
     fn metadata_walk_pending_bytes_keep_the_original_heap_after_relocation() {
-        let (mut storage, table) = fixture();
+        let (storage, table) = fixture();
         let mut scratch_budget = Budget::new(4096);
         let mut scratch =
             FixedVec::new(&mut scratch_budget, "metadata relocation test", 16).unwrap();
@@ -1908,7 +1908,7 @@ mod tests {
     #[test]
     fn metadata_walk_saved_row_rereads_keep_original_bytes_after_relocation() {
         for pending in [false, true] {
-            let (mut storage, table) = fixture();
+            let (storage, table) = fixture();
             let mut budget = Budget::new(4096);
             let mut scratch = FixedVec::new(&mut budget, "saved row relocation", 16).unwrap();
             crate::mem::guard::forbid_alloc(|| {
@@ -1965,7 +1965,7 @@ mod tests {
     #[test]
     fn metadata_walk_commit_uses_current_location_after_selected_bytes_move() {
         for rewritten in [false, true] {
-            let (mut storage, table) = checkpoint_fixture();
+            let (storage, table) = checkpoint_fixture();
             let mut budget = Budget::new(4096);
             let mut scratch = FixedVec::new(&mut budget, "commit row relocation", 16).unwrap();
             crate::mem::guard::forbid_alloc(|| {

@@ -105,8 +105,12 @@ impl ColdTable {
             let engine = &mut self.engine;
             engine.bind_query_connection(writer.connection_id);
             let status = crate::mem::guard::forbid_alloc(|| {
-                for slot in 0..engine.block_read_slots() {
-                    engine.advance_pending_block_read(slot).unwrap();
+                let slots = engine.test_maintenance().block_read_slots();
+                for slot in 0..slots {
+                    engine
+                        .test_maintenance()
+                        .advance_pending_block_read(slot)
+                        .unwrap();
                 }
                 let mut responder = Responder::new(&mut writer.send);
                 if !extended {
@@ -1222,9 +1226,11 @@ fn restartable_statements_finish_without_block_caches() {
                 // repeat before the statement reads synchronously.
                 cold.writer.success(&mut cold.engine, "BEGIN", true);
                 cold.engine
+                    .test_publisher()
                     .ckpt
                     .as_mut()
                     .unwrap()
+                    .block_reads()
                     .disable_async_block_reads();
                 let before = cold.server.requests.load(Ordering::Acquire);
                 cold.writer.success(&mut cold.engine, sql, true);

@@ -125,6 +125,9 @@ pub struct Server {
     batch: FixedVec<QueryDispatch>,
     batch_outcomes: FixedVec<Option<QueryDispatchCompletion>>,
     workers: workers::SqlWorkers,
+    /// One engine handle per SQL worker; worker `i` runs its steps on
+    /// `worker_engines[i]`.
+    worker_engines: FixedVec<Engine>,
     engine: Engine,
     /// Random key sent in BackendKeyData (16 bytes; protocol 3.0 gets the
     /// first 4). A matching CancelRequest interrupts a parked statement.
@@ -202,13 +205,14 @@ enum QueryDispatchKind {
 
 /// One batch of dispatches lent to the SQL workers while the reactor waits.
 ///
-/// The reactor does not touch the engine or a dispatched connection until
-/// [`workers::SqlWorkers::run_batch`] returns, and the execution gate admits
-/// one step at a time, so each step has the engine and its own connection to
-/// itself. The engine's thread-local state moves with it
-/// ([`Engine::enter_thread`]).
+/// The reactor does not touch a worker's engine handle or a dispatched
+/// connection until [`workers::SqlWorkers::run_batch`] returns. Each worker
+/// runs its steps on its own handle and each batch item is a distinct
+/// connection, so a step has its handle and its connection to itself. The
+/// execution gate admits one step at a time, and the engine's thread-local
+/// state moves with it ([`Engine::enter_thread`]).
 struct DispatchStep<'a> {
-    engine: *mut Engine,
+    engines: *mut Engine,
     slots: *mut Slot,
     dispatches: *const QueryDispatch,
     outcomes: *mut Option<QueryDispatchCompletion>,
@@ -217,14 +221,15 @@ struct DispatchStep<'a> {
     tls_config: Option<&'a std::sync::Arc<rustls::ServerConfig>>,
 }
 
-// Each item is run once, under the exclusive execution gate (see above).
+// Each item is run once, by one worker on that worker's own engine handle.
 unsafe impl Sync for DispatchStep<'_> {}
 
 impl workers::BatchStep for DispatchStep<'_> {
-    fn run(&self, index: usize) {
-        // The batch holds distinct connections; the gate excludes other steps.
+    fn run(&self, worker: usize, index: usize) {
+        // The batch holds distinct connections, and a worker runs one step
+        // at a time on its own handle.
         let dispatch = unsafe { *self.dispatches.add(index) };
-        let engine = unsafe { &mut *self.engine };
+        let engine = unsafe { &mut *self.engines.add(worker) };
         let conn = unsafe { &mut (*self.slots.add(dispatch.owner)).conn };
         engine.enter_thread();
         engine.select_query_workspace(dispatch.workspace);
@@ -256,6 +261,7 @@ impl workers::BatchStep for DispatchStep<'_> {
             cancel_request: conn.take_cancel_request(),
         });
         engine.leave_thread();
+        engine.finish_step();
         unsafe { *self.outcomes.add(index) = outcome };
     }
 }
@@ -939,6 +945,9 @@ impl Server {
                     .saturating_add(core::mem::size_of::<Option<QueryDispatchCompletion>>()),
             ),
             workers::SqlWorkers::budget_bytes(config.max_sql_workers),
+            config
+                .max_sql_workers
+                .saturating_mul(core::mem::size_of::<Engine>()),
             operations_connections.saturating_mul(
                 core::mem::size_of::<OperationsSlot>()
                     .saturating_add(core::mem::size_of::<u32>())
@@ -1067,7 +1076,17 @@ impl Server {
         let mut block_read_fds = FixedVec::new(budget, "block_read_fds", block_read_slots)?;
         let mut background_io_fds =
             FixedVec::new(budget, "background_io_fds", background_io_slots)?;
-        let engine = Engine::new(config, budget)?;
+        let mut engine = Engine::new(config, budget)?;
+        // The reactor selects no query workspace: each step selects the one
+        // its connection leased, on its worker's handle.
+        engine.release_query_workspace();
+        let mut worker_engines =
+            FixedVec::new(budget, "sql_worker_engines", config.max_sql_workers)?;
+        for _ in 0..config.max_sql_workers {
+            worker_engines
+                .push(engine.handle())
+                .expect("sized to max_sql_workers");
+        }
         let workers = workers::SqlWorkers::start(
             budget,
             config.max_sql_workers,
@@ -1328,6 +1347,7 @@ impl Server {
             batch,
             batch_outcomes,
             workers,
+            worker_engines,
             engine,
             cancel_key,
             next_conn_id: 1,
@@ -1415,14 +1435,21 @@ impl Server {
         while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             // Local cleanup runs while downloads wait. Once only object I/O
             // remains, socket readiness wakes the reactor instead of polling.
-            let checkpoint_timeout = checkpoint_schedule.timeout(
-                self.engine.checkpoint_work_pending(),
-                self.engine.checkpoint_can_progress(),
-                Instant::now(),
-            );
-            let read_timeout = self
-                .engine
-                .next_block_read_deadline()
+            let (work_pending, can_progress, read_deadline, probe_deadline, publication_deadline) = {
+                let mut maintenance = self.engine.maintenance();
+                (
+                    maintenance.checkpoint_work_pending(),
+                    maintenance.checkpoint_can_progress(),
+                    maintenance.next_block_read_deadline(),
+                    maintenance
+                        .writer_probe()
+                        .and_then(|probe| probe.deadline()),
+                    maintenance.next_publication_deadline(),
+                )
+            };
+            let checkpoint_timeout =
+                checkpoint_schedule.timeout(work_pending, can_progress, Instant::now());
+            let read_timeout = read_deadline
                 .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
             let timeout = [
                 checkpoint_timeout,
@@ -1430,10 +1457,7 @@ impl Server {
                 self.next_replication_keepalive_timeout(),
                 self.next_termination_timeout(),
                 read_timeout,
-                self.engine
-                    .writer_probe()
-                    .and_then(|probe| probe.deadline())
-                    .map(|deadline| deadline.saturating_duration_since(Instant::now())),
+                probe_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
                 self.buffered_subscription_work().then_some(Duration::ZERO),
                 // A failed subscription connection retries without needing
                 // another socket event.
@@ -1444,8 +1468,7 @@ impl Server {
                     .then_some(Duration::ZERO),
                 (self.engine.read_capacity_generation() != self.read_capacity_generation)
                     .then_some(Duration::ZERO),
-                self.engine
-                    .next_publication_deadline()
+                publication_deadline
                     .map(|deadline| deadline.saturating_duration_since(Instant::now())),
             ]
             .into_iter()
@@ -1506,7 +1529,7 @@ impl Server {
                     );
                 }
             }
-            if let Some(probe) = self.engine.writer_probe() {
+            if let Some(probe) = self.engine.maintenance().writer_probe() {
                 probe.advance(Instant::now());
             }
             // Reconcile a cancelled control descriptor before other clients
@@ -1568,7 +1591,12 @@ impl Server {
             }
             self.advance_object_store_credential_reload();
             self.close_expired_terminations();
-            if self.engine.advance_block_read_deadlines(Instant::now()) && self.durability_ready {
+            if self
+                .engine
+                .maintenance()
+                .advance_block_read_deadlines(Instant::now())
+                && self.durability_ready
+            {
                 self.wake_io_waiters();
                 had_responses |= self.finish_response_batch(None);
             }
@@ -1581,7 +1609,7 @@ impl Server {
             // regardless of traffic. Each turn is bounded; writers can wait
             // for cache space while other connections run. Bucket errors back off.
             if checkpoint_schedule.should_run(
-                self.engine.checkpoint_work_pending() || had_responses,
+                self.engine.maintenance().checkpoint_work_pending() || had_responses,
                 Instant::now(),
             ) {
                 let cache_generation = self.engine.cache_capacity_generation();
@@ -1650,11 +1678,11 @@ impl Server {
             stderr_line(b"shutdown subscription commit cleanup failed\n");
             return;
         }
-        if self.engine.staged_commits_pending() {
+        if self.engine.maintenance().staged_commits_pending() {
             stderr_line(b"shutdown retains unresolved transaction owners\n");
             return;
         }
-        if self.engine.checkpoint_enabled() {
+        if self.engine.maintenance().checkpoint_enabled() {
             match self.engine.checkpoint() {
                 Ok(true) => stderr_line(b"final checkpoint written\n"),
                 Ok(false) => {}
@@ -1842,7 +1870,7 @@ impl Server {
             }
             self.engine.leave_thread();
             let step = DispatchStep {
-                engine: &raw mut self.engine,
+                engines: self.worker_engines.as_mut_slice().as_mut_ptr(),
                 slots: self.slots.as_mut_slice().as_mut_ptr(),
                 dispatches: self.batch.as_slice().as_ptr(),
                 outcomes: self.batch_outcomes.as_mut_slice().as_mut_ptr(),
@@ -2140,6 +2168,7 @@ impl Server {
     fn advance_block_io(&mut self, slot: usize) -> std::io::Result<bool> {
         let completed = self
             .engine
+            .maintenance()
             .advance_pending_block_read(slot)
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::Other))?;
         // Wakeups run after all reactor events, so resumed statements join the
@@ -2151,9 +2180,12 @@ impl Server {
     /// failures surface from the loop; a parked query must never wait on an
     /// unobserved descriptor.
     fn sync_block_read_interest(&mut self) -> std::io::Result<()> {
-        assert_eq!(self.block_read_fds.len(), self.engine.block_read_slots());
+        assert_eq!(
+            self.block_read_fds.len(),
+            self.engine.maintenance().block_read_slots()
+        );
         for slot in 0..self.block_read_fds.len() {
-            let wanted = self.engine.pending_block_read_fd(slot);
+            let wanted = self.engine.maintenance().pending_block_read_fd(slot);
             match (self.block_read_fds[slot], wanted) {
                 (Some(registered), Some(fd)) if registered == fd => {
                     // A completed or cancelled GET can close `registered` and
@@ -2179,7 +2211,9 @@ impl Server {
                 self.reactor.set_write_interest(
                     fd,
                     BLOCK_IO_TOKEN - slot as u64,
-                    self.engine.pending_block_read_wants_write(slot),
+                    self.engine
+                        .maintenance()
+                        .pending_block_read_wants_write(slot),
                 )?;
             }
         }
@@ -2189,10 +2223,10 @@ impl Server {
     fn sync_background_io_interest(&mut self) -> std::io::Result<()> {
         assert_eq!(
             self.background_io_fds.len(),
-            self.engine.background_io_slots()
+            self.engine.maintenance().background_io_slots()
         );
         for slot in 0..self.background_io_fds.len() {
-            let wanted = self.engine.pending_background_io_fd(slot);
+            let wanted = self.engine.maintenance().pending_background_io_fd(slot);
             let token = BLOCK_IO_TOKEN - (self.block_read_fds.len() + slot) as u64;
             match (self.background_io_fds[slot], wanted) {
                 (Some(old), Some(fd)) if old == fd => {
@@ -2212,7 +2246,9 @@ impl Server {
                 self.reactor.set_write_interest(
                     fd,
                     token,
-                    self.engine.pending_background_io_wants_write(slot),
+                    self.engine
+                        .maintenance()
+                        .pending_background_io_wants_write(slot),
                 )?;
             }
         }
@@ -2220,7 +2256,11 @@ impl Server {
     }
 
     fn sync_writer_probe_interest(&mut self) -> std::io::Result<()> {
-        let wanted = self.engine.writer_probe().and_then(|probe| probe.fd());
+        let wanted = self
+            .engine
+            .maintenance()
+            .writer_probe()
+            .and_then(|probe| probe.fd());
         match (self.writer_probe_fd, wanted) {
             (Some(old), Some(fd)) if old == fd => {
                 self.reactor.register_read(fd, WRITER_PROBE_TOKEN)?;
@@ -2238,6 +2278,7 @@ impl Server {
         if let Some(fd) = wanted {
             let writable = self
                 .engine
+                .maintenance()
                 .writer_probe()
                 .expect("reserved probe")
                 .wants_write();
@@ -3502,10 +3543,10 @@ impl Server {
     /// frame until that result ends; one whose held frames exceed their fixed
     /// buffer is closed rather than sent a truncated stream.
     fn deliver_notifications(&mut self) {
-        for n_index in 0..self.engine.notifications().len() {
+        for n_index in 0..self.engine.notification_count() {
             // `Notification` is `Copy`, so lift it out and drop the engine
             // borrow before touching the slots.
-            let notification = self.engine.notifications()[n_index];
+            let notification = self.engine.notification(n_index);
             for index in 0..self.slots.len() {
                 if !self.slots[index].conn.is_open() {
                     continue;
@@ -3818,7 +3859,7 @@ impl Server {
         if matches!(
             endpoint,
             OperationsEndpoint::Ready | OperationsEndpoint::Metrics
-        ) && self.engine.checkpoint_enabled()
+        ) && self.engine.maintenance().checkpoint_enabled()
         {
             self.operations_slots[index].writer_probe = Some(OperationsProbe {
                 endpoint,
@@ -3969,10 +4010,11 @@ impl Server {
                     return;
                 }
             };
-        match self
+        let begun = self
             .engine
-            .begin_object_store_credential_reload(credentials)
-        {
+            .maintenance()
+            .begin_object_store_credential_reload(credentials);
+        match begun {
             Ok(()) => self.credential_reload_pending = true,
             Err(_) => self.record_credential_reload_failure(),
         }
@@ -3982,7 +4024,11 @@ impl Server {
         if !self.credential_reload_pending {
             return;
         }
-        match self.engine.advance_object_store_credential_reload() {
+        let step = self
+            .engine
+            .maintenance()
+            .advance_object_store_credential_reload();
+        match step {
             Ok(crate::checkpoint::CredentialReloadStep::Pending) => {}
             Ok(crate::checkpoint::CredentialReloadStep::Installed) => {
                 self.credential_reload_pending = false;
@@ -4035,13 +4081,15 @@ impl Server {
             else {
                 continue;
             };
-            if let Some(result) = self
+            let taken = self
                 .engine
+                .maintenance()
                 .writer_probe()
                 .expect("reserved writer probe")
-                .take(ticket)
-            {
+                .take(ticket);
+            if let Some(result) = taken {
                 self.operations_slots[index].writer_probe = None;
+
                 self.ownership_ready = result.is_ok();
                 if let Err(error) = result {
                     crate::logging::error_args(
@@ -4059,12 +4107,13 @@ impl Server {
             if waiting.ticket.is_some() {
                 continue;
             }
-            match self
+            let requested = self
                 .engine
+                .maintenance()
                 .writer_probe()
                 .expect("reserved writer probe")
-                .request(index)
-            {
+                .request(index);
+            match requested {
                 Ok(ticket) => {
                     self.operations_slots[index].writer_probe =
                         Some(OperationsProbe { ticket, ..waiting });
@@ -4089,13 +4138,14 @@ impl Server {
         }) = self.operations_slots[index].writer_probe.take()
         {
             self.engine
+                .maintenance()
                 .writer_probe()
                 .expect("reserved writer probe")
                 .cancel(ticket);
         }
     }
 
-    fn render_metrics(&self, out: &mut crate::util::StackStr<METRICS_BODY_BYTES>) {
+    fn render_metrics(&mut self, out: &mut crate::util::StackStr<METRICS_BODY_BYTES>) {
         use core::fmt::Write as _;
         let snapshot = self.engine.operational_snapshot();
         let postgres_active = self.capacity_limits.postgres_connections - self.free.len();
@@ -4275,7 +4325,7 @@ pos3ql_sql_workers_reload_failures_total {}\n\
         }
     }
 
-    fn render_capacity(&self, out: &mut crate::util::StackStr<4096>) {
+    fn render_capacity(&mut self, out: &mut crate::util::StackStr<4096>) {
         use core::fmt::Write as _;
         let snapshot = self.engine.operational_snapshot();
         let limits = self.capacity_limits;

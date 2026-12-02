@@ -74,7 +74,7 @@ macro_rules! delegate_async_block_reads {
 }
 
 mod bloom;
-mod cache;
+pub(crate) mod cache;
 mod disk;
 mod ephemeral;
 #[cfg(test)]

@@ -1,8 +1,10 @@
-//! One SQL CPU worker driven by socket readiness and fixed connection slots.
+//! The reactor: socket readiness, fixed connection slots, and the SQL CPU
+//! workers that run connection steps.
 //!
 //! Eligible reads, uploads and commit waits retain their buffers while the
-//! reactor runs other connections and bounded maintenance. State-changing and
-//! some metadata reads still finish synchronously; this is not a CPU worker pool.
+//! reactor runs other connections and bounded maintenance. Each reactor turn
+//! hands its queued connection steps to the SQL workers as one batch and
+//! waits for it; the steps take the execution gate one at a time.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
@@ -19,6 +21,8 @@ use crate::pg::auth::{AuthMode, SCRAM_ITERATIONS, ScramServer};
 use crate::pg::conn::{After, AuthContext, CancelRequest, Conn, PendingResponse};
 use crate::sql::{CheckpointBeat, Engine, ExecutionIdentity, QueryWorkspaceId};
 
+mod workers;
+
 const LISTENER_TOKEN: u64 = u64::MAX;
 const SHUTDOWN_TOKEN: u64 = u64::MAX - 1;
 /// First reactor token for durable block-store in-flight GET sockets.
@@ -30,7 +34,9 @@ const OPERATIONS_LISTENER_TOKEN: u64 = u64::MAX - 2_000_000;
 const WRITER_PROBE_TOKEN: u64 = u64::MAX - 3_000_000;
 const OPERATIONS_TOKEN_BASE: u64 = 1 << 63;
 const OPERATIONS_REQUEST_BYTES: usize = 2048;
-const OPERATIONS_RESPONSE_BYTES: usize = 16 * 1024;
+/// The `/metrics` body: fixed series plus two per SQL worker.
+const METRICS_BODY_BYTES: usize = 12_000 + crate::config::MAX_SQL_WORKERS * 160;
+const OPERATIONS_RESPONSE_BYTES: usize = METRICS_BODY_BYTES + 4 * 1024;
 
 /// A deadline prevents incoming traffic from bypassing maintenance backoff.
 #[derive(Default)]
@@ -115,6 +121,10 @@ pub struct Server {
     free: FixedVec<u32>,
     query_workspaces: QueryWorkspaceLeases,
     query_dispatches: QueryDispatchQueue,
+    /// The dispatches of the batch the workers run, and what each returned.
+    batch: FixedVec<QueryDispatch>,
+    batch_outcomes: FixedVec<Option<QueryDispatchCompletion>>,
+    workers: workers::SqlWorkers,
     engine: Engine,
     /// Random key sent in BackendKeyData (16 bytes; protocol 3.0 gets the
     /// first 4). A matching CancelRequest interrupts a parked statement.
@@ -143,7 +153,12 @@ pub struct Server {
     ownership_ready: bool,
     credentials_ready: bool,
     credential_reload_pending: bool,
+    /// A reload arrived while a credential reload was in progress; it
+    /// rereads the credential file once that one settles.
+    credential_reload_queued: bool,
     credentials_file: crate::util::StackStr<{ crate::object_store::CREDENTIAL_FILE_BYTES }>,
+    /// The configuration file a reload rereads for `sql_workers`.
+    config_file: crate::util::StackStr<{ crate::config::CONFIG_PATH_BYTES }>,
 }
 
 struct Slot {
@@ -183,6 +198,66 @@ enum QueryDispatchKind {
         lock_generation: u64,
         retry_io_waiters: bool,
     },
+}
+
+/// One batch of dispatches lent to the SQL workers while the reactor waits.
+///
+/// The reactor does not touch the engine or a dispatched connection until
+/// [`workers::SqlWorkers::run_batch`] returns, and the execution gate admits
+/// one step at a time, so each step has the engine and its own connection to
+/// itself. The engine's thread-local state moves with it
+/// ([`Engine::enter_thread`]).
+struct DispatchStep<'a> {
+    engine: *mut Engine,
+    slots: *mut Slot,
+    dispatches: *const QueryDispatch,
+    outcomes: *mut Option<QueryDispatchCompletion>,
+    cancel_key: &'a [u8; 16],
+    auth: &'a AuthContext,
+    tls_config: Option<&'a std::sync::Arc<rustls::ServerConfig>>,
+}
+
+// Each item is run once, under the exclusive execution gate (see above).
+unsafe impl Sync for DispatchStep<'_> {}
+
+impl workers::BatchStep for DispatchStep<'_> {
+    fn run(&self, index: usize) {
+        // The batch holds distinct connections; the gate excludes other steps.
+        let dispatch = unsafe { *self.dispatches.add(index) };
+        let engine = unsafe { &mut *self.engine };
+        let conn = unsafe { &mut (*self.slots.add(dispatch.owner)).conn };
+        engine.enter_thread();
+        engine.select_query_workspace(dispatch.workspace);
+        engine.bind_query_connection(conn.id());
+        let before_lsn = engine.journal_lsn();
+        let response = match dispatch.kind {
+            QueryDispatchKind::Readable => {
+                Some(conn.on_readable(engine, self.cancel_key, self.auth, self.tls_config))
+            }
+            QueryDispatchKind::Retry {
+                lock_generation,
+                retry_io_waiters,
+            } => conn.retry_parked(engine, self.cancel_key, lock_generation, retry_io_waiters),
+        };
+        let outcome = response.map(|response| QueryDispatchCompletion {
+            owner: dispatch.owner,
+            generation: dispatch.generation,
+            workspace: dispatch.workspace,
+            identity: engine.execution_identity(),
+            required_lsn: if engine.journal_lsn() > before_lsn {
+                Some(engine.journal_lsn())
+            } else {
+                conn.txn
+                    .staged_commit()
+                    .filter(|staged| staged.barrier == crate::sql::txn::CommitBarrier::Journal)
+                    .map(|staged| staged.lsn)
+            },
+            response,
+            cancel_request: conn.take_cancel_request(),
+        });
+        engine.leave_thread();
+        unsafe { *self.outcomes.add(index) = outcome };
+    }
 }
 
 /// Startup-bounded FIFO between reactor readiness and engine execution.
@@ -384,6 +459,8 @@ struct OperationsMetrics {
     http_errors: u64,
     credential_reload_successes: u64,
     credential_reload_failures: u64,
+    sql_workers_reload_successes: u64,
+    sql_workers_reload_failures: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -857,6 +934,11 @@ impl Server {
             ),
             QueryWorkspaceLeases::budget_bytes(config.query_workspace_slots, connections),
             QueryDispatchQueue::budget_bytes(config.query_workspace_slots),
+            config.query_workspace_slots.saturating_mul(
+                core::mem::size_of::<QueryDispatch>()
+                    .saturating_add(core::mem::size_of::<Option<QueryDispatchCompletion>>()),
+            ),
+            workers::SqlWorkers::budget_bytes(config.max_sql_workers),
             operations_connections.saturating_mul(
                 core::mem::size_of::<OperationsSlot>()
                     .saturating_add(core::mem::size_of::<u32>())
@@ -971,6 +1053,23 @@ impl Server {
         let query_workspaces =
             QueryWorkspaceLeases::new(budget, config.query_workspace_slots, max_conns)?;
         let query_dispatches = QueryDispatchQueue::new(budget, config.query_workspace_slots)?;
+        let batch = FixedVec::new(budget, "query_dispatch_batch", config.query_workspace_slots)?;
+        let mut batch_outcomes = FixedVec::new(
+            budget,
+            "query_dispatch_outcomes",
+            config.query_workspace_slots,
+        )?;
+        for _ in 0..config.query_workspace_slots {
+            batch_outcomes
+                .push(None)
+                .expect("sized to query_workspace_slots");
+        }
+        let workers = workers::SqlWorkers::start(
+            budget,
+            config.max_sql_workers,
+            config.sql_workers,
+            crate::sql::exec::QUERY_STACK_BYTES,
+        )?;
         let mut block_read_fds = FixedVec::new(budget, "block_read_fds", block_read_slots)?;
         let mut background_io_fds =
             FixedVec::new(budget, "background_io_fds", background_io_slots)?;
@@ -1110,6 +1209,16 @@ impl Server {
         }
 
         let refusal = Self::render_refusal(budget)?;
+        let config_file = crate::util::StackStr::from_str(&config.config_file);
+        if config_file.is_truncated() {
+            return Err(ServerSetupError::Io(
+                "configuration file path",
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "the configuration file path exceeds 1024 bytes, which a reload reopens",
+                ),
+            ));
+        }
 
         // Self-pipe for graceful shutdown, woken by the signal handler.
         let mut pipe_fds = [0i32; 2];
@@ -1215,6 +1324,9 @@ impl Server {
             free,
             query_workspaces,
             query_dispatches,
+            batch,
+            batch_outcomes,
+            workers,
             engine,
             cancel_key,
             next_conn_id: 1,
@@ -1262,7 +1374,9 @@ impl Server {
             ownership_ready: true,
             credentials_ready: true,
             credential_reload_pending: false,
+            credential_reload_queued: false,
             credentials_file: reloadable_credentials_file(config),
+            config_file,
         })
     }
 
@@ -1323,8 +1437,9 @@ impl Server {
                 // A failed subscription connection retries without needing
                 // another socket event.
                 self.next_subscription_retry_timeout(),
-                // A coalesced reload must not need another socket event after installation.
-                (RELOAD_REQUESTED.load(Ordering::SeqCst) && !self.credential_reload_pending)
+                // A reload must not need another socket event.
+                RELOAD_REQUESTED
+                    .load(Ordering::SeqCst)
                     .then_some(Duration::ZERO),
                 (self.engine.read_capacity_generation() != self.read_capacity_generation)
                     .then_some(Duration::ZERO),
@@ -1446,9 +1561,9 @@ impl Server {
                 }
             }
             if RELOAD_REQUESTED.swap(false, Ordering::SeqCst)
-                || self.engine.take_object_store_credentials_reload()
+                || self.engine.take_configuration_reload()
             {
-                self.reload_object_store_credentials();
+                self.reload_configuration();
             }
             self.advance_object_store_credential_reload();
             self.close_expired_terminations();
@@ -1703,60 +1818,49 @@ impl Server {
         self.query_dispatches.push(dispatch);
     }
 
+    /// Runs every queued dispatch on the SQL workers and waits for them,
+    /// then completes each in queue order.
     fn drain_query_dispatches(&mut self) {
-        while let Some(dispatch) = self.query_dispatches.pop() {
-            assert!(dispatch.owner < self.slots.len());
-            assert_eq!(
-                self.slots[dispatch.owner].generation, dispatch.generation,
-                "queued query dispatch cannot outlive its connection generation"
-            );
-            assert!(self.slots[dispatch.owner].conn.is_open());
-            assert!(self.slots[dispatch.owner].query_dispatch_pending);
-            self.engine.select_query_workspace(dispatch.workspace);
-            self.engine
-                .bind_query_connection(self.slots[dispatch.owner].conn.id());
-            let before_lsn = self.engine.journal_lsn();
-            let response = match dispatch.kind {
-                QueryDispatchKind::Readable => Some(self.slots[dispatch.owner].conn.on_readable(
-                    &mut self.engine,
-                    &self.cancel_key,
-                    &self.auth,
-                    self.tls_config.as_ref(),
-                )),
-                QueryDispatchKind::Retry {
-                    lock_generation,
-                    retry_io_waiters,
-                } => self.slots[dispatch.owner].conn.retry_parked(
-                    &mut self.engine,
-                    &self.cancel_key,
-                    lock_generation,
-                    retry_io_waiters,
-                ),
+        loop {
+            self.batch.clear();
+            while let Some(dispatch) = self.query_dispatches.pop() {
+                assert!(dispatch.owner < self.slots.len());
+                assert_eq!(
+                    self.slots[dispatch.owner].generation, dispatch.generation,
+                    "queued query dispatch cannot outlive its connection generation"
+                );
+                assert!(self.slots[dispatch.owner].conn.is_open());
+                assert!(self.slots[dispatch.owner].query_dispatch_pending);
+                self.batch
+                    .push(dispatch)
+                    .expect("one dispatch per leased query workspace");
+            }
+            let count = self.batch.len();
+            if count == 0 {
+                return;
+            }
+            self.engine.leave_thread();
+            let step = DispatchStep {
+                engine: &raw mut self.engine,
+                slots: self.slots.as_mut_slice().as_mut_ptr(),
+                dispatches: self.batch.as_slice().as_ptr(),
+                outcomes: self.batch_outcomes.as_mut_slice().as_mut_ptr(),
+                cancel_key: &self.cancel_key,
+                auth: &self.auth,
+                tls_config: self.tls_config.as_ref(),
             };
-            let Some(response) = response else {
-                self.slots[dispatch.owner].query_dispatch_pending = false;
-                self.release_query_workspace(dispatch.owner, dispatch.workspace);
-                continue;
-            };
-            let completion = QueryDispatchCompletion {
-                owner: dispatch.owner,
-                generation: dispatch.generation,
-                workspace: dispatch.workspace,
-                identity: self.engine.execution_identity(),
-                required_lsn: if self.engine.journal_lsn() > before_lsn {
-                    Some(self.engine.journal_lsn())
-                } else {
-                    self.slots[dispatch.owner]
-                        .conn
-                        .txn
-                        .staged_commit()
-                        .filter(|staged| staged.barrier == crate::sql::txn::CommitBarrier::Journal)
-                        .map(|staged| staged.lsn)
-                },
-                response,
-                cancel_request: self.slots[dispatch.owner].conn.take_cancel_request(),
-            };
-            self.complete_query_execution(completion);
+            self.workers.run_batch(&step, count);
+            self.engine.enter_thread();
+            for index in 0..count {
+                let dispatch = self.batch[index];
+                match self.batch_outcomes[index].take() {
+                    Some(completion) => self.complete_query_execution(completion),
+                    None => {
+                        self.slots[dispatch.owner].query_dispatch_pending = false;
+                        self.release_query_workspace(dispatch.owner, dispatch.workspace);
+                    }
+                }
+            }
         }
     }
 
@@ -3351,7 +3455,14 @@ impl Server {
             let generation = self.engine.lock_generation();
             let read_generation = self.engine.read_capacity_generation();
             for index in 0..self.slots.len() {
-                if !self.slots[index].conn.is_open() || self.slots[index].pending_response.is_some()
+                // Only a parked statement has a retry to run; leasing a
+                // workspace for any other connection would hand a worker a
+                // step with nothing to do, and could take a workspace
+                // waiter's place in line.
+                if !self.slots[index].conn.is_open()
+                    || self.slots[index].pending_response.is_some()
+                    || self.slots[index].query_dispatch_pending
+                    || !self.slots[index].conn.is_parked()
                 {
                     continue;
                 }
@@ -3748,7 +3859,7 @@ impl Server {
                 }
             }
             OperationsEndpoint::Metrics => {
-                let mut body = crate::util::StackStr::<12000>::new();
+                let mut body = crate::util::StackStr::<METRICS_BODY_BYTES>::new();
                 self.render_metrics(&mut body);
                 if body.is_truncated() {
                     self.queue_operations_error(index, 500, "metrics response exceeded capacity\n");
@@ -3781,12 +3892,64 @@ impl Server {
         self.durability_ready && self.ownership_ready && self.credentials_ready
     }
 
+    /// Applies `SIGHUP` or `pg_reload_conf()`: rereads `sql_workers` from
+    /// the configuration file and the object-store credential file.
+    fn reload_configuration(&mut self) {
+        self.reload_sql_workers();
+        self.reload_object_store_credentials();
+    }
+
+    /// Changes how many SQL workers take steps. It runs between batches, so
+    /// no step is running: a retiring worker has finished its last step and
+    /// parks, and an added worker takes steps from the next batch.
+    fn reload_sql_workers(&mut self) {
+        if self.config_file.is_empty() {
+            return;
+        }
+        match crate::config::reread_worker_settings(self.config_file.as_str(), self.workers.max()) {
+            Ok(reload) => {
+                if reload.max_sql_workers_changed {
+                    crate::logging::info(
+                        "configuration_reload",
+                        "parameter \"max_sql_workers\" cannot be changed without restarting the server",
+                    );
+                }
+                let previous = self.workers.active();
+                self.workers.set_active(reload.sql_workers);
+                self.engine.set_sql_workers(reload.sql_workers);
+                self.operations_metrics.sql_workers_reload_successes = self
+                    .operations_metrics
+                    .sql_workers_reload_successes
+                    .saturating_add(1);
+                if previous != reload.sql_workers {
+                    crate::logging::info_args(
+                        "sql_workers_changed",
+                        format_args!(
+                            "sql_workers changed from {previous} to {}",
+                            reload.sql_workers
+                        ),
+                    );
+                }
+            }
+            Err(error) => {
+                self.operations_metrics.sql_workers_reload_failures = self
+                    .operations_metrics
+                    .sql_workers_reload_failures
+                    .saturating_add(1);
+                crate::logging::error_args(
+                    "sql_workers_reload_failed",
+                    format_args!("{error}; sql_workers stays {}", self.workers.active()),
+                );
+            }
+        }
+    }
+
     fn reload_object_store_credentials(&mut self) {
         if self.credentials_file.is_empty() {
             return;
         }
         if self.credential_reload_pending {
-            RELOAD_REQUESTED.store(true, Ordering::SeqCst);
+            self.credential_reload_queued = true;
             return;
         }
         let credentials =
@@ -3822,6 +3985,7 @@ impl Server {
             Ok(crate::checkpoint::CredentialReloadStep::Pending) => {}
             Ok(crate::checkpoint::CredentialReloadStep::Installed) => {
                 self.credential_reload_pending = false;
+                self.reload_queued_credentials();
                 self.credentials_ready = true;
                 self.ownership_ready = true;
                 self.operations_metrics.credential_reload_successes = self
@@ -3837,7 +4001,15 @@ impl Server {
             Err(_) => {
                 self.credential_reload_pending = false;
                 self.record_credential_reload_failure();
+                self.reload_queued_credentials();
             }
+        }
+    }
+
+    /// Starts the credential reload that waited for the previous one.
+    fn reload_queued_credentials(&mut self) {
+        if core::mem::take(&mut self.credential_reload_queued) {
+            self.reload_object_store_credentials();
         }
     }
 
@@ -3922,7 +4094,7 @@ impl Server {
         }
     }
 
-    fn render_metrics(&self, out: &mut crate::util::StackStr<12000>) {
+    fn render_metrics(&self, out: &mut crate::util::StackStr<METRICS_BODY_BYTES>) {
         use core::fmt::Write as _;
         let snapshot = self.engine.operational_snapshot();
         let postgres_active = self.capacity_limits.postgres_connections - self.free.len();
@@ -4033,6 +4205,7 @@ pos3ql_block_object_prefetch_saturated_total {}\n",
             io.object_read_micros as f64 / 1_000_000.0,
             io.object_prefetch_saturated,
         );
+        self.render_worker_metrics(out);
         let _ = crate::object_store::traffic::render(out);
         let streams = self.engine.result_stream_metrics();
         let _ = write!(
@@ -4050,6 +4223,55 @@ pos3ql_result_stream_spooled_total{{reason=\"effects\"}} {}\n",
             streams.spooled_capacity,
             streams.spooled_effects,
         );
+    }
+
+    fn render_worker_metrics(&self, out: &mut crate::util::StackStr<METRICS_BODY_BYTES>) {
+        use core::fmt::Write as _;
+        let parked = (0..self.workers.max())
+            .filter(|&index| self.workers.sample(index).parked)
+            .count();
+        let _ = write!(
+            out,
+            "# HELP pos3ql_sql_workers_max SQL CPU worker threads started (max_sql_workers).\n\
+# TYPE pos3ql_sql_workers_max gauge\n\
+pos3ql_sql_workers_max {}\n\
+# HELP pos3ql_sql_workers SQL CPU workers that take statement steps (sql_workers).\n\
+# TYPE pos3ql_sql_workers gauge\n\
+pos3ql_sql_workers {}\n\
+# HELP pos3ql_sql_workers_parked SQL CPU worker threads waiting for work.\n\
+# TYPE pos3ql_sql_workers_parked gauge\n\
+pos3ql_sql_workers_parked {parked}\n\
+# TYPE pos3ql_sql_workers_reload_successes_total counter\n\
+pos3ql_sql_workers_reload_successes_total {}\n\
+# TYPE pos3ql_sql_workers_reload_failures_total counter\n\
+pos3ql_sql_workers_reload_failures_total {}\n\
+# HELP pos3ql_sql_worker_busy_seconds_total Time each SQL worker spent running steps.\n\
+# TYPE pos3ql_sql_worker_busy_seconds_total counter\n",
+            self.workers.max(),
+            self.workers.active(),
+            self.operations_metrics.sql_workers_reload_successes,
+            self.operations_metrics.sql_workers_reload_failures,
+        );
+        for index in 0..self.workers.max() {
+            let sample = self.workers.sample(index);
+            let _ = writeln!(
+                out,
+                "pos3ql_sql_worker_busy_seconds_total{{worker=\"{index}\"}} {:.6}",
+                sample.busy_nanoseconds as f64 / 1_000_000_000.0
+            );
+        }
+        let _ = write!(
+            out,
+            "# HELP pos3ql_sql_worker_steps_total Statement steps each SQL worker ran.\n\
+# TYPE pos3ql_sql_worker_steps_total counter\n"
+        );
+        for index in 0..self.workers.max() {
+            let _ = writeln!(
+                out,
+                "pos3ql_sql_worker_steps_total{{worker=\"{index}\"}} {}",
+                self.workers.sample(index).steps
+            );
+        }
     }
 
     fn render_capacity(&self, out: &mut crate::util::StackStr<4096>) {
@@ -5084,6 +5306,319 @@ mod tests {
         );
     }
 
+    /// A minimal simple-query protocol client for server tests.
+    struct TestClient {
+        stream: TcpStream,
+    }
+
+    type QueryRows = Vec<Vec<Option<String>>>;
+
+    impl TestClient {
+        fn connect(address: std::net::SocketAddr) -> Self {
+            use std::io::Write;
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+                .unwrap();
+            let mut body = Vec::new();
+            body.extend_from_slice(&196_608u32.to_be_bytes());
+            body.extend_from_slice(b"user\0postgres\0database\0postgres\0\0");
+            let mut startup = ((body.len() + 4) as u32).to_be_bytes().to_vec();
+            startup.extend_from_slice(&body);
+            stream.write_all(&startup).unwrap();
+            let mut client = Self { stream };
+            client.read_until_ready().unwrap();
+            client
+        }
+
+        fn message(&mut self) -> (u8, Vec<u8>) {
+            let mut header = [0u8; 5];
+            self.stream.read_exact(&mut header).unwrap();
+            let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; length - 4];
+            self.stream.read_exact(&mut payload).unwrap();
+            (header[0], payload)
+        }
+
+        /// The rows of a simple query, or its error's SQLSTATE and message.
+        fn read_until_ready(&mut self) -> Result<QueryRows, (String, String)> {
+            let mut rows = Vec::new();
+            let mut error = None;
+            loop {
+                let (kind, payload) = self.message();
+                match kind {
+                    b'D' => {
+                        let columns = u16::from_be_bytes([payload[0], payload[1]]);
+                        let mut at = 2;
+                        let mut row = Vec::new();
+                        for _ in 0..columns {
+                            let length =
+                                i32::from_be_bytes(payload[at..at + 4].try_into().unwrap());
+                            at += 4;
+                            if length < 0 {
+                                row.push(None);
+                            } else {
+                                let end = at + length as usize;
+                                row.push(Some(
+                                    String::from_utf8(payload[at..end].to_vec()).unwrap(),
+                                ));
+                                at = end;
+                            }
+                        }
+                        rows.push(row);
+                    }
+                    b'E' => {
+                        let mut code = String::new();
+                        let mut message = String::new();
+                        for field in payload.split(|byte| *byte == 0) {
+                            match field.first() {
+                                Some(b'C') => code = String::from_utf8_lossy(&field[1..]).into(),
+                                Some(b'M') => {
+                                    message = String::from_utf8_lossy(&field[1..]).into();
+                                }
+                                _ => {}
+                            }
+                        }
+                        error = Some((code, message));
+                    }
+                    b'Z' => return error.map_or(Ok(rows), Err),
+                    _ => {}
+                }
+            }
+        }
+
+        fn query(&mut self, sql: &str) -> Result<QueryRows, (String, String)> {
+            use std::io::Write;
+            let mut message = vec![b'Q'];
+            message.extend_from_slice(&((sql.len() + 5) as u32).to_be_bytes());
+            message.extend_from_slice(sql.as_bytes());
+            message.push(0);
+            self.stream.write_all(&message).unwrap();
+            self.read_until_ready()
+        }
+
+        fn value(&mut self, sql: &str) -> String {
+            let rows = self
+                .query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+            rows[0][0].clone().unwrap()
+        }
+    }
+
+    fn fetch_metrics(address: std::net::SocketAddr) -> String {
+        use std::io::Write;
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    fn metric(metrics: &str, name: &str) -> f64 {
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("{name} missing from {metrics}"))
+            .parse()
+            .unwrap()
+    }
+
+    /// Clients run reads, writes, sequences and transactions on several SQL
+    /// workers while `pg_reload_conf()` moves `sql_workers` between 1 and 4.
+    /// Every write and sequence value happens exactly once.
+    #[test]
+    fn sql_workers_run_every_step_once_while_reloads_change_their_number() {
+        let name = format!("pos3ql-sql-workers-{}", std::process::id());
+        let config_path = std::env::temp_dir().join(format!("{name}.conf"));
+        let write_workers = |workers: &str| {
+            std::fs::write(
+                &config_path,
+                format!("max_sql_workers = 4\nsql_workers = {workers}\n"),
+            )
+            .unwrap();
+        };
+        write_workers("2");
+        let config_file = config_path.to_str().unwrap().to_owned();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let server = std::thread::Builder::new()
+            .stack_size(crate::sql::exec::QUERY_STACK_BYTES)
+            .spawn(move || {
+                let mut config = crate::config::Config::default_dev();
+                config.data_dir = std::env::temp_dir()
+                    .join(&name)
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let _ = std::fs::remove_dir_all(&config.data_dir);
+                config.listen_addr = "127.0.0.1:0".into();
+                config.operations_listen_addr = "127.0.0.1:0".into();
+                config.max_connections = 8;
+                config.query_workspace_slots = 4;
+                config.max_sql_workers = 4;
+                config.sql_workers = 2;
+                config.config_file = config_file;
+                config.memtable_bytes = 8 << 20;
+                config.temporary_spill_bytes = 0;
+                config.max_tables = 16;
+                config.work_arena_bytes = 8 << 20;
+                config.sql_arena_bytes = 4 << 20;
+                config.wal_bytes = 16 << 20;
+                config.wal_buffer_bytes = 1 << 20;
+                config.remove_test_data_dir_on_drop();
+                let plan = config.memory_plan(
+                    Server::budget_bytes(&config),
+                    crate::sql::Engine::extra_budget_bytes(&config),
+                );
+                let mut budget = crate::mem::Budget::new(plan.total());
+                let mut server = Server::new(&config, &mut budget).unwrap();
+                sender
+                    .send((
+                        server.local_addr().unwrap(),
+                        server.operations_local_addr().unwrap().unwrap(),
+                    ))
+                    .unwrap();
+                server.run().unwrap();
+            })
+            .unwrap();
+        let (address, operations) = receiver.recv().unwrap();
+        let mut control = TestClient::connect(address);
+        control.query("CREATE SEQUENCE ids").unwrap();
+        assert_eq!(control.value("SHOW sql_workers"), "2");
+        assert_eq!(control.value("SHOW max_sql_workers"), "4");
+        assert_eq!(
+            control.query("SET sql_workers = 3").unwrap_err(),
+            (
+                "55P02".to_owned(),
+                "parameter \"sql_workers\" cannot be changed now".to_owned()
+            )
+        );
+        assert_eq!(
+            control.query("SET max_sql_workers = 3").unwrap_err(),
+            (
+                "55P02".to_owned(),
+                "parameter \"max_sql_workers\" cannot be changed without restarting the server"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            control.value(
+                "SELECT context || ' ' || setting FROM pg_settings WHERE name = 'sql_workers'"
+            ),
+            "sighup 2"
+        );
+        assert_eq!(
+            control.value(
+                "SELECT string_agg(concat_ws(' ', name, context, vartype, min_val, max_val, boot_val), ', ' ORDER BY name) FROM pg_settings WHERE name LIKE '%sql_workers'"
+            ),
+            "max_sql_workers postmaster integer 1 64 1, sql_workers sighup integer 1 64 1"
+        );
+
+        const CLIENTS: usize = 4;
+        const ROUNDS: usize = 40;
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|client| {
+                std::thread::spawn(move || {
+                    let mut connection = TestClient::connect(address);
+                    connection
+                        .query(&format!(
+                            "CREATE TABLE audit{client} (round int PRIMARY KEY, id bigint)"
+                        ))
+                        .unwrap();
+                    let mut ids = Vec::new();
+                    for round in 0..ROUNDS {
+                        let id = connection.value(&format!(
+                            "INSERT INTO audit{client} VALUES ({round}, nextval('ids')) RETURNING id"
+                        ));
+                        ids.push(id.parse::<i64>().unwrap());
+                        connection.query("BEGIN").unwrap();
+                        connection
+                            .query(&format!(
+                                "UPDATE audit{client} SET id = id WHERE round = {round}"
+                            ))
+                            .unwrap();
+                        connection.query("COMMIT").unwrap();
+                        assert_eq!(
+                            connection.value(&format!("SELECT count(*) FROM audit{client}")),
+                            (round + 1).to_string()
+                        );
+                    }
+                    let stored: Vec<i64> = connection
+                        .query(&format!("SELECT id FROM audit{client} ORDER BY round"))
+                        .unwrap()
+                        .into_iter()
+                        .map(|row| row[0].as_ref().unwrap().parse().unwrap())
+                        .collect();
+                    assert_eq!(stored, ids, "every confirmed write is kept once");
+                    ids
+                })
+            })
+            .collect();
+        let mut reloads = 0;
+        let mut changes = ["4", "1", "3", "9", "2"].iter().cycle();
+        let mut failures = 0;
+        let mut expected = "2";
+        while clients.iter().any(|client| !client.is_finished()) {
+            let workers = changes.next().unwrap();
+            write_workers(workers);
+            assert_eq!(control.value("SELECT pg_reload_conf()"), "t");
+            reloads += 1;
+            if *workers == "9" {
+                failures += 1;
+            } else {
+                expected = workers;
+            }
+            assert_eq!(control.value("SHOW sql_workers"), expected);
+        }
+        let mut ids: Vec<i64> = clients
+            .into_iter()
+            .flat_map(|client| client.join().unwrap())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            CLIENTS * ROUNDS,
+            "each sequence value is used once"
+        );
+        assert_eq!(
+            control.value("SELECT last_value FROM ids"),
+            (CLIENTS * ROUNDS).to_string()
+        );
+
+        let metrics = fetch_metrics(operations);
+        assert_eq!(metric(&metrics, "pos3ql_sql_workers_max"), 4.0);
+        assert_eq!(
+            metric(&metrics, "pos3ql_sql_workers"),
+            expected.parse::<f64>().unwrap()
+        );
+        assert_eq!(
+            metric(&metrics, "pos3ql_sql_workers_reload_successes_total"),
+            f64::from(reloads - failures)
+        );
+        assert_eq!(
+            metric(&metrics, "pos3ql_sql_workers_reload_failures_total"),
+            f64::from(failures)
+        );
+        let steps: f64 = (0..4)
+            .map(|worker| {
+                metric(
+                    &metrics,
+                    &format!("pos3ql_sql_worker_steps_total{{worker=\"{worker}\"}}"),
+                )
+            })
+            .sum();
+        assert!(
+            steps >= (CLIENTS * ROUNDS * 5) as f64,
+            "every client step ran on a worker: {metrics}"
+        );
+        drop(control);
+        super::on_signal(libc::SIGTERM);
+        server.join().unwrap();
+        let _ = std::fs::remove_file(&config_path);
+    }
+
     #[test]
     fn listener_rebinds_after_active_connection_closes() {
         let listener = bind_listener("127.0.0.1:0").unwrap();
@@ -5196,7 +5731,9 @@ mod tests {
         assert_eq!(
             Server::budget_bytes(&larger) - Server::budget_bytes(&smaller),
             4 * (core::mem::size_of::<Option<usize>>()
-                + core::mem::size_of::<Option<QueryDispatch>>())
+                + core::mem::size_of::<Option<QueryDispatch>>()
+                + core::mem::size_of::<QueryDispatch>()
+                + core::mem::size_of::<Option<super::QueryDispatchCompletion>>())
         );
     }
 

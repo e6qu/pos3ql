@@ -1475,6 +1475,11 @@ impl Conn {
         })
     }
 
+    /// Whether a statement of this connection waits to be retried.
+    pub(crate) const fn is_parked(&self) -> bool {
+        self.parked
+    }
+
     pub(crate) fn parked_wait_remaining(&self) -> Option<Duration> {
         if !self.parked {
             return None;

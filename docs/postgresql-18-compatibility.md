@@ -1919,7 +1919,7 @@ PostgreSQL physical standby cannot replay pos3ql's journal.
 Unfinished work is tracked in PLAN.md:
 [matching PostgreSQL at the public interface](../PLAN.md#match-postgresql-at-the-public-interface),
 [running SQL on a reloadable pool of CPU workers](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)
-(SQL currently uses one CPU worker while object-store I/O overlaps),
+(SQL steps currently run one at a time on the worker threads while object-store I/O overlaps),
 [pausing the remaining paths](../PLAN.md#pause-and-resume-the-remaining-paths), and
 [implementing refused features](../PLAN.md#implement-refused-features).
 

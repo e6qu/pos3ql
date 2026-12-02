@@ -93,7 +93,8 @@ planner.
 SQL, transactions in `mvcc` and `locking` modes, PostgreSQL clients, indexes,
 logical replication, backup and recovery from object storage work today and
 are compared with PostgreSQL 18 in CI. Object-store requests overlap and
-commits share uploads. SQL runs on one CPU worker. Queries, cursors, routines,
+commits share uploads. SQL runs on a reloadable pool of CPU worker threads,
+one statement step at a time. Queries, cursors, routines,
 triggers and writes pause during a storage wait and resume where they stopped;
 joins planned as nested loops, hash joins and `Materialize` run as pull nodes
 that do the same. Client commits pause while saving retained cursor inputs
@@ -125,7 +126,7 @@ Each PR completes a related set of behavior and its tests.
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | In progress | — |
 | 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | Not started | — |
-| 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | Not started | 1, 2 |
+| 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (workers run steps one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
 | 6 | [Share fixed capacity by demand](#share-fixed-capacity-by-demand) | Partly done | — |
@@ -435,34 +436,68 @@ recoverable.
 without dropping a connection. Moving past 16 needs a restart or a
 [controlled replacement](docs/operations.md#controlled-replacement).
 
+**Done:** `max_sql_workers` threads start before the allocator freezes,
+each with the 128 MiB query stack; workers beyond `sql_workers` park and own
+no work. Each reactor turn hands its queued connection steps to the active
+workers as one batch and waits for it, so a connection's next step, or a
+paused statement's resumption, runs on any active worker. An exclusive
+execution gate admits one step at a time. The engine's thread-local state
+(startup pools, published identity, effect epochs, write-order memos and
+similar; `src/sql/thread_carry.rs`) moves with the engine between threads.
+`SIGHUP` and `pg_reload_conf()` reread `sql_workers`; `SHOW`, `pg_settings`
+(`sighup` and `postmaster` contexts) and `/metrics` report the workers. A
+server test changes `sql_workers` 1 to 4 under concurrent writes, sequences
+and transactions and checks each happens once. The external suite's server
+runs 4 workers (2 active) and the differential server 4 (3 active);
+`tests/external/sql_workers_stress.py` (CI: torture shard a, 5 ms object
+store) reloads `sql_workers` 1 to 4 to 1 and to invalid values under
+autocommit, transactional, two-phase and cursor load, checks every
+acknowledged write and sequence value once and every read, then kills the
+server under load and checks recovery.
+
 **Remaining:**
 
-- [ ] Classify the engine's mutable state as per-worker scratch,
-  per-connection or shared: the 81 `thread_local!` sites, `Cell` and
-  `RefCell` engine fields, and the reactor's ownership of connections,
-  storage requests and maintenance.
-- [ ] Start `max_sql_workers` threads at startup with their stacks and
-  per-worker memory; workers beyond `sql_workers` stay parked and own no work.
-- [ ] Connections are not bound to a worker: a ready connection's next step
-  runs on any active worker, and a paused statement resumes on any worker
-  (its saved state already lives with the connection and transaction).
+- [ ] Run steps side by side. Reads first: a step takes the gate shared
+  until its first write or effect, where it waits for the gate exclusively
+  before the effect (a restart is free there; see
+  [effects](docs/architecture.md#execution-model)). This needs the read path
+  to run on a shared engine (`&Engine` plus per-worker scratch): today about
+  230 engine entry points take `&mut Engine`, and the statement path changes
+  shared state even for a plain `SELECT` (backend activity, transaction
+  start, snapshot leases, catalog image caches, statistics).
+- [ ] Give the carried thread-local state real owners once steps run side by
+  side: effect epochs and remembered write orders per statement or
+  transaction, UUIDv7 time per session, call-result forms per statement,
+  `EXPLAIN (BUFFERS)` miss counts per statement, routine-log numbers process
+  wide, and per-worker copies of the startup pools. Storage's single-worker
+  scratch (spill readers, scan and cursor contexts, value scratch, index and
+  comparison arenas, collation scratch) needs one copy per worker, and the
+  block store's read owner must be per step instead of global.
+- [ ] Let the reactor serve sockets while steps run, instead of waiting for
+  each batch; cancellation, settings changes, termination and notifications
+  for a running connection then wait in a per-connection mailbox, and a
+  response's durable position must come from its own commit, not the journal
+  position before and after the step.
 - [ ] Shared rows, definitions, catalog images, locks, transactions,
   sequences, statistics and caches are protected without a global statement
   lock; the single publisher keeps durable commit order.
 - [ ] Database and account identity, fair queues, cancellation, timeouts,
   storage waits and commit order are preserved across workers.
-- [ ] Changing `sql_workers`: a retiring worker takes no new step, finishes
-  the step it is running (a blocking path runs to its end, a pausable
-  statement hands off at its next pause) and then parks; added workers unpark
-  and take steps. A reload never cancels, restarts or repeats a statement; a
-  reload during a change applies the newest value once the change settles.
+- [x] Changing `sql_workers`: a retiring worker takes no new step, finishes
+  the step it is running and then parks; added workers unpark and take steps.
+  A reload never cancels, restarts or repeats a statement. Today a change
+  applies between batches, when no step runs; once steps run while the
+  reactor serves sockets, a reload during a change must apply the newest
+  value once the change settles.
 - [ ] Overload returns explicit errors.
-- [ ] Report configured, active and parked workers, per-worker busy time and
-  reload successes and failures in `/metrics`; `SHOW sql_workers` and
+- [x] Report configured and parked workers, per-worker busy time and steps,
+  and reload successes and failures in `/metrics`; `SHOW sql_workers` and
   `SHOW max_sql_workers` return the values in effect.
 - [ ] Tests: every correctness gate (differential corpora, drivers,
   regression schedule, MVCC comparison, empty-cache recovery) runs with
-  several workers. A stress test changes `sql_workers` repeatedly (1 to N to
+  several workers (done for `run.sh` and `differential.sh` servers; the
+  stand-alone harnesses that write their own configurations still start
+  one). A stress test changes `sql_workers` repeatedly (1 to N to
   1) under mixed reads, writes, cursors, prepared transactions and delayed
   object-store GETs. It checks that sequence values, audit writes and
   delivered rows happen exactly once, and that a crash during a change

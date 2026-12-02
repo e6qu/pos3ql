@@ -23,7 +23,7 @@ accepts SQL writes only after journal replay and restored definitions validate.
 
 ```mermaid
 flowchart LR
-    Client[PostgreSQL client] --> Server[Connection buffers and one SQL CPU worker]
+    Client[PostgreSQL client] --> Server[Connection buffers and SQL CPU workers]
     Server --> Rows[Transaction state and cached rows]
     Server --> Reads[Reserved object read slots]
     Reads --> Objects[Immutable data and index objects]
@@ -51,9 +51,25 @@ Each turn it advances ready connections and a bounded amount of maintenance,
 then registers newly opened storage sockets before sleeping, so cleanup keeps
 moving on an idle server.
 
-All SQL CPU work runs on **one SQL CPU worker**. Adding connections or
-`query_workspace_slots` adds concurrent sessions and workspaces, not CPU
-execution workers ([several workers are planned](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)).
+SQL CPU work runs on **SQL workers**: `max_sql_workers` threads started at
+startup, of which `sql_workers` take work (a reload changes that count; see
+[operations](operations.md#sql-workers)). Each reactor turn hands the
+connection **steps** it queued (a ready protocol message, or a parked
+statement whose wait ended) to the workers as one batch and waits until the
+batch finishes; any active worker takes the next step, so a connection's
+steps may run on different workers. An execution gate still admits one step
+at a time, so statements do not yet run side by side
+([planned](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)).
+
+Some engine state lives in thread-locals: the error text pool, zone table
+and record shape registry installed at startup, the published execution
+identity, clocks and diagnostics, and counters and memos that a later step
+compares against (statement effect epochs, routine-log numbering, remembered
+write scan orders, call-result forms, UUIDv7 time). It moves with the engine:
+the thread that gives up the engine moves these values out and the next one
+moves them in (`src/sql/thread_carry.rs`), so each step sees what one SQL
+thread would have seen. Running steps side by side needs owners for this
+state instead (the transaction, the session or the worker).
 
 When a command needs an object that is not cached, it can **yield**: it keeps
 its read requests, data owners and original command deadline, and the worker
@@ -1021,7 +1037,7 @@ read pos3ql objects.
 
 | Source | Responsibility |
 |---|---|
-| `src/server.rs`, `src/pg/` | Connections, wire protocol, readiness events, retained waits and response order |
+| `src/server.rs`, `src/server/workers.rs`, `src/pg/` | Connections, wire protocol, readiness events, SQL workers, retained waits and response order |
 | `src/sql/` | Parsing, type checks, execution, transaction coordination and PostgreSQL catalogs |
 | `src/storage/` | Resident versions, locks, retained definitions, object lifetimes and fixed metadata pools |
 | `src/wal/` | Journal record framing, checksums, staging and recovery codec |

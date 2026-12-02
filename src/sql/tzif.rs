@@ -87,6 +87,18 @@ std::thread_local! {
     static ZONES: RefCell<Option<Zones>> = const { RefCell::new(None) };
 }
 
+/// This thread's zone table, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+pub(crate) struct ThreadCarry(Option<Zones>);
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(ZONES.with(|slot| slot.borrow_mut().take()))
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(zones): ThreadCarry) {
+    ZONES.with(|slot| *slot.borrow_mut() = zones);
+}
+
 /// Why the built-in zone data cannot be served.
 #[derive(Debug)]
 pub enum ZoneDatabaseError {

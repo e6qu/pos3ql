@@ -2671,6 +2671,18 @@ std::thread_local! {
         const { core::cell::RefCell::new(None) };
 }
 
+/// This thread's record shape registry, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+pub(crate) struct ThreadCarry(Option<Box<ShapePool>>);
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(RECORD_SHAPES.with(|slot| slot.borrow_mut().take()))
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(shapes): ThreadCarry) {
+    RECORD_SHAPES.with(|slot| *slot.borrow_mut() = shapes);
+}
+
 fn empty_shape_pool(named_capacity: usize) -> Box<ShapePool> {
     Box::new(ShapePool {
         transient: [EMPTY_TRANSIENT_RECORD_SHAPE; MAX_TRANSIENT_SHAPES],

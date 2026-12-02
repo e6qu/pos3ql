@@ -1806,7 +1806,7 @@ mod schema;
 pub(crate) use copy_transition::CopyTransitionRows;
 pub(super) use schema::rename as stage_schema_rename;
 
-mod describe;
+pub(crate) mod describe;
 mod routine_lookup;
 pub(crate) use describe::{
     AliasedDefCols, CatalogCols, FunctionLookupFailure, builtin_binary_type, builtin_call,
@@ -110451,6 +110451,35 @@ thread_local! {
                 count: None,
             })
         };
+}
+
+/// This thread's remembered write scan orders, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+pub(crate) struct ThreadCarry(
+    Option<(WriteScanKey, Option<WriteScanOrder>)>,
+    WriteTreeOrder,
+);
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(
+        WRITE_SCAN_ORDER.with(core::cell::Cell::take),
+        WRITE_TREE_ORDER.with(|memo| {
+            core::mem::replace(
+                &mut *memo.borrow_mut(),
+                WriteTreeOrder {
+                    key: None,
+                    members: [(0, crate::sql::query::index_paths::ScanKind::Seq, 0);
+                        MAX_WRITE_MEMBERS],
+                    count: None,
+                },
+            )
+        }),
+    )
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(scan, tree): ThreadCarry) {
+    WRITE_SCAN_ORDER.with(|memo| memo.set(scan));
+    WRITE_TREE_ORDER.with(|memo| *memo.borrow_mut() = tree);
 }
 
 /// Reorders the rows `scratch` holds from `start`, in row identity order,

@@ -871,17 +871,6 @@ pub(super) fn groups_for_mask<'a>(
         }
         _ => None,
     };
-    // Outside one plain table and a modeled join, PostgreSQL may hash the
-    // grouping (a correlated subquery's, grouping sets', one over a derived
-    // table, function or `VALUES`): its work context may join the session's
-    // freelist. The model cannot tell, so it is noted.
-    if n_keys > 0
-        && (outer.is_some()
-            || !statement.grouping_sets.is_empty()
-            || (order.is_none() && !one_table))
-    {
-        crate::sql::guc::note_hash_aggregate();
-    }
     let mut output_count = 0usize;
     let mut consumed = 0usize;
     // The groups `HAVING` removed, counted once the groups the plan reads are
@@ -1582,17 +1571,6 @@ fn one_plain_table(storage: &Storage, scope: &QueryScope<'_>, txid: u32) -> bool
             .is_ok_and(|slot| storage.foreign_table(slot, txid).is_none())
 }
 
-/// The error for a grouping of one table whose order PostgreSQL's plan
-/// decides and the planner model does not: `reason` names what is not
-/// modelled.
-fn unmodeled_grouping(reason: &str) -> SqlError {
-    sql_err!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "the row order of {} is not supported; order the rows by every grouping key",
-        reason
-    )
-}
-
 /// How a one-table `SELECT DISTINCT` forms its rows.
 pub(super) enum DistinctPlan {
     /// A sort and `Unique`: the rows in key order.
@@ -1604,35 +1582,6 @@ pub(super) enum DistinctPlan {
         len: usize,
         sizing: super::postgres_memory::HashAggSizing,
     },
-    /// A `DISTINCT` whose hash order is not modelled: more than one
-    /// distinct row fails with `0A000`.
-    Unmodeled(UnmodeledOrder),
-}
-
-/// Why a `DISTINCT`'s hash order is not modelled.
-#[derive(Clone, Copy)]
-pub(super) enum UnmodeledOrder {
-    /// The planner model leaves the query out.
-    Plan(&'static str),
-    /// A key of this type has no ported hash function.
-    KeyType(ColType),
-}
-
-impl UnmodeledOrder {
-    pub(super) fn error(self) -> SqlError {
-        match self {
-            Self::Plan(reason) => unmodeled_grouping(reason),
-            Self::KeyType(ctype) => unhashed_key_type(ctype),
-        }
-    }
-}
-
-fn unhashed_key_type(ctype: ColType) -> SqlError {
-    sql_err!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "the hash order of a key of type {} is not supported; order the rows by every key column",
-        ctype.name()
-    )
 }
 
 /// Whether `statement`'s `ORDER BY` orders its rows totally whatever order
@@ -1774,9 +1723,8 @@ fn grouping_order_irrelevant<'a>(
 }
 
 /// How a one-table `SELECT DISTINCT` PostgreSQL's planner plans forms its
-/// rows, `None` for any other query. A `DISTINCT` whose hash order the
-/// model does not decide fails with `0A000` unless its `ORDER BY` names
-/// every output column.
+/// rows, `None` for any other query. A `DISTINCT` whose hash order pos3ql
+/// does not replay returns its rows in key order.
 pub(super) fn hashed_distinct_plan<'a>(
     storage: &Storage,
     scope: &QueryScope<'a>,
@@ -1792,10 +1740,6 @@ pub(super) fn hashed_distinct_plan<'a>(
         || statement.having.is_some()
         || !one_plain_table(storage, scope, txid)
     {
-        // PostgreSQL may hash a `DISTINCT` the model leaves out (over a join,
-        // a grouping, a derived table or a function): its work context may
-        // join the session's freelist.
-        crate::sql::guc::note_hash_aggregate();
         return Ok(None);
     }
     let unobserved = order_unobserved(statement);
@@ -1833,10 +1777,7 @@ pub(super) fn hashed_distinct_plan<'a>(
         (false, Some(grouping)) => crate::sql::explain::grouping_strategy(
             storage, txid, grouping, true, scope, from, &columns, arena,
         )?,
-        _ => {
-            crate::sql::guc::note_hash_aggregate();
-            crate::sql::explain::GroupingStrategy::Unmodeled("a DISTINCT outside the planner model")
-        }
+        _ => crate::sql::explain::GroupingStrategy::Sorted,
     };
     let mut items = ArenaList::new(arena);
     let mut all_items = true;
@@ -1860,25 +1801,14 @@ pub(super) fn hashed_distinct_plan<'a>(
                 scope,
                 arena,
             )?);
+    // A `DISTINCT` whose hash order pos3ql does not replay returns its rows
+    // in key order.
     let hashed = match strategy {
-        crate::sql::explain::GroupingStrategy::Sorted => return Ok(Some(DistinctPlan::Sorted)),
-        crate::sql::explain::GroupingStrategy::Hashed(hashed) => hashed,
-        crate::sql::explain::GroupingStrategy::Unmodeled(_) if irrelevant => {
-            return Ok(Some(DistinctPlan::Sorted));
-        }
-        crate::sql::explain::GroupingStrategy::Unmodeled(reason) => {
-            return Ok(Some(DistinctPlan::Unmodeled(UnmodeledOrder::Plan(reason))));
-        }
+        crate::sql::explain::GroupingStrategy::Hashed(hashed) if !irrelevant => hashed,
+        _ => return Ok(Some(DistinctPlan::Sorted)),
     };
-    match hash_order_supported(&hashed, storage, txid) {
-        Ok(true) => {}
-        Ok(false) => return Ok(Some(DistinctPlan::Sorted)),
-        Err(_) if irrelevant => return Ok(Some(DistinctPlan::Sorted)),
-        Err(ctype) => {
-            return Ok(Some(DistinctPlan::Unmodeled(UnmodeledOrder::KeyType(
-                ctype,
-            ))));
-        }
+    if !matches!(hash_order_supported(&hashed, storage, txid), Ok(true)) {
+        return Ok(Some(DistinctPlan::Sorted));
     }
     let grouping = crate::sql::explain::distinct_as_grouping(statement, scope, arena)?
         .expect("a hashed DISTINCT is a grouping");
@@ -1925,15 +1855,6 @@ pub(super) fn hashed_distinct_rows<'a>(
                 len,
                 sizing,
             }) => (positions, len, sizing),
-            Some(DistinctPlan::Unmodeled(unmodeled)) => {
-                // One distinct row has one order. Rows with equal images are
-                // equal; unequal images may still be equal values, which fails
-                // as several rows.
-                if rows.iter().any(|row| *row != rows[0]) {
-                    return Err(unmodeled.error());
-                }
-                return Ok(None);
-            }
             Some(DistinctPlan::Sorted) | None => return Ok(None),
         };
     let width = planner_statement(statement, scope, storage, txid, arena)?
@@ -2101,17 +2022,13 @@ fn hashed_table_group_order<'a>(
     {
         return Ok(None);
     }
-    let hashed = match strategy {
-        crate::sql::explain::GroupingStrategy::Sorted => return Ok(None),
-        crate::sql::explain::GroupingStrategy::Hashed(hashed) => hashed,
-        crate::sql::explain::GroupingStrategy::Unmodeled(reason) => {
-            return Err(unmodeled_grouping(reason));
-        }
+    // A grouping whose hash order pos3ql does not replay returns its groups
+    // in key order.
+    let crate::sql::explain::GroupingStrategy::Hashed(hashed) = strategy else {
+        return Ok(None);
     };
-    match hash_order_supported(&hashed, storage, txid) {
-        Ok(true) => {}
-        Ok(false) => return Ok(None),
-        Err(ctype) => return Err(unhashed_key_type(ctype)),
+    if !matches!(hash_order_supported(&hashed, storage, txid), Ok(true)) {
+        return Ok(None);
     }
     // Each hashed key's position among the stored group keys: the first
     // `GROUP BY` entry naming it.
@@ -2167,28 +2084,27 @@ fn modeled_group_order<'a>(
         let positions = arena
             .alloc_slice_with(group.keys.len(), |at| group.keys[at].0)
             .map_err(|_| arena_full())?;
-        let sizing = group.hash_agg.ok_or_else(|| {
-            sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "the row order of a hashed grouping over a join whose transition states have no modelled size is not supported; order the rows by every grouping key"
-            )
-        })?;
-        let figures = hashed_order(
-            storage,
-            txid,
-            arena,
-            group_of,
-            keys,
-            positions,
-            sizing,
-            transitions,
-            order,
-        )?;
-        if figures.is_none() {
-            return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "the hash order of this grouping key type is not supported"
-            ));
+        // A grouping whose hash order pos3ql does not replay returns its
+        // groups in key order, the order `group_of` numbers them in.
+        let replayed = match group.hash_agg {
+            Some(sizing) => hashed_order(
+                storage,
+                txid,
+                arena,
+                group_of,
+                keys,
+                positions,
+                sizing,
+                transitions,
+                order,
+            )?
+            .is_some(),
+            None => false,
+        };
+        if !replayed {
+            for (at, slot) in order.iter_mut().enumerate() {
+                *slot = at as u32;
+            }
         }
     } else {
         crate::util::try_sort_unstable_by(order, |&left, &right| {

@@ -1970,10 +1970,6 @@ fn eval_subquery_nodes<'h, 'a: 'h>(
                 | Expr::QuantifiedSubquery {
                     operand, select, ..
                 } => {
-                    // PostgreSQL may unique-ify the subquery's rows for a
-                    // semijoin with a `HashAggregate`, whose work context
-                    // may join the session's freelist.
-                    crate::sql::guc::note_hash_aggregate();
                     let original_select = *select;
                     let (select, arity) = row_projected(operand, original_select, arena)?;
                     // A list the statement bound keeps its analysis.

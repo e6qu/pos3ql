@@ -1829,58 +1829,59 @@ fn modeled_distinct<'a>(
         Ok(true)
     };
     let mut kept = 0usize;
-    if group.hashed {
+    // A hashed `DISTINCT` whose hash table pos3ql does not replay (a key
+    // type without a ported hash function, or no modelled table memory)
+    // returns its rows in key order.
+    if group.hashed
+        && let Some(sizing) = group.hash_agg
+    {
         // Each row's hash: its keys' hashes, each earlier one rotated left
         // a bit, a null key hashing to zero (`ExecBuildHash32FromAttrs`).
         let hashes = arena
             .alloc_slice_with(held.len(), |_| 0u32)
             .map_err(|_| arena_full())?;
-        for (hash, row) in hashes.iter_mut().zip(held.iter()) {
+        let mut hashable = true;
+        'rows: for (hash, row) in hashes.iter_mut().zip(held.iter()) {
             let mut combined = 0u32;
             for &(position, _) in group.keys {
                 combined = combined.rotate_left(1);
                 let value = crate::sql::exec::decode_projected_col_record(row, position, arena)?;
                 if !matches!(value, Datum::Null) {
-                    combined ^= super::join_exec::key_hash(&value, storage, txid, arena)?
-                        .ok_or_else(|| {
-                            sql_err!(
-                                sqlstate::FEATURE_NOT_SUPPORTED,
-                                "the hash order of this DISTINCT key type is not supported"
-                            )
-                        })?;
+                    let Some(key) = super::join_exec::key_hash(&value, storage, txid, arena)?
+                    else {
+                        hashable = false;
+                        break 'rows;
+                    };
+                    combined ^= key;
                 }
             }
             *hash = super::simplehash::murmur32(combined);
         }
-        let sizing = group.hash_agg.ok_or_else(|| {
-            sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "a hashed DISTINCT over a join whose hash table memory is not modeled is not supported"
-            )
-        })?;
-        let lens = arena
-            .alloc_slice_with(held.len(), |_| 0usize)
-            .map_err(|_| arena_full())?;
-        for (length, row) in lens.iter_mut().zip(held.iter()) {
-            *length = super::postgres_memory::projected_tuple_len(None, row, None);
+        if hashable {
+            let lens = arena
+                .alloc_slice_with(held.len(), |_| 0usize)
+                .map_err(|_| arena_full())?;
+            for (length, row) in lens.iter_mut().zip(held.iter()) {
+                *length = super::postgres_memory::projected_tuple_len(None, row, None);
+            }
+            let order = arena
+                .alloc_slice_with(held.len(), |_| 0u32)
+                .map_err(|_| arena_full())?;
+            let (count, _) = super::hashagg::hashed_row_order(
+                storage.plan_build(),
+                sizing,
+                hashes,
+                lens,
+                |left, right| same(left as u32, right as u32),
+                order,
+            )?;
+            let firsts = &order[..count];
+            for &row in firsts {
+                rows[kept] = held[row as usize];
+                kept += 1;
+            }
+            return Ok(kept);
         }
-        let order = arena
-            .alloc_slice_with(held.len(), |_| 0u32)
-            .map_err(|_| arena_full())?;
-        let (count, _) = super::hashagg::hashed_row_order(
-            storage.plan_build(),
-            sizing,
-            hashes,
-            lens,
-            |left, right| same(left as u32, right as u32),
-            order,
-        )?;
-        let firsts = &order[..count];
-        for &row in firsts {
-            rows[kept] = held[row as usize];
-            kept += 1;
-        }
-        return Ok(kept);
     }
     let compare = &mut |left: u32, right: u32| -> Result<core::cmp::Ordering, SqlError> {
         for &(position, flags) in group.keys {
@@ -1905,6 +1906,10 @@ fn modeled_distinct<'a>(
         .alloc_slice_with(held.len(), |at| at as u32)
         .map_err(|_| arena_full())?;
     let order: &[u32] = match input_sort {
+        None if group.hashed => {
+            crate::util::try_sort_unstable_by(input, |&left, &right| compare(left, right))?;
+            input
+        }
         None => input,
         // Sorted above, in `held` itself.
         Some((_, _, 0)) => input,
@@ -3498,9 +3503,6 @@ pub(crate) fn external_materialized_into<'a>(
     };
     let mut sorter = storage.external_sorter()?;
     sorter.reset();
-    // A `DISTINCT` whose order the planner model does not decide is
-    // refused once a second distinct row shows it has an order.
-    let mut unmodeled_distinct = None;
     let mut hashed = if statement.distinct
         && plan.n_on == 0
         && plan.n_keys == 0
@@ -3536,10 +3538,6 @@ pub(crate) fn external_materialized_into<'a>(
                     sizing,
                     storage.plan_build(),
                 )?)
-            }
-            Some(super::group::DistinctPlan::Unmodeled(unmodeled)) => {
-                unmodeled_distinct = Some(unmodeled);
-                None
             }
             Some(super::group::DistinctPlan::Sorted) | None => None,
         }
@@ -3876,12 +3874,6 @@ pub(crate) fn external_materialized_into<'a>(
             } else {
                 false
             };
-            if !duplicate
-                && previous.is_some()
-                && let Some(unmodeled) = unmodeled_distinct
-            {
-                return Err(unmodeled.error());
-            }
             if duplicate {
                 true
             } else {

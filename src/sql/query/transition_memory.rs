@@ -710,10 +710,10 @@ mod tests {
         // a block of its own (49392 bytes).
         let rows: [(usize, Observed<'static>); 5000] =
             core::array::from_fn(|row| (row % 5, called(Datum::Text("v123"), Datum::Text(","))));
-        let mut set = AllocSet::new(8 << 20, 8192, 8192);
+        let mut set = AllocSet::new(8 << 20, 8192);
         replay(StateMemory::StringAgg, &rows, 5, &mut set);
         assert_eq!(set.allocated(), 131_072);
-        let mut set = AllocSet::new(8192, 1024, 1024);
+        let mut set = AllocSet::new(8192, 1024);
         replay(StateMemory::StringAgg, &rows, 5, &mut set);
         assert_eq!(set.allocated(), 49_392);
     }

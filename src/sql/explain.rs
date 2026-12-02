@@ -4378,21 +4378,14 @@ fn grouped_scan_path<'a>(
     let query::index_paths::Planned::Chosen(path) = planned else {
         return Ok(None);
     };
-    let Some(chosen) = path.grouped else {
+    let Some(grouped) = path.grouped else {
         return Ok(None);
     };
-    // PostgreSQL builds this plan's `HashAggregate` whether it runs or
-    // explains the statement.
-    if chosen.hashed {
-        crate::sql::guc::note_hash_aggregate();
-    }
     // The keys as the plan prints them: each grouping column by the
     // `GROUP BY` entry naming it.
     let entry =
         |number: usize| -> &'a Expr<'a> { statement.group_by[group_entries[position_of(number)]] };
-    let keys = path
-        .grouped
-        .map_or(columns_in_order, |grouped| grouped.keys);
+    let keys = grouped.keys;
     let direction = |column: usize| {
         columns_in_order[..count]
             .iter()
@@ -4400,7 +4393,7 @@ fn grouped_scan_path<'a>(
             .and_then(|at| directions[at])
             .unwrap_or((false, false))
     };
-    let count = path.grouped.map_or(count, |grouped| grouped.key_count);
+    let count = grouped.key_count;
     let sort_keys = arena
         .alloc_slice_with(count, |at| (entry(keys[at]), Some(direction(keys[at]))))
         .map_err(|_| arena_full())?;
@@ -4466,14 +4459,12 @@ pub(crate) struct HashedGrouping {
 
 /// How PostgreSQL's planner forms the groups of a query of one table.
 pub(crate) enum GroupingStrategy {
-    /// A sort and a `GroupAggregate`, `Group` or `Unique`: the groups come
-    /// in key order.
+    /// The groups come in key order: a sort and a `GroupAggregate`,
+    /// `Group` or `Unique`, or a grouping whose hash order pos3ql does not
+    /// replay.
     Sorted,
     /// A `HashAggregate` whose memory the model sizes.
     Hashed(HashedGrouping),
-    /// Outside the planner model, or a `HashAggregate` whose memory (and
-    /// so its spill and order) the model does not size: the reason.
-    Unmodeled(&'static str),
 }
 
 /// How PostgreSQL's planner groups the rows of `statement` (a `DISTINCT`
@@ -4495,24 +4486,13 @@ pub(crate) fn grouping_strategy<'a>(
         storage, txid, statement, distinct, scope, from, columns, width, arena,
     )?
     else {
-        // PostgreSQL may hash a grouping the model leaves out.
-        crate::sql::guc::note_hash_aggregate();
-        return Ok(GroupingStrategy::Unmodeled(
-            "a grouping outside the planner model",
-        ));
+        return Ok(GroupingStrategy::Sorted);
     };
     let (Some(path), Some(grouping)) = (grouped.path.grouped, grouped.shape.grouping) else {
-        return Ok(GroupingStrategy::Unmodeled(
-            "a grouping outside the planner model",
-        ));
-    };
-    if !path.hashed {
         return Ok(GroupingStrategy::Sorted);
-    }
-    let Some(sizing) = path.hash_agg else {
-        return Ok(GroupingStrategy::Unmodeled(
-            "a hash aggregate whose transition states have no modelled size",
-        ));
+    };
+    let (true, Some(sizing)) = (path.hashed, path.hash_agg) else {
+        return Ok(GroupingStrategy::Sorted);
     };
     Ok(GroupingStrategy::Hashed(HashedGrouping {
         entries: grouped.entries,

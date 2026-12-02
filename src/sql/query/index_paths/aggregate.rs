@@ -386,18 +386,16 @@ pub(crate) fn planned_partitions(aggregates: &AggregateCosts, groups: f64, width
 }
 
 /// What sizes the memory of a hash aggregate of `groups` estimated groups
-/// over `columns` grouping columns, reading rows of `width`; `None` when a
-/// transition state's memory is outside the model.
+/// over `columns` grouping columns, reading rows of `width`; `None` without
+/// grouping columns. A state whose memory per group is outside the model
+/// counts no memory there.
 pub(crate) fn hash_agg_sizing(
     aggregates: &AggregateCosts,
     groups: f64,
     width: f64,
     columns: usize,
 ) -> Option<crate::sql::query::postgres_memory::HashAggSizing> {
-    if aggregates.unsized_states
-        || columns == 0
-        || columns > crate::sql::query::postgres_memory::HashAggSizing::MAX_COLUMNS
-    {
+    if columns == 0 {
         return None;
     }
     let entry_size =
@@ -425,7 +423,7 @@ pub(crate) fn hash_agg_sizing(
 
 /// What sizes the memory of a hash aggregate without transition states
 /// over `groups` estimated groups of rows `width` bytes wide, hashing
-/// `columns` columns; `None` past the columns the model covers.
+/// `columns` columns; `None` without columns.
 pub(crate) fn plain_hash_sizing(
     width: f64,
     groups: f64,

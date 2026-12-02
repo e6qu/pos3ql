@@ -56,11 +56,11 @@ const NO_EDGE: Edge = Edge {
 
 /// The join search's startup reservation: the most relations one query
 /// plans (`max_join_relations`) and the genetic search's pool, sized for
-/// [`MAX_POOL`] individuals of that many relations. One genetic search
-/// uses the pool at a time.
+/// [`MAX_POOL`] individuals of that many relations, once per SQL worker.
+/// One genetic search uses a worker's pool at a time.
 pub(crate) struct JoinSearchPool {
     max_relations: usize,
-    memory: Mutex<PoolMemory>,
+    memory: crate::mem::per_worker::PerWorker<Mutex<PoolMemory>>,
 }
 
 /// The pool's strings (each `stride` genes, with `alloc_chromo`'s spare),
@@ -94,29 +94,46 @@ impl PoolMemory {
 }
 
 impl JoinSearchPool {
-    /// Startup bytes of a pool for `max_relations` relations.
-    pub(crate) fn budget_bytes(max_relations: usize) -> usize {
+    /// Startup bytes of the pools for `max_relations` relations.
+    pub(crate) fn budget_bytes(max_relations: usize, workers: usize) -> usize {
         let stride = max_relations + 1;
-        (MAX_POOL + 2) * stride * size_of::<Gene>() + stride * size_of::<Edge>() + size_of::<Self>()
+        size_of::<Self>()
+            + workers
+                * ((MAX_POOL + 2) * stride * size_of::<Gene>()
+                    + stride * size_of::<Edge>()
+                    + size_of::<Mutex<PoolMemory>>())
     }
 
-    pub(crate) fn new(budget: &mut Budget, max_relations: usize) -> Result<Self, BudgetError> {
+    pub(crate) fn new(
+        budget: &mut Budget,
+        max_relations: usize,
+        workers: usize,
+    ) -> Result<Self, BudgetError> {
         budget.draw(size_of::<Self>(), "join search pool")?;
         let stride = max_relations + 1;
-        let strings = FixedVec::zeroed(budget, "join search pool", (MAX_POOL + 2) * stride)?;
-        let edges = FixedVec::zeroed(budget, "join search pool", stride)?;
+        let memory = crate::mem::per_worker::PerWorker::new(
+            budget,
+            "join search pools",
+            workers,
+            |budget| {
+                let strings =
+                    FixedVec::zeroed(budget, "join search pool", (MAX_POOL + 2) * stride)?;
+                let edges = FixedVec::zeroed(budget, "join search pool", stride)?;
+                Ok::<_, BudgetError>(Mutex::new(PoolMemory {
+                    stride,
+                    strings,
+                    data: [Chromosome {
+                        string: 0,
+                        worth: 0.0,
+                    }; MAX_POOL],
+                    order: [0; MAX_POOL],
+                    edges,
+                }))
+            },
+        )?;
         Ok(Self {
             max_relations,
-            memory: Mutex::new(PoolMemory {
-                stride,
-                strings,
-                data: [Chromosome {
-                    string: 0,
-                    worth: 0.0,
-                }; MAX_POOL],
-                order: [0; MAX_POOL],
-                edges,
-            }),
+            memory,
         })
     }
 
@@ -284,6 +301,7 @@ impl Search<'_, '_, '_> {
             .problem
             .pool
             .memory
+            .local()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let memory = &mut *guard;

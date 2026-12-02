@@ -17200,6 +17200,11 @@ thread_local! {
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadCarry(PathContext, VisibilityContext);
 
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(PathContext::public_only(), VisibilityContext::all())
+}
+
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry(
         EXECUTION_PATH.with(Cell::get),
@@ -18774,11 +18779,11 @@ pub struct Storage {
     value_indexes: ValueIndexPool,
     /// Parser/evaluator scratch for durable expression and partial-index keys.
     /// The lock retains one allocation frontier through nested evaluation;
-    /// every use rewinds to its entry mark.
-    index_arena: Mutex<Arena>,
+    /// every use rewinds to its entry mark. One per SQL worker.
+    index_arena: crate::mem::per_worker::PerWorker<Mutex<Arena>>,
     /// Decoded fields of stored named composites while one comparison orders
     /// them; each comparison rewinds to its entry mark.
-    comparison_arena: Mutex<Arena>,
+    comparison_arena: crate::mem::per_worker::PerWorker<Mutex<Arena>>,
     /// The process-independent locale state selected at engine startup.
     collation: Option<CollationRuntime>,
 }
@@ -18945,6 +18950,13 @@ pub(crate) struct SpillReader {
     blocks:
         Option<std::sync::Arc<Mutex<crate::store::TieredStore<crate::store::OwnedObjectStore>>>>,
     temporary_blocks: Option<std::sync::Arc<Mutex<crate::store::EphemeralBlockStore>>>,
+    next_walk_id: Mutex<u64>,
+    /// Pools sized for one step's nesting, once per SQL worker.
+    workers: crate::mem::per_worker::PerWorker<SpillScratch>,
+}
+
+/// One SQL worker's spill read scratch.
+struct SpillScratch {
     /// Two scratch sets so one consume-in-place fetch may nest inside another
     /// (a validation scan holding one row while checking it against the
     /// rest). Deeper nesting is a loud error, not a deadlock.
@@ -18957,7 +18969,6 @@ pub(crate) struct SpillReader {
     /// buffers are released for nested scans. The parser's query-list bound
     /// is also the maximum possible nested row-source depth.
     cursor_contexts: Box<[Mutex<Box<[MemberCursor]>>]>,
-    next_walk_id: Mutex<u64>,
     /// Independent buffers for persistent value probes. A probe may invoke an
     /// authoritative spilled-row recheck, so it must not borrow row scratch.
     value_scratch: Option<[Mutex<ValueIndexScratch>; 2]>,
@@ -18968,21 +18979,20 @@ pub(crate) struct SpillReader {
     /// Immutable-run cursors leased by nested materialized row sources.
     /// Their scratch is independent from the sorter, so consuming a completed
     /// run never prevents a deeper operator from producing another.
-    external_readers: std::sync::Arc<[Mutex<crate::sql::external::ExternalRunReader>]>,
+    external_readers: Box<[Mutex<crate::sql::external::ExternalRunReader>]>,
 }
 
 /// Copyable access to immutable external runs.
 ///
-/// The pointed-to allocations are owned by `Arc`s in [`SpillReader`] and never
-/// move or detach after engine startup. The handle deliberately does not
-/// borrow [`Storage`], so an immutable run can remain readable while a DML
-/// executor mutates catalog or row state. It is crate-private and may only be
-/// retained by an executor that also retains the engine. All cursor buffers
-/// were reserved during startup.
+/// The pointed-to [`SpillReader`] is owned by an `Arc` and never moves or
+/// detaches after engine startup. The handle deliberately does not borrow
+/// [`Storage`], so an immutable run can remain readable while a DML executor
+/// mutates catalog or row state. It is crate-private and may only be retained
+/// by an executor that also retains the engine. All cursor buffers were
+/// reserved during startup; a reader comes from the calling worker's pool.
 #[derive(Clone, Copy)]
 pub(crate) struct ExternalRunAccess {
-    blocks: *const Mutex<crate::store::TieredStore<crate::store::OwnedObjectStore>>,
-    readers: *const [Mutex<crate::sql::external::ExternalRunReader>],
+    spill: *const SpillReader,
 }
 
 impl ExternalRunAccess {
@@ -18990,11 +19000,11 @@ impl ExternalRunAccess {
         &self,
     ) -> Result<MutexGuard<'_, crate::sql::external::ExternalRunReader>, crate::sql::eval::SqlError>
     {
-        // SAFETY: both allocations are pinned by `SpillReader`'s `Arc`s for
-        // the engine lifetime; the crate-private handle is only installed in
-        // executor state that cannot outlive that engine.
-        let readers = unsafe { &*self.readers };
-        for reader in readers.iter() {
+        // SAFETY: the reader is pinned by its `Arc` for the engine lifetime;
+        // the crate-private handle is only installed in executor state that
+        // cannot outlive that engine.
+        let spill = unsafe { &*self.spill };
+        for reader in spill.workers.local().external_readers.iter() {
             match reader.try_lock() {
                 Ok(lease) => return Ok(lease),
                 Err(std::sync::TryLockError::WouldBlock) => {}
@@ -19015,7 +19025,10 @@ impl ExternalRunAccess {
         operation: impl FnOnce(&mut dyn crate::store::BlockStore) -> R,
     ) -> R {
         // SAFETY: see `reader`; access is serialized by the mutex.
-        let mut blocks = unsafe { &*self.blocks }
+        let mut blocks = unsafe { &*self.spill }
+            .blocks
+            .as_ref()
+            .expect("external run access requires durable blocks")
             .lock()
             .expect("block store lock poisoned");
         operation(&mut *blocks)
@@ -19521,10 +19534,12 @@ fn try_mutex_pool<'a, T>(pool: &'a [Mutex<T>], name: &str) -> Option<MutexGuard<
 }
 
 impl SpillReader {
-    /// Startup-only: reserves the reader scratch from the budget.
+    /// Startup-only: reserves the reader scratch from the budget, once per
+    /// SQL worker.
     pub(crate) fn new(
         budget: &mut Budget,
         max_spill_generations: usize,
+        workers: usize,
         blocks: Option<
             std::sync::Arc<Mutex<crate::store::TieredStore<crate::store::OwnedObjectStore>>>,
         >,
@@ -19532,6 +19547,48 @@ impl SpillReader {
     ) -> Result<std::sync::Arc<Self>, BudgetError> {
         let durable = blocks.is_some();
         budget.draw(Self::owner_bytes(), "shared spill reader owner")?;
+        let workers = crate::mem::per_worker::PerWorker::new(
+            budget,
+            "spill reader workers",
+            workers,
+            |budget| SpillScratch::new(budget, max_spill_generations, durable),
+        )?;
+        Ok(std::sync::Arc::new(Self {
+            blocks,
+            temporary_blocks,
+            next_walk_id: Mutex::new(1),
+            workers,
+        }))
+    }
+
+    /// The budget the contexts and scratch draw, for memory-plan estimates.
+    pub(crate) fn budget_bytes(
+        durable: bool,
+        max_spill_generations: usize,
+        workers: usize,
+    ) -> usize {
+        Self::owner_bytes()
+            + workers
+                * (size_of::<SpillScratch>()
+                    + SpillScratch::budget_bytes(durable, max_spill_generations))
+    }
+
+    fn owner_bytes() -> usize {
+        size_of::<Self>() + 2 * size_of::<std::sync::atomic::AtomicUsize>()
+    }
+
+    /// The calling worker's scratch.
+    fn local(&self) -> &SpillScratch {
+        self.workers.local()
+    }
+}
+
+impl SpillScratch {
+    fn new(
+        budget: &mut Budget,
+        max_spill_generations: usize,
+        durable: bool,
+    ) -> Result<Self, BudgetError> {
         budget.draw(
             2 * (4 * crate::store::MAX_PAYLOAD + crate::store::MAX_ASSEMBLED),
             "spill reader",
@@ -19575,9 +19632,8 @@ impl SpillReader {
                 .map(|_| Mutex::new(crate::sql::external::ExternalRunReader::new()))
                 .collect::<Vec<_>>()
                 .into_boxed_slice()
-                .into()
         } else {
-            Vec::new().into_boxed_slice().into()
+            Vec::new().into_boxed_slice()
         };
         let fresh = || Mutex::new(RowReadBuffers::new());
         let context = || Mutex::new(ScanContext::new(max_spill_generations));
@@ -19598,23 +19654,18 @@ impl SpillReader {
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Ok(std::sync::Arc::new(Self {
-            blocks,
-            temporary_blocks,
+        Ok(Self {
             scratch: [fresh(), fresh()],
             scan_contexts: scan_contexts.into_boxed_slice(),
             cursor_contexts,
-            next_walk_id: Mutex::new(1),
             value_scratch: durable.then(|| [value(), value()]),
             external_sorters: external_sorters.into_boxed_slice(),
             external_readers,
-        }))
+        })
     }
 
-    /// The budget the contexts and scratch draw, for memory-plan estimates.
-    pub(crate) fn budget_bytes(durable: bool, max_spill_generations: usize) -> usize {
-        let row_reader = Self::owner_bytes()
-            + 2 * (4 * crate::store::MAX_PAYLOAD + crate::store::MAX_ASSEMBLED)
+    fn budget_bytes(durable: bool, max_spill_generations: usize) -> usize {
+        let row_reader = 2 * (4 * crate::store::MAX_PAYLOAD + crate::store::MAX_ASSEMBLED)
             + SCAN_CONTEXTS * ScanContext::budget_bytes(max_spill_generations)
             + MAX_ROW_WALK_NESTING
                 * (max_spill_generations * core::mem::size_of::<MemberCursor>()
@@ -19630,11 +19681,9 @@ impl SpillReader {
             row_reader
         }
     }
+}
 
-    fn owner_bytes() -> usize {
-        size_of::<Self>() + 2 * size_of::<std::sync::atomic::AtomicUsize>()
-    }
-
+impl SpillReader {
     fn io_stats(&self) -> crate::store::BlockIoStats {
         self.blocks
             .as_ref()
@@ -19674,9 +19723,11 @@ impl SpillReader {
         })?;
         // Both borrows are per-fetch; the copy into the arena ends
         // them before returning.
-        let Some(mut scratch) =
-            try_source_scratch(&self.scratch, "spill row scratch", Some(handle.index))
-        else {
+        let Some(mut scratch) = try_source_scratch(
+            &self.local().scratch,
+            "spill row scratch",
+            Some(handle.index),
+        ) else {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "spill row scratch exhausted (maximum nested fetches 2)"
@@ -19743,9 +19794,11 @@ impl SpillReader {
         commit_lsn: u64,
         f: impl FnOnce(&[u8]) -> Result<R, SqlError>,
     ) -> Result<R, SqlError> {
-        let Some(mut scratch) =
-            try_source_scratch(&self.scratch, "spill row scratch", Some(handle.index))
-        else {
+        let Some(mut scratch) = try_source_scratch(
+            &self.local().scratch,
+            "spill row scratch",
+            Some(handle.index),
+        ) else {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "spill row scratch exhausted (maximum nested fetches 2)"
@@ -21796,6 +21849,7 @@ impl Storage {
             }
             crate::sql::StatementWait::ObjectIo => (Some("Extension"), Some("ObjectStorageRead")),
             crate::sql::StatementWait::CacheCapacity => (Some("Extension"), Some("CacheCapacity")),
+            crate::sql::StatementWait::ExclusiveStep => (Some("Extension"), Some("ExclusiveStep")),
             crate::sql::StatementWait::ClientOutput => (Some("Client"), Some("ClientWrite")),
             crate::sql::StatementWait::Timer => (Some("Timeout"), Some("PgSleep")),
             crate::sql::StatementWait::ReplicationSlot => {
@@ -24003,8 +24057,9 @@ impl Storage {
 
     pub fn extra_budget_bytes(config: &Config) -> usize {
         [
-            INDEX_ARENA_BYTES,
-            COMPARISON_ARENA_BYTES,
+            config.max_sql_workers.saturating_mul(
+                INDEX_ARENA_BYTES + COMPARISON_ARENA_BYTES + 2 * size_of::<Mutex<Arena>>(),
+            ),
             CatalogHistory::budget_bytes(
                 config.catalog_history_bytes,
                 catalog_transaction_capacity(config),
@@ -24292,6 +24347,7 @@ impl Storage {
             ValueIndexPool::budget_bytes(config.max_value_indexes, config.value_index_rows),
             crate::sql::query::index_paths::joins::JoinSearchPool::budget_bytes(
                 config.max_join_relations,
+                config.max_sql_workers,
             ),
         ]
         .into_iter()
@@ -24371,6 +24427,7 @@ impl Storage {
         let join_search = crate::sql::query::index_paths::joins::JoinSearchPool::new(
             budget,
             config.max_join_relations,
+            config.max_sql_workers,
         )?;
         // Long error text raised on this thread, the one running SQL.
         crate::sql::error_text::install(crate::mem::lease_pool::LeasePool::new(
@@ -25065,9 +25122,23 @@ impl Storage {
         }
         let value_indexes =
             ValueIndexPool::new(budget, config.max_value_indexes, config.value_index_rows)?;
-        let index_arena = Arena::new(budget, "index expression evaluation", INDEX_ARENA_BYTES)?;
-        let comparison_arena =
-            Arena::new(budget, "named composite comparison", COMPARISON_ARENA_BYTES)?;
+        let index_arena = crate::mem::per_worker::PerWorker::new(
+            budget,
+            "index expression arenas",
+            config.max_sql_workers,
+            |budget| {
+                Arena::new(budget, "index expression evaluation", INDEX_ARENA_BYTES).map(Mutex::new)
+            },
+        )?;
+        let comparison_arena = crate::mem::per_worker::PerWorker::new(
+            budget,
+            "named composite comparison arenas",
+            config.max_sql_workers,
+            |budget| {
+                Arena::new(budget, "named composite comparison", COMPARISON_ARENA_BYTES)
+                    .map(Mutex::new)
+            },
+        )?;
         let transaction_capacity =
             config.max_connections as usize + config.max_prepared_transactions;
         budget.draw(snapshot_owner_bytes(), "snapshot and lock owners")?;
@@ -25381,8 +25452,8 @@ impl Storage {
             spill: None,
             row_capacity_wait: std::sync::atomic::AtomicBool::new(false),
             value_indexes,
-            index_arena: Mutex::new(index_arena),
-            comparison_arena: Mutex::new(comparison_arena),
+            index_arena,
+            comparison_arena,
             collation: None,
         };
         crate::sql::reset_execution_query_workspace();
@@ -25866,6 +25937,7 @@ impl Storage {
     ) -> R {
         let arena = self
             .comparison_arena
+            .local()
             .lock()
             .expect("composite comparison arena lock poisoned");
         let mark = arena.mark();
@@ -37250,7 +37322,7 @@ impl Storage {
                 "external query runs require durable object storage"
             ));
         };
-        if let Some(lease) = try_mutex_pool(&spill.external_sorters, "external sorter") {
+        if let Some(lease) = try_mutex_pool(&spill.local().external_sorters, "external sorter") {
             return Ok(lease);
         }
         Err(crate::sql_err!(
@@ -37272,7 +37344,7 @@ impl Storage {
                 "external query runs require durable object storage"
             ));
         };
-        for reader in spill.external_readers.iter() {
+        for reader in spill.local().external_readers.iter() {
             match reader.try_lock() {
                 Ok(lease) => return Ok(lease),
                 Err(std::sync::TryLockError::WouldBlock) => {}
@@ -37299,10 +37371,8 @@ impl Storage {
                 "external query runs require durable object storage"
             ));
         };
-        let blocks = spill.blocks.as_ref().expect("filtered above");
         Ok(ExternalRunAccess {
-            blocks: std::sync::Arc::as_ptr(blocks),
-            readers: std::sync::Arc::as_ptr(&spill.external_readers),
+            spill: std::sync::Arc::as_ptr(spill),
         })
     }
 
@@ -37350,7 +37420,8 @@ impl Storage {
                 )
             })?;
             spill.next_walk_id()?;
-            let Some(mut cursor_lease) = try_mutex_pool(&spill.cursor_contexts, "spill cursor")
+            let Some(mut cursor_lease) =
+                try_mutex_pool(&spill.local().cursor_contexts, "spill cursor")
             else {
                 return Err(sql_err!(
                     sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -37360,7 +37431,8 @@ impl Storage {
             cursor_lease.fill(MemberCursor::EMPTY);
             let cursors: &mut [MemberCursor] = &mut cursor_lease;
             {
-                let Some(mut context) = try_mutex_pool(&spill.scan_contexts, "spill scan context")
+                let Some(mut context) =
+                    try_mutex_pool(&spill.local().scan_contexts, "spill scan context")
                 else {
                     return Err(sql_err!(
                         sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -37380,7 +37452,8 @@ impl Storage {
                     }
                 }
                 let Some(rowid) = min else { return Ok(()) };
-                let Some(mut context) = try_mutex_pool(&spill.scan_contexts, "spill scan context")
+                let Some(mut context) =
+                    try_mutex_pool(&spill.local().scan_contexts, "spill scan context")
                 else {
                     return Err(sql_err!(
                         sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -37530,25 +37603,27 @@ impl Storage {
                     walk_id,
                     initialized,
                     pending_advance,
-                    context.map_or(&spill.scan_contexts[..], core::slice::from_ref),
+                    context.map_or(&spill.local().scan_contexts[..], core::slice::from_ref),
                     max_rows,
                     max_object_gets,
                 )
             } else {
                 cursor_lease = Some(
-                    try_mutex_pool(&spill.cursor_contexts, "spill cursor").ok_or_else(|| {
-                        sql_err!(
-                            sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                            "row-state cursor nesting exceeds the statement-list boundary"
-                        )
-                    })?,
+                    try_mutex_pool(&spill.local().cursor_contexts, "spill cursor").ok_or_else(
+                        || {
+                            sql_err!(
+                                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                                "row-state cursor nesting exceeds the statement-list boundary"
+                            )
+                        },
+                    )?,
                 );
                 (
                     &mut ***cursor_lease.as_mut().expect("installed cursor lease"),
                     &mut local_walk_id,
                     &mut local_initialized,
                     &mut local_pending_advance,
-                    &spill.scan_contexts[..],
+                    &spill.local().scan_contexts[..],
                     usize::MAX,
                     u64::MAX,
                 )
@@ -38381,14 +38456,14 @@ impl Storage {
             return Ok(None);
         }
         let Some(mut scratch) = try_source_scratch(
-            &spill.scratch,
+            &spill.local().scratch,
             "spill row scratch",
             Some(relation.handle(0).index),
         ) else {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "spill row scratch exhausted (maximum nested fetches {})",
-                spill.scratch.len()
+                spill.local().scratch.len()
             ));
         };
         let scratch = &mut *scratch;
@@ -41564,6 +41639,7 @@ impl Storage {
         selection.validate_row(&home)?;
         let arena = self
             .index_arena
+            .local()
             .lock()
             .expect("index expression arena lock poisoned");
         let mark = arena.mark();
@@ -41644,6 +41720,7 @@ impl Storage {
         selection.validate_row(&home)?;
         let arena = self
             .index_arena
+            .local()
             .lock()
             .expect("index expression arena lock poisoned");
         let mark = arena.mark();
@@ -41851,6 +41928,7 @@ impl Storage {
             };
             let Some(mut scratch) = try_source_scratch(
                 spill
+                    .local()
                     .value_scratch
                     .as_ref()
                     .expect("durable value indexes have reader scratch"),
@@ -42482,6 +42560,7 @@ impl Storage {
         };
         let Some(mut scratch) = try_source_scratch(
             spill
+                .local()
                 .value_scratch
                 .as_ref()
                 .expect("durable value indexes have reader scratch"),
@@ -42596,6 +42675,7 @@ impl Storage {
         };
         let Some(mut scratch) = try_source_scratch(
             spill
+                .local()
                 .value_scratch
                 .as_ref()
                 .expect("durable value indexes have reader scratch"),
@@ -42694,6 +42774,7 @@ impl Storage {
         };
         let Some(mut scratch) = try_source_scratch(
             spill
+                .local()
                 .value_scratch
                 .as_ref()
                 .expect("durable value indexes have reader scratch"),
@@ -42784,6 +42865,7 @@ impl Storage {
         };
         let Some(mut scratch) = try_source_scratch(
             spill
+                .local()
                 .value_scratch
                 .as_ref()
                 .expect("durable value indexes have reader scratch"),
@@ -42864,6 +42946,7 @@ impl Storage {
         };
         let Some(mut scratch) = try_source_scratch(
             spill
+                .local()
                 .value_scratch
                 .as_ref()
                 .expect("durable value indexes have reader scratch"),
@@ -43196,6 +43279,7 @@ impl Storage {
     ) -> Result<Option<(usize, usize, u64)>, SqlError> {
         let arena = self
             .index_arena
+            .local()
             .lock()
             .expect("index expression arena lock poisoned");
         let mark = arena.mark();
@@ -44131,6 +44215,7 @@ impl Storage {
             want[n_want].dependency_mask = key_mask | include_mask;
             let arena = self
                 .index_arena
+                .local()
                 .lock()
                 .expect("index expression arena lock poisoned");
             let mark = arena.mark();
@@ -44496,6 +44581,7 @@ impl Storage {
             let demanded_count = demanded[..n_columns].iter().filter(|&&set| set).count();
             let arena = self
                 .index_arena
+                .local()
                 .lock()
                 .expect("index expression arena lock poisoned");
             Self::spill_merged_walk_bytes(

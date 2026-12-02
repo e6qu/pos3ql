@@ -169,6 +169,17 @@ pub(crate) struct ThreadCarry(
     crate::util::StackStr<64>,
 );
 
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    let mut database = crate::util::StackStr::new();
+    let _ = core::fmt::Write::write_str(&mut database, "postgres");
+    ThreadCarry(
+        crate::storage::SessionIdentity::bootstrap(),
+        crate::storage::SessionIdentity::bootstrap(),
+        database,
+    )
+}
+
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry(
         SESSION_USER.with(core::cell::Cell::get),

@@ -34882,6 +34882,7 @@ fn execute_nested_data_modification<'a>(
     pending: &mut Option<write_completion::PendingNestedWrite>,
     progress: Option<&mut RowProgress>,
 ) -> Result<u64, SqlError> {
+    super::step_gate::require_exclusive()?;
     let Stmt::With { ctes, statement } = statement else {
         return execute_nested_write(
             context,
@@ -109472,6 +109473,18 @@ pub(crate) struct ThreadCarry(
     Option<(WriteScanKey, Option<WriteScanOrder>)>,
     WriteTreeOrder,
 );
+
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(
+        None,
+        WriteTreeOrder {
+            key: None,
+            members: [(0, crate::sql::query::index_paths::ScanKind::Seq, 0); MAX_WRITE_MEMBERS],
+            count: None,
+        },
+    )
+}
 
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry(

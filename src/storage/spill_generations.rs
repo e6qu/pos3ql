@@ -2748,7 +2748,7 @@ mod tests {
             config.memtable_bytes
                 + Storage::extra_budget_bytes(&config)
                 + OwnedObjectStore::budget_bytes(&config)
-                + SpillReader::budget_bytes(true, 3)
+                + SpillReader::budget_bytes(true, 3, 1)
                 + (1 << 20),
         );
         let base = OwnedObjectStore::new(&config, &mut budget, "blocks/").unwrap();
@@ -2789,7 +2789,7 @@ mod tests {
         }
         let handle = writer.finish(&mut store, 7).unwrap().unwrap();
         let blocks = Arc::new(Mutex::new(store));
-        let reader = SpillReader::new(&mut budget, 3, Some(Arc::clone(&blocks)), None).unwrap();
+        let reader = SpillReader::new(&mut budget, 3, 1, Some(Arc::clone(&blocks)), None).unwrap();
         let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage.attach_spill(reader);
         let mut definition = make_def(label, &[("id", ColType::Int4, false)]);
@@ -3701,7 +3701,7 @@ mod tests {
         let mut budget = Budget::new(
             Storage::extra_budget_bytes(&config)
                 + config.memtable_bytes
-                + SpillReader::budget_bytes(false, 3)
+                + SpillReader::budget_bytes(false, 3, 1)
                 + EphemeralBlockStore::budget_bytes(bytes)
                 + (1 << 20),
         );
@@ -3742,7 +3742,7 @@ mod tests {
             .unwrap();
         let replacement = writer.finish(&mut blocks).unwrap().unwrap();
         let blocks = Arc::new(Mutex::new(blocks));
-        let reader = SpillReader::new(&mut budget, 3, None, Some(blocks)).unwrap();
+        let reader = SpillReader::new(&mut budget, 3, 1, None, Some(blocks)).unwrap();
         let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage.attach_spill(reader);
         let mut definition = make_def(label, &[("id", ColType::Int4, true)]);
@@ -4528,12 +4528,14 @@ mod tests {
             let reader = storage.spill.as_ref().unwrap();
             assert!(
                 reader
+                    .local()
                     .cursor_contexts
                     .iter()
                     .all(|slot| slot.try_lock().is_ok())
             );
             assert!(
                 reader
+                    .local()
                     .scan_contexts
                     .iter()
                     .all(|slot| slot.try_lock().is_ok())
@@ -4717,12 +4719,14 @@ mod tests {
             let reader = storage.spill.as_ref().unwrap();
             assert!(
                 reader
+                    .local()
                     .cursor_contexts
                     .iter()
                     .all(|slot| slot.try_lock().is_ok())
             );
             assert!(
                 reader
+                    .local()
                     .scan_contexts
                     .iter()
                     .all(|slot| slot.try_lock().is_ok())
@@ -5871,7 +5875,7 @@ mod tests {
         let mut budget = Budget::new(
             Storage::extra_budget_bytes(&config)
                 + config.memtable_bytes
-                + SpillReader::budget_bytes(false, 2)
+                + SpillReader::budget_bytes(false, 2, 1)
                 + EphemeralBlockStore::budget_bytes(bytes)
                 + (1 << 20),
         );
@@ -5891,7 +5895,7 @@ mod tests {
         }
         let root = writer.finish(&mut blocks).unwrap().unwrap();
         let blocks = Arc::new(Mutex::new(blocks));
-        let reader = SpillReader::new(&mut budget, 2, None, Some(blocks)).unwrap();
+        let reader = SpillReader::new(&mut budget, 2, 1, None, Some(blocks)).unwrap();
         let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage.attach_spill(reader);
         let mut definition = make_def("retiring_query", &[("id", ColType::Int4, true)]);

@@ -110,6 +110,11 @@ std::thread_local! {
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadCarry(Option<Timezone>);
 
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(None)
+}
+
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry(SESSION.with(Cell::get))
 }

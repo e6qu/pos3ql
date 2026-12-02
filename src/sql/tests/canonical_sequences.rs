@@ -402,10 +402,12 @@ fn sequence_advances_from_another_transaction_survive_cold_commit_retries() {
     let mut commit_read_budget = Budget::new(crate::storage::SpillReader::budget_bytes(
         true,
         config.max_spill_generations_per_table,
+        config.max_sql_workers,
     ));
     let reader = crate::storage::SpillReader::new(
         &mut commit_read_budget,
         config.max_spill_generations_per_table,
+        config.max_sql_workers,
         Some(Arc::clone(&blocks)),
         engine
             .test_publisher()

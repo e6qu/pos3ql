@@ -6572,6 +6572,7 @@ fn query_workspaces_are_startup_bounded_and_isolated() {
         2 * (config.work_arena_bytes
             + config.catalog_image_bytes
             + crate::storage::RowCursorBuffers::allocation_bytes(&config)
+            + exec::record_shape_pool_bytes(config.max_composites)
             + core::mem::size_of::<Option<(QueryWorkspace, exec::DmlScratch)>>())
             + Storage::extra_budget_bytes(&config)
             - Storage::extra_budget_bytes(&one)
@@ -103287,6 +103288,7 @@ fn atomic_block_reads_function_and_sequence_effects_survive_cold_http_reads_once
                 + crate::storage::SpillReader::budget_bytes(
                     true,
                     config.max_spill_generations_per_table,
+                    config.max_sql_workers,
                 ),
         );
         let checkpoint = Checkpointer::new(&config, &mut io_budget).unwrap();
@@ -103294,6 +103296,7 @@ fn atomic_block_reads_function_and_sequence_effects_survive_cold_http_reads_once
         let reader = crate::storage::SpillReader::new(
             &mut io_budget,
             config.max_spill_generations_per_table,
+            config.max_sql_workers,
             Some(Arc::clone(&blocks)),
             engine
                 .test_publisher()

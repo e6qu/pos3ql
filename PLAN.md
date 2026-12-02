@@ -93,8 +93,9 @@ planner.
 SQL, transactions in `mvcc` and `locking` modes, PostgreSQL clients, indexes,
 logical replication, backup and recovery from object storage work today and
 are compared with PostgreSQL 18 in CI. Object-store requests overlap and
-commits share uploads. SQL runs on a reloadable pool of CPU worker threads,
-one statement step at a time. Queries, cursors, routines,
+commits share uploads. SQL runs on a reloadable pool of CPU worker threads;
+autocommit reads without volatile calls run side by side, and every write,
+commit and transaction block runs alone. Queries, cursors, routines,
 triggers and writes pause during a storage wait and resume where they stopped;
 joins planned as nested loops, hash joins and `Materialize` run as pull nodes
 that do the same. Client commits pause while saving retained cursor inputs
@@ -127,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | In progress | — |
 | 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | Not started | — |
-| 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (workers run steps one at a time) | 1, 2 |
+| 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads run side by side; writes and commits one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
 | 6 | [Share fixed capacity by demand](#share-fixed-capacity-by-demand) | Partly done | — |
@@ -492,10 +493,14 @@ without dropping a connection. Moving past 16 needs a restart or a
 each with the 128 MiB query stack; workers beyond `sql_workers` park and own
 no work. Each reactor turn hands its queued connection steps to the active
 workers as one batch and waits for it, so a connection's next step, or a
-paused statement's resumption, runs on any active worker. An exclusive
-execution gate admits one step at a time. The engine's thread-local state
-(startup pools, published identity, effect epochs, write-order memos and
-similar; `src/sql/thread_carry.rs`) moves with the engine between threads.
+paused statement's resumption, runs on any active worker. An execution
+gate runs eligible reads as shared steps side by side and every other step
+exclusively ([shared and exclusive steps](docs/architecture.md#execution-model));
+a shared step that reaches an effect, row lock, commit or write reruns
+exclusively before it. Each connection owns its thread-local engine state
+(published identity, search path, clocks, effect epochs, write-order memos,
+UUIDv7 time; `src/sql/thread_carry.rs`) between steps, each query workspace
+owns its record shapes, and per-step scratch is reserved once per worker.
 `SIGHUP` and `pg_reload_conf()` reread `sql_workers`; `SHOW`, `pg_settings`
 (`sighup` and `postmaster` contexts) and `/metrics` report the workers. A
 server test changes `sql_workers` 1 to 4 under concurrent writes, sequences
@@ -532,34 +537,48 @@ server under load and checks recovery.
   query workspace it selected; a workspace moves from the shared pool into
   the handle and back at the end of the step, so it has one owner at a
   time.
-- [ ] Run steps side by side. Reads first: a step takes the gate shared
-  until its first write or effect, where it waits for the gate exclusively
-  before the effect (a restart is free there; see
-  [effects](docs/architecture.md#execution-model)). Needs the engine split
-  above, and the read path's shared changes (backend activity, transaction
-  start, snapshot leases, catalog image caches, statistics) made safe.
-- [ ] Give the remaining carried thread-local state owners. Done: the zone
-  table is one read-only process table, each worker installs the engine's
-  error text pool at startup, routine-log numbers come from one process
-  counter, and effect-epoch bumps take process-unique values, so marks from
-  different connections never compare equal. Left: move the per-session and
-  per-statement values (published identity, search path and visibility,
-  clocks, diagnostics, effect epochs, write-order memos,
-  `EXPLAIN (BUFFERS)` misses, UUIDv7 time) into the connection between its
-  steps, and give the record shape registry, whose statement-local shapes a
-  resumed statement still reads, an owner per connection or a shared lock.
-  Storage's single-worker scratch (spill readers, scan and cursor contexts,
-  value scratch, index and comparison arenas, collation scratch) needs one
-  copy per worker. Done: the block store's read owner and atomic read
-  scopes belong to the calling thread, so each step's reads carry its own
-  owner and mode; whether yielding reads are on at all stays one store
-  setting.
+- [x] Run reads side by side. A step picks its gate mode before it starts:
+  shared for an autocommit read (`SELECT`, set operation, `SHOW`,
+  `EXPLAIN` without row locks or a data-modifying `WITH`) of a connection
+  between messages, exclusive otherwise and whenever one worker is active.
+  A shared step never upgrades in place (an upgrader holding read guards
+  could deadlock an exclusive waiter); at a volatile or user routine call,
+  `nextval`, a row lock, nested data modification, a commit, an
+  end-of-transaction `Sync` or a non-query message it stops, parks
+  (`Extension`/`ExclusiveStep`) and reruns exclusively. That restart is free
+  because a shared step writes no client output before it ends, and every
+  statement effect, journal record and atomic block-read scope asserts it
+  runs exclusively. Read-path shared state is lock- or atomic-protected
+  (backend activity, transaction start, snapshot leases, catalog image
+  caches, statistics); per-connection state is keyed by connection. A
+  server test runs four readers beside a writer and checks every result,
+  each committed write's visibility and the shared step count.
+- [x] Give the carried thread-local state owners. The zone table is one
+  read-only process table, each worker installs the engine's error text pool
+  at startup, routine-log numbers come from one process counter, and
+  effect-epoch bumps take process-unique values. Each connection owns its
+  per-session and per-statement values (published identity, search path and
+  visibility, clocks, diagnostics, effect epochs, write-order memos,
+  `EXPLAIN (BUFFERS)` misses, UUIDv7 time) between steps, and the reactor
+  enters them before any engine call it makes for the connection. Each query
+  workspace owns its record shape registry. Storage's spill readers, scan
+  and cursor contexts, value scratch, external sort readers, index and
+  comparison arenas, and the join search pool are reserved once per worker.
+  The block store's read owner and atomic read scopes belong to the calling
+  thread. Collation and domain-graph scratch stay single shared locks (leaf
+  locks, held only within one call).
+- [ ] Run writes side by side. Writers and commits stay exclusive until
+  their check-then-act sequences are proven safe under concurrency: unique
+  and foreign-key checks against concurrent inserts, row-lock acquisition,
+  sequence and OID reservation, catalog edits, and the commit sweep of
+  sequence advances, statistics and index counts that even a read-only
+  commit journals. A response's durable position now comes from the step's
+  own commit (the journal records each thread's last commit position), not
+  the journal position before and after the step.
 
 - [ ] Let the reactor serve sockets while steps run, instead of waiting for
   each batch; cancellation, settings changes, termination and notifications
-  for a running connection then wait in a per-connection mailbox, and a
-  response's durable position must come from its own commit, not the journal
-  position before and after the step.
+  for a running connection then wait in a per-connection mailbox.
 - [ ] Shared rows, definitions, catalog images, locks, transactions,
   sequences, statistics and caches are protected without a global statement
   lock; the single publisher keeps durable commit order.
@@ -583,8 +602,8 @@ server under load and checks recovery.
   1) under mixed reads, writes, cursors, prepared transactions and delayed
   object-store GETs. It checks that sequence values, audit writes and
   delivered rows happen exactly once, and that a crash during a change
-  recovers every confirmed commit. A data-race detector runs over the
-  multi-worker tests in CI.
+  recovers every confirmed commit. Done: ThreadSanitizer runs the library
+  tests (server, carried state, storage, memory and runtime shards) in CI.
 
 **Done when:** read, write and mixed workloads scale with workers, every
 correctness gate passes with several workers and while their number changes,

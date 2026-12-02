@@ -608,6 +608,11 @@ thread_local! {
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadCarry(bool);
 
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(false)
+}
+
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry(PLPGSQL_USED.with(Cell::get))
 }

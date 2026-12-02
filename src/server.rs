@@ -34,8 +34,8 @@ const OPERATIONS_LISTENER_TOKEN: u64 = u64::MAX - 2_000_000;
 const WRITER_PROBE_TOKEN: u64 = u64::MAX - 3_000_000;
 const OPERATIONS_TOKEN_BASE: u64 = 1 << 63;
 const OPERATIONS_REQUEST_BYTES: usize = 2048;
-/// The `/metrics` body: fixed series plus two per SQL worker.
-const METRICS_BODY_BYTES: usize = 12_000 + crate::config::MAX_SQL_WORKERS * 160;
+/// The `/metrics` body: fixed series plus three per SQL worker.
+const METRICS_BODY_BYTES: usize = 12_000 + crate::config::MAX_SQL_WORKERS * 240;
 const OPERATIONS_RESPONSE_BYTES: usize = METRICS_BODY_BYTES + 4 * 1024;
 
 /// A deadline prevents incoming traffic from bypassing maintenance backoff.
@@ -209,8 +209,8 @@ enum QueryDispatchKind {
 /// connection until [`workers::SqlWorkers::run_batch`] returns. Each worker
 /// runs its steps on its own handle and each batch item is a distinct
 /// connection, so a step has its handle and its connection to itself. The
-/// execution gate admits one step at a time, and the engine's thread-local
-/// state moves with it ([`Engine::enter_thread`]).
+/// step runs with its connection's SQL thread-locals
+/// ([`Conn::enter_thread`]).
 struct DispatchStep<'a> {
     engines: *mut Engine,
     slots: *mut Slot,
@@ -225,16 +225,26 @@ struct DispatchStep<'a> {
 unsafe impl Sync for DispatchStep<'_> {}
 
 impl workers::BatchStep for DispatchStep<'_> {
+    fn exclusive(&self, index: usize) -> bool {
+        // Only the worker that claimed this item reads its connection.
+        let dispatch = unsafe { *self.dispatches.add(index) };
+        unsafe { &(*self.slots.add(dispatch.owner)).conn }.needs_exclusive_step()
+    }
+
     fn run(&self, worker: usize, index: usize) {
         // The batch holds distinct connections, and a worker runs one step
         // at a time on its own handle.
         let dispatch = unsafe { *self.dispatches.add(index) };
         let engine = unsafe { &mut *self.engines.add(worker) };
         let conn = unsafe { &mut (*self.slots.add(dispatch.owner)).conn };
-        engine.enter_thread();
+        let exclusive = !crate::sql::step_gate::in_shared_step();
+        if exclusive {
+            conn.note_exclusive_step();
+        }
+        conn.enter_thread();
         engine.select_query_workspace(dispatch.workspace);
         engine.bind_query_connection(conn.id());
-        let before_lsn = engine.journal_lsn();
+        crate::wal::begin_thread_commits();
         let response = match dispatch.kind {
             QueryDispatchKind::Readable => {
                 Some(conn.on_readable(engine, self.cancel_key, self.auth, self.tls_config))
@@ -249,18 +259,21 @@ impl workers::BatchStep for DispatchStep<'_> {
             generation: dispatch.generation,
             workspace: dispatch.workspace,
             identity: engine.execution_identity(),
-            required_lsn: if engine.journal_lsn() > before_lsn {
-                Some(engine.journal_lsn())
-            } else {
+            // The response waits for this step's own last commit to become
+            // durable; commits of steps beside it are theirs to wait for.
+            required_lsn: crate::wal::thread_commit_lsn().or_else(|| {
                 conn.txn
                     .staged_commit()
                     .filter(|staged| staged.barrier == crate::sql::txn::CommitBarrier::Journal)
                     .map(|staged| staged.lsn)
-            },
+            }),
             response,
             cancel_request: conn.take_cancel_request(),
         });
-        engine.leave_thread();
+        if exclusive {
+            conn.note_exclusive_step();
+        }
+        conn.leave_thread();
         engine.finish_step();
         unsafe { *self.outcomes.add(index) = outcome };
     }
@@ -1868,7 +1881,6 @@ impl Server {
             if count == 0 {
                 return;
             }
-            self.engine.leave_thread();
             let step = DispatchStep {
                 engines: self.worker_engines.as_mut_slice().as_mut_ptr(),
                 slots: self.slots.as_mut_slice().as_mut_ptr(),
@@ -1879,7 +1891,6 @@ impl Server {
                 tls_config: self.tls_config.as_ref(),
             };
             self.workers.run_batch(&step, count);
-            self.engine.enter_thread();
             for index in 0..count {
                 let dispatch = self.batch[index];
                 match self.batch_outcomes[index].take() {
@@ -1916,11 +1927,11 @@ impl Server {
             // reactor turn must not observe temporary objects or locks owned
             // by a client that already sent Terminate/EOF.
             self.engine.restore_execution_identity(completion.identity);
-            Some(
-                self.slots[completion.owner]
-                    .conn
-                    .finish_response(completion.response, None),
-            )
+            let conn = &mut self.slots[completion.owner].conn;
+            conn.enter_thread();
+            let after = conn.finish_response(completion.response, None);
+            conn.leave_thread();
+            Some(after)
         } else {
             self.slots[completion.owner].pending_response = Some(PendingQueryResponse {
                 required_lsn: completion.required_lsn,
@@ -1995,9 +2006,10 @@ impl Server {
                 .required_lsn
                 .filter(|lsn| *lsn > self.engine.durable_lsn())
                 .and(publication_error);
-            let after = self.slots[index]
-                .conn
-                .finish_response(pending.response, error);
+            let conn = &mut self.slots[index].conn;
+            conn.enter_thread();
+            let after = conn.finish_response(pending.response, error);
+            conn.leave_thread();
             self.complete_dispatch(index, after);
             released = true;
         }
@@ -2046,14 +2058,17 @@ impl Server {
         self.process_backend_signals();
         self.terminate_dropped_database_connections();
         if self.engine.take_system_settings_reload() {
-            for slot in self.slots.iter() {
+            for slot in self.slots.iter_mut() {
                 if slot.conn.is_open() {
+                    slot.conn.enter_thread();
                     self.engine
                         .apply_system_settings(&slot.conn.guc)
                         .expect("stored system settings were validated before publication");
+                    slot.conn.leave_thread();
                 }
             }
         }
+
         // A NOTIFY committed by the message just processed leaves notifications
         // in the engine outbox; fan them out to every listening connection.
         if self.engine.has_notifications() {
@@ -2074,10 +2089,7 @@ impl Server {
                 {
                     continue;
                 }
-                if terminate_connection_by_administrator(
-                    &mut self.engine,
-                    &mut self.slots[index].conn,
-                ) {
+                if self.terminate_by_administrator(index) {
                     self.sync_write_interest(index);
                 } else {
                     self.release(index);
@@ -2094,11 +2106,31 @@ impl Server {
         else {
             return;
         };
-        self.engine
-            .restore_execution_identity(self.slots[index].conn.execution_identity());
-        if self.slots[index].conn.cancel_parked(&mut self.engine) {
+        if self.cancel_parked(index) {
             self.sync_write_interest(index);
         }
+    }
+
+    /// Cancels connection `index`'s parked statement, with its own
+    /// identity and SQL thread-locals.
+    fn cancel_parked(&mut self, index: usize) -> bool {
+        self.engine
+            .restore_execution_identity(self.slots[index].conn.execution_identity());
+        let conn = &mut self.slots[index].conn;
+        conn.enter_thread();
+        let cancelled = conn.cancel_parked(&mut self.engine);
+        conn.leave_thread();
+        cancelled
+    }
+
+    /// Terminates connection `index` for an administrator, with its own SQL
+    /// thread-locals; `false` means the connection must be released.
+    fn terminate_by_administrator(&mut self, index: usize) -> bool {
+        let conn = &mut self.slots[index].conn;
+        conn.enter_thread();
+        let kept = terminate_connection_by_administrator(&mut self.engine, conn);
+        conn.leave_thread();
+        kept
     }
 
     fn process_backend_signals(&mut self) {
@@ -2115,20 +2147,13 @@ impl Server {
                 continue;
             };
             if terminate {
-                if terminate_connection_by_administrator(
-                    &mut self.engine,
-                    &mut self.slots[index].conn,
-                ) {
+                if self.terminate_by_administrator(index) {
                     self.sync_write_interest(index);
                 } else {
                     self.release(index);
                 }
-            } else {
-                self.engine
-                    .restore_execution_identity(self.slots[index].conn.execution_identity());
-                if self.slots[index].conn.cancel_parked(&mut self.engine) {
-                    self.sync_write_interest(index);
-                }
+            } else if self.cancel_parked(index) {
+                self.sync_write_interest(index);
             }
         }
     }
@@ -3638,8 +3663,10 @@ impl Server {
             .restore_execution_identity(self.slots[index].conn.execution_identity());
         let workspace_handoff = self.query_workspaces.cancel(index);
         let slot = &mut self.slots[index];
+        slot.conn.enter_thread();
         self.engine.rollback_txn(&mut slot.conn.txn, &slot.conn.guc);
-        self.slots[index].conn.stop_replication(&mut self.engine);
+        slot.conn.stop_replication(&mut self.engine);
+        slot.conn.leave_thread();
         self.engine.drop_connection(self.slots[index].conn.id());
         if let Some(role) = self.slots[index].conn.authenticated_role() {
             self.engine.release_role_connection(role);
@@ -3677,10 +3704,12 @@ impl Server {
             let identity = self.slots[index].conn.execution_identity();
             self.engine.restore_execution_identity(identity);
             let slot = &mut self.slots[index];
-            match self
+            slot.conn.enter_thread();
+            let finished = self
                 .engine
-                .finish_pending_transaction(&mut slot.conn.txn, &slot.conn.guc)
-            {
+                .finish_pending_transaction(&mut slot.conn.txn, &slot.conn.guc);
+            slot.conn.leave_thread();
+            match finished {
                 Ok(()) => self.release(index),
                 Err(error) if error.sqlstate == crate::sql::eval::sqlstate::INTERNAL_IO_WAIT => {}
                 Err(error) => {
@@ -3699,7 +3728,11 @@ impl Server {
             if !self.slots[index].conn.is_open() {
                 continue;
             }
-            match self.slots[index].conn.pump_replication(&mut self.engine) {
+            let conn = &mut self.slots[index].conn;
+            conn.enter_thread();
+            let after = conn.pump_replication(&mut self.engine);
+            conn.leave_thread();
+            match after {
                 After::Continue => self.sync_write_interest(index),
                 After::Close => self.release(index),
             }
@@ -4321,6 +4354,18 @@ pos3ql_sql_workers_reload_failures_total {}\n\
                 out,
                 "pos3ql_sql_worker_steps_total{{worker=\"{index}\"}} {}",
                 self.workers.sample(index).steps
+            );
+        }
+        let _ = write!(
+            out,
+            "# HELP pos3ql_sql_worker_shared_steps_total Statement steps each SQL worker ran beside other steps.\n\
+# TYPE pos3ql_sql_worker_shared_steps_total counter\n"
+        );
+        for index in 0..self.workers.max() {
+            let _ = writeln!(
+                out,
+                "pos3ql_sql_worker_shared_steps_total{{worker=\"{index}\"}} {}",
+                self.workers.sample(index).shared_steps
             );
         }
     }
@@ -5668,6 +5713,137 @@ mod tests {
         super::on_signal(libc::SIGTERM);
         server.join().unwrap();
         let _ = std::fs::remove_file(&config_path);
+    }
+
+    /// Readers share the SQL workers while a writer commits beside them: each
+    /// reader sees the writer's committed rows grow, never a partial one;
+    /// volatile and user-defined calls rerun exclusively and stay exact.
+    #[test]
+    fn shared_steps_read_beside_each_other_and_writers_stay_exact() {
+        let name = format!("pos3ql-shared-steps-{}", std::process::id());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let server = std::thread::Builder::new()
+            .stack_size(crate::sql::exec::QUERY_STACK_BYTES)
+            .spawn(move || {
+                let mut config = crate::config::Config::default_dev();
+                config.data_dir = std::env::temp_dir()
+                    .join(&name)
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let _ = std::fs::remove_dir_all(&config.data_dir);
+                config.listen_addr = "127.0.0.1:0".into();
+                config.operations_listen_addr = "127.0.0.1:0".into();
+                config.max_connections = 8;
+                config.query_workspace_slots = 6;
+                config.max_sql_workers = 4;
+                config.sql_workers = 4;
+                config.memtable_bytes = 8 << 20;
+                config.temporary_spill_bytes = 0;
+                config.max_tables = 16;
+                config.work_arena_bytes = 8 << 20;
+                config.sql_arena_bytes = 4 << 20;
+                config.wal_bytes = 16 << 20;
+                config.wal_buffer_bytes = 1 << 20;
+                config.remove_test_data_dir_on_drop();
+                let plan = config.memory_plan(
+                    Server::budget_bytes(&config),
+                    crate::sql::Engine::extra_budget_bytes(&config),
+                );
+                let mut budget = crate::mem::Budget::new(plan.total());
+                let mut server = Server::new(&config, &mut budget).unwrap();
+                sender
+                    .send((
+                        server.local_addr().unwrap(),
+                        server.operations_local_addr().unwrap().unwrap(),
+                    ))
+                    .unwrap();
+                server.run().unwrap();
+            })
+            .unwrap();
+        let (address, operations) = receiver.recv().unwrap();
+        let mut control = TestClient::connect(address);
+        control
+            .query("CREATE TABLE facts (id int PRIMARY KEY, grp int, v bigint)")
+            .unwrap();
+        control
+            .query("INSERT INTO facts SELECT g, g % 7, g * 3 FROM generate_series(1, 2000) g")
+            .unwrap();
+        control
+            .query(
+                "CREATE FUNCTION doubled(bigint) RETURNS bigint LANGUAGE plpgsql \
+                 AS $$ BEGIN RETURN $1 * 2; END $$",
+            )
+            .unwrap();
+        control
+            .query("CREATE TABLE log (n int PRIMARY KEY)")
+            .unwrap();
+
+        const READERS: usize = 4;
+        const ROUNDS: usize = 30;
+        const WRITES: usize = 60;
+        let writer = std::thread::spawn(move || {
+            let mut connection = TestClient::connect(address);
+            for n in 0..WRITES {
+                connection
+                    .query(&format!("INSERT INTO log VALUES ({n}), ({})", n + WRITES))
+                    .unwrap();
+            }
+        });
+        let readers: Vec<_> = (0..READERS)
+            .map(|reader| {
+                std::thread::spawn(move || {
+                    let mut connection = TestClient::connect(address);
+                    let mut seen = 0;
+                    for round in 0..ROUNDS {
+                        assert_eq!(
+                            connection.value(
+                                "SELECT sum(f.v) FROM facts f JOIN facts g USING (id) WHERE g.grp < 7"
+                            ),
+                            (3 * 2000 * 2001 / 2).to_string()
+                        );
+                        // The writer commits two rows at a time.
+                        let logged: usize = connection
+                            .value("SELECT count(*) FROM log")
+                            .parse()
+                            .unwrap();
+                        assert!(logged.is_multiple_of(2) && logged >= seen, "{logged} after {seen}");
+                        seen = logged;
+                        if round % 5 == reader % 5 {
+                            assert_eq!(
+                                connection.value("SELECT doubled(v) FROM facts WHERE id = 10"),
+                                "60"
+                            );
+                            assert_eq!(connection.value("SELECT random() < 1"), "t");
+                        }
+                    }
+                })
+            })
+            .collect();
+        writer.join().unwrap();
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        assert_eq!(
+            control.value("SELECT count(*) FROM log"),
+            (2 * WRITES).to_string()
+        );
+        let metrics = fetch_metrics(operations);
+        let shared: f64 = (0..4)
+            .map(|worker| {
+                metric(
+                    &metrics,
+                    &format!("pos3ql_sql_worker_shared_steps_total{{worker=\"{worker}\"}}"),
+                )
+            })
+            .sum();
+        assert!(
+            shared >= (READERS * ROUNDS) as f64,
+            "readers ran in shared steps: {metrics}"
+        );
+        drop(control);
+        super::on_signal(libc::SIGTERM);
+        server.join().unwrap();
     }
 
     #[test]

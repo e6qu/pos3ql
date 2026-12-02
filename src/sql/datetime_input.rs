@@ -34,6 +34,11 @@ std::thread_local! {
 #[derive(Clone, Copy)]
 pub(crate) struct ThreadCarry(FieldOrder);
 
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(FieldOrder::Mdy)
+}
+
 pub(crate) fn take_thread_carry() -> ThreadCarry {
     ThreadCarry(SESSION_FIELD_ORDER.with(Cell::get))
 }

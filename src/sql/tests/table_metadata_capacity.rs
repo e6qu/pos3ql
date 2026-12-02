@@ -741,6 +741,7 @@ fn commit_admission_rewinds_generated_wal_after_repeated_cold_row_waits() {
             + crate::storage::SpillReader::budget_bytes(
                 true,
                 config.max_spill_generations_per_table,
+                config.max_sql_workers,
             ),
     );
     let checkpoint = Checkpointer::new(&config, &mut io_budget).unwrap();
@@ -748,6 +749,7 @@ fn commit_admission_rewinds_generated_wal_after_repeated_cold_row_waits() {
     let reader = crate::storage::SpillReader::new(
         &mut io_budget,
         config.max_spill_generations_per_table,
+        config.max_sql_workers,
         Some(Arc::clone(&blocks)),
         engine
             .test_publisher()
@@ -770,10 +772,12 @@ fn commit_admission_rewinds_generated_wal_after_repeated_cold_row_waits() {
     let mut commit_read_budget = Budget::new(crate::storage::SpillReader::budget_bytes(
         true,
         config.max_spill_generations_per_table,
+        config.max_sql_workers,
     ));
     let reader = crate::storage::SpillReader::new(
         &mut commit_read_budget,
         config.max_spill_generations_per_table,
+        config.max_sql_workers,
         Some(Arc::clone(&blocks)),
         engine
             .test_publisher()

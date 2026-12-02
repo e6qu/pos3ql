@@ -224,6 +224,9 @@ impl<'b> OutputSink<'b> {
             // An attempt that may replay its routine calls could still repeat
             // its rows; they stay queued until it can no longer restart.
             || crate::sql::query::statement_attempt_may_restart()
+            // A shared step may still rerun exclusively (see `step_gate`);
+            // its output leaves once the step ends.
+            || crate::sql::step_gate::in_shared_step()
         {
             return;
         }

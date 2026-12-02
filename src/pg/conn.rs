@@ -461,6 +461,9 @@ impl PendingResponse {
 }
 
 pub struct Conn {
+    /// This connection's SQL thread-locals while no thread works for it
+    /// (see `crate::sql::thread_carry`).
+    thread_state: Option<crate::sql::thread_carry::ThreadState>,
     stream: Option<TcpStream>,
     pub recv: FixedBuf,
     pub send: FixedBuf,
@@ -659,6 +662,7 @@ impl Conn {
             });
         }
         Ok(Self {
+            thread_state: Some(crate::sql::thread_carry::ThreadState::fresh()),
             stream: None,
             recv: FixedBuf::new(budget, "conn_recv", config.conn_recv_buffer_bytes)?,
             send: FixedBuf::new(budget, "conn_send", config.conn_send_buffer_bytes)?,
@@ -740,9 +744,33 @@ impl Conn {
     /// behind an unacknowledged one would otherwise wait for the client's
     /// delayed acknowledgement. A socket that cannot be configured is not
     /// served.
+    /// Installs this connection's SQL thread-locals on the calling thread,
+    /// which now works for it until [`Self::leave_thread`].
+    pub(crate) fn enter_thread(&mut self) {
+        self.thread_state
+            .take()
+            .expect("another thread is working for this connection")
+            .enter();
+    }
+
+    /// Moves this connection's SQL thread-locals off the calling thread.
+    pub(crate) fn leave_thread(&mut self) {
+        assert!(
+            self.thread_state.is_none(),
+            "no thread entered this connection"
+        );
+        self.thread_state = Some(crate::sql::thread_carry::ThreadState::leave());
+    }
+
     pub fn open(&mut self, stream: TcpStream, id: i32) -> std::io::Result<()> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
+        assert!(
+            self.thread_state.is_some(),
+            "a thread is working for a closed connection"
+        );
+        self.thread_state = Some(crate::sql::thread_carry::ThreadState::fresh());
+
         self.stream = Some(stream);
         self.recv.clear();
         self.send.clear();
@@ -1430,6 +1458,8 @@ impl Conn {
                 crate::sql::StatementWait::ReplicationSlot => {
                     self.parked_generation != engine.replication_slot_releases()
                 }
+                // The retry is the exclusive step it waited for.
+                crate::sql::StatementWait::ExclusiveStep => true,
             };
         if !ready {
             return None;
@@ -1475,6 +1505,27 @@ impl Conn {
         })
     }
 
+    /// Whether this connection's next step must run alone (see
+    /// `sql::step_gate`). Only a ready client outside replication, COPY and
+    /// termination, in no transaction an exclusive step worked in, may share.
+    pub(crate) fn needs_exclusive_step(&self) -> bool {
+        !matches!(self.phase, Phase::Ready | Phase::SkipToSync)
+            || self.replication != ReplicationMode::None
+            || self.replication_stream.is_some()
+            || self.replication_completion_pending
+            || self.copy.is_some()
+            || self.copy_refused.is_some()
+            || self.is_terminating()
+            || (self.parked && self.parked_wait == crate::sql::StatementWait::ExclusiveStep)
+            || self.txn.needs_exclusive_step()
+    }
+
+    /// Records, after an exclusive step, that its transaction may now hold
+    /// effects.
+    pub(crate) fn note_exclusive_step(&mut self) {
+        self.txn.note_exclusive_step();
+    }
+
     /// Whether a statement of this connection waits to be retried.
     pub(crate) const fn is_parked(&self) -> bool {
         self.parked
@@ -1501,10 +1552,19 @@ impl Conn {
         let client = (self.parked_wait == crate::sql::StatementWait::ClientOutput
             && self.transport_output_empty())
         .then_some(Duration::ZERO);
-        [lock, sleep, client, self.statement_wait_remaining()]
-            .into_iter()
-            .flatten()
-            .min()
+        // No event will report an exclusive step's turn: it is ready now.
+        let exclusive = (self.parked_wait == crate::sql::StatementWait::ExclusiveStep)
+            .then_some(Duration::ZERO);
+        [
+            lock,
+            sleep,
+            client,
+            exclusive,
+            self.statement_wait_remaining(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Time until the parked `pg_sleep` call's wake time.
@@ -2311,8 +2371,28 @@ impl Conn {
             return Step::Close;
         }
 
+        // A shared step takes only the messages of ordinary queries; any
+        // other waits, unread, for an exclusive step.
+        if crate::sql::step_gate::in_shared_step()
+            && !matches!(
+                msg_type,
+                wire::FMSG_QUERY
+                    | wire::FMSG_PARSE
+                    | wire::FMSG_BIND
+                    | wire::FMSG_DESCRIBE
+                    | wire::FMSG_EXECUTE
+                    | wire::FMSG_SYNC
+                    | wire::FMSG_FLUSH
+                    | wire::FMSG_CLOSE
+            )
+        {
+            self.park(crate::sql::StatementWait::ExclusiveStep, 0);
+            return Step::Parked;
+        }
+
         if self.replication_stream.is_some() {
             let step = self.process_replication_stream_message(engine, msg_type, total);
+
             if !matches!(step, Step::Close) {
                 self.recv.consume(total);
             }
@@ -2399,6 +2479,14 @@ impl Conn {
             match msg_type {
                 wire::FMSG_QUERY => self.handle_query(engine, total),
                 wire::FMSG_TERMINATE => Step::Close,
+                wire::FMSG_SYNC
+                    if self.txn.is_implicit() && crate::sql::step_gate::in_shared_step() =>
+                {
+                    // A commit runs alone; the Sync waits, unread, for an
+                    // exclusive step.
+                    self.park(crate::sql::StatementWait::ExclusiveStep, 0);
+                    Step::Parked
+                }
                 wire::FMSG_SYNC => {
                     let lock_timeout_expired = self.lock_timeout_expired();
                     let result = if self.txn.is_implicit() {

@@ -24,6 +24,15 @@ impl From<String> for ProcessError {
 }
 
 fn main() -> ExitCode {
+    // A panic on any thread (the reactor, an SQL worker) is a fault the
+    // server cannot continue past: report it and abort at once, whatever the
+    // build's panic strategy, so no thread dies alone while the others wait
+    // for it.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        std::process::abort();
+    }));
     let worker = std::thread::Builder::new()
         .name("pos3ql-server".to_string())
         .stack_size(SERVER_STARTUP_STACK_BYTES)

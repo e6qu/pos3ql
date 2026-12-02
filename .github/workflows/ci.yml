@@ -408,11 +408,23 @@ jobs:
           with open(os.environ["GITHUB_ENV"], "a") as environment:
               environment.write(f"RUST_MIN_STACK={stack}\n")
           PY
+      # ThreadSanitizer maps its shadow memory at fixed addresses. The
+      # runner kernel's mmap randomization (vm.mmap_rnd_bits above 28) can
+      # place the executable or a library inside those ranges, and the
+      # process then dies with SIGSEGV before main prints anything.
+      - name: Limit address randomization for the sanitizer's shadow memory
+        run: |
+          echo "vm.mmap_rnd_bits=$(sysctl -n vm.mmap_rnd_bits)"
+          sudo sysctl -w vm.mmap_rnd_bits=28
+          ulimit -a
       - name: Run the shard under ThreadSanitizer
         shell: bash
         run: |
           binary=$(python3 tools/native-test-artifact.py verify \
             "$RUNNER_TEMP/tsan-test-artifact" "$GITHUB_SHA" "$NATIVE_TARGET")
+          # A crash before the harness starts shows here, not as a silent exit.
+          "$binary" --list > "$RUNNER_TEMP/tsan-tests.list"
+          echo "$(grep -c ': test$' "$RUNNER_TEMP/tsan-tests.list") tests listed"
           # Server tests share process signals, so they run one at a time.
           case "${{ matrix.shard }}" in
             workers) filters=(server:: sql::thread_carry --test-threads=1) ;;

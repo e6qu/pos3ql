@@ -567,7 +567,15 @@ server under load and checks recovery.
   outputs (pending `COPY`, result stream hand-off, protocol reset) and the
   query workspace it selected; a workspace moves from the shared pool into
   the handle and back at the end of the step, so it has one owner at a
-  time.
+  time. Outputs a step leaves behind (a parked statement's protocol reset)
+  move out with its connection (`HandleCarry`) and back into whichever
+  handle runs the connection's next step. The reactor's handle holds no
+  workspace: its own engine work (subscription apply, logical replication
+  output, detached commits, session teardown) borrows one from the pool
+  between batches, when no step runs, and returns it cleared before the next
+  batch. A panic on any server thread aborts the process after printing its
+  report, whatever the build's panic strategy, so a dead worker cannot
+  leave the server hung.
 - [x] Run reads side by side. A step picks its gate mode before it starts:
   shared for a read (`SELECT`, set operation, `SHOW`, `EXPLAIN` without
   row locks or a data-modifying `WITH`) of a connection between messages
@@ -579,7 +587,13 @@ server under load and checks recovery.
   (`Extension`/`ExclusiveStep`) and reruns exclusively. That restart is free
   because a shared step writes no client output before it ends, and every
   statement effect, journal record and atomic block-read scope asserts it
-  runs exclusively. Read-path shared state is lock- or atomic-protected
+  runs exclusively. Every journaled statement effect (routine input
+  preparation, function calls, cursors, dynamic plans, statistics
+  functions) stops a shared read at its one entry, on the simple and
+  extended protocol paths alike, and so does PL/pgSQL's first load in a
+  session, whose placeholder warning a rerun would otherwise drop. A rerun
+  of a request's first statement keeps the parse-time notices the stopped
+  attempt reported and does not report them again. Read-path shared state is lock- or atomic-protected
   (backend activity, transaction start, snapshot leases, catalog image
   caches, statistics); per-connection state is keyed by connection. A
   server test runs four readers beside a writer and checks every result,
@@ -658,6 +672,12 @@ server under load and checks recovery.
   serial keys, foreign-key checks and a trigger's insert and asserts no
   exclusive step ran; parent-delete and child-insert waits give `23503` or
   succeed exactly as PostgreSQL 18.7 does.
+  A commit that finds every `commit_queue_slots` slot taken (commits
+  awaiting publication or their owners' receipts) waits
+  (`Extension`/`CommitQueueSlot`) for a receipt to return one and then
+  resumes from its staged journal, as one that finds the WAL upload buffer
+  full waits for the pending publication; neither is an error, as in
+  PostgreSQL. A server test commits six sessions through one slot.
 - [ ] Run `COPY FROM`, `SET`, savepoints, serializable writing commits and
   two-phase commit beside other steps. They run exclusively today (and a
   transaction block runs exclusively after its first such statement):
@@ -691,6 +711,9 @@ server under load and checks recovery.
 - [x] Report configured and parked workers, per-worker busy time and steps,
   and reload successes and failures in `/metrics`; `SHOW sql_workers` and
   `SHOW max_sql_workers` return the values in effect.
+- [ ] Run the `sql::` statement corpus through shared steps in the unit
+  suite, so a statement that reaches an exclusive-only action from a shared
+  step fails locally, not first in the multi-worker differential runs.
 - [ ] Tests: every correctness gate (differential corpora, drivers,
   regression schedule, MVCC comparison, empty-cache recovery) runs with
   several workers (done for `run.sh` and `differential.sh` servers; the

@@ -1462,6 +1462,11 @@ and reaches what must run alone (a volatile call, a utility command in a
 trigger body, DDL, a serializable commit with changes) briefly waits
 (`Extension`/`ExclusiveStep`) to rerun or resume alone; its results are
 unchanged.
+With object storage on, a commit that finds every `commit_queue_slots` slot
+holding an earlier commit waits (`Extension`/`CommitQueueSlot`) until one is
+returned, and one that would overflow `wal_upload_buffer_bytes` waits for the
+pending upload; neither fails. Only a single transaction whose journal alone
+exceeds `wal_upload_buffer_bytes` fails, with `54000` naming the setting.
 Journal positions and internal counters never wrap: running out of journal
 positions returns `54000` (`WAL LSN space exhausted`) and catalog reservation
 errors name the exhausted OID range; the [durable format guide](durable-format.md)
@@ -1800,7 +1805,7 @@ Exhaustion returns `54000` naming the pool, before any partial effect.
 | `result_stream_bytes` (required; starter 256 KiB, minimum 64 KiB) | Read position of each large `SELECT` from one table, builtin set-returning functions or a join of them that resumes row by row, including a paged portal between its `Execute` messages; a larger estimate, or a stream that outgrows it while opening, spools the result instead; a stream that outgrows it after its first row fails with `54000` naming the setting |
 | `result_stream_slots` (required; starter 2, at least 1) | Result streams per connection: one running statement plus suspended paged portals. A paged portal opened while every slot is held buffers in `portal_result_bytes` |
 | `txn_rows`, `copy_transition_bytes` (256 KiB default) | Streamed COPY statement-trigger inputs per connection |
-| `commit_queue_slots` | Commits waiting for durability |
+| `commit_queue_slots` | Commits waiting for durability; a commit that finds every slot taken waits for one (`Extension`/`CommitQueueSlot`) |
 | `memtable_bytes` (≤ `u32::MAX`) | Two heap buffers are reserved; reclamation returns `54000` while both are retained |
 | `object_store_get_slots`, `object_store_put_slots`, `object_store_block_put_slots`, `wal_upload_buffer_bytes` | Concurrent object-store requests; see [object storage](object-storage.md) |
 | `statement_restart_waits` (optional, default 64) | Blocks one statement's restarts may download, per read owner, before a restart without progress reads the rest synchronously; see [execution model](architecture.md#execution-model) |

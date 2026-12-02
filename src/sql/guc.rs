@@ -653,11 +653,11 @@ pub(crate) fn load_active_plpgsql(
     may_set: &dyn Fn(&str) -> bool,
 ) -> Result<(), SqlError> {
     with_active_state(|guc| {
-        guc.load_plpgsql(responder, may_set).map_err(|_| {
-            sql_err!(
+        guc.load_plpgsql(responder, may_set).unwrap_or_else(|_| {
+            Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "response buffer is full while loading PL/pgSQL"
-            )
+            ))
         })
     })
 }
@@ -2482,13 +2482,22 @@ impl GucState {
     /// invalid one, or one `may_set` refuses, is dropped with PostgreSQL's
     /// warning); then its prefix is reserved and each other placeholder under
     /// it is removed with a warning.
+    ///
+    /// Loading is a session effect a statement rerun does not repeat, so its
+    /// warnings must reach the client: a shared read reruns exclusively
+    /// before it (a writing statement owns its effects and resumes rather
+    /// than reruns), and a load that warns keeps the statement from
+    /// yielding afterwards.
     pub(crate) fn load_plpgsql(
         &self,
         responder: &mut crate::pg::respond::Responder,
         may_set: &dyn Fn(&str) -> bool,
-    ) -> Result<(), crate::pg::wire::WireFull> {
+    ) -> Result<Result<(), SqlError>, crate::pg::wire::WireFull> {
         if self.custom.plpgsql_loaded.get() {
-            return Ok(());
+            return Ok(Ok(()));
+        }
+        if let Err(error) = crate::sql::step_gate::require_writer() {
+            return Ok(Err(error));
         }
         for (name, bit) in PLPGSQL_PARAMETERS {
             let Some(slot) = self.custom.find(name) else {
@@ -2499,6 +2508,7 @@ impl GucState {
                 .set(self.custom.removed.get() | (1 << slot));
             let mut state = self.store.borrow_mut();
             adopt_placeholder(&mut state, slot, name, bit, may_set, &mut |error| {
+                crate::sql::query::protect_unreplayable_effect();
                 responder.warning(error.sqlstate, error.message.as_str())
             })?;
         }
@@ -2511,6 +2521,7 @@ impl GucState {
             self.custom
                 .removed
                 .set(self.custom.removed.get() | (1 << slot));
+            crate::sql::query::protect_unreplayable_effect();
             crate::sql::eval::stash_diagnostic(
                 Some(crate::sql::eval::DiagnosticText::copy(
                     "\"plpgsql\" is now a reserved prefix.",
@@ -2533,7 +2544,7 @@ impl GucState {
                 publish_active_setting(self, name);
             }
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     pub(crate) fn source(&self, name: &str) -> &'static str {

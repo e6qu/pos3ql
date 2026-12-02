@@ -89,7 +89,20 @@ statement instead parks where it stopped, as after a row-lock wait, and
 resumes exclusively: its rows, row locks and sequence values belong to its
 own uncommitted transaction. A step takes the gate before it starts and
 keeps it to its end, and a parked step gives it up, so the gate cannot
-deadlock.
+deadlock. The stop sits where each such action starts, not in the protocol
+handler: every journaled statement effect (preparing routine inputs, a
+function call, a cursor, a dynamic plan) and PL/pgSQL's first load in a
+session stop a shared read there, whether a simple query, a Bind or an
+Execute reached them; a writing statement owns them.
+
+Each worker runs a step on its own engine handle. What a step's statements
+leave on the handle for their connection (a parked statement's protocol
+reset, a pending `COPY` or result stream) moves out with the connection when
+the step ends and back into whichever handle runs its next step. The
+reactor's own engine work (subscription apply, logical replication output,
+detached commits, session teardown) runs between batches on a query
+workspace it borrows from the pool and returns, cleared, before the next
+batch. A panic on any server thread aborts the process.
 
 Writers beside each other stay correct at their own choke points:
 

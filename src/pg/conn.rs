@@ -532,6 +532,10 @@ pub struct Conn {
     /// Each resource has its own wake condition; cache progress cannot retry
     /// an unrelated object download.
     parked_wait: crate::sql::StatementWait,
+    /// What this connection's statements left on the engine handle when its
+    /// last step ended (a protocol reset of a parked statement, say). The
+    /// next step's handle takes it back, whichever worker runs it.
+    pub(crate) engine_carry: crate::sql::HandleCarry,
     /// Absolute deadline for the current lock acquisition. `None` means
     /// `lock_timeout = 0`; the reactor uses this to wake an otherwise idle
     /// server and retry the retained frontend message as a timeout error.
@@ -728,6 +732,7 @@ impl Conn {
             parked: false,
             parked_generation: 0,
             parked_wait: crate::sql::StatementWait::Lock,
+            engine_carry: crate::sql::HandleCarry::default(),
             parked_deadline: None,
             resume_statement: 0,
             respool_statement: None,
@@ -823,6 +828,7 @@ impl Conn {
         self.parked_wait = crate::sql::StatementWait::Lock;
         self.parked_deadline = None;
         self.command_deadline = None;
+        self.engine_carry = crate::sql::HandleCarry::default();
         self.resume_statement = 0;
         self.respool_statement = None;
         self.tls = None;
@@ -1046,6 +1052,7 @@ impl Conn {
         // The next Query starts at its first statement.
         self.resume_statement = 0;
         self.respool_statement = None;
+        self.sqlprep.end_request_notices();
         let extended = match (&self.copy, &self.copy_refused) {
             (Some(copy), _) => copy.extended,
             (None, Some(refused)) => refused.extended,
@@ -1457,6 +1464,9 @@ impl Conn {
                     .is_none_or(|remaining| remaining.is_zero()),
                 crate::sql::StatementWait::ReplicationSlot => {
                     self.parked_generation != engine.replication_slot_releases()
+                }
+                crate::sql::StatementWait::CommitSlot => {
+                    self.parked_generation != engine.commit_slot_releases()
                 }
                 // The retry is the exclusive step it waited for.
                 crate::sql::StatementWait::ExclusiveStep => true,

@@ -679,6 +679,17 @@ impl core::ops::DerefMut for DmlWorkspaces {
     }
 }
 
+/// What a connection's statements leave on an engine handle for the
+/// connection to take, carried by the connection between its steps
+/// ([`Engine::finish_step`], [`Engine::resume_carry`]).
+#[derive(Default)]
+pub(crate) struct HandleCarry {
+    pending_copy: Option<(exec::CopySetup, i64)>,
+    pending_copy_refusal: Option<(exec::CopyRefusal, i64)>,
+    pending_result_stream: Option<PendingResultStream>,
+    protocol_reset: ProtocolReset,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ProtocolReset {
     #[default]
@@ -912,6 +923,8 @@ pub struct EngineShared {
     /// Shared overflow file for connections' queued AFTER trigger events.
     trigger_event_spill: Option<trigger_events::SharedTriggerEventSpill>,
     cache_capacity_generation: AtomicU64,
+    /// See [`EngineShared::commit_slot_releases`].
+    commit_slot_releases: AtomicU64,
     /// A statement parked on cache space since the generation last moved.
     /// When maintenance stops before freeing space, the generation moves so
     /// the waiter runs again rather than sleeping until an unrelated change.
@@ -1234,6 +1247,9 @@ pub enum StatementWait {
     /// A shared step stopped before what only an exclusive step may do; the
     /// statement reruns as an exclusive step.
     ExclusiveStep,
+    /// A commit waits for a free `commit_queue_slots` slot, which the
+    /// receipt of an earlier published commit returns.
+    CommitSlot,
 }
 
 impl StatementWait {
@@ -1245,6 +1261,8 @@ impl StatementWait {
             Self::Lock
         } else if state.awaits_cache_space() {
             Self::CacheCapacity
+        } else if state.awaits_commit_slot() {
+            Self::CommitSlot
         } else {
             debug_assert!(state == sqlstate::INTERNAL_IO_WAIT);
             Self::ObjectIo
@@ -4203,19 +4221,48 @@ impl Engine {
         let _ = self.replace_read_owner(Some(self.execution_identity().read_owner()));
     }
 
+    /// Selects `workspace` for work the reactor does as the session the
+    /// thread already runs as: the workspace takes that identity instead of
+    /// publishing the one its last step left in it.
+    pub(crate) fn select_query_workspace_as_current(&mut self, workspace: QueryWorkspaceId) {
+        let identity = execution_identity();
+        self.select_query_workspace(workspace);
+        self.work.bind_connection(identity.connection_id);
+        self.work.bind_database_oid(identity.database_oid);
+        self.restore_execution_identity(identity);
+    }
+
     /// Ends a step run on this handle and returns its query workspace to
-    /// the pool. The step's connection took whatever its statements left
-    /// for it, so the next step on this handle, for any connection, starts
-    /// with nothing pending.
-    pub(crate) fn finish_step(&mut self) {
+    /// the pool. What the step's statements left on the handle for their
+    /// connection (a parked statement's protocol reset, say) moves out with
+    /// it, so the next step on this handle, for any connection, starts with
+    /// nothing pending, and the connection's next step, on any handle,
+    /// takes it back through [`Engine::resume_carry`].
+    pub(crate) fn finish_step(&mut self) -> HandleCarry {
+        let carry = HandleCarry {
+            pending_copy: self.pending_copy.take(),
+            pending_copy_refusal: self.pending_copy_refusal.take(),
+            pending_result_stream: self.pending_result_stream.take(),
+            protocol_reset: core::mem::take(&mut self.protocol_reset),
+        };
+        self.release_query_workspace();
+        carry
+    }
+
+    /// Starts a step with what the connection's previous step left on its
+    /// handle.
+    pub(crate) fn resume_carry(&mut self, carry: HandleCarry) {
         assert!(
             self.pending_copy.is_none()
                 && self.pending_copy_refusal.is_none()
                 && self.pending_result_stream.is_none()
                 && self.protocol_reset == ProtocolReset::None,
-            "a step's connection takes what its statements left for it"
+            "a step starts on a handle another connection's step left empty"
         );
-        self.release_query_workspace();
+        self.pending_copy = carry.pending_copy;
+        self.pending_copy_refusal = carry.pending_copy_refusal;
+        self.pending_result_stream = carry.pending_result_stream;
+        self.protocol_reset = carry.protocol_reset;
     }
 
     /// Returns the held query workspace to the shared pool.
@@ -5861,6 +5908,7 @@ impl Engine {
             wal,
             trigger_event_spill,
             cache_capacity_generation: AtomicU64::new(0),
+            commit_slot_releases: AtomicU64::new(0),
             cache_waiters: AtomicBool::new(false),
             wal_upload: AtomicBool::new(config.wal_upload && config.object_store_on),
             result_stream_bytes: config.result_stream_bytes,
@@ -8965,10 +9013,20 @@ impl Engine {
             .saturating_add(boundary_bytes as u64);
         if self.wal_upload() && next_batch_bytes > self.wal_upload_buffer_bytes as u64 {
             if self.commit_progress() == CommitProgressMode::Reactor {
+                if self.shared.wal.pending_batch_bytes() != 0 {
+                    // The pending batch's publication frees the buffer: the
+                    // commit waits for it, as PostgreSQL's commits wait for
+                    // WAL space, and resumes from its staged journal.
+                    query::disarm_timeout();
+                    return Err(sql_err!(
+                        sqlstate::INTERNAL_IO_WAIT,
+                        "commit is waiting for WAL upload buffer space"
+                    ));
+                }
                 self.rollback_txn(txn, guc);
                 return Err(sql_err!(
                     sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "wal_upload_buffer_bytes exhausted while commit publication is pending"
+                    "transaction WAL exceeds wal_upload_buffer_bytes"
                 ));
             }
             if let Err(error) = self.commit_wal() {
@@ -8988,7 +9046,13 @@ impl Engine {
                 .expect("object commit queue")
                 .reserve(guc, identity);
             match reserved {
-                Ok(ticket) => Some(ticket),
+                Ok(Some(ticket)) => Some(ticket),
+                // Every slot holds a commit awaiting publication or its
+                // owner's receipt: wait for one to return, then resume.
+                Ok(None) => {
+                    query::disarm_timeout();
+                    return Err(SqlError::commit_slot_wait());
+                }
                 Err(error) => {
                     self.rollback_txn(txn, guc);
                     return Err(error);
@@ -9006,6 +9070,7 @@ impl Engine {
                     .as_mut()
                     .expect("reserved commit queue")
                     .cancel_reservation(ticket);
+                self.release_commit_slot();
             }
             self.rollback_txn(txn, guc);
             return Err(error);
@@ -9037,6 +9102,7 @@ impl Engine {
                         .as_mut()
                         .expect("reserved commit queue")
                         .cancel_reservation(ticket);
+                    self.release_commit_slot();
                 }
                 self.rollback_txn(txn, guc);
                 return Err(error);
@@ -9222,6 +9288,7 @@ impl Engine {
                 .expect("queued commit receipt")
                 .receipt(ticket, txn, guc)?;
             if received {
+                self.release_commit_slot();
                 return Ok(());
             }
             query::disarm_timeout();
@@ -13392,6 +13459,7 @@ impl Engine {
             StatementWait::CacheCapacity => self.cache_capacity_generation(),
             StatementWait::ClientOutput | StatementWait::Timer | StatementWait::ExclusiveStep => 0,
             StatementWait::ReplicationSlot => self.shared.storage.replication_slot_releases(),
+            StatementWait::CommitSlot => self.commit_slot_releases(),
         }
     }
 
@@ -14154,7 +14222,7 @@ impl Engine {
                             cursors.on_rollback();
                             self.rollback_txn(txn, guc);
                         }
-                        if resume_statement == 0 {
+                        if resume_statement == 0 && !sqlprep.note_request_notices() {
                             emit_parse_notices(parser.take_warnings(), text, responder, true)?;
                         }
                         report_parse_error(responder, &error, text)?;
@@ -14162,8 +14230,11 @@ impl Engine {
                     }
                 }
             }
-            // A resumed request already reported its notices.
-            if resume_statement == 0 {
+            // A resumed request already reported its notices, and so did an
+            // earlier attempt of its first statement (one a shared step
+            // stopped, or a storage wait restarted): that attempt's output
+            // before the statement stays.
+            if resume_statement == 0 && !sqlprep.note_request_notices() {
                 emit_parse_warnings(&mut parser, responder)?;
             }
             let source_copies = parser.source_copies();
@@ -21952,6 +22023,15 @@ impl Engine {
                 bindings,
             }));
         };
+        // Preparing an image is a statement effect, so a shared read reruns
+        // exclusively before it reserves a plan, on the simple and extended
+        // protocol paths alike. A plan it already holds reaches the same
+        // stop in its statement effect, which marks the plan waiting.
+        if plan.is_none()
+            && let Err(error) = step_gate::require_writer()
+        {
+            return Ok(Err(error));
+        }
         let plan = match plan {
             Some(plan) => plan,
             None => match sqlprep.routine_inputs.reserve(key) {
@@ -22179,7 +22259,11 @@ impl Engine {
         }
         if routine.language == crate::storage::RoutineLanguage::PlPgSql {
             let txid = txn.txid;
-            guc.load_plpgsql(responder, &|name| self.may_set_parameter(name, txid))?;
+            if let Err(error) =
+                guc.load_plpgsql(responder, &|name| self.may_set_parameter(name, txid))?
+            {
+                return Ok(Err(error));
+            }
             let (instance, conflict) = match self.plpgsql_instance_owner(
                 routine,
                 pending.input_collation,
@@ -23062,7 +23146,11 @@ impl Engine {
             let mut run = || {
                 if routine.language == crate::storage::RoutineLanguage::PlPgSql {
                     let txid = txn.txid;
-                    guc.load_plpgsql(responder, &|name| self.may_set_parameter(name, txid))?;
+                    if let Err(error) =
+                        guc.load_plpgsql(responder, &|name| self.may_set_parameter(name, txid))?
+                    {
+                        return Ok(Err(error));
+                    }
                     let mut output_values = exec::ProcedureOutputValues::new();
                     let (instance, conflict) = match self.plpgsql_instance_owner(
                         routine,
@@ -23829,7 +23917,11 @@ impl Engine {
             _ => false,
         } {
             let txid = txn.txid;
-            guc.load_plpgsql(responder, &|name| self.may_set_parameter(name, txid))?;
+            if let Err(error) =
+                guc.load_plpgsql(responder, &|name| self.may_set_parameter(name, txid))?
+            {
+                return Ok(Err(error));
+            }
         }
         let result = self.execute_stmt_loaded(
             statement,
@@ -23845,7 +23937,11 @@ impl Engine {
         );
         if guc::take_plpgsql_use() {
             let txid = txn.txid;
-            guc.load_plpgsql(responder, &|name| self.may_set_parameter(name, txid))?;
+            if let Err(error) =
+                guc.load_plpgsql(responder, &|name| self.may_set_parameter(name, txid))?
+            {
+                return Ok(Err(error));
+            }
         }
         match result {
             Ok(Err(error)) if crate::storage::is_memtable_full(&error) => {
@@ -32248,6 +32344,16 @@ impl EngineShared {
 
     pub(crate) fn cache_capacity_generation(&self) -> u64 {
         self.cache_capacity_generation.load(Ordering::Acquire)
+    }
+
+    /// Counts commit queue slots returned, which wakes commits parked on a
+    /// full queue.
+    pub(crate) fn commit_slot_releases(&self) -> u64 {
+        self.commit_slot_releases.load(Ordering::Acquire)
+    }
+
+    fn release_commit_slot(&self) {
+        self.commit_slot_releases.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Moves the cache-capacity generation so statements parked on cache

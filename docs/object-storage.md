@@ -133,7 +133,7 @@ error, never a growing pool.
 | `object_store_put_slots` | Journal upload clients; at least 2 in durable mode. A commit's transaction bytes and descriptor upload in parallel; the commit head updates after both succeed. |
 | `object_store_block_put_slots` | Row and index file upload clients; at least 1 in durable mode. Each reserves one 256 KiB body. |
 | `wal_upload_buffer_bytes` | Immutable body bytes per journal upload slot; must be at least `wal_buffer_bytes`. |
-| `commit_queue_slots` | Commits retained through asynchronous publication; at least 1 in durable mode. |
+| `commit_queue_slots` | Commits retained through asynchronous publication; at least 1 in durable mode. When every slot is taken, the next commit waits (`Extension`/`CommitQueueSlot`) until an earlier commit's receipt returns one. |
 | `checkpoint_manifest_bytes` | Size of each of three manifest buffers (scratch, retained, upload body). |
 | `checkpoint_write_entries` | Committed versions in one table output schedule. |
 | `checkpoint_garbage_batch_objects` | Objects deleted per cleanup batch. A pacing unit, not a namespace limit; file-cleanup listings read up to `min(value, 1000)` keys per page. |

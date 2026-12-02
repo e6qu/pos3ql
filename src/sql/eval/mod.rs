@@ -248,6 +248,9 @@ enum ErrorOrigin {
     /// An [`InternalControl::IoWait`] that stops a shared step before what
     /// only an exclusive step may do; the statement reruns exclusively.
     ExclusiveStepWait,
+    /// An [`InternalControl::IoWait`] for a free commit queue slot, which a
+    /// published commit's receipt returns.
+    CommitSlotWait,
     /// An [`InternalControl::LockWait`] that parks a writing statement in a
     /// shared step before what only an exclusive step may do; it resumes
     /// where it stopped, exclusively, as after a row-lock wait.
@@ -327,6 +330,11 @@ impl SqlState {
         self.1 == ErrorOrigin::CacheSpaceWait
     }
 
+    /// Whether this internal I/O wait resumes on a freed commit queue slot.
+    pub(crate) fn awaits_commit_slot(self) -> bool {
+        self.1 == ErrorOrigin::CommitSlotWait
+    }
+
     /// Whether this internal I/O wait reruns its statement as an exclusive
     /// step.
     pub(crate) fn awaits_exclusive_step(self) -> bool {
@@ -339,9 +347,9 @@ impl SqlState {
     pub(crate) fn internal_control(self) -> Option<InternalControl> {
         match self.1 {
             ErrorOrigin::Control(control) => Some(control),
-            ErrorOrigin::CacheSpaceWait | ErrorOrigin::ExclusiveStepWait => {
-                Some(InternalControl::IoWait)
-            }
+            ErrorOrigin::CacheSpaceWait
+            | ErrorOrigin::ExclusiveStepWait
+            | ErrorOrigin::CommitSlotWait => Some(InternalControl::IoWait),
             ErrorOrigin::ExclusiveStepLockWait => Some(InternalControl::LockWait),
             ErrorOrigin::Sql
             | ErrorOrigin::InputExpression
@@ -525,6 +533,19 @@ impl SqlError {
         );
         if error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT {
             error.sqlstate.1 = ErrorOrigin::ExclusiveStepLockWait;
+        }
+        error
+    }
+
+    /// An internal I/O wait for a free commit queue slot. Every path treats
+    /// it as [`InternalControl::IoWait`]; only the wake condition differs.
+    pub(crate) fn commit_slot_wait() -> Self {
+        let mut error = Self::formatted(
+            sqlstate::INTERNAL_IO_WAIT.into(),
+            format_args!("commit waits for a commit queue slot"),
+        );
+        if error.sqlstate == sqlstate::INTERNAL_IO_WAIT {
+            error.sqlstate.1 = ErrorOrigin::CommitSlotWait;
         }
         error
     }

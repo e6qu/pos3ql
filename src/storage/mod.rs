@@ -21853,6 +21853,7 @@ impl Storage {
             crate::sql::StatementWait::ObjectIo => (Some("Extension"), Some("ObjectStorageRead")),
             crate::sql::StatementWait::CacheCapacity => (Some("Extension"), Some("CacheCapacity")),
             crate::sql::StatementWait::ExclusiveStep => (Some("Extension"), Some("ExclusiveStep")),
+            crate::sql::StatementWait::CommitSlot => (Some("Extension"), Some("CommitQueueSlot")),
             crate::sql::StatementWait::ClientOutput => (Some("Client"), Some("ClientWrite")),
             crate::sql::StatementWait::Timer => (Some("Timeout"), Some("PgSleep")),
             crate::sql::StatementWait::ReplicationSlot => {

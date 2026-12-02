@@ -201,18 +201,15 @@ impl Queue {
         &mut self,
         guc: &GucState,
         identity: ExecutionIdentity,
-    ) -> Result<Ticket, SqlError> {
-        let (index, slot) = self
+    ) -> Result<Option<Ticket>, SqlError> {
+        let Some((index, slot)) = self
             .slots
             .iter_mut()
             .enumerate()
             .find(|(_, slot)| matches!(slot.phase, Phase::Free(_)))
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "commit_queue_slots exhausted"
-                )
-            })?;
+        else {
+            return Ok(None);
+        };
         let generation = slot.generation.checked_add(1).ok_or_else(|| {
             sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -229,10 +226,10 @@ impl Queue {
         work.identity = identity;
         slot.generation = generation;
         slot.phase = Phase::Reserved(work);
-        Ok(Ticket {
+        Ok(Some(Ticket {
             slot: index,
             generation,
-        })
+        }))
     }
 
     fn slot(&mut self, ticket: Ticket) -> Result<&mut Slot, SqlError> {
@@ -394,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_commit_queue_reserves_exact_budget_and_rejects_exhaustion() {
+    fn parallel_commit_queue_reserves_exact_budget_and_reports_a_full_queue() {
         let config = config();
         let bytes = Queue::budget_bytes(&config);
         let mut budget = Budget::new(bytes);
@@ -413,14 +410,12 @@ mod tests {
         .unwrap();
         let identity = ExecutionIdentity::new(7, crate::storage::DatabaseOid::POSTGRES);
         crate::mem::guard::forbid_alloc(|| {
-            let first = queue.reserve(&guc, identity).unwrap();
-            let second = queue.reserve(&guc, identity).unwrap();
-            assert_eq!(
-                queue.reserve(&guc, identity).unwrap_err().sqlstate,
-                sqlstate::PROGRAM_LIMIT_EXCEEDED
-            );
+            let first = queue.reserve(&guc, identity).unwrap().unwrap();
+            let second = queue.reserve(&guc, identity).unwrap().unwrap();
+            // A full queue is no error: the commit waits for a slot.
+            assert!(queue.reserve(&guc, identity).unwrap().is_none());
             queue.cancel_reservation(first);
-            let replacement = queue.reserve(&guc, identity).unwrap();
+            let replacement = queue.reserve(&guc, identity).unwrap().unwrap();
             assert_eq!(first.slot, replacement.slot);
             assert_ne!(first.generation, replacement.generation);
             assert!(queue.slot(first).is_err());
@@ -463,8 +458,8 @@ mod tests {
         second.mode = TxnMode::Implicit;
         let identity = ExecutionIdentity::new(7, crate::storage::DatabaseOid::POSTGRES);
         crate::mem::guard::forbid_alloc(|| {
-            let late = queue.reserve(&guc, identity).unwrap();
-            let early = queue.reserve(&guc, identity).unwrap();
+            let late = queue.reserve(&guc, identity).unwrap().unwrap();
+            let early = queue.reserve(&guc, identity).unwrap().unwrap();
             first.stage_commit(20, CommitTarget::Ordinary, CommitBarrier::Journal);
             second.stage_commit(10, CommitTarget::Ordinary, CommitBarrier::Journal);
             queue.stage(late, &mut first);
@@ -495,7 +490,7 @@ mod tests {
             let mut work = queue.take_work(late);
             work.transaction.clear();
             queue.finish_work(late, work, Ok(()));
-            assert!(queue.reserve(&guc, identity).is_err());
+            assert!(queue.reserve(&guc, identity).unwrap().is_none());
             // Receipt order need not equal publication order; the client may
             // disconnect after its data has already become durable and visible.
             assert!(queue.receipt(late, &mut first, &guc).unwrap());
@@ -504,11 +499,11 @@ mod tests {
                 panic!("collected commit worker is free");
             };
             assert!(work.transaction.plan_invalidation_owner().is_none());
-            let reused = queue.reserve(&guc, identity).unwrap();
+            let reused = queue.reserve(&guc, identity).unwrap().unwrap();
             queue.cancel_reservation(reused);
             assert!(queue.receipt(early, &mut second, &guc).unwrap());
             assert!(!second.is_active());
-            let reused = queue.reserve(&guc, identity).unwrap();
+            let reused = queue.reserve(&guc, identity).unwrap().unwrap();
             second.txid = 9;
             second.mode = TxnMode::Implicit;
             second.stage_commit(30, CommitTarget::Ordinary, CommitBarrier::Journal);
@@ -547,7 +542,7 @@ mod tests {
         transaction.mode = TxnMode::Implicit;
         let identity = ExecutionIdentity::new(3, crate::storage::DatabaseOid::POSTGRES);
         crate::mem::guard::forbid_alloc(|| {
-            let ticket = queue.reserve(&guc, identity).unwrap();
+            let ticket = queue.reserve(&guc, identity).unwrap().unwrap();
             transaction.stage_commit(10, CommitTarget::Ordinary, CommitBarrier::Journal);
             queue.stage(ticket, &mut transaction);
             let work = queue.take_work(ticket);

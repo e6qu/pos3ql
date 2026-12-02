@@ -338,7 +338,11 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 15
     env:
-      RUSTFLAGS: -Zsanitizer=thread
+      # -Zbuild-std instruments compiler-builtins too. Its outline-atomics
+      # helpers (__aarch64_swp1_acq, ...) are also called by the sanitizer
+      # runtime while it initializes, and their instrumented entry hooks
+      # then crash the process before main. Inline atomics avoid the helpers.
+      RUSTFLAGS: -Zsanitizer=thread -Ctarget-feature=-outline-atomics
       NATIVE_TARGET: aarch64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v5
@@ -409,33 +413,14 @@ jobs:
               environment.write(f"RUST_MIN_STACK={stack}\n")
           PY
       # ThreadSanitizer maps its shadow memory at fixed addresses, which
-      # mmap randomization above 28 bits can overlap. Limiting it alone did
-      # not stop the start-up SIGSEGV, so the run step below records where
-      # the process dies.
+      # mmap randomization above 28 bits can overlap.
       - name: Limit address randomization for the sanitizer's shadow memory
-        run: |
-          sudo sysctl -w vm.mmap_rnd_bits=28
-          ulimit -a
-      - name: Install the debugger for start-up crash backtraces
-        run: |
-          sudo apt-get update --quiet
-          sudo apt-get install --yes --no-install-recommends gdb
+        run: sudo sysctl -w vm.mmap_rnd_bits=28
       - name: Run the shard under ThreadSanitizer
         shell: bash
         run: |
           binary=$(python3 tools/native-test-artifact.py verify \
             "$RUNNER_TEMP/tsan-test-artifact" "$GITHUB_SHA" "$NATIVE_TARGET")
-          file "$binary"
-          ldd "$binary"
-          readelf --program-headers --wide "$binary" | grep -E 'LOAD|TLS|GNU_STACK'
-          # A crash before the harness starts shows where it happened.
-          if ! "$binary" --list > "$RUNNER_TEMP/tsan-tests.list"; then
-            TSAN_OPTIONS="$TSAN_OPTIONS verbosity=2" "$binary" --list > /dev/null || true
-            gdb -batch -ex run -ex bt -ex 'info registers' -ex 'x/6i $pc' \
-              -ex 'info sharedlibrary' --args "$binary" --list
-            exit 1
-          fi
-          echo "$(grep -c ': test$' "$RUNNER_TEMP/tsan-tests.list") tests listed"
           # Server tests share process signals, so they run one at a time.
           case "${{ matrix.shard }}" in
             workers) filters=(server:: sql::thread_carry --test-threads=1) ;;

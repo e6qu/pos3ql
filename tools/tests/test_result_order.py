@@ -117,6 +117,39 @@ class ResultOrderTests(unittest.TestCase):
         stdout = transcript(*source.rstrip("\n").split("\n"), " a ", "---", " 2", " 1", "(2 rows)", "")
         self.assertIn(" 1\n 2\n", ORDER.sort_unordered_tables(stdout, source))
 
+    def test_tied_rows_under_order_by_compare_as_sets(self):
+        source = "SELECT k, v FROM t ORDER BY k DESC NULLS LAST LIMIT 5;\n"
+        echo = source.strip()
+        stdout = transcript(echo, " k | v  ", "---+----", " 2 | b", " 2 | a", " 1 | d+",
+                            " 1 | c", " 0 | e", "(5 rows)", "")
+        self.assertEqual(ORDER.sort_unordered_tables(stdout, source), transcript(
+            echo, " k | v  ", "---+----", " 2 | a", " 2 | b", " 1 | c", " 1 | d+", " 0 | e",
+            "(5 rows)", ""))
+
+    def test_positional_and_quoted_keys_find_their_column(self):
+        for order in ('2', '"V"'):
+            with self.subTest(order=order):
+                source = f'SELECT a, v AS "V" FROM t ORDER BY {order};\n'
+                echo = source.strip()
+                stdout = transcript(echo, " a | V ", "---+---", " y | 1", " x | 1", " z | 2",
+                                    "(3 rows)", "")
+                self.assertIn(" x | 1\n y | 1\n z | 2\n",
+                              ORDER.sort_unordered_tables(stdout, source))
+
+    def test_order_by_expressions_and_input_columns_stay_exact(self):
+        for order in ("k + 1", "t.k", "missing", "k, lower(v)"):
+            with self.subTest(order=order):
+                source = f"SELECT k, v FROM t ORDER BY {order};\n"
+                echo = source.strip()
+                stdout = transcript(echo, " k | v ", "---+---", " 1 | b", " 1 | a", "(2 rows)", "")
+                self.assertEqual(ORDER.sort_unordered_tables(stdout, source), stdout)
+
+    def test_order_keys_read_the_outer_clause(self):
+        self.assertEqual(ORDER.order_keys(
+            "SELECT a FROM (SELECT a FROM t ORDER BY b) s ORDER BY 1, \"x y\" COLLATE \"C\", "
+            "a USING < OFFSET 2"), [1, "x y", "a"])
+        self.assertEqual(ORDER.order_keys("SELECT 'order by' FROM t ORDER BY f(a)"), [None])
+
     def test_the_longest_echoed_statement_decides(self):
         source = "SELECT a FROM t;\nEXPLAIN SELECT a FROM t;\n"
         stdout = transcript("EXPLAIN SELECT a FROM t;", " QUERY PLAN ", "------------",

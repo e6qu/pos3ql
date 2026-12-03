@@ -17278,7 +17278,7 @@ impl Engine {
         arena: &'a Arena,
         params: &[Datum<'a>],
         guc: &GucState,
-        cursors: &mut cursor::CursorPool,
+        (sqlprep, cursors): StatementServices<'_>,
         responder: &mut Responder,
     ) -> Result<Option<&'a [(&'a str, &'a ast::MaterializedCte<'a>)]>, SqlError> {
         if !with.iter().any(|c| c.dml.is_some()) {
@@ -17328,25 +17328,10 @@ impl Engine {
                 ast::MaterializedCteSource::Inline({
                     // The query is its statement's `CTE name` InitPlan.
                     let _cte = query::instrument::enter(query::instrument::Segment::Cte(cte_index));
-                    let connection_id = self.work.connection_id();
-                    let (work, row_buffers) = self.work.cursor_parts();
-                    Self::execute_dml_cte(
-                        &self.shared.storage,
-                        &mut self.dml_scratch,
-                        work,
-                        connection_id,
-                        dml,
-                        txn,
-                        arena,
-                        params,
-                        guc,
-                        cursors,
-                        row_buffers,
-                        responder,
-                    )
-                    .inspect(|rows| {
-                        query::record_cte_storage(query::instrument::current_block(), rows)
-                    })
+                    self.execute_dml_cte(dml, txn, arena, params, guc, sqlprep, cursors, responder)
+                        .inspect(|rows| {
+                            query::record_cte_storage(query::instrument::current_block(), rows)
+                        })
                 }?)
             };
             let materialized = arena
@@ -17398,45 +17383,121 @@ impl Engine {
         )
     }
 
-    /// Runs one analysed data-modifying `WITH` query once and returns its
-    /// `RETURNING` rows, projected-encoded in `arena`.
+    /// Runs one analysed data-modifying `WITH` query whole and returns its
+    /// `RETURNING` rows, projected-encoded in `arena`. The write keeps its
+    /// own invocation log: a routine call that needs the engine ends the
+    /// attempt and runs, and the write continues at its unfinished row.
     #[allow(clippy::too_many_arguments)]
-    fn execute_dml_cte<'a, 'e>(
-        storage: &Storage,
-        dml_scratch: &mut exec::DmlScratch,
-        executor: &'e Arena,
-        connection_id: i32,
-        dml: &'e Stmt<'e>,
+    fn execute_dml_cte<'a>(
+        &mut self,
+        dml: &'a Stmt<'a>,
         txn: &mut TxnState,
         arena: &'a Arena,
-        params: &[Datum<'e>],
+        params: &[Datum<'a>],
         guc: &GucState,
+        sqlprep: &mut SqlPreparedPool,
         cursors: &mut cursor::CursorPool,
-        row_buffers: &mut crate::storage::RowCursorBuffers,
         responder: &mut Responder,
     ) -> Result<&'a [&'a [u8]], SqlError> {
         // The query's `ModifyTable` node returns its RETURNING rows.
         let modify = query::instrument::node(query::instrument::Role::Modify);
         let _modify = modify.start();
-        let (rows, outcome) = Self::execute_write_step(
-            storage,
-            dml_scratch,
-            executor,
-            connection_id,
-            dml,
-            txn,
-            arena,
-            params,
-            guc,
-            cursors,
-            row_buffers,
-            responder,
-            None,
-        );
-        if outcome.is_ok() {
-            modify.rows(rows.len() as u64);
+        let owner = arena.retention_owner();
+        let calls =
+            query::RoutineInvocationState::new(owner, query::RoutineExecution::StatementReplay);
+        calls.require_arena(owner)?;
+        let mut progress = exec::RowProgress::new(&self.shared.storage)?;
+        let replay = sequence::begin_replay_cursor()?;
+        let mut kept = ArenaList::new(arena);
+        loop {
+            sequence::rewind_replay_cursor(replay)?;
+            calls.begin_attempt();
+            let (wal, lock) = (
+                self.shared.wal.stage_mark(txn.txid),
+                self.shared.storage.lock_mark(),
+            );
+            let mark = txn.statement_mark(wal, lock);
+            let effects = txn.transaction_effect_mark();
+            progress.begin_attempt(wal, lock);
+            progress.note_start(mark, responder.mark());
+            // Rows an earlier attempt returned stay only while its changed
+            // rows do.
+            if !progress.resuming() {
+                kept.truncate(0);
+            }
+            let connection_id = self.work.connection_id();
+            let (work, row_buffers) = self.work.cursor_parts();
+            let (rows, outcome) = query::with_routine_invocation_scope(
+                Some(query::RoutineInvocationContext::new(&calls, owner)),
+                || {
+                    Self::execute_write_step(
+                        &self.shared.storage,
+                        &mut self.dml_scratch,
+                        work,
+                        connection_id,
+                        dml,
+                        txn,
+                        arena,
+                        params,
+                        guc,
+                        cursors,
+                        row_buffers,
+                        responder,
+                        Some(&mut progress),
+                    )
+                },
+            );
+            query::set_resumable_row(false);
+            for row in rows {
+                kept.push(*row).map_err(|_| query::arena_full_pub())?;
+            }
+            let error = match outcome {
+                Ok(()) => break,
+                Err(error) => error,
+            };
+            if error.sqlstate != sqlstate::INTERNAL_ROUTINE_INVOCATION {
+                return Err(error);
+            }
+            let unfinished = progress.unfinished_row(txn)?;
+            let moved = (unfinished.is_some() || !progress.changed_rows())
+                && calls.move_inline_firing_to_engine();
+            if !moved
+                && unfinished.is_none()
+                && txn.transaction_effect_mark() != effects
+                && !calls.pending_firing_started_at(effects)
+            {
+                // Running the call after a rollback would hide the attempt's
+                // changes from it, unlike PostgreSQL.
+                return Err(progress.progress_required(exec::UnkeptProgress::OutsideRows));
+            }
+            // A write that kept rows undoes only its unfinished row.
+            self.rollback_waiting_statement(txn, unfinished.map_or(mark, |row| row.mark));
+            self.dml_scratch.clear();
+            if moved {
+                continue;
+            }
+            let Some(pending) = calls.take_pending() else {
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "data-modifying WITH query yielded without a pending call"
+                ));
+            };
+            match self.complete_pending_routine(
+                pending, &calls, owner, arena, txn, sqlprep, cursors, guc, responder,
+            ) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(_) => {
+                    return Err(sql_err!(
+                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        "data-modifying WITH query output exceeds the send buffer"
+                    ));
+                }
+            }
         }
-        outcome.map(|()| rows)
+        let rows = kept.as_slice();
+        modify.rows(rows.len() as u64);
+        Ok(rows)
     }
 
     /// Runs the steps of a data-modifying `WITH` query that a read needs:
@@ -18039,7 +18100,7 @@ impl Engine {
         arena: &'a Arena,
         params: &[Datum<'a>],
         guc: &GucState,
-        cursors: &mut cursor::CursorPool,
+        (sqlprep, cursors): StatementServices<'_>,
         responder: &mut Responder,
     ) -> Result<(), SqlError> {
         if bound.iter().any(|(_, materialized)| {
@@ -18065,23 +18126,10 @@ impl Engine {
             materialized.source = ast::MaterializedCteSource::Inline({
                 // The query is its statement's `CTE name` InitPlan.
                 let _cte = query::instrument::enter(query::instrument::Segment::Cte(cte_index));
-                let connection_id = self.work.connection_id();
-                let (work, row_buffers) = self.work.cursor_parts();
-                Self::execute_dml_cte(
-                    &self.shared.storage,
-                    &mut self.dml_scratch,
-                    work,
-                    connection_id,
-                    dml,
-                    txn,
-                    arena,
-                    params,
-                    guc,
-                    cursors,
-                    row_buffers,
-                    responder,
-                )
-                .inspect(|rows| query::record_cte_storage(query::instrument::current_block(), rows))
+                self.execute_dml_cte(dml, txn, arena, params, guc, sqlprep, cursors, responder)
+                    .inspect(|rows| {
+                        query::record_cte_storage(query::instrument::current_block(), rows)
+                    })
             }?);
             let materialized = arena
                 .alloc(materialized)
@@ -21472,7 +21520,7 @@ impl Engine {
                     arena,
                     params,
                     guc,
-                    cursors,
+                    (&mut *sqlprep, &mut *cursors),
                     responder,
                 ) {
                     Ok(materialized) => materialized.unwrap_or(&[]),
@@ -23058,11 +23106,19 @@ impl Engine {
             return Ok(Err(error));
         }
         let main = query::CteReader::Statement(statement);
-        let dml_mats =
-            match self.bind_dml_ctes(ctes, main, txn, arena, params, guc, cursors, responder) {
-                Ok(materialized) => materialized.unwrap_or(&[]),
-                Err(error) => return Ok(Err(error)),
-            };
+        let dml_mats = match self.bind_dml_ctes(
+            ctes,
+            main,
+            txn,
+            arena,
+            params,
+            guc,
+            (&mut *sqlprep, &mut *cursors),
+            responder,
+        ) {
+            Ok(materialized) => materialized.unwrap_or(&[]),
+            Err(error) => return Ok(Err(error)),
+        };
         // The main statement is a step: when a WITH query nothing read
         // stops for a call after it, the next attempt keeps the main
         // statement's rows and output instead of running it again. A
@@ -23187,7 +23243,15 @@ impl Engine {
         let (depth, command) = (txn.trigger_depth(), txn.command_id());
         let finished = self
             .run_unread_dml_ctes(
-                with, main, dml_mats, txn, arena, params, guc, cursors, responder,
+                with,
+                main,
+                dml_mats,
+                txn,
+                arena,
+                params,
+                guc,
+                (&mut *sqlprep, &mut *cursors),
+                responder,
             )
             .and_then(|_| {
                 if dml_mats.is_empty() {
@@ -31467,7 +31531,7 @@ impl Engine {
                             arena,
                             params,
                             guc,
-                            cursors,
+                            (&mut *sqlprep, &mut *cursors),
                             responder,
                         )?
                         .unwrap_or(&[]);
@@ -38516,6 +38580,7 @@ struct EngineTableAsWrites<'e, 'a> {
     arena: &'a Arena,
     params: &'e [Datum<'a>],
     guc: &'e GucState,
+    sqlprep: &'e mut SqlPreparedPool,
     cursors: &'e mut cursor::CursorPool,
     /// The `WITH` list, its reader and the queries `bind` or `write` ran.
     bound: Option<TableAsWith<'a>>,
@@ -38542,7 +38607,7 @@ impl<'a> exec::TableAsWrites<'a> for EngineTableAsWrites<'_, 'a> {
                 self.arena,
                 self.params,
                 self.guc,
-                self.cursors,
+                (&mut *self.sqlprep, &mut *self.cursors),
                 responder,
             )
         })?
@@ -38572,7 +38637,7 @@ impl<'a> exec::TableAsWrites<'a> for EngineTableAsWrites<'_, 'a> {
                 self.arena,
                 self.params,
                 self.guc,
-                self.cursors,
+                (&mut *self.sqlprep, &mut *self.cursors),
                 responder,
             )
         })?
@@ -38593,20 +38658,14 @@ impl<'a> exec::TableAsWrites<'a> for EngineTableAsWrites<'_, 'a> {
             .shared
             .storage
             .set_read_snapshot(txn.command_id());
-        let connection_id = self.engine.work.connection_id();
-        let (work, row_buffers) = self.engine.work.cursor_parts();
-        Engine::execute_dml_cte(
-            &self.engine.shared.storage,
-            &mut self.engine.dml_scratch,
-            work,
-            connection_id,
+        self.engine.execute_dml_cte(
             dml,
             txn,
             self.arena,
             self.params,
             self.guc,
+            self.sqlprep,
             self.cursors,
-            row_buffers,
             responder,
         )
     }
@@ -38663,6 +38722,7 @@ impl Engine {
             arena,
             params,
             guc,
+            sqlprep: &mut *sqlprep,
             cursors: &mut *cursors,
             bound: None,
             wrote: None,

@@ -298,8 +298,20 @@ engine one row at a time as PostgreSQL's ModifyTable pulls it
 (`src/sql/driven_insert.rs`); a call waiting inside its body keeps the shared
 invocation log in the write's progress (leased from `execution_control_bytes`
 while it waits). A source calling a user routine otherwise materializes in the
-work arena (`54000` when larger); an output item calling a volatile user
-routine then runs as each row is inserted.
+work arena (`54000` when larger), with its volatile user routine calls split
+out (`src/sql/exec/deferred_source.rs`): as each row is inserted, the row's
+`WHERE` and inner join condition calls run, then its output calls, then the
+`WHERE` and output list of each query reading it through a derived table, a
+`VALUES` list, a view or a `WITH` query read once, so every call sees the rows
+inserted before it, as when PostgreSQL pulls the source. A row a condition
+rejects is not written. The parts without such calls stay in the materialized
+rows, and only column values are read ahead for a row whose condition runs
+later. A condition stays in the materialized source where a sort, limit,
+window or row lock needs the filtered rows first; aggregates, grouping and
+`DISTINCT` compute their input first, as in PostgreSQL. Not split: calls
+inside a correlated subquery, and a `WITH` query the source reads more than
+once (they run as the source materializes). A data-modifying `WITH` query run
+whole in a routine body keeps its own invocation log the same way.
 
 #### AFTER events
 

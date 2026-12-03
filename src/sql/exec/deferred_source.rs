@@ -1,11 +1,14 @@
-//! Volatile routine calls in an `INSERT ... SELECT` output list.
+//! Volatile routine calls in an `INSERT ... SELECT` source.
 //!
-//! PostgreSQL computes a query's output list as the insert pulls each row,
-//! so a volatile function there sees the rows inserted before it. The source
-//! here is materialized before the first row change; an output item that
-//! calls a volatile user routine is therefore split: the source keeps the
-//! parts without such calls as hidden columns, and the row phase evaluates
-//! the calls over them as each row is inserted, as for `VALUES` rows.
+//! PostgreSQL pulls the source's rows one at a time as the insert writes
+//! them: a scan's filter, a subquery scan of a derived table or `VALUES`
+//! list, and the output list run for a row before the next row is read, so
+//! a volatile function there sees the rows inserted before it. The source
+//! here is materialized before the first row change; its calls of volatile
+//! user routines are therefore split out. The source keeps the parts
+//! without such calls as hidden columns, and the row phase runs each row's
+//! filters, then its output calls, then the `WHERE` and output list of each
+//! query reading it through a derived table, as each row is inserted.
 
 use super::*;
 use crate::sql::ast::SetTree;
@@ -21,23 +24,68 @@ struct HiddenColumn<'a> {
     source: &'a Expr<'a>,
 }
 
+/// A column of a derived table that a [`Reader`] reads row by row.
 #[derive(Clone, Copy)]
-pub(crate) struct DeferredSource<'a> {
-    /// The source with each deferred item replaced and hidden columns appended.
-    pub(super) select: &'a Select<'a>,
-    /// The output width of the written source.
-    pub(super) width: usize,
-    items: &'a [DeferredItem<'a>],
-    /// Where each leaf's hidden columns start among all hidden columns.
-    offsets: &'a [usize],
-    hidden: &'a [HiddenColumn<'a>],
+struct DerivedColumn<'a> {
+    name: &'a str,
+    type_oid: i32,
+    type_mod: i32,
+    collation: Option<crate::sql::ast::Collation>,
+}
+
+/// Where one output column of a materialized `SELECT` comes from.
+#[derive(Clone, Copy)]
+enum Output<'a> {
+    /// Computed with the source, in the written column of the same index.
+    Written,
+    /// Computed with the source, in this hidden column of its `SELECT`.
+    Hidden(usize),
+    /// A call skeleton run as the row is written.
+    Calls(&'a Expr<'a>),
+}
+
+/// A `SELECT` whose rows the source materializes: a `UNION ALL` leaf of the
+/// written source or of a derived table a [`Reader`] reads.
+#[derive(Clone, Copy)]
+struct Leaf<'a> {
+    /// The leaf with its deferred conditions taken out and each output not
+    /// in a written column replaced by NULL.
+    select: &'a Select<'a>,
+    outputs: &'a [Output<'a>],
+    /// Call skeletons of its `WHERE` and inner join conditions, run before
+    /// its outputs: a row one of them does not accept is not written.
+    filters: &'a [&'a Expr<'a>],
+    hidden: &'a [&'a Expr<'a>],
+    /// The reader of the derived table the leaf belongs to.
+    parent: Option<usize>,
+    /// Conversions of its outputs to that derived table's column types.
+    casts: &'a [Option<ColType>],
+}
+
+/// A `SELECT` over one derived table whose rows PostgreSQL's subquery scan
+/// pulls one at a time: its `WHERE` and output list run for each row of the
+/// table as the row is written.
+#[derive(Clone, Copy)]
+struct Reader<'a> {
+    select: &'a Select<'a>,
+    alias: &'a str,
+    columns: &'a [DerivedColumn<'a>],
+    parent: Option<usize>,
+    casts: &'a [Option<ColType>],
 }
 
 #[derive(Clone, Copy)]
-struct DeferredItem<'a> {
-    leaf: usize,
-    item: usize,
-    calls: &'a Expr<'a>,
+pub(crate) struct DeferredSource<'a> {
+    /// The materialized source: each leaf's written columns, its leaf
+    /// number, then every leaf's hidden columns.
+    pub(super) select: &'a Select<'a>,
+    /// The output width of the written source.
+    pub(super) width: usize,
+    leaves: &'a [Leaf<'a>],
+    readers: &'a [Reader<'a>],
+    /// Where each leaf's hidden columns start among all hidden columns.
+    offsets: &'a [usize],
+    hidden: &'a [HiddenColumn<'a>],
 }
 
 fn volatile_user_call(
@@ -327,85 +375,8 @@ fn output_used_by_source(select: &Select<'_>, index: usize, item: &SelectItem<'_
         || select.group_by.iter().any(|key| names_item(key))
 }
 
-/// One `SELECT` of the source: its written items with the deferred ones
-/// replaced, and the hidden expressions its skeletons read.
-#[derive(Clone, Copy)]
-struct Leaf<'a> {
-    select: &'a Select<'a>,
-    items: &'a [SelectItem<'a>],
-    hidden: &'a [&'a Expr<'a>],
-}
-
-fn split_leaf<'a>(
-    leaf: usize,
-    select: &'a Select<'a>,
-    deferred: &mut ArenaList<'a, DeferredItem<'a>>,
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<Option<Leaf<'a>>, SqlError> {
-    if select.set_body.is_some()
-        || select.distinct
-        || !select.distinct_on.is_empty()
-        || !select.grouping_sets.is_empty()
-        || select
-            .items
-            .iter()
-            .any(|item| !matches!(item, SelectItem::Expr { .. }))
-    {
-        return Ok(None);
-    }
-    for item in select.items {
-        if let SelectItem::Expr { expression, .. } = item
-            && set_returning_user_call(expression, storage, txid)?
-        {
-            return Ok(None);
-        }
-    }
-    // A set-returning call expands the output list into several rows, so
-    // the list cannot be computed again one inserted row at a time.
-    if select.items.iter().any(|item| {
-        matches!(item, SelectItem::Expr { expression, .. }
-            if crate::sql::query::expression_has_project_set(expression, storage, txid))
-    }) {
-        return Ok(None);
-    }
-    let mut items = ArenaList::new(arena);
-    let mut hidden = ArenaList::new(arena);
-    for (index, item) in select.items.iter().enumerate() {
-        let SelectItem::Expr { expression, alias } = item else {
-            unreachable!("checked above");
-        };
-        let mut written = *item;
-        if volatile_user_call(expression, storage, txid)? {
-            if expression.contains_subquery() || output_used_by_source(select, index, item) {
-                return Ok(None);
-            }
-            let Some(calls) = skeleton(expression, false, &mut hidden, storage, txid, arena)?
-            else {
-                return Ok(None);
-            };
-            deferred
-                .push(DeferredItem {
-                    leaf,
-                    item: index,
-                    calls,
-                })
-                .map_err(|_| crate::sql::eval::arena_full())?;
-            written = SelectItem::Expr {
-                expression: &Expr::Null,
-                alias: *alias,
-            };
-        }
-        items
-            .push(written)
-            .map_err(|_| crate::sql::eval::arena_full())?;
-    }
-    Ok(Some(Leaf {
-        select,
-        items: items.as_slice(),
-        hidden: hidden.as_slice(),
-    }))
+fn full() -> SqlError {
+    crate::sql::eval::arena_full()
 }
 
 /// The `UNION ALL` leaves of `tree` in output order, or `false` when another
@@ -416,9 +387,7 @@ fn union_all_leaves<'a>(
 ) -> Result<bool, SqlError> {
     match tree {
         SetTree::Select(select) => {
-            leaves
-                .push(select)
-                .map_err(|_| crate::sql::eval::arena_full())?;
+            leaves.push(select).map_err(|_| full())?;
             Ok(true)
         }
         SetTree::Op {
@@ -432,41 +401,593 @@ fn union_all_leaves<'a>(
     }
 }
 
-/// Rebuilds `tree` with each leaf replaced, in the order `union_all_leaves`
-/// listed them.
-fn replace_leaves<'a>(
-    tree: &'a SetTree<'a>,
-    leaves: &[&'a Select<'a>],
-    next: &mut usize,
-    arena: &'a Arena,
-) -> Result<&'a SetTree<'a>, SqlError> {
-    let rebuilt = match *tree {
-        SetTree::Select(_) => {
-            *next += 1;
-            SetTree::Select(leaves[*next - 1])
+/// Whether `select` calls a volatile user routine anywhere in its clauses or
+/// its derived tables.
+fn select_calls(select: &Select<'_>, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
+    fn tree_calls(tree: &SetTree<'_>, storage: &Storage, txid: u32) -> Result<bool, SqlError> {
+        match tree {
+            SetTree::Select(select) => select_calls(select, storage, txid),
+            SetTree::Op { left, right, .. } => {
+                Ok(tree_calls(left, storage, txid)? || tree_calls(right, storage, txid)?)
+            }
         }
-        SetTree::Op {
-            syntax,
-            operator,
-            all,
-            left,
-            right,
-        } => SetTree::Op {
-            syntax,
-            operator,
-            all,
-            left: replace_leaves(left, leaves, next, arena)?,
-            right: replace_leaves(right, leaves, next, arena)?,
-        },
+    }
+    if let Some(tree) = select.set_body {
+        return tree_calls(tree, storage, txid);
+    }
+    for item in select.items {
+        if let SelectItem::Expr { expression, .. } = item
+            && volatile_user_call(expression, storage, txid)?
+        {
+            return Ok(true);
+        }
+    }
+    for expression in select.where_clause.iter().chain(select.having.iter()) {
+        if volatile_user_call(expression, storage, txid)? {
+            return Ok(true);
+        }
+    }
+    let Some(from) = select.from else {
+        return Ok(false);
     };
-    arena
-        .alloc(rebuilt)
-        .map(|tree| &*tree)
-        .map_err(|_| crate::sql::eval::arena_full())
+    let tables = core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table));
+    for table in tables {
+        if let Some(subquery) = table.subquery
+            && select_calls(subquery, storage, txid)?
+        {
+            return Ok(true);
+        }
+        for argument in table.func_args.unwrap_or(&[]) {
+            if volatile_user_call(argument, storage, txid)? {
+                return Ok(true);
+            }
+        }
+    }
+    for join in from.joins {
+        if let Some(on) = join.on
+            && volatile_user_call(on, storage, txid)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
-/// Splits the volatile user routine calls out of `select`'s output list, or
-/// `None` when it has none that PostgreSQL computes row by row.
+/// Whether `expression` calls a window function.
+fn calls_window(expression: &Expr<'_>) -> Result<bool, SqlError> {
+    if matches!(expression, Expr::Call { over: Some(_), .. }) {
+        return Ok(true);
+    }
+    let mut found = false;
+    crate::sql::query::walk_children(expression, &mut |child| {
+        found |= calls_window(child)?;
+        Ok(())
+    })?;
+    Ok(found)
+}
+
+/// Whether a reader of the derived table `alias` can compute `expression`
+/// from one row of the table alone: it names only the table's columns and
+/// runs no subquery, aggregate, window or set-returning function.
+fn reads_derived_row(
+    expression: &Expr<'_>,
+    alias: &str,
+    columns: &[DerivedColumn<'_>],
+    storage: &Storage,
+    txid: u32,
+) -> Result<bool, SqlError> {
+    match expression {
+        Expr::Column { qualifier, name } => {
+            return Ok(qualifier.is_none_or(|qualifier| qualifier == alias)
+                && columns.iter().filter(|column| column.name == *name).count() == 1);
+        }
+        Expr::WholeRow(_) | Expr::SchemaColumn { .. } | Expr::Call { over: Some(_), .. } => {
+            return Ok(false);
+        }
+        _ => {}
+    }
+    if expression.contains_subquery()
+        || crate::sql::query::expression_has_aggregate_use(expression, storage, txid)
+        || set_returning_user_call(expression, storage, txid)?
+        || crate::sql::query::expression_has_project_set(expression, storage, txid)
+    {
+        return Ok(false);
+    }
+    let mut reads = true;
+    crate::sql::query::walk_children(expression, &mut |child| {
+        reads = reads && reads_derived_row(child, alias, columns, storage, txid)?;
+        Ok(())
+    })?;
+    Ok(reads)
+}
+
+/// The conjuncts of a condition, in order.
+fn conjuncts<'a>(
+    condition: &'a Expr<'a>,
+    parts: &mut ArenaList<'a, &'a Expr<'a>>,
+) -> Result<(), SqlError> {
+    if let Expr::Binary {
+        operator: crate::sql::ast::BinaryOp::And,
+        left,
+        right,
+        ..
+    } = condition
+    {
+        conjuncts(left, parts)?;
+        return conjuncts(right, parts);
+    }
+    parts.push(condition).map_err(|_| full())
+}
+
+/// `parts` joined by `AND`, or `None` for no parts.
+fn conjunction<'a>(
+    parts: &[&'a Expr<'a>],
+    arena: &'a Arena,
+) -> Result<Option<&'a Expr<'a>>, SqlError> {
+    let mut joined: Option<&'a Expr<'a>> = None;
+    for part in parts {
+        joined = Some(match joined {
+            None => part,
+            Some(left) => alloc(
+                arena,
+                Expr::Binary {
+                    source_position: crate::sql::ast::SourcePosition::UNKNOWN,
+                    operator: crate::sql::ast::BinaryOp::And,
+                    left,
+                    right: part,
+                },
+            )?,
+        });
+    }
+    Ok(joined)
+}
+
+/// Splits a condition into the conjuncts that stay in the materialized
+/// source and the call skeletons run per row. `None` when it has no
+/// conjunct that can run per row.
+#[allow(clippy::type_complexity)]
+fn split_condition<'a>(
+    condition: &'a Expr<'a>,
+    filters: &mut ArenaList<'a, &'a Expr<'a>>,
+    hidden: &mut ArenaList<'a, &'a Expr<'a>>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<Option<Option<&'a Expr<'a>>>, SqlError> {
+    let mut parts = ArenaList::new(arena);
+    conjuncts(condition, &mut parts)?;
+    let mut kept = ArenaList::new(arena);
+    let mut split = false;
+    for part in parts.as_slice() {
+        // Only column values are read ahead: a later condition or output
+        // runs nothing for a row an earlier condition rejected.
+        let deferred = if volatile_user_call(part, storage, txid)? && !part.contains_subquery() {
+            skeleton(part, true, hidden, storage, txid, arena)?
+        } else {
+            None
+        };
+        match deferred {
+            Some(filter) => {
+                filters.push(filter).map_err(|_| full())?;
+                split = true;
+            }
+            None => kept.push(*part).map_err(|_| full())?,
+        }
+    }
+    if !split {
+        return Ok(None);
+    }
+    conjunction(kept.as_slice(), arena).map(Some)
+}
+
+/// Splits the volatile user routine calls of an `INSERT ... SELECT` source.
+struct Split<'s, 'a> {
+    /// The written source.
+    root: &'a Select<'a>,
+    storage: &'s Storage,
+    txid: u32,
+    arena: &'a Arena,
+    leaves: ArenaList<'a, Leaf<'a>>,
+    readers: ArenaList<'a, Reader<'a>>,
+    /// Whether anything runs per row.
+    per_row: bool,
+    /// The written source limits its rows, so no condition can run after
+    /// the rows are materialized.
+    limited: bool,
+}
+
+impl<'a> Split<'_, 'a> {
+    /// Splits one `SELECT` of the source, the derived table of `parent` when
+    /// given; `false` when its calls cannot run row by row.
+    fn query(
+        &mut self,
+        select: &'a Select<'a>,
+        parent: Option<(usize, &'a [DerivedColumn<'a>])>,
+        alone: bool,
+    ) -> Result<bool, SqlError> {
+        if !self.limited && self.reader(select, parent)? {
+            return Ok(true);
+        }
+        self.leaf(select, parent, alone)
+    }
+
+    /// The output types of `select`, or `None` when it cannot be described
+    /// here; the source then runs as written.
+    fn describe(
+        &self,
+        select: &'a Select<'a>,
+        renamed: Option<&'a [&'a str]>,
+    ) -> Result<Option<&'a [DerivedColumn<'a>]>, SqlError> {
+        let mut described = [ColDesc::new("", 0, 0); MAX_PROJ];
+        let Ok(count) = crate::sql::query::describe_select(
+            select,
+            self.storage,
+            self.txid,
+            self.arena,
+            &mut described,
+            crate::sql::exec::DescriptionTarget::Sql,
+            None,
+        ) else {
+            return Ok(None);
+        };
+        let mut columns = ArenaList::new(self.arena);
+        for (index, column) in described[..count].iter().enumerate() {
+            let name = match renamed.and_then(|names| names.get(index)) {
+                Some(name) => *name,
+                None => self.arena.alloc_str(column.name).map_err(|_| full())?,
+            };
+            columns
+                .push(DerivedColumn {
+                    name,
+                    type_oid: column.type_oid,
+                    type_mod: column.type_mod,
+                    collation: match column.collation {
+                        crate::sql::ast::Collation::None => None,
+                        collation => Some(collation),
+                    },
+                })
+                .map_err(|_| full())?;
+        }
+        Ok(Some(columns.as_slice()))
+    }
+
+    /// The conversions of `select`'s outputs to the derived table's column
+    /// types, or `None` when one has no conversion here.
+    fn casts(
+        &self,
+        select: &'a Select<'a>,
+        parent: Option<(usize, &'a [DerivedColumn<'a>])>,
+    ) -> Result<Option<&'a [Option<ColType>]>, SqlError> {
+        let Some((_, columns)) = parent else {
+            return Ok(Some(&[]));
+        };
+        let Some(own) = self.describe(select, None)? else {
+            return Ok(None);
+        };
+        if own.len() != columns.len() {
+            return Ok(None);
+        }
+        let mut casts = ArenaList::new(self.arena);
+        for (own, column) in own.iter().zip(columns) {
+            let cast = if own.type_oid == column.type_oid {
+                None
+            } else {
+                match ColType::from_oid(column.type_oid) {
+                    Some(target) => Some(target),
+                    None => return Ok(None),
+                }
+            };
+            casts.push(cast).map_err(|_| full())?;
+        }
+        Ok(Some(casts.as_slice()))
+    }
+
+    /// The query, name and column names of a derived table, or of a `WITH`
+    /// query the source reads once: PostgreSQL's CTE scan pulls such a
+    /// query's rows as its reader reads them.
+    #[allow(clippy::type_complexity)]
+    fn derived_table(
+        &self,
+        table: &crate::sql::ast::TableRef<'a>,
+    ) -> Result<Option<(&'a Select<'a>, &'a str, Option<&'a [&'a str]>)>, SqlError> {
+        if let Some(derived) = table.subquery {
+            return Ok(table.alias.map(|alias| (derived, alias, table.col_alias)));
+        }
+        let Some(cte) = table.cte else {
+            return Ok(None);
+        };
+        let crate::sql::ast::MaterializedCteSource::Deferred(query) = cte.source else {
+            return Ok(None);
+        };
+        // A second reader would share the query's rows.
+        let readers = crate::sql::query::select_relations(self.root, &mut |reference| {
+            usize::from(reference.cte.is_some_and(|other| core::ptr::eq(other, cte)))
+        });
+        if readers != 1 {
+            return Ok(None);
+        }
+        let derived = match query.tree {
+            SetTree::Select(select) => *select,
+            tree => crate::sql::query::wrap_set_tree_with(&[], tree, self.arena)?,
+        };
+        let names = match table.col_alias {
+            Some(renamed) if renamed.len() < cte.column_names.len() => {
+                let names = self
+                    .arena
+                    .alloc_slice_copy(cte.column_names)
+                    .map_err(|_| full())?;
+                names[..renamed.len()].copy_from_slice(renamed);
+                &*names
+            }
+            Some(renamed) => renamed,
+            None => cte.column_names,
+        };
+        Ok(Some((
+            derived,
+            table.alias.unwrap_or(table.table),
+            Some(names),
+        )))
+    }
+
+    /// Splits a `SELECT` over one derived table whose calls run row by row:
+    /// its `WHERE` and output list then run per row of the table.
+    fn reader(
+        &mut self,
+        select: &'a Select<'a>,
+        parent: Option<(usize, &'a [DerivedColumn<'a>])>,
+    ) -> Result<bool, SqlError> {
+        let Some(from) = select.from else {
+            return Ok(false);
+        };
+        let base = from.base;
+        let Some((derived, alias, renamed)) = self.derived_table(&base)? else {
+            return Ok(false);
+        };
+        if select.set_body.is_some()
+            || !from.joins.is_empty()
+            || base.lateral
+            || base.join_members.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || !select.windows.is_empty()
+            || !select.group_by.is_empty()
+            || !select.grouping_sets.is_empty()
+            || select.having.is_some()
+            || !select.order_by.is_empty()
+            || select.limit.is_some()
+            || select.offset.is_some()
+            || !select.locking.is_empty()
+            || (parent.is_some() && !select.with.is_empty())
+            || !derived.with.is_empty()
+            || !select_calls(derived, self.storage, self.txid)?
+        {
+            return Ok(false);
+        }
+        let mut leaves = ArenaList::new(self.arena);
+        match derived.set_body {
+            Some(tree) => {
+                if !derived.order_by.is_empty()
+                    || derived.limit.is_some()
+                    || derived.offset.is_some()
+                    || !derived.locking.is_empty()
+                    || !union_all_leaves(tree, &mut leaves)?
+                {
+                    return Ok(false);
+                }
+            }
+            None => leaves.push(derived).map_err(|_| full())?,
+        }
+        let Some(columns) = self.describe(derived, renamed)? else {
+            return Ok(false);
+        };
+        for item in select.items {
+            let SelectItem::Expr { expression, .. } = item else {
+                return Ok(false);
+            };
+            if !reads_derived_row(expression, alias, columns, self.storage, self.txid)? {
+                return Ok(false);
+            }
+        }
+        if let Some(condition) = select.where_clause
+            && !reads_derived_row(condition, alias, columns, self.storage, self.txid)?
+        {
+            return Ok(false);
+        }
+        let Some(casts) = self.casts(select, parent)? else {
+            return Ok(false);
+        };
+        let marks = (self.leaves.len(), self.readers.len(), self.per_row);
+        let index = self.readers.len();
+        self.readers
+            .push(Reader {
+                select,
+                alias,
+                columns,
+                parent: parent.map(|(parent, _)| parent),
+                casts,
+            })
+            .map_err(|_| full())?;
+        self.per_row = true;
+        for leaf in leaves.as_slice() {
+            if !self.query(leaf, Some((index, columns)), false)? {
+                self.leaves.truncate(marks.0);
+                self.readers.truncate(marks.1);
+                self.per_row = marks.2;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Splits a `SELECT` whose rows the source materializes. Its output
+    /// calls run per row; so do its conditions' calls when nothing computes
+    /// the rows as a whole first (ordering, limits, windows, row locks).
+    fn leaf(
+        &mut self,
+        select: &'a Select<'a>,
+        parent: Option<(usize, &'a [DerivedColumn<'a>])>,
+        alone: bool,
+    ) -> Result<bool, SqlError> {
+        let (storage, txid) = (self.storage, self.txid);
+        if select.set_body.is_some()
+            || select.distinct
+            || !select.distinct_on.is_empty()
+            || !select.grouping_sets.is_empty()
+            || !select.group_by.is_empty()
+            || select.having.is_some()
+            || (!alone
+                && (!select.order_by.is_empty()
+                    || select.limit.is_some()
+                    || select.offset.is_some()))
+        {
+            return Ok(false);
+        }
+        let mut windows = !select.windows.is_empty();
+        for item in select.items {
+            let SelectItem::Expr { expression, .. } = item else {
+                return Ok(false);
+            };
+            // An aggregate's input runs for every row before the first
+            // group; a set-returning call expands the output list into
+            // several rows.
+            if crate::sql::query::expression_has_aggregate_use(expression, storage, txid)
+                || set_returning_user_call(expression, storage, txid)?
+                || crate::sql::query::expression_has_project_set(expression, storage, txid)
+            {
+                return Ok(false);
+            }
+            windows |= calls_window(expression)?;
+        }
+        let ordered = windows
+            || self.limited
+            || !select.order_by.is_empty()
+            || select.limit.is_some()
+            || select.offset.is_some()
+            || !select.locking.is_empty();
+        if !ordered && let Some(split) = self.split_leaf(select, parent, true)? {
+            self.leaves.push(split).map_err(|_| full())?;
+            self.per_row = true;
+            return Ok(true);
+        }
+        let Some(split) = self.split_leaf(select, parent, false)? else {
+            return Ok(false);
+        };
+        self.per_row |= !split.filters.is_empty()
+            || split
+                .outputs
+                .iter()
+                .any(|output| matches!(output, Output::Calls(_)));
+        self.leaves.push(split).map_err(|_| full())?;
+        Ok(true)
+    }
+
+    /// The split of a leaf, with its conditions' calls run per row when
+    /// `conditions`; `None` when it cannot be split that way.
+    fn split_leaf(
+        &self,
+        select: &'a Select<'a>,
+        parent: Option<(usize, &'a [DerivedColumn<'a>])>,
+        conditions: bool,
+    ) -> Result<Option<Leaf<'a>>, SqlError> {
+        let (storage, txid, arena) = (self.storage, self.txid, self.arena);
+        let mut filters = ArenaList::new(arena);
+        let mut hidden = ArenaList::new(arena);
+        let mut rewritten = *select;
+        if conditions {
+            let mut split = false;
+            if let Some(condition) = select.where_clause
+                && let Some(kept) =
+                    split_condition(condition, &mut filters, &mut hidden, storage, txid, arena)?
+            {
+                rewritten.where_clause = kept;
+                split = true;
+            }
+            // An inner join's condition filters the joined rows as `WHERE`
+            // does; an outer join's keeps the rows it does not match.
+            if let Some(from) = select.from
+                && from.joins.iter().all(|join| {
+                    matches!(
+                        join.kind,
+                        crate::sql::ast::JoinKind::Inner
+                            | crate::sql::ast::JoinKind::Cross
+                            | crate::sql::ast::JoinKind::Comma
+                    )
+                })
+            {
+                let joins = arena.alloc_slice_copy(from.joins).map_err(|_| full())?;
+                for join in joins.iter_mut() {
+                    if let Some(condition) = join.on
+                        && let Some(kept) = split_condition(
+                            condition,
+                            &mut filters,
+                            &mut hidden,
+                            storage,
+                            txid,
+                            arena,
+                        )?
+                    {
+                        join.on = Some(kept.unwrap_or(&Expr::Bool(true)));
+                        split = true;
+                    }
+                }
+                rewritten.from = Some(crate::sql::ast::FromClause {
+                    joins: &*joins,
+                    ..from
+                });
+            }
+            if !split {
+                return Ok(None);
+            }
+        }
+        let mut items = ArenaList::new(arena);
+        let mut outputs = ArenaList::new(arena);
+        for (index, item) in select.items.iter().enumerate() {
+            let SelectItem::Expr { expression, alias } = item else {
+                return Ok(None);
+            };
+            let (output, written) = if volatile_user_call(expression, storage, txid)?
+                || (conditions && !matches!(expression, Expr::Column { .. }))
+            {
+                if expression.contains_subquery() || output_used_by_source(select, index, item) {
+                    return Ok(None);
+                }
+                let Some(calls) =
+                    skeleton(expression, conditions, &mut hidden, storage, txid, arena)?
+                else {
+                    return Ok(None);
+                };
+                (Output::Calls(calls), &Expr::Null)
+            } else if parent.is_some() {
+                hidden.push(*expression).map_err(|_| full())?;
+                (Output::Hidden(hidden.len() - 1), &Expr::Null)
+            } else {
+                (Output::Written, *expression)
+            };
+            outputs.push(output).map_err(|_| full())?;
+            items
+                .push(SelectItem::Expr {
+                    expression: written,
+                    alias: *alias,
+                })
+                .map_err(|_| full())?;
+        }
+        let Some(casts) = self.casts(select, parent)? else {
+            return Ok(None);
+        };
+        rewritten.items = items.as_slice();
+        Ok(Some(Leaf {
+            select: arena.alloc(rewritten).map_err(|_| full())?,
+            outputs: outputs.as_slice(),
+            filters: filters.as_slice(),
+            hidden: hidden.as_slice(),
+            parent: parent.map(|(parent, _)| parent),
+            casts,
+        }))
+    }
+}
+
+/// Splits the volatile user routine calls out of `select`, or `None` when it
+/// has none that PostgreSQL computes row by row.
 pub(super) fn defer_source_calls<'a>(
     select: &'a Select<'a>,
     storage: &Storage,
@@ -483,101 +1004,199 @@ pub(super) fn defer_source_calls<'a>(
             }
         }
         Some(_) => return Ok(None),
-        None => sources
-            .push(select)
-            .map_err(|_| crate::sql::eval::arena_full())?,
+        None => sources.push(select).map_err(|_| full())?,
     }
-    let mut deferred = ArenaList::new(arena);
-    let mut leaves = ArenaList::new(arena);
-    for (index, leaf) in sources.as_slice().iter().enumerate() {
-        let Some(split) = split_leaf(index, leaf, &mut deferred, storage, txid, arena)? else {
+    let mut split = Split {
+        root: select,
+        storage,
+        txid,
+        arena,
+        leaves: ArenaList::new(arena),
+        readers: ArenaList::new(arena),
+        per_row: false,
+        limited: select.set_body.is_some() && (select.limit.is_some() || select.offset.is_some()),
+    };
+    let alone = select.set_body.is_none();
+    for source in sources.as_slice() {
+        if !split.query(source, None, alone)? {
             return Ok(None);
-        };
-        leaves
-            .push(split)
-            .map_err(|_| crate::sql::eval::arena_full())?;
-    }
-    if deferred.is_empty() {
-        return Ok(None);
-    }
-    for leaf in sources.as_slice() {
-        crate::sql::query::require_source_routine_execute(leaf, storage, txid, arena, outer)?;
-    }
-    // Every leaf has the written items, its leaf number, then each leaf's
-    // hidden columns: its own values and NULL in the other leaves' slots.
-    let width = leaves.as_slice()[0].items.len();
-    let mut offsets = ArenaList::new(arena);
-    let mut hidden_sources = ArenaList::new(arena);
-    for leaf in leaves.as_slice() {
-        offsets
-            .push(hidden_sources.len())
-            .map_err(|_| crate::sql::eval::arena_full())?;
-        for expression in leaf.hidden {
-            hidden_sources
-                .push(*expression)
-                .map_err(|_| crate::sql::eval::arena_full())?;
         }
     }
-    let mut rewritten_leaves = ArenaList::new(arena);
-    for (number, leaf) in leaves.as_slice().iter().enumerate() {
+    if !split.per_row {
+        return Ok(None);
+    }
+    for source in sources.as_slice() {
+        crate::sql::query::require_source_routine_execute(source, storage, txid, arena, outer)?;
+    }
+    let (leaves, readers) = (split.leaves.as_slice(), split.readers.as_slice());
+    let width = sources.as_slice()[0].items.len();
+    // Every leaf has the written columns, its leaf number, then each leaf's
+    // hidden columns: its own values and NULL in the other leaves' slots.
+    // The NULLs carry the slots' types, so an inner `UNION ALL` of leaves
+    // that all hold NULL there does not resolve the slot to `text`.
+    let mut offsets = ArenaList::new(arena);
+    let mut hidden_columns = ArenaList::new(arena);
+    let mut written_types = None;
+    for leaf in leaves {
+        offsets.push(hidden_columns.len()).map_err(|_| full())?;
+        let top = leaf.parent.is_none() && written_types.is_none();
         let mut items = ArenaList::new(arena);
-        for item in leaf.items {
+        if top {
+            for item in leaf.select.items {
+                items.push(*item).map_err(|_| full())?;
+            }
+        }
+        for expression in leaf.hidden {
             items
-                .push(*item)
-                .map_err(|_| crate::sql::eval::arena_full())?;
+                .push(SelectItem::Expr {
+                    expression,
+                    alias: None,
+                })
+                .map_err(|_| full())?;
+        }
+        if items.is_empty() {
+            continue;
+        }
+        let described = projection_types(
+            arena
+                .alloc(Select {
+                    items: items.as_slice(),
+                    ..*leaf.select
+                })
+                .map_err(|_| full())?,
+            storage,
+            txid,
+            arena,
+            outer,
+        )?;
+        let (written, hidden) = described.split_at(if top { width } else { 0 });
+        if top {
+            written_types = Some(written);
+        }
+        for (&(type_oid, collation), source) in hidden.iter().zip(leaf.hidden) {
+            hidden_columns
+                .push(HiddenColumn {
+                    type_oid,
+                    type_mod: -1,
+                    collation,
+                    source,
+                })
+                .map_err(|_| full())?;
+        }
+    }
+    let hidden_columns = hidden_columns.as_slice();
+    let mut rewritten = ArenaList::new(arena);
+    for (number, leaf) in leaves.iter().enumerate() {
+        let mut items = ArenaList::new(arena);
+        if leaf.parent.is_some() {
+            for index in 0..width {
+                let expression = match written_types {
+                    Some(types) => typed_null(types[index].0, types[index].1, arena)?,
+                    None => &Expr::Null,
+                };
+                items
+                    .push(SelectItem::Expr {
+                        expression,
+                        alias: None,
+                    })
+                    .map_err(|_| full())?;
+            }
+        } else {
+            for item in leaf.select.items {
+                items.push(*item).map_err(|_| full())?;
+            }
         }
         items
             .push(SelectItem::Expr {
                 expression: alloc(arena, Expr::Int(number as i64))?,
                 alias: None,
             })
-            .map_err(|_| crate::sql::eval::arena_full())?;
-        for (owner, other) in leaves.as_slice().iter().enumerate() {
-            for expression in other.hidden {
-                items
-                    .push(SelectItem::Expr {
-                        expression: if owner == number {
-                            expression
-                        } else {
-                            &Expr::Null
-                        },
-                        alias: None,
-                    })
-                    .map_err(|_| crate::sql::eval::arena_full())?;
-            }
+            .map_err(|_| full())?;
+        for (owner, column) in hidden_columns.iter().enumerate() {
+            let own = offsets.as_slice()[number] <= owner
+                && owner < offsets.as_slice()[number] + leaf.hidden.len();
+            items
+                .push(SelectItem::Expr {
+                    expression: if own {
+                        column.source
+                    } else {
+                        typed_null(column.type_oid, column.collation, arena)?
+                    },
+                    alias: None,
+                })
+                .map_err(|_| full())?;
         }
-        rewritten_leaves
-            .push(
-                &*arena
-                    .alloc(Select {
-                        items: items.as_slice(),
-                        ..*leaf.select
-                    })
-                    .map_err(|_| crate::sql::eval::arena_full())?,
-            )
-            .map_err(|_| crate::sql::eval::arena_full())?;
+        let leaf_select = Select {
+            items: items.as_slice(),
+            ..*leaf.select
+        };
+        rewritten
+            .push(&*arena.alloc(leaf_select).map_err(|_| full())?)
+            .map_err(|_| full())?;
     }
-    let rewritten = match select.set_body {
-        Some(tree) => &*arena
-            .alloc(Select {
-                set_body: Some(replace_leaves(
-                    tree,
-                    rewritten_leaves.as_slice(),
-                    &mut 0,
-                    arena,
-                )?),
-                ..*select
-            })
-            .map_err(|_| crate::sql::eval::arena_full())?,
-        None => rewritten_leaves.as_slice()[0],
+    let rewritten = rewritten.as_slice();
+    let materialized: &'a Select<'a> = if rewritten.len() == 1 && select.set_body.is_none() {
+        if readers.is_empty() {
+            rewritten[0]
+        } else {
+            arena
+                .alloc(Select {
+                    with: select.with,
+                    ..*rewritten[0]
+                })
+                .map_err(|_| full())?
+        }
+    } else {
+        let mut tree: &'a SetTree<'a> = arena
+            .alloc(SetTree::Select(rewritten[0]))
+            .map_err(|_| full())?;
+        for leaf in &rewritten[1..] {
+            let right = arena.alloc(SetTree::Select(leaf)).map_err(|_| full())?;
+            tree = arena
+                .alloc(SetTree::Op {
+                    syntax: crate::sql::ast::SetOperationSyntax::Explicit,
+                    operator: crate::sql::ast::SetOp::Union,
+                    all: true,
+                    left: tree,
+                    right,
+                })
+                .map_err(|_| full())?;
+        }
+        if select.set_body.is_some() {
+            arena
+                .alloc(Select {
+                    set_body: Some(tree),
+                    ..*select
+                })
+                .map_err(|_| full())?
+        } else {
+            crate::sql::query::wrap_set_tree_with(select.with, tree, arena)?
+        }
     };
-    let total = width + 1 + hidden_sources.len();
-    let hidden_sources = hidden_sources.as_slice();
+    Ok(Some(DeferredSource {
+        select: materialized,
+        width,
+        leaves,
+        readers,
+        offsets: offsets.as_slice(),
+        hidden: hidden_columns,
+    }))
+}
+
+/// The output types of `select`.
+#[allow(clippy::type_complexity)]
+fn projection_types<'a>(
+    select: &Select<'_>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'a>>,
+) -> Result<&'a [(i32, Option<crate::sql::ast::Collation>)], SqlError> {
     // The visit rewinds the arena it plans in, so the types wait on the stack.
-    let mut described = [(0, crate::sql::ast::Collation::None); MAX_PROJ];
+    let mut described = [(0, None); MAX_PROJ];
     let mut column = 0usize;
     crate::sql::query::visit_projection_types(
-        rewritten,
+        select,
         storage,
         txid,
         arena,
@@ -588,76 +1207,136 @@ pub(super) fn defer_source_calls<'a>(
                     sqlstate::TOO_MANY_COLUMNS,
                     "target lists can have at most 1664 entries"
                 )
-            })? = (type_oid, collation);
+            })? = (
+                type_oid,
+                match collation {
+                    crate::sql::ast::Collation::None => None,
+                    collation => Some(collation),
+                },
+            );
             column += 1;
             Ok(())
         },
     )?;
-    if column != total {
+    if column != select.items.len() {
         return Err(sql_err!(
             sqlstate::INTERNAL_ERROR,
             "deferred INSERT source changed its width"
         ));
     }
-    let mut types = ArenaList::new(arena);
-    for (&(type_oid, collation), source) in described[width + 1..total].iter().zip(hidden_sources) {
-        types
-            .push(HiddenColumn {
-                type_oid,
-                type_mod: -1,
-                collation: match collation {
-                    crate::sql::ast::Collation::None => None,
-                    collation => Some(collation),
-                },
-                source,
-            })
-            .map_err(|_| crate::sql::eval::arena_full())?;
-    }
-    Ok(Some(DeferredSource {
-        select: rewritten,
-        width,
-        items: deferred.as_slice(),
-        offsets: offsets.as_slice(),
-        hidden: types.as_slice(),
-    }))
+    arena
+        .alloc_slice_copy(&described[..column])
+        .map(|types| &*types)
+        .map_err(|_| full())
+}
+
+/// A NULL of the given type.
+fn typed_null<'a>(
+    type_oid: i32,
+    collation: Option<crate::sql::ast::Collation>,
+    arena: &'a Arena,
+) -> Result<&'a Expr<'a>, SqlError> {
+    alloc(
+        arena,
+        Expr::BoundLiteral {
+            value: crate::sql::ast::BoundLiteralValue::CachedDefault(encode_projected_pub(
+                &[Datum::Null],
+                arena,
+            )?),
+            type_oid,
+            type_mod: -1,
+            collation,
+            source: &Expr::Null,
+        },
+    )
+}
+
+/// Whether a condition's value accepts the row.
+fn accepts(value: Datum<'_>) -> bool {
+    matches!(value, Datum::Bool(true))
 }
 
 impl<'a> DeferredSource<'a> {
-    /// Evaluates the deferred items of one materialized source row in place.
+    /// Runs one materialized source row's per-row work: its leaf's filters
+    /// and output calls, then each reader of its derived tables. `None` when
+    /// a condition rejects the row.
     pub(super) fn evaluate(
         &self,
-        row: &mut [Datum<'a>],
+        row: &'a mut [Datum<'a>],
         arena: &'a Arena,
         params: &[Datum<'a>],
         hooks: &EvalHooks<'_, 'a>,
-    ) -> Result<(), SqlError> {
+    ) -> Result<Option<&'a [Datum<'a>]>, SqlError> {
+        let invalid = || sql_err!(sqlstate::INTERNAL_ERROR, "deferred source leaf is invalid");
         let (written, rest) = row.split_at_mut(self.width);
-        let Some((Datum::Int8(leaf), hidden)) = rest.split_first().map(|(leaf, hidden)| {
-            (
-                match *leaf {
-                    Datum::Int4(leaf) => Datum::Int8(i64::from(leaf)),
-                    leaf => leaf,
-                },
-                hidden,
-            )
-        }) else {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "deferred source row has no leaf number"
-            ));
+        let Some((leaf, hidden)) = rest.split_first() else {
+            return Err(invalid());
         };
-        let leaf = usize::try_from(leaf)
-            .map_err(|_| sql_err!(sqlstate::INTERNAL_ERROR, "deferred source leaf is invalid"))?;
-        let offset =
-            self.offsets.get(leaf).copied().ok_or_else(|| {
-                sql_err!(sqlstate::INTERNAL_ERROR, "deferred source leaf is invalid")
-            })?;
-        for deferred in self.items.iter().filter(|item| item.leaf == leaf) {
-            let calls = self.bind(deferred.calls, offset, hidden, arena)?;
-            written[deferred.item] =
-                eval_full(calls, arena, params, &NO_TRIGGER_DML_COLUMNS, hooks)?;
+        let leaf = match *leaf {
+            Datum::Int4(leaf) => i64::from(leaf),
+            Datum::Int8(leaf) => leaf,
+            _ => return Err(invalid()),
+        };
+        let number = usize::try_from(leaf).map_err(|_| invalid())?;
+        let (Some(leaf), Some(&offset)) = (self.leaves.get(number), self.offsets.get(number))
+        else {
+            return Err(invalid());
+        };
+        let run = |expression: &'a Expr<'a>| -> Result<Datum<'a>, SqlError> {
+            let bound = self.bind(expression, offset, hidden, arena)?;
+            eval_full(bound, arena, params, &NO_TRIGGER_DML_COLUMNS, hooks)
+        };
+        for filter in leaf.filters {
+            if !accepts(run(filter)?) {
+                return Ok(None);
+            }
         }
-        Ok(())
+        let Some(mut reader) = leaf.parent else {
+            for (index, output) in leaf.outputs.iter().enumerate() {
+                if let Output::Calls(calls) = output {
+                    written[index] = run(calls)?;
+                }
+            }
+            return Ok(Some(&*written));
+        };
+        let mut values = arena
+            .alloc_slice_with(leaf.outputs.len(), |_| Datum::Null)
+            .map_err(|_| full())?;
+        for (index, output) in leaf.outputs.iter().enumerate() {
+            values[index] = match *output {
+                Output::Hidden(column) => hidden[offset + column],
+                Output::Calls(calls) => run(calls)?,
+                Output::Written => written[index],
+            };
+        }
+        convert(values, leaf.casts, arena)?;
+        loop {
+            let level = &self.readers[reader];
+            let read = |expression: &'a Expr<'a>, values: &[Datum<'a>]| {
+                let bound = read_columns(expression, level, values, arena)?;
+                eval_full(bound, arena, params, &NO_TRIGGER_DML_COLUMNS, hooks)
+            };
+            if let Some(condition) = level.select.where_clause
+                && !accepts(read(condition, values)?)
+            {
+                return Ok(None);
+            }
+            let next = arena
+                .alloc_slice_with(level.select.items.len(), |_| Datum::Null)
+                .map_err(|_| full())?;
+            for (slot, item) in next.iter_mut().zip(level.select.items) {
+                let SelectItem::Expr { expression, .. } = item else {
+                    return Err(invalid());
+                };
+                *slot = read(expression, values)?;
+            }
+            convert(next, level.casts, arena)?;
+            values = next;
+            match level.parent {
+                Some(parent) => reader = parent,
+                None => return Ok(Some(&*values)),
+            }
+        }
     }
 
     /// The skeleton with this row's hidden values as typed literals.
@@ -807,4 +1486,66 @@ impl<'a> DeferredSource<'a> {
         };
         alloc(arena, rebuilt)
     }
+}
+
+/// Converts a row of a derived table's leaf to the table's column types.
+fn convert<'a>(
+    values: &mut [Datum<'a>],
+    casts: &[Option<ColType>],
+    arena: &'a Arena,
+) -> Result<(), SqlError> {
+    for (value, cast) in values.iter_mut().zip(casts) {
+        if let Some(target) = cast
+            && !matches!(value, Datum::Null)
+        {
+            *value = crate::sql::eval::cast_to(*value, *target, arena)?;
+        }
+    }
+    Ok(())
+}
+
+/// `expression` of `reader` with the derived table's columns bound to one
+/// row's values as typed literals.
+fn read_columns<'a>(
+    expression: &'a Expr<'a>,
+    reader: &Reader<'a>,
+    values: &[Datum<'a>],
+    arena: &'a Arena,
+) -> Result<&'a Expr<'a>, SqlError> {
+    struct Failed(SqlError);
+    impl From<crate::mem::arena::ArenaFull> for Failed {
+        fn from(_: crate::mem::arena::ArenaFull) -> Self {
+            Self(full())
+        }
+    }
+    crate::sql::ast::rewrite_expression(expression, arena, &mut |node| {
+        let Expr::Column { qualifier, name } = node else {
+            return Ok(None);
+        };
+        if qualifier.is_some_and(|qualifier| qualifier != reader.alias) {
+            return Ok(None);
+        }
+        let Some(index) = reader
+            .columns
+            .iter()
+            .position(|column| column.name == *name)
+        else {
+            return Ok(None);
+        };
+        let column = reader.columns[index];
+        let value = encode_projected_pub(&[values[index]], arena).map_err(Failed)?;
+        alloc(
+            arena,
+            Expr::BoundLiteral {
+                value: crate::sql::ast::BoundLiteralValue::CachedDefault(value),
+                type_oid: column.type_oid,
+                type_mod: column.type_mod,
+                collation: column.collation,
+                source: node,
+            },
+        )
+        .map(Some)
+        .map_err(Failed)
+    })
+    .map_err(|Failed(error)| error)
 }

@@ -778,7 +778,7 @@ fn union_all_branches_rerun(
 /// Whether `expression` calls an aggregate outside a nested subquery. The
 /// subquery's own columns are not in scope here, so a call is classified by
 /// name: a built-in aggregate or any visible user-defined aggregate.
-pub(super) fn expression_has_aggregate_use(
+pub(crate) fn expression_has_aggregate_use(
     expression: &Expr<'_>,
     storage: &Storage,
     txid: u32,

@@ -65,7 +65,7 @@ pub(crate) use joined_from::{
 mod bounded_sort;
 mod materialize;
 mod minmax;
-pub(crate) use materialize::{ScopeSchema, locked_row_where_passes};
+pub(crate) use materialize::{ScopeSchema, expression_has_aggregate_use, locked_row_where_passes};
 use materialize::{external_materialized_into, materialized_rows, materialized_select};
 pub(crate) use minmax::local_minmax_subquery;
 

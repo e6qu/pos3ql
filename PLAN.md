@@ -407,10 +407,12 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [ ] A scrollable cursor ordered by a non-column expression evaluates
   volatile output once per row (it re-evaluates it today); a row-locking
   cursor over a join locks as PostgreSQL does (per fetch today).
-- [ ] Calls in a materialized `INSERT ... SELECT` source's `WHERE`, join
-  conditions, subqueries, aggregate arguments or set-operation branches run
-  per row, so they see rows the statement inserts; an `INSERT ... SELECT`
-  whose condition and output both call routines interleaves them per row.
+- [ ] Calls inside a correlated subquery of a materialized `INSERT ...
+  SELECT` source, in a `WITH` query the source reads more than once, and in
+  the `WHERE` of a source under `LIMIT` run per row, so they see rows the
+  statement inserts (today they run as the source materializes):
+  `INSERT INTO t SELECT (SELECT f() + s.g * 0) FROM s` with `f` counting
+  `t`'s rows gives every row the same count.
 - [ ] Constant folding of aggregate arguments, window specifications, `FROM`
   subqueries, `MERGE` into a view, join conditions inside a parenthesized join
   and custom plan parameters, where folding decides whether PostgreSQL raises
@@ -725,7 +727,19 @@ server under load and checks recovery.
   protocols, matching PostgreSQL 18.7. Server tests also run
   `265_trigger_input_visibility.sql`'s trigger on four workers, in memory
   and with a forced spill, and a check taking a sequence value before its
-  call waits, matching PostgreSQL 18.7. A lock waiter
+  call waits, matching PostgreSQL 18.7. An `INSERT ... SELECT` source that
+  calls volatile user routines runs its `WHERE`, inner join conditions,
+  derived tables, `WITH` queries read once, `VALUES` lists, views and rule
+  actions row by row with the insert, as PostgreSQL pulls it, so each call
+  sees the rows inserted before it (a rule action's source evaluated every
+  call first before). A
+  data-modifying `WITH` query run whole (in a routine body, a `DO` block, a
+  trigger, a cursor or `CREATE TABLE AS`) keeps its own invocation log and
+  row progress, so its PL/pgSQL calls run on the engine (they failed with
+  `0A000`, `PL/pgSQL functions require a resumable query executor`,
+  before). A server test runs both, with aggregates, sorts and outer joins
+  computing their input first, on four workers, in memory and with a forced
+  spill, on both protocols, matching PostgreSQL 18.7. A lock waiter
   whose blocker released between the waiter's check and its wait
   registration is retried: it reports the lock generation its step began
   with. The server test runs four writers' autocommit and block commits,
@@ -856,14 +870,12 @@ worker instead of the server.
   reading it whole at its first read.
 - [ ] `INSTEAD OF` view rows, DDL, `COPY`, replication apply and deferred
   triggers pause on storage reads.
-- [ ] A data-modifying `WITH` query inside a PL/pgSQL, SQL-language or
-  dynamic routine body calls PL/pgSQL functions in its own expressions, with
-  row progress so each call sees the rows written before it. Today such a
-  call fails with `0A000` (`PL/pgSQL functions require a resumable query
-  executor`): `WITH w AS (INSERT INTO t SELECT f(g) FROM generate_series(1,
-  3) g RETURNING a) SELECT count(*) INTO n FROM w` in a PL/pgSQL body, where
-  `f` is a PL/pgSQL function. Triggers fired by such a write already call
-  routines.
+- [ ] In a routine body, a data-modifying `WITH` query that the body's
+  `INSERT ... SELECT` reads runs as that insert pulls its rows, as at top
+  level. Today it runs whole first, so a call in it does not see the rows
+  the insert wrote: `WITH w AS (INSERT INTO t SELECT 'w', f() FROM s
+  RETURNING a) INSERT INTO t SELECT 'main', a FROM w` in a PL/pgSQL body,
+  with `f` counting `t`'s rows.
 - [ ] `INSERT ... SELECT` from a source calling user routines streams with
   per-row result storage released once the row is written (today it
   materializes, and a source larger than the work arena fails with `54000`).

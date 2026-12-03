@@ -26707,6 +26707,7 @@ fn bind_plpgsql_dml_ctes<'a>(
         PlpgsqlExecHost::Routine {
             engine,
             guc,
+            sqlprep,
             cursors,
             ..
         } => engine
@@ -26717,7 +26718,7 @@ fn bind_plpgsql_dml_ctes<'a>(
                 context.arena,
                 context.params,
                 guc,
-                cursors,
+                (&mut *sqlprep, &mut *cursors),
                 context.responder,
             )?
             .unwrap_or(&[]),
@@ -26927,6 +26928,7 @@ fn bind_plpgsql_write_ctes<'a>(
         && let PlpgsqlExecHost::Routine {
             engine,
             guc,
+            sqlprep,
             cursors,
             ..
         } = &mut context.host
@@ -26939,7 +26941,7 @@ fn bind_plpgsql_write_ctes<'a>(
                 context.arena,
                 context.params,
                 guc,
-                cursors,
+                (&mut *sqlprep, &mut *cursors),
                 context.responder,
             )?
             .unwrap_or(&[])
@@ -93761,39 +93763,42 @@ where
                 // assignment cast that calls a routine resumes at the row.
                 let converted = match (streamed, &deferred) {
                     (Some(_), _) | (None, Some(_)) => {
-                        let source = match streamed
-                            .map_or_else(
-                                || {
-                                    deferred_source_row(
-                                        deferred.as_ref().expect("a deferred source"),
-                                        bytes,
-                                        storage,
-                                        txn.txid,
-                                        seq_session,
-                                        arena,
-                                        params,
-                                    )
-                                },
-                                Ok,
-                            )
-                            .and_then(|row| {
-                                coerce_insert_projection(
-                                    row,
-                                    !statement.values_defaults.is_empty(),
-                                    def,
-                                    &targets[..n_targets],
-                                    source_assignment_casts.expect("SELECT has a cast plan"),
-                                    statement.overriding,
-                                    storage,
-                                    txn.txid,
-                                    arena,
-                                    Some(&crate::sql::sequence::SeqEval::new(
-                                        storage,
-                                        seq_session,
-                                        coercion_txid,
-                                    )),
-                                )
-                            }) {
+                        let row = match streamed {
+                            Some(row) => Some(row),
+                            None => match deferred_source_row(
+                                deferred.as_ref().expect("a deferred source"),
+                                bytes,
+                                storage,
+                                txn.txid,
+                                seq_session,
+                                arena,
+                                params,
+                            ) {
+                                Ok(row) => row,
+                                Err(error) => return sql_fail(error),
+                            },
+                        };
+                        // A source condition run with the row rejected it:
+                        // the started row stays empty.
+                        let Some(row) = row else {
+                            return sql_ok();
+                        };
+                        let source = match coerce_insert_projection(
+                            row,
+                            !statement.values_defaults.is_empty(),
+                            def,
+                            &targets[..n_targets],
+                            source_assignment_casts.expect("SELECT has a cast plan"),
+                            statement.overriding,
+                            storage,
+                            txn.txid,
+                            arena,
+                            Some(&crate::sql::sequence::SeqEval::new(
+                                storage,
+                                seq_session,
+                                coercion_txid,
+                            )),
+                        ) {
                             Ok(row) => row,
                             Err(error) => return sql_fail(error),
                         };
@@ -111851,7 +111856,8 @@ fn insert_more_targets(columns: &[&str], at: usize) -> SqlError {
 }
 
 /// One materialized source row with its deferred calls evaluated, in the
-/// written source's shape and types.
+/// written source's shape and types; `None` when a condition run with the
+/// row rejected it.
 fn deferred_source_row<'a>(
     deferred: &deferred_source::DeferredSource<'a>,
     bytes: &'a [u8],
@@ -111860,7 +111866,7 @@ fn deferred_source_row<'a>(
     seq_session: &crate::sql::guc::SeqSession,
     arena: &'a Arena,
     params: &[Datum<'a>],
-) -> Result<&'a [Datum<'a>], SqlError> {
+) -> Result<Option<&'a [Datum<'a>]>, SqlError> {
     let width = projected_row_width(bytes);
     let row = arena
         .alloc_slice_with(width, |_| Datum::Null)
@@ -111873,8 +111879,7 @@ fn deferred_source_row<'a>(
         sequences: Some(&sequences),
         ..super::eval::NO_HOOKS
     };
-    deferred.evaluate(row, arena, params, &hooks)?;
-    Ok(&row[..deferred.width])
+    deferred.evaluate(row, arena, params, &hooks)
 }
 
 /// The assigned width of one selected `INSERT` row and the target positions

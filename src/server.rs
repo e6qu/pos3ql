@@ -8758,6 +8758,142 @@ mod tests {
         }
     }
 
+    /// An `INSERT ... SELECT` source pulled row by row, as PostgreSQL's
+    /// executor pulls it: calls of volatile routines in its `WHERE`, inner
+    /// join conditions, derived tables, `VALUES` lists, views and rule
+    /// actions run as each row is written and see the rows written before
+    /// them, while sorts, limits and aggregates still compute their input
+    /// first. A data-modifying `WITH` query inside a PL/pgSQL, SQL-language
+    /// or dynamic routine body, a trigger or a `DO` block calls PL/pgSQL
+    /// functions the same way. Expected values are PostgreSQL 18.7's, in
+    /// memory and with a forced spill, on both protocols and four workers.
+    #[test]
+    fn insert_sources_call_routines_row_by_row() {
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let setup = [
+            "CREATE TABLE rs_log (tag text, a int)",
+            "CREATE TABLE rs_seen (tag text, a int)",
+            "CREATE FUNCTION rs_n() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$BEGIN RETURN (SELECT count(*) FROM rs_log); END$$",
+            "CREATE FUNCTION rs_sqln() RETURNS bigint LANGUAGE sql VOLATILE AS $$SELECT count(*) FROM rs_log$$",
+            "CREATE FUNCTION rs_obs(tag text) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$BEGIN INSERT INTO rs_seen VALUES (tag, (SELECT count(*) FROM rs_log)); RETURN true; END$$",
+            "CREATE FUNCTION rs_ok(x int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$BEGIN RETURN x % 2 = 1 OR (SELECT count(*) FROM rs_log) > 1000; END$$",
+            "CREATE TABLE rs_s (g int, h int)",
+            "INSERT INTO rs_s VALUES (1, 10), (2, 0), (3, 30)",
+            "CREATE SEQUENCE rs_q",
+            "CREATE VIEW rs_v AS SELECT g, rs_n() AS n FROM rs_s",
+            "CREATE TABLE rs_r (a int)",
+            "CREATE RULE rs_r_also AS ON INSERT TO rs_r DO ALSO INSERT INTO rs_log VALUES ('rule', NEW.a)",
+            "CREATE TABLE rs_rw (a int, b text)",
+            "CREATE RULE rs_rw_also AS ON INSERT TO rs_rw WHERE NEW.a > 0 DO ALSO INSERT INTO rs_log VALUES ('rulewhere', NEW.a)",
+            "CREATE FUNCTION rs_selinto() RETURNS int LANGUAGE plpgsql AS $$DECLARE n int; BEGIN WITH w AS (INSERT INTO rs_log SELECT 'selinto', rs_n() FROM rs_s RETURNING a) SELECT count(*) INTO n FROM w; RETURN n; END$$",
+            "CREATE FUNCTION rs_dyn() RETURNS int LANGUAGE plpgsql AS $$DECLARE n int; BEGIN EXECUTE 'WITH w AS (INSERT INTO rs_log SELECT ''dyn'', rs_n() FROM rs_s RETURNING a) SELECT count(*) FROM w' INTO n; RETURN n; END$$",
+            "CREATE FUNCTION rs_sql() RETURNS bigint LANGUAGE sql AS $$WITH w AS (INSERT INTO rs_log SELECT 'sql', rs_n() FROM rs_s RETURNING a) SELECT count(*) FROM w$$",
+            "CREATE FUNCTION rs_retq() RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN RETURN QUERY WITH w AS (INSERT INTO rs_log SELECT 'retq', rs_n() FROM rs_s RETURNING a) SELECT a::int FROM w; END$$",
+            "CREATE FUNCTION rs_loop() RETURNS int LANGUAGE plpgsql AS $$DECLARE r record; n int := 0; BEGIN FOR r IN WITH w AS (INSERT INTO rs_log SELECT 'loop', rs_n() FROM rs_s RETURNING a) SELECT a FROM w LOOP n := n + 1; END LOOP; RETURN n; END$$",
+            "CREATE FUNCTION rs_upd() RETURNS int LANGUAGE plpgsql AS $$DECLARE n int; BEGIN WITH w AS (UPDATE rs_s SET h = h + rs_n() * 0 RETURNING g) SELECT count(*) INTO n FROM w; RETURN n; END$$",
+            "CREATE FUNCTION rs_sqlcall() RETURNS int LANGUAGE plpgsql AS $$DECLARE n int; BEGIN WITH w AS (INSERT INTO rs_log SELECT 'sqlcall', rs_sqln() FROM rs_s RETURNING a) SELECT count(*) INTO n FROM w; RETURN n; END$$",
+            "CREATE FUNCTION rs_trigger() RETURNS trigger LANGUAGE plpgsql AS $$DECLARE n int; BEGIN WITH w AS (INSERT INTO rs_log SELECT 'trigger', rs_n() FROM generate_series(1, 2) RETURNING a) SELECT count(*) INTO n FROM w; RETURN NEW; END$$",
+            "CREATE TABLE rs_tt (a int)",
+            "CREATE TRIGGER rs_tt_before BEFORE INSERT ON rs_tt FOR EACH ROW EXECUTE FUNCTION rs_trigger()",
+        ];
+        let steps = [
+            "INSERT INTO rs_log SELECT 'out', rs_n() FROM rs_s",
+            "INSERT INTO rs_log SELECT 'where', g FROM rs_s WHERE rs_obs('where')",
+            "INSERT INTO rs_log SELECT 'whereand', g FROM rs_s WHERE g > 0 AND rs_obs('whereand')",
+            "INSERT INTO rs_log SELECT 'join', s.g FROM rs_s s JOIN rs_s t ON s.g = t.g AND rs_obs('join')",
+            "INSERT INTO rs_log SELECT 'union', g FROM rs_s WHERE rs_obs('union1') UNION ALL SELECT 'union', g FROM rs_s WHERE rs_obs('union2')",
+            "INSERT INTO rs_log SELECT 'from', n FROM (SELECT rs_n() AS n FROM rs_s) s",
+            "INSERT INTO rs_log SELECT 'fromsql', n FROM (SELECT rs_sqln() AS n FROM rs_s) s",
+            "INSERT INTO rs_log SELECT 'nested', n FROM (SELECT n FROM (SELECT rs_n() AS n FROM rs_s) a) b",
+            "INSERT INTO rs_log SELECT 'fromwhere', g FROM (SELECT g FROM rs_s WHERE rs_obs('fromwhere')) s",
+            "INSERT INTO rs_log SELECT 'outerwhere', n FROM (SELECT rs_n() AS n FROM rs_s) s WHERE n > 0",
+            "INSERT INTO rs_log SELECT 'twice', n + n FROM (SELECT rs_n() AS n FROM rs_s) s",
+            "INSERT INTO rs_log SELECT 'unused', 7 FROM (SELECT rs_n() AS n, g FROM rs_s) s",
+            "INSERT INTO rs_log SELECT 'values', v FROM (VALUES (rs_n()), (rs_n()), (rs_n())) s(v)",
+            "INSERT INTO rs_log SELECT 'mixed', v FROM (VALUES (1), (rs_n()), (2::bigint)) s(v)",
+            "INSERT INTO rs_log SELECT 'unionfrom', n FROM (SELECT rs_n() AS n FROM rs_s UNION ALL SELECT -rs_n() FROM rs_s WHERE g = 1) s",
+            "INSERT INTO rs_log SELECT 'view', n FROM rs_v",
+            "INSERT INTO rs_log SELECT 'viewwhere', n FROM rs_v WHERE g <> 2",
+            "WITH c AS (SELECT rs_n() AS n FROM rs_s) INSERT INTO rs_log SELECT 'cte', n FROM c",
+            "INSERT INTO rs_log SELECT 'leftjoin', s.g FROM rs_s s LEFT JOIN rs_s t ON s.g = t.g AND rs_ok(t.g)",
+            "INSERT INTO rs_log SELECT 'order', rs_n() FROM rs_s ORDER BY g DESC LIMIT 2",
+            "INSERT INTO rs_log SELECT 'lazy', 100 / h FROM rs_s WHERE rs_ok(g)",
+            "INSERT INTO rs_log SELECT 'seq', nextval('rs_q') FROM rs_s WHERE rs_ok(g)",
+            "INSERT INTO rs_log SELECT 'case', g FROM rs_s WHERE CASE WHEN g = 2 THEN NULL ELSE rs_ok(g) END",
+            "INSERT INTO rs_log SELECT 'agg', max(rs_n()) FROM rs_s",
+            "INSERT INTO rs_log SELECT 'agg2', count(*) + max(rs_n()) FROM rs_s GROUP BY g",
+            "INSERT INTO rs_log SELECT 'window', rs_n() + 0 * count(*) OVER () FROM rs_s",
+            "INSERT INTO rs_r VALUES (rs_n()), (rs_n())",
+            "INSERT INTO rs_r SELECT rs_n() FROM rs_s",
+            "INSERT INTO rs_rw VALUES (rs_n(), 'x'), (rs_n() * 0, 'y'), (rs_n(), 'z')",
+            "WITH w AS (INSERT INTO rs_log SELECT 'with', rs_n() FROM rs_s RETURNING a) INSERT INTO rs_log SELECT 'withmain', a FROM w",
+            "SELECT rs_selinto()",
+            "SELECT rs_dyn()",
+            "SELECT rs_sql()",
+            "SELECT count(*) FROM rs_retq()",
+            "SELECT rs_loop()",
+            "SELECT rs_upd()",
+            "SELECT rs_sqlcall()",
+            "INSERT INTO rs_tt VALUES (1), (2)",
+            "DO $$DECLARE n int; BEGIN WITH w AS (INSERT INTO rs_log SELECT 'do', rs_n() FROM rs_s RETURNING a) SELECT count(*) INTO n FROM w; END$$",
+        ];
+        let finals = [
+            (
+                "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM rs_log",
+                "unionfrom -48, out 0, case 1, fromwhere 1, join 1, leftjoin 1, mixed 1, out 1, seq 1, union 1, union 1, where 1, whereand 1, fromwhere 2, join 2, leftjoin 2, mixed 2, out 2, seq 2, union 2, union 2, where 2, whereand 2, case 3, fromwhere 3, join 3, lazy 3, leftjoin 3, union 3, union 3, where 3, whereand 3, unused 7, unused 7, unused 7, lazy 10, from 18, from 19, from 20, fromsql 21, fromsql 22, fromsql 23, nested 24, nested 25, nested 26, outerwhere 30, outerwhere 31, outerwhere 32, values 39, values 40, values 41, mixed 43, unionfrom 45, unionfrom 46, unionfrom 47, view 49, view 50, view 51, viewwhere 52, viewwhere 53, cte 54, cte 55, cte 56, order 60, order 61, twice 66, agg 68, twice 68, agg2 70, agg2 70, agg2 70, twice 70, window 72, window 73, window 74, rule 75, rule 76, rule 77, rule 78, rule 79, rulewhere 80, rulewhere 81, with 82, withmain 82, with 84, withmain 84, with 86, withmain 86, selinto 88, selinto 89, selinto 90, dyn 91, dyn 92, dyn 93, sql 94, sql 95, sql 96, retq 97, retq 98, retq 99, loop 100, loop 101, loop 102, sqlcall 103, sqlcall 104, sqlcall 105, trigger 106, trigger 107, trigger 108, trigger 109, do 110, do 111, do 112",
+            ),
+            (
+                "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM rs_seen",
+                "where 3, where 4, where 5, whereand 6, whereand 7, whereand 8, join 9, join 10, join 11, union1 12, union1 13, union1 14, union2 15, union2 16, union2 17, fromwhere 27, fromwhere 28, fromwhere 29",
+            ),
+            ("SELECT nextval('rs_q')", "3"),
+        ];
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("row-sources", |_| {}), ("row-sources-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            for extended in [false, true] {
+                let mut control = TestClient::connect(address);
+                for statement in setup {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for step in steps {
+                    let result = if extended {
+                        session.extended(step)
+                    } else {
+                        session.query(step)
+                    };
+                    if let Err(error) = result {
+                        panic!("{name} extended={extended} {step}: {error:?}");
+                    }
+                }
+                for (sql, expected) in finals {
+                    assert_eq!(
+                        session.value(sql),
+                        expected,
+                        "{name} extended={extended} {sql}"
+                    );
+                }
+                drop(session);
+                for statement in [
+                    "DROP VIEW rs_v",
+                    "DROP TABLE rs_log, rs_seen, rs_s, rs_r, rs_rw, rs_tt",
+                    "DROP SEQUENCE rs_q",
+                    "DROP FUNCTION rs_n, rs_sqln, rs_obs, rs_ok, rs_selinto, rs_dyn, rs_sql, rs_retq, rs_loop, rs_upd, rs_sqlcall, rs_trigger",
+                ] {
+                    control.query(statement).unwrap();
+                }
+            }
+            super::on_signal(libc::SIGTERM);
+            server.join().unwrap();
+        }
+    }
+
     /// A session's temporary relations end with its connection: a query
     /// another session sends after a client sent Terminate and closed its
     /// socket finds none of them, even when both reach the server in one

@@ -388,6 +388,19 @@ those workflows, not every library feature.
   result data`, and `INTO` without `RETURNING` with `INTO used with a command
   that cannot return data`. As in PostgreSQL, extra result columns are
   ignored and targets without a column become NULL.
+- A volatile routine called in an `INSERT ... SELECT` source's output list,
+  `WHERE`, inner join condition, derived table, `VALUES` list, view, `WITH`
+  query read once or rule action sees the rows the statement inserted before
+  the row it runs for, as PostgreSQL pulls the source one row at a time: with
+  `f()` counting `t`'s rows, `INSERT INTO t SELECT f() FROM (VALUES (1), (2))
+  v` inserts 0 and 1. Sorts, limits, windows, aggregates and `DISTINCT`
+  compute their input first, as in PostgreSQL. The same holds for a
+  data-modifying `WITH` query in a routine body, trigger or `DO` block, whose
+  PL/pgSQL calls run as at top level. Calls inside a correlated subquery, in a
+  `WITH` query the source reads more than once, or in the `WHERE` of a source
+  under `LIMIT` still run before the first row is inserted; so does a routine
+  body's data-modifying `WITH` query that the body's `INSERT ... SELECT`
+  reads.
 - `FOR target IN INSERT | UPDATE | DELETE | MERGE ... RETURNING ... LOOP`
   and the same through `FOR ... IN EXECUTE` run the statement to completion
   before the first iteration, as PostgreSQL does, so the loop body sees

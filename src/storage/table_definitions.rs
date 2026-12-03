@@ -234,29 +234,27 @@ impl TableDefinition {
         )
     }
 
-    pub(super) fn committed_mut(
-        &mut self,
-        revision: TableDefinitionRevision,
-    ) -> CommittedDefinitionWrite<'_> {
-        self.exclusive().into_committed(revision)
-    }
-
     pub(super) fn mark_rules_present(&mut self) {
         self.exclusive().mark_rules_present();
     }
 
-    pub(super) fn identity_mut(&mut self) -> IdentityWrite<'_> {
-        self.exclusive().into_identity()
+    /// Writes the committed definition under the definition lock.
+    pub(super) fn committed_write(
+        &self,
+        revision: TableDefinitionRevision,
+    ) -> CommittedDefinitionWrite<'_> {
+        self.write().into_committed(revision)
     }
 
-    // Role ownership cannot change the names, database, stamp or existence.
-    pub(super) fn ownership_mut(&mut self) -> &mut Ownership {
-        &mut self
-            .state
-            .get_mut()
-            .expect("table definition lock poisoned")
-            .identity
-            .ownership
+    /// Writes the table identity under the definition lock.
+    pub(super) fn identity_write(&self) -> IdentityWrite<'_> {
+        self.write().into_identity()
+    }
+
+    /// Changes the role ownership under the definition lock; ownership
+    /// cannot change the names, database, stamp or existence.
+    pub(super) fn with_ownership<R>(&self, change: impl FnOnce(&mut Ownership) -> R) -> R {
+        change(&mut self.write().identity.ownership)
     }
 }
 
@@ -1061,7 +1059,7 @@ mod tests {
 
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def(
                 "storage_comment_target",
@@ -1307,7 +1305,7 @@ mod tests {
                 });
                 sender.send(result.is_ok()).unwrap();
             });
-            let completed_before_release = receiver.recv_timeout(crate::test_wait::HANG);
+            let completed_before_release = receiver.recv_timeout(crate::test_wait::hang());
             assert_eq!(retained.def.n_columns, 2);
             assert_eq!(retained.txid, 7);
             drop(retained);
@@ -1524,10 +1522,9 @@ mod tests {
         use crate::sql::types::ColType;
         let config = test_config();
         let mut first_budget = test_budget(&config);
-        let mut first_storage = super::super::Storage::new(&config, &mut first_budget, 0).unwrap();
+        let first_storage = super::super::Storage::new(&config, &mut first_budget, 0).unwrap();
         let mut second_budget = test_budget(&config);
-        let mut second_storage =
-            super::super::Storage::new(&config, &mut second_budget, 0).unwrap();
+        let second_storage = super::super::Storage::new(&config, &mut second_budget, 0).unwrap();
         let first = first_storage
             .create_table(make_def("guarded", &[("id", ColType::Int4, false)]))
             .unwrap();

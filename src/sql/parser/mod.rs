@@ -161,6 +161,55 @@ pub(crate) enum Keyword {
     Reserved,
 }
 
+/// Whether `word` labels a target-list column only after `AS`. PostgreSQL 18
+/// accepts every other keyword as a bare label (`SELECT 1 asc`); these are its
+/// `AS_LABEL` keywords (src/include/parser/kwlist.h), which can continue the
+/// expression or the statement instead (`SELECT 1 WITH NO DATA`).
+fn requires_as_label(word: &str) -> bool {
+    matches!(
+        word,
+        "array"
+            | "as"
+            | "char"
+            | "character"
+            | "create"
+            | "day"
+            | "except"
+            | "fetch"
+            | "filter"
+            | "for"
+            | "from"
+            | "grant"
+            | "group"
+            | "having"
+            | "hour"
+            | "intersect"
+            | "into"
+            | "isnull"
+            | "limit"
+            | "minute"
+            | "month"
+            | "notnull"
+            | "offset"
+            | "on"
+            | "order"
+            | "over"
+            | "overlaps"
+            | "precision"
+            | "returning"
+            | "second"
+            | "to"
+            | "union"
+            | "varying"
+            | "where"
+            | "window"
+            | "with"
+            | "within"
+            | "without"
+            | "year"
+    )
+}
+
 /// Categorizes `word`, or `None` when it is unreserved or not a keyword at all.
 pub(crate) fn keyword_category(word: &str) -> Option<Keyword> {
     Some(match word {
@@ -374,6 +423,8 @@ pub struct Parser<'a> {
     arena: &'a Arena,
     /// Highest `$n` seen — the statement's parameter count.
     max_param: u32,
+    /// The first `$n` written and the byte offset of its `$`.
+    first_param: Option<(u32, usize)>,
     // Source positions of string tokens considered by stored enum inference.
     // Grammar literals keep their syntax and leave their parameter slot unused.
     string_parameters: &'a [usize],
@@ -842,6 +893,56 @@ pub(crate) fn parse_query_with_type_inputs<'a>(
 /// Analyze ordinary expression strings as parameters while preserving syntax
 /// that requires literal tokens, including JSON_TABLE paths and typed constants.
 /// Parameter positions are sorted source byte offsets; indices start at one.
+/// A query and the highest `$n` it references.
+pub(crate) fn parse_query_with_parameters<'a>(
+    sql: &'a str,
+    variables: &'a [NamedParameter<'a>],
+    arena: &'a Arena,
+) -> Result<(&'a Select<'a>, u32), super::eval::SqlError> {
+    let mut parser = Parser::new(sql, arena).map_err(|error| super::parse_error_to_sql(&error))?;
+    parser.named_parameters = variables;
+    let select = parser
+        .query_select()
+        .map_err(|error| super::parse_error_to_sql(&error))?;
+    let select = arena
+        .alloc(select)
+        .map_err(|_| crate::sql::query::arena_full_pub())?;
+    Ok((&*select, parser.max_param()))
+}
+
+/// PostgreSQL's 42P02 for the first `$n` in `sql`, a query that statement
+/// analyses without parameters (`CREATE VIEW`, or `CREATE TABLE AS` given
+/// none), positioned at the `$` when `sql` lies in the statement's text.
+pub(crate) fn reject_query_parameters<'a>(
+    sql: &'a str,
+    variables: &'a [NamedParameter<'a>],
+    arena: &'a Arena,
+) -> Result<(), super::eval::SqlError> {
+    let mark = arena.mark();
+    let first = Parser::new(sql, arena)
+        .map_err(|error| super::parse_error_to_sql(&error))
+        .and_then(|mut parser| {
+            parser.named_parameters = variables;
+            parser
+                .query_select()
+                .map_err(|error| super::parse_error_to_sql(&error))?;
+            Ok(parser.first_param)
+        });
+    // SAFETY: nothing allocated since `mark` outlives this function.
+    unsafe { arena.rewind_to(mark) };
+    match first? {
+        Some((index, at)) => Err(crate::sql::error_position::at_subject(
+            crate::sql_err!(
+                super::eval::sqlstate::UNDEFINED_PARAMETER,
+                "there is no parameter ${}",
+                index
+            ),
+            &sql[at..at + 1],
+        )),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn parse_query_with_string_parameters<'a>(
     sql: &'a str,
     arena: &'a Arena,
@@ -1288,6 +1389,7 @@ impl<'a> Parser<'a> {
             peek_at,
             arena,
             max_param: 0,
+            first_param: None,
             string_parameters: &[],
             previous_token: None,
             column_sources: None,
@@ -2493,16 +2595,117 @@ impl<'a> Parser<'a> {
                 detail: None,
             });
         }
+        self.explainable()?;
         let statement = self.statement()?;
-        if matches!(statement, Stmt::Explain { .. }) {
-            return Err(self.err_here("EXPLAIN cannot be nested"));
-        }
         let statement = self
             .arena
             .alloc(statement)
             .map(|statement| &*statement)
             .map_err(|_| self.err_here("statement too large"))?;
         Ok(Stmt::Explain { options, statement })
+    }
+
+    /// PostgreSQL's `ExplainableStmt`: a query, `INSERT`, `UPDATE`,
+    /// `DELETE`, `MERGE`, `DECLARE`, `CREATE TABLE ... AS`, `SELECT INTO`,
+    /// `CREATE MATERIALIZED VIEW`, `REFRESH MATERIALIZED VIEW` or `EXECUTE`.
+    /// Any other statement is a syntax error at the token where the grammar
+    /// leaves those forms: its first word, or for `CREATE` the word after the
+    /// optional persistence that names no table or materialized view, the
+    /// first column list entry that is not a bare name, or the first word
+    /// after the table's name and column list that cannot continue
+    /// `CREATE TABLE ... AS`.
+    fn explainable(&self) -> Result<(), ParseError> {
+        let mut lexer = self.lexer.clone();
+        let mut token = self.peeked;
+        let mut start = self.peek_at;
+        let mut end = self.lexer.token_end();
+        let fail = |token: Tok<'a>, start: usize, end: usize| {
+            if token == Tok::Eof {
+                ParseError {
+                    at: start,
+                    cursor: Some(start),
+                    hint: None,
+                    message: StackStr::from_str("syntax error at end of input"),
+                    near: None,
+                    detail: None,
+                    sqlstate: sqlstate::SYNTAX_ERROR,
+                }
+            } else {
+                self.syntax_error_near(start, end)
+            }
+        };
+        let mut next = |token: &mut Tok<'a>, start: &mut usize, end: &mut usize| {
+            *token = lexer
+                .next_token()
+                .map_err(|error| ParseError::lexical(error, self.text))?;
+            *start = lexer.token_start();
+            *end = lexer.token_end();
+            Ok::<(), ParseError>(())
+        };
+        let name = |token: Tok<'a>| matches!(token, Tok::Ident(_) | Tok::QuotedIdent(_));
+        match token {
+            Tok::Ident(
+                "select" | "table" | "values" | "with" | "insert" | "update" | "delete" | "merge"
+                | "declare" | "execute" | "refresh",
+            )
+            | Tok::Op("(") => Ok(()),
+            Tok::Ident("create") => {
+                next(&mut token, &mut start, &mut end)?;
+                match token {
+                    Tok::Ident("temp" | "temporary" | "unlogged") => {
+                        next(&mut token, &mut start, &mut end)?;
+                    }
+                    Tok::Ident("local" | "global") => {
+                        next(&mut token, &mut start, &mut end)?;
+                        if !matches!(token, Tok::Ident("temp" | "temporary")) {
+                            return Err(fail(token, start, end));
+                        }
+                        next(&mut token, &mut start, &mut end)?;
+                    }
+                    _ => {}
+                }
+                match token {
+                    Tok::Ident("materialized") => return Ok(()),
+                    Tok::Ident("table") => {}
+                    _ => return Err(fail(token, start, end)),
+                }
+                next(&mut token, &mut start, &mut end)?;
+                if token == Tok::Ident("if") {
+                    return Ok(());
+                }
+                if !name(token) {
+                    return Err(fail(token, start, end));
+                }
+                next(&mut token, &mut start, &mut end)?;
+                while token == Tok::Op(".") {
+                    next(&mut token, &mut start, &mut end)?;
+                    if !name(token) {
+                        return Err(fail(token, start, end));
+                    }
+                    next(&mut token, &mut start, &mut end)?;
+                }
+                if token == Tok::Op("(") {
+                    loop {
+                        next(&mut token, &mut start, &mut end)?;
+                        if !name(token) {
+                            return Err(fail(token, start, end));
+                        }
+                        next(&mut token, &mut start, &mut end)?;
+                        match token {
+                            Tok::Op(",") => {}
+                            Tok::Op(")") => break,
+                            _ => return Err(fail(token, start, end)),
+                        }
+                    }
+                    next(&mut token, &mut start, &mut end)?;
+                }
+                match token {
+                    Tok::Ident("as" | "using" | "with" | "on" | "tablespace") => Ok(()),
+                    _ => Err(fail(token, start, end)),
+                }
+            }
+            _ => Err(fail(token, start, end)),
+        }
     }
 
     fn statement(&mut self) -> Result<Stmt<'a>, ParseError> {
@@ -3355,6 +3558,7 @@ impl<'a> Parser<'a> {
                 grouping: grouping_written,
             },
             minmax_subquery: None,
+            instrument_origin: None,
             cursor_fraction: crate::sql::ast::CursorFraction::ALL,
         })
     }
@@ -3633,6 +3837,7 @@ impl<'a> Parser<'a> {
                 ..crate::sql::ast::WrittenQuery::PLAIN
             },
             minmax_subquery: None,
+            instrument_origin: None,
             cursor_fraction: crate::sql::ast::CursorFraction::ALL,
         })
     }
@@ -3666,6 +3871,7 @@ impl<'a> Parser<'a> {
                 locking: query.locking,
                 written: crate::sql::ast::WrittenQuery::PLAIN,
                 minmax_subquery: None,
+                instrument_origin: None,
                 cursor_fraction: crate::sql::ast::CursorFraction::ALL,
             }),
             _ => Err(self.err_here("query must end in SELECT, TABLE, or VALUES")),
@@ -3750,6 +3956,7 @@ impl<'a> Parser<'a> {
                 locking: &[],
                 written: crate::sql::ast::WrittenQuery::PLAIN,
                 minmax_subquery: None,
+                instrument_origin: None,
                 cursor_fraction: crate::sql::ast::CursorFraction::ALL,
             })
             .map_err(|_| self.arena_full("statement too large for SQL arena"))?;
@@ -3925,6 +4132,7 @@ impl<'a> Parser<'a> {
                 name,
                 columns: &[],
                 sql: sql.trim(),
+                execute: None,
                 with_data: true,
                 if_not_exists: false,
                 kind: CreateTableAsKind::SelectInto,
@@ -4073,6 +4281,7 @@ impl<'a> Parser<'a> {
                         ..crate::sql::ast::WrittenQuery::PLAIN
                     },
                     minmax_subquery: None,
+                    instrument_origin: None,
                     cursor_fraction: crate::sql::ast::CursorFraction::ALL,
                 },
             };
@@ -4134,6 +4343,7 @@ impl<'a> Parser<'a> {
                         ..crate::sql::ast::WrittenQuery::PLAIN
                     },
                     minmax_subquery: None,
+                    instrument_origin: None,
                     cursor_fraction: crate::sql::ast::CursorFraction::ALL,
                 };
                 let leaf = self.alloc_set(SetTree::Select(
@@ -4225,6 +4435,7 @@ impl<'a> Parser<'a> {
                 locking: &[],
                 written: crate::sql::ast::WrittenQuery::PLAIN,
                 minmax_subquery: None,
+                instrument_origin: None,
                 cursor_fraction: crate::sql::ast::CursorFraction::ALL,
             };
             return self.alloc_set(SetTree::Select(
@@ -5314,6 +5525,7 @@ impl<'a> Parser<'a> {
                 locking: &[],
                 written: crate::sql::ast::WrittenQuery::PLAIN,
                 minmax_subquery: None,
+                instrument_origin: None,
                 cursor_fraction: crate::sql::ast::CursorFraction::ALL,
             })
             .map_err(|_| self.arena_full("statement too large for SQL arena"))?;
@@ -10357,37 +10569,12 @@ impl<'a> Parser<'a> {
         if self.eat_ident("as")? {
             return Ok(Some(self.any_ident("alias")?));
         }
-        // Bare alias: an identifier that is not a clause keyword.
-        if let Tok::Ident(name) = self.peeked {
-            let reserved = matches!(
-                name,
-                "from"
-                    | "where"
-                    | "order"
-                    | "limit"
-                    | "group"
-                    | "having"
-                    | "union"
-                    | "intersect"
-                    | "except"
-                    | "window"
-                    | "for"
-                    | "fetch"
-                    | "into"
-                    | "and"
-                    | "or"
-                    | "is"
-                    | "as"
-                    | "asc"
-                    | "desc"
-                    | "offset"
-                    | "returning"
-                    | "on"
-            );
-            if !reserved {
-                self.advance()?;
-                return Ok(Some(name));
-            }
+        // Bare alias: PostgreSQL's `BareColLabel`.
+        if let Tok::Ident(name) = self.peeked
+            && !requires_as_label(name)
+        {
+            self.advance()?;
+            return Ok(Some(name));
         }
         if let Tok::QuotedIdent(name) = self.peeked {
             self.advance()?;

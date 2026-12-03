@@ -262,12 +262,18 @@ impl WriterProbe {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn fd(&self) -> Option<std::os::fd::RawFd> {
         self.client.pending_fd()
     }
 
-    pub(crate) fn wants_write(&self) -> bool {
-        self.client.pending_wants_write()
+    /// Watches the control request's socket on the reactor's queue.
+    pub(crate) fn watch(
+        &mut self,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
+        self.client.watch_pending(queue, token)
     }
 
     pub(super) fn set_admission(&mut self, admission: crate::object_store::RequestAdmission) {
@@ -432,7 +438,7 @@ mod tests {
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
-                    .set_read_timeout(Some(crate::test_wait::HANG))
+                    .set_read_timeout(Some(crate::test_wait::hang()))
                     .unwrap();
                 let mut head = Vec::new();
                 let mut part = [0u8; 4096];
@@ -446,7 +452,7 @@ mod tests {
                 assert!(head.contains("/writer-fence HTTP/1.1\r\n"));
                 assert!(head.contains("authorization: AWS4-HMAC-SHA256 "));
                 ready.send(()).unwrap();
-                held.recv_timeout(crate::test_wait::HANG).unwrap();
+                held.recv_timeout(crate::test_wait::hang()).unwrap();
                 let record = writer_fence_record("active", WriterToken(1));
                 let _ = write!(
                     stream,

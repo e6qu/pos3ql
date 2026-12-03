@@ -2,7 +2,9 @@
 
 pub(crate) mod crc32c;
 
+use crate::mem::mutex::{Mutex, MutexGuard};
 use crate::sql::eval::sqlstate;
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileExt;
@@ -25,9 +27,27 @@ use crate::util::StackStr;
 
 use crc32c::crc32c;
 
+thread_local! {
+    /// The journal position of the last commit the calling thread journaled
+    /// since [`begin_thread_commits`], or 0.
+    static THREAD_COMMIT_LSN: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Starts recording the commits the calling thread journals. A statement
+/// step runs on one thread, so what it records is the step's own commits.
+pub(crate) fn begin_thread_commits() {
+    THREAD_COMMIT_LSN.with(|lsn| lsn.set(0));
+}
+
+/// The journal position of the last commit the calling thread journaled
+/// since [`begin_thread_commits`].
+pub(crate) fn thread_commit_lsn() -> Option<u64> {
+    Some(THREAD_COMMIT_LSN.with(core::cell::Cell::get)).filter(|lsn| *lsn != 0)
+}
+
 /// On-disk record header length shared by recovery and logical decoding.
 pub(crate) const HEADER_LEN: usize = 24;
-pub(crate) const RECORD_VERSION: u8 = 35;
+pub(crate) const RECORD_VERSION: u8 = 36;
 
 /// One contiguous, committed journal range ready for immutable publication.
 /// Construction is private to the journal, so callers cannot pair an LSN with
@@ -1138,7 +1158,7 @@ impl DecodedEnum<'_> {
 }
 
 pub(crate) fn apply_enum_payload(
-    storage: &mut crate::storage::Storage,
+    storage: &crate::storage::Storage,
     payload: &[u8],
 ) -> Result<(), SqlError> {
     let definition = decode_enum_payload(payload)?;
@@ -2745,16 +2765,23 @@ const _: () = assert!(core::mem::size_of::<WalOp<'static>>() <= (32 << 10));
 
 pub struct Wal {
     file: File,
-    /// Bytes ready to become durable. Transactional work reaches this buffer
-    /// only through [`Self::commit_stage`], so one connection can never flush
-    /// another connection's uncommitted records.
-    buffer: FixedBuf,
+    capacity: u64,
+    /// The durable buffer and its position, shared by every committer; one
+    /// lock keeps the single commit order.
+    journal: Mutex<Journal>,
     /// One fixed staging buffer per possible active connection. A stage is
     /// claimed lazily by transaction id and released at commit or rollback.
+    /// Only the step running its transaction uses a claimed stage.
     stages: Vec<TransactionStage>,
+}
+
+struct Journal {
+    /// Bytes ready to become durable. Transactional work reaches this buffer
+    /// only through [`Wal::commit_stage`], so one connection can never flush
+    /// another connection's uncommitted records.
+    buffer: FixedBuf,
     /// File offset where the next buffered byte lands.
     write_offset: u64,
-    capacity: u64,
     last_lsn: u64,
     dirty: bool,
     /// First LSN of the batch currently buffered (for segment upload).
@@ -2764,7 +2791,13 @@ pub struct Wal {
 }
 
 struct TransactionStage {
-    transaction_id: u32,
+    /// The claiming transaction, or zero while free. Claimed by
+    /// compare-and-swap; released after the buffer is cleared.
+    transaction_id: AtomicU32,
+    state: Mutex<StageState>,
+}
+
+struct StageState {
     database: crate::storage::DatabaseOid,
     buffer: FixedBuf,
 }
@@ -2896,30 +2929,43 @@ impl Wal {
         let mut stages = Vec::with_capacity(config.max_connections as usize);
         for _ in 0..config.max_connections {
             stages.push(TransactionStage {
-                transaction_id: 0,
-                database: crate::storage::DatabaseOid::POSTGRES,
-                buffer: FixedBuf::new(budget, "transaction_wal_stage", config.wal_buffer_bytes)?,
+                transaction_id: AtomicU32::new(0),
+                state: Mutex::new(StageState {
+                    database: crate::storage::DatabaseOid::POSTGRES,
+                    buffer: FixedBuf::new(
+                        budget,
+                        "transaction_wal_stage",
+                        config.wal_buffer_bytes,
+                    )?,
+                }),
             });
         }
         Ok(Self {
             file,
-            buffer: FixedBuf::new(budget, "wal_buffer", config.wal_buffer_bytes)?,
-            stages,
-            write_offset: 0,
             capacity,
-            last_lsn: 0,
-            dirty: false,
-            batch_first_lsn: 0,
-            batch_start_offset: 0,
+            journal: Mutex::new(Journal {
+                buffer: FixedBuf::new(budget, "wal_buffer", config.wal_buffer_bytes)?,
+                write_offset: 0,
+                last_lsn: 0,
+                dirty: false,
+                batch_first_lsn: 0,
+                batch_start_offset: 0,
+            }),
+            stages,
         })
     }
 
+    fn journal(&self) -> MutexGuard<'_, Journal> {
+        self.journal.lock().expect("WAL journal lock poisoned")
+    }
+
     pub fn last_lsn(&self) -> u64 {
-        self.last_lsn
+        self.journal().last_lsn
     }
 
     pub fn used_bytes(&self) -> u64 {
-        self.write_offset + self.buffer.len() as u64
+        let journal = self.journal();
+        journal.write_offset + journal.buffer.len() as u64
     }
 
     pub fn capacity_bytes(&self) -> u64 {
@@ -2935,13 +2981,14 @@ impl Wal {
         floor: u64,
         mut apply: impl for<'a> FnMut(u64, &'a [u8]) -> Result<(), SqlError>,
     ) -> Result<(), WalSetupError> {
-        self.buffer.clear();
+        let journal = self.journal.get_mut().expect("WAL journal lock poisoned");
+        journal.buffer.clear();
         let mut file_offset = 0u64; // next byte to read from the file
         let mut parsed_offset = 0u64;
         let mut last_seen_lsn = 0u64;
         let mut pending: Vec<(u64, Vec<u8>)> = Vec::new();
         'outer: loop {
-            let space = self.buffer.writable();
+            let space = journal.buffer.writable();
             if space.is_empty() {
                 // A record larger than the buffer can never be written by
                 // append(), so this is corruption; stop here.
@@ -2958,11 +3005,11 @@ impl Wal {
             if n == 0 {
                 break;
             }
-            self.buffer.advance(n);
+            journal.buffer.advance(n);
             file_offset += n as u64;
 
             loop {
-                let data = self.buffer.readable();
+                let data = journal.buffer.readable();
                 if data.len() < HEADER_LEN {
                     continue 'outer;
                 }
@@ -2980,7 +3027,7 @@ impl Wal {
                 else {
                     break 'outer;
                 };
-                if payload_len > self.buffer.capacity() - HEADER_LEN {
+                if payload_len > journal.buffer.capacity() - HEADER_LEN {
                     // A damaged length is not proof that the configured buffer
                     // shrank. Check the claimed record without growing it.
                     let mut checksum = crc32c::Crc32c::new();
@@ -3036,7 +3083,7 @@ impl Wal {
                 last_seen_lsn = lsn;
                 pending.push((lsn, data[16..total].to_vec()));
                 parsed_offset += total as u64;
-                self.buffer.consume(total);
+                journal.buffer.consume(total);
                 if !matches!(kind, KIND_COMMIT | KIND_PREPARE_TRANSACTION) {
                     continue;
                 }
@@ -3046,12 +3093,12 @@ impl Wal {
                         apply(*record_lsn, record).map_err(WalSetupError::Replay)?;
                     }
                 }
-                self.last_lsn = lsn;
-                self.write_offset = parsed_offset;
+                journal.last_lsn = lsn;
+                journal.write_offset = parsed_offset;
                 pending.clear();
             }
         }
-        self.buffer.clear();
+        journal.buffer.clear();
         Ok(())
     }
 
@@ -3062,37 +3109,59 @@ impl Wal {
         );
         self.stages
             .iter()
-            .position(|stage| stage.transaction_id == transaction_id)
+            .position(|stage| stage.transaction_id.load(Ordering::Acquire) == transaction_id)
     }
 
-    fn stage_index_or_claim(&mut self, transaction_id: u32) -> Result<usize, SqlError> {
+    fn stage_state(&self, index: usize) -> MutexGuard<'_, StageState> {
+        self.stages[index]
+            .state
+            .lock()
+            .expect("WAL stage lock poisoned")
+    }
+
+    /// The stage of `transaction_id`, locked, claiming a free one first.
+    fn claim_stage(
+        &self,
+        transaction_id: u32,
+    ) -> Result<(usize, MutexGuard<'_, StageState>), SqlError> {
         if let Some(index) = self.stage_index(transaction_id) {
-            if self.stages[index].database != crate::sql::execution_database_oid() {
+            let state = self.stage_state(index);
+            if state.database != crate::sql::execution_database_oid() {
                 return Err(sql_err!(
                     sqlstate::INVALID_TRANSACTION_TERMINATION,
                     "transaction WAL cannot cross database catalogs"
                 ));
             }
-            return Ok(index);
+            return Ok((index, state));
         }
-        let Some(index) = self
-            .stages
-            .iter()
-            .position(|stage| stage.transaction_id == 0)
-        else {
-            return Err(sql_err!(
-                sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                "concurrent WAL staging exceeds max_connections ({})",
-                self.stages.len()
-            ));
-        };
-        self.stages[index].transaction_id = transaction_id;
-        self.stages[index].database = crate::sql::execution_database_oid();
-        self.stages[index].buffer.clear();
-        Ok(index)
+        for (index, stage) in self.stages.iter().enumerate() {
+            if stage
+                .transaction_id
+                .compare_exchange(0, transaction_id, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                let mut state = self.stage_state(index);
+                state.database = crate::sql::execution_database_oid();
+                state.buffer.clear();
+                return Ok((index, state));
+            }
+        }
+        Err(sql_err!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "concurrent WAL staging exceeds max_connections ({})",
+            self.stages.len()
+        ))
     }
 
-    pub(crate) fn select_database(&mut self, database: crate::storage::DatabaseOid) {
+    /// Frees a stage whose buffer is empty; the caller holds its lock.
+    fn release_stage(&self, index: usize, state: &mut StageState) {
+        state.buffer.clear();
+        self.stages[index]
+            .transaction_id
+            .store(0, Ordering::Release);
+    }
+
+    pub(crate) fn select_database(&self, database: crate::storage::DatabaseOid) {
         crate::sql::set_execution_database_oid(database);
     }
 
@@ -3100,13 +3169,15 @@ impl Wal {
     /// this to discard only their own tail.
     pub fn stage_mark(&self, transaction_id: u32) -> usize {
         self.stage_index(transaction_id)
-            .map_or(0, |index| self.stages[index].buffer.mark())
+            .map_or(0, |index| self.stage_state(index).buffer.mark())
     }
 
     #[cfg(test)]
-    pub(crate) fn staged_bytes_for_tests(&self, transaction_id: u32) -> &[u8] {
+    pub(crate) fn staged_bytes_for_tests(&self, transaction_id: u32) -> Vec<u8> {
         self.stage_index(transaction_id)
-            .map_or(&[], |index| self.stages[index].buffer.readable())
+            .map_or_else(Vec::new, |index| {
+                self.stage_state(index).buffer.readable().to_vec()
+            })
     }
 
     /// Current record/byte totals in one transaction's private stage.
@@ -3116,7 +3187,8 @@ impl Wal {
         let Some(index) = self.stage_index(transaction_id) else {
             return (0, 0);
         };
-        let staged = self.stages[index].buffer.readable();
+        let state = self.stage_state(index);
+        let staged = state.buffer.readable();
         let mut offset = 0usize;
         let mut records = 0u64;
         while offset < staged.len() {
@@ -3153,28 +3225,29 @@ impl Wal {
             })
     }
 
-    pub fn truncate_stage(&mut self, transaction_id: u32, mark: usize) {
+    pub fn truncate_stage(&self, transaction_id: u32, mark: usize) {
         let Some(index) = self.stage_index(transaction_id) else {
             debug_assert_eq!(mark, 0);
             return;
         };
-        self.stages[index].buffer.truncate_to(mark);
-        if self.stages[index].buffer.is_empty() {
-            self.stages[index].transaction_id = 0;
+        let mut state = self.stage_state(index);
+        state.buffer.truncate_to(mark);
+        if state.buffer.is_empty() {
+            self.release_stage(index, &mut state);
         }
     }
 
-    pub fn discard_stage(&mut self, transaction_id: u32) {
+    pub fn discard_stage(&self, transaction_id: u32) {
         if let Some(index) = self.stage_index(transaction_id) {
-            self.stages[index].buffer.clear();
-            self.stages[index].transaction_id = 0;
+            let mut state = self.stage_state(index);
+            self.release_stage(index, &mut state);
         }
     }
 
     /// Resolve a shared reservation before claiming a transaction stage. Failure
     /// must reach the caller's existing staging-error rollback path.
     pub(crate) fn stage_reserved(
-        &mut self,
+        &self,
         transaction_id: u32,
         position: crate::storage::ReservedLogPosition,
         operation: &WalOp,
@@ -3186,38 +3259,41 @@ impl Wal {
     /// provisional: commit rewrites staged records into commit order before
     /// their CRCs are finalized in the durable batch.
     pub(crate) fn stage(
-        &mut self,
+        &self,
         transaction_id: u32,
         provisional_lsn: u64,
         operation: &WalOp,
     ) -> Result<(), SqlError> {
+        crate::sql::step_gate::assert_journal_owner("a journal record");
         let fresh = self.stage_index(transaction_id).is_none();
-        let index = self.stage_index_or_claim(transaction_id)?;
+        let (_, mut state) = self.claim_stage(transaction_id)?;
         if fresh {
             append_record(
-                &mut self.stages[index].buffer,
+                &mut state.buffer,
                 provisional_lsn,
                 &WalOp::DatabaseScope {
                     oid: crate::sql::execution_database_oid().get(),
                 },
             )?;
         }
-        append_record(&mut self.stages[index].buffer, provisional_lsn, operation)
+        append_record(&mut state.buffer, provisional_lsn, operation)
     }
 
     /// Publishes exactly one transaction's staged records into the durable
     /// batch, assigning monotonically increasing commit-order LSNs. Returns
     /// the last assigned LSN, or `lsn_floor` for a transaction with no WAL.
-    pub fn commit_stage(&mut self, transaction_id: u32, lsn_floor: u64) -> Result<u64, SqlError> {
+    pub fn commit_stage(&self, transaction_id: u32, lsn_floor: u64) -> Result<u64, SqlError> {
         self.commit_stage_with_transaction_identity(transaction_id, lsn_floor, false)
     }
 
     pub(crate) fn commit_stage_with_transaction_identity(
-        &mut self,
+        &self,
         transaction_id: u32,
         lsn_floor: u64,
         assigned_transaction_identity: bool,
     ) -> Result<u64, SqlError> {
+        crate::sql::step_gate::assert_commit_owner("a journal commit");
+
         self.finish_stage(
             transaction_id,
             lsn_floor,
@@ -3231,15 +3307,15 @@ impl Wal {
     }
 
     pub(crate) fn prepare_stage(
-        &mut self,
+        &self,
         metadata: crate::sql::two_phase::PreparedTransactionMetadata,
         lsn_floor: u64,
         records: &mut FixedBuf,
     ) -> Result<u64, SqlError> {
         if self.stage_index(metadata.transaction_id).is_none() {
-            let index = self.stage_index_or_claim(metadata.transaction_id)?;
+            let (_, mut state) = self.claim_stage(metadata.transaction_id)?;
             append_record(
-                &mut self.stages[index].buffer,
+                &mut state.buffer,
                 lsn_floor,
                 &WalOp::DatabaseScope {
                     oid: metadata.database.get(),
@@ -3261,7 +3337,7 @@ impl Wal {
     }
 
     fn finish_stage(
-        &mut self,
+        &self,
         transaction_id: u32,
         lsn_floor: u64,
         boundary: &WalOp<'_>,
@@ -3270,13 +3346,15 @@ impl Wal {
         let Some(index) = self.stage_index(transaction_id) else {
             return Ok(lsn_floor);
         };
-        let staged_len = self.stages[index].buffer.len();
+        // Lock order: a stage, then the journal.
+        let mut stage = self.stage_state(index);
+        let staged_len = stage.buffer.len();
         if staged_len == 0 {
-            self.stages[index].buffer.clear();
-            self.stages[index].transaction_id = 0;
+            self.release_stage(index, &mut stage);
             return Ok(lsn_floor);
         }
-        let staged = self.stages[index].buffer.readable();
+        let mut journal = self.journal();
+        let staged = stage.buffer.readable();
         let mut record_count = 0_u64;
         let mut staged_offset = 0;
         while staged_offset < staged_len {
@@ -3302,16 +3380,16 @@ impl Wal {
             .and_then(|lsn| lsn.checked_add(1))
             .ok_or_else(|| sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "WAL LSN space exhausted"))?;
         let boundary_bytes = HEADER_LEN + encoded_payload_len(boundary);
-        if self.buffer.capacity() - self.buffer.len() < staged_len + boundary_bytes {
+        if journal.buffer.capacity() - journal.buffer.len() < staged_len + boundary_bytes {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "transaction exceeds wal_buffer_bytes ({}); raise it or commit in smaller batches",
-                self.buffer.capacity()
+                journal.buffer.capacity()
             ));
         }
-        if self
+        if journal
             .write_offset
-            .checked_add(self.buffer.len() as u64)
+            .checked_add(journal.buffer.len() as u64)
             .and_then(|used| used.checked_add((staged_len + boundary_bytes) as u64))
             .is_none_or(|used| used > self.capacity)
         {
@@ -3321,16 +3399,16 @@ impl Wal {
             ));
         }
         assert!(
-            self.buffer.is_empty(),
+            journal.buffer.is_empty(),
             "a prior committed WAL batch must be flushed before another commit"
         );
         assert!(
-            lsn_floor >= self.last_lsn,
+            lsn_floor >= journal.last_lsn,
             "commit LSN floor must not regress"
         );
 
-        let durable_mark = self.buffer.mark();
-        let appended = self.buffer.append(self.stages[index].buffer.readable());
+        let durable_mark = journal.buffer.mark();
+        let appended = journal.buffer.append(stage.buffer.readable());
         assert!(
             appended,
             "stage size was checked against durable buffer capacity"
@@ -3340,7 +3418,7 @@ impl Wal {
         let mut offset = durable_mark;
         while offset < durable_mark + staged_len {
             let payload_len = u32::from_le_bytes(
-                self.buffer.filled_mut()[offset + 4..offset + 8]
+                journal.buffer.filled_mut()[offset + 4..offset + 8]
                     .try_into()
                     .expect("record header is complete"),
             ) as usize;
@@ -3350,7 +3428,7 @@ impl Wal {
                 "staged WAL contains a complete encoded record"
             );
             next_lsn += 1;
-            let filled = self.buffer.filled_mut();
+            let filled = journal.buffer.filled_mut();
             filled[offset + 8..offset + 16].copy_from_slice(&next_lsn.to_le_bytes());
             let crc = crc32c(&filled[offset + 4..offset + total]);
             filled[offset..offset + 4].copy_from_slice(&crc.to_le_bytes());
@@ -3359,7 +3437,7 @@ impl Wal {
         assert_eq!(next_lsn + 1, final_lsn);
         if let Some(records) = captured_records.as_mut() {
             records.clear();
-            let durable = self.buffer.readable();
+            let durable = journal.buffer.readable();
             let mut at = durable_mark;
             while at < durable_mark + staged_len {
                 let payload_len =
@@ -3383,15 +3461,16 @@ impl Wal {
         // A transaction becomes replayable only when its typed terminal marker
         // is present. Recovery retains prepare batches and applies commit
         // batches; a torn prefix is neither.
-        append_record(&mut self.buffer, final_lsn, boundary)?;
-        if staged_len > 0 && self.batch_first_lsn == 0 {
-            self.batch_first_lsn = lsn_floor + 1;
-            self.batch_start_offset = self.write_offset + durable_mark as u64;
+        append_record(&mut journal.buffer, final_lsn, boundary)?;
+        if staged_len > 0 && journal.batch_first_lsn == 0 {
+            journal.batch_first_lsn = lsn_floor + 1;
+            journal.batch_start_offset = journal.write_offset + durable_mark as u64;
         }
-        self.last_lsn = final_lsn;
-        self.dirty = true;
-        self.stages[index].buffer.clear();
-        self.stages[index].transaction_id = 0;
+        journal.last_lsn = final_lsn;
+        journal.dirty = true;
+        drop(journal);
+        self.release_stage(index, &mut stage);
+        THREAD_COMMIT_LSN.with(|lsn| lsn.set(lsn.get().max(final_lsn)));
         Ok(final_lsn)
     }
 
@@ -3399,9 +3478,10 @@ impl Wal {
     /// tests; transactional SQL must use [`Self::stage`] and
     /// [`Self::commit_stage`].
     #[cfg(test)]
-    pub(crate) fn append_committed(&mut self, lsn: u64, operation: &WalOp) -> Result<(), SqlError> {
-        if self.write_offset
-            + self.buffer.len() as u64
+    pub(crate) fn append_committed(&self, lsn: u64, operation: &WalOp) -> Result<(), SqlError> {
+        let mut journal = self.journal();
+        if journal.write_offset
+            + journal.buffer.len() as u64
             + (HEADER_LEN + encoded_payload_len(operation)) as u64
             > self.capacity
         {
@@ -3410,26 +3490,27 @@ impl Wal {
                 "WAL journal is full; run CHECKPOINT (or raise wal_bytes)"
             ));
         }
-        assert!(lsn > self.last_lsn, "LSNs must be strictly increasing");
-        if self.batch_first_lsn == 0 {
-            self.batch_first_lsn = lsn;
-            self.batch_start_offset = self.write_offset + self.buffer.len() as u64;
+        assert!(lsn > journal.last_lsn, "LSNs must be strictly increasing");
+        if journal.batch_first_lsn == 0 {
+            journal.batch_first_lsn = lsn;
+            journal.batch_start_offset = journal.write_offset + journal.buffer.len() as u64;
         }
-        append_record(&mut self.buffer, lsn, operation)?;
-        self.last_lsn = lsn;
-        self.dirty = true;
+        append_record(&mut journal.buffer, lsn, operation)?;
+        journal.last_lsn = lsn;
+        journal.dirty = true;
         Ok(())
     }
 
     /// The committed range awaiting immutable publication.
     pub fn last_committed_batch(&self) -> Option<CommittedBatch> {
-        if self.batch_first_lsn == 0 {
+        let journal = self.journal();
+        if journal.batch_first_lsn == 0 {
             return None;
         }
         Some(CommittedBatch {
-            first_lsn: self.batch_first_lsn,
-            start: self.batch_start_offset,
-            end: self.write_offset,
+            first_lsn: journal.batch_first_lsn,
+            start: journal.batch_start_offset,
+            end: journal.write_offset,
         })
     }
 
@@ -3437,10 +3518,13 @@ impl Wal {
     /// upload batch (the marker is cleared once its bytes are uploaded). Zero
     /// when nothing awaits upload.
     pub fn pending_batch_bytes(&self) -> u64 {
-        if self.batch_first_lsn == 0 {
+        let journal = self.journal();
+        if journal.batch_first_lsn == 0 {
             return 0;
         }
-        self.write_offset.saturating_sub(self.batch_start_offset)
+        journal
+            .write_offset
+            .saturating_sub(journal.batch_start_offset)
     }
 
     /// Reads `len` bytes at file `offset` into `out` (for segment upload).
@@ -3461,9 +3545,13 @@ impl Wal {
         mut apply: impl FnMut(u64, &[u8]) -> Result<(), SqlError>,
     ) -> Result<Option<u64>, SqlError> {
         scratch.clear();
+        let (write_offset, record_limit) = {
+            let journal = self.journal();
+            (journal.write_offset, journal.buffer.capacity())
+        };
         let mut offset = 0u64;
         let mut previous_lsn = 0u64;
-        while offset < self.write_offset {
+        while offset < write_offset {
             let mut header = [0u8; HEADER_LEN];
             self.file
                 .read_exact_at(&mut header, offset)
@@ -3476,10 +3564,10 @@ impl Wal {
                     "corrupt durable WAL record length"
                 )
             })?;
-            if total > self.buffer.capacity()
+            if total > record_limit
                 || offset
                     .checked_add(total as u64)
-                    .is_none_or(|end| end > self.write_offset)
+                    .is_none_or(|end| end > write_offset)
                 || lsn <= previous_lsn
             {
                 return Err(sql_err!(
@@ -3533,45 +3621,47 @@ impl Wal {
     /// Makes everything appended so far durable. Aborts the process on I/O
     /// failure: the in-memory state is already ahead of the journal, and
     /// restart-with-replay is the only consistent way forward.
-    pub fn commit(&mut self) {
-        if !self.dirty {
+    pub fn commit(&self) {
+        let mut journal = self.journal();
+        if !journal.dirty {
             return;
         }
-        self.flush_buffer();
+        self.flush_buffer(&mut journal);
         if !fsync_durable(self.file.as_raw_fd()) {
             die("pos3ql: WAL fsync failed; aborting for consistency\n");
         }
-        self.dirty = false;
+        journal.dirty = false;
     }
 
     /// After a checkpoint made everything up to the current LSN durable in
     /// object storage, the journal restarts from the beginning. Stale bytes
     /// beyond the new tail are defused by the monotonic-LSN replay rule.
-    pub fn reset_after_checkpoint(&mut self) {
-        self.buffer.clear();
-        self.write_offset = 0;
-        self.dirty = false;
-        self.batch_first_lsn = 0;
-        self.batch_start_offset = 0;
+    pub fn reset_after_checkpoint(&self) {
+        let mut journal = self.journal();
+        journal.buffer.clear();
+        journal.write_offset = 0;
+        journal.dirty = false;
+        journal.batch_first_lsn = 0;
+        journal.batch_start_offset = 0;
     }
 
     /// Clears the current batch marker after its bytes were captured for
     /// upload, so the next transaction starts a fresh segment.
-    pub fn clear_batch_marker(&mut self) {
-        self.batch_first_lsn = 0;
+    pub fn clear_batch_marker(&self) {
+        self.journal().batch_first_lsn = 0;
     }
 
-    fn flush_buffer(&mut self) {
-        if self.buffer.is_empty() {
+    fn flush_buffer(&self, journal: &mut Journal) {
+        if journal.buffer.is_empty() {
             return;
         }
-        let data = self.buffer.readable();
-        if self.file.write_all_at(data, self.write_offset).is_err() {
+        let data = journal.buffer.readable();
+        if self.file.write_all_at(data, journal.write_offset).is_err() {
             die("pos3ql: WAL write failed; aborting for consistency\n");
         }
-        self.write_offset += data.len() as u64;
+        journal.write_offset += data.len() as u64;
         let n = data.len();
-        self.buffer.consume(n);
+        journal.buffer.consume(n);
     }
 }
 
@@ -15555,7 +15645,7 @@ mod tests {
         let config = test_config(&dir);
         let mut budget = Budget::new(1 << 20);
         {
-            let mut wal = Wal::open(&config, &mut budget).unwrap();
+            let wal = Wal::open(&config, &mut budget).unwrap();
             wal.append_committed(
                 1,
                 &WalOp::SetRoleSetting {
@@ -15645,7 +15735,7 @@ mod tests {
         };
         let mut budget = Budget::new(1 << 20);
         {
-            let mut wal = Wal::open(&config, &mut budget).unwrap();
+            let wal = Wal::open(&config, &mut budget).unwrap();
             wal.append_committed(
                 1,
                 &WalOp::BrinMaintenance {
@@ -15845,9 +15935,10 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("pos3ql-wal-{}-{}", std::process::id(), name));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir.to_str().unwrap().to_string()
+        crate::config::unique_test_dir(&format!("wal-{name}"))
+            .to_str()
+            .unwrap()
+            .to_string()
     }
 
     fn sample_exclusion_options() -> crate::storage::ExclusionKeyOptions {
@@ -17375,7 +17466,7 @@ mod tests {
             column: crate::storage::SqlName::parse("id").unwrap(),
         };
         {
-            let mut wal = Wal::open(&config, &mut budget).unwrap();
+            let wal = Wal::open(&config, &mut budget).unwrap();
             wal.append_committed(
                 1,
                 &WalOp::CreateTable {
@@ -17852,7 +17943,7 @@ mod tests {
         column_mapping[1] = 1;
         let mut budget = Budget::new(1 << 20);
         {
-            let mut wal = Wal::open(&config, &mut budget).unwrap();
+            let wal = Wal::open(&config, &mut budget).unwrap();
             wal.append_committed(
                 1,
                 &WalOp::BeginTableRewrite {
@@ -19137,7 +19228,7 @@ mod tests {
         let config = test_config(&dir);
         let mut budget = Budget::new(1 << 20);
         {
-            let mut wal = Wal::open(&config, &mut budget).unwrap();
+            let wal = Wal::open(&config, &mut budget).unwrap();
             wal.stage(
                 11,
                 1,
@@ -19439,7 +19530,7 @@ mod tests {
         let mut config = test_config(&dir);
         config.max_connections = 2;
         let mut budget = Budget::new(1 << 20);
-        let mut wal = Wal::open(&config, &mut budget).unwrap();
+        let wal = Wal::open(&config, &mut budget).unwrap();
         let operation = WalOp::Delete {
             schema: "public",
             table: "t",
@@ -19561,7 +19652,7 @@ mod tests {
             let config = test_config(&dir);
             let mut budget = Budget::new(1 << 20);
             {
-                let mut wal = Wal::open(&config, &mut budget).unwrap();
+                let wal = Wal::open(&config, &mut budget).unwrap();
                 wal.append_committed(
                     1,
                     &WalOp::Commit {
@@ -19606,7 +19697,7 @@ mod tests {
         let large_start;
         {
             let mut budget = Budget::new(1 << 20);
-            let mut wal = Wal::open(&config, &mut budget).unwrap();
+            let wal = Wal::open(&config, &mut budget).unwrap();
             wal.append_committed(
                 1,
                 &WalOp::Delete {
@@ -19628,7 +19719,7 @@ mod tests {
                 },
             )
             .unwrap();
-            large_start = wal.buffer.len();
+            large_start = wal.journal().buffer.len();
             wal.append_committed(
                 3,
                 &WalOp::Upsert {
@@ -19688,7 +19779,7 @@ mod tests {
         let config = test_config(&dir);
         let mut budget = Budget::new(1 << 20);
         {
-            let mut wal = Wal::open(&config, &mut budget).unwrap();
+            let wal = Wal::open(&config, &mut budget).unwrap();
             wal.append_committed(
                 1,
                 &WalOp::Delete {
@@ -19772,7 +19863,7 @@ mod tests {
         let config = test_config(&dir);
         let mut budget = Budget::new(1 << 20);
         {
-            let mut wal = Wal::open(&config, &mut budget).unwrap();
+            let wal = Wal::open(&config, &mut budget).unwrap();
             for lsn in 1..=5 {
                 wal.append_committed(
                     lsn,
@@ -19812,7 +19903,7 @@ mod tests {
         let config = test_config(&dir);
         let mut budget = Budget::new(1 << 20);
         {
-            let mut wal = Wal::open(&config, &mut budget).unwrap();
+            let wal = Wal::open(&config, &mut budget).unwrap();
             for lsn in 1..=10 {
                 wal.append_committed(
                     lsn,
@@ -19890,7 +19981,7 @@ mod tests {
         let mut config = test_config(&dir);
         config.wal_bytes = 256;
         let mut budget = Budget::new(1 << 20);
-        let mut wal = Wal::open(&config, &mut budget).unwrap();
+        let wal = Wal::open(&config, &mut budget).unwrap();
         let mut lsn = 0;
         let err = loop {
             lsn += 1;
@@ -19920,7 +20011,7 @@ mod tests {
         let mut config = test_config(&dir);
         config.wal_buffer_bytes = 128;
         let mut budget = Budget::new(1 << 20);
-        let mut wal = Wal::open(&config, &mut budget).unwrap();
+        let wal = Wal::open(&config, &mut budget).unwrap();
         let big = [0u8; 256];
         let err = wal
             .append_committed(
@@ -19944,7 +20035,7 @@ mod tests {
         let dir = temp_dir("noalloc");
         let config = test_config(&dir);
         let mut budget = Budget::new(1 << 20);
-        let mut wal = Wal::open(&config, &mut budget).unwrap();
+        let wal = Wal::open(&config, &mut budget).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             for lsn in 1..=16 {
                 wal.stage(
@@ -19971,7 +20062,7 @@ mod tests {
         let dir = temp_dir("committed-cursor");
         let config = test_config(&dir);
         let mut budget = Budget::new(1 << 20);
-        let mut wal = Wal::open(&config, &mut budget).unwrap();
+        let wal = Wal::open(&config, &mut budget).unwrap();
         wal.stage(
             1,
             1,

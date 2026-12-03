@@ -27,9 +27,7 @@ use std::sync::Arc;
 use super::index_paths::aggregate::{hash_agg_set_limits, hash_choose_num_partitions};
 use crate::mem::lease_pool::{LeaseError, LeasePool, MutableSlice};
 use crate::sql::eval::{SqlError, sqlstate};
-use crate::sql::query::postgres_memory::{
-    HashAggMemory, HashAggSizing, MemoryStep, UnknownChunkLimit,
-};
+use crate::sql::query::postgres_memory::{HashAggMemory, HashAggSizing, MemoryStep};
 use crate::sql::query::simplehash::SimpleHash;
 use crate::sql::query::transition_memory::TransitionLog;
 use crate::sql_err;
@@ -62,27 +60,6 @@ fn pool_full(error: LeaseError) -> SqlError {
     )
 }
 
-/// Fails once a context whose chunk limit the model does not know took a
-/// request that limit decides for. After a hash aggregate built under
-/// `work_mem` below 1MB earlier in the session, aset.c may hand the meta
-/// context that aggregate's work context, smaller chunk limit and all; the
-/// transition values' context is a work context of its own, whose limit
-/// `work_mem` gives when aset.c creates it and an earlier context's when it
-/// recycles one. pos3ql does not track which context the freelist returns.
-fn check_context_reuse(memory: &HashAggMemory) -> Result<(), SqlError> {
-    match memory.unknown_chunk_limit() {
-        None => Ok(()),
-        Some(UnknownChunkLimit::Meta) => Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "the memory of a hash aggregate after an earlier hash aggregate of this session ran with work_mem below 1MB is not supported: PostgreSQL reuses that aggregate's memory context, which pos3ql does not model; start a new session, or run every hash aggregate of the session with work_mem of at least 1MB"
-        )),
-        Some(UnknownChunkLimit::Transition) => Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "the memory of a hash aggregate whose transition values take more than 1kB under work_mem below 1MB, or after an earlier hash aggregate of this session ran with work_mem below 1MB, is not supported: PostgreSQL may reuse another memory context for them, which pos3ql does not model; run the hash aggregates of the session with work_mem of at least 1MB"
-        )),
-    }
-}
-
 /// How a hash aggregate's groups are keyed.
 pub(super) trait GroupKeys {
     /// The hash `TupleHashTableHash` gives the row's keys.
@@ -98,10 +75,6 @@ pub(super) trait GroupKeys {
     /// when the keys know.
     fn transition_steps(&self, _row: &[u8]) -> Option<&[MemoryStep]> {
         None
-    }
-    /// Whether [`Self::transition_steps`] knows the rows' steps.
-    fn knows_transition_steps(&self) -> bool {
-        false
     }
 }
 
@@ -494,21 +467,9 @@ impl<K: GroupKeys> HashAgg<K> {
         sizing: HashAggSizing,
         pool: &Arc<LeasePool>,
     ) -> Result<Self, SqlError> {
-        let memory = HashAggMemory::new(sizing).ok_or_else(|| {
-            sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "a hash aggregate grouping by {} columns is not supported",
-                sizing.columns
-            )
-        })?;
-        if sizing.input_driven && !keys.knows_transition_steps() {
-            return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "the memory of a hash aggregate whose transition states allocate as their input arrives is not modelled here"
-            ));
-        }
-        crate::sql::guc::note_hash_aggregate();
-        check_context_reuse(&memory)?;
+        // Transition states that allocate as their input arrives count
+        // only when the keys know their steps.
+        let memory = HashAggMemory::new(sizing);
         Ok(Self {
             keys,
             memory,
@@ -563,7 +524,6 @@ impl<K: GroupKeys> HashAgg<K> {
                 if let Some(steps) = self.keys.transition_steps(row) {
                     self.memory.advance(steps);
                 }
-                check_context_reuse(&self.memory)?;
             } else {
                 self.spill_row(hash, row)?;
             }
@@ -593,7 +553,6 @@ impl<K: GroupKeys> HashAgg<K> {
         if let Some(steps) = self.keys.transition_steps(row) {
             self.memory.advance(steps);
         }
-        check_context_reuse(&self.memory)?;
         if new.is_some() && self.memory.spilled() {
             self.enter_spill_mode()?;
         }
@@ -824,17 +783,11 @@ impl GroupKeys for ProjectedKeys<'_> {
             catalog: Some(&catalog),
             scratch: self.arena,
         };
-        crate::sql::query::postgres_memory::projected_tuple_len(
+        Ok(crate::sql::query::postgres_memory::projected_tuple_len(
             Some(&sizing),
             row,
             Some(self.columns),
-        )
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "a hash aggregate grouping by a value without a PostgreSQL storage size is not supported"
-                )
-            })
+        ))
     }
 
     fn spill_len(&mut self, row: &[u8]) -> Result<usize, SqlError> {
@@ -886,10 +839,6 @@ impl GroupKeys for IndexedKeys<'_> {
 
     fn transition_steps(&self, row: &[u8]) -> Option<&[MemoryStep]> {
         self.transitions.map(|log| log.row(Self::index(row)))
-    }
-
-    fn knows_transition_steps(&self) -> bool {
-        self.transitions.is_some()
     }
 }
 

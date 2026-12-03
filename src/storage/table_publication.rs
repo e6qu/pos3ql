@@ -1,7 +1,7 @@
 //! Publish a table shape and its dependent names under one set of owners.
 
 use super::catalog_sources::{CatalogObjectIdentity, CatalogObjectSlot};
-use super::row_ownership::{LockWait, try_mutex};
+use super::row_ownership::{LockWait, try_mutex, try_write};
 use super::table_definitions::{
     DefinitionState, PreparedDefinitionReplacements, TableDefinitionRevision, TableIdentity,
 };
@@ -740,7 +740,7 @@ impl DefinitionPublication {
             let table = &storage.tables[slot];
             let lifecycle = try_mutex(&table.lifecycle, "table lifecycle lock poisoned")?;
             let definition = table.definition.try_write_for_batch()?;
-            let publication = try_mutex(&table.publication, "table publication lock poisoned")?;
+            let publication = try_write(&table.publication, "table publication lock poisoned")?;
             owners.slots[slot] = Some(TableOwner {
                 definition,
                 publication,
@@ -1282,7 +1282,7 @@ mod tests {
     fn fixture() -> (Storage, usize, usize, usize) {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let parent = storage
             .create_table(make_def(
                 "publication_parent",
@@ -1401,7 +1401,7 @@ mod tests {
 
     #[test]
     fn dependent_publication_composes_two_sources_into_one_target_generation() {
-        let (mut storage, parent, child, other) = fixture();
+        let (storage, parent, child, other) = fixture();
         {
             let revision = storage.reserve_table_definition_revision().unwrap();
             let mut owner = storage.tables[child].definition_mut(revision);
@@ -1508,7 +1508,7 @@ mod tests {
                     None
                 );
                 assert!(storage.tables[slot].lifecycle.try_lock().is_ok());
-                assert!(storage.tables[slot].publication.try_lock().is_ok());
+                assert!(storage.tables[slot].publication.try_write().is_ok());
             }
             storage
                 .lock_table(10, child, TableLockMode::AccessShare, false)
@@ -1638,7 +1638,7 @@ mod tests {
                     && [parent, child].into_iter().all(|slot| {
                         storage.tables[slot].lifecycle.try_lock().is_ok()
                             && storage.tables[slot].definition.test_write().is_ok()
-                            && storage.tables[slot].publication.try_lock().is_ok()
+                            && storage.tables[slot].publication.try_write().is_ok()
                     })
                     && (blocked == 0 || storage.type_catalog.try_lock().is_ok())
                     && (blocked == 1 || storage.comments.try_lock().is_ok())
@@ -1750,7 +1750,7 @@ mod tests {
             let waiting = waited(&storage, before);
             let released = waiting
                 && storage.tables[parent].definition.test_write().is_ok()
-                && storage.tables[parent].publication.try_lock().is_ok()
+                && storage.tables[parent].publication.try_write().is_ok()
                 && storage.type_catalog.try_lock().is_ok()
                 && storage.comments.try_lock().is_ok();
             let old = retained.fkeys()[0].parent.as_str() == "publication_parent";
@@ -2050,7 +2050,7 @@ mod tests {
         }
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let child = storage
             .create_table(make_def(
                 "publication_release_child",

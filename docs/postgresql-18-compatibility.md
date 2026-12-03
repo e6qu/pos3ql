@@ -388,6 +388,30 @@ those workflows, not every library feature.
   result data`, and `INTO` without `RETURNING` with `INTO used with a command
   that cannot return data`. As in PostgreSQL, extra result columns are
   ignored and targets without a column become NULL.
+- A volatile routine called in an `INSERT ... SELECT` source's output list,
+  `WHERE`, inner join condition, correlated subquery, derived table, `VALUES`
+  list, view, `WITH` query read once or rule action sees the rows the
+  statement inserted before the row it runs for, as PostgreSQL pulls the
+  source one row at a time: with `f()` counting `t`'s rows, `INSERT INTO t
+  SELECT f() FROM (VALUES (1), (2)) v` inserts 0 and 1. A source's `LIMIT`
+  stops reading rows once it has them, so `INSERT INTO t SELECT g, f() FROM
+  generate_series(1, 5) g WHERE g(g) LIMIT 2` calls `g` and `f` twice each,
+  and an `OFFSET` row runs its calls without being inserted. An uncorrelated
+  subquery runs once before the first row. Sorts, windows, aggregates and
+  `DISTINCT` compute their input first, as in PostgreSQL; a grouped query's
+  output calls outside aggregates run as each group is inserted. The same holds for
+  a data-modifying `WITH` query in a routine body, trigger or `DO` block,
+  whose PL/pgSQL calls run as at top level. A `WITH` query the source reads
+  more than once runs its calls as its first reader reads each row, and the
+  other readers read the same rows: `WITH c AS (SELECT f() AS n FROM s)
+  INSERT INTO t SELECT n FROM c UNION ALL SELECT n FROM c` inserts 0, 1, 2,
+  then 0, 1, 2 again. When a later reader needs the query whole (`SELECT
+  count(*) FROM c`), its calls still run before the first row is inserted.
+  A routine body's `INSERT ... SELECT` that reads a data-modifying `WITH`
+  query writes each row after the query's step that returned it, as at top
+  level: `WITH w AS (INSERT INTO t SELECT f() FROM s RETURNING a) INSERT
+  INTO t SELECT a FROM w` in a PL/pgSQL or SQL function, with `f` counting
+  `t`'s rows, gives 0, 2, 4.
 - `FOR target IN INSERT | UPDATE | DELETE | MERGE ... RETURNING ... LOOP`
   and the same through `FOR ... IN EXECUTE` run the statement to completion
   before the first iteration, as PostgreSQL does, so the loop body sees
@@ -1457,6 +1481,16 @@ Background maintenance runs between client messages and while idle, yields to
 queries while it waits for storage, and never removes data active readers,
 prepared transactions or backups need. At 85% heap use eligible writes can wait
 (`Extension`/`CacheCapacity`) for space; reads and commits keep running.
+A statement that ran beside others on the [SQL workers](operations.md#sql-workers)
+and reaches what must run alone (a volatile call, a utility command in a
+trigger body, DDL, a serializable commit with changes) briefly waits
+(`Extension`/`ExclusiveStep`) to rerun or resume alone; its results are
+unchanged.
+With object storage on, a commit that finds every `commit_queue_slots` slot
+holding an earlier commit waits (`Extension`/`CommitQueueSlot`) until one is
+returned, and one that would overflow `wal_upload_buffer_bytes` waits for the
+pending upload; neither fails. Only a single transaction whose journal alone
+exceeds `wal_upload_buffer_bytes` fails, with `54000` naming the setting.
 Journal positions and internal counters never wrap: running out of journal
 positions returns `54000` (`WAL LSN space exhausted`) and catalog reservation
 errors name the exhausted OID range; the [durable format guide](durable-format.md)
@@ -1472,14 +1506,15 @@ messages are:
 | Message | Example cause |
 |---|---|
 | `expression wait requires an owned invocation log` | A routine call that waits inside an expression no saved statement owns, such as a SQL-language function body replayed by its caller in retained `AFTER` trigger work |
-| `SQL row expression requires retained write progress` | A write without row progress (a data-modifying `WITH` inside a routine body) that changed one row, then calls a function for the next row that must wait |
+| `routine call cannot resume a write that changed data outside the rows it keeps` | A routine call that stops a write after the write changed data that is neither in a row it keeps nor in a trigger firing it can rerun on the engine; rolling that change back would hide it from the call, and keeping it would repeat it |
+| `routine call cannot resume a write that changed foreign rows` | A routine call that stops a write outside any row after the write changed a foreign table's remote rows, which a rollback cannot undo |
 | `expression restart requires owned volatile values` | Restarting would repeat an unsaved `random()` or clock value |
 
 Constraint triggers deferred to `COMMIT` also return `0A000` for a reached
 literal of an array of a named domain, such as
 `PERFORM cardinality('{1}'::positive_integer[])`. The
 [execution model](architecture.md#execution-model) lists which paths pause;
-[PLAN.md](../PLAN.md#pause-and-resume-every-query-path) tracks the rest.
+[PLAN.md](../PLAN.md#pause-and-resume-the-remaining-paths) tracks the rest.
 
 ## Full-text search languages
 
@@ -1577,53 +1612,52 @@ Differential fixture
 sample words of every language, configurations, dictionary DDL and psql's
 describe output with PostgreSQL 18.6.
 
-## Stored value forms (TOAST)
+## Large values and their size (TOAST)
 
-PostgreSQL stores a wide value compressed (pglz) or out of line (TOAST, "The
-Oversized-Attribute Storage Technique"), and passes that stored datum on
-unchanged; functions such as `pg_column_size` report its stored size. pos3ql
-models the same forms:
+PostgreSQL stores a wide value compressed (pglz or lz4) or out of line in a
+side table (TOAST, "The Oversized-Attribute Storage Technique"). Which of
+those it chose is an internal detail: it never changes a query's result.
+pos3ql does not track it. A value is the same value wherever it came from,
+and every function sees only its contents.
 
-- A stored row over 2032 bytes keeps its widest values compressed or out of
-  line as `heap_toast_insert_or_update` stores them; `pg_column_size`,
-  `relpages` and `ANALYZE` read the stored forms (`966`). A row too wide for a
-  heap page after toasting fails with `row is too big` (`986`). A `tsquery`
-  has plain storage and stays as formed.
-- A stored value keeps its form through column references, binary-coercible
-  casts, `COALESCE`, `NULLIF`, `GREATEST`, `LEAST`, `CASE`, derived tables,
-  sorts, joins, partition scans, `INSERT ... SELECT`, `CREATE TABLE AS`,
-  `REFRESH MATERIALIZED VIEW`, `MERGE` and `UPDATE` (`967`-`969`). pglz reads
-  a `tsvector`, `path` or `polygon` in its stored binary form. A PL/pgSQL
-  special variable such as `TG_TABLE_NAME` and a scalar subquery's value are
-  formed anew, and a datum of unknown form that neither pglz nor lz4 could
-  compress is stored as one formed anew (`981`, `239`).
-- A whole-row reference, `ROW(...)`, a field of either, and a stored
-  composite with its fields (nested composites and array elements included)
-  keep their stored forms (`987`, `990`). A dropped column of a table row type
-  stored before `ALTER TABLE ... DROP COLUMN` is sized by the layout the table
-  keeps when it was fixed-width by-value.
-- A PL/pgSQL variable keeps the datum it is given (`datumTransfer`): a simple
-  expression's result keeps the header the expression gave it (`y := 'lit'`
-  reads 7 bytes, `z := v || ''` 9), a copy of a variable keeps that variable's
-  form, and a query's result (`SELECT INTO`, a `FOR` or `FETCH` row, a
-  procedure's outputs) is read from a result tuple, which packs a short value
-  (`SELECT 'lit' INTO a` reads 4) and keeps a stored value's form (`SELECT big
-  INTO w` reads 44). Records keep their fields' forms, and `FOR` loops over
-  static or `EXECUTE` queries keep each row's forms (`992`).
-- A routine's parameters hold the datums their caller passes (`psize(s)`
-  reads 6, `psize('lit')` 7, `psize(big)` 44), also across retained inputs,
-  saved invocation logs and suspended calls; a binary-coercible conversion
-  keeps the form and a cast function forms a new datum (`psize(c)` of a
-  `char(3)` reads 6). A value a query forms anew, such as `SELECT big || ''
-  INTO w`, reads 3004 through `FOR`, `EXECUTE ... INTO` and `FETCH`, and a
-  cursor's rows keep the forms its query gave them (`992`).
-- `UPDATE ... FROM` and `MERGE` keep the source column's stored form as it
-  reaches a row trigger. View triggers receive a flattened `OLD` row and
-  the written forms in `NEW`. A row moved to another partition carries its
-  value forms into the destination's insert triggers (`1014`).
+What pos3ql keeps from PostgreSQL's behavior is what a client can observe:
 
-Forms pos3ql does not carry yet fail with `0A000` wherever the form decides a
-size; [PLAN.md](../PLAN.md#close-application-compatibility-gaps) lists them.
+- A row whose values do not fit a heap page even after PostgreSQL would
+  compress and move them out of line fails with `row is too big` (SQLSTATE
+  `54000`, `986`). pos3ql decides this when the row is written, from the
+  values themselves: it sizes each value as PostgreSQL would form it, applies
+  the `heap_toast_insert_or_update` rules (the 2032-byte threshold, pglz
+  compression, `ALTER TABLE ... SET STORAGE` and `SET COMPRESSION`), and
+  fails if the row still exceeds a page. A column set to `lz4`, whose
+  compressed size pos3ql does not compute, is never refused.
+- A btree entry over 2,704 bytes fails with `index row size ... exceeds btree
+  version 4 maximum 2704` (`989`), also decided from the entry's value. An
+  entry that fits only if PostgreSQL compresses a value whose compression
+  pos3ql does not model fails with `0A000`.
+
+### What `pg_column_size` reports
+
+`pg_column_size(x)` reports the size pos3ql holds the value in, not the size
+PostgreSQL stored. For a fixed-width type that is its width (4 for `int4`).
+For a variable-length type such as `text`, `bytea` or `numeric` it is the
+payload plus a 4-byte length header, and for a `cstring` the raw length plus
+one. A value is never reported compressed or as a pointer to a side table.
+
+PostgreSQL reports the stored size, which is smaller when the value was
+compressed or short enough for a 1-byte header:
+
+```sql
+CREATE TABLE t (v text);
+INSERT INTO t VALUES (repeat('x', 3000));
+SELECT pg_column_size(v), length(v) FROM t;
+-- PostgreSQL: far under 3000 | 3000  (pglz compressed the value)
+-- pos3ql:     3004 | 3000
+```
+
+Use `length`, `octet_length` or `pg_column_size(x) > 0` to test a value, not
+an exact `pg_column_size` of a stored column. Sizes are not part of the
+[public interface](../PLAN.md#the-public-interface); `relpages`, the sizes in
+`ANALYZE`, and the figures of `EXPLAIN ANALYZE` are likewise pos3ql's own.
 
 ## Physical access paths
 
@@ -1641,9 +1675,32 @@ A query reading one table, a join of analyzed tables, and the scan of an
 costs and return rows in that plan's order; `EXPLAIN` prints the same plan.
 [Query planning](query-planning.md) lists the covered shapes, the figures
 `EXPLAIN ANALYZE` and `BUFFERS` report, and the planner settings. Where
-PostgreSQL could choose a path pos3ql does not model, `EXPLAIN` fails with
-`0A000` naming the shape, for example `EXPLAIN of a scan of one table with a
-GiST index is not supported`.
+PostgreSQL could choose a path pos3ql does not model, `EXPLAIN` prints the plan
+pos3ql runs, with pos3ql's own costs and figures, in PostgreSQL's format. Plans,
+costs and `EXPLAIN` figures are not part of the compatibility promise; results,
+errors and the output format are. `EXPLAIN` accepts the statements
+PostgreSQL's grammar explains (`SELECT`, `VALUES`, `TABLE`, `INSERT`,
+`UPDATE`, `DELETE`, `MERGE`, `DECLARE`, `EXECUTE`, `CREATE TABLE AS`,
+`SELECT INTO`, `CREATE MATERIALIZED VIEW` and `REFRESH MATERIALIZED VIEW`)
+and raises PostgreSQL's syntax error at any other.
+
+`CREATE TABLE name [(columns)] AS EXECUTE prepared [(arguments)] [WITH [NO]
+DATA]` fills a new table from a prepared query, as PostgreSQL does: for
+example, after `PREPARE q(int) AS SELECT * FROM t WHERE a >= $1`, `CREATE
+TABLE recent AS EXECUTE q(10)` completes as `SELECT n`, and with `WITH NO
+DATA` as `SELECT 0`. The table's existence is checked first (`IF NOT EXISTS`
+skips with a notice, even for a missing prepared statement), then the
+statement, its arguments, and that it is a `SELECT`, `VALUES` or set query
+(`42809`, "prepared statement is not a SELECT"). `EXPLAIN` prints the
+prepared statement's plan. `EXPLAIN ANALYZE` of one whose prepared statement
+is an `INSERT`, `UPDATE`, `DELETE` or `MERGE` runs the write, as PostgreSQL
+does: with `RETURNING`, its rows fill the new table (`PREPARE upd AS UPDATE t
+SET b = b || '!' RETURNING a, b`, then `EXPLAIN ANALYZE CREATE TABLE changed
+AS EXECUTE upd`); without it, the write runs and no table is created. A
+PL/pgSQL dynamic `EXECUTE 'CREATE TABLE r AS EXECUTE q(1)'` works too, and
+`GET DIAGNOSTICS n = ROW_COUNT` after it, or after any `CREATE TABLE AS`, is
+the number of rows stored. Inside a function, `CREATE TABLE t AS SELECT x, $1`
+reads the function's variable `x` and first parameter.
 
 Index names describe SQL behavior, not PostgreSQL's page layout; native index
 callbacks are not available. MVCC visibility and SQL rechecks decide every
@@ -1773,7 +1830,7 @@ Exhaustion returns `54000` naming the pool, before any partial effect.
 | `result_stream_bytes` (required; starter 256 KiB, minimum 64 KiB) | Read position of each large `SELECT` from one table, builtin set-returning functions or a join of them that resumes row by row, including a paged portal between its `Execute` messages; a larger estimate, or a stream that outgrows it while opening, spools the result instead; a stream that outgrows it after its first row fails with `54000` naming the setting |
 | `result_stream_slots` (required; starter 2, at least 1) | Result streams per connection: one running statement plus suspended paged portals. A paged portal opened while every slot is held buffers in `portal_result_bytes` |
 | `txn_rows`, `copy_transition_bytes` (256 KiB default) | Streamed COPY statement-trigger inputs per connection |
-| `commit_queue_slots` | Commits waiting for durability |
+| `commit_queue_slots` | Commits waiting for durability; a commit that finds every slot taken waits for one (`Extension`/`CommitQueueSlot`) |
 | `memtable_bytes` (≤ `u32::MAX`) | Two heap buffers are reserved; reclamation returns `54000` while both are retained |
 | `object_store_get_slots`, `object_store_put_slots`, `object_store_block_put_slots`, `wal_upload_buffer_bytes` | Concurrent object-store requests; see [object storage](object-storage.md) |
 | `statement_restart_waits` (optional, default 64) | Blocks one statement's restarts may download, per read owner, before a restart without progress reads the rest synchronously; see [execution model](architecture.md#execution-model) |
@@ -1804,21 +1861,13 @@ workspace of `work_arena_bytes`, fixed at startup. Exhausting any of these
 fails with `54000` naming it, whatever `work_mem` says; raise the reservation
 and restart.
 
-After a session runs or explains a hash aggregate (a hashed `GROUP BY` or
-`DISTINCT`) with `work_mem` below 1MB, PostgreSQL may reuse that
-aggregate's memory for a later one, changing its row order in ways pos3ql
-cannot follow. From the next statement on, such a later hash aggregate
-fails with `0A000` ("the memory of a hash aggregate after an earlier hash
-aggregate of this session ran with work_mem below 1MB is not supported")
-while its table is small. For example:
-
-```sql
-SET work_mem = '64kB';
-EXPLAIN SELECT DISTINCT a FROM big;   -- plans a 64kB hash aggregate
-SELECT DISTINCT a FROM big;           -- 0A000 once its table outgrows 1 kB
-```
-
-Start a new session, or keep `work_mem` at 1MB or more, to avoid it.
+A hash aggregate (a hashed `GROUP BY` or `DISTINCT`) is sized by pos3ql's own
+memory accounting against `work_mem`, whatever its grouping columns and
+aggregates. After a session runs one with `work_mem` below 1MB, PostgreSQL may
+reuse that aggregate's memory for a later one, which changes the later one's
+`EXPLAIN ANALYZE` memory figures and its row order without `ORDER BY`; pos3ql
+does not follow that reuse, so its figures and that unspecified order are its
+own. Add `ORDER BY` when the order matters.
 
 ### Planner settings
 
@@ -1914,10 +1963,11 @@ PostgreSQL physical standby cannot replay pos3ql's journal.
   expected-failure budget.
 
 Unfinished work is tracked in PLAN.md:
-[running SQL on several CPU workers](../PLAN.md#run-sql-on-several-cpu-workers)
-(SQL currently uses one CPU worker while object-store I/O overlaps),
-[pausing every query path](../PLAN.md#pause-and-resume-every-query-path), and
-[closing application compatibility gaps](../PLAN.md#close-application-compatibility-gaps).
+[matching PostgreSQL at the public interface](../PLAN.md#match-postgresql-at-the-public-interface),
+[running SQL on a reloadable pool of CPU workers](../PLAN.md#run-sql-on-a-reloadable-pool-of-cpu-workers)
+(reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY FROM`, `SET` and savepoints still run alone),
+[pausing the remaining paths](../PLAN.md#pause-and-resume-the-remaining-paths), and
+[implementing refused features](../PLAN.md#implement-refused-features).
 
 ## Extensions
 
@@ -1975,7 +2025,8 @@ read `FOR UPDATE` and each is changed with `... WHERE ctid = $1`. A direct
 or a stored generated column, runs row by row (`differential_exact/506`). A
 grouped query whose keys and `WHERE` ship is sent as one grouped remote query
 (`507`); joins are not sent, so a foreign table joined with other relations is
-read whole and joined here, and `EXPLAIN` of such a query fails with `0A000`.
+read whole and joined here, and `EXPLAIN` of such a query prints that join over
+the `Foreign Scan`.
 Connection options beyond host, hostaddr, port, dbname, user, password,
 connect_timeout, application_name and sslmode fail with `HV00D`; the host must
 be a numeric address ([B-351](../BUGS.md)). A failed connection reports

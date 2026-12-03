@@ -1,12 +1,14 @@
-//! One SQL CPU worker driven by socket readiness and fixed connection slots.
+//! The reactor: socket readiness, fixed connection slots, and the SQL CPU
+//! workers that run connection steps.
 //!
 //! Eligible reads, uploads and commit waits retain their buffers while the
-//! reactor runs other connections and bounded maintenance. State-changing and
-//! some metadata reads still finish synchronously; this is not a CPU worker pool.
+//! reactor runs other connections and bounded maintenance. Each reactor turn
+//! hands its queued connection steps to the SQL workers as one batch and
+//! waits for it; the steps take the execution gate one at a time.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -19,6 +21,8 @@ use crate::pg::auth::{AuthMode, SCRAM_ITERATIONS, ScramServer};
 use crate::pg::conn::{After, AuthContext, CancelRequest, Conn, PendingResponse};
 use crate::sql::{CheckpointBeat, Engine, ExecutionIdentity, QueryWorkspaceId};
 
+mod workers;
+
 const LISTENER_TOKEN: u64 = u64::MAX;
 const SHUTDOWN_TOKEN: u64 = u64::MAX - 1;
 /// First reactor token for durable block-store in-flight GET sockets.
@@ -30,7 +34,9 @@ const OPERATIONS_LISTENER_TOKEN: u64 = u64::MAX - 2_000_000;
 const WRITER_PROBE_TOKEN: u64 = u64::MAX - 3_000_000;
 const OPERATIONS_TOKEN_BASE: u64 = 1 << 63;
 const OPERATIONS_REQUEST_BYTES: usize = 2048;
-const OPERATIONS_RESPONSE_BYTES: usize = 16 * 1024;
+/// The `/metrics` body: fixed series plus three per SQL worker.
+const METRICS_BODY_BYTES: usize = 12_000 + crate::config::MAX_SQL_WORKERS * 240;
+const OPERATIONS_RESPONSE_BYTES: usize = METRICS_BODY_BYTES + 4 * 1024;
 
 /// A deadline prevents incoming traffic from bypassing maintenance backoff.
 #[derive(Default)]
@@ -85,6 +91,74 @@ static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// reactor. -1 until installed.
 static SHUTDOWN_PIPE_WRITE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+/// The self-pipe signal handlers write to. It is created once per process and
+/// never closed, so a handler can never write to a number another owner has
+/// reused, and each server reuses it instead of leaking a new pipe. Both ends
+/// are nonblocking: a full pipe already wakes the reactor, so a handler never
+/// blocks on it.
+struct SignalPipe {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+static SIGNAL_PIPE: std::sync::OnceLock<SignalPipe> = std::sync::OnceLock::new();
+
+fn signal_pipe() -> std::io::Result<&'static SignalPipe> {
+    if let Some(pipe) = SIGNAL_PIPE.get() {
+        return Ok(pipe);
+    }
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let pipe = unsafe {
+        SignalPipe {
+            read: OwnedFd::from_raw_fd(fds[0]),
+            write: OwnedFd::from_raw_fd(fds[1]),
+        }
+    };
+    for fd in [fds[0], fds[1]] {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0
+                || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
+                || libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    // Servers start one at a time (`ServerClaim`), so this pipe is the one.
+    Ok(SIGNAL_PIPE.get_or_init(|| pipe))
+}
+
+/// Discards wake-up bytes; the signal flags carry the requests.
+fn drain_signal_pipe(read: BorrowedFd<'_>) {
+    let mut buffer = [0u8; 64];
+    while unsafe { libc::read(read.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+}
+
+/// Signals and the self-pipe above are process-wide, so a process runs one
+/// server at a time: a second `Server::new` fails rather than take them over.
+static SERVER_CLAIMED: AtomicBool = AtomicBool::new(false);
+
+struct ServerClaim;
+
+impl ServerClaim {
+    fn take() -> Result<Self, ServerSetupError> {
+        if SERVER_CLAIMED.swap(true, Ordering::SeqCst) {
+            return Err(ServerSetupError::AlreadyRunning);
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for ServerClaim {
+    fn drop(&mut self) {
+        SERVER_CLAIMED.store(false, Ordering::SeqCst);
+    }
+}
+
 extern "C" fn on_signal(_sig: libc::c_int) {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
     let fd = SHUTDOWN_PIPE_WRITE.load(Ordering::SeqCst);
@@ -115,6 +189,19 @@ pub struct Server {
     free: FixedVec<u32>,
     query_workspaces: QueryWorkspaceLeases,
     query_dispatches: QueryDispatchQueue,
+    /// The dispatches of the batch the workers run, and what each returned.
+    batch: FixedVec<QueryDispatch>,
+    batch_outcomes: FixedVec<Option<QueryDispatchCompletion>>,
+    workers: workers::SqlWorkers,
+    /// One engine handle per SQL worker; worker `i` runs its steps on
+    /// `worker_engines[i]`.
+    worker_engines: FixedVec<Engine>,
+    /// Whether the reactor engine holds a borrowed query workspace
+    /// ([`Server::with_reactor_workspace`]).
+    reactor_workspace: bool,
+    /// Waiter wake-ups requested while the reactor held a borrowed
+    /// workspace; they run once it is back in the pool.
+    reactor_wakes: ReactorWakes,
     engine: Engine,
     /// Random key sent in BackendKeyData (16 bytes; protocol 3.0 gets the
     /// first 4). A matching CancelRequest interrupts a parked statement.
@@ -126,11 +213,14 @@ pub struct Server {
     /// Server-side TLS configuration, built at startup when `tls_on`.
     tls_config: Option<std::sync::Arc<rustls::ServerConfig>>,
     /// Read end of the shutdown self-pipe.
-    shutdown_read: i32,
-    /// One registered socket per fixed durable-block GET slot.
-    block_read_fds: FixedVec<Option<i32>>,
-    background_io_fds: FixedVec<Option<i32>>,
-    writer_probe_fd: Option<i32>,
+    shutdown_read: BorrowedFd<'static>,
+    /// Fixed durable-block GET slots and background request slots. Each
+    /// request's socket carries its own registration (`io::Watched`), so the
+    /// reactor never holds a number its owner may already have closed.
+    block_read_slots: usize,
+    background_io_slots: usize,
+    /// Whether the last reconciliation watched a block read.
+    block_reads_watched: bool,
     read_capacity_generation: u64,
     subscriptions: FixedVec<SubscriptionWorker>,
     operations_listener: Option<TcpListener>,
@@ -143,7 +233,14 @@ pub struct Server {
     ownership_ready: bool,
     credentials_ready: bool,
     credential_reload_pending: bool,
+    /// A reload arrived while a credential reload was in progress; it
+    /// rereads the credential file once that one settles.
+    credential_reload_queued: bool,
     credentials_file: crate::util::StackStr<{ crate::object_store::CREDENTIAL_FILE_BYTES }>,
+    /// The configuration file a reload rereads for `sql_workers`.
+    config_file: crate::util::StackStr<{ crate::config::CONFIG_PATH_BYTES }>,
+    /// Last, so it is dropped after every field that uses the signals.
+    _claim: ServerClaim,
 }
 
 struct Slot {
@@ -183,6 +280,104 @@ enum QueryDispatchKind {
         lock_generation: u64,
         retry_io_waiters: bool,
     },
+}
+
+/// The strongest waiter wake-up requested inside a borrowed-workspace
+/// scope: an I/O wake also retries lock waiters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReactorWakes {
+    None,
+    Lock,
+    Io,
+}
+
+impl ReactorWakes {
+    const fn with(self, retry_io_waiters: bool) -> Self {
+        if retry_io_waiters || matches!(self, Self::Io) {
+            Self::Io
+        } else {
+            Self::Lock
+        }
+    }
+}
+
+/// One batch of dispatches lent to the SQL workers while the reactor waits.
+///
+/// The reactor does not touch a worker's engine handle or a dispatched
+/// connection until [`workers::SqlWorkers::run_batch`] returns. Each worker
+/// runs its steps on its own handle and each batch item is a distinct
+/// connection, so a step has its handle and its connection to itself. The
+/// step runs with its connection's SQL thread-locals
+/// ([`Conn::enter_thread`]).
+struct DispatchStep<'a> {
+    engines: *mut Engine,
+    slots: *mut Slot,
+    dispatches: *const QueryDispatch,
+    outcomes: *mut Option<QueryDispatchCompletion>,
+    cancel_key: &'a [u8; 16],
+    auth: &'a AuthContext,
+    tls_config: Option<&'a std::sync::Arc<rustls::ServerConfig>>,
+}
+
+// Each item is run once, by one worker on that worker's own engine handle.
+unsafe impl Sync for DispatchStep<'_> {}
+
+impl workers::BatchStep for DispatchStep<'_> {
+    fn exclusive(&self, index: usize) -> bool {
+        // Only the worker that claimed this item reads its connection.
+        let dispatch = unsafe { *self.dispatches.add(index) };
+        unsafe { &(*self.slots.add(dispatch.owner)).conn }.needs_exclusive_step()
+    }
+
+    fn run(&self, worker: usize, index: usize) {
+        // The batch holds distinct connections, and a worker runs one step
+        // at a time on its own handle.
+        let dispatch = unsafe { *self.dispatches.add(index) };
+        let engine = unsafe { &mut *self.engines.add(worker) };
+        let conn = unsafe { &mut (*self.slots.add(dispatch.owner)).conn };
+        let exclusive = !crate::sql::step_gate::in_shared_step();
+        if exclusive {
+            conn.note_exclusive_step();
+        }
+        conn.enter_thread();
+        engine.select_query_workspace(dispatch.workspace);
+        engine.resume_carry(core::mem::take(&mut conn.engine_carry));
+        engine.bind_query_connection(conn.id());
+        crate::wal::begin_thread_commits();
+        crate::sql::lock::begin_step(engine.lock_generation());
+        let response = match dispatch.kind {
+            QueryDispatchKind::Readable => {
+                Some(conn.on_readable(engine, self.cancel_key, self.auth, self.tls_config))
+            }
+            QueryDispatchKind::Retry {
+                lock_generation,
+                retry_io_waiters,
+            } => conn.retry_parked(engine, self.cancel_key, lock_generation, retry_io_waiters),
+        };
+        let outcome = response.map(|response| QueryDispatchCompletion {
+            owner: dispatch.owner,
+            generation: dispatch.generation,
+            workspace: dispatch.workspace,
+            identity: engine.execution_identity(),
+            // The response waits for this step's own last commit to become
+            // durable; commits of steps beside it are theirs to wait for.
+            required_lsn: crate::wal::thread_commit_lsn().or_else(|| {
+                conn.txn
+                    .staged_commit()
+                    .filter(|staged| staged.barrier == crate::sql::txn::CommitBarrier::Journal)
+                    .map(|staged| staged.lsn)
+            }),
+            response,
+            cancel_request: conn.take_cancel_request(),
+        });
+        if exclusive {
+            conn.note_exclusive_step();
+        }
+        crate::sql::lock::end_step();
+        conn.leave_thread();
+        conn.engine_carry = engine.finish_step();
+        unsafe { *self.outcomes.add(index) = outcome };
+    }
 }
 
 /// Startup-bounded FIFO between reactor readiness and engine execution.
@@ -384,6 +579,8 @@ struct OperationsMetrics {
     http_errors: u64,
     credential_reload_successes: u64,
     credential_reload_failures: u64,
+    sql_workers_reload_successes: u64,
+    sql_workers_reload_failures: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -415,10 +612,13 @@ struct SubscriptionWorker {
     bootstrap: SubscriptionBootstrapWork,
     name: Option<crate::storage::SqlName>,
     definition: Option<SubscriptionBinding>,
-    registered_fd: Option<i32>,
+    /// Whether `client`'s socket is registered on the reactor. The worker
+    /// deregisters it before the client closes it.
+    registered: bool,
     want_write: bool,
     retry_at: Option<std::time::Instant>,
-    registered_sql_fd: Option<i32>,
+    /// Whether `sql`'s socket is registered on the reactor.
+    sql_registered: bool,
     sql_want_write: bool,
     /// The client runs DROP SUBSCRIPTION's publisher slot drop.
     slot_drop: bool,
@@ -769,11 +969,50 @@ impl From<crate::sql::SubscriptionRuntime> for SubscriptionBinding {
     }
 }
 
+/// The I/O failure that ended [`Server::run`] and the reactor operation it
+/// ended. Formatting it allocates nothing: the operating system's text for
+/// the error is not rendered, only its kind and number.
+pub struct RunError {
+    pub operation: &'static str,
+    pub error: std::io::Error,
+}
+
+impl std::fmt::Display for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}: kind={:?} os_error={:?}",
+            self.operation,
+            self.error.kind(),
+            self.error.raw_os_error()
+        )
+    }
+}
+
+impl std::fmt::Debug for RunError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+/// Names the reactor operation an I/O result belongs to.
+trait During<T> {
+    fn during(self, operation: &'static str) -> Result<T, RunError>;
+}
+
+impl<T> During<T> for std::io::Result<T> {
+    fn during(self, operation: &'static str) -> Result<T, RunError> {
+        self.map_err(|error| RunError { operation, error })
+    }
+}
+
 #[derive(Debug)]
 pub enum ServerSetupError {
     Budget(BudgetError),
     Io(&'static str, std::io::Error),
     Engine(crate::sql::EngineSetupError),
+    /// Another server in this process holds the signal handlers.
+    AlreadyRunning,
 }
 
 impl std::fmt::Display for ServerSetupError {
@@ -782,6 +1021,7 @@ impl std::fmt::Display for ServerSetupError {
             Self::Budget(e) => write!(f, "{e}"),
             Self::Io(what, e) => write!(f, "{what}: {e}"),
             Self::Engine(e) => write!(f, "{e}"),
+            Self::AlreadyRunning => f.write_str("another server is running in this process"),
         }
     }
 }
@@ -857,15 +1097,20 @@ impl Server {
             ),
             QueryWorkspaceLeases::budget_bytes(config.query_workspace_slots, connections),
             QueryDispatchQueue::budget_bytes(config.query_workspace_slots),
+            config.query_workspace_slots.saturating_mul(
+                core::mem::size_of::<QueryDispatch>()
+                    .saturating_add(core::mem::size_of::<Option<QueryDispatchCompletion>>()),
+            ),
+            workers::SqlWorkers::budget_bytes(config.max_sql_workers),
+            config
+                .max_sql_workers
+                .saturating_mul(core::mem::size_of::<Engine>()),
             operations_connections.saturating_mul(
                 core::mem::size_of::<OperationsSlot>()
                     .saturating_add(core::mem::size_of::<u32>())
                     .saturating_add(OPERATIONS_REQUEST_BYTES)
                     .saturating_add(OPERATIONS_RESPONSE_BYTES),
             ),
-            block_reads
-                .saturating_add(background_io)
-                .saturating_mul(core::mem::size_of::<Option<i32>>()),
             Self::extra_budget_bytes(config),
         ]
         .into_iter()
@@ -903,6 +1148,7 @@ impl Server {
     }
 
     pub fn new(config: &Config, budget: &mut Budget) -> Result<Self, ServerSetupError> {
+        let claim = ServerClaim::take()?;
         let max_conns = config.max_connections as usize;
         let operations_connections = if config.operations_listen_addr.is_empty() {
             0
@@ -958,11 +1204,11 @@ impl Server {
             }
         })?;
         reactor
-            .register_read(listener.as_raw_fd(), LISTENER_TOKEN)
+            .register_read(listener.as_fd(), LISTENER_TOKEN)
             .map_err(|e| ServerSetupError::Io("register listener", e))?;
         if let Some(listener) = &operations_listener {
             reactor
-                .register_read(listener.as_raw_fd(), OPERATIONS_LISTENER_TOKEN)
+                .register_read(listener.as_fd(), OPERATIONS_LISTENER_TOKEN)
                 .map_err(|e| ServerSetupError::Io("register operations listener", e))?;
         }
 
@@ -971,10 +1217,35 @@ impl Server {
         let query_workspaces =
             QueryWorkspaceLeases::new(budget, config.query_workspace_slots, max_conns)?;
         let query_dispatches = QueryDispatchQueue::new(budget, config.query_workspace_slots)?;
-        let mut block_read_fds = FixedVec::new(budget, "block_read_fds", block_read_slots)?;
-        let mut background_io_fds =
-            FixedVec::new(budget, "background_io_fds", background_io_slots)?;
-        let engine = Engine::new(config, budget)?;
+        let batch = FixedVec::new(budget, "query_dispatch_batch", config.query_workspace_slots)?;
+        let mut batch_outcomes = FixedVec::new(
+            budget,
+            "query_dispatch_outcomes",
+            config.query_workspace_slots,
+        )?;
+        for _ in 0..config.query_workspace_slots {
+            batch_outcomes
+                .push(None)
+                .expect("sized to query_workspace_slots");
+        }
+        let mut engine = Engine::new(config, budget)?;
+        // The reactor selects no query workspace: each step selects the one
+        // its connection leased, on its worker's handle.
+        engine.release_query_workspace();
+        let mut worker_engines =
+            FixedVec::new(budget, "sql_worker_engines", config.max_sql_workers)?;
+        for _ in 0..config.max_sql_workers {
+            worker_engines
+                .push(engine.handle())
+                .expect("sized to max_sql_workers");
+        }
+        let workers = workers::SqlWorkers::start(
+            budget,
+            config.max_sql_workers,
+            config.sql_workers,
+            crate::sql::exec::QUERY_STACK_BYTES,
+            &crate::sql::thread_carry::ThreadInstall::capture(),
+        )?;
         let mut subscriptions =
             FixedVec::new(budget, "subscription_workers", config.max_subscriptions)?;
         let mut operations_slots =
@@ -986,16 +1257,6 @@ impl Server {
                 .map_err(|error| {
                     ServerSetupError::Io("subscription TLS", std::io::Error::other(error))
                 })?;
-        for _ in 0..block_read_slots {
-            block_read_fds
-                .push(None)
-                .expect("sized from object_store_get_slots");
-        }
-        for _ in 0..background_io_slots {
-            background_io_fds
-                .push(None)
-                .expect("configured background I/O slots");
-        }
         for i in (0..max_conns as u32).rev() {
             slots
                 .push(Slot {
@@ -1067,10 +1328,10 @@ impl Server {
                     },
                     name: None,
                     definition: None,
-                    registered_fd: None,
+                    registered: false,
                     want_write: false,
                     retry_at: None,
-                    registered_sql_fd: None,
+                    sql_registered: false,
                     sql_want_write: false,
                     slot_drop: false,
                     connect: None,
@@ -1110,23 +1371,23 @@ impl Server {
         }
 
         let refusal = Self::render_refusal(budget)?;
-
-        // Self-pipe for graceful shutdown, woken by the signal handler.
-        let mut pipe_fds = [0i32; 2];
-        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
+        let config_file = crate::util::StackStr::from_str(&config.config_file);
+        if config_file.is_truncated() {
             return Err(ServerSetupError::Io(
-                "shutdown pipe",
-                std::io::Error::last_os_error(),
+                "configuration file path",
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "the configuration file path exceeds 1024 bytes, which a reload reopens",
+                ),
             ));
         }
-        // Non-blocking read end.
-        unsafe {
-            let flags = libc::fcntl(pipe_fds[0], libc::F_GETFL);
-            libc::fcntl(pipe_fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-        SHUTDOWN_PIPE_WRITE.store(pipe_fds[1], Ordering::SeqCst);
+
+        // Self-pipe for graceful shutdown, woken by the signal handler.
+        let pipe = signal_pipe().map_err(|e| ServerSetupError::Io("shutdown pipe", e))?;
+        drain_signal_pipe(pipe.read.as_fd());
+        SHUTDOWN_PIPE_WRITE.store(pipe.write.as_raw_fd(), Ordering::SeqCst);
         reactor
-            .register_read_oneshot(pipe_fds[0], SHUTDOWN_TOKEN)
+            .register_read(pipe.read.as_fd(), SHUTDOWN_TOKEN)
             .map_err(|e| ServerSetupError::Io("register shutdown pipe", e))?;
         SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
         RELOAD_REQUESTED.store(false, Ordering::SeqCst);
@@ -1209,22 +1470,29 @@ impl Server {
         }
         let memory_reserved_bytes = budget.total();
         Ok(Self {
+            _claim: claim,
             reactor,
             listener,
             slots,
             free,
             query_workspaces,
             query_dispatches,
+            batch,
+            batch_outcomes,
+            workers,
+            worker_engines,
+            reactor_workspace: false,
+            reactor_wakes: ReactorWakes::None,
             engine,
             cancel_key,
             next_conn_id: 1,
             refusal,
             auth,
             tls_config,
-            shutdown_read: pipe_fds[0],
-            block_read_fds,
-            background_io_fds,
-            writer_probe_fd: None,
+            shutdown_read: pipe.read.as_fd(),
+            block_read_slots,
+            background_io_slots,
+            block_reads_watched: false,
             read_capacity_generation: 0,
             subscriptions,
             operations_listener,
@@ -1262,7 +1530,9 @@ impl Server {
             ownership_ready: true,
             credentials_ready: true,
             credential_reload_pending: false,
+            credential_reload_queued: false,
             credentials_file: reloadable_credentials_file(config),
+            config_file,
         })
     }
 
@@ -1285,29 +1555,40 @@ impl Server {
 
     /// The event loop. Runs until SIGTERM/SIGINT, then drains connections,
     /// takes a final checkpoint, and returns cleanly.
-    pub fn run(&mut self) -> std::io::Result<()> {
+    pub fn run(&mut self) -> Result<(), RunError> {
         self.engine.enable_async_block_reads();
-        self.reconcile_subscriptions()?;
-        self.engine.commit_wal().map_err(|error| {
-            crate::logging::error_args(
-                "startup_publication_failed",
-                format_args!("{}: {}", error.sqlstate, error.message.as_str()),
-            );
-            std::io::Error::from(std::io::ErrorKind::Other)
-        })?;
+        self.reconcile_subscriptions()
+            .during("reconcile subscriptions at startup")?;
+        self.engine
+            .commit_wal()
+            .map_err(|error| {
+                crate::logging::error_args(
+                    "startup_publication_failed",
+                    format_args!("{}: {}", error.sqlstate, error.message.as_str()),
+                );
+                std::io::Error::from(std::io::ErrorKind::Other)
+            })
+            .during("publish the startup journal")?;
         self.engine.enable_async_durability();
         let mut checkpoint_schedule = CheckpointSchedule::default();
         while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
             // Local cleanup runs while downloads wait. Once only object I/O
             // remains, socket readiness wakes the reactor instead of polling.
-            let checkpoint_timeout = checkpoint_schedule.timeout(
-                self.engine.checkpoint_work_pending(),
-                self.engine.checkpoint_can_progress(),
-                Instant::now(),
-            );
-            let read_timeout = self
-                .engine
-                .next_block_read_deadline()
+            let (work_pending, can_progress, read_deadline, probe_deadline, publication_deadline) = {
+                let mut maintenance = self.engine.maintenance();
+                (
+                    maintenance.checkpoint_work_pending(),
+                    maintenance.checkpoint_can_progress(),
+                    maintenance.next_block_read_deadline(),
+                    maintenance
+                        .writer_probe()
+                        .and_then(|probe| probe.deadline()),
+                    maintenance.next_publication_deadline(),
+                )
+            };
+            let checkpoint_timeout =
+                checkpoint_schedule.timeout(work_pending, can_progress, Instant::now());
+            let read_timeout = read_deadline
                 .map(|deadline| deadline.saturating_duration_since(std::time::Instant::now()));
             let timeout = [
                 checkpoint_timeout,
@@ -1315,27 +1596,24 @@ impl Server {
                 self.next_replication_keepalive_timeout(),
                 self.next_termination_timeout(),
                 read_timeout,
-                self.engine
-                    .writer_probe()
-                    .and_then(|probe| probe.deadline())
-                    .map(|deadline| deadline.saturating_duration_since(Instant::now())),
+                probe_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now())),
                 self.buffered_subscription_work().then_some(Duration::ZERO),
                 // A failed subscription connection retries without needing
                 // another socket event.
                 self.next_subscription_retry_timeout(),
-                // A coalesced reload must not need another socket event after installation.
-                (RELOAD_REQUESTED.load(Ordering::SeqCst) && !self.credential_reload_pending)
+                // A reload must not need another socket event.
+                RELOAD_REQUESTED
+                    .load(Ordering::SeqCst)
                     .then_some(Duration::ZERO),
                 (self.engine.read_capacity_generation() != self.read_capacity_generation)
                     .then_some(Duration::ZERO),
-                self.engine
-                    .next_publication_deadline()
+                publication_deadline
                     .map(|deadline| deadline.saturating_duration_since(Instant::now())),
             ]
             .into_iter()
             .flatten()
             .min();
-            let n = self.reactor.poll(timeout)?;
+            let n = self.reactor.poll(timeout).during("poll the reactor")?;
             let before_durable = self.engine.durable_lsn();
             let mut publication_error = self
                 .engine
@@ -1343,28 +1621,41 @@ impl Server {
                 .err();
             if self.engine.fatal_commit_failure().is_some() {
                 self.shutdown();
-                return Err(std::io::Error::from(std::io::ErrorKind::Other));
+                return Err(std::io::Error::from(std::io::ErrorKind::Other))
+                    .during("publish commits");
             }
             self.durability_ready = !self.engine.publication_failed();
             let publication_ready = self.durability_ready;
             let capacity = self.engine.read_capacity_generation();
             let mut completed_block_read = capacity != self.read_capacity_generation;
             self.read_capacity_generation = capacity;
+            // A client whose peer closed (a driver's close: Terminate, then
+            // the socket) runs its last step and is torn down before this
+            // turn's other events: a query another session sent after that
+            // close must not see the session's temporary objects or locks.
+            let mut closed_clients = false;
+            for i in 0..n {
+                let event = self.reactor.event(i);
+                if event.readable && event.eof && self.client_token(event.token) {
+                    self.dispatch(event.token, true, event.writable, publication_ready);
+                    closed_clients = true;
+                }
+            }
+            if closed_clients {
+                self.drain_query_dispatches();
+            }
             for i in 0..n {
                 let event = self.reactor.event(i);
                 if event.token == SHUTDOWN_TOKEN {
-                    // Drain the pipe; the flag is already set.
-                    let mut buffer = [0u8; 64];
-                    while unsafe {
-                        libc::read(self.shutdown_read, buffer.as_mut_ptr().cast(), buffer.len())
-                    } > 0
-                    {}
+                    // The flag is already set.
+                    drain_signal_pipe(self.shutdown_read);
                 } else if event.token == LISTENER_TOKEN {
                     self.accept_pending();
                 } else if event.token == OPERATIONS_LISTENER_TOKEN {
                     self.accept_operations_pending();
                 } else if let Some(slot) = self.block_slot(event.token) {
-                    completed_block_read |= self.advance_block_io(slot)?;
+                    completed_block_read |=
+                        self.advance_block_io(slot).during("advance a block read")?;
                 } else if event.token == WRITER_PROBE_TOKEN {
                     // The owned control GET advances once after this event batch.
                 } else if self.background_io_slot(event.token).is_some() {
@@ -1372,16 +1663,20 @@ impl Server {
                     // whose connect or request send just became writable.
                 } else if let Some((subscription, sql)) = self.subscription_slot(event.token) {
                     if publication_ready {
-                        self.advance_subscription(
-                            subscription,
-                            sql,
-                            event.readable,
-                            event.writable,
-                        )?;
+                        self.with_reactor_workspace(|server| {
+                            server.advance_subscription(
+                                subscription,
+                                sql,
+                                event.readable,
+                                event.writable,
+                            )
+                        })
+                        .during("advance a subscription")?;
                     }
                 } else if let Some(slot) = self.operations_slot(event.token) {
                     self.dispatch_operations(slot, event.readable, event.writable);
-                } else {
+                } else if !(event.readable && event.eof) {
+                    // A closed client's event was dispatched above.
                     self.dispatch(
                         event.token,
                         event.readable,
@@ -1390,12 +1685,9 @@ impl Server {
                     );
                 }
             }
-            if let Some(probe) = self.engine.writer_probe() {
+            if let Some(probe) = self.engine.maintenance().writer_probe() {
                 probe.advance(Instant::now());
             }
-            // Reconcile a cancelled control descriptor before other clients
-            // can open sockets and reuse its integer descriptor.
-            self.sync_writer_probe_interest()?;
             self.advance_operations_probes();
             self.drain_query_dispatches();
             if publication_ready {
@@ -1420,43 +1712,63 @@ impl Server {
                 );
             }
             let mut had_responses = self.finish_response_batch(publication_error.as_ref());
-            self.finish_detached_commits();
-            self.advance_subscription_commits()?;
-            if self.durability_ready && self.engine.durable_lsn() > before_durable {
+            let commit_slots = self.engine.commit_slot_releases();
+            self.with_reactor_workspace(|server| {
+                server.finish_detached_commits();
+                server.advance_subscription_commits()
+            })
+            .during("finish detached and subscription commits")?;
+            if self.durability_ready
+                && (self.engine.durable_lsn() > before_durable
+                    || self.engine.commit_slot_releases() != commit_slots)
+            {
                 self.wake_io_waiters();
                 self.wake_lock_waiters();
                 had_responses |= self.finish_response_batch(None);
             }
             if self.engine.fatal_commit_failure().is_some() {
                 self.shutdown();
-                return Err(std::io::Error::from(std::io::ErrorKind::Other));
+                return Err(std::io::Error::from(std::io::ErrorKind::Other))
+                    .during("complete a commit");
             }
             if self.durability_ready {
                 self.process_committed_side_effects();
-                self.pump_replication_streams();
-                self.reconcile_subscriptions()?;
-                for slot in 0..self.subscriptions.len() {
-                    let worker = &self.subscriptions[slot];
-                    if worker.registered_fd.is_some()
-                        && !worker.apply.awaiting_durability()
-                        && worker.client.has_buffered_frame()
-                    {
-                        self.advance_subscription(slot, false, true, false)?;
+                self.with_reactor_workspace(|server| {
+                    server.pump_replication_streams();
+                    server
+                        .reconcile_subscriptions()
+                        .during("reconcile subscriptions")?;
+                    for slot in 0..server.subscriptions.len() {
+                        let worker = &server.subscriptions[slot];
+                        if worker.registered
+                            && !worker.apply.awaiting_durability()
+                            && worker.client.has_buffered_frame()
+                        {
+                            server
+                                .advance_subscription(slot, false, true, false)
+                                .during("apply a buffered subscription frame")?;
+                        }
                     }
-                }
+                    Ok(())
+                })?;
             }
             if RELOAD_REQUESTED.swap(false, Ordering::SeqCst)
-                || self.engine.take_object_store_credentials_reload()
+                || self.engine.take_configuration_reload()
             {
-                self.reload_object_store_credentials();
+                self.reload_configuration();
             }
             self.advance_object_store_credential_reload();
             self.close_expired_terminations();
-            if self.engine.advance_block_read_deadlines(Instant::now()) && self.durability_ready {
+            if self
+                .engine
+                .maintenance()
+                .advance_block_read_deadlines(Instant::now())
+                && self.durability_ready
+            {
                 self.wake_io_waiters();
                 had_responses |= self.finish_response_batch(None);
             }
-            if self.block_read_fds.iter().all(Option::is_none) {
+            if !self.block_reads_watched {
                 self.engine.enable_async_block_reads();
             }
             // Active checkpoint and compaction work advances even on an
@@ -1465,7 +1777,7 @@ impl Server {
             // regardless of traffic. Each turn is bounded; writers can wait
             // for cache space while other connections run. Bucket errors back off.
             if checkpoint_schedule.should_run(
-                self.engine.checkpoint_work_pending() || had_responses,
+                self.engine.maintenance().checkpoint_work_pending() || had_responses,
                 Instant::now(),
             ) {
                 let cache_generation = self.engine.cache_capacity_generation();
@@ -1490,9 +1802,12 @@ impl Server {
             }
             // Maintenance and its awakened queries can open new requests.
             // Register their final sockets before the next blocking wait.
-            self.sync_block_read_interest()?;
-            self.sync_background_io_interest()?;
-            self.sync_writer_probe_interest()?;
+            self.sync_block_read_interest()
+                .during("register block reads")?;
+            self.sync_background_io_interest()
+                .during("register background requests")?;
+            self.sync_writer_probe_interest()
+                .during("register the writer probe")?;
         }
         self.shutdown();
         Ok(())
@@ -1506,9 +1821,13 @@ impl Server {
             b"shutdown requested, draining
 ",
         );
-        let _ = self.reactor.deregister(self.listener.as_raw_fd());
-        if let Some(listener) = &self.operations_listener {
-            let _ = self.reactor.deregister(listener.as_raw_fd());
+        if let Err(error) = self.reactor.deregister(self.listener.as_fd()) {
+            log_io("deregister listener", &error);
+        }
+        if let Some(listener) = &self.operations_listener
+            && let Err(error) = self.reactor.deregister(listener.as_fd())
+        {
+            log_io("deregister operations listener", &error);
         }
         for index in 0..self.operations_slots.len() {
             if self.operations_slots[index].stream.is_some() {
@@ -1534,11 +1853,11 @@ impl Server {
             stderr_line(b"shutdown subscription commit cleanup failed\n");
             return;
         }
-        if self.engine.staged_commits_pending() {
+        if self.engine.maintenance().staged_commits_pending() {
             stderr_line(b"shutdown retains unresolved transaction owners\n");
             return;
         }
-        if self.engine.checkpoint_enabled() {
+        if self.engine.maintenance().checkpoint_enabled() {
             match self.engine.checkpoint() {
                 Ok(true) => stderr_line(b"final checkpoint written\n"),
                 Ok(false) => {}
@@ -1591,7 +1910,6 @@ impl Server {
         let slot = &mut self.slots[index as usize];
         let id = self.next_conn_id;
         self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
-        let fd = stream.as_raw_fd();
         if let Err(e) = slot.conn.open(stream, id) {
             log_io("configure connection socket", &e);
             self.free.push(index).expect("slot was just taken");
@@ -1600,7 +1918,10 @@ impl Server {
         slot.want_read = true;
         slot.want_write = false;
         let token = token_for(index, slot.generation);
-        if let Err(e) = self.reactor.register_read(fd, token) {
+        if let Err(e) = self
+            .reactor
+            .register_read(slot.conn.stream().as_fd(), token)
+        {
             log_io("register connection", &e);
             slot.conn.close();
             slot.generation = slot.generation.wrapping_add(1);
@@ -1680,9 +2001,11 @@ impl Server {
         if !slot.want_read {
             return false;
         }
-        let fd = slot.conn.stream().as_raw_fd();
         let token = token_for(index as u32, slot.generation);
-        match self.reactor.set_read_interest(fd, token, false) {
+        match self
+            .reactor
+            .set_read_interest(slot.conn.stream().as_fd(), token, false)
+        {
             Ok(()) => {
                 slot.want_read = false;
                 true
@@ -1703,60 +2026,78 @@ impl Server {
         self.query_dispatches.push(dispatch);
     }
 
+    /// Runs reactor-side engine work (subscription apply, logical
+    /// replication output, detached commits, session teardown) on a
+    /// borrowed query workspace. The reactor runs only between batches,
+    /// when every worker handle has returned its workspace to the pool and
+    /// no workspace holds statement state, so the reactor takes one, then
+    /// returns it cleared before any batch runs again. A batch needs that
+    /// workspace, so waiters the work wakes ([`Server::wake_waiters`]) run
+    /// after it is returned.
+    fn with_reactor_workspace<R>(&mut self, work: impl FnOnce(&mut Self) -> R) -> R {
+        if self.reactor_workspace {
+            return work(self);
+        }
+        let workspace = QueryWorkspaceId::from_index(0);
+        self.engine.select_query_workspace_as_current(workspace);
+        self.reactor_workspace = true;
+        let result = work(self);
+        self.reactor_workspace = false;
+        self.engine.release_query_workspace();
+        self.engine.release_query_workspace_rows(workspace);
+        match core::mem::replace(&mut self.reactor_wakes, ReactorWakes::None) {
+            ReactorWakes::None => {}
+            ReactorWakes::Lock => self.wake_lock_waiters(),
+            ReactorWakes::Io => self.wake_io_waiters(),
+        }
+        result
+    }
+
+    /// Runs every queued dispatch on the SQL workers and waits for them,
+    /// then completes each in queue order.
     fn drain_query_dispatches(&mut self) {
-        while let Some(dispatch) = self.query_dispatches.pop() {
-            assert!(dispatch.owner < self.slots.len());
-            assert_eq!(
-                self.slots[dispatch.owner].generation, dispatch.generation,
-                "queued query dispatch cannot outlive its connection generation"
-            );
-            assert!(self.slots[dispatch.owner].conn.is_open());
-            assert!(self.slots[dispatch.owner].query_dispatch_pending);
-            self.engine.select_query_workspace(dispatch.workspace);
-            self.engine
-                .bind_query_connection(self.slots[dispatch.owner].conn.id());
-            let before_lsn = self.engine.journal_lsn();
-            let response = match dispatch.kind {
-                QueryDispatchKind::Readable => Some(self.slots[dispatch.owner].conn.on_readable(
-                    &mut self.engine,
-                    &self.cancel_key,
-                    &self.auth,
-                    self.tls_config.as_ref(),
-                )),
-                QueryDispatchKind::Retry {
-                    lock_generation,
-                    retry_io_waiters,
-                } => self.slots[dispatch.owner].conn.retry_parked(
-                    &mut self.engine,
-                    &self.cancel_key,
-                    lock_generation,
-                    retry_io_waiters,
-                ),
+        assert!(
+            !self.reactor_workspace,
+            "the reactor returns its borrowed workspace before a batch runs"
+        );
+        loop {
+            self.batch.clear();
+            while let Some(dispatch) = self.query_dispatches.pop() {
+                assert!(dispatch.owner < self.slots.len());
+                assert_eq!(
+                    self.slots[dispatch.owner].generation, dispatch.generation,
+                    "queued query dispatch cannot outlive its connection generation"
+                );
+                assert!(self.slots[dispatch.owner].conn.is_open());
+                assert!(self.slots[dispatch.owner].query_dispatch_pending);
+                self.batch
+                    .push(dispatch)
+                    .expect("one dispatch per leased query workspace");
+            }
+            let count = self.batch.len();
+            if count == 0 {
+                return;
+            }
+            let step = DispatchStep {
+                engines: self.worker_engines.as_mut_slice().as_mut_ptr(),
+                slots: self.slots.as_mut_slice().as_mut_ptr(),
+                dispatches: self.batch.as_slice().as_ptr(),
+                outcomes: self.batch_outcomes.as_mut_slice().as_mut_ptr(),
+                cancel_key: &self.cancel_key,
+                auth: &self.auth,
+                tls_config: self.tls_config.as_ref(),
             };
-            let Some(response) = response else {
-                self.slots[dispatch.owner].query_dispatch_pending = false;
-                self.release_query_workspace(dispatch.owner, dispatch.workspace);
-                continue;
-            };
-            let completion = QueryDispatchCompletion {
-                owner: dispatch.owner,
-                generation: dispatch.generation,
-                workspace: dispatch.workspace,
-                identity: self.engine.execution_identity(),
-                required_lsn: if self.engine.journal_lsn() > before_lsn {
-                    Some(self.engine.journal_lsn())
-                } else {
-                    self.slots[dispatch.owner]
-                        .conn
-                        .txn
-                        .staged_commit()
-                        .filter(|staged| staged.barrier == crate::sql::txn::CommitBarrier::Journal)
-                        .map(|staged| staged.lsn)
-                },
-                response,
-                cancel_request: self.slots[dispatch.owner].conn.take_cancel_request(),
-            };
-            self.complete_query_execution(completion);
+            self.workers.run_batch(&step, count);
+            for index in 0..count {
+                let dispatch = self.batch[index];
+                match self.batch_outcomes[index].take() {
+                    Some(completion) => self.complete_query_execution(completion),
+                    None => {
+                        self.slots[dispatch.owner].query_dispatch_pending = false;
+                        self.release_query_workspace(dispatch.owner, dispatch.workspace);
+                    }
+                }
+            }
         }
     }
 
@@ -1783,11 +2124,11 @@ impl Server {
             // reactor turn must not observe temporary objects or locks owned
             // by a client that already sent Terminate/EOF.
             self.engine.restore_execution_identity(completion.identity);
-            Some(
-                self.slots[completion.owner]
-                    .conn
-                    .finish_response(completion.response, None),
-            )
+            let conn = &mut self.slots[completion.owner].conn;
+            conn.enter_thread();
+            let after = conn.finish_response(completion.response, None);
+            conn.leave_thread();
+            Some(after)
         } else {
             self.slots[completion.owner].pending_response = Some(PendingQueryResponse {
                 required_lsn: completion.required_lsn,
@@ -1818,9 +2159,11 @@ impl Server {
             if slot.want_read {
                 return;
             }
-            let fd = slot.conn.stream().as_raw_fd();
             let token = token_for(index as u32, slot.generation);
-            match self.reactor.set_read_interest(fd, token, true) {
+            match self
+                .reactor
+                .set_read_interest(slot.conn.stream().as_fd(), token, true)
+            {
                 Ok(()) => {
                     slot.want_read = true;
                     return;
@@ -1862,9 +2205,10 @@ impl Server {
                 .required_lsn
                 .filter(|lsn| *lsn > self.engine.durable_lsn())
                 .and(publication_error);
-            let after = self.slots[index]
-                .conn
-                .finish_response(pending.response, error);
+            let conn = &mut self.slots[index].conn;
+            conn.enter_thread();
+            let after = conn.finish_response(pending.response, error);
+            conn.leave_thread();
             self.complete_dispatch(index, after);
             released = true;
         }
@@ -1882,9 +2226,12 @@ impl Server {
                 let slot = &mut self.slots[index];
                 let read_desired = slot.conn.wants_read();
                 if read_desired != slot.want_read {
-                    let fd = slot.conn.stream().as_raw_fd();
                     let token = token_for(index as u32, slot.generation);
-                    match self.reactor.set_read_interest(fd, token, read_desired) {
+                    match self.reactor.set_read_interest(
+                        slot.conn.stream().as_fd(),
+                        token,
+                        read_desired,
+                    ) {
                         Ok(()) => slot.want_read = read_desired,
                         Err(e) => {
                             log_io("set read interest", &e);
@@ -1895,9 +2242,12 @@ impl Server {
                 }
                 let desired = slot.conn.wants_write();
                 if desired != slot.want_write {
-                    let fd = slot.conn.stream().as_raw_fd();
                     let token = token_for(index as u32, slot.generation);
-                    match self.reactor.set_write_interest(fd, token, desired) {
+                    match self.reactor.set_write_interest(
+                        slot.conn.stream().as_fd(),
+                        token,
+                        desired,
+                    ) {
                         Ok(()) => slot.want_write = desired,
                         Err(e) => {
                             log_io("set write interest", &e);
@@ -1913,14 +2263,17 @@ impl Server {
         self.process_backend_signals();
         self.terminate_dropped_database_connections();
         if self.engine.take_system_settings_reload() {
-            for slot in self.slots.iter() {
+            for slot in self.slots.iter_mut() {
                 if slot.conn.is_open() {
+                    slot.conn.enter_thread();
                     self.engine
                         .apply_system_settings(&slot.conn.guc)
                         .expect("stored system settings were validated before publication");
+                    slot.conn.leave_thread();
                 }
             }
         }
+
         // A NOTIFY committed by the message just processed leaves notifications
         // in the engine outbox; fan them out to every listening connection.
         if self.engine.has_notifications() {
@@ -1941,10 +2294,7 @@ impl Server {
                 {
                     continue;
                 }
-                if terminate_connection_by_administrator(
-                    &mut self.engine,
-                    &mut self.slots[index].conn,
-                ) {
+                if self.terminate_by_administrator(index) {
                     self.sync_write_interest(index);
                 } else {
                     self.release(index);
@@ -1961,11 +2311,31 @@ impl Server {
         else {
             return;
         };
-        self.engine
-            .restore_execution_identity(self.slots[index].conn.execution_identity());
-        if self.slots[index].conn.cancel_parked(&mut self.engine) {
+        if self.cancel_parked(index) {
             self.sync_write_interest(index);
         }
+    }
+
+    /// Cancels connection `index`'s parked statement, with its own
+    /// identity and SQL thread-locals.
+    fn cancel_parked(&mut self, index: usize) -> bool {
+        self.engine
+            .restore_execution_identity(self.slots[index].conn.execution_identity());
+        let conn = &mut self.slots[index].conn;
+        conn.enter_thread();
+        let cancelled = conn.cancel_parked(&mut self.engine);
+        conn.leave_thread();
+        cancelled
+    }
+
+    /// Terminates connection `index` for an administrator, with its own SQL
+    /// thread-locals; `false` means the connection must be released.
+    fn terminate_by_administrator(&mut self, index: usize) -> bool {
+        let conn = &mut self.slots[index].conn;
+        conn.enter_thread();
+        let kept = terminate_connection_by_administrator(&mut self.engine, conn);
+        conn.leave_thread();
+        kept
     }
 
     fn process_backend_signals(&mut self) {
@@ -1982,20 +2352,13 @@ impl Server {
                 continue;
             };
             if terminate {
-                if terminate_connection_by_administrator(
-                    &mut self.engine,
-                    &mut self.slots[index].conn,
-                ) {
+                if self.terminate_by_administrator(index) {
                     self.sync_write_interest(index);
                 } else {
                     self.release(index);
                 }
-            } else {
-                self.engine
-                    .restore_execution_identity(self.slots[index].conn.execution_identity());
-                if self.slots[index].conn.cancel_parked(&mut self.engine) {
-                    self.sync_write_interest(index);
-                }
+            } else if self.cancel_parked(index) {
+                self.sync_write_interest(index);
             }
         }
     }
@@ -2035,6 +2398,7 @@ impl Server {
     fn advance_block_io(&mut self, slot: usize) -> std::io::Result<bool> {
         let completed = self
             .engine
+            .maintenance()
             .advance_pending_block_read(slot)
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::Other))?;
         // Wakeups run after all reactor events, so resumed statements join the
@@ -2042,115 +2406,58 @@ impl Server {
         Ok(completed)
     }
 
-    /// Reconciles every fixed object-read slot with the reactor. Registration
-    /// failures surface from the loop; a parked query must never wait on an
-    /// unobserved descriptor.
+    /// Reconciles every fixed object-read slot with the reactor. Each slot
+    /// registers its own socket, under the block store's lock, so the socket
+    /// is open whenever the queue acts on it. Registration failures surface
+    /// from the loop; a parked query must never wait on an unobserved
+    /// descriptor.
     fn sync_block_read_interest(&mut self) -> std::io::Result<()> {
-        assert_eq!(self.block_read_fds.len(), self.engine.block_read_slots());
-        for slot in 0..self.block_read_fds.len() {
-            let wanted = self.engine.pending_block_read_fd(slot);
-            match (self.block_read_fds[slot], wanted) {
-                (Some(registered), Some(fd)) if registered == fd => {
-                    // A completed or cancelled GET can close `registered` and
-                    // the next connection may receive the same integer fd.
-                    // EV_ADD is idempotent for a live registration and
-                    // recreates the filter after that close.
-                    self.reactor
-                        .register_read(fd, BLOCK_IO_TOKEN - slot as u64)?;
-                }
-                (registered, wanted) => {
-                    if let Some(fd) = registered {
-                        self.reactor
-                            .deregister_owned(fd, BLOCK_IO_TOKEN - slot as u64)?;
-                    }
-                    if let Some(fd) = wanted {
-                        self.reactor
-                            .register_read(fd, BLOCK_IO_TOKEN - slot as u64)?;
-                    }
-                    self.block_read_fds[slot] = wanted;
-                }
-            }
-            if let Some(fd) = wanted {
-                self.reactor.set_write_interest(
-                    fd,
-                    BLOCK_IO_TOKEN - slot as u64,
-                    self.engine.pending_block_read_wants_write(slot),
-                )?;
-            }
+        assert_eq!(
+            self.block_read_slots,
+            self.engine.maintenance().block_read_slots()
+        );
+        let mut watched = false;
+        for slot in 0..self.block_read_slots {
+            watched |= self.engine.maintenance().watch_block_read(
+                slot,
+                self.reactor.queue(),
+                BLOCK_IO_TOKEN - slot as u64,
+            )?;
         }
+        self.block_reads_watched = watched;
         Ok(())
     }
 
     fn sync_background_io_interest(&mut self) -> std::io::Result<()> {
         assert_eq!(
-            self.background_io_fds.len(),
-            self.engine.background_io_slots()
+            self.background_io_slots,
+            self.engine.maintenance().background_io_slots()
         );
-        for slot in 0..self.background_io_fds.len() {
-            let wanted = self.engine.pending_background_io_fd(slot);
-            let token = BLOCK_IO_TOKEN - (self.block_read_fds.len() + slot) as u64;
-            match (self.background_io_fds[slot], wanted) {
-                (Some(old), Some(fd)) if old == fd => {
-                    self.reactor.register_read(fd, token)?;
-                }
-                (registered, wanted) => {
-                    if let Some(fd) = registered {
-                        self.reactor.deregister_owned(fd, token)?;
-                    }
-                    if let Some(fd) = wanted {
-                        self.reactor.register_read(fd, token)?;
-                    }
-                    self.background_io_fds[slot] = wanted;
-                }
-            }
-            if let Some(fd) = wanted {
-                self.reactor.set_write_interest(
-                    fd,
-                    token,
-                    self.engine.pending_background_io_wants_write(slot),
-                )?;
-            }
+        for slot in 0..self.background_io_slots {
+            let token = BLOCK_IO_TOKEN - (self.block_read_slots + slot) as u64;
+            self.engine
+                .maintenance()
+                .watch_background_io(slot, self.reactor.queue(), token)?;
         }
         Ok(())
     }
 
     fn sync_writer_probe_interest(&mut self) -> std::io::Result<()> {
-        let wanted = self.engine.writer_probe().and_then(|probe| probe.fd());
-        match (self.writer_probe_fd, wanted) {
-            (Some(old), Some(fd)) if old == fd => {
-                self.reactor.register_read(fd, WRITER_PROBE_TOKEN)?;
-            }
-            (registered, wanted) => {
-                if let Some(fd) = registered {
-                    self.reactor.deregister_owned(fd, WRITER_PROBE_TOKEN)?;
-                }
-                if let Some(fd) = wanted {
-                    self.reactor.register_read(fd, WRITER_PROBE_TOKEN)?;
-                }
-                self.writer_probe_fd = wanted;
-            }
-        }
-        if let Some(fd) = wanted {
-            let writable = self
-                .engine
-                .writer_probe()
-                .expect("reserved probe")
-                .wants_write();
-            self.reactor
-                .set_write_interest(fd, WRITER_PROBE_TOKEN, writable)?;
+        if let Some(probe) = self.engine.maintenance().writer_probe() {
+            probe.watch(self.reactor.queue(), WRITER_PROBE_TOKEN)?;
         }
         Ok(())
     }
 
     fn background_io_slot(&self, token: u64) -> Option<usize> {
         let offset = BLOCK_IO_TOKEN.checked_sub(token)? as usize;
-        let slot = offset.checked_sub(self.block_read_fds.len())?;
-        (slot < self.background_io_fds.len()).then_some(slot)
+        let slot = offset.checked_sub(self.block_read_slots)?;
+        (slot < self.background_io_slots).then_some(slot)
     }
 
     fn block_slot(&self, token: u64) -> Option<usize> {
         let slot = BLOCK_IO_TOKEN.checked_sub(token)? as usize;
-        (slot < self.block_read_fds.len()).then_some(slot)
+        (slot < self.block_read_slots).then_some(slot)
     }
 
     fn subscription_slot(&self, token: u64) -> Option<(usize, bool)> {
@@ -2165,18 +2472,27 @@ impl Server {
         SUBSCRIPTION_TOKEN_BASE + (slot * 2 + usize::from(sql)) as u64
     }
 
-    fn unbind_subscription(&mut self, slot: usize) {
+    /// Removes a worker client's registration while its socket is open,
+    /// before the client closes it.
+    fn deregister_subscription_client(&mut self, slot: usize, sql: bool) {
         let worker = &mut self.subscriptions[slot];
-        if let Some(fd) = worker.registered_fd.take() {
-            let _ = self
-                .reactor
-                .deregister_owned(fd, Self::subscription_token(slot, false));
+        let (client, registered) = if sql {
+            (&worker.sql, &mut worker.sql_registered)
+        } else {
+            (&worker.client, &mut worker.registered)
+        };
+        if !std::mem::take(registered) {
+            return;
         }
-        if let Some(fd) = worker.registered_sql_fd.take() {
-            let _ = self
-                .reactor
-                .deregister_owned(fd, Self::subscription_token(slot, true));
+        if let Err(error) = self.reactor.deregister(client.as_fd()) {
+            log_io("deregister subscription connection", &error);
         }
+    }
+
+    fn unbind_subscription(&mut self, slot: usize) {
+        self.deregister_subscription_client(slot, false);
+        self.deregister_subscription_client(slot, true);
+        let worker = &mut self.subscriptions[slot];
         worker.apply.stop(&mut self.engine);
         worker.client.unbind();
         worker.sql.unbind();
@@ -2238,10 +2554,11 @@ impl Server {
                 {
                     Ok(()) => {
                         worker.slot_drop = true;
-                        let fd = worker.client.raw_fd();
-                        self.reactor
-                            .register_read(fd, Self::subscription_token(slot, false))?;
-                        worker.registered_fd = Some(fd);
+                        self.reactor.register_read(
+                            worker.client.as_fd(),
+                            Self::subscription_token(slot, false),
+                        )?;
+                        worker.registered = true;
                         self.sync_subscription_interest(slot)?;
                     }
                     Err(error) => {
@@ -2357,10 +2674,11 @@ impl Server {
                             worker.name = Some(runtime.stream.name());
                             worker.definition = Some(runtime.into());
                             worker.retry_at = None;
-                            let fd = worker.client.raw_fd();
-                            self.reactor
-                                .register_read(fd, Self::subscription_token(slot, false))?;
-                            worker.registered_fd = Some(fd);
+                            self.reactor.register_read(
+                                worker.client.as_fd(),
+                                Self::subscription_token(slot, false),
+                            )?;
+                            worker.registered = true;
                             self.sync_subscription_interest(slot)?;
                         }
                         Err(_) => {
@@ -2377,18 +2695,21 @@ impl Server {
 
     fn sync_subscription_interest(&mut self, slot: usize) -> std::io::Result<()> {
         let worker = &mut self.subscriptions[slot];
-        let Some(fd) = worker.registered_fd else {
+        if !worker.registered {
             return Ok(());
-        };
+        }
         self.reactor.set_read_interest(
-            fd,
+            worker.client.as_fd(),
             Self::subscription_token(slot, false),
             !worker.apply.awaiting_durability(),
         )?;
         let wanted = worker.client.wants_write();
         if wanted != worker.want_write {
-            self.reactor
-                .set_write_interest(fd, Self::subscription_token(slot, false), wanted)?;
+            self.reactor.set_write_interest(
+                worker.client.as_fd(),
+                Self::subscription_token(slot, false),
+                wanted,
+            )?;
             worker.want_write = wanted;
         }
         Ok(())
@@ -2396,13 +2717,16 @@ impl Server {
 
     fn sync_subscription_sql_interest(&mut self, slot: usize) -> std::io::Result<()> {
         let worker = &mut self.subscriptions[slot];
-        let Some(fd) = worker.registered_sql_fd else {
+        if !worker.sql_registered {
             return Ok(());
-        };
+        }
         let wanted = worker.sql.wants_write();
         if wanted != worker.sql_want_write {
-            self.reactor
-                .set_write_interest(fd, Self::subscription_token(slot, true), wanted)?;
+            self.reactor.set_write_interest(
+                worker.sql.as_fd(),
+                Self::subscription_token(slot, true),
+                wanted,
+            )?;
             worker.sql_want_write = wanted;
         }
         Ok(())
@@ -2464,14 +2788,10 @@ impl Server {
         slot: usize,
         copied_tables: bool,
     ) -> Result<bool, ()> {
-        let worker = &mut self.subscriptions[slot];
-        let binding = worker.definition.ok_or(())?;
+        let binding = self.subscriptions[slot].definition.ok_or(())?;
         if binding.drop_bootstrap_slot {
-            if let Some(fd) = worker.registered_fd.take() {
-                let _ = self
-                    .reactor
-                    .deregister_owned(fd, Self::subscription_token(slot, false));
-            }
+            self.deregister_subscription_client(slot, false);
+            let worker = &mut self.subscriptions[slot];
             worker.client.unbind();
             worker
                 .client
@@ -2480,15 +2800,15 @@ impl Server {
                     binding.bootstrap_slot.ok_or(())?,
                 )
                 .map_err(|_| ())?;
-            let fd = worker.client.raw_fd();
             self.reactor
-                .register_read(fd, Self::subscription_token(slot, false))
+                .register_read(worker.client.as_fd(), Self::subscription_token(slot, false))
                 .map_err(|_| ())?;
-            worker.registered_fd = Some(fd);
+            worker.registered = true;
             worker.want_write = false;
             worker.bootstrap.stage = SubscriptionBootstrapStage::DroppingSyncSlot;
             return Ok(false);
         }
+        let worker = &mut self.subscriptions[slot];
         let snapshot = worker.bootstrap.snapshot.ok_or(())?;
         let result = if copied_tables {
             worker
@@ -2549,16 +2869,16 @@ impl Server {
                     found: 0,
                 });
                 if sql {
-                    let fd = worker.sql.raw_fd();
                     self.reactor
-                        .register_read(fd, Self::subscription_token(slot, true))?;
-                    self.subscriptions[slot].registered_sql_fd = Some(fd);
+                        .register_read(worker.sql.as_fd(), Self::subscription_token(slot, true))?;
+                    worker.sql_registered = true;
                     self.sync_subscription_sql_interest(slot)?;
                 } else {
-                    let fd = worker.client.raw_fd();
-                    self.reactor
-                        .register_read(fd, Self::subscription_token(slot, false))?;
-                    self.subscriptions[slot].registered_fd = Some(fd);
+                    self.reactor.register_read(
+                        worker.client.as_fd(),
+                        Self::subscription_token(slot, false),
+                    )?;
+                    worker.registered = true;
                     self.sync_subscription_interest(slot)?;
                 }
             }
@@ -2845,7 +3165,7 @@ impl Server {
 
     fn buffered_subscription_work(&self) -> bool {
         self.subscriptions.iter().any(|worker| {
-            worker.registered_fd.is_some()
+            worker.registered
                 && !worker.apply.awaiting_durability()
                 && worker.client.has_buffered_frame()
         })
@@ -2957,15 +3277,14 @@ impl Server {
                     .endpoint;
                 match worker.sql.bind_sql(endpoint.connection()) {
                     Ok(()) => {
-                        let fd = worker.sql.raw_fd();
                         if self
                             .reactor
-                            .register_read(fd, Self::subscription_token(slot, true))
+                            .register_read(worker.sql.as_fd(), Self::subscription_token(slot, true))
                             .is_err()
                         {
                             failed = true;
                         } else {
-                            worker.registered_sql_fd = Some(fd);
+                            worker.sql_registered = true;
                             worker.bootstrap.snapshot = Some(snapshot);
                             worker.bootstrap.stage = SubscriptionBootstrapStage::ConnectingSql;
                         }
@@ -3342,6 +3661,11 @@ impl Server {
     }
 
     fn wake_waiters(&mut self, retry_io_waiters: bool) {
+        if self.reactor_workspace {
+            // Waking runs a batch, which needs the borrowed workspace back.
+            self.reactor_wakes = self.reactor_wakes.with(retry_io_waiters);
+            return;
+        }
         // A finished statement can release the cache space a waiter needs.
         self.engine.observe_cache_capacity();
         // A retry can itself abort a deadlock victim and release locks. Loop
@@ -3350,8 +3674,16 @@ impl Server {
         for _ in 0..=self.slots.len() {
             let generation = self.engine.lock_generation();
             let read_generation = self.engine.read_capacity_generation();
+            let commit_slots = self.engine.commit_slot_releases();
             for index in 0..self.slots.len() {
-                if !self.slots[index].conn.is_open() || self.slots[index].pending_response.is_some()
+                // Only a parked statement has a retry to run; leasing a
+                // workspace for any other connection would hand a worker a
+                // step with nothing to do, and could take a workspace
+                // waiter's place in line.
+                if !self.slots[index].conn.is_open()
+                    || self.slots[index].pending_response.is_some()
+                    || self.slots[index].query_dispatch_pending
+                    || !self.slots[index].conn.is_parked()
                 {
                     continue;
                 }
@@ -3379,6 +3711,7 @@ impl Server {
             self.drain_query_dispatches();
             if self.engine.lock_generation() == generation
                 && self.engine.read_capacity_generation() == read_generation
+                && self.engine.commit_slot_releases() == commit_slots
             {
                 break;
             }
@@ -3390,10 +3723,10 @@ impl Server {
     /// frame until that result ends; one whose held frames exceed their fixed
     /// buffer is closed rather than sent a truncated stream.
     fn deliver_notifications(&mut self) {
-        for n_index in 0..self.engine.notifications().len() {
+        for n_index in 0..self.engine.notification_count() {
             // `Notification` is `Copy`, so lift it out and drop the engine
             // borrow before touching the slots.
-            let notification = self.engine.notifications()[n_index];
+            let notification = self.engine.notification(n_index);
             for index in 0..self.slots.len() {
                 if !self.slots[index].conn.is_open() {
                     continue;
@@ -3430,9 +3763,11 @@ impl Server {
         }
         let read_desired = slot.conn.wants_read();
         if read_desired != slot.want_read {
-            let fd = slot.conn.stream().as_raw_fd();
             let token = token_for(index as u32, slot.generation);
-            match self.reactor.set_read_interest(fd, token, read_desired) {
+            match self
+                .reactor
+                .set_read_interest(slot.conn.stream().as_fd(), token, read_desired)
+            {
                 Ok(()) => slot.want_read = read_desired,
                 Err(e) => {
                     log_io("set read interest", &e);
@@ -3443,9 +3778,11 @@ impl Server {
         }
         let desired = slot.conn.wants_write();
         if desired != slot.want_write {
-            let fd = slot.conn.stream().as_raw_fd();
             let token = token_for(index as u32, slot.generation);
-            match self.reactor.set_write_interest(fd, token, desired) {
+            match self
+                .reactor
+                .set_write_interest(slot.conn.stream().as_fd(), token, desired)
+            {
                 Ok(()) => slot.want_write = desired,
                 Err(e) => {
                     log_io("set write interest", &e);
@@ -3464,7 +3801,9 @@ impl Server {
             let handoff = self.query_workspaces.cancel(index);
             let slot = &mut self.slots[index];
             if let Some(stream) = slot.conn.close() {
-                let _ = self.reactor.deregister(stream.as_raw_fd());
+                if let Err(error) = self.reactor.deregister(stream.as_fd()) {
+                    log_io("deregister connection", &error);
+                }
                 drop(stream);
             }
             slot.want_read = false;
@@ -3484,9 +3823,15 @@ impl Server {
         self.engine
             .restore_execution_identity(self.slots[index].conn.execution_identity());
         let workspace_handoff = self.query_workspaces.cancel(index);
-        let slot = &mut self.slots[index];
-        self.engine.rollback_txn(&mut slot.conn.txn, &slot.conn.guc);
-        self.slots[index].conn.stop_replication(&mut self.engine);
+        self.with_reactor_workspace(|server| {
+            let slot = &mut server.slots[index];
+            slot.conn.enter_thread();
+            server
+                .engine
+                .rollback_txn(&mut slot.conn.txn, &slot.conn.guc);
+            slot.conn.stop_replication(&mut server.engine);
+            slot.conn.leave_thread();
+        });
         self.engine.drop_connection(self.slots[index].conn.id());
         if let Some(role) = self.slots[index].conn.authenticated_role() {
             self.engine.release_role_connection(role);
@@ -3496,10 +3841,11 @@ impl Server {
         }
         let slot = &mut self.slots[index];
         if let Some(stream) = slot.conn.close() {
-            // Closing the fd drops its kqueue registrations; an explicit
-            // deregister first keeps the reactor's view tidy and catches
-            // double-release bugs in debug runs.
-            let _ = self.reactor.deregister(stream.as_raw_fd());
+            // Deregister while the socket is open: once it closes, its
+            // number may name another owner's file.
+            if let Err(error) = self.reactor.deregister(stream.as_fd()) {
+                log_io("deregister connection", &error);
+            }
             drop(stream);
         }
         slot.generation = slot.generation.wrapping_add(1);
@@ -3524,10 +3870,12 @@ impl Server {
             let identity = self.slots[index].conn.execution_identity();
             self.engine.restore_execution_identity(identity);
             let slot = &mut self.slots[index];
-            match self
+            slot.conn.enter_thread();
+            let finished = self
                 .engine
-                .finish_pending_transaction(&mut slot.conn.txn, &slot.conn.guc)
-            {
+                .finish_pending_transaction(&mut slot.conn.txn, &slot.conn.guc);
+            slot.conn.leave_thread();
+            match finished {
                 Ok(()) => self.release(index),
                 Err(error) if error.sqlstate == crate::sql::eval::sqlstate::INTERNAL_IO_WAIT => {}
                 Err(error) => {
@@ -3546,7 +3894,11 @@ impl Server {
             if !self.slots[index].conn.is_open() {
                 continue;
             }
-            match self.slots[index].conn.pump_replication(&mut self.engine) {
+            let conn = &mut self.slots[index].conn;
+            conn.enter_thread();
+            let after = conn.pump_replication(&mut self.engine);
+            conn.leave_thread();
+            match after {
                 After::Continue => self.sync_write_interest(index),
                 After::Close => self.release(index),
             }
@@ -3590,14 +3942,13 @@ impl Server {
                 self.operations_metrics.http_errors.saturating_add(1);
             return;
         };
-        let fd = stream.as_raw_fd();
         let slot = &mut self.operations_slots[index as usize];
         slot.request.clear();
         slot.response.clear();
-        slot.stream = Some(stream);
+        let stream = slot.stream.insert(stream);
         if let Err(error) = self
             .reactor
-            .register_read(fd, Self::operations_token(index as usize))
+            .register_read(stream.as_fd(), Self::operations_token(index as usize))
         {
             log_io("register operational connection", &error);
             self.release_operations(index as usize);
@@ -3619,16 +3970,16 @@ impl Server {
                 match read {
                     Ok(0) => {
                         // A complete HTTP request may half-close its send side.
-                        let fd = self.operations_slots[index]
+                        let stream = self.operations_slots[index]
                             .stream
                             .as_ref()
-                            .unwrap()
-                            .as_raw_fd();
-                        if self
-                            .reactor
-                            .set_read_interest(fd, Self::operations_token(index), false)
-                            .is_err()
-                        {
+                            .expect("open operational slot");
+                        if let Err(error) = self.reactor.set_read_interest(
+                            stream.as_fd(),
+                            Self::operations_token(index),
+                            false,
+                        ) {
+                            log_io("suspend operational request reads", &error);
                             self.release_operations(index);
                         }
                     }
@@ -3706,7 +4057,7 @@ impl Server {
         if matches!(
             endpoint,
             OperationsEndpoint::Ready | OperationsEndpoint::Metrics
-        ) && self.engine.checkpoint_enabled()
+        ) && self.engine.maintenance().checkpoint_enabled()
         {
             self.operations_slots[index].writer_probe = Some(OperationsProbe {
                 endpoint,
@@ -3748,7 +4099,7 @@ impl Server {
                 }
             }
             OperationsEndpoint::Metrics => {
-                let mut body = crate::util::StackStr::<12000>::new();
+                let mut body = crate::util::StackStr::<METRICS_BODY_BYTES>::new();
                 self.render_metrics(&mut body);
                 if body.is_truncated() {
                     self.queue_operations_error(index, 500, "metrics response exceeded capacity\n");
@@ -3781,12 +4132,64 @@ impl Server {
         self.durability_ready && self.ownership_ready && self.credentials_ready
     }
 
+    /// Applies `SIGHUP` or `pg_reload_conf()`: rereads `sql_workers` from
+    /// the configuration file and the object-store credential file.
+    fn reload_configuration(&mut self) {
+        self.reload_sql_workers();
+        self.reload_object_store_credentials();
+    }
+
+    /// Changes how many SQL workers take steps. It runs between batches, so
+    /// no step is running: a retiring worker has finished its last step and
+    /// parks, and an added worker takes steps from the next batch.
+    fn reload_sql_workers(&mut self) {
+        if self.config_file.is_empty() {
+            return;
+        }
+        match crate::config::reread_worker_settings(self.config_file.as_str(), self.workers.max()) {
+            Ok(reload) => {
+                if reload.max_sql_workers_changed {
+                    crate::logging::info(
+                        "configuration_reload",
+                        "parameter \"max_sql_workers\" cannot be changed without restarting the server",
+                    );
+                }
+                let previous = self.workers.active();
+                self.workers.set_active(reload.sql_workers);
+                self.engine.set_sql_workers(reload.sql_workers);
+                self.operations_metrics.sql_workers_reload_successes = self
+                    .operations_metrics
+                    .sql_workers_reload_successes
+                    .saturating_add(1);
+                if previous != reload.sql_workers {
+                    crate::logging::info_args(
+                        "sql_workers_changed",
+                        format_args!(
+                            "sql_workers changed from {previous} to {}",
+                            reload.sql_workers
+                        ),
+                    );
+                }
+            }
+            Err(error) => {
+                self.operations_metrics.sql_workers_reload_failures = self
+                    .operations_metrics
+                    .sql_workers_reload_failures
+                    .saturating_add(1);
+                crate::logging::error_args(
+                    "sql_workers_reload_failed",
+                    format_args!("{error}; sql_workers stays {}", self.workers.active()),
+                );
+            }
+        }
+    }
+
     fn reload_object_store_credentials(&mut self) {
         if self.credentials_file.is_empty() {
             return;
         }
         if self.credential_reload_pending {
-            RELOAD_REQUESTED.store(true, Ordering::SeqCst);
+            self.credential_reload_queued = true;
             return;
         }
         let credentials =
@@ -3805,10 +4208,11 @@ impl Server {
                     return;
                 }
             };
-        match self
+        let begun = self
             .engine
-            .begin_object_store_credential_reload(credentials)
-        {
+            .maintenance()
+            .begin_object_store_credential_reload(credentials);
+        match begun {
             Ok(()) => self.credential_reload_pending = true,
             Err(_) => self.record_credential_reload_failure(),
         }
@@ -3818,10 +4222,15 @@ impl Server {
         if !self.credential_reload_pending {
             return;
         }
-        match self.engine.advance_object_store_credential_reload() {
+        let step = self
+            .engine
+            .maintenance()
+            .advance_object_store_credential_reload();
+        match step {
             Ok(crate::checkpoint::CredentialReloadStep::Pending) => {}
             Ok(crate::checkpoint::CredentialReloadStep::Installed) => {
                 self.credential_reload_pending = false;
+                self.reload_queued_credentials();
                 self.credentials_ready = true;
                 self.ownership_ready = true;
                 self.operations_metrics.credential_reload_successes = self
@@ -3837,7 +4246,15 @@ impl Server {
             Err(_) => {
                 self.credential_reload_pending = false;
                 self.record_credential_reload_failure();
+                self.reload_queued_credentials();
             }
+        }
+    }
+
+    /// Starts the credential reload that waited for the previous one.
+    fn reload_queued_credentials(&mut self) {
+        if core::mem::take(&mut self.credential_reload_queued) {
+            self.reload_object_store_credentials();
         }
     }
 
@@ -3862,13 +4279,15 @@ impl Server {
             else {
                 continue;
             };
-            if let Some(result) = self
+            let taken = self
                 .engine
+                .maintenance()
                 .writer_probe()
                 .expect("reserved writer probe")
-                .take(ticket)
-            {
+                .take(ticket);
+            if let Some(result) = taken {
                 self.operations_slots[index].writer_probe = None;
+
                 self.ownership_ready = result.is_ok();
                 if let Err(error) = result {
                     crate::logging::error_args(
@@ -3886,12 +4305,13 @@ impl Server {
             if waiting.ticket.is_some() {
                 continue;
             }
-            match self
+            let requested = self
                 .engine
+                .maintenance()
                 .writer_probe()
                 .expect("reserved writer probe")
-                .request(index)
-            {
+                .request(index);
+            match requested {
                 Ok(ticket) => {
                     self.operations_slots[index].writer_probe =
                         Some(OperationsProbe { ticket, ..waiting });
@@ -3916,13 +4336,14 @@ impl Server {
         }) = self.operations_slots[index].writer_probe.take()
         {
             self.engine
+                .maintenance()
                 .writer_probe()
                 .expect("reserved writer probe")
                 .cancel(ticket);
         }
     }
 
-    fn render_metrics(&self, out: &mut crate::util::StackStr<12000>) {
+    fn render_metrics(&mut self, out: &mut crate::util::StackStr<METRICS_BODY_BYTES>) {
         use core::fmt::Write as _;
         let snapshot = self.engine.operational_snapshot();
         let postgres_active = self.capacity_limits.postgres_connections - self.free.len();
@@ -4033,6 +4454,7 @@ pos3ql_block_object_prefetch_saturated_total {}\n",
             io.object_read_micros as f64 / 1_000_000.0,
             io.object_prefetch_saturated,
         );
+        self.render_worker_metrics(out);
         let _ = crate::object_store::traffic::render(out);
         let streams = self.engine.result_stream_metrics();
         let _ = write!(
@@ -4052,7 +4474,68 @@ pos3ql_result_stream_spooled_total{{reason=\"effects\"}} {}\n",
         );
     }
 
-    fn render_capacity(&self, out: &mut crate::util::StackStr<4096>) {
+    fn render_worker_metrics(&self, out: &mut crate::util::StackStr<METRICS_BODY_BYTES>) {
+        use core::fmt::Write as _;
+        let parked = (0..self.workers.max())
+            .filter(|&index| self.workers.sample(index).parked)
+            .count();
+        let _ = write!(
+            out,
+            "# HELP pos3ql_sql_workers_max SQL CPU worker threads started (max_sql_workers).\n\
+# TYPE pos3ql_sql_workers_max gauge\n\
+pos3ql_sql_workers_max {}\n\
+# HELP pos3ql_sql_workers SQL CPU workers that take statement steps (sql_workers).\n\
+# TYPE pos3ql_sql_workers gauge\n\
+pos3ql_sql_workers {}\n\
+# HELP pos3ql_sql_workers_parked SQL CPU worker threads waiting for work.\n\
+# TYPE pos3ql_sql_workers_parked gauge\n\
+pos3ql_sql_workers_parked {parked}\n\
+# TYPE pos3ql_sql_workers_reload_successes_total counter\n\
+pos3ql_sql_workers_reload_successes_total {}\n\
+# TYPE pos3ql_sql_workers_reload_failures_total counter\n\
+pos3ql_sql_workers_reload_failures_total {}\n\
+# HELP pos3ql_sql_worker_busy_seconds_total Time each SQL worker spent running steps.\n\
+# TYPE pos3ql_sql_worker_busy_seconds_total counter\n",
+            self.workers.max(),
+            self.workers.active(),
+            self.operations_metrics.sql_workers_reload_successes,
+            self.operations_metrics.sql_workers_reload_failures,
+        );
+        for index in 0..self.workers.max() {
+            let sample = self.workers.sample(index);
+            let _ = writeln!(
+                out,
+                "pos3ql_sql_worker_busy_seconds_total{{worker=\"{index}\"}} {:.6}",
+                sample.busy_nanoseconds as f64 / 1_000_000_000.0
+            );
+        }
+        let _ = write!(
+            out,
+            "# HELP pos3ql_sql_worker_steps_total Statement steps each SQL worker ran.\n\
+# TYPE pos3ql_sql_worker_steps_total counter\n"
+        );
+        for index in 0..self.workers.max() {
+            let _ = writeln!(
+                out,
+                "pos3ql_sql_worker_steps_total{{worker=\"{index}\"}} {}",
+                self.workers.sample(index).steps
+            );
+        }
+        let _ = write!(
+            out,
+            "# HELP pos3ql_sql_worker_shared_steps_total Statement steps each SQL worker ran beside other steps.\n\
+# TYPE pos3ql_sql_worker_shared_steps_total counter\n"
+        );
+        for index in 0..self.workers.max() {
+            let _ = writeln!(
+                out,
+                "pos3ql_sql_worker_shared_steps_total{{worker=\"{index}\"}} {}",
+                self.workers.sample(index).shared_steps
+            );
+        }
+    }
+
+    fn render_capacity(&mut self, out: &mut crate::util::StackStr<4096>) {
         use core::fmt::Write as _;
         let snapshot = self.engine.operational_snapshot();
         let limits = self.capacity_limits;
@@ -4131,15 +4614,14 @@ pos3ql_result_stream_spooled_total{{reason=\"effects\"}} {}\n",
                 b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             );
         }
-        let fd = slot
-            .stream
-            .as_ref()
-            .expect("open operational slot")
-            .as_raw_fd();
+        let fd = slot.stream.as_ref().expect("open operational slot").as_fd();
         let token = Self::operations_token(index);
-        if self.reactor.set_read_interest(fd, token, false).is_err()
-            || self.reactor.set_write_interest(fd, token, true).is_err()
+        if let Err(error) = self
+            .reactor
+            .set_read_interest(fd, token, false)
+            .and_then(|()| self.reactor.set_write_interest(fd, token, true))
         {
+            log_io("set operational response interest", &error);
             self.release_operations(index);
         }
     }
@@ -4170,8 +4652,10 @@ pos3ql_result_stream_spooled_total{{reason=\"effects\"}} {}\n",
     fn release_operations(&mut self, index: usize) {
         self.cancel_operations_probe(index);
         let slot = &mut self.operations_slots[index];
-        if let Some(stream) = slot.stream.take() {
-            let _ = self.reactor.deregister(stream.as_raw_fd());
+        if let Some(stream) = slot.stream.take()
+            && let Err(error) = self.reactor.deregister(stream.as_fd())
+        {
+            log_io("deregister operational connection", &error);
         }
         slot.request.clear();
         slot.response.clear();
@@ -4187,6 +4671,19 @@ pos3ql_result_stream_spooled_total{{reason=\"effects\"}} {}\n",
 
     fn operations_token(slot: usize) -> u64 {
         OPERATIONS_TOKEN_BASE + slot as u64
+    }
+
+    /// Whether `token` names a client connection: every token the event
+    /// loop does not route elsewhere.
+    fn client_token(&self, token: u64) -> bool {
+        token != SHUTDOWN_TOKEN
+            && token != LISTENER_TOKEN
+            && token != OPERATIONS_LISTENER_TOKEN
+            && token != WRITER_PROBE_TOKEN
+            && self.block_slot(token).is_none()
+            && self.background_io_slot(token).is_none()
+            && self.subscription_slot(token).is_none()
+            && self.operations_slot(token).is_none()
     }
 
     pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
@@ -4534,6 +5031,35 @@ mod tests {
     use std::io::Read;
     use std::net::TcpStream;
 
+    /// Held by a test server's thread from before `Server::new` until the
+    /// server is dropped: a process runs one server at a time, and tests
+    /// running in parallel take turns starting theirs.
+    fn one_test_server() -> crate::mem::mutex::MutexGuard<'static, ()> {
+        static ONE_SERVER: crate::mem::mutex::Mutex<()> = crate::mem::mutex::Mutex::new(());
+        ONE_SERVER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A test's server thread. Dropping it shuts the server down and joins
+    /// it, so a failed test still releases the one-server lock instead of
+    /// leaving every later test waiting for it.
+    struct TestServer(Option<std::thread::JoinHandle<()>>);
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            let Some(thread) = self.0.take() else {
+                return;
+            };
+            super::on_signal(libc::SIGTERM);
+            if let Err(panic) = thread.join()
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+
     use super::{
         HttpRequestError, OPERATIONS_REQUEST_BYTES, OPERATIONS_RESPONSE_BYTES, OperationsEndpoint,
         OperationsSlot, QueryDispatch, QueryDispatchKind, QueryDispatchQueue, QueryWorkspaceLeases,
@@ -4628,7 +5154,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             client
-                .set_read_timeout(Some(crate::test_wait::HANG))
+                .set_read_timeout(Some(crate::test_wait::hang()))
                 .unwrap();
             let (stream, _) = listener.accept().unwrap();
             stream.set_nonblocking(true).unwrap();
@@ -5084,6 +5610,3615 @@ mod tests {
         );
     }
 
+    /// A minimal simple-query protocol client for server tests.
+    struct TestClient {
+        stream: TcpStream,
+        /// The messages of every notice and warning received, in order.
+        notices: Vec<String>,
+    }
+
+    type QueryRows = Vec<Vec<Option<String>>>;
+
+    impl TestClient {
+        fn connect(address: std::net::SocketAddr) -> Self {
+            Self::connect_with(address, b"")
+        }
+
+        /// Connects with `parameters` (NUL-terminated name and value pairs)
+        /// added to the startup packet.
+        fn connect_with(address: std::net::SocketAddr, parameters: &[u8]) -> Self {
+            use std::io::Write;
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream
+                .set_read_timeout(Some(crate::test_wait::hang()))
+                .unwrap();
+            let mut body = Vec::new();
+            body.extend_from_slice(&196_608u32.to_be_bytes());
+            body.extend_from_slice(b"user\0postgres\0database\0postgres\0");
+            body.extend_from_slice(parameters);
+            body.push(0);
+            let mut startup = ((body.len() + 4) as u32).to_be_bytes().to_vec();
+            startup.extend_from_slice(&body);
+            stream.write_all(&startup).unwrap();
+            let mut client = Self {
+                stream,
+                notices: Vec::new(),
+            };
+            client.read_until_ready().unwrap();
+            client
+        }
+
+        fn message(&mut self) -> (u8, Vec<u8>) {
+            let mut header = [0u8; 5];
+            self.stream.read_exact(&mut header).unwrap();
+            let length = u32::from_be_bytes(header[1..].try_into().unwrap()) as usize;
+            let mut payload = vec![0u8; length - 4];
+            self.stream.read_exact(&mut payload).unwrap();
+            (header[0], payload)
+        }
+
+        /// The rows of a simple query, or its error's SQLSTATE and message.
+        fn read_until_ready(&mut self) -> Result<QueryRows, (String, String)> {
+            let mut rows = Vec::new();
+            let mut error = None;
+            loop {
+                let (kind, payload) = self.message();
+                match kind {
+                    b'D' => {
+                        let columns = u16::from_be_bytes([payload[0], payload[1]]);
+                        let mut at = 2;
+                        let mut row = Vec::new();
+                        for _ in 0..columns {
+                            let length =
+                                i32::from_be_bytes(payload[at..at + 4].try_into().unwrap());
+                            at += 4;
+                            if length < 0 {
+                                row.push(None);
+                            } else {
+                                let end = at + length as usize;
+                                row.push(Some(
+                                    String::from_utf8(payload[at..end].to_vec()).unwrap(),
+                                ));
+                                at = end;
+                            }
+                        }
+                        rows.push(row);
+                    }
+                    b'E' => {
+                        let mut code = String::new();
+                        let mut message = String::new();
+                        for field in payload.split(|byte| *byte == 0) {
+                            match field.first() {
+                                Some(b'C') => code = String::from_utf8_lossy(&field[1..]).into(),
+                                Some(b'M') => {
+                                    message = String::from_utf8_lossy(&field[1..]).into();
+                                }
+                                _ => {}
+                            }
+                        }
+                        error = Some((code, message));
+                    }
+                    b'N' => {
+                        let message = payload
+                            .split(|byte| *byte == 0)
+                            .find_map(|field| field.strip_prefix(b"M"))
+                            .unwrap();
+                        self.notices
+                            .push(String::from_utf8_lossy(message).into_owned());
+                    }
+                    b'Z' => return error.map_or(Ok(rows), Err),
+                    _ => {}
+                }
+            }
+        }
+
+        fn query(&mut self, sql: &str) -> Result<QueryRows, (String, String)> {
+            use std::io::Write;
+            let mut message = vec![b'Q'];
+            message.extend_from_slice(&((sql.len() + 5) as u32).to_be_bytes());
+            message.extend_from_slice(sql.as_bytes());
+            message.push(0);
+            self.stream.write_all(&message).unwrap();
+            self.read_until_ready()
+        }
+
+        fn value(&mut self, sql: &str) -> String {
+            let rows = self
+                .query(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+            rows[0][0].clone().unwrap()
+        }
+
+        /// Runs `COPY ... FROM STDIN`, sending `data` in CopyData messages
+        /// of at most `chunk` bytes, then CopyDone. The extended protocol
+        /// sends Parse, Bind, Execute and Flush, and Sync after CopyDone.
+        fn copy_in(
+            &mut self,
+            sql: &str,
+            data: &[u8],
+            chunk: usize,
+            extended: bool,
+        ) -> Result<QueryRows, (String, String)> {
+            use std::io::Write;
+            fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
+                let mut message = vec![kind];
+                message.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+                message.extend_from_slice(body);
+                message
+            }
+            let mut message = Vec::new();
+            if extended {
+                let mut parse = b"\0".to_vec();
+                parse.extend_from_slice(sql.as_bytes());
+                parse.extend_from_slice(b"\0\0\0");
+                message.extend(frame(b'P', &parse));
+                message.extend(frame(b'B', b"\0\0\0\0\0\0\0\0"));
+                message.extend(frame(b'E', b"\0\0\0\0\0"));
+                message.extend(frame(b'H', b""));
+            } else {
+                let mut query = sql.as_bytes().to_vec();
+                query.push(0);
+                message.extend(frame(b'Q', &query));
+            }
+            self.stream.write_all(&message).unwrap();
+            loop {
+                let (kind, payload) = self.message();
+                match kind {
+                    b'G' => break,
+                    b'N' => {
+                        let message = payload
+                            .split(|byte| *byte == 0)
+                            .find_map(|field| field.strip_prefix(b"M"))
+                            .unwrap();
+                        self.notices
+                            .push(String::from_utf8_lossy(message).into_owned());
+                    }
+                    b'1' | b'2' if extended => {}
+                    kind => panic!("{sql}: unexpected message {}", kind as char),
+                }
+            }
+            let mut messages = Vec::new();
+            for part in data.chunks(chunk) {
+                messages.extend(frame(b'd', part));
+            }
+            messages.extend(frame(b'c', b""));
+            if extended {
+                messages.extend(frame(b'S', b""));
+            }
+            self.stream.write_all(&messages).unwrap();
+            self.read_until_ready()
+        }
+
+        /// Runs `sql` through the extended protocol, unnamed statement and
+        /// portal, text results: Parse, Bind, Describe, Execute, Sync.
+        fn extended(&mut self, sql: &str) -> Result<QueryRows, (String, String)> {
+            use std::io::Write;
+            fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
+                let mut message = vec![kind];
+                message.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+                message.extend_from_slice(body);
+                message
+            }
+            let mut parse = b"\0".to_vec();
+            parse.extend_from_slice(sql.as_bytes());
+            parse.extend_from_slice(b"\0\0\0");
+            let mut messages = frame(b'P', &parse);
+            messages.extend(frame(b'B', b"\0\0\0\0\0\0\0\0"));
+            messages.extend(frame(b'D', b"P\0"));
+            messages.extend(frame(b'E', b"\0\0\0\0\0"));
+            messages.extend(frame(b'S', b""));
+            self.stream.write_all(&messages).unwrap();
+            self.read_until_ready()
+        }
+    }
+
+    fn fetch_metrics(address: std::net::SocketAddr) -> String {
+        use std::io::Write;
+        let mut stream = TcpStream::connect(address).unwrap();
+        stream
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: test\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    fn metric(metrics: &str, name: &str) -> f64 {
+        metrics
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+            .unwrap_or_else(|| panic!("{name} missing from {metrics}"))
+            .parse()
+            .unwrap()
+    }
+
+    /// Clients run reads, writes, sequences and transactions on several SQL
+    /// workers while `pg_reload_conf()` moves `sql_workers` between 1 and 4.
+    /// Every write and sequence value happens exactly once.
+    #[test]
+    fn sql_workers_run_every_step_once_while_reloads_change_their_number() {
+        let name = format!("pos3ql-sql-workers-{}", std::process::id());
+        let config_path = std::env::temp_dir().join(format!("{name}.conf"));
+        let write_workers = |workers: &str| {
+            std::fs::write(
+                &config_path,
+                format!("max_sql_workers = 4\nsql_workers = {workers}\n"),
+            )
+            .unwrap();
+        };
+        write_workers("2");
+        let config_file = config_path.to_str().unwrap().to_owned();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let server = std::thread::Builder::new()
+            .stack_size(crate::sql::exec::QUERY_STACK_BYTES)
+            .spawn(move || {
+                let _one_server = one_test_server();
+                let mut config = crate::config::Config::default_dev();
+                config.data_dir = std::env::temp_dir()
+                    .join(&name)
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let _ = std::fs::remove_dir_all(&config.data_dir);
+                config.listen_addr = "127.0.0.1:0".into();
+                config.operations_listen_addr = "127.0.0.1:0".into();
+                config.max_connections = 8;
+                config.query_workspace_slots = 4;
+                config.max_sql_workers = 4;
+                config.sql_workers = 2;
+                config.config_file = config_file;
+                config.memtable_bytes = 8 << 20;
+                config.temporary_spill_bytes = 0;
+                config.max_tables = 16;
+                config.work_arena_bytes = 8 << 20;
+                config.sql_arena_bytes = 4 << 20;
+                config.wal_bytes = 16 << 20;
+                config.wal_buffer_bytes = 1 << 20;
+                config.remove_test_data_dir_on_drop();
+                let plan = config.memory_plan(
+                    Server::budget_bytes(&config),
+                    crate::sql::Engine::extra_budget_bytes(&config),
+                );
+                let mut budget = crate::mem::Budget::new(plan.total());
+                let mut server = Server::new(&config, &mut budget).unwrap();
+                sender
+                    .send((
+                        server.local_addr().unwrap(),
+                        server.operations_local_addr().unwrap().unwrap(),
+                    ))
+                    .unwrap();
+                server.run().unwrap();
+            })
+            .unwrap();
+        let server = TestServer(Some(server));
+        let (address, operations) = receiver.recv().unwrap();
+        let mut control = TestClient::connect(address);
+        control.query("CREATE SEQUENCE ids").unwrap();
+        assert_eq!(control.value("SHOW sql_workers"), "2");
+        assert_eq!(control.value("SHOW max_sql_workers"), "4");
+        assert_eq!(
+            control.query("SET sql_workers = 3").unwrap_err(),
+            (
+                "55P02".to_owned(),
+                "parameter \"sql_workers\" cannot be changed now".to_owned()
+            )
+        );
+        assert_eq!(
+            control.query("SET max_sql_workers = 3").unwrap_err(),
+            (
+                "55P02".to_owned(),
+                "parameter \"max_sql_workers\" cannot be changed without restarting the server"
+                    .to_owned()
+            )
+        );
+        assert_eq!(
+            control.value(
+                "SELECT context || ' ' || setting FROM pg_settings WHERE name = 'sql_workers'"
+            ),
+            "sighup 2"
+        );
+        assert_eq!(
+            control.value(
+                "SELECT string_agg(concat_ws(' ', name, context, vartype, min_val, max_val, boot_val), ', ' ORDER BY name) FROM pg_settings WHERE name LIKE '%sql_workers'"
+            ),
+            "max_sql_workers postmaster integer 1 64 1, sql_workers sighup integer 1 64 1"
+        );
+
+        const CLIENTS: usize = 4;
+        const ROUNDS: usize = 40;
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|client| {
+                std::thread::spawn(move || {
+                    let mut connection = TestClient::connect(address);
+                    connection
+                        .query(&format!(
+                            "CREATE TABLE audit{client} (round int PRIMARY KEY, id bigint)"
+                        ))
+                        .unwrap();
+                    let mut ids = Vec::new();
+                    for round in 0..ROUNDS {
+                        let id = connection.value(&format!(
+                            "INSERT INTO audit{client} VALUES ({round}, nextval('ids')) RETURNING id"
+                        ));
+                        ids.push(id.parse::<i64>().unwrap());
+                        connection.query("BEGIN").unwrap();
+                        connection
+                            .query(&format!(
+                                "UPDATE audit{client} SET id = id WHERE round = {round}"
+                            ))
+                            .unwrap();
+                        connection.query("COMMIT").unwrap();
+                        assert_eq!(
+                            connection.value(&format!("SELECT count(*) FROM audit{client}")),
+                            (round + 1).to_string()
+                        );
+                    }
+                    let stored: Vec<i64> = connection
+                        .query(&format!("SELECT id FROM audit{client} ORDER BY round"))
+                        .unwrap()
+                        .into_iter()
+                        .map(|row| row[0].as_ref().unwrap().parse().unwrap())
+                        .collect();
+                    assert_eq!(stored, ids, "every confirmed write is kept once");
+                    ids
+                })
+            })
+            .collect();
+        let mut reloads = 0;
+        let mut changes = ["4", "1", "3", "9", "2"].iter().cycle();
+        let mut failures = 0;
+        let mut expected = "2";
+        while clients.iter().any(|client| !client.is_finished()) {
+            let workers = changes.next().unwrap();
+            write_workers(workers);
+            assert_eq!(control.value("SELECT pg_reload_conf()"), "t");
+            reloads += 1;
+            if *workers == "9" {
+                failures += 1;
+            } else {
+                expected = workers;
+            }
+            assert_eq!(control.value("SHOW sql_workers"), expected);
+        }
+        let mut ids: Vec<i64> = clients
+            .into_iter()
+            .flat_map(|client| client.join().unwrap())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(
+            ids.len(),
+            CLIENTS * ROUNDS,
+            "each sequence value is used once"
+        );
+        assert_eq!(
+            control.value("SELECT last_value FROM ids"),
+            (CLIENTS * ROUNDS).to_string()
+        );
+
+        let metrics = fetch_metrics(operations);
+        assert_eq!(metric(&metrics, "pos3ql_sql_workers_max"), 4.0);
+        assert_eq!(
+            metric(&metrics, "pos3ql_sql_workers"),
+            expected.parse::<f64>().unwrap()
+        );
+        assert_eq!(
+            metric(&metrics, "pos3ql_sql_workers_reload_successes_total"),
+            f64::from(reloads - failures)
+        );
+        assert_eq!(
+            metric(&metrics, "pos3ql_sql_workers_reload_failures_total"),
+            f64::from(failures)
+        );
+        let steps: f64 = (0..4)
+            .map(|worker| {
+                metric(
+                    &metrics,
+                    &format!("pos3ql_sql_worker_steps_total{{worker=\"{worker}\"}}"),
+                )
+            })
+            .sum();
+        assert!(
+            steps >= (CLIENTS * ROUNDS * 5) as f64,
+            "every client step ran on a worker: {metrics}"
+        );
+        drop(control);
+        drop(server);
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    /// A server with four active SQL workers on loopback ports: its thread,
+    /// SQL address and operations address. `on_signal(SIGTERM)` stops it.
+    /// `configure` adjusts the configuration; when it turns the object store
+    /// on, an in-process HTTP object server serves the bucket.
+    fn start_four_worker_server(
+        test: &str,
+        configure: fn(&mut crate::config::Config),
+    ) -> (TestServer, std::net::SocketAddr, std::net::SocketAddr) {
+        let name = format!("pos3ql-{test}-{}", std::process::id());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let server = std::thread::Builder::new()
+            .stack_size(crate::sql::exec::QUERY_STACK_BYTES)
+            .spawn(move || {
+                let _one_server = one_test_server();
+                let mut config = crate::config::Config::default_dev();
+                config.data_dir = std::env::temp_dir()
+                    .join(&name)
+                    .to_str()
+                    .unwrap()
+                    .to_owned();
+                let _ = std::fs::remove_dir_all(&config.data_dir);
+                config.listen_addr = "127.0.0.1:0".into();
+                config.operations_listen_addr = "127.0.0.1:0".into();
+                config.max_connections = 8;
+                config.query_workspace_slots = 6;
+                config.max_sql_workers = 4;
+                config.sql_workers = 4;
+                config.memtable_bytes = 8 << 20;
+                config.temporary_spill_bytes = 0;
+                config.max_tables = 16;
+                config.work_arena_bytes = 8 << 20;
+                config.sql_arena_bytes = 4 << 20;
+                config.wal_bytes = 16 << 20;
+                config.wal_buffer_bytes = 1 << 20;
+                config.remove_test_data_dir_on_drop();
+                configure(&mut config);
+                let _object_server = config.object_store_on.then(|| {
+                    config.object_store_bucket = name.clone();
+                    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+                    crate::sql::HttpObjectServer::start(&mut config)
+                });
+                let plan = config.memory_plan(
+                    Server::budget_bytes(&config),
+                    crate::sql::Engine::extra_budget_bytes(&config),
+                );
+                let mut budget = crate::mem::Budget::new(plan.total());
+                let mut server = Server::new(&config, &mut budget).unwrap();
+                sender
+                    .send((
+                        server.local_addr().unwrap(),
+                        server.operations_local_addr().unwrap().unwrap(),
+                    ))
+                    .unwrap();
+                server.run().unwrap();
+            })
+            .unwrap();
+        let (address, operations) = receiver.recv().unwrap();
+        (TestServer(Some(server)), address, operations)
+    }
+
+    /// Waits until `count` sessions wait on a lock, as `pg_stat_activity`
+    /// reports them.
+    fn await_lock_waiters(control: &mut TestClient, count: usize) {
+        for _ in 0..2000 {
+            if control.value("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock'")
+                == count.to_string()
+            {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("{count} sessions never waited on a lock");
+    }
+
+    /// Writers on several SQL workers keep PostgreSQL 18's results: a
+    /// second inserter of a key waits for the first and then fails with
+    /// 23505, an update waits behind `FOR UPDATE` and re-checks the new row
+    /// version in READ COMMITTED, REPEATABLE READ fails with 40001, crossed
+    /// row locks end in 40P01 for one of the two, a foreign key's parent
+    /// delete and child insert wait for each other and end in 23503, and
+    /// concurrent writes, commits, foreign-key checks and a trigger's insert
+    /// are all kept without an exclusive step.
+    #[test]
+    fn writers_on_several_workers_wait_recheck_and_detect_deadlocks() {
+        let (server, address, operations) = start_four_worker_server("writer-conflicts", |_| {});
+        let mut control = TestClient::connect(address);
+        control
+            .query("CREATE TABLE accounts (id int PRIMARY KEY, v int)")
+            .unwrap();
+        control
+            .query("INSERT INTO accounts SELECT g, 0 FROM generate_series(1, 11) g")
+            .unwrap();
+        control
+            .query("CREATE TABLE keys (k int PRIMARY KEY)")
+            .unwrap();
+        control
+            .query("CREATE TABLE events (id serial PRIMARY KEY, writer int)")
+            .unwrap();
+        control.query("CREATE TABLE audit (event int)").unwrap();
+        control
+            .query(
+                "CREATE FUNCTION audit_event() RETURNS trigger LANGUAGE plpgsql AS \
+                 $$BEGIN INSERT INTO audit VALUES (NEW.id); RETURN NEW; END$$",
+            )
+            .unwrap();
+        control
+            .query(
+                "CREATE TRIGGER events_audit AFTER INSERT ON events \
+                 FOR EACH ROW EXECUTE FUNCTION audit_event()",
+            )
+            .unwrap();
+        control
+            .query("CREATE TABLE ledger (n int, account int REFERENCES accounts)")
+            .unwrap();
+        let mut first = TestClient::connect(address);
+        let mut second = TestClient::connect(address);
+
+        // A second inserter of an uncommitted key waits, then fails once
+        // the first commits.
+        first.query("BEGIN").unwrap();
+        first.query("INSERT INTO keys VALUES (1)").unwrap();
+        let waiter = std::thread::spawn(move || {
+            let outcome = second.query("INSERT INTO keys VALUES (1)");
+            (second, outcome)
+        });
+        await_lock_waiters(&mut control, 1);
+        first.query("COMMIT").unwrap();
+        let (mut second, outcome) = waiter.join().unwrap();
+        assert_eq!(
+            outcome.unwrap_err(),
+            (
+                "23505".to_owned(),
+                "duplicate key value violates unique constraint \"keys_pkey\"".to_owned()
+            )
+        );
+        // When the first rolls back instead, the waiter's insert succeeds.
+        first.query("BEGIN").unwrap();
+        first.query("INSERT INTO keys VALUES (2)").unwrap();
+        let waiter = std::thread::spawn(move || {
+            let outcome = second.query("INSERT INTO keys VALUES (2)");
+            (second, outcome)
+        });
+        await_lock_waiters(&mut control, 1);
+        first.query("ROLLBACK").unwrap();
+        let (mut second, outcome) = waiter.join().unwrap();
+        outcome.unwrap();
+
+        // An update waits behind FOR UPDATE and, in READ COMMITTED, applies
+        // to the row version the lock holder committed.
+        first.query("BEGIN").unwrap();
+        first
+            .query("SELECT v FROM accounts WHERE id = 1 FOR UPDATE")
+            .unwrap();
+        let waiter = std::thread::spawn(move || {
+            let outcome = second.query("UPDATE accounts SET v = v + 1 WHERE id = 1");
+            (second, outcome)
+        });
+        await_lock_waiters(&mut control, 1);
+        first
+            .query("UPDATE accounts SET v = 10 WHERE id = 1")
+            .unwrap();
+        first.query("COMMIT").unwrap();
+        let (mut second, outcome) = waiter.join().unwrap();
+        outcome.unwrap();
+        assert_eq!(control.value("SELECT v FROM accounts WHERE id = 1"), "11");
+
+        // REPEATABLE READ cannot update a row changed after its snapshot.
+        second
+            .query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        assert_eq!(second.value("SELECT v FROM accounts WHERE id = 2"), "0");
+        first
+            .query("UPDATE accounts SET v = 5 WHERE id = 2")
+            .unwrap();
+        assert_eq!(
+            second
+                .query("UPDATE accounts SET v = v + 1 WHERE id = 2")
+                .unwrap_err(),
+            (
+                "40001".to_owned(),
+                "could not serialize access due to concurrent update".to_owned()
+            )
+        );
+        second.query("ROLLBACK").unwrap();
+
+        // Crossed row locks: exactly one transaction fails with 40P01 and
+        // the other completes.
+        first.query("BEGIN").unwrap();
+        second.query("BEGIN").unwrap();
+        first
+            .query("UPDATE accounts SET v = v + 1 WHERE id = 3")
+            .unwrap();
+        second
+            .query("UPDATE accounts SET v = v + 1 WHERE id = 4")
+            .unwrap();
+        let crossing = std::thread::spawn(move || {
+            let outcome = first.query("UPDATE accounts SET v = v + 1 WHERE id = 4");
+            (first, outcome)
+        });
+        await_lock_waiters(&mut control, 1);
+        let other = second.query("UPDATE accounts SET v = v + 1 WHERE id = 3");
+        let mut first = match other {
+            Err((state, _)) => {
+                assert_eq!(state, "40P01");
+                second.query("ROLLBACK").unwrap();
+                let (mut first, outcome) = crossing.join().unwrap();
+                outcome.unwrap();
+                first.query("COMMIT").unwrap();
+                first
+            }
+            Ok(_) => {
+                let (mut first, outcome) = crossing.join().unwrap();
+                assert_eq!(outcome.unwrap_err().0, "40P01");
+                first.query("ROLLBACK").unwrap();
+                second.query("COMMIT").unwrap();
+                first
+            }
+        };
+        // The survivor changed both rows once; the victim changed neither.
+        assert_eq!(
+            control.value(
+                "SELECT string_agg(v::text, ',' ORDER BY id) FROM accounts WHERE id IN (3, 4)"
+            ),
+            "1,1"
+        );
+
+        // A child row's foreign-key check holds a key share lock on its
+        // parent: the parent's delete waits, then fails with 23503 once the
+        // child commits, and succeeds once it rolls back.
+        let parent_delete = |control: &mut TestClient,
+                             first: &mut TestClient,
+                             second: TestClient,
+                             account: u32,
+                             commit: bool| {
+            first.query("BEGIN").unwrap();
+            first
+                .query(&format!("INSERT INTO ledger VALUES (0, {account})"))
+                .unwrap();
+            let waiter = std::thread::spawn(move || {
+                let mut second = second;
+                let outcome = second.query(&format!("DELETE FROM accounts WHERE id = {account}"));
+                (second, outcome)
+            });
+            await_lock_waiters(control, 1);
+            first
+                .query(if commit { "COMMIT" } else { "ROLLBACK" })
+                .unwrap();
+            waiter.join().unwrap()
+        };
+        let (second, outcome) = parent_delete(&mut control, &mut first, second, 9, true);
+        assert_eq!(
+            outcome.unwrap_err(),
+            (
+                "23503".to_owned(),
+                "update or delete on table \"accounts\" violates foreign key constraint \
+                 \"ledger_account_fkey\" on table \"ledger\""
+                    .to_owned()
+            )
+        );
+        let (second, outcome) = parent_delete(&mut control, &mut first, second, 10, false);
+        outcome.unwrap();
+        // A child insert waits for the parent's uncommitted delete, then
+        // fails with 23503 once it commits, and succeeds once it rolls back.
+        let child_insert = |control: &mut TestClient,
+                            first: &mut TestClient,
+                            second: TestClient,
+                            account: u32,
+                            commit: bool| {
+            first.query("BEGIN").unwrap();
+            first
+                .query(&format!("DELETE FROM ledger WHERE account = {account}"))
+                .unwrap();
+            first
+                .query(&format!("DELETE FROM accounts WHERE id = {account}"))
+                .unwrap();
+            let waiter = std::thread::spawn(move || {
+                let mut second = second;
+                let outcome = second.query(&format!("INSERT INTO ledger VALUES (0, {account})"));
+                (second, outcome)
+            });
+            await_lock_waiters(control, 1);
+            first
+                .query(if commit { "COMMIT" } else { "ROLLBACK" })
+                .unwrap();
+            waiter.join().unwrap()
+        };
+        let (second, outcome) = child_insert(&mut control, &mut first, second, 9, true);
+        assert_eq!(
+            outcome.unwrap_err(),
+            (
+                "23503".to_owned(),
+                "insert or update on table \"ledger\" violates foreign key constraint \
+                 \"ledger_account_fkey\""
+                    .to_owned()
+            )
+        );
+        let (second, outcome) = child_insert(&mut control, &mut first, second, 11, false);
+        outcome.unwrap();
+        assert_eq!(
+            control.value(
+                "SELECT (SELECT string_agg(id::text, ',') FROM accounts WHERE id > 8) || ' ' || \
+                 (SELECT string_agg(account::text, ',') FROM ledger)"
+            ),
+            "11 11"
+        );
+        drop((first, second));
+
+        // Concurrent increments of one row and of separate rows, in
+        // autocommit and in transaction blocks, serial keys, foreign-key
+        // checks and a trigger's insert are all kept, and the writing
+        // statements, their checks, triggers and commits run in shared steps
+        // beside each other: none takes an exclusive step.
+        let worker_steps = |name: &str| -> f64 {
+            let metrics = fetch_metrics(operations);
+            (0..4)
+                .map(|worker| {
+                    metric(
+                        &metrics,
+                        &format!("pos3ql_sql_worker_{name}_total{{worker=\"{worker}\"}}"),
+                    )
+                })
+                .sum()
+        };
+        const WRITERS: usize = 4;
+        const ROUNDS: usize = 25;
+        let connections: Vec<_> = (0..WRITERS).map(|_| TestClient::connect(address)).collect();
+        let shared_before = worker_steps("shared_steps");
+        let steps_before = worker_steps("steps");
+        let writers: Vec<_> = connections
+            .into_iter()
+            .enumerate()
+            .map(|(writer, mut connection)| {
+                std::thread::spawn(move || {
+                    for round in 0..ROUNDS {
+                        connection
+                            .query("UPDATE accounts SET v = v + 1 WHERE id = 5")
+                            .unwrap();
+                        // A serial key takes its value beside other writers, a
+                        // trigger inserts an audit row, and a foreign key's
+                        // check locks its parent row, all in shared steps.
+                        connection
+                            .query(&format!("INSERT INTO events (writer) VALUES ({writer})"))
+                            .unwrap();
+                        connection
+                            .query(&format!("INSERT INTO ledger VALUES ({round}, 5)"))
+                            .unwrap();
+                        connection.query("BEGIN").unwrap();
+                        connection
+                            .query(&format!(
+                                "UPDATE accounts SET v = v + 1 WHERE id = {}",
+                                6 + writer % 3
+                            ))
+                            .unwrap();
+                        connection
+                            .query(&format!(
+                                "INSERT INTO keys VALUES ({})",
+                                100 + writer * ROUNDS + round
+                            ))
+                            .unwrap();
+                        connection.query("COMMIT").unwrap();
+                    }
+                    connection
+                })
+            })
+            .collect();
+        let connections: Vec<_> = writers
+            .into_iter()
+            .map(|writer| writer.join().unwrap())
+            .collect();
+        // Each round's seven statements and their commits ran shared.
+        let shared = worker_steps("shared_steps") - shared_before;
+        let exclusive = worker_steps("steps") - steps_before - shared;
+        assert!(
+            shared >= (WRITERS * ROUNDS * 7) as f64 && exclusive == 0.0,
+            "writers ran {shared} shared and {exclusive} exclusive steps"
+        );
+        drop(connections);
+        assert_eq!(
+            control.value("SELECT v FROM accounts WHERE id = 5"),
+            (WRITERS * ROUNDS).to_string()
+        );
+        assert_eq!(
+            control.value("SELECT sum(v) FROM accounts WHERE id BETWEEN 6 AND 8"),
+            (WRITERS * ROUNDS).to_string()
+        );
+        assert_eq!(
+            control.value("SELECT count(*) FROM keys WHERE k >= 100"),
+            (WRITERS * ROUNDS).to_string()
+        );
+        assert_eq!(
+            control.value("SELECT count(DISTINCT id) || ' ' || max(id) FROM events"),
+            format!("{0} {0}", WRITERS * ROUNDS)
+        );
+        assert_eq!(
+            control.value("SELECT count(*) FROM ledger WHERE account = 5"),
+            (WRITERS * ROUNDS).to_string()
+        );
+        assert_eq!(
+            control.value("SELECT count(DISTINCT event) || ' ' || max(event) FROM audit"),
+            format!("{0} {0}", WRITERS * ROUNDS)
+        );
+        assert_eq!(
+            control
+                .query("INSERT INTO ledger VALUES (0, 99)")
+                .unwrap_err()
+                .0,
+            "23503"
+        );
+        drop(control);
+        drop(server);
+    }
+
+    /// Readers share the SQL workers while a writer commits beside them: each
+    /// reader sees the writer's committed rows grow, never a partial one;
+    /// volatile and user-defined calls rerun exclusively and stay exact.
+    #[test]
+    fn shared_steps_read_beside_each_other_and_writers_stay_exact() {
+        let (server, address, operations) = start_four_worker_server("shared-steps", |_| {});
+        let mut control = TestClient::connect(address);
+        control
+            .query("CREATE TABLE facts (id int PRIMARY KEY, grp int, v bigint)")
+            .unwrap();
+        control
+            .query("INSERT INTO facts SELECT g, g % 7, g * 3 FROM generate_series(1, 2000) g")
+            .unwrap();
+        control
+            .query(
+                "CREATE FUNCTION doubled(bigint) RETURNS bigint LANGUAGE plpgsql \
+                 AS $$ BEGIN RETURN $1 * 2; END $$",
+            )
+            .unwrap();
+        control
+            .query("CREATE TABLE log (n int PRIMARY KEY)")
+            .unwrap();
+
+        const READERS: usize = 4;
+        const ROUNDS: usize = 30;
+        const WRITES: usize = 60;
+        let writer = std::thread::spawn(move || {
+            let mut connection = TestClient::connect(address);
+            for n in 0..WRITES {
+                connection
+                    .query(&format!("INSERT INTO log VALUES ({n}), ({})", n + WRITES))
+                    .unwrap();
+            }
+        });
+        let readers: Vec<_> = (0..READERS)
+            .map(|reader| {
+                std::thread::spawn(move || {
+                    let mut connection = TestClient::connect(address);
+                    let mut seen = 0;
+                    for round in 0..ROUNDS {
+                        assert_eq!(
+                            connection.value(
+                                "SELECT sum(f.v) FROM facts f JOIN facts g USING (id) WHERE g.grp < 7"
+                            ),
+                            (3 * 2000 * 2001 / 2).to_string()
+                        );
+                        // The writer commits two rows at a time.
+                        let logged: usize = connection
+                            .value("SELECT count(*) FROM log")
+                            .parse()
+                            .unwrap();
+                        assert!(logged.is_multiple_of(2) && logged >= seen, "{logged} after {seen}");
+                        seen = logged;
+                        // A read-only block runs and commits in shared steps;
+                        // its snapshot holds while the writer commits.
+                        connection
+                            .query("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                            .unwrap();
+                        let first = connection.value("SELECT count(*) FROM log");
+                        std::thread::yield_now();
+                        assert_eq!(connection.value("SELECT count(*) FROM log"), first);
+                        connection.query("COMMIT").unwrap();
+                        if round % 5 == reader % 5 {
+                            assert_eq!(
+                                connection.value("SELECT doubled(v) FROM facts WHERE id = 10"),
+                                "60"
+                            );
+                            assert_eq!(connection.value("SELECT random() < 1"), "t");
+                        }
+                    }
+                })
+            })
+            .collect();
+        writer.join().unwrap();
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        assert_eq!(
+            control.value("SELECT count(*) FROM log"),
+            (2 * WRITES).to_string()
+        );
+        let metrics = fetch_metrics(operations);
+        let shared: f64 = (0..4)
+            .map(|worker| {
+                metric(
+                    &metrics,
+                    &format!("pos3ql_sql_worker_shared_steps_total{{worker=\"{worker}\"}}"),
+                )
+            })
+            .sum();
+        assert!(
+            shared >= (READERS * ROUNDS) as f64,
+            "readers ran in shared steps: {metrics}"
+        );
+        drop(control);
+        drop(server);
+    }
+
+    /// Commits wait for a free `commit_queue_slots` slot instead of
+    /// failing: more sessions than slots commit at once on four workers
+    /// while publication goes to object storage, and every commit succeeds
+    /// exactly once, as PostgreSQL's commits do.
+    #[test]
+    fn commits_wait_for_a_free_commit_queue_slot() {
+        let (server, address, _operations) = start_four_worker_server("commit-slots", |config| {
+            config.commit_queue_slots = 1;
+            config.object_store_on = true;
+            config.wal_upload = true;
+            config.wal_upload_sync = true;
+            config.wal_upload_buffer_bytes = 1 << 20;
+        });
+        let mut control = TestClient::connect(address);
+        control
+            .query("CREATE TABLE ledger (client int, n int, PRIMARY KEY (client, n))")
+            .unwrap();
+        const CLIENTS: usize = 6;
+        const COMMITS: usize = 40;
+        let clients: Vec<_> = (0..CLIENTS)
+            .map(|client| {
+                std::thread::spawn(move || {
+                    let mut session = TestClient::connect(address);
+                    for n in 0..COMMITS {
+                        let statement = if n % 2 == 0 {
+                            format!("INSERT INTO ledger VALUES ({client}, {n})")
+                        } else {
+                            format!("BEGIN; INSERT INTO ledger VALUES ({client}, {n}); COMMIT")
+                        };
+                        session
+                            .query(&statement)
+                            .unwrap_or_else(|error| panic!("{statement}: {error:?}"));
+                    }
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().unwrap();
+        }
+        assert_eq!(
+            control.value("SELECT count(*) FROM ledger"),
+            (CLIENTS * COMMITS).to_string()
+        );
+        drop(control);
+        drop(server);
+    }
+
+    /// A statement that resets protocol state (`DISCARD PLANS` from
+    /// PL/pgSQL) and then parks on a row lock carries the reset with its
+    /// connection: the step ends cleanly, another session's steps run on
+    /// the handle meanwhile, and the resumed statement applies it.
+    #[test]
+    fn parked_protocol_reset_moves_with_its_connection() {
+        let (server, address, _operations) = start_four_worker_server("parked-reset", |_| {});
+        let mut control = TestClient::connect(address);
+        control
+            .query("CREATE TABLE gate (id int PRIMARY KEY, v int); INSERT INTO gate VALUES (1, 0)")
+            .unwrap();
+        let mut waiter = TestClient::connect(address);
+        waiter
+            .query("PREPARE kept AS SELECT v FROM gate WHERE id = 1")
+            .unwrap();
+        control
+            .query("BEGIN; UPDATE gate SET v = 1 WHERE id = 1")
+            .unwrap();
+        let blocked = std::thread::spawn(move || {
+            let result = waiter.query(
+                "DO $$ BEGIN EXECUTE 'DISCARD PLANS'; \
+                 UPDATE gate SET v = v + 10 WHERE id = 1; END $$",
+            );
+            (waiter, result)
+        });
+        let mut observer = TestClient::connect(address);
+        await_lock_waiters(&mut observer, 1);
+        for _ in 0..20 {
+            assert_eq!(observer.value("SELECT count(*) FROM gate"), "1");
+        }
+        control.query("COMMIT").unwrap();
+        let (mut waiter, result) = blocked.join().unwrap();
+        result.unwrap();
+        assert_eq!(waiter.value("EXECUTE kept"), "11");
+        drop(waiter);
+        drop(observer);
+        drop(control);
+        drop(server);
+    }
+
+    /// Logical replication output runs on the reactor between batches, on a
+    /// borrowed query workspace: a walsender streams a commit made on the
+    /// SQL workers as pgoutput Begin, Relation, Insert and Commit.
+    #[test]
+    fn logical_replication_streams_from_the_reactor() {
+        use std::io::Write;
+        let (server, address, _operations) = start_four_worker_server("replication-output", |_| {});
+        let mut control = TestClient::connect(address);
+        control
+            .query("CREATE TABLE changes (id int PRIMARY KEY); CREATE PUBLICATION changes_pub FOR TABLE changes")
+            .unwrap();
+        let mut walsender = TestClient::connect_with(address, b"replication\0database\0");
+        walsender
+            .query("CREATE_REPLICATION_SLOT changes LOGICAL pgoutput")
+            .unwrap();
+        let start = "START_REPLICATION SLOT changes LOGICAL 0/0 \
+                     (proto_version '1', publication_names 'changes_pub')";
+        let mut message = vec![b'Q'];
+        message.extend_from_slice(&((start.len() + 5) as u32).to_be_bytes());
+        message.extend_from_slice(start.as_bytes());
+        message.push(0);
+        walsender.stream.write_all(&message).unwrap();
+        loop {
+            let (kind, payload) = walsender.message();
+            assert_ne!(kind, b'E', "{}", String::from_utf8_lossy(&payload));
+            if kind == b'W' {
+                break;
+            }
+        }
+        control.query("INSERT INTO changes VALUES (1)").unwrap();
+        let mut decoded = Vec::new();
+        while decoded.last() != Some(&b'C') {
+            let (kind, payload) = walsender.message();
+            assert_eq!(kind, b'd', "{}", String::from_utf8_lossy(&payload));
+            // XLogData: 'w', start, end and send time, then one pgoutput message.
+            if payload[0] == b'w' {
+                decoded.push(payload[25]);
+            }
+        }
+        assert_eq!(decoded, b"BRIC");
+        drop(walsender);
+        drop(control);
+        drop(server);
+    }
+
+    /// CREATE SUBSCRIPTION connects to its publisher from the reactor; the
+    /// failed connection's outcome wakes the waiting statement, which
+    /// reports it, after the reactor has returned its borrowed workspace.
+    #[test]
+    fn subscription_connect_failures_wake_their_statement() {
+        let (server, address, _operations) = start_four_worker_server("sub-refused", |_| {});
+        let refused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = refused.local_addr().unwrap().port();
+        drop(refused);
+        let mut session = TestClient::connect(address);
+        for round in 0..3 {
+            let error = session
+                .extended(&format!(
+                    "CREATE SUBSCRIPTION refused_{round} CONNECTION \
+                     'host=127.0.0.1 port={port} user=postgres dbname=postgres sslmode=disable' \
+                     PUBLICATION nothing"
+                ))
+                .unwrap_err();
+            assert!(error.0.starts_with("08"), "round {round}: {error:?}");
+            assert_eq!(session.value("SELECT 1"), "1");
+        }
+        drop(session);
+        drop(server);
+    }
+
+    /// Statements start beside commits that install: a reader or block that
+    /// selects its snapshot while another transaction's commit installs
+    /// waits for it, through both protocols, and never sees the wait.
+    #[test]
+    fn statements_wait_for_installing_commits() {
+        let (server, address, _operations) = start_four_worker_server("install-wait", |config| {
+            config.max_prepared_transactions = 8;
+        });
+        let mut control = TestClient::connect(address);
+        control
+            .query(
+                "CREATE SEQUENCE install_ids; \
+                 CREATE TABLE install_rows (client int, row int, id bigint); \
+                 CREATE TABLE install_counts (client int PRIMARY KEY, transactions int); \
+                 INSERT INTO install_counts SELECT g, 0 FROM generate_series(0, 5) g",
+            )
+            .unwrap();
+        let clients: Vec<_> = (0..6)
+            .map(|client| {
+                std::thread::spawn(move || {
+                    let mut session = TestClient::connect(address);
+                    let mut run = |sql: &str| {
+                        session
+                            .extended(sql)
+                            .unwrap_or_else(|error| panic!("client {client}: {sql}: {error:?}"))
+                    };
+                    let mut acknowledged = 0;
+                    for row in 0..60 {
+                        let insert = format!(
+                            "INSERT INTO install_rows VALUES ({client}, {row}, \
+                             nextval('install_ids')) RETURNING id"
+                        );
+                        match (row + client) % 5 {
+                            0 | 1 => {
+                                run(&insert);
+                            }
+                            2 => {
+                                run("BEGIN");
+                                run(&format!(
+                                    "UPDATE install_counts SET transactions = transactions + 1 \
+                                     WHERE client = {client}"
+                                ));
+                                run(&insert);
+                                if row % 2 == 0 {
+                                    run(&format!("PREPARE TRANSACTION 'install_{client}_{row}'"));
+                                    run(&format!("COMMIT PREPARED 'install_{client}_{row}'"));
+                                } else {
+                                    run("COMMIT");
+                                }
+                            }
+                            3 => {
+                                let rows = run(&format!(
+                                    "SELECT count(*) FROM install_rows WHERE client = {client}"
+                                ));
+                                assert_eq!(rows[0][0].as_deref(), Some(&*acknowledged.to_string()));
+                                continue;
+                            }
+                            _ => {
+                                run("BEGIN ISOLATION LEVEL REPEATABLE READ");
+                                run("DECLARE scan CURSOR FOR SELECT g FROM generate_series(1, 300) g");
+                                assert_eq!(run("FETCH 200 FROM scan").len(), 200);
+                                assert_eq!(run("FETCH 200 FROM scan").len(), 100);
+                                run("COMMIT");
+                                continue;
+                            }
+                        }
+                        acknowledged += 1;
+                    }
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().unwrap();
+        }
+        assert_eq!(
+            control.value("SELECT count(*) = count(DISTINCT id) FROM install_rows"),
+            "t"
+        );
+        drop(control);
+        drop(server);
+    }
+
+    /// A row trigger fired by a writing statement on a SQL worker runs, in
+    /// the statement's shared step, PL/pgSQL whose domain literal's check
+    /// calls a volatile function, which needs the exclusive step: the body
+    /// parks at that statement, resumes there exclusively without repeating
+    /// its earlier effects, and completes as in PostgreSQL 18, with the
+    /// memtable in memory and forced to spill (fixture
+    /// `265_trigger_input_visibility.sql`). Each run uses a new
+    /// session: PL/pgSQL coerces the literal and checks the domain when it
+    /// first plans the statement, so a session checks it once.
+    #[test]
+    fn trigger_bodies_wait_for_the_exclusive_step() {
+        fn plain(_: &mut crate::config::Config) {}
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let setup = [
+            "CREATE TABLE trigger_input_rows(id integer PRIMARY KEY)",
+            "CREATE TABLE trigger_input_audit(stage text, visible integer, value integer)",
+            "CREATE SEQUENCE trigger_input_ticks",
+            "CREATE FUNCTION trigger_input_check(v integer) RETURNS boolean \
+             LANGUAGE plpgsql VOLATILE AS $$ \
+             BEGIN \
+                 INSERT INTO trigger_input_audit VALUES \
+                     ('check', (SELECT count(*) FROM trigger_input_rows), v); \
+                 RETURN v > 0 AND (SELECT count(*) FROM trigger_input_rows) = 1; \
+             END $$",
+            "CREATE DOMAIN trigger_input_positive AS integer CHECK(trigger_input_check(VALUE))",
+            "CREATE FUNCTION trigger_input_after() RETURNS trigger LANGUAGE plpgsql VOLATILE AS $$ \
+             DECLARE marker text := repeat('a', 8192); \
+             BEGIN \
+                 PERFORM nextval('trigger_input_ticks'); \
+                 INSERT INTO trigger_input_audit VALUES \
+                     ('before', (SELECT count(*) FROM trigger_input_rows), 0); \
+                 FOR counter IN 1..1 LOOP \
+                     marker := marker || counter::text; \
+                     PERFORM '{1}'::trigger_input_positive[]; \
+                     INSERT INTO trigger_input_audit VALUES \
+                         ('after', (SELECT count(*) FROM trigger_input_rows), length(marker)); \
+                 END LOOP; \
+                 RETURN NEW; \
+             END $$",
+            "CREATE TRIGGER trigger_input_after AFTER INSERT ON trigger_input_rows \
+             FOR EACH ROW EXECUTE FUNCTION trigger_input_after()",
+        ];
+        let check = "SELECT (SELECT count(*) FROM trigger_input_rows), \
+                     (SELECT count(*) FROM trigger_input_audit), \
+                     (SELECT count(*) FROM trigger_input_audit WHERE stage = 'before'), \
+                     (SELECT count(*) FROM trigger_input_audit WHERE stage = 'check'), \
+                     (SELECT count(*) FROM trigger_input_audit WHERE stage = 'after'), \
+                     (SELECT min(visible) FROM trigger_input_audit), \
+                     (SELECT value FROM trigger_input_audit WHERE stage = 'after'), \
+                     nextval('trigger_input_ticks')";
+        let expected: Vec<Option<String>> = ["1", "3", "1", "1", "1", "1", "8193", "2"]
+            .into_iter()
+            .map(|value| Some(value.to_owned()))
+            .collect();
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("trigger-wait", plain), ("trigger-wait-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, operations) = start_four_worker_server(name, configure);
+            let worker_steps = |name: &str| -> f64 {
+                let metrics = fetch_metrics(operations);
+                (0..4)
+                    .map(|worker| {
+                        metric(
+                            &metrics,
+                            &format!("pos3ql_sql_worker_{name}_total{{worker=\"{worker}\"}}"),
+                        )
+                    })
+                    .sum()
+            };
+            let mut control = TestClient::connect(address);
+            for statement in setup {
+                control.query(statement).unwrap();
+            }
+            let runs: [(&str, Run); 2] = [
+                ("simple", TestClient::query),
+                ("extended", TestClient::extended),
+            ];
+            for (protocol, run) in runs {
+                control
+                    .query(
+                        "TRUNCATE trigger_input_rows, trigger_input_audit; \
+                         ALTER SEQUENCE trigger_input_ticks RESTART",
+                    )
+                    .unwrap();
+                let mut session = TestClient::connect(address);
+                let shared_before = worker_steps("shared_steps");
+                let steps_before = worker_steps("steps");
+                run(&mut session, "INSERT INTO trigger_input_rows VALUES (1)")
+                    .unwrap_or_else(|error| panic!("{name} {protocol}: {error:?}"));
+                // The insert and its body ran shared up to the domain check,
+                // and only the rest of the body ran exclusively.
+                let shared = worker_steps("shared_steps") - shared_before;
+                let exclusive = worker_steps("steps") - steps_before - shared;
+                assert!(
+                    shared >= 1.0 && exclusive == 1.0,
+                    "{name} {protocol}: {shared} shared and {exclusive} exclusive steps"
+                );
+                assert_eq!(
+                    session.query(check).unwrap(),
+                    std::slice::from_ref(&expected),
+                    "{name} {protocol}"
+                );
+            }
+            drop(control);
+            drop(server);
+        }
+    }
+
+    /// A trigger body's domain literal, in a `PERFORM` or an assignment,
+    /// takes a sequence value in its check before the check's volatile
+    /// function waits for the exclusive step: the resumed binding reuses that
+    /// value instead of taking another, so the values match PostgreSQL
+    /// 18.7's `before:1,check:2,check:3,after:4`.
+    #[test]
+    fn trigger_body_waits_reuse_sequence_values() {
+        let setup = [
+            "CREATE TABLE seq_rows(id integer PRIMARY KEY)",
+            "CREATE TABLE seq_audit(stage text, tick bigint)",
+            "CREATE SEQUENCE seq_checks",
+            "CREATE FUNCTION seq_check(v integer) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ \
+             BEGIN INSERT INTO seq_audit VALUES ('check', currval('seq_checks')); \
+             RETURN v > 0; END $$",
+            "CREATE DOMAIN seq_positive AS integer \
+             CHECK (nextval('seq_checks') > 0 AND seq_check(VALUE))",
+            "CREATE FUNCTION seq_after() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN END $$",
+            "CREATE TRIGGER seq_after AFTER INSERT ON seq_rows \
+             FOR EACH ROW EXECUTE FUNCTION seq_after()",
+        ];
+        let check = "SELECT string_agg(stage || ':' || tick, ',' ORDER BY tick, stage), \
+                     (SELECT last_value FROM seq_checks) FROM seq_audit";
+        let expected = vec![
+            Some("before:1,check:2,check:3,after:4".to_owned()),
+            Some("4".to_owned()),
+        ];
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        let (server, address, _operations) = start_four_worker_server("trigger-seq", |_| {});
+        let mut control = TestClient::connect(address);
+        for statement in setup {
+            control.query(statement).unwrap();
+        }
+        let bodies = [
+            ("perform", "PERFORM '{1,2}'::seq_positive[];"),
+            ("assignment", "checked := '{1,2}'::seq_positive[];"),
+        ];
+        let runs: [(&str, Run); 2] = [
+            ("simple", TestClient::query),
+            ("extended", TestClient::extended),
+        ];
+        for (form, statement) in bodies {
+            control
+                .query(&format!(
+                    "CREATE OR REPLACE FUNCTION seq_after() RETURNS trigger \
+                     LANGUAGE plpgsql AS $$ \
+                     DECLARE checked seq_positive[]; \
+                     BEGIN \
+                         INSERT INTO seq_audit VALUES ('before', nextval('seq_checks')); \
+                         {statement} \
+                         INSERT INTO seq_audit VALUES ('after', nextval('seq_checks')); \
+                         RETURN NEW; \
+                     END $$"
+                ))
+                .unwrap();
+            for (protocol, run) in runs {
+                control
+                    .query("TRUNCATE seq_rows, seq_audit; ALTER SEQUENCE seq_checks RESTART")
+                    .unwrap();
+                // A new session plans the literal, so its check runs again.
+                let mut session = TestClient::connect(address);
+                run(&mut session, "INSERT INTO seq_rows VALUES (1)")
+                    .unwrap_or_else(|error| panic!("{form} {protocol}: {error:?}"));
+                assert_eq!(
+                    session.query(check).unwrap(),
+                    std::slice::from_ref(&expected),
+                    "{form} {protocol}"
+                );
+            }
+        }
+        drop(control);
+        drop(server);
+    }
+
+    /// Referential actions fire the child's statement and row triggers on
+    /// SQL workers exactly as PostgreSQL 18.7 does
+    /// (`274_referential_action_queries.sql`): each cascade's BEFORE
+    /// STATEMENT trigger runs its body, with the memtable in memory and
+    /// forced to spill, on both protocols.
+    #[test]
+    fn referential_actions_fire_child_statement_triggers() {
+        fn plain(_: &mut crate::config::Config) {}
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let trace = "CREATE FUNCTION trace() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             DECLARE n int; \
+             BEGIN \
+               IF tg_level = 'STATEMENT' THEN \
+                 IF tg_when = 'AFTER' AND tg_op = 'DELETE' THEN \
+                   EXECUTE 'SELECT count(*) FROM old_rows' INTO n; \
+                 ELSIF tg_when = 'AFTER' AND tg_op = 'UPDATE' THEN \
+                   EXECUTE 'SELECT count(*) FROM new_rows' INTO n; \
+                 END IF; \
+                 RAISE NOTICE '% % % % rows=%', tg_table_name, tg_when, tg_level, tg_op, n; \
+                 RETURN NULL; \
+               END IF; \
+               RAISE NOTICE '% % % % % -> %', tg_table_name, tg_when, tg_level, tg_op, old, new; \
+               IF tg_op = 'DELETE' THEN RETURN old; END IF; \
+               RETURN new; \
+             END $$";
+        let tables = [
+            "DROP TABLE IF EXISTS c, p",
+            "CREATE TABLE p(id int PRIMARY KEY)",
+            "CREATE TABLE c(id int, pid int REFERENCES p ON DELETE CASCADE ON UPDATE SET NULL)",
+            "CREATE TRIGGER c_bs BEFORE DELETE OR UPDATE ON c \
+             FOR EACH STATEMENT EXECUTE FUNCTION trace()",
+            "CREATE TRIGGER c_br BEFORE DELETE OR UPDATE ON c \
+             FOR EACH ROW EXECUTE FUNCTION trace()",
+            "CREATE TRIGGER c_ar AFTER DELETE OR UPDATE ON c \
+             FOR EACH ROW EXECUTE FUNCTION trace()",
+            "CREATE TRIGGER c_as AFTER DELETE ON c REFERENCING OLD TABLE AS old_rows \
+             FOR EACH STATEMENT EXECUTE FUNCTION trace()",
+            "CREATE TRIGGER c_asu AFTER UPDATE ON c REFERENCING NEW TABLE AS new_rows \
+             FOR EACH STATEMENT EXECUTE FUNCTION trace()",
+            "CREATE TRIGGER p_as AFTER DELETE ON p REFERENCING OLD TABLE AS old_rows \
+             FOR EACH STATEMENT EXECUTE FUNCTION trace()",
+            "CREATE TRIGGER p_ar AFTER DELETE ON p FOR EACH ROW EXECUTE FUNCTION trace()",
+            "INSERT INTO p VALUES (1), (2), (3), (4)",
+            "INSERT INTO c VALUES (10, 1), (11, 1), (20, 2), (30, 3), (40, 4)",
+        ];
+        // The notices PostgreSQL 18.7 sends for each statement.
+        let statements: [(&str, &[&str]); 3] = [
+            (
+                "DELETE FROM p WHERE id <= 2",
+                &[
+                    "c BEFORE STATEMENT DELETE rows=<NULL>",
+                    "c BEFORE ROW DELETE (10,1) -> <NULL>",
+                    "c BEFORE ROW DELETE (11,1) -> <NULL>",
+                    "p AFTER ROW DELETE (1) -> <NULL>",
+                    "c BEFORE ROW DELETE (20,2) -> <NULL>",
+                    "p AFTER ROW DELETE (2) -> <NULL>",
+                    "p AFTER STATEMENT DELETE rows=2",
+                    "c AFTER ROW DELETE (10,1) -> <NULL>",
+                    "c AFTER ROW DELETE (11,1) -> <NULL>",
+                    "c AFTER ROW DELETE (20,2) -> <NULL>",
+                    "c AFTER STATEMENT DELETE rows=3",
+                ],
+            ),
+            (
+                "UPDATE p SET id = id + 10 WHERE id >= 3",
+                &[
+                    "c BEFORE STATEMENT UPDATE rows=<NULL>",
+                    "c BEFORE ROW UPDATE (30,3) -> (30,)",
+                    "c BEFORE ROW UPDATE (40,4) -> (40,)",
+                    "c AFTER ROW UPDATE (30,3) -> (30,)",
+                    "c AFTER ROW UPDATE (40,4) -> (40,)",
+                    "c AFTER STATEMENT UPDATE rows=2",
+                ],
+            ),
+            (
+                "DELETE FROM p WHERE id = 13",
+                &[
+                    "c BEFORE STATEMENT DELETE rows=<NULL>",
+                    "p AFTER ROW DELETE (13) -> <NULL>",
+                    "p AFTER STATEMENT DELETE rows=1",
+                    "c AFTER STATEMENT DELETE rows=0",
+                ],
+            ),
+        ];
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("ri-triggers", plain), ("ri-triggers-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            let mut control = TestClient::connect(address);
+            control.query(trace).unwrap();
+            let runs: [(&str, Run); 2] = [
+                ("simple", TestClient::query),
+                ("extended", TestClient::extended),
+            ];
+            for (protocol, run) in runs {
+                for statement in tables {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for (statement, expected) in statements {
+                    session.notices.clear();
+                    run(&mut session, statement)
+                        .unwrap_or_else(|error| panic!("{name} {protocol} {statement}: {error:?}"));
+                    assert_eq!(session.notices, expected, "{name} {protocol} {statement}");
+                }
+                assert_eq!(
+                    session
+                        .query("SELECT string_agg(id || ':' || coalesce(pid::text, ''), ',' ORDER BY id) FROM c")
+                        .unwrap(),
+                    [vec![Some("30:,40:".to_owned())]],
+                    "{name} {protocol}"
+                );
+            }
+            drop(control);
+            drop(server);
+        }
+    }
+
+    /// A referential action's BEFORE STATEMENT trigger whose body waits
+    /// for the exclusive step before its first statement (a volatile
+    /// `DECLARE` default) and again inside it still runs its whole body once,
+    /// and so does its BEFORE ROW trigger, which waits after the statement
+    /// trigger ran, as in PostgreSQL 18.7: the statement trigger counts as
+    /// fired only once its body has run.
+    #[test]
+    fn waiting_referential_statement_triggers_run_once() {
+        let setup = [
+            "CREATE FUNCTION bs() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             DECLARE r float := random(); \
+             BEGIN \
+               RAISE NOTICE 'bs % % start', tg_table_name, tg_op; \
+               PERFORM random(); \
+               RAISE NOTICE 'bs % % end', tg_table_name, tg_op; \
+               RETURN NULL; \
+             END $$",
+            "CREATE FUNCTION br() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               RAISE NOTICE 'br % % start', tg_op, old.id; \
+               PERFORM random(); \
+               RAISE NOTICE 'br % % end', tg_op, old.id; \
+               IF tg_op = 'DELETE' THEN RETURN old; END IF; \
+               RETURN new; \
+             END $$",
+        ];
+        let tables = [
+            "DROP TABLE IF EXISTS c2, p2",
+            "CREATE TABLE p2(id int PRIMARY KEY)",
+            "CREATE TABLE c2(id int, pid int REFERENCES p2 ON DELETE CASCADE \
+             ON UPDATE SET NULL)",
+            "CREATE TRIGGER c2_br BEFORE DELETE OR UPDATE ON c2 \
+             FOR EACH ROW EXECUTE FUNCTION br()",
+            "CREATE TRIGGER c2_bs BEFORE DELETE OR UPDATE ON c2 \
+             FOR EACH STATEMENT EXECUTE FUNCTION bs()",
+            "INSERT INTO p2 VALUES (1), (2)",
+            "INSERT INTO c2 VALUES (10, 1), (20, 2)",
+        ];
+        let statements: [(&str, &[&str]); 2] = [
+            (
+                "DELETE FROM p2 WHERE id = 1",
+                &[
+                    "bs c2 DELETE start",
+                    "bs c2 DELETE end",
+                    "br DELETE 10 start",
+                    "br DELETE 10 end",
+                ],
+            ),
+            (
+                "UPDATE p2 SET id = 12 WHERE id = 2",
+                &[
+                    "bs c2 UPDATE start",
+                    "bs c2 UPDATE end",
+                    "br UPDATE 20 start",
+                    "br UPDATE 20 end",
+                ],
+            ),
+        ];
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        let (server, address, _operations) = start_four_worker_server("ri-wait", |_| {});
+        let mut control = TestClient::connect(address);
+        for statement in setup {
+            control.query(statement).unwrap();
+        }
+        let runs: [(&str, Run); 2] = [
+            ("simple", TestClient::query),
+            ("extended", TestClient::extended),
+        ];
+        for (protocol, run) in runs {
+            for statement in tables {
+                control.query(statement).unwrap();
+            }
+            let mut session = TestClient::connect(address);
+            for (statement, expected) in statements {
+                session.notices.clear();
+                run(&mut session, statement)
+                    .unwrap_or_else(|error| panic!("{protocol} {statement}: {error:?}"));
+                assert_eq!(session.notices, expected, "{protocol} {statement}");
+            }
+            assert_eq!(
+                session
+                    .query(
+                        "SELECT string_agg(id || ':' || coalesce(pid::text, ''), ',' \
+                         ORDER BY id) FROM c2"
+                    )
+                    .unwrap(),
+                [vec![Some("20:".to_owned())]],
+                "{protocol}"
+            );
+        }
+        drop(control);
+        drop(server);
+    }
+
+    /// A parent change through an updatable view, or on a table with rules
+    /// for other events, runs its ON DELETE and ON UPDATE CASCADE actions at
+    /// statement end, over both protocols, as PostgreSQL 18.7 does.
+    #[test]
+    fn referential_actions_run_through_views_and_rule_tables() {
+        let (server, address, _operations) = start_four_worker_server("view-rule-actions", |_| {});
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        let runs: [(&str, Run); 2] = [
+            ("simple", TestClient::query),
+            ("extended", TestClient::extended),
+        ];
+        for (protocol, run) in runs {
+            let mut session = TestClient::connect(address);
+            for statement in [
+                "DROP TABLE IF EXISTS c, p CASCADE",
+                "CREATE TABLE p(id integer PRIMARY KEY)",
+                "CREATE TABLE c(id integer PRIMARY KEY, parent integer REFERENCES p \
+                 ON DELETE CASCADE ON UPDATE CASCADE)",
+                "INSERT INTO p SELECT generate_series(1, 6)",
+                "INSERT INTO c SELECT g, g FROM generate_series(1, 6) g",
+                "CREATE VIEW v AS SELECT * FROM p",
+                "DELETE FROM v WHERE id = 1",
+                "UPDATE v SET id = 102 WHERE id = 2",
+                "CREATE RULE r AS ON INSERT TO p DO ALSO NOTIFY x",
+                "DELETE FROM p WHERE id = 3",
+                "UPDATE p SET id = 104 WHERE id = 4",
+                "DROP RULE r ON p",
+                "CREATE RULE r AS ON DELETE TO p DO ALSO NOTIFY x",
+                "UPDATE p SET id = 105 WHERE id = 5",
+            ] {
+                if let Err(error) = run(&mut session, statement) {
+                    panic!("{protocol} {statement}: {error:?}");
+                }
+            }
+            assert_eq!(
+                session.value("SELECT string_agg(id || ':' || parent, ',' ORDER BY id) FROM c"),
+                "2:102,4:104,5:105,6:6",
+                "{protocol}"
+            );
+        }
+        drop(server);
+    }
+
+    /// The child's BEFORE and AFTER, statement and row triggers of ON
+    /// DELETE and ON UPDATE CASCADE, SET NULL and SET DEFAULT each call a
+    /// volatile PL/pgSQL function that raises a notice and writes a row. The
+    /// parent changes come from plain statements, PL/pgSQL and SQL functions,
+    /// a data-modifying `WITH` query, `MERGE` and an explicit transaction: on
+    /// SQL workers, with the memtable in memory and forced to spill, every
+    /// notice, logged row and child change matches PostgreSQL 18.7.
+    #[test]
+    fn referential_action_triggers_call_routines() {
+        fn plain(_: &mut crate::config::Config) {}
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let functions = [
+            "CREATE FUNCTION ri_note(note text) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ \
+             BEGIN \
+               RAISE NOTICE 'note %', note; \
+               INSERT INTO ri_log(note) VALUES (note); \
+               RETURN 1; \
+             END $$",
+            "CREATE FUNCTION ri_trace() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               PERFORM ri_note(tg_table_name || ' ' || tg_when || ' ' || tg_level || ' ' \
+                 || tg_op || CASE WHEN tg_level = 'ROW' \
+                   THEN ' ' || coalesce(old::text, '-') || ' -> ' || coalesce(new::text, '-') \
+                   ELSE '' END); \
+               IF tg_level = 'STATEMENT' THEN RETURN NULL; END IF; \
+               IF tg_op = 'DELETE' THEN RETURN old; END IF; \
+               RETURN new; \
+             END $$",
+            "CREATE FUNCTION ri_delete(k int) RETURNS int LANGUAGE plpgsql AS $$ \
+             BEGIN DELETE FROM rp WHERE id = k; RETURN k; END $$",
+        ];
+        let tables = [
+            "DROP TABLE IF EXISTS rc_cascade, rc_null, rc_default, rp, ri_log",
+            "CREATE TABLE ri_log(n serial, note text)",
+            "CREATE TABLE rp(id int PRIMARY KEY)",
+            "CREATE TABLE rc_cascade(id int, \
+             pid int REFERENCES rp ON DELETE CASCADE ON UPDATE CASCADE)",
+            "CREATE TABLE rc_null(id int, \
+             pid int REFERENCES rp ON DELETE SET NULL ON UPDATE SET NULL)",
+            "CREATE TABLE rc_default(id int, \
+             pid int DEFAULT 0 REFERENCES rp ON DELETE SET DEFAULT ON UPDATE SET DEFAULT)",
+            "CREATE OR REPLACE FUNCTION ri_delete_sql(k int) RETURNS int LANGUAGE sql AS $$ \
+             DELETE FROM rp WHERE id = k RETURNING id $$",
+            "CREATE TRIGGER t1_bs BEFORE DELETE OR UPDATE ON rc_cascade \
+             FOR EACH STATEMENT EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t2_br BEFORE DELETE OR UPDATE ON rc_cascade \
+             FOR EACH ROW EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t3_ar AFTER DELETE OR UPDATE ON rc_cascade \
+             FOR EACH ROW EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t4_as AFTER DELETE OR UPDATE ON rc_cascade \
+             FOR EACH STATEMENT EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t1_bs BEFORE DELETE OR UPDATE ON rc_null \
+             FOR EACH STATEMENT EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t2_br BEFORE DELETE OR UPDATE ON rc_null \
+             FOR EACH ROW EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t3_ar AFTER DELETE OR UPDATE ON rc_null \
+             FOR EACH ROW EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t4_as AFTER DELETE OR UPDATE ON rc_null \
+             FOR EACH STATEMENT EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t1_bs BEFORE DELETE OR UPDATE ON rc_default \
+             FOR EACH STATEMENT EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t2_br BEFORE DELETE OR UPDATE ON rc_default \
+             FOR EACH ROW EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t3_ar AFTER DELETE OR UPDATE ON rc_default \
+             FOR EACH ROW EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t4_as AFTER DELETE OR UPDATE ON rc_default \
+             FOR EACH STATEMENT EXECUTE FUNCTION ri_trace()",
+            "INSERT INTO rp VALUES (0), (1), (2), (3), (4), (6), (7), (8)",
+            "INSERT INTO rc_cascade VALUES (10, 1), (20, 2), (30, 3), (40, 4), (60, 6), (70, 7), \
+             (80, 8)",
+            "INSERT INTO rc_null VALUES (11, 1), (21, 2)",
+            "INSERT INTO rc_default VALUES (12, 1), (22, 2)",
+        ];
+        // The notices PostgreSQL 18.7 sends for each statement.
+        let statements: [(&str, &[&str]); 9] = [
+            (
+                "UPDATE rp SET id = 5 WHERE id = 1",
+                &[
+                    "note rc_cascade BEFORE STATEMENT UPDATE",
+                    "note rc_cascade BEFORE ROW UPDATE (10,1) -> (10,5)",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_null BEFORE ROW UPDATE (11,1) -> (11,)",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE ROW UPDATE (12,1) -> (12,0)",
+                    "note rc_cascade AFTER ROW UPDATE (10,1) -> (10,5)",
+                    "note rc_cascade AFTER STATEMENT UPDATE",
+                    "note rc_null AFTER ROW UPDATE (11,1) -> (11,)",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER ROW UPDATE (12,1) -> (12,0)",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            (
+                "DELETE FROM rp WHERE id = 2",
+                &[
+                    "note rc_cascade BEFORE STATEMENT DELETE",
+                    "note rc_cascade BEFORE ROW DELETE (20,2) -> -",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_null BEFORE ROW UPDATE (21,2) -> (21,)",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE ROW UPDATE (22,2) -> (22,0)",
+                    "note rc_cascade AFTER ROW DELETE (20,2) -> -",
+                    "note rc_cascade AFTER STATEMENT DELETE",
+                    "note rc_null AFTER ROW UPDATE (21,2) -> (21,)",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER ROW UPDATE (22,2) -> (22,0)",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            (
+                "SELECT ri_delete(3)",
+                &[
+                    "note rc_cascade BEFORE STATEMENT DELETE",
+                    "note rc_cascade BEFORE ROW DELETE (30,3) -> -",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_cascade AFTER ROW DELETE (30,3) -> -",
+                    "note rc_cascade AFTER STATEMENT DELETE",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            (
+                "SELECT ri_delete_sql(4)",
+                &[
+                    "note rc_cascade BEFORE STATEMENT DELETE",
+                    "note rc_cascade BEFORE ROW DELETE (40,4) -> -",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_cascade AFTER ROW DELETE (40,4) -> -",
+                    "note rc_cascade AFTER STATEMENT DELETE",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            (
+                "WITH d AS (DELETE FROM rp WHERE id = 6 RETURNING id) SELECT count(*) FROM d",
+                &[
+                    "note rc_cascade BEFORE STATEMENT DELETE",
+                    "note rc_cascade BEFORE ROW DELETE (60,6) -> -",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_cascade AFTER ROW DELETE (60,6) -> -",
+                    "note rc_cascade AFTER STATEMENT DELETE",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            (
+                "MERGE INTO rp USING (VALUES (7)) v(id) ON rp.id = v.id WHEN MATCHED THEN DELETE",
+                &[
+                    "note rc_cascade BEFORE STATEMENT DELETE",
+                    "note rc_cascade BEFORE ROW DELETE (70,7) -> -",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_cascade AFTER ROW DELETE (70,7) -> -",
+                    "note rc_cascade AFTER STATEMENT DELETE",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            ("BEGIN", &[]),
+            (
+                "DELETE FROM rp WHERE id = 8",
+                &[
+                    "note rc_cascade BEFORE STATEMENT DELETE",
+                    "note rc_cascade BEFORE ROW DELETE (80,8) -> -",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_cascade AFTER ROW DELETE (80,8) -> -",
+                    "note rc_cascade AFTER STATEMENT DELETE",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            ("COMMIT", &[]),
+        ];
+        let logged: Vec<String> = statements
+            .iter()
+            .flat_map(|(_, notices)| notices.iter())
+            .enumerate()
+            .map(|(index, notice)| format!("{} {}", index + 1, &notice["note ".len()..]))
+            .collect();
+        let expected_rows = [
+            vec![Some(logged.join(" | "))],
+            vec![
+                Some("10:5".to_owned()),
+                Some("11:-,21:-".to_owned()),
+                Some("12:0,22:0".to_owned()),
+            ],
+        ];
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("ri-routines", plain), ("ri-routines-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            let mut control = TestClient::connect(address);
+            for statement in functions {
+                control.query(statement).unwrap();
+            }
+            let runs: [(&str, Run); 2] = [
+                ("simple", TestClient::query),
+                ("extended", TestClient::extended),
+            ];
+            for (protocol, run) in runs {
+                for statement in tables {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for (statement, expected) in statements {
+                    session.notices.clear();
+                    run(&mut session, statement)
+                        .unwrap_or_else(|error| panic!("{name} {protocol} {statement}: {error:?}"));
+                    assert_eq!(session.notices, expected, "{name} {protocol} {statement}");
+                }
+                let rows = [
+                    session
+                        .query("SELECT string_agg(n || ' ' || note, ' | ' ORDER BY n) FROM ri_log")
+                        .unwrap(),
+                    session
+                        .query(
+                            "SELECT (SELECT string_agg(id || ':' || coalesce(pid::text, '-'), ',' \
+                             ORDER BY id) FROM rc_cascade), \
+                             (SELECT string_agg(id || ':' || coalesce(pid::text, '-'), ',' \
+                             ORDER BY id) FROM rc_null), \
+                             (SELECT string_agg(id || ':' || coalesce(pid::text, '-'), ',' \
+                             ORDER BY id) FROM rc_default)",
+                        )
+                        .unwrap(),
+                ];
+                for (rows, expected) in rows.iter().zip(&expected_rows) {
+                    assert_eq!(rows, std::slice::from_ref(expected), "{name} {protocol}");
+                }
+            }
+            drop(control);
+            drop(server);
+        }
+    }
+
+    /// A trigger body's `DELETE` of parent rows, in a BEFORE and an AFTER
+    /// row trigger, runs the cascades as part of the body: the child's
+    /// triggers raise notices directly or through a volatile PL/pgSQL
+    /// function that writes a row, on SQL workers, in memory and with a
+    /// forced spill, matching PostgreSQL 18.7.
+    #[test]
+    fn trigger_body_referential_actions_call_routines() {
+        fn plain(_: &mut crate::config::Config) {}
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let functions = [
+            "CREATE FUNCTION ri_note(note text) returns int language plpgsql \
+             volatile as $$ begin raise notice 'note %', note; insert into \
+             ri_log(note) values (note); return 1; end $$",
+            "CREATE FUNCTION ri_trace() returns trigger language plpgsql as $$ \
+             begin perform ri_note(tg_table_name || ' ' || tg_when || ' ' || \
+             tg_level || ' ' || tg_op); if tg_level = 'STATEMENT' then return \
+             null; end if; if tg_op = 'DELETE' then return old; end if; return \
+             new; end $$",
+            "CREATE FUNCTION plain_trace() returns trigger language plpgsql as \
+             $$ begin raise notice 'plain % % % %', tg_table_name, tg_when, \
+             tg_level, tg_op; if tg_level = 'STATEMENT' then return null; end \
+             if; if tg_op = 'DELETE' then return old; end if; return new; end \
+             $$",
+            "CREATE FUNCTION x_before() returns trigger language plpgsql as $$ \
+             begin delete from pp where id = new.id; delete from rp where id = \
+             new.id; return new; end $$",
+            "CREATE FUNCTION x_after() returns trigger language plpgsql as $$ \
+             begin delete from pp where id = new.id + 10; delete from rp where \
+             id = new.id + 10; return null; end $$",
+        ];
+        let tables = [
+            "DROP TABLE IF EXISTS x, pc, pp, rc, rp, ri_log",
+            "CREATE TABLE ri_log(n serial, note text)",
+            "create table pp(id int primary key)",
+            "create table pc(id int, pid int references pp on delete cascade)",
+            "create trigger p1 before delete on pc for each statement execute \
+             function plain_trace()",
+            "create trigger p2 before delete on pc for each row execute \
+             function plain_trace()",
+            "create trigger p3 after delete on pc for each row execute function \
+             plain_trace()",
+            "create table rp(id int primary key)",
+            "create table rc(id int, pid int references rp on delete cascade)",
+            "create trigger r1 before delete on rc for each statement execute \
+             function ri_trace()",
+            "create trigger r2 before delete on rc for each row execute \
+             function ri_trace()",
+            "create trigger r3 after delete on rc for each row execute function \
+             ri_trace()",
+            "create table x(id int)",
+            "create trigger x_b before insert on x for each row execute \
+             function x_before()",
+            "create trigger x_a after insert on x for each row execute function \
+             x_after()",
+            "insert into pp values (1), (2), (11), (12)",
+            "insert into pc values (10, 1), (20, 2), (110, 11), (120, 12)",
+            "insert into rp values (1), (2), (11), (12)",
+            "insert into rc values (10, 1), (20, 2), (110, 11), (120, 12)",
+        ];
+        // The notices PostgreSQL 18.7 sends for each insert into `x`.
+        let notices = [
+            "plain pc BEFORE STATEMENT DELETE",
+            "plain pc BEFORE ROW DELETE",
+            "plain pc AFTER ROW DELETE",
+            "note rc BEFORE STATEMENT DELETE",
+            "note rc BEFORE ROW DELETE",
+            "note rc AFTER ROW DELETE",
+            "plain pc BEFORE STATEMENT DELETE",
+            "plain pc BEFORE ROW DELETE",
+            "plain pc AFTER ROW DELETE",
+            "note rc BEFORE STATEMENT DELETE",
+            "note rc BEFORE ROW DELETE",
+            "note rc AFTER ROW DELETE",
+        ];
+        let logged = (1..=12)
+            .zip(
+                ["BEFORE STATEMENT", "BEFORE ROW", "AFTER ROW"]
+                    .iter()
+                    .cycle(),
+            )
+            .map(|(n, event)| format!("{n} rc {event} DELETE"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("ri-bodies", plain), ("ri-bodies-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            let mut control = TestClient::connect(address);
+            for statement in functions {
+                control.query(statement).unwrap();
+            }
+            let runs: [(&str, Run); 2] = [
+                ("simple", TestClient::query),
+                ("extended", TestClient::extended),
+            ];
+            for (protocol, run) in runs {
+                for statement in tables {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for statement in ["INSERT INTO x VALUES (1)", "INSERT INTO x VALUES (2)"] {
+                    session.notices.clear();
+                    run(&mut session, statement)
+                        .unwrap_or_else(|error| panic!("{name} {protocol} {statement}: {error:?}"));
+                    assert_eq!(session.notices, notices, "{name} {protocol} {statement}");
+                }
+                assert_eq!(
+                    session
+                        .query("SELECT string_agg(n || ' ' || note, ' | ' ORDER BY n) FROM ri_log")
+                        .unwrap(),
+                    [[Some(logged.clone())]],
+                    "{name} {protocol}"
+                );
+                assert_eq!(
+                    session
+                        .query("SELECT (SELECT count(*) FROM pc), (SELECT count(*) FROM rc)")
+                        .unwrap(),
+                    [[Some("0".to_owned()), Some("0".to_owned())]],
+                    "{name} {protocol}"
+                );
+            }
+            drop(control);
+            drop(server);
+        }
+    }
+
+    /// Deferred constraint triggers, `INITIALLY DEFERRED` and `DEFERRABLE`,
+    /// fire at `COMMIT`, `PREPARE TRANSACTION` and `SET CONSTRAINTS ...
+    /// IMMEDIATE`, by name and for all, and a failing one rolls back at
+    /// `COMMIT` with its error. Each body writes a row, raises a notice and
+    /// calls a volatile PL/pgSQL function that does the same; three bodies
+    /// wait for a row lock at `COMMIT`, `PREPARE TRANSACTION` and `SET
+    /// CONSTRAINTS` and run once after it is released. On four SQL workers,
+    /// in memory and with a forced spill, on both protocols, notices, errors
+    /// and rows match PostgreSQL 18.7.
+    #[test]
+    fn deferred_constraint_triggers_call_routines() {
+        struct ExpectedStatement {
+            sql: &'static str,
+            blocked: bool,
+            notices: &'static [&'static str],
+            error: Option<(&'static str, &'static str)>,
+        }
+        fn plain(config: &mut crate::config::Config) {
+            config.max_prepared_transactions = 2;
+        }
+        fn spill(config: &mut crate::config::Config) {
+            config.max_prepared_transactions = 2;
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let functions = [
+            "CREATE FUNCTION ri_note(note text) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ \
+             BEGIN \
+               RAISE NOTICE 'note %', note; \
+               INSERT INTO ri_log(note) VALUES (note); \
+               RETURN 1; \
+             END $$",
+            "CREATE FUNCTION ct_trace() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               INSERT INTO ri_log(note) VALUES ('pre ' || tg_name || ' ' || new.id); \
+               RAISE NOTICE 'pre % %', tg_name, new.id; \
+               IF tg_name = 'ct_deferred' AND new.id >= 8 THEN \
+                 UPDATE ct_lock SET v = v + 1; \
+               END IF; \
+               PERFORM ri_note(tg_name || ' ' || tg_op || ' ' || new.id); \
+               IF new.id < 0 AND tg_name = 'ct_deferred' THEN \
+                 RAISE EXCEPTION 'negative id %', new.id USING ERRCODE = '23514'; \
+               END IF; \
+               RETURN NULL; \
+             END $$",
+        ];
+        let tables = [
+            "DROP TABLE IF EXISTS ct, ct_lock, ri_log",
+            "CREATE TABLE ri_log(n serial, note text)",
+            "CREATE TABLE ct_lock(v int)",
+            "INSERT INTO ct_lock VALUES (0)",
+            "CREATE TABLE ct(id int)",
+            "CREATE CONSTRAINT TRIGGER ct_deferred AFTER INSERT ON ct \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ct_trace()",
+            "CREATE CONSTRAINT TRIGGER ct_deferrable AFTER INSERT ON ct \
+             DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION ct_trace()",
+        ];
+        // The notices and errors PostgreSQL 18.7 sends for each statement.
+        let statements = [
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (1)",
+                blocked: false,
+                notices: &[
+                    "pre ct_deferrable 1",
+                    "note ct_deferrable INSERT 1",
+                    "pre ct_deferred 1",
+                    "note ct_deferred INSERT 1",
+                ],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (2)",
+                blocked: false,
+                notices: &["pre ct_deferrable 2", "note ct_deferrable INSERT 2"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT",
+                blocked: false,
+                notices: &["pre ct_deferred 2", "note ct_deferred INSERT 2"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "SET CONSTRAINTS ALL DEFERRED",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (3)",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "SET CONSTRAINTS ct_deferrable IMMEDIATE",
+                blocked: false,
+                notices: &["pre ct_deferrable 3", "note ct_deferrable INSERT 3"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (4)",
+                blocked: false,
+                notices: &["pre ct_deferrable 4", "note ct_deferrable INSERT 4"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "SET CONSTRAINTS ALL IMMEDIATE",
+                blocked: false,
+                notices: &[
+                    "pre ct_deferred 3",
+                    "note ct_deferred INSERT 3",
+                    "pre ct_deferred 4",
+                    "note ct_deferred INSERT 4",
+                ],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (5)",
+                blocked: false,
+                notices: &["pre ct_deferrable 5", "note ct_deferrable INSERT 5"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "PREPARE TRANSACTION 'ct_p'",
+                blocked: false,
+                notices: &["pre ct_deferred 5", "note ct_deferred INSERT 5"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT PREPARED 'ct_p'",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (6)",
+                blocked: false,
+                notices: &["pre ct_deferrable 6", "note ct_deferrable INSERT 6"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (-7)",
+                blocked: false,
+                notices: &["pre ct_deferrable -7", "note ct_deferrable INSERT -7"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT",
+                blocked: false,
+                notices: &[
+                    "pre ct_deferred 6",
+                    "note ct_deferred INSERT 6",
+                    "pre ct_deferred -7",
+                    "note ct_deferred INSERT -7",
+                ],
+                error: Some(("23514", "negative id -7")),
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (8)",
+                blocked: false,
+                notices: &["pre ct_deferrable 8", "note ct_deferrable INSERT 8"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT",
+                blocked: true,
+                notices: &["pre ct_deferred 8", "note ct_deferred INSERT 8"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (9)",
+                blocked: false,
+                notices: &["pre ct_deferrable 9", "note ct_deferrable INSERT 9"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "SET CONSTRAINTS ct_deferred IMMEDIATE",
+                blocked: true,
+                notices: &["pre ct_deferred 9", "note ct_deferred INSERT 9"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (10)",
+                blocked: false,
+                notices: &["pre ct_deferrable 10", "note ct_deferrable INSERT 10"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "PREPARE TRANSACTION 'ct_q'",
+                blocked: true,
+                notices: &["pre ct_deferred 10", "note ct_deferred INSERT 10"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT PREPARED 'ct_q'",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+        ];
+        let logged = "1 pre ct_deferrable 1 | 2 ct_deferrable INSERT 1 | 3 pre ct_deferred 1 | 4 ct_deferred INSERT 1 | 5 pre ct_deferrable 2 | 6 ct_deferrable INSERT 2 | 7 pre ct_deferred 2 | 8 ct_deferred INSERT 2 | 9 pre ct_deferrable 3 | 10 ct_deferrable INSERT 3 | 11 pre ct_deferrable 4 | 12 ct_deferrable INSERT 4 | 13 pre ct_deferred 3 | 14 ct_deferred INSERT 3 | 15 pre ct_deferred 4 | 16 ct_deferred INSERT 4 | 17 pre ct_deferrable 5 | 18 ct_deferrable INSERT 5 | 19 pre ct_deferred 5 | 20 ct_deferred INSERT 5 | 29 pre ct_deferrable 8 | 30 ct_deferrable INSERT 8 | 31 pre ct_deferred 8 | 32 ct_deferred INSERT 8 | 33 pre ct_deferrable 9 | 34 ct_deferrable INSERT 9 | 35 pre ct_deferred 9 | 36 ct_deferred INSERT 9 | 37 pre ct_deferrable 10 | 38 ct_deferrable INSERT 10 | 39 pre ct_deferred 10 | 40 ct_deferred INSERT 10";
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] = [
+            ("deferred-routines", plain),
+            ("deferred-routines-spill", spill),
+        ];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            let mut control = TestClient::connect(address);
+            for statement in functions {
+                control.query(statement).unwrap();
+            }
+            let runs: [(&str, Run); 2] = [
+                ("simple", TestClient::query),
+                ("extended", TestClient::extended),
+            ];
+            for (protocol, run) in runs {
+                for statement in tables {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for expected in &statements {
+                    let context = format!("{name} {protocol} {}", expected.sql);
+                    session.notices.clear();
+                    let result = if expected.blocked {
+                        control.query("BEGIN").unwrap();
+                        control.query("SELECT v FROM ct_lock FOR UPDATE").unwrap();
+                        std::thread::scope(|scope| {
+                            let waiter = scope.spawn(|| run(&mut session, expected.sql));
+                            await_lock_waiters(&mut TestClient::connect(address), 1);
+                            control.query("COMMIT").unwrap();
+                            waiter.join().unwrap()
+                        })
+                    } else {
+                        run(&mut session, expected.sql)
+                    };
+                    match (result, expected.error) {
+                        (Ok(_), None) => {}
+                        (Err((code, message)), Some((expected_code, expected_message))) => {
+                            assert_eq!(
+                                (code.as_str(), message.as_str()),
+                                (expected_code, expected_message),
+                                "{context}"
+                            );
+                        }
+                        (result, _) => panic!("{context}: {result:?}"),
+                    }
+                    assert_eq!(session.notices, expected.notices, "{context}");
+                }
+                for (sql, expected) in [
+                    (
+                        "SELECT string_agg(n || ' ' || note, ' | ' ORDER BY n) FROM ri_log",
+                        logged,
+                    ),
+                    (
+                        "SELECT string_agg(id::text, ',' ORDER BY id) FROM ct",
+                        "1,2,3,4,5,8,9,10",
+                    ),
+                    ("SELECT v FROM ct_lock", "3"),
+                ] {
+                    assert_eq!(session.value(sql), expected, "{name} {protocol}");
+                }
+            }
+            drop(control);
+            drop(server);
+        }
+    }
+
+    /// `COPY FROM STDIN` fires its BEFORE and AFTER statement and row
+    /// triggers, a non-deferrable constraint trigger at its end and, with
+    /// autocommit, the deferred ones at its commit; each body writes a row,
+    /// raises a notice and calls a volatile PL/pgSQL function that does the
+    /// same. The data arrives in several CopyData messages, text and CSV,
+    /// with autocommit and inside `BEGIN`. A BEFORE row body, an AFTER row
+    /// body and a deferred body each wait for a row lock and run once after
+    /// it is released, the rows before them stored once, as does a deferred
+    /// body at an `INSERT`'s implicit commit; a wait that outlives
+    /// `lock_timeout` cancels the COPY, and a failing check rolls it back,
+    /// each with its error. On SQL workers, in memory and with
+    /// a forced spill, notices, errors and rows match PostgreSQL 18.7.
+    #[test]
+    fn copy_from_triggers_call_routines() {
+        /// Whether another session holds the row lock some trigger body
+        /// waits for, and releases it after 300 ms or only after the step.
+        enum Lock {
+            Free,
+            Released,
+            Held,
+        }
+        struct CopyStep {
+            sql: &'static str,
+            data: Option<&'static str>,
+            lock: Lock,
+            notices: &'static [&'static str],
+            error: Option<(&'static str, &'static str)>,
+        }
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let functions = [
+            "CREATE FUNCTION cp_note(note text) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE NOTICE 'note %', note; INSERT INTO cp_log(note) VALUES (note); RETURN 1; END $$",
+            "CREATE FUNCTION cp_trace() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE label text := tg_name || ' ' || CASE WHEN tg_level = 'ROW' THEN new.id::text ELSE 'statement' END; BEGIN INSERT INTO cp_log(note) VALUES ('pre ' || label); RAISE NOTICE 'pre %', label; IF tg_level = 'ROW' AND ((tg_name = 'cp_before_row' AND new.id BETWEEN 100 AND 199) OR (tg_name = 'cp_after_row' AND new.id BETWEEN 200 AND 299) OR (tg_name = 'cp_deferred' AND new.id >= 300)) THEN UPDATE cp_lock SET v = v + 1; END IF; PERFORM cp_note(label); IF tg_name = 'cp_check' AND new.id < 0 AND new.id > -100 THEN RAISE EXCEPTION 'negative id %', new.id USING ERRCODE = '23514'; END IF; IF tg_name = 'cp_deferred' AND new.id <= -100 THEN RAISE EXCEPTION 'deferred negative id %', new.id USING ERRCODE = '23514'; END IF; IF tg_when = 'BEFORE' AND tg_level = 'ROW' THEN new.note := new.note || '!'; RETURN new; END IF; RETURN NULL; END $$",
+        ];
+        let tables = [
+            "DROP TABLE IF EXISTS cp, cp_lock, cp_log",
+            "CREATE TABLE cp_log(n serial, note text)",
+            "CREATE TABLE cp_lock(v int)",
+            "INSERT INTO cp_lock VALUES (0)",
+            "CREATE TABLE cp(id int, note text)",
+            "CREATE TRIGGER cp_before_stmt BEFORE INSERT ON cp FOR EACH STATEMENT EXECUTE FUNCTION cp_trace()",
+            "CREATE TRIGGER cp_before_row BEFORE INSERT ON cp FOR EACH ROW EXECUTE FUNCTION cp_trace()",
+            "CREATE TRIGGER cp_after_row AFTER INSERT ON cp FOR EACH ROW EXECUTE FUNCTION cp_trace()",
+            "CREATE TRIGGER cp_after_stmt AFTER INSERT ON cp FOR EACH STATEMENT EXECUTE FUNCTION cp_trace()",
+            "CREATE CONSTRAINT TRIGGER cp_check AFTER INSERT ON cp FOR EACH ROW EXECUTE FUNCTION cp_trace()",
+            "CREATE CONSTRAINT TRIGGER cp_deferred AFTER INSERT ON cp DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION cp_trace()",
+        ];
+        // The notices and errors PostgreSQL 18.7 sends for each statement.
+        let steps = [
+            CopyStep {
+                sql: "COPY cp FROM STDIN",
+                data: Some("1\tone\n2\ttwo\n"),
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 1",
+                    "note cp_before_row 1",
+                    "pre cp_before_row 2",
+                    "note cp_before_row 2",
+                    "pre cp_after_row 1",
+                    "note cp_after_row 1",
+                    "pre cp_check 1",
+                    "note cp_check 1",
+                    "pre cp_after_row 2",
+                    "note cp_after_row 2",
+                    "pre cp_check 2",
+                    "note cp_check 2",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                    "pre cp_deferred 1",
+                    "note cp_deferred 1",
+                    "pre cp_deferred 2",
+                    "note cp_deferred 2",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "BEGIN",
+                data: None,
+                lock: Lock::Free,
+                notices: &[],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN (FORMAT csv)",
+                data: Some("3,\"three, quoted\"\n4,\"multi\nline\"\n"),
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 3",
+                    "note cp_before_row 3",
+                    "pre cp_before_row 4",
+                    "note cp_before_row 4",
+                    "pre cp_after_row 3",
+                    "note cp_after_row 3",
+                    "pre cp_check 3",
+                    "note cp_check 3",
+                    "pre cp_after_row 4",
+                    "note cp_after_row 4",
+                    "pre cp_check 4",
+                    "note cp_check 4",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "COMMIT",
+                data: None,
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_deferred 3",
+                    "note cp_deferred 3",
+                    "pre cp_deferred 4",
+                    "note cp_deferred 4",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN",
+                data: Some("5\tfive\n150\tbefore waits\n6\tsix\n"),
+                lock: Lock::Released,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 5",
+                    "note cp_before_row 5",
+                    "pre cp_before_row 150",
+                    "note cp_before_row 150",
+                    "pre cp_before_row 6",
+                    "note cp_before_row 6",
+                    "pre cp_after_row 5",
+                    "note cp_after_row 5",
+                    "pre cp_check 5",
+                    "note cp_check 5",
+                    "pre cp_after_row 150",
+                    "note cp_after_row 150",
+                    "pre cp_check 150",
+                    "note cp_check 150",
+                    "pre cp_after_row 6",
+                    "note cp_after_row 6",
+                    "pre cp_check 6",
+                    "note cp_check 6",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                    "pre cp_deferred 5",
+                    "note cp_deferred 5",
+                    "pre cp_deferred 150",
+                    "note cp_deferred 150",
+                    "pre cp_deferred 6",
+                    "note cp_deferred 6",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "BEGIN",
+                data: None,
+                lock: Lock::Free,
+                notices: &[],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN (FORMAT csv)",
+                data: Some("7,seven\n250,after waits\n"),
+                lock: Lock::Released,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 7",
+                    "note cp_before_row 7",
+                    "pre cp_before_row 250",
+                    "note cp_before_row 250",
+                    "pre cp_after_row 7",
+                    "note cp_after_row 7",
+                    "pre cp_check 7",
+                    "note cp_check 7",
+                    "pre cp_after_row 250",
+                    "note cp_after_row 250",
+                    "pre cp_check 250",
+                    "note cp_check 250",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "COMMIT",
+                data: None,
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_deferred 7",
+                    "note cp_deferred 7",
+                    "pre cp_deferred 250",
+                    "note cp_deferred 250",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN",
+                data: Some("8\teight\n350\tdeferred waits\n"),
+                lock: Lock::Released,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 8",
+                    "note cp_before_row 8",
+                    "pre cp_before_row 350",
+                    "note cp_before_row 350",
+                    "pre cp_after_row 8",
+                    "note cp_after_row 8",
+                    "pre cp_check 8",
+                    "note cp_check 8",
+                    "pre cp_after_row 350",
+                    "note cp_after_row 350",
+                    "pre cp_check 350",
+                    "note cp_check 350",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                    "pre cp_deferred 8",
+                    "note cp_deferred 8",
+                    "pre cp_deferred 350",
+                    "note cp_deferred 350",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "BEGIN",
+                data: None,
+                lock: Lock::Free,
+                notices: &[],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN (FORMAT csv)",
+                data: Some("9,nine\n360,deferred waits\n"),
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 9",
+                    "note cp_before_row 9",
+                    "pre cp_before_row 360",
+                    "note cp_before_row 360",
+                    "pre cp_after_row 9",
+                    "note cp_after_row 9",
+                    "pre cp_check 9",
+                    "note cp_check 9",
+                    "pre cp_after_row 360",
+                    "note cp_after_row 360",
+                    "pre cp_check 360",
+                    "note cp_check 360",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "COMMIT",
+                data: None,
+                lock: Lock::Released,
+                notices: &[
+                    "pre cp_deferred 9",
+                    "note cp_deferred 9",
+                    "pre cp_deferred 360",
+                    "note cp_deferred 360",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "INSERT INTO cp VALUES (370, 'insert waits')",
+                data: None,
+                lock: Lock::Released,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 370",
+                    "note cp_before_row 370",
+                    "pre cp_after_row 370",
+                    "note cp_after_row 370",
+                    "pre cp_check 370",
+                    "note cp_check 370",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                    "pre cp_deferred 370",
+                    "note cp_deferred 370",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "SET lock_timeout = '200ms'",
+                data: None,
+                lock: Lock::Free,
+                notices: &[],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN",
+                data: Some("14\tfourteen\n170\ttimes out\n15\tfifteen\n"),
+                lock: Lock::Held,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 14",
+                    "note cp_before_row 14",
+                    "pre cp_before_row 170",
+                ],
+                error: Some(("55P03", "canceling statement due to lock timeout")),
+            },
+            CopyStep {
+                sql: "RESET lock_timeout",
+                data: None,
+                lock: Lock::Free,
+                notices: &[],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN",
+                data: Some("10\tten\n-5\tfails\n11\televen\n"),
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 10",
+                    "note cp_before_row 10",
+                    "pre cp_before_row -5",
+                    "note cp_before_row -5",
+                    "pre cp_before_row 11",
+                    "note cp_before_row 11",
+                    "pre cp_after_row 10",
+                    "note cp_after_row 10",
+                    "pre cp_check 10",
+                    "note cp_check 10",
+                    "pre cp_after_row -5",
+                    "note cp_after_row -5",
+                    "pre cp_check -5",
+                    "note cp_check -5",
+                ],
+                error: Some(("23514", "negative id -5")),
+            },
+            CopyStep {
+                sql: "BEGIN",
+                data: None,
+                lock: Lock::Free,
+                notices: &[],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN (FORMAT csv)",
+                data: Some("12,twelve\n-150,deferred fails\n"),
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 12",
+                    "note cp_before_row 12",
+                    "pre cp_before_row -150",
+                    "note cp_before_row -150",
+                    "pre cp_after_row 12",
+                    "note cp_after_row 12",
+                    "pre cp_check 12",
+                    "note cp_check 12",
+                    "pre cp_after_row -150",
+                    "note cp_after_row -150",
+                    "pre cp_check -150",
+                    "note cp_check -150",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "COMMIT",
+                data: None,
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_deferred 12",
+                    "note cp_deferred 12",
+                    "pre cp_deferred -150",
+                    "note cp_deferred -150",
+                ],
+                error: Some(("23514", "deferred negative id -150")),
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN",
+                data: Some("13\tthirteen\n-160\tdeferred fails\n"),
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 13",
+                    "note cp_before_row 13",
+                    "pre cp_before_row -160",
+                    "note cp_before_row -160",
+                    "pre cp_after_row 13",
+                    "note cp_after_row 13",
+                    "pre cp_check 13",
+                    "note cp_check 13",
+                    "pre cp_after_row -160",
+                    "note cp_after_row -160",
+                    "pre cp_check -160",
+                    "note cp_check -160",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                    "pre cp_deferred 13",
+                    "note cp_deferred 13",
+                    "pre cp_deferred -160",
+                    "note cp_deferred -160",
+                ],
+                error: Some(("23514", "deferred negative id -160")),
+            },
+        ];
+        let logged = "1 pre cp_before_stmt statement | 2 cp_before_stmt statement | 3 pre cp_before_row 1 | 4 cp_before_row 1 | 5 pre cp_before_row 2 | 6 cp_before_row 2 | 7 pre cp_after_row 1 | 8 cp_after_row 1 | 9 pre cp_check 1 | 10 cp_check 1 | 11 pre cp_after_row 2 | 12 cp_after_row 2 | 13 pre cp_check 2 | 14 cp_check 2 | 15 pre cp_after_stmt statement | 16 cp_after_stmt statement | 17 pre cp_deferred 1 | 18 cp_deferred 1 | 19 pre cp_deferred 2 | 20 cp_deferred 2 | 21 pre cp_before_stmt statement | 22 cp_before_stmt statement | 23 pre cp_before_row 3 | 24 cp_before_row 3 | 25 pre cp_before_row 4 | 26 cp_before_row 4 | 27 pre cp_after_row 3 | 28 cp_after_row 3 | 29 pre cp_check 3 | 30 cp_check 3 | 31 pre cp_after_row 4 | 32 cp_after_row 4 | 33 pre cp_check 4 | 34 cp_check 4 | 35 pre cp_after_stmt statement | 36 cp_after_stmt statement | 37 pre cp_deferred 3 | 38 cp_deferred 3 | 39 pre cp_deferred 4 | 40 cp_deferred 4 | 41 pre cp_before_stmt statement | 42 cp_before_stmt statement | 43 pre cp_before_row 5 | 44 cp_before_row 5 | 45 pre cp_before_row 150 | 46 cp_before_row 150 | 47 pre cp_before_row 6 | 48 cp_before_row 6 | 49 pre cp_after_row 5 | 50 cp_after_row 5 | 51 pre cp_check 5 | 52 cp_check 5 | 53 pre cp_after_row 150 | 54 cp_after_row 150 | 55 pre cp_check 150 | 56 cp_check 150 | 57 pre cp_after_row 6 | 58 cp_after_row 6 | 59 pre cp_check 6 | 60 cp_check 6 | 61 pre cp_after_stmt statement | 62 cp_after_stmt statement | 63 pre cp_deferred 5 | 64 cp_deferred 5 | 65 pre cp_deferred 150 | 66 cp_deferred 150 | 67 pre cp_deferred 6 | 68 cp_deferred 6 | 69 pre cp_before_stmt statement | 70 cp_before_stmt statement | 71 pre cp_before_row 7 | 72 cp_before_row 7 | 73 pre cp_before_row 250 | 74 cp_before_row 250 | 75 pre cp_after_row 7 | 76 cp_after_row 7 | 77 pre cp_check 7 | 78 cp_check 7 | 79 pre cp_after_row 250 | 80 cp_after_row 250 | 81 pre cp_check 250 | 82 cp_check 250 | 83 pre cp_after_stmt statement | 84 cp_after_stmt statement | 85 pre cp_deferred 7 | 86 cp_deferred 7 | 87 pre cp_deferred 250 | 88 cp_deferred 250 | 89 pre cp_before_stmt statement | 90 cp_before_stmt statement | 91 pre cp_before_row 8 | 92 cp_before_row 8 | 93 pre cp_before_row 350 | 94 cp_before_row 350 | 95 pre cp_after_row 8 | 96 cp_after_row 8 | 97 pre cp_check 8 | 98 cp_check 8 | 99 pre cp_after_row 350 | 100 cp_after_row 350 | 101 pre cp_check 350 | 102 cp_check 350 | 103 pre cp_after_stmt statement | 104 cp_after_stmt statement | 105 pre cp_deferred 8 | 106 cp_deferred 8 | 107 pre cp_deferred 350 | 108 cp_deferred 350 | 109 pre cp_before_stmt statement | 110 cp_before_stmt statement | 111 pre cp_before_row 9 | 112 cp_before_row 9 | 113 pre cp_before_row 360 | 114 cp_before_row 360 | 115 pre cp_after_row 9 | 116 cp_after_row 9 | 117 pre cp_check 9 | 118 cp_check 9 | 119 pre cp_after_row 360 | 120 cp_after_row 360 | 121 pre cp_check 360 | 122 cp_check 360 | 123 pre cp_after_stmt statement | 124 cp_after_stmt statement | 125 pre cp_deferred 9 | 126 cp_deferred 9 | 127 pre cp_deferred 360 | 128 cp_deferred 360 | 129 pre cp_before_stmt statement | 130 cp_before_stmt statement | 131 pre cp_before_row 370 | 132 cp_before_row 370 | 133 pre cp_after_row 370 | 134 cp_after_row 370 | 135 pre cp_check 370 | 136 cp_check 370 | 137 pre cp_after_stmt statement | 138 cp_after_stmt statement | 139 pre cp_deferred 370 | 140 cp_deferred 370";
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("copy-routines", |_| {}), ("copy-routines-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            let mut control = TestClient::connect(address);
+            for statement in functions {
+                control.query(statement).unwrap();
+            }
+            for extended in [false, true] {
+                for statement in tables {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for step in &steps {
+                    let context =
+                        format!("{name} extended={extended} {} {:?}", step.sql, step.data);
+                    session.notices.clear();
+                    let run = |session: &mut TestClient| match step.data {
+                        // Seven-byte CopyData messages split rows across them.
+                        Some(data) => session.copy_in(step.sql, data.as_bytes(), 7, extended),
+                        None if extended => session.extended(step.sql),
+                        None => session.query(step.sql),
+                    };
+                    let result = match step.lock {
+                        Lock::Free => run(&mut session),
+                        Lock::Released => {
+                            control.query("BEGIN").unwrap();
+                            control.query("SELECT v FROM cp_lock FOR UPDATE").unwrap();
+                            std::thread::scope(|scope| {
+                                let waiter = scope.spawn(|| run(&mut session));
+                                await_lock_waiters(&mut TestClient::connect(address), 1);
+                                control.query("COMMIT").unwrap();
+                                waiter.join().unwrap()
+                            })
+                        }
+                        Lock::Held => {
+                            control.query("BEGIN").unwrap();
+                            control.query("SELECT v FROM cp_lock FOR UPDATE").unwrap();
+                            let result = run(&mut session);
+                            control.query("COMMIT").unwrap();
+                            result
+                        }
+                    };
+                    match (result, step.error) {
+                        (Ok(_), None) => {}
+                        (Err((code, message)), Some((expected_code, expected_message))) => {
+                            assert_eq!(
+                                (code.as_str(), message.as_str()),
+                                (expected_code, expected_message),
+                                "{context}"
+                            );
+                        }
+                        (result, _) => panic!("{context}: {result:?}"),
+                    }
+                    assert_eq!(session.notices, step.notices, "{context}");
+                }
+                for (sql, expected) in [
+                    (
+                        "SELECT string_agg(n || ' ' || note, ' | ' ORDER BY n) FROM cp_log",
+                        logged,
+                    ),
+                    (
+                        "SELECT string_agg(id || ':' || note, ' | ' ORDER BY id) FROM cp",
+                        "1:one! | 2:two! | 3:three, quoted! | 4:multi\nline! | 5:five! | 6:six! | 7:seven! | 8:eight! | 9:nine! | 150:before waits! | 250:after waits! | 350:deferred waits! | 360:deferred waits! | 370:insert waits!",
+                    ),
+                    ("SELECT v FROM cp_lock", "5"),
+                ] {
+                    assert_eq!(session.value(sql), expected, "{name} extended={extended}");
+                }
+            }
+            drop(control);
+            drop(server);
+        }
+    }
+
+    /// A write keeps its progress when a routine call or a wait stops it,
+    /// so each call sees every change made before it in the statement, as in
+    /// PostgreSQL: writes through auto-updatable, `INSTEAD OF` and
+    /// `WITH CHECK OPTION` views hand their base table's `AFTER` work to the
+    /// engine; a `BEFORE ROW` trigger that writes stays visible to a later
+    /// trigger's call; and a function's write that waits after changing a row
+    /// continues or restarts with its statement. Notices, rows and errors are
+    /// PostgreSQL 18.7's; row order is unspecified, so they compare sorted.
+    #[test]
+    fn writes_keep_progress_across_routine_calls_and_waits() {
+        struct Step {
+            sql: &'static str,
+            data: Option<&'static str>,
+            /// Another session holds this uncommitted insert and rolls it back
+            /// once the step waits on its second row.
+            hold: Option<&'static str>,
+            notices: &'static [&'static str],
+            error: Option<(&'static str, &'static str)>,
+        }
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let setup = [
+            "CREATE TABLE wp_log (tag text, a int)",
+            "CREATE FUNCTION wp_note(tag text, x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE NOTICE '% % sees %', tag, x, (SELECT count(*) FROM wp_log WHERE a = x); INSERT INTO wp_log VALUES (tag, x); RETURN x; END $$",
+            "CREATE TABLE wp_t (a int)",
+            "CREATE VIEW wp_v AS SELECT a FROM wp_t",
+            "CREATE VIEW wp_cv AS SELECT a FROM wp_t WHERE a < 100 WITH CHECK OPTION",
+            "CREATE FUNCTION wp_after() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'DELETE' THEN PERFORM wp_note('after ' || tg_op, old.a); ELSE PERFORM wp_note('after ' || tg_op, new.a); END IF; RETURN NULL; END $$",
+            "CREATE TRIGGER wp_t_after AFTER INSERT OR UPDATE OR DELETE ON wp_t FOR EACH ROW EXECUTE FUNCTION wp_after()",
+            "CREATE TABLE wp_b (a int)",
+            "CREATE FUNCTION wp_before_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'DELETE' THEN INSERT INTO wp_log VALUES ('write ' || tg_op, old.a); RETURN old; END IF; INSERT INTO wp_log VALUES ('write ' || tg_op, new.a); RETURN new; END $$",
+            "CREATE FUNCTION wp_before_call() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'DELETE' THEN PERFORM wp_note('call ' || tg_op, old.a); RETURN old; END IF; PERFORM wp_note('call ' || tg_op, new.a); RETURN new; END $$",
+            "CREATE TRIGGER wp_b1 BEFORE INSERT OR UPDATE OR DELETE ON wp_b FOR EACH ROW EXECUTE FUNCTION wp_before_write()",
+            "CREATE TRIGGER wp_b2 BEFORE INSERT OR UPDATE OR DELETE ON wp_b FOR EACH ROW EXECUTE FUNCTION wp_before_call()",
+            "CREATE VIEW wp_iv AS SELECT a FROM wp_b",
+            "CREATE FUNCTION wp_instead() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'INSERT' THEN INSERT INTO wp_b VALUES (new.a); RETURN new; ELSIF tg_op = 'UPDATE' THEN UPDATE wp_b SET a = new.a WHERE a = old.a; RETURN new; END IF; DELETE FROM wp_b WHERE a = old.a; RETURN old; END $$",
+            "CREATE TRIGGER wp_iv_instead INSTEAD OF INSERT OR UPDATE OR DELETE ON wp_iv FOR EACH ROW EXECUTE FUNCTION wp_instead()",
+            "CREATE TABLE wp_src (k int, tag text)",
+            "INSERT INTO wp_src VALUES (7, 'seven'), (8, 'eight')",
+            "CREATE TABLE wp_m (a int, b int)",
+            "CREATE FUNCTION wp_sql_merge() RETURNS int LANGUAGE sql VOLATILE AS $$ MERGE INTO wp_m t USING (SELECT g FROM generate_series(1, 3) g) s ON t.a = s.g WHEN NOT MATCHED THEN INSERT VALUES (s.g, wp_note('merge', s.g)); SELECT count(*)::int FROM wp_m $$",
+            "CREATE TABLE wp_u (k int PRIMARY KEY)",
+            "CREATE FUNCTION wp_two(tag text, x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE NOTICE 'start % %', tag, x; INSERT INTO wp_u VALUES (x), (x + 1000); INSERT INTO wp_log VALUES (tag, x); RETURN x; END $$",
+            "CREATE FUNCTION wp_sql_two(x int) RETURNS int LANGUAGE sql VOLATILE AS $$ INSERT INTO wp_u VALUES (x), (x + 1000); SELECT x $$",
+            "CREATE TABLE wp_w (a int, b int)",
+        ];
+        let steps = [
+            Step {
+                sql: "INSERT INTO wp_v VALUES (1), (2)",
+                data: None,
+                hold: None,
+                notices: &["after INSERT 1 sees 0", "after INSERT 2 sees 0"],
+                error: None,
+            },
+            Step {
+                sql: "UPDATE wp_v SET a = a + 10",
+                data: None,
+                hold: None,
+                notices: &["after UPDATE 11 sees 0", "after UPDATE 12 sees 0"],
+                error: None,
+            },
+            Step {
+                sql: "DELETE FROM wp_v WHERE a = 12",
+                data: None,
+                hold: None,
+                notices: &["after DELETE 12 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "INSERT INTO wp_cv VALUES (3), (4)",
+                data: None,
+                hold: None,
+                notices: &["after INSERT 3 sees 0", "after INSERT 4 sees 0"],
+                error: None,
+            },
+            Step {
+                sql: "UPDATE wp_cv SET a = a + 10 WHERE a IN (3, 4)",
+                data: None,
+                hold: None,
+                notices: &["after UPDATE 13 sees 0", "after UPDATE 14 sees 0"],
+                error: None,
+            },
+            Step {
+                sql: "INSERT INTO wp_cv VALUES (5), (500)",
+                data: None,
+                hold: None,
+                notices: &[],
+                error: Some(("44000", "new row violates check option for view \"wp_cv\"")),
+            },
+            Step {
+                sql: "DELETE FROM wp_cv WHERE a = 14",
+                data: None,
+                hold: None,
+                notices: &["after DELETE 14 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "INSERT INTO wp_b VALUES (1), (2)",
+                data: None,
+                hold: None,
+                notices: &["call INSERT 1 sees 2", "call INSERT 2 sees 2"],
+                error: None,
+            },
+            Step {
+                sql: "UPDATE wp_b SET a = a + 10",
+                data: None,
+                hold: None,
+                notices: &["call UPDATE 11 sees 2", "call UPDATE 12 sees 3"],
+                error: None,
+            },
+            Step {
+                sql: "DELETE FROM wp_b WHERE a = 12",
+                data: None,
+                hold: None,
+                notices: &["call DELETE 12 sees 5"],
+                error: None,
+            },
+            Step {
+                sql: "INSERT INTO wp_b SELECT g FROM generate_series(30, 31) g",
+                data: None,
+                hold: None,
+                notices: &["call INSERT 30 sees 1", "call INSERT 31 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "MERGE INTO wp_b t USING (VALUES (30), (32)) s(a) ON t.a = s.a WHEN MATCHED THEN UPDATE SET a = t.a + 100 WHEN NOT MATCHED THEN INSERT VALUES (s.a)",
+                data: None,
+                hold: None,
+                notices: &["call UPDATE 130 sees 1", "call INSERT 32 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "WITH w AS (INSERT INTO wp_b VALUES (40), (41) RETURNING a) SELECT a FROM w ORDER BY a",
+                data: None,
+                hold: None,
+                notices: &["call INSERT 40 sees 1", "call INSERT 41 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "INSERT INTO wp_iv VALUES (7), (8) RETURNING a",
+                data: None,
+                hold: None,
+                notices: &["call INSERT 7 sees 1", "call INSERT 8 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "UPDATE wp_iv SET a = a + 10 FROM wp_src s WHERE wp_iv.a = s.k RETURNING wp_note(s.tag, wp_iv.a), s.tag",
+                data: None,
+                hold: None,
+                notices: &[
+                    "call UPDATE 17 sees 1",
+                    "seven 17 sees 2",
+                    "call UPDATE 18 sees 1",
+                    "eight 18 sees 2",
+                ],
+                error: None,
+            },
+            Step {
+                sql: "DELETE FROM wp_iv USING wp_src s WHERE wp_iv.a = s.k + 10 RETURNING wp_note(s.tag, wp_iv.a), s.tag",
+                data: None,
+                hold: None,
+                notices: &[
+                    "call DELETE 17 sees 4",
+                    "seven 17 sees 5",
+                    "call DELETE 18 sees 4",
+                    "eight 18 sees 5",
+                ],
+                error: None,
+            },
+            Step {
+                sql: "SELECT wp_sql_merge()",
+                data: None,
+                hold: None,
+                notices: &["merge 2 sees 3", "merge 1 sees 3", "merge 3 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "COPY wp_b FROM STDIN",
+                data: Some(
+                    "50
+51
+",
+                ),
+                hold: None,
+                notices: &["call INSERT 50 sees 1", "call INSERT 51 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "BEGIN",
+                data: None,
+                hold: None,
+                notices: &[],
+                error: None,
+            },
+            Step {
+                sql: "COPY wp_b FROM STDIN (FORMAT csv)",
+                data: Some(
+                    "52
+53
+",
+                ),
+                hold: None,
+                notices: &["call INSERT 52 sees 1", "call INSERT 53 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "COMMIT",
+                data: None,
+                hold: None,
+                notices: &[],
+                error: None,
+            },
+            Step {
+                sql: "SELECT wp_two('select', 1)",
+                data: None,
+                hold: Some("INSERT INTO wp_u VALUES (1001)"),
+                notices: &["start select 1"],
+                error: None,
+            },
+            Step {
+                sql: "INSERT INTO wp_w VALUES (2, wp_two('values', 2))",
+                data: None,
+                hold: Some("INSERT INTO wp_u VALUES (1002)"),
+                notices: &["start values 2"],
+                error: None,
+            },
+            Step {
+                sql: "SELECT wp_sql_two(3)",
+                data: None,
+                hold: Some("INSERT INTO wp_u VALUES (1003)"),
+                notices: &[],
+                error: None,
+            },
+            Step {
+                sql: "DO $$BEGIN PERFORM wp_sql_two(4); END$$",
+                data: None,
+                hold: Some("INSERT INTO wp_u VALUES (1004)"),
+                notices: &[],
+                error: None,
+            },
+            Step {
+                sql: "DO $$BEGIN PERFORM wp_two('do', 5); END$$",
+                data: None,
+                hold: Some("INSERT INTO wp_u VALUES (1005)"),
+                notices: &["start do 5"],
+                error: None,
+            },
+        ];
+        let finals = [
+            (
+                "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM wp_log",
+                "after INSERT 1, call INSERT 1, merge 1, select 1, write INSERT 1, after INSERT 2, call INSERT 2, merge 2, values 2, write INSERT 2, after INSERT 3, merge 3, after INSERT 4, do 5, call INSERT 7, write INSERT 7, call INSERT 8, write INSERT 8, after UPDATE 11, call UPDATE 11, write UPDATE 11, after DELETE 12, after UPDATE 12, call DELETE 12, call UPDATE 12, write DELETE 12, write UPDATE 12, after UPDATE 13, after DELETE 14, after UPDATE 14, call DELETE 17, call UPDATE 17, seven 17, seven 17, write DELETE 17, write UPDATE 17, call DELETE 18, call UPDATE 18, eight 18, eight 18, write DELETE 18, write UPDATE 18, call INSERT 30, write INSERT 30, call INSERT 31, write INSERT 31, call INSERT 32, write INSERT 32, call INSERT 40, write INSERT 40, call INSERT 41, write INSERT 41, call INSERT 50, write INSERT 50, call INSERT 51, write INSERT 51, call INSERT 52, write INSERT 52, call INSERT 53, write INSERT 53, call UPDATE 130, write UPDATE 130",
+            ),
+            (
+                "SELECT string_agg(a::text, ', ' ORDER BY a) FROM wp_t",
+                "11, 13",
+            ),
+            (
+                "SELECT string_agg(a::text, ', ' ORDER BY a) FROM wp_b",
+                "11, 31, 32, 40, 41, 50, 51, 52, 53, 130",
+            ),
+            (
+                "SELECT string_agg(a || ':' || b, ', ' ORDER BY a) FROM wp_m",
+                "1:1, 2:2, 3:3",
+            ),
+            (
+                "SELECT string_agg(k::text, ', ' ORDER BY k) FROM wp_u",
+                "1, 2, 3, 4, 5, 1001, 1002, 1003, 1004, 1005",
+            ),
+            (
+                "SELECT string_agg(a || ':' || b, ', ' ORDER BY a) FROM wp_w",
+                "2:2",
+            ),
+        ];
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("write-progress", |_| {}), ("write-progress-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            for extended in [false, true] {
+                let mut control = TestClient::connect(address);
+                for statement in setup {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for step in &steps {
+                    let context = format!("{name} extended={extended} {}", step.sql);
+                    session.notices.clear();
+                    let run = |session: &mut TestClient| match step.data {
+                        Some(data) => session.copy_in(step.sql, data.as_bytes(), 3, extended),
+                        None if extended => session.extended(step.sql),
+                        None => session.query(step.sql),
+                    };
+                    let result = match step.hold {
+                        None => run(&mut session),
+                        Some(hold) => {
+                            control.query("BEGIN").unwrap();
+                            control.query(hold).unwrap();
+                            std::thread::scope(|scope| {
+                                let waiter = scope.spawn(|| run(&mut session));
+                                await_lock_waiters(&mut TestClient::connect(address), 1);
+                                control.query("ROLLBACK").unwrap();
+                                waiter.join().unwrap()
+                            })
+                        }
+                    };
+                    match (result, step.error) {
+                        (Ok(_), None) => {}
+                        (Err((code, message)), Some((expected_code, expected_message))) => {
+                            assert_eq!(
+                                (code.as_str(), message.as_str()),
+                                (expected_code, expected_message),
+                                "{context}"
+                            );
+                        }
+                        (result, _) => panic!("{context}: {result:?}"),
+                    }
+                    let mut notices = session.notices.clone();
+                    notices.sort();
+                    let mut expected = step.notices.to_vec();
+                    expected.sort_unstable();
+                    assert_eq!(notices, expected, "{context}");
+                }
+                for (sql, expected) in finals {
+                    assert_eq!(session.value(sql), expected, "{name} extended={extended}");
+                }
+                drop(session);
+                for statement in [
+                    "DROP VIEW wp_v, wp_cv, wp_iv",
+                    "DROP TABLE wp_log, wp_t, wp_b, wp_src, wp_m, wp_u, wp_w",
+                    "DROP FUNCTION wp_note, wp_after, wp_before_write, wp_before_call, wp_instead, wp_sql_merge, wp_two, wp_sql_two",
+                ] {
+                    control.query(statement).unwrap();
+                }
+            }
+            drop(server);
+        }
+    }
+
+    /// An `INSERT ... SELECT` source pulled row by row, as PostgreSQL's
+    /// executor pulls it: calls of volatile routines in its `WHERE`, inner
+    /// join conditions, derived tables, `VALUES` lists, views and rule
+    /// actions run as each row is written and see the rows written before
+    /// them, while sorts, limits and aggregates still compute their input
+    /// first. A data-modifying `WITH` query inside a PL/pgSQL, SQL-language
+    /// or dynamic routine body, a trigger or a `DO` block calls PL/pgSQL
+    /// functions the same way. Expected values are PostgreSQL 18.7's, in
+    /// memory and with a forced spill, on both protocols and four workers.
+    #[test]
+    fn insert_sources_call_routines_row_by_row() {
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let setup = [
+            "CREATE TABLE rs_log (tag text, a int)",
+            "CREATE TABLE rs_seen (tag text, a int)",
+            "CREATE FUNCTION rs_n() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$BEGIN RETURN (SELECT count(*) FROM rs_log); END$$",
+            "CREATE FUNCTION rs_sqln() RETURNS bigint LANGUAGE sql VOLATILE AS $$SELECT count(*) FROM rs_log$$",
+            "CREATE FUNCTION rs_obs(tag text) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$BEGIN INSERT INTO rs_seen VALUES (tag, (SELECT count(*) FROM rs_log)); RETURN true; END$$",
+            "CREATE FUNCTION rs_ok(x int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$BEGIN RETURN x % 2 = 1 OR (SELECT count(*) FROM rs_log) > 1000; END$$",
+            "CREATE TABLE rs_s (g int, h int)",
+            "INSERT INTO rs_s VALUES (1, 10), (2, 0), (3, 30)",
+            "CREATE SEQUENCE rs_q",
+            "CREATE VIEW rs_v AS SELECT g, rs_n() AS n FROM rs_s",
+            "CREATE TABLE rs_r (a int)",
+            "CREATE RULE rs_r_also AS ON INSERT TO rs_r DO ALSO INSERT INTO rs_log VALUES ('rule', NEW.a)",
+            "CREATE TABLE rs_rw (a int, b text)",
+            "CREATE RULE rs_rw_also AS ON INSERT TO rs_rw WHERE NEW.a > 0 DO ALSO INSERT INTO rs_log VALUES ('rulewhere', NEW.a)",
+            "CREATE FUNCTION rs_selinto() RETURNS int LANGUAGE plpgsql AS $$DECLARE n int; BEGIN WITH w AS (INSERT INTO rs_log SELECT 'selinto', rs_n() FROM rs_s RETURNING a) SELECT count(*) INTO n FROM w; RETURN n; END$$",
+            "CREATE FUNCTION rs_dyn() RETURNS int LANGUAGE plpgsql AS $$DECLARE n int; BEGIN EXECUTE 'WITH w AS (INSERT INTO rs_log SELECT ''dyn'', rs_n() FROM rs_s RETURNING a) SELECT count(*) FROM w' INTO n; RETURN n; END$$",
+            "CREATE FUNCTION rs_sql() RETURNS bigint LANGUAGE sql AS $$WITH w AS (INSERT INTO rs_log SELECT 'sql', rs_n() FROM rs_s RETURNING a) SELECT count(*) FROM w$$",
+            "CREATE FUNCTION rs_retq() RETURNS SETOF int LANGUAGE plpgsql AS $$BEGIN RETURN QUERY WITH w AS (INSERT INTO rs_log SELECT 'retq', rs_n() FROM rs_s RETURNING a) SELECT a::int FROM w; END$$",
+            "CREATE FUNCTION rs_loop() RETURNS int LANGUAGE plpgsql AS $$DECLARE r record; n int := 0; BEGIN FOR r IN WITH w AS (INSERT INTO rs_log SELECT 'loop', rs_n() FROM rs_s RETURNING a) SELECT a FROM w LOOP n := n + 1; END LOOP; RETURN n; END$$",
+            "CREATE FUNCTION rs_upd() RETURNS int LANGUAGE plpgsql AS $$DECLARE n int; BEGIN WITH w AS (UPDATE rs_s SET h = h + rs_n() * 0 RETURNING g) SELECT count(*) INTO n FROM w; RETURN n; END$$",
+            "CREATE FUNCTION rs_sqlcall() RETURNS int LANGUAGE plpgsql AS $$DECLARE n int; BEGIN WITH w AS (INSERT INTO rs_log SELECT 'sqlcall', rs_sqln() FROM rs_s RETURNING a) SELECT count(*) INTO n FROM w; RETURN n; END$$",
+            "CREATE FUNCTION rs_trigger() RETURNS trigger LANGUAGE plpgsql AS $$DECLARE n int; BEGIN WITH w AS (INSERT INTO rs_log SELECT 'trigger', rs_n() FROM generate_series(1, 2) RETURNING a) SELECT count(*) INTO n FROM w; RETURN NEW; END$$",
+            "CREATE TABLE rs_tt (a int)",
+            "CREATE TRIGGER rs_tt_before BEFORE INSERT ON rs_tt FOR EACH ROW EXECUTE FUNCTION rs_trigger()",
+        ];
+        let steps = [
+            "INSERT INTO rs_log SELECT 'out', rs_n() FROM rs_s",
+            "INSERT INTO rs_log SELECT 'where', g FROM rs_s WHERE rs_obs('where')",
+            "INSERT INTO rs_log SELECT 'whereand', g FROM rs_s WHERE g > 0 AND rs_obs('whereand')",
+            "INSERT INTO rs_log SELECT 'join', s.g FROM rs_s s JOIN rs_s t ON s.g = t.g AND rs_obs('join')",
+            "INSERT INTO rs_log SELECT 'union', g FROM rs_s WHERE rs_obs('union1') UNION ALL SELECT 'union', g FROM rs_s WHERE rs_obs('union2')",
+            "INSERT INTO rs_log SELECT 'from', n FROM (SELECT rs_n() AS n FROM rs_s) s",
+            "INSERT INTO rs_log SELECT 'fromsql', n FROM (SELECT rs_sqln() AS n FROM rs_s) s",
+            "INSERT INTO rs_log SELECT 'nested', n FROM (SELECT n FROM (SELECT rs_n() AS n FROM rs_s) a) b",
+            "INSERT INTO rs_log SELECT 'fromwhere', g FROM (SELECT g FROM rs_s WHERE rs_obs('fromwhere')) s",
+            "INSERT INTO rs_log SELECT 'outerwhere', n FROM (SELECT rs_n() AS n FROM rs_s) s WHERE n > 0",
+            "INSERT INTO rs_log SELECT 'twice', n + n FROM (SELECT rs_n() AS n FROM rs_s) s",
+            "INSERT INTO rs_log SELECT 'unused', 7 FROM (SELECT rs_n() AS n, g FROM rs_s) s",
+            "INSERT INTO rs_log SELECT 'values', v FROM (VALUES (rs_n()), (rs_n()), (rs_n())) s(v)",
+            "INSERT INTO rs_log SELECT 'mixed', v FROM (VALUES (1), (rs_n()), (2::bigint)) s(v)",
+            "INSERT INTO rs_log SELECT 'unionfrom', n FROM (SELECT rs_n() AS n FROM rs_s UNION ALL SELECT -rs_n() FROM rs_s WHERE g = 1) s",
+            "INSERT INTO rs_log SELECT 'view', n FROM rs_v",
+            "INSERT INTO rs_log SELECT 'viewwhere', n FROM rs_v WHERE g <> 2",
+            "WITH c AS (SELECT rs_n() AS n FROM rs_s) INSERT INTO rs_log SELECT 'cte', n FROM c",
+            "INSERT INTO rs_log SELECT 'leftjoin', s.g FROM rs_s s LEFT JOIN rs_s t ON s.g = t.g AND rs_ok(t.g)",
+            "INSERT INTO rs_log SELECT 'order', rs_n() FROM rs_s ORDER BY g DESC LIMIT 2",
+            "INSERT INTO rs_log SELECT 'lazy', 100 / h FROM rs_s WHERE rs_ok(g)",
+            "INSERT INTO rs_log SELECT 'seq', nextval('rs_q') FROM rs_s WHERE rs_ok(g)",
+            "INSERT INTO rs_log SELECT 'case', g FROM rs_s WHERE CASE WHEN g = 2 THEN NULL ELSE rs_ok(g) END",
+            "INSERT INTO rs_log SELECT 'agg', max(rs_n()) FROM rs_s",
+            "INSERT INTO rs_log SELECT 'agg2', count(*) + max(rs_n()) FROM rs_s GROUP BY g",
+            "INSERT INTO rs_log SELECT 'window', rs_n() + 0 * count(*) OVER () FROM rs_s",
+            "INSERT INTO rs_r VALUES (rs_n()), (rs_n())",
+            "INSERT INTO rs_r SELECT rs_n() FROM rs_s",
+            "INSERT INTO rs_rw VALUES (rs_n(), 'x'), (rs_n() * 0, 'y'), (rs_n(), 'z')",
+            "WITH w AS (INSERT INTO rs_log SELECT 'with', rs_n() FROM rs_s RETURNING a) INSERT INTO rs_log SELECT 'withmain', a FROM w",
+            "SELECT rs_selinto()",
+            "SELECT rs_dyn()",
+            "SELECT rs_sql()",
+            "SELECT count(*) FROM rs_retq()",
+            "SELECT rs_loop()",
+            "SELECT rs_upd()",
+            "SELECT rs_sqlcall()",
+            "INSERT INTO rs_tt VALUES (1), (2)",
+            "DO $$DECLARE n int; BEGIN WITH w AS (INSERT INTO rs_log SELECT 'do', rs_n() FROM rs_s RETURNING a) SELECT count(*) INTO n FROM w; END$$",
+        ];
+        let finals = [
+            (
+                "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM rs_log",
+                "unionfrom -48, out 0, case 1, fromwhere 1, join 1, leftjoin 1, mixed 1, out 1, seq 1, union 1, union 1, where 1, whereand 1, fromwhere 2, join 2, leftjoin 2, mixed 2, out 2, seq 2, union 2, union 2, where 2, whereand 2, case 3, fromwhere 3, join 3, lazy 3, leftjoin 3, union 3, union 3, where 3, whereand 3, unused 7, unused 7, unused 7, lazy 10, from 18, from 19, from 20, fromsql 21, fromsql 22, fromsql 23, nested 24, nested 25, nested 26, outerwhere 30, outerwhere 31, outerwhere 32, values 39, values 40, values 41, mixed 43, unionfrom 45, unionfrom 46, unionfrom 47, view 49, view 50, view 51, viewwhere 52, viewwhere 53, cte 54, cte 55, cte 56, order 60, order 61, twice 66, agg 68, twice 68, agg2 70, agg2 70, agg2 70, twice 70, window 72, window 73, window 74, rule 75, rule 76, rule 77, rule 78, rule 79, rulewhere 80, rulewhere 81, with 82, withmain 82, with 84, withmain 84, with 86, withmain 86, selinto 88, selinto 89, selinto 90, dyn 91, dyn 92, dyn 93, sql 94, sql 95, sql 96, retq 97, retq 98, retq 99, loop 100, loop 101, loop 102, sqlcall 103, sqlcall 104, sqlcall 105, trigger 106, trigger 107, trigger 108, trigger 109, do 110, do 111, do 112",
+            ),
+            (
+                "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM rs_seen",
+                "where 3, where 4, where 5, whereand 6, whereand 7, whereand 8, join 9, join 10, join 11, union1 12, union1 13, union1 14, union2 15, union2 16, union2 17, fromwhere 27, fromwhere 28, fromwhere 29",
+            ),
+            ("SELECT nextval('rs_q')", "3"),
+        ];
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("row-sources", |_| {}), ("row-sources-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            for extended in [false, true] {
+                let mut control = TestClient::connect(address);
+                for statement in setup {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for step in steps {
+                    let result = if extended {
+                        session.extended(step)
+                    } else {
+                        session.query(step)
+                    };
+                    if let Err(error) = result {
+                        panic!("{name} extended={extended} {step}: {error:?}");
+                    }
+                }
+                for (sql, expected) in finals {
+                    assert_eq!(
+                        session.value(sql),
+                        expected,
+                        "{name} extended={extended} {sql}"
+                    );
+                }
+                drop(session);
+                for statement in [
+                    "DROP VIEW rs_v",
+                    "DROP TABLE rs_log, rs_seen, rs_s, rs_r, rs_rw, rs_tt",
+                    "DROP SEQUENCE rs_q",
+                    "DROP FUNCTION rs_n, rs_sqln, rs_obs, rs_ok, rs_selinto, rs_dyn, rs_sql, rs_retq, rs_loop, rs_upd, rs_sqlcall, rs_trigger",
+                ] {
+                    control.query(statement).unwrap();
+                }
+            }
+            drop(server);
+        }
+    }
+
+    /// Correlated subqueries, `LIMIT` and `OFFSET` in an `INSERT ... SELECT`
+    /// source run their calls as PostgreSQL 18.7 pulls the source's rows:
+    /// the expected logs are PostgreSQL's for the same statements.
+    #[test]
+    fn insert_source_subqueries_and_limits_call_row_by_row() {
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let setup = [
+            "CREATE TABLE rw_log (tag text, a int)",
+            "CREATE TABLE rw_seen (tag text, a int)",
+            "CREATE FUNCTION rw_n() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$BEGIN RETURN (SELECT count(*) FROM rw_log); END$$",
+            "CREATE FUNCTION rw_obs(tag text) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$BEGIN INSERT INTO rw_seen VALUES (tag, (SELECT count(*) FROM rw_log)); RETURN true; END$$",
+            "CREATE FUNCTION rw_odd(x int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$BEGIN INSERT INTO rw_seen VALUES ('odd', (SELECT count(*) FROM rw_log)); RETURN x % 2 = 1; END$$",
+            "CREATE TABLE rw_s (g int, h int)",
+            "INSERT INTO rw_s VALUES (1, 10), (2, 20), (3, 30)",
+        ];
+        let steps = [
+            "INSERT INTO rw_log SELECT 'corr', (SELECT rw_n() + s.g * 0) FROM rw_s s",
+            "INSERT INTO rw_log SELECT 'corrwhere', g FROM rw_s s WHERE (SELECT rw_obs('corrwhere') AND s.g > 0)",
+            "INSERT INTO rw_log SELECT 'exists', g FROM rw_s s WHERE EXISTS (SELECT 1 WHERE rw_obs('exists') AND s.g > 0)",
+            "INSERT INTO rw_log SELECT 'notexists', g FROM rw_s s WHERE NOT EXISTS (SELECT 1 WHERE rw_odd(s.g))",
+            "INSERT INTO rw_log SELECT 'corrscan', (SELECT count(*) FROM rw_log WHERE rw_odd(s.g) IS NOT NULL) FROM rw_s s",
+            "INSERT INTO rw_log SELECT 'uncorr', (SELECT rw_n()) FROM rw_s",
+            "INSERT INTO rw_log SELECT 'dcorr', n FROM (SELECT (SELECT rw_n() + s.g * 0) AS n FROM rw_s s) d",
+            "INSERT INTO rw_log SELECT 'corrcase', CASE WHEN s.g = 2 THEN -1 ELSE (SELECT rw_n() + s.g * 0) END FROM rw_s s",
+            "INSERT INTO rw_log SELECT 'limit', g FROM rw_s WHERE rw_obs('limit') LIMIT 2",
+            "INSERT INTO rw_log SELECT 'limitodd', g FROM rw_s WHERE rw_odd(g) LIMIT 1",
+            "INSERT INTO rw_log SELECT 'offset', g FROM rw_s WHERE rw_obs('offset') OFFSET 1 LIMIT 1",
+            "INSERT INTO rw_log SELECT 'limit0', g FROM rw_s WHERE rw_obs('limit0') LIMIT 0",
+            "INSERT INTO rw_log SELECT 'limitout', rw_n() FROM rw_s WHERE rw_obs('limitout') LIMIT 2",
+            "INSERT INTO rw_log SELECT 'ulimit', g FROM rw_s WHERE rw_obs('ulimit1') UNION ALL SELECT 'ulimit', g FROM rw_s WHERE rw_obs('ulimit2') LIMIT 4",
+            "INSERT INTO rw_log SELECT 'rlimit', n FROM (SELECT rw_n() AS n FROM rw_s) s LIMIT 2",
+            "INSERT INTO rw_log SELECT 'rwlimit', n FROM (SELECT rw_n() AS n FROM rw_s) s WHERE n % 2 = 0 LIMIT 1",
+            "INSERT INTO rw_log SELECT 'gs', rw_n() FROM generate_series(1, 5) g LIMIT 2",
+            "INSERT INTO rw_log SELECT 'tbl', rw_n() FROM rw_s LIMIT 2",
+            "INSERT INTO rw_log SELECT 'gsoff', rw_n() FROM generate_series(1, 5) g OFFSET 1 LIMIT 2",
+            "INSERT INTO rw_log SELECT 'gswhere', g FROM generate_series(1, 5) g WHERE rw_obs('gswhere') LIMIT 2",
+            "INSERT INTO rw_log SELECT 'gsboth', rw_n() FROM generate_series(1, 5) g WHERE rw_obs('gsboth') OFFSET 1 LIMIT 2",
+            "INSERT INTO rw_log SELECT 'lnull', rw_n() FROM rw_s WHERE rw_obs('lnull') LIMIT NULL",
+            "INSERT INTO rw_log SELECT 'lall', rw_n() FROM rw_s WHERE rw_obs('lall') LIMIT ALL",
+            "INSERT INTO rw_log SELECT 'lexpr', g FROM rw_s WHERE rw_obs('lexpr') LIMIT (SELECT 1 + 1)",
+            "INSERT INTO rw_log SELECT 'ordlim', g FROM rw_s WHERE rw_obs('ordlim') ORDER BY g DESC LIMIT 2",
+            "INSERT INTO rw_log SELECT 'joinlim', s.g FROM rw_s s JOIN rw_s t ON s.g = t.g AND rw_obs('joinlim') LIMIT 2",
+            "INSERT INTO rw_log SELECT 'grouped', rw_n() FROM rw_s GROUP BY g % 2 ORDER BY g % 2",
+            "INSERT INTO rw_log SELECT 'grouplim', rw_n() FROM rw_s GROUP BY g ORDER BY g OFFSET 1 LIMIT 1",
+            "INSERT INTO rw_log SELECT 'groupwhere', rw_n() FROM rw_s WHERE rw_obs('groupwhere') GROUP BY g LIMIT 1",
+            "INSERT INTO rw_log SELECT 'groupmax', max(g) FROM rw_s WHERE rw_obs('groupmax') GROUP BY g",
+            "SELECT max(g) FROM rw_s WHERE rw_obs('groupsel') GROUP BY g",
+            "SELECT g, count(*) OVER () FROM rw_s WHERE rw_obs('window')",
+            "INSERT INTO rw_log SELECT 'corrin', g FROM rw_s s WHERE s.g IN (SELECT t.g FROM rw_s t WHERE t.g = s.g AND rw_obs('corrin'))",
+            "SELECT g FROM rw_s t WHERE rw_obs('cheap') AND t.g = 2",
+            "WITH c AS (SELECT rw_n() AS n FROM rw_s) INSERT INTO rw_log SELECT 'c2a', n FROM c UNION ALL SELECT 'c2b', n FROM c",
+            "WITH c AS (SELECT rw_n() AS n FROM rw_s) INSERT INTO rw_log SELECT 'c3a', n FROM c UNION ALL SELECT 'c3b', n + 1000 FROM c WHERE n % 2 = 0",
+            "WITH c AS (SELECT g FROM rw_s WHERE rw_obs('c4')) INSERT INTO rw_log SELECT 'c4a', g FROM c UNION ALL SELECT 'c4b', g FROM c",
+            "WITH c AS (SELECT g, rw_n() AS n FROM rw_s WHERE rw_odd(g)) INSERT INTO rw_log SELECT 'c5a', n FROM c UNION ALL SELECT 'c5b', g FROM c UNION ALL SELECT 'c5c', n FROM c",
+        ];
+        let finals = [
+            (
+                "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM rw_log",
+                "corrcase -1, corr 0, c4a 1, c4b 1, c5b 1, corr 1, corrin 1, corrwhere 1, exists 1, groupmax 1, gswhere 1, joinlim 1, lexpr 1, limit 1, limitodd 1, ulimit 1, ulimit 1, c4a 2, c4b 2, corr 2, corrin 2, corrwhere 2, exists 2, groupmax 2, gswhere 2, joinlim 2, lexpr 2, limit 2, notexists 2, offset 2, ordlim 2, ulimit 2, c4a 3, c4b 3, c5b 3, corrin 3, corrwhere 3, exists 3, groupmax 3, ordlim 3, ulimit 3, corrscan 10, corrscan 10, corrscan 10, uncorr 13, uncorr 13, uncorr 13, dcorr 16, dcorr 17, dcorr 18, corrcase 19, corrcase 21, limitout 26, limitout 27, rlimit 32, rlimit 33, rwlimit 34, gs 35, gs 36, tbl 37, tbl 38, gsoff 39, gsoff 40, gsboth 43, gsboth 44, lnull 45, lnull 46, lnull 47, lall 48, lall 49, lall 50, grouped 57, grouped 58, grouplim 59, groupwhere 60, c2a 67, c2b 67, c2a 68, c2b 68, c2a 69, c2b 69, c3a 73, c3a 74, c3a 75, c5a 83, c5c 83, c5a 84, c5c 84, c3b 1074",
+            ),
+            (
+                "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM rw_seen",
+                "corrwhere 3, corrwhere 4, corrwhere 5, exists 6, exists 7, exists 8, odd 9, odd 9, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, limit 22, limit 23, odd 24, offset 25, offset 25, limitout 26, limitout 27, ulimit1 28, ulimit1 29, ulimit1 30, ulimit2 31, gswhere 41, gswhere 42, gsboth 43, gsboth 43, gsboth 44, lnull 45, lnull 46, lnull 47, lall 48, lall 49, lall 50, lexpr 51, lexpr 52, ordlim 53, ordlim 53, ordlim 53, joinlim 55, joinlim 56, groupwhere 60, groupwhere 60, groupwhere 60, groupmax 61, groupmax 61, groupmax 61, corrin 64, corrin 64, corrin 64, groupsel 64, groupsel 64, groupsel 64, window 64, window 64, window 64, cheap 67, c4 77, c4 78, c4 79, odd 83, odd 84, odd 84",
+            ),
+        ];
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("row-windows", |_| {}), ("row-windows-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            for extended in [false, true] {
+                let mut control = TestClient::connect(address);
+                for statement in setup {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for step in steps {
+                    let result = if extended {
+                        session.extended(step)
+                    } else {
+                        session.query(step)
+                    };
+                    if let Err(error) = result {
+                        panic!("{name} extended={extended} {step}: {error:?}");
+                    }
+                }
+                for (sql, expected) in finals {
+                    assert_eq!(
+                        session.value(sql),
+                        expected,
+                        "{name} extended={extended} {sql}"
+                    );
+                }
+                drop(session);
+                control.query("DROP TABLE rw_log, rw_seen, rw_s").unwrap();
+                control.query("DROP FUNCTION rw_n, rw_obs, rw_odd").unwrap();
+            }
+            drop(server);
+        }
+    }
+
+    /// A session's temporary relations end with its connection: a query
+    /// another session sends after a client sent Terminate and closed its
+    /// socket finds none of them, even when both reach the server in one
+    /// reactor turn.
+    #[test]
+    fn closed_sessions_leave_no_temporary_relations() {
+        use std::io::Write;
+        let (server, address, _operations) = start_four_worker_server("temp-close", |_| {});
+        let mut observer = TestClient::connect(address);
+        let count = "SELECT count(*) FROM pg_class WHERE relpersistence = 't'";
+        for round in 0..40 {
+            let mut session = TestClient::connect(address);
+            session
+                .query(
+                    "CREATE TEMP TABLE kept (id int PRIMARY KEY) ON COMMIT PRESERVE ROWS; \
+                     CREATE TEMP SEQUENCE kept_seq; INSERT INTO kept VALUES (1)",
+                )
+                .unwrap();
+            assert_eq!(observer.value(count), "3", "round {round}");
+            // As a driver's close: Terminate, then the socket closes without
+            // waiting for the server.
+            session.stream.write_all(b"X\0\0\0\x04").unwrap();
+            drop(session);
+            let rows = observer.extended(count).unwrap();
+            assert_eq!(rows, [[Some("0".to_owned())]], "round {round}");
+        }
+        drop(observer);
+        drop(server);
+    }
+
+    /// A request whose first statement starts in a shared step and stops
+    /// for an exclusive one reports its parse-time notices once: the rerun
+    /// is invisible to the client, as in PostgreSQL 18.
+    #[test]
+    fn rerun_requests_report_parse_notices_once() {
+        let (server, address, _operations) = start_four_worker_server("parse-notices", |_| {});
+        let global = "GLOBAL is deprecated in temporary table creation";
+        for round in 0..6 {
+            let mut session = TestClient::connect(address);
+            let rows = session
+                .query(&format!(
+                    "SELECT random() >= 0; \
+                     CREATE GLOBAL TEMPORARY TABLE parse_notice_{round} (id integer)"
+                ))
+                .unwrap();
+            assert_eq!(rows, vec![vec![Some("t".to_owned())]], "round {round}");
+            assert_eq!(session.notices, [global], "round {round}");
+            session
+                .query("CREATE GLOBAL TEMPORARY TABLE parse_notice_alone (id integer)")
+                .unwrap();
+            assert_eq!(session.notices, [global, global], "round {round}");
+        }
+        drop(server);
+    }
+
+    /// Loading PL/pgSQL is a session effect a statement retry does not
+    /// repeat: its placeholder warning reaches the client exactly once, as
+    /// in PostgreSQL 18, even when the loading statement starts in a shared
+    /// step beside other sessions' reads.
+    #[test]
+    fn plpgsql_load_warns_once_on_several_workers() {
+        let (server, address, _operations) = start_four_worker_server("plpgsql-load", |_| {});
+        let mut control = TestClient::connect(address);
+        control
+            .query(
+                "CREATE TABLE facts (id int PRIMARY KEY); \
+                 INSERT INTO facts SELECT generate_series(1, 500); \
+                 CREATE FUNCTION plpgsql_one() RETURNS int \
+                 LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$; \
+                 CREATE ROLE pl_load_plain",
+            )
+            .unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut reader = TestClient::connect(address);
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        assert_eq!(reader.value("SELECT count(*) FROM facts"), "500");
+                    }
+                })
+            })
+            .collect();
+        let removed = "invalid configuration parameter name \"plpgsql.foo\", removing it";
+        for round in 0..10 {
+            let mut session = TestClient::connect(address);
+            if round % 3 == 2 {
+                // Loading checks each placeholder the session set as its
+                // parameter, warning about a value it rejects and one the
+                // current role could not have set.
+                session
+                    .query(
+                        "SET plpgsql.print_strict_params = 'maybe'; \
+                         SET ROLE pl_load_plain; \
+                         SET plpgsql.variable_conflict = 'use_column'",
+                    )
+                    .unwrap();
+                session
+                    .query("DO $$ BEGIN RAISE NOTICE 'loaded'; END $$")
+                    .unwrap();
+                assert_eq!(
+                    session.notices,
+                    [
+                        "permission denied to set parameter \"plpgsql.variable_conflict\"",
+                        "parameter \"plpgsql.print_strict_params\" requires a Boolean value",
+                        "loaded",
+                    ],
+                    "round {round}"
+                );
+                continue;
+            }
+            session.query("SET plpgsql.foo = 'x'").unwrap();
+            if round % 3 == 0 {
+                let block = "DO $$ BEGIN RAISE NOTICE 'hi'; END $$";
+                session.query(block).unwrap();
+                assert_eq!(session.notices, [removed, "hi"], "round {round}");
+                session.query(block).unwrap();
+                assert_eq!(session.notices, [removed, "hi", "hi"], "round {round}");
+            } else {
+                assert_eq!(
+                    session
+                        .query("SELECT plpgsql_one() FROM facts WHERE id = 1")
+                        .unwrap(),
+                    vec![vec![Some("1".to_owned())]]
+                );
+                assert_eq!(session.notices, [removed], "round {round}");
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        drop(control);
+        drop(server);
+    }
+
+    /// Statements that prepare routine inputs (domain-typed SQL function
+    /// arguments) or run routines through `pg_settings` rules stop a shared
+    /// step for an exclusive one, through the simple and the extended
+    /// protocol alike, while other sessions keep reading beside them.
+    #[test]
+    fn routine_inputs_stop_shared_steps_on_both_protocols() {
+        let (server, address, _operations) = start_four_worker_server("routine-inputs", |_| {});
+        let mut control = TestClient::connect(address);
+        control
+            .query(
+                "CREATE DOMAIN wire_srf_count AS integer CHECK (VALUE > 0); \
+                 CREATE FUNCTION wire_srf_scalar(value wire_srf_count) RETURNS wire_srf_count \
+                 LANGUAGE SQL AS 'SELECT $1'; \
+                 CREATE FUNCTION wire_srf_record(value integer) \
+                 RETURNS TABLE(number integer, source text) LANGUAGE SQL \
+                 AS 'SELECT 1, ''integer'''; \
+                 CREATE FUNCTION wire_srf_record(value wire_srf_count) \
+                 RETURNS TABLE(label text, accepted boolean) LANGUAGE SQL \
+                 AS 'SELECT ''domain'', true'; \
+                 CREATE TABLE wire_srf_input(value wire_srf_count); \
+                 INSERT INTO wire_srf_input VALUES (1); \
+                 CREATE TABLE facts (id int PRIMARY KEY); \
+                 INSERT INTO facts SELECT generate_series(1, 500)",
+            )
+            .unwrap();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let readers: Vec<_> = (0..2)
+            .map(|_| {
+                let stop = std::sync::Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut reader = TestClient::connect(address);
+                    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        assert_eq!(reader.value("SELECT count(*) FROM facts"), "500");
+                    }
+                })
+            })
+            .collect();
+        let srf = "SELECT wire_srf_scalar(input.value), (wire_srf_record(input.value)).* \
+                   FROM wire_srf_input AS input";
+        let mut session = TestClient::connect(address);
+        let expected = vec![vec![
+            Some("1".to_owned()),
+            Some("domain".to_owned()),
+            Some("t".to_owned()),
+        ]];
+        for _ in 0..20 {
+            assert_eq!(session.extended(srf).unwrap(), expected);
+            assert_eq!(session.query(srf).unwrap(), expected);
+        }
+        let row = |value: &str| vec![vec![Some(value.to_owned())]];
+        session
+            .query("UPDATE pg_settings SET setting = '2' WHERE name = 'extra_float_digits'")
+            .unwrap();
+        assert_eq!(session.query("SHOW extra_float_digits").unwrap(), row("2"));
+        session
+            .query(
+                "CREATE FUNCTION settings_in_sql() RETURNS text LANGUAGE sql AS $$ \
+                 UPDATE pg_settings SET setting = '3' WHERE name = 'extra_float_digits'; \
+                 SELECT current_setting('extra_float_digits') $$",
+            )
+            .unwrap();
+        for _ in 0..20 {
+            assert_eq!(session.query("SELECT settings_in_sql()").unwrap(), row("3"));
+            assert_eq!(
+                session.extended("SELECT settings_in_sql()").unwrap(),
+                row("3")
+            );
+            session.query("RESET extra_float_digits").unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        for reader in readers {
+            reader.join().unwrap();
+        }
+        drop(session);
+        drop(control);
+        drop(server);
+    }
+
+    #[test]
+    fn a_process_runs_one_server_at_a_time() {
+        let _one_server = one_test_server();
+        let claim = super::ServerClaim::take().unwrap();
+        assert!(matches!(
+            super::ServerClaim::take(),
+            Err(super::ServerSetupError::AlreadyRunning)
+        ));
+        drop(claim);
+        drop(super::ServerClaim::take().unwrap());
+    }
+
     #[test]
     fn listener_rebinds_after_active_connection_closes() {
         let listener = bind_listener("127.0.0.1:0").unwrap();
@@ -5196,7 +9331,9 @@ mod tests {
         assert_eq!(
             Server::budget_bytes(&larger) - Server::budget_bytes(&smaller),
             4 * (core::mem::size_of::<Option<usize>>()
-                + core::mem::size_of::<Option<QueryDispatch>>())
+                + core::mem::size_of::<Option<QueryDispatch>>()
+                + core::mem::size_of::<QueryDispatch>()
+                + core::mem::size_of::<Option<super::QueryDispatchCompletion>>())
         );
     }
 

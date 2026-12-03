@@ -117,7 +117,7 @@ mod tests {
             RelationPersistence::Permanent,
             RelationPersistence::Temporary,
         ] {
-            let (mut storage, table, other) = fixture(persistence, 129);
+            let (storage, table, other) = fixture(persistence, 129);
             let mut budget = Budget::new(1 << 18);
             let arena = Arena::new(&mut budget, "layout scan", 1 << 18).unwrap();
             crate::mem::guard::forbid_alloc(|| {
@@ -205,7 +205,7 @@ mod tests {
                     let image = storage.heap.append_row(&[Datum::Int4(22)]).unwrap();
                     let undo = storage.write_pending(other, 1, 10, 1, Some(image)).unwrap();
                     storage.restore_pending(other, 1, 10, undo);
-                    assert!(storage.tables[table].publication.try_lock().is_ok());
+                    assert!(storage.tables[table].publication.try_write().is_ok());
                     assert!(storage.row_versions.test_write().is_ok());
                 }
                 assert!(!storage.history_cleanup_pending());
@@ -242,7 +242,7 @@ mod tests {
 
     #[test]
     fn row_layout_rollback_and_metadata_edits_preserve_retained_admission() {
-        let (mut storage, table, _) = fixture(RelationPersistence::Permanent, 2);
+        let (storage, table, _) = fixture(RelationPersistence::Permanent, 2);
         crate::mem::guard::forbid_alloc(|| {
             let (target, _ids) = storage.retain_metadata_walk_rows(table).unwrap();
             let original = storage.table(table).publication().row_layout;
@@ -435,7 +435,7 @@ mod tests {
     #[test]
     fn row_layout_rebinding_exhaustion_precedes_all_catalog_changes() {
         for dependent_exhausted in [false, true] {
-            let (mut storage, table, other) = fixture(RelationPersistence::Permanent, 2);
+            let (storage, table, other) = fixture(RelationPersistence::Permanent, 2);
             let destination = crate::storage::SqlName::parse("layout_destination").unwrap();
             storage.create_schema(destination).unwrap();
             let revision = storage.reserve_table_definition_revision().unwrap();
@@ -502,7 +502,7 @@ mod tests {
 
     #[test]
     fn row_layout_byte_sources_accept_compatible_updates_and_reject_rewrite_images() {
-        let (mut storage, table, _) = fixture(RelationPersistence::Permanent, 2);
+        let (storage, table, _) = fixture(RelationPersistence::Permanent, 2);
         crate::mem::guard::forbid_alloc(|| {
             let source = storage.table_row_snapshot(table, None).unwrap();
             let original = storage

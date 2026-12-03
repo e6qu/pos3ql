@@ -1,9 +1,9 @@
 //! Typed overload selection across stored and virtual catalog namespaces.
 
 use super::{
-    MAX_ROUTINE_ARGUMENTS, PolymorphicBinding, PolymorphicType, RoutineCallKind,
-    RoutineCallSelection, RoutineInputSignature, RoutineParameterMode, SqlName, Storage,
-    current_database,
+    MAX_ROUTINE_ARGUMENTS, PolymorphicBinding, PolymorphicType, RoutineArgumentDef,
+    RoutineCallKind, RoutineCallSelection, RoutineDef, RoutineKind, RoutineParameterDef,
+    RoutineParameterMode, SqlName, Storage, current_database, routine_oid,
 };
 use crate::sql::catalog::{BuiltinCallableSignature, builtin_callable_signatures};
 use crate::sql::types::{ColType, oid, type_category};
@@ -35,27 +35,42 @@ fn stored_parameter_names(
     transaction: u32,
     include_outputs: bool,
 ) -> Option<[SqlName; MAX_ROUTINE_ARGUMENTS]> {
-    let signature = {
-        let catalog = storage
-            .routines
-            .lock()
-            .expect("routine catalog lock poisoned");
-        RoutineInputSignature::from_definition(catalog.get(slot)?, transaction)
-    };
+    let catalog = storage
+        .routines
+        .lock()
+        .expect("routine catalog lock poisoned");
+    let routine = catalog.get(slot)?;
     let mut names = [SqlName::EMPTY; MAX_ROUTINE_ARGUMENTS];
-    let count = if include_outputs {
-        signature.parameter_count
-    } else {
-        signature.argument_count
-    };
-    for (index, name) in names.iter_mut().enumerate().take(count) {
-        *name = if include_outputs {
-            signature.parameters[index].name
-        } else {
-            signature.parameter_for_input(index)?.name
-        };
+    for (name, parameter) in
+        names
+            .iter_mut()
+            .zip(candidate_parameters(routine, transaction, include_outputs))
+    {
+        *name = parameter.name;
     }
     Some(names)
+}
+
+/// A stored routine's parameters in candidate order: every parameter when
+/// output parameters take part, otherwise its inputs.
+fn candidate_parameters(
+    routine: &RoutineDef,
+    transaction: u32,
+    include_outputs: bool,
+) -> impl Iterator<Item = &RoutineParameterDef> {
+    routine
+        .parameters_for(transaction)
+        .iter()
+        .filter(move |parameter| include_outputs || parameter.mode.is_input())
+}
+
+/// The declared argument of a candidate parameter.
+fn parameter_argument(parameter: &RoutineParameterDef) -> RoutineArgumentDef {
+    RoutineArgumentDef {
+        name: parameter.name,
+        ctype: parameter.ctype,
+        user_type: parameter.user_type,
+    }
 }
 
 pub(super) fn map_parameter_positions<'parameter>(
@@ -122,17 +137,22 @@ pub(super) fn map_parameter_positions<'parameter>(
 }
 
 impl Candidate {
-    fn stored(
+    /// A stored routine's candidate, read in place under the routine catalog
+    /// lock, so resolution copies no input signature (each holds a hundred
+    /// parameters with their defaults). Built-in and polymorphic parameter
+    /// types resolve here without a catalog read; the returned mask names the
+    /// parameters of catalog types, which [`Self::resolve_catalog_types`]
+    /// resolves once the lock is released.
+    fn stored_in_place(
         storage: &Storage,
         transaction: u32,
         slot: usize,
-        rank: usize,
-        signature: &RoutineInputSignature,
+        routine: &RoutineDef,
         include_outputs: bool,
-    ) -> Option<Self> {
+    ) -> Option<(Self, u128)> {
         let mut candidate = Self {
             selected: RoutineCallSelection::Stored(slot),
-            rank,
+            rank: 0,
             argument_oids: [0; MAX_ROUTINE_ARGUMENTS],
             names: CandidateNames::Stored {
                 slot,
@@ -140,26 +160,24 @@ impl Candidate {
             },
             defaulted: [false; MAX_ROUTINE_ARGUMENTS],
             count: if include_outputs {
-                signature.parameter_count
+                routine.parameters_for(transaction).len()
             } else {
-                signature.argument_count
+                routine.arguments_for(transaction).len()
             },
             variadic_element: None,
-            is_procedure: signature.is_procedure,
+            is_procedure: matches!(routine.kind_for(transaction), RoutineKind::Procedure),
         };
+        let mut catalog_types = 0u128;
+        let mut parameters = candidate_parameters(routine, transaction, include_outputs);
         for index in 0..candidate.count {
-            let parameter = if include_outputs {
-                &signature.parameters[index]
+            let parameter = parameters.next()?;
+            let argument = parameter_argument(parameter);
+            if argument.user_type.is_some() && argument.polymorphic_type().is_none() {
+                catalog_types |= 1 << index;
             } else {
-                signature.parameter_for_input(index)?
-            };
-            let argument = super::RoutineArgumentDef {
-                name: parameter.name,
-                ctype: parameter.ctype,
-                user_type: parameter.user_type,
-            };
-            candidate.argument_oids[index] =
-                storage.routine_argument_oid(&argument, transaction)?;
+                candidate.argument_oids[index] =
+                    storage.routine_argument_oid(&argument, transaction)?;
+            }
             candidate.defaulted[index] = parameter.mode.has_default();
             if matches!(parameter.mode, RoutineParameterMode::Variadic { .. }) {
                 candidate.variadic_element = Some(match argument.polymorphic_type() {
@@ -172,7 +190,43 @@ impl Candidate {
                 });
             }
         }
-        Some(candidate)
+        Some((candidate, catalog_types))
+    }
+
+    /// Resolves the parameters [`Self::stored_in_place`] left naming catalog
+    /// types, reading each again from routine `oid` outside the catalog lock.
+    fn resolve_catalog_types(
+        &mut self,
+        storage: &Storage,
+        transaction: u32,
+        oid: i32,
+        mut catalog_types: u128,
+    ) -> Option<()> {
+        let CandidateNames::Stored {
+            slot,
+            include_outputs,
+        } = self.names
+        else {
+            return Some(());
+        };
+        while catalog_types != 0 {
+            let index = catalog_types.trailing_zeros() as usize;
+            catalog_types &= catalog_types - 1;
+            let argument = {
+                let catalog = storage
+                    .routines
+                    .lock()
+                    .expect("routine catalog lock poisoned");
+                let routine = catalog
+                    .get(slot)
+                    .filter(|routine| routine_oid(routine) == oid)?;
+                parameter_argument(
+                    candidate_parameters(routine, transaction, include_outputs).nth(index)?,
+                )
+            };
+            self.argument_oids[index] = storage.routine_argument_oid(&argument, transaction)?;
+        }
+        Some(())
     }
 
     fn builtin(rank: usize, signature: &BuiltinCallableSignature, include_outputs: bool) -> Self {
@@ -470,13 +524,20 @@ impl Storage {
                         selected = Some((
                             slot,
                             routine.schema_for(transaction),
-                            RoutineInputSignature::from_definition(routine, transaction),
+                            routine_oid(routine),
+                            Candidate::stored_in_place(
+                                self,
+                                transaction,
+                                slot,
+                                routine,
+                                include_outputs,
+                            ),
                         ));
                         break;
                     }
                     selected
                 };
-                let (slot, schema, signature) = selected?;
+                let (_, schema, oid, prepared) = selected?;
                 let rank = if let Some(qualifier) = qualifier {
                     if qualifier != schema.as_str() {
                         continue;
@@ -488,9 +549,14 @@ impl Storage {
                     };
                     rank
                 };
-                if let Some(candidate) =
-                    Candidate::stored(self, transaction, slot, rank, &signature, include_outputs)
+                let Some((mut candidate, catalog_types)) = prepared else {
+                    continue;
+                };
+                if candidate
+                    .resolve_catalog_types(self, transaction, oid, catalog_types)
+                    .is_some()
                 {
+                    candidate.rank = rank;
                     return Some(candidate);
                 }
             }
@@ -720,9 +786,16 @@ impl Storage {
         ) else {
             return None;
         };
-        let routine = self.routine_for(slot, txid);
-        let signature = RoutineInputSignature::from_definition(&routine, txid);
-        let candidate = Candidate::stored(self, txid, slot, 0, &signature, true)?;
+        let (prepared, oid) = {
+            let catalog = self.routines.lock().expect("routine catalog lock poisoned");
+            let routine = catalog.get(slot)?;
+            (
+                Candidate::stored_in_place(self, txid, slot, routine, true),
+                routine_oid(routine),
+            )
+        };
+        let (mut candidate, catalog_types) = prepared?;
+        candidate.resolve_catalog_types(self, txid, oid, catalog_types)?;
         let mapping = candidate.mapping(
             self,
             txid,

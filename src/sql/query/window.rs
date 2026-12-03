@@ -19,36 +19,22 @@ use crate::sql::eval::{
 use crate::sql::exec::MAX_PROJ;
 use crate::sql::types::Datum;
 use crate::storage::Storage;
-use crate::storage::StoredForm;
 use crate::{sql_err, stack_format};
 
-use super::group::row_passes_correlated_where;
-use super::subquery::{correlated_in_expression, correlated_scan_conjuncts};
+use super::group::InputFilter;
+use super::subquery::correlated_scan_conjuncts;
 use super::{
     AggState, GroupedRewrite, Outcome, QueryScope, arena_full, collect_grouped_aggs,
     collect_grouped_sublinks, instrument, pax_column_demand, project_row, record_star_width,
     rewrite_grouped_expr, scan_source_recycling_with_pax_columns, sql_fail, sql_ok, window_row,
 };
 
-/// The WHERE conjuncts the scan applies, and the correlated subqueries the
-/// rest of WHERE reads per row.
-fn window_scan_where<'a>(
-    statement: &'a Select<'a>,
-    correlated: &[&'a Expr<'a>],
-    arena: &'a Arena,
-) -> Result<(Option<&'a Expr<'a>>, &'a [&'a Expr<'a>]), SqlError> {
-    let where_correlated = correlated_in_expression(statement.where_clause, correlated, arena)?;
-    Ok((
-        correlated_scan_conjuncts(statement.where_clause, where_correlated, arena)?,
-        where_correlated,
-    ))
-}
-
 fn window_pax_columns<'a>(
     statement: &'a Select<'a>,
     scope: &QueryScope<'a>,
     from: &'a FromClause<'a>,
     win_nodes: &[&'a Expr<'a>],
+    filter: &InputFilter<'a>,
     arena: &'a Arena,
 ) -> Result<super::PaxReadDemand, SqlError> {
     if statement
@@ -64,7 +50,7 @@ fn window_pax_columns<'a>(
         + win_nodes.len()
         + statement.order_by.len()
         + statement.distinct_on.len()
-        + 4;
+        + 5;
     let expressions: &mut [&Expr] = arena
         .alloc_slice_with(n_expressions, |_| &Expr::Null)
         .map_err(|_| arena_full())?;
@@ -80,7 +66,10 @@ fn window_pax_columns<'a>(
         expressions[count] = expression;
         count += 1;
     }
-    if let Some(expression) = statement.where_clause {
+    for expression in [statement.where_clause, filter.calls()]
+        .into_iter()
+        .flatten()
+    {
         expressions[count] = expression;
         count += 1;
     }
@@ -190,6 +179,7 @@ pub(crate) fn rewrite_grouped_windows<'a>(
         locking: &[],
         written: crate::sql::ast::WrittenQuery::PLAIN,
         minmax_subquery: None,
+        instrument_origin: None,
         cursor_fraction: crate::sql::ast::CursorFraction::ALL,
     };
     let inner = arena.alloc(inner).map_err(|_| arena_full())?;
@@ -284,6 +274,7 @@ pub(crate) fn rewrite_grouped_windows<'a>(
         locking: &[],
         written: crate::sql::ast::WrittenQuery::PLAIN,
         minmax_subquery: None,
+        instrument_origin: None,
         cursor_fraction: statement.cursor_fraction,
     };
     Ok(&*arena.alloc(outer).map_err(|_| arena_full())?)
@@ -2027,8 +2018,7 @@ fn first_clause_sort<'a>(
 /// input target and the results of the clauses below) is charged as it
 /// arrives; a sort that outgrows `work_mem` forms its runs where
 /// `dumptuples` does and merges them as `mergeruns` does, which is where
-/// rows with equal keys come out in PostgreSQL's order. A tuple with a value
-/// of no PostgreSQL size here fails with `0A000`.
+/// rows with equal keys come out in PostgreSQL's order.
 #[allow(clippy::too_many_arguments)]
 fn sort_clause_input<'a>(
     order: &mut [usize],
@@ -2074,7 +2064,7 @@ fn sort_clause_input<'a>(
         );
         // SAFETY: only the size escapes the values allocated since `mark`.
         unsafe { arena.rewind_to(mark) };
-        let size = size?.ok_or_else(figures::unsized_row)?;
+        let size = size?;
         if let Some(rows) = sort.push_run(&size) {
             runs[run_count] = rows as u32;
             run_count += 1;
@@ -2218,7 +2208,7 @@ fn window_figures<'a>(
             );
             // SAFETY: only the sizes escape the values allocated since `mark`.
             unsafe { arena.rewind_to(mark) };
-            let size = size?.ok_or_else(figures::unsized_row)?;
+            let size = size?;
             sort.push(&size);
             lengths[row] = size.length;
         }
@@ -2298,7 +2288,7 @@ pub(crate) fn project_window_rows<'a>(
     scope: &QueryScope<'a>,
     win_nodes: &[&'a Expr<'a>],
     hooks: &EvalHooks<'_, 'a>,
-    correlated: &'a [&'a Expr<'a>],
+    filter: &InputFilter<'a>,
     base: &SubqueryValues<'_, 'a>,
     arena: &'a Arena,
     params: &[Datum<'a>],
@@ -2307,8 +2297,8 @@ pub(crate) fn project_window_rows<'a>(
     outer: Option<&dyn ColumnLookup<'a>>,
 ) -> Result<Option<WindowRows<'a>>, SqlError> {
     let start = arena.mark();
-    let (scan_where, where_correlated) = window_scan_where(statement, correlated, arena)?;
-    let pax_columns = window_pax_columns(statement, scope, from, win_nodes, arena)?;
+    let scan_where = correlated_scan_conjuncts(statement.where_clause, filter.correlated(), arena)?;
+    let pax_columns = window_pax_columns(statement, scope, from, win_nodes, filter, arena)?;
     // Flat-row column offsets per table.
     let offs = arena
         .alloc_slice_with(scope.n, |_| 0usize)
@@ -2330,6 +2320,7 @@ pub(crate) fn project_window_rows<'a>(
     // one relation's scan is the windows' own.
     let scan =
         |visit: &mut dyn FnMut(&super::scan::JoinRow<'_, 'a, '_>) -> Result<bool, SqlError>| {
+            filter.start_pass();
             if scope.n > 1 {
                 super::join_exec::scan_statement_source(
                     statement,
@@ -2374,15 +2365,7 @@ pub(crate) fn project_window_rows<'a>(
     };
     let mut spills = false;
     scan(&mut |row| {
-        if !row_passes_correlated_where(
-            where_correlated,
-            statement.where_clause,
-            arena,
-            params,
-            hooks,
-            row,
-            outer,
-        )? {
+        if !filter.passes(arena, params, hooks, row, outer)? {
             return Ok(true);
         }
         count += 1;
@@ -2412,15 +2395,10 @@ pub(crate) fn project_window_rows<'a>(
             );
             // SAFETY: only the size escapes the values allocated since `mark`.
             unsafe { arena.rewind_to(mark) };
-            match size? {
-                Some(size) => {
-                    sort.push(&size);
-                    if sort.spilled() {
-                        spills = true;
-                        return Ok(false);
-                    }
-                }
-                None => return Err(figures::unsized_row()),
+            sort.push(&size?);
+            if sort.spilled() {
+                spills = true;
+                return Ok(false);
             }
         }
         Ok(true)
@@ -2438,15 +2416,7 @@ pub(crate) fn project_window_rows<'a>(
         .map_err(|_| arena_full())?;
     let mut at = 0usize;
     scan(&mut |row| {
-        if !row_passes_correlated_where(
-            where_correlated,
-            statement.where_clause,
-            arena,
-            params,
-            hooks,
-            row,
-            outer,
-        )? {
+        if !filter.passes(arena, params, hooks, row, outer)? {
             return Ok(true);
         }
         let flat = arena
@@ -2565,9 +2535,6 @@ pub(crate) fn project_window_rows<'a>(
     let proj_rows: &mut [&[Datum]] = arena
         .alloc_slice_with(count, |_| empty)
         .map_err(|_| arena_full())?;
-    let form_rows: &mut [&[StoredForm]] = arena
-        .alloc_slice_with(count, |_| &[][..])
-        .map_err(|_| arena_full())?;
     let sort_keys: &mut [&[Datum]] = arena
         .alloc_slice_with(count, |_| empty)
         .map_err(|_| arena_full())?;
@@ -2596,7 +2563,6 @@ pub(crate) fn project_window_rows<'a>(
             merge_action: hooks.merge_action,
         };
         let mut projected = [Datum::Null; MAX_PROJ];
-        let mut forms = [StoredForm::Inline; MAX_PROJ];
         let np = project_row(
             statement.items,
             scope,
@@ -2605,14 +2571,10 @@ pub(crate) fn project_window_rows<'a>(
             params,
             &win_hooks,
             &mut projected,
-            &mut forms,
             outer,
         )?;
         proj_rows[out] = &*arena
             .alloc_slice_copy(&projected[..np])
-            .map_err(|_| arena_full())?;
-        form_rows[out] = &*arena
-            .alloc_slice_copy(&forms[..np])
             .map_err(|_| arena_full())?;
         let keys: &mut [Datum] = arena
             .alloc_slice_with(n_order, |_| Datum::Null)
@@ -2644,7 +2606,6 @@ pub(crate) fn project_window_rows<'a>(
         .map_err(|_| arena_full())?;
     Ok(Some(WindowRows {
         rows: proj_rows,
-        forms: form_rows,
         sort_keys,
         collations,
         tuple_columns,
@@ -2665,8 +2626,6 @@ struct ModeledRows<'a> {
 
 pub(crate) struct WindowRows<'a> {
     pub(crate) rows: &'a [&'a [Datum<'a>]],
-    /// The stored form each value of `rows` keeps.
-    pub(crate) forms: &'a [&'a [StoredForm]],
     sort_keys: &'a [&'a [Datum<'a>]],
     collations: &'a [Collation],
     /// The columns of the tuple PostgreSQL's sort holds: the output columns
@@ -2718,15 +2677,11 @@ impl<'a> WindowRows<'a> {
         let rows = arena
             .alloc_slice_with(unique, |k| self.rows[index[k]])
             .map_err(|_| arena_full())?;
-        let forms = arena
-            .alloc_slice_with(unique, |k| self.forms[index[k]])
-            .map_err(|_| arena_full())?;
         let sort_keys = arena
             .alloc_slice_with(unique, |k| self.sort_keys[index[k]])
             .map_err(|_| arena_full())?;
         Ok(Self {
             rows,
-            forms,
             sort_keys,
             collations: self.collations,
             tuple_columns: self.tuple_columns,
@@ -2748,12 +2703,6 @@ impl<'a> WindowRows<'a> {
     ) -> Result<ModeledRows<'a>, SqlError> {
         use super::postgres_memory::{
             SortTuples, TuplesortModel, minimal_tuple_len_with_tids, value_written_size,
-        };
-        let unsized_value = || {
-            sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "sorting a value with no PostgreSQL size here is not supported"
-            )
         };
         let count = rows.len();
         let first = rows.start;
@@ -2782,26 +2731,20 @@ impl<'a> WindowRows<'a> {
             model = model.reuse_array();
         }
         for (row, length) in lengths.iter_mut().enumerate() {
-            let (size, written) = source
-                .with(|sizing| {
-                    let size = minimal_tuple_len_with_tids(
-                        Some(sizing),
-                        self.tuple_columns.iter().map(|&column| value(row, column)),
-                        0,
-                    )?;
-                    let written = match self.tuple_columns {
-                        [only] => {
-                            4 + value_written_size(
-                                Some(sizing),
-                                &value(row, *only),
-                                self.sole_computed,
-                            )?
-                        }
-                        _ => size - 10 + 4,
-                    };
-                    Some((size, written))
-                })
-                .ok_or_else(unsized_value)?;
+            let (size, written) = source.with(|sizing| {
+                let size = minimal_tuple_len_with_tids(
+                    Some(sizing),
+                    self.tuple_columns.iter().map(|&column| value(row, column)),
+                    0,
+                );
+                let written = match self.tuple_columns {
+                    [only] => {
+                        4 + value_written_size(Some(sizing), &value(row, *only), self.sole_computed)
+                    }
+                    _ => size - 10 + 4,
+                };
+                (size, written)
+            });
             *length = size;
             if let Some(run) = model.push(*length, written) {
                 if runs.is_empty() {
@@ -3218,7 +3161,7 @@ pub(crate) fn external_window_into<'a>(
     scope: &QueryScope<'a>,
     win_nodes: &[&'a Expr<'a>],
     hooks: &EvalHooks<'_, 'a>,
-    correlated: &'a [&'a Expr<'a>],
+    filter: &InputFilter<'a>,
     base: &SubqueryValues<'_, 'a>,
     arena: &'a Arena,
     params: &[Datum<'a>],
@@ -3229,8 +3172,8 @@ pub(crate) fn external_window_into<'a>(
 ) -> Result<u64, SqlError> {
     let stages = super::materialize::materialized_stages(limit != u64::MAX);
     let _stages = stages.start();
-    let (scan_where, where_correlated) = window_scan_where(statement, correlated, arena)?;
-    let pax_columns = window_pax_columns(statement, scope, from, win_nodes, arena)?;
+    let scan_where = correlated_scan_conjuncts(statement.where_clause, filter.correlated(), arena)?;
+    let pax_columns = window_pax_columns(statement, scope, from, win_nodes, filter, arena)?;
     // Flat-row column offsets per table.
     let offs = arena
         .alloc_slice_with(scope.n, |_| 0usize)
@@ -3329,6 +3272,7 @@ pub(crate) fn external_window_into<'a>(
         // PostgreSQL reads the source once: the first window's scan is the
         // plan's, the others' and the projection's rescans are not.
         let _rescan = (wi > 0).then(instrument::suspend);
+        filter.start_pass();
         external_window_source(
             statement,
             storage,
@@ -3342,15 +3286,7 @@ pub(crate) fn external_window_into<'a>(
             outer,
             pax_columns,
             &mut |row| {
-                if !row_passes_correlated_where(
-                    where_correlated,
-                    statement.where_clause,
-                    arena,
-                    params,
-                    hooks,
-                    row,
-                    outer,
-                )? {
+                if !filter.passes(arena, params, hooks, row, outer)? {
                     return Ok(true);
                 }
                 // The full flat source row rides along so `compute_window`
@@ -3380,9 +3316,8 @@ pub(crate) fn external_window_into<'a>(
                             blocks,
                             n_keys + total + scope.n + 1,
                             |index| {
-                                // Window rows read back without their forms.
                                 if index < n_keys {
-                                    Ok((key_vals[index], StoredForm::Inline))
+                                    Ok(key_vals[index])
                                 } else if index < n_keys + total {
                                     let flat = index - n_keys;
                                     for (t, offset) in offs.iter().enumerate().take(scope.n) {
@@ -3394,14 +3329,14 @@ pub(crate) fn external_window_into<'a>(
                                             } else {
                                                 vals[flat - offset]
                                             };
-                                            return Ok((value, StoredForm::Inline));
+                                            return Ok(value);
                                         }
                                     }
                                     unreachable!("flat window column is in scope")
                                 } else if index < n_keys + total + scope.n {
-                                    Ok((oids[index - n_keys - total], StoredForm::Inline))
+                                    Ok(oids[index - n_keys - total])
                                 } else {
-                                    Ok((Datum::Int8(row_position), StoredForm::Inline))
+                                    Ok(Datum::Int8(row_position))
                                 }
                             },
                             &mut spec_compare,
@@ -3461,8 +3396,7 @@ pub(crate) fn external_window_into<'a>(
                                         2 => out[r],
                                         _ => Datum::Int8(rank_of[r]),
                                     };
-                                    // `passed_form` decides the form of a window value.
-                                    Ok((value, StoredForm::Inline))
+                                    Ok(value)
                                 },
                                 &mut win_compare,
                             )
@@ -3652,6 +3586,7 @@ pub(crate) fn external_window_into<'a>(
         .map_err(|_| arena_full())?;
     let mut position = 0i64;
     let rescan = instrument::suspend();
+    filter.start_pass();
     external_window_source(
         statement,
         storage,
@@ -3665,15 +3600,7 @@ pub(crate) fn external_window_into<'a>(
         outer,
         pax_columns,
         &mut |row| {
-            if !row_passes_correlated_where(
-                where_correlated,
-                statement.where_clause,
-                arena,
-                params,
-                hooks,
-                row,
-                outer,
-            )? {
+            if !filter.passes(arena, params, hooks, row, outer)? {
                 return Ok(true);
             }
             // Each window value is detached into the arena so the reader can
@@ -3727,7 +3654,6 @@ pub(crate) fn external_window_into<'a>(
                 merge_action: hooks.merge_action,
             };
             let mut projected = [Datum::Null; MAX_PROJ];
-            let mut forms = [StoredForm::Inline; MAX_PROJ];
             let np = project_row(
                 statement.items,
                 scope,
@@ -3736,7 +3662,6 @@ pub(crate) fn external_window_into<'a>(
                 params,
                 &win_hooks,
                 &mut projected,
-                &mut forms,
                 outer,
             )?;
             debug_assert_eq!(np, width);
@@ -3762,15 +3687,12 @@ pub(crate) fn external_window_into<'a>(
                         width + n_order + chain.len(),
                         |index| {
                             Ok(if index < width {
-                                (projected[index], forms[index])
+                                projected[index]
                             } else if index < width + n_order {
-                                (keys[index - width], StoredForm::Inline)
+                                keys[index - width]
                             } else {
-                                (
-                                    Datum::Int8(
-                                        ranks[chain[chain.len() - 1 - (index - width - n_order)]],
-                                    ),
-                                    StoredForm::Inline,
+                                Datum::Int8(
+                                    ranks[chain[chain.len() - 1 - (index - width - n_order)]],
                                 )
                             })
                         },
@@ -3843,13 +3765,10 @@ pub(crate) fn external_window_into<'a>(
                 below_limit.row();
                 stages.limit.row();
                 let mut output = [Datum::Null; MAX_PROJ];
-                let mut forms = [StoredForm::Inline; MAX_PROJ];
-                for column in 0..width {
-                    output[column] =
-                        crate::sql::exec::decode_projected_col_record(row, column, arena)?;
-                    forms[column] = crate::sql::exec::projected_stored_form(row, column);
+                for (column, value) in output.iter_mut().enumerate().take(width) {
+                    *value = crate::sql::exec::decode_projected_col_record(row, column, arena)?;
                 }
-                if !emit(&output[..width], &forms[..width])? {
+                if !emit(&output[..width])? {
                     false
                 } else {
                     emitted += 1;
@@ -3909,10 +3828,14 @@ pub(crate) fn window_select<'a>(
     }
     let stages = super::materialize::materialized_stages(limit != u64::MAX);
     let _stages = stages.start();
+    let (statement, filter) = match InputFilter::split(statement, storage, txid, correlated, arena)
+    {
+        Ok(split) => split,
+        Err(e) => return sql_fail(e),
+    };
     let projected = project_window_rows(
         // The top-level query has no enclosing row to resolve against.
-        storage, txid, statement, from, scope, win_nodes, hooks, correlated, base, arena, params,
-        None,
+        storage, txid, statement, from, scope, win_nodes, hooks, &filter, base, arena, params, None,
     );
     let rows = match projected {
         // The first window clause's sort outgrew `work_mem`: the windows
@@ -3927,16 +3850,14 @@ pub(crate) fn window_select<'a>(
                 scope,
                 win_nodes,
                 hooks,
-                correlated,
+                &filter,
                 base,
                 arena,
                 params,
                 None,
                 limit,
                 offset,
-                &mut |values, forms| match super::emit_data_row(
-                    storage, txid, arena, responder, values, forms,
-                ) {
+                &mut |values| match super::emit_data_row(storage, txid, arena, responder, values) {
                     Ok(Ok(())) => Ok(true),
                     Ok(Err(error)) => Err(error),
                     Err(_) => {
@@ -3971,7 +3892,6 @@ pub(crate) fn window_select<'a>(
         rows
     };
     let proj_rows = rows.rows;
-    let form_rows = rows.forms;
     let order = match rows.ordered(
         storage,
         txid,
@@ -4005,7 +3925,7 @@ pub(crate) fn window_select<'a>(
             continue;
         }
         stages.limit.row();
-        match super::emit_data_row(storage, txid, arena, responder, proj_rows[i], form_rows[i]) {
+        match super::emit_data_row(storage, txid, arena, responder, proj_rows[i]) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return sql_fail(error),
             Err(wire) => return Err(wire),

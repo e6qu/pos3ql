@@ -173,7 +173,7 @@ impl Storage {
     ) -> Result<T, SqlError> {
         let table = &self.tables[table_slot];
         let definition = table.definition.read();
-        let publication = table.publication();
+        let publication = table.publication_read();
         let generations = table.spill_generations();
         let rows = table.rows.read();
         let image = super::spill_generations::SpillGenerationImage::capture(
@@ -323,7 +323,7 @@ impl RowScan<'_> {
     fn validate_identity(&self) -> Result<(), SqlError> {
         let table = &self.storage.tables[self.table_slot];
         let definition = table.definition.read();
-        let publication = table.publication();
+        let publication = table.publication_read();
         RowMetadataTarget::Captured {
             table: self.table_slot,
             created_at: self.created_at,
@@ -418,6 +418,31 @@ struct PendingRowRead {
 }
 
 impl Storage {
+    /// Visits the newest pending change of each row whose pending versions
+    /// may hold `signature`'s key with `hash` (see
+    /// [`Storage::for_each_pending_key_row`]): every row whose newest image
+    /// holds that key is visited. A unique check compares only these rows.
+    pub(crate) fn for_each_pending_key_change(
+        &self,
+        signature: &super::PendingKeySignature,
+        transaction: u32,
+        hash: u64,
+        each: &mut PendingRowVisitor<'_>,
+    ) -> Result<(), SqlError> {
+        let table = signature.table();
+        let target = self.metadata_walk_target(table);
+        self.for_each_pending_key_row(signature, transaction, hash, &mut |rowid| {
+            let Some(state) = self.capture_resident_row_metadata(target, rowid)? else {
+                return Ok(core::ops::ControlFlow::Continue(()));
+            };
+            let Some(pending) = pending_row_image(table, rowid, state)? else {
+                return Ok(core::ops::ControlFlow::Continue(()));
+            };
+            each(rowid, pending.change, pending.image)
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn for_each_pending_row_change(
         &self,
         table: usize,
@@ -529,6 +554,35 @@ impl RowWalkPool {
             }
             Ok(())
         })
+    }
+
+    /// The rows of a pending key probe, sorted so a row named by several of
+    /// its versions is adjacent. Like a value probe, the caller holds the
+    /// index's owner through both passes.
+    pub(super) fn retain_pending_key_probe(
+        &self,
+        index: &super::pending_keys::PendingKeyIndex,
+        registration: u32,
+        hash: u64,
+    ) -> Result<RetainedRowIds, SqlError> {
+        let mut count = 0;
+        index.probe(registration, hash, |_| count += 1);
+        let mut retained = self.capture(count, |rowids| {
+            let mut error = None;
+            index.probe(registration, hash, |rowid| {
+                if error.is_none()
+                    && let Err(full) = rowids.push(rowid)
+                {
+                    error = Some(full);
+                }
+            });
+            if let Some(error) = error {
+                return Err(sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "{}", error));
+            }
+            Ok(())
+        })?;
+        retained.sort();
+        Ok(retained)
     }
 
     pub(super) fn retain(&self, rows: &RowMap) -> Result<RetainedRowIds, SqlError> {
@@ -997,7 +1051,7 @@ mod tests {
 
     #[test]
     fn shared_committed_publication_rebuilt_cache_retains_deletion_boundary() {
-        let (mut storage, table) = checkpoint_fixture();
+        let (storage, table) = checkpoint_fixture();
         storage.register_snapshot(99, 7).unwrap();
         storage.set_commit_snapshot(7);
         crate::mem::guard::forbid_alloc(|| {
@@ -1816,7 +1870,7 @@ mod tests {
 
     #[test]
     fn metadata_walk_pending_bytes_keep_the_original_heap_after_relocation() {
-        let (mut storage, table) = fixture();
+        let (storage, table) = fixture();
         let mut scratch_budget = Budget::new(4096);
         let mut scratch =
             FixedVec::new(&mut scratch_budget, "metadata relocation test", 16).unwrap();
@@ -1908,7 +1962,7 @@ mod tests {
     #[test]
     fn metadata_walk_saved_row_rereads_keep_original_bytes_after_relocation() {
         for pending in [false, true] {
-            let (mut storage, table) = fixture();
+            let (storage, table) = fixture();
             let mut budget = Budget::new(4096);
             let mut scratch = FixedVec::new(&mut budget, "saved row relocation", 16).unwrap();
             crate::mem::guard::forbid_alloc(|| {
@@ -1965,7 +2019,7 @@ mod tests {
     #[test]
     fn metadata_walk_commit_uses_current_location_after_selected_bytes_move() {
         for rewritten in [false, true] {
-            let (mut storage, table) = checkpoint_fixture();
+            let (storage, table) = checkpoint_fixture();
             let mut budget = Budget::new(4096);
             let mut scratch = FixedVec::new(&mut budget, "commit row relocation", 16).unwrap();
             crate::mem::guard::forbid_alloc(|| {

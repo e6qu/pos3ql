@@ -27,8 +27,15 @@ const ROSTER_CHAINED: u32 = 1 << 31;
 const ROSTER_BLOCK_FILTERS: u32 = 1 << 30;
 const ROSTER_ORDERED_BOUNDS: u32 = 1 << 29;
 const ROSTER_COVERING_PAYLOADS: u32 = 1 << 28;
-const ROSTER_COUNT_MASK: u32 =
-    !(ROSTER_CHAINED | ROSTER_BLOCK_FILTERS | ROSTER_ORDERED_BOUNDS | ROSTER_COVERING_PAYLOADS);
+/// Every text key hashes by its bytes. Generations written before carry a
+/// collation-blind text hash that probes cannot reproduce, so they are
+/// rejected.
+const ROSTER_EXACT_KEY_HASHES: u32 = 1 << 27;
+const ROSTER_COUNT_MASK: u32 = !(ROSTER_CHAINED
+    | ROSTER_BLOCK_FILTERS
+    | ROSTER_ORDERED_BOUNDS
+    | ROSTER_COVERING_PAYLOADS
+    | ROSTER_EXACT_KEY_HASHES);
 const ROSTER_HEADER: usize = 4 + 32;
 /// Enough bits for the largest possible data block to retain a useful false
 /// positive rate while still grouping dozens of data blocks under one roster.
@@ -62,6 +69,8 @@ pub(crate) enum ValueIndexError {
     KeyTooLarge,
     KeyOutOfOrder,
     Corrupt,
+    /// A generation in a stored format this version does not read.
+    UnsupportedFormat,
     Store(StoreError),
 }
 
@@ -325,6 +334,7 @@ impl ValueIndexWriter {
                 | ROSTER_CHAINED
                 | ROSTER_BLOCK_FILTERS
                 | ROSTER_ORDERED_BOUNDS
+                | ROSTER_EXACT_KEY_HASHES
                 | if self.covering == Some(true) {
                     ROSTER_COVERING_PAYLOADS
                 } else {
@@ -372,99 +382,49 @@ impl ValueIndexWriter {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RosterFormat {
-    Plain,
-    Filtered,
-    Ordered,
-}
-
-fn roster_layout(
-    raw_count: u32,
-    roster_len: usize,
-) -> Result<(usize, RosterFormat, bool), ValueIndexError> {
+/// A roster node's block count and whether its entries carry payloads.
+fn roster_layout(raw_count: u32) -> Result<(usize, bool), ValueIndexError> {
     if raw_count & ROSTER_CHAINED == 0 {
         return Err(ValueIndexError::Corrupt);
     }
-    let block_count = (raw_count & ROSTER_COUNT_MASK) as usize;
-    let format = if raw_count & ROSTER_ORDERED_BOUNDS != 0 {
-        if raw_count & ROSTER_BLOCK_FILTERS == 0 {
-            return Err(ValueIndexError::Corrupt);
-        }
-        RosterFormat::Ordered
-    } else if raw_count & ROSTER_BLOCK_FILTERS != 0 {
-        RosterFormat::Filtered
-    } else {
-        RosterFormat::Plain
-    };
-    if format != RosterFormat::Ordered {
-        let stride = if format == RosterFormat::Filtered {
-            FILTERED_BLOCK_REF
-        } else {
-            32
-        };
-        let expected_len = block_count
-            .checked_mul(stride)
-            .and_then(|bytes| ROSTER_HEADER.checked_add(bytes))
-            .ok_or(ValueIndexError::Corrupt)?;
-        if roster_len != expected_len {
-            return Err(ValueIndexError::Corrupt);
-        }
+    let required = ROSTER_BLOCK_FILTERS | ROSTER_ORDERED_BOUNDS | ROSTER_EXACT_KEY_HASHES;
+    if raw_count & required != required {
+        return Err(ValueIndexError::UnsupportedFormat);
     }
     Ok((
-        block_count,
-        format,
+        (raw_count & ROSTER_COUNT_MASK) as usize,
         raw_count & ROSTER_COVERING_PAYLOADS != 0,
     ))
 }
 
-type RosterRef<'a> = (BlockId, Option<&'a [u8]>, Option<(&'a [u8], &'a [u8])>);
+type RosterRef<'a> = (BlockId, &'a [u8], Option<(&'a [u8], &'a [u8])>);
 
-fn roster_ref<'a>(
-    bytes: &'a [u8],
-    format: RosterFormat,
-    cursor: &mut usize,
-) -> Result<RosterRef<'a>, ValueIndexError> {
-    let fixed = match format {
-        RosterFormat::Plain => 32,
-        RosterFormat::Filtered => FILTERED_BLOCK_REF,
-        RosterFormat::Ordered => ORDERED_BLOCK_REF_HEADER,
-    };
-    let fixed_end = cursor.checked_add(fixed).ok_or(ValueIndexError::Corrupt)?;
+fn roster_ref<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<RosterRef<'a>, ValueIndexError> {
+    let fixed_end = cursor
+        .checked_add(ORDERED_BLOCK_REF_HEADER)
+        .ok_or(ValueIndexError::Corrupt)?;
     if fixed_end > bytes.len() {
         return Err(ValueIndexError::Corrupt);
     }
     let mut id = [0; 32];
     id.copy_from_slice(&bytes[*cursor..*cursor + 32]);
-    let filter = match format {
-        RosterFormat::Plain => None,
-        RosterFormat::Filtered | RosterFormat::Ordered => {
-            Some(&bytes[*cursor + 32..*cursor + FILTERED_BLOCK_REF])
-        }
-    };
-    let bounds = if format == RosterFormat::Ordered {
-        let header = *cursor + FILTERED_BLOCK_REF;
-        let first_len = u32::from_le_bytes(bytes[header..header + 4].try_into().unwrap()) as usize;
-        let last_len =
-            u32::from_le_bytes(bytes[header + 4..header + 8].try_into().unwrap()) as usize;
-        if (first_len == 0) != (last_len == 0) {
-            return Err(ValueIndexError::Corrupt);
-        }
-        let end = fixed_end
-            .checked_add(first_len)
-            .and_then(|at| at.checked_add(last_len))
-            .filter(|end| *end <= bytes.len())
-            .ok_or(ValueIndexError::Corrupt)?;
-        let result = (first_len != 0).then_some((
-            &bytes[fixed_end..fixed_end + first_len],
-            &bytes[fixed_end + first_len..end],
-        ));
-        *cursor = end;
-        result
-    } else {
-        *cursor = fixed_end;
-        None
-    };
+    let filter = &bytes[*cursor + 32..*cursor + FILTERED_BLOCK_REF];
+    let header = *cursor + FILTERED_BLOCK_REF;
+    let first_len = u32::from_le_bytes(bytes[header..header + 4].try_into().unwrap()) as usize;
+    let last_len = u32::from_le_bytes(bytes[header + 4..header + 8].try_into().unwrap()) as usize;
+    if (first_len == 0) != (last_len == 0) {
+        return Err(ValueIndexError::Corrupt);
+    }
+    let end = fixed_end
+        .checked_add(first_len)
+        .and_then(|at| at.checked_add(last_len))
+        .filter(|end| *end <= bytes.len())
+        .ok_or(ValueIndexError::Corrupt)?;
+    let bounds = (first_len != 0).then_some((
+        &bytes[fixed_end..fixed_end + first_len],
+        &bytes[fixed_end + first_len..end],
+    ));
+    *cursor = end;
     Ok((BlockId(id), filter, bounds))
 }
 
@@ -540,7 +500,7 @@ impl ValueRosterWalk {
             return Ok(ValueRosterStep::Full);
         }
         let raw_count = u32::from_le_bytes(scratch[..4].try_into().unwrap());
-        let (count, format, _) = roster_layout(raw_count, len)?;
+        let (count, _) = roster_layout(raw_count)?;
         let next = if scratch[4..36].iter().any(|byte| *byte != 0) {
             Some(BlockId(scratch[4..36].try_into().unwrap()))
         } else {
@@ -548,7 +508,7 @@ impl ValueRosterWalk {
         };
         let mut position = ROSTER_HEADER;
         for _ in 0..count {
-            let (id, _, _) = roster_ref(&scratch[..len], format, &mut position)?;
+            let (id, _, _) = roster_ref(&scratch[..len], &mut position)?;
             if !visit(id, BlockType::ValueIndexData) {
                 return Ok(ValueRosterStep::Full);
             }
@@ -887,11 +847,11 @@ impl ValueIndexStream {
                         return Err(ValueIndexError::Corrupt);
                     }
                     let raw_count = u32::from_le_bytes(self.roster[..4].try_into().unwrap());
-                    let (count, format, covering) = roster_layout(raw_count, len)?;
+                    let (count, covering) = roster_layout(raw_count)?;
                     let mut cursor = ROSTER_HEADER;
                     let start = self.blocks.len();
                     for _ in 0..count {
-                        let (block, _, _) = roster_ref(&self.roster[..len], format, &mut cursor)?;
+                        let (block, _, _) = roster_ref(&self.roster[..len], &mut cursor)?;
                         if self.blocks.len() == self.blocks.capacity() {
                             return Err(ValueIndexError::Corrupt);
                         }
@@ -1117,11 +1077,11 @@ impl<'a> ValueIndexReader<'a> {
                 return Err(ValueIndexError::Corrupt);
             }
             let raw_count = u32::from_le_bytes(self.roster[..4].try_into().unwrap());
-            let (block_count, format, covering) = roster_layout(raw_count, roster_len)?;
+            let (block_count, covering) = roster_layout(raw_count)?;
             next = roster_predecessor(&self.roster[..roster_len]);
             let mut cursor = ROSTER_HEADER;
             for _ in 0..block_count {
-                let (id, _, bounds) = roster_ref(&self.roster[..roster_len], format, &mut cursor)?;
+                let (id, _, bounds) = roster_ref(&self.roster[..roster_len], &mut cursor)?;
                 if bounds.is_some_and(|(first, last)| {
                     classify(last) == ValueIndexPosition::Before
                         || classify(first) == ValueIndexPosition::After
@@ -1273,14 +1233,13 @@ impl<'a> ValueIndexReader<'a> {
                 return Err(ValueIndexError::Corrupt);
             }
             let raw_count = u32::from_le_bytes(self.roster[..4].try_into().unwrap());
-            let (block_count, format, covering) = roster_layout(raw_count, roster_len)?;
+            let (block_count, covering) = roster_layout(raw_count)?;
             next = roster_predecessor(&self.roster[..roster_len]);
             let mut roster_cursor = ROSTER_HEADER;
             for _ in 0..block_count {
-                let (id, filter, _) =
-                    roster_ref(&self.roster[..roster_len], format, &mut roster_cursor)?;
+                let (id, filter, _) = roster_ref(&self.roster[..roster_len], &mut roster_cursor)?;
                 if let Some(hash) = target_hash
-                    && filter.is_some_and(|filter| !super::bloom::maybe_contains(filter, hash))
+                    && !super::bloom::maybe_contains(filter, hash)
                 {
                     continue;
                 }
@@ -1768,9 +1727,20 @@ mod tests {
         entry[28..32].copy_from_slice(&99u32.to_le_bytes());
         entry[COVERING_ENTRY_HEADER] = b'k';
         let data = store.put(&entry, BlockType::ValueIndexData, 0).unwrap();
-        let mut roster = [0u8; ROSTER_HEADER + 32];
-        roster[..4].copy_from_slice(&(1 | ROSTER_CHAINED | ROSTER_COVERING_PAYLOADS).to_le_bytes());
-        roster[ROSTER_HEADER..].copy_from_slice(&data.0);
+        let mut roster = vec![0u8; ROSTER_HEADER + ORDERED_BLOCK_REF_HEADER];
+        roster[..4].copy_from_slice(
+            &(1 | ROSTER_CHAINED
+                | ROSTER_BLOCK_FILTERS
+                | ROSTER_ORDERED_BOUNDS
+                | ROSTER_EXACT_KEY_HASHES
+                | ROSTER_COVERING_PAYLOADS)
+                .to_le_bytes(),
+        );
+        roster[ROSTER_HEADER..ROSTER_HEADER + 32].copy_from_slice(&data.0);
+        super::super::bloom::insert(
+            &mut roster[ROSTER_HEADER + 32..ROSTER_HEADER + FILTERED_BLOCK_REF],
+            7,
+        );
         let roster = store.put(&roster, BlockType::ValueIndexRoster, 0).unwrap();
         let handle = ValueIndexHandle {
             roster,
@@ -1921,8 +1891,11 @@ mod tests {
         );
     }
 
+    /// Generations written before text keys hashed by their bytes, in any
+    /// roster layout, are rejected rather than probed with hashes they do
+    /// not hold.
     #[test]
-    fn pre_filter_rosters_remain_readable() {
+    fn rosters_before_exact_key_hashes_are_rejected() {
         let mut budget = Budget::new(8 << 20);
         let mut store =
             MemoryBlockStore::new(&mut budget, "old value format", 4 << 20, 32).unwrap();
@@ -1934,66 +1907,35 @@ mod tests {
         entry[24..28].copy_from_slice(&(key.len() as u32).to_le_bytes());
         entry[ENTRY_HEADER..].copy_from_slice(key);
         let data_id = store.put(&entry, BlockType::ValueIndexData, 0).unwrap();
-        let mut roster_bytes = [0u8; ROSTER_HEADER + 32];
-        roster_bytes[..4].copy_from_slice(&(1 | ROSTER_CHAINED).to_le_bytes());
-        roster_bytes[ROSTER_HEADER..].copy_from_slice(&data_id.0);
-        let roster_id = store
-            .put(&roster_bytes, BlockType::ValueIndexRoster, 0)
-            .unwrap();
-        let handle = ValueIndexHandle {
-            roster: roster_id,
-            entries: 1,
-            published_lsn: 31,
-        };
-        let mut roster = vec![0; MAX_PAYLOAD];
-        let mut data = vec![0; MAX_PAYLOAD];
-        let mut found = None;
-        ValueIndexReader::over(&mut roster, &mut data)
-            .probe(&mut store, &handle, 17, |rowid, lsn, key| {
-                found = Some((rowid, lsn, key.to_vec()));
-            })
-            .unwrap();
-        assert_eq!(found, Some((23, 29, b"old".to_vec())));
-    }
-
-    #[test]
-    fn filtered_pre_ordering_rosters_remain_readable() {
-        let mut budget = Budget::new(8 << 20);
-        let mut store =
-            MemoryBlockStore::new(&mut budget, "filtered old value format", 4 << 20, 32).unwrap();
-        let key = b"filtered";
-        let mut entry = vec![0u8; ENTRY_HEADER + key.len()];
-        entry[..8].copy_from_slice(&41u64.to_le_bytes());
-        entry[8..16].copy_from_slice(&43u64.to_le_bytes());
-        entry[16..24].copy_from_slice(&47u64.to_le_bytes());
-        entry[24..28].copy_from_slice(&(key.len() as u32).to_le_bytes());
-        entry[ENTRY_HEADER..].copy_from_slice(key);
-        let data_id = store.put(&entry, BlockType::ValueIndexData, 0).unwrap();
-        let mut roster_bytes = vec![0u8; ROSTER_HEADER + FILTERED_BLOCK_REF];
-        roster_bytes[..4]
-            .copy_from_slice(&(1 | ROSTER_CHAINED | ROSTER_BLOCK_FILTERS).to_le_bytes());
-        roster_bytes[ROSTER_HEADER..ROSTER_HEADER + 32].copy_from_slice(&data_id.0);
-        super::super::bloom::insert(
-            &mut roster_bytes[ROSTER_HEADER + 32..ROSTER_HEADER + FILTERED_BLOCK_REF],
-            41,
-        );
-        let roster_id = store
-            .put(&roster_bytes, BlockType::ValueIndexRoster, 0)
-            .unwrap();
-        let handle = ValueIndexHandle {
-            roster: roster_id,
-            entries: 1,
-            published_lsn: 47,
-        };
-        let mut roster = vec![0; MAX_PAYLOAD];
-        let mut data = vec![0; MAX_PAYLOAD];
-        let mut found = None;
-        ValueIndexReader::over(&mut roster, &mut data)
-            .probe(&mut store, &handle, 41, |rowid, lsn, key| {
-                found = Some((rowid, lsn, key.to_vec()));
-            })
-            .unwrap();
-        assert_eq!(found, Some((43, 47, b"filtered".to_vec())));
+        for (flags, len) in [
+            (0, ROSTER_HEADER + 32),
+            (ROSTER_BLOCK_FILTERS, ROSTER_HEADER + FILTERED_BLOCK_REF),
+            (
+                ROSTER_BLOCK_FILTERS | ROSTER_ORDERED_BOUNDS,
+                ROSTER_HEADER + ORDERED_BLOCK_REF_HEADER,
+            ),
+        ] {
+            let mut roster_bytes = vec![0u8; len];
+            roster_bytes[..4].copy_from_slice(&(1 | ROSTER_CHAINED | flags).to_le_bytes());
+            roster_bytes[ROSTER_HEADER..ROSTER_HEADER + 32].copy_from_slice(&data_id.0);
+            let roster_id = store
+                .put(&roster_bytes, BlockType::ValueIndexRoster, 0)
+                .unwrap();
+            let handle = ValueIndexHandle {
+                roster: roster_id,
+                entries: 1,
+                published_lsn: 29,
+            };
+            let mut roster = vec![0; MAX_PAYLOAD];
+            let mut data = vec![0; MAX_PAYLOAD];
+            assert_eq!(
+                ValueIndexReader::over(&mut roster, &mut data)
+                    .probe(&mut store, &handle, 17, |_, _, _| {})
+                    .unwrap_err(),
+                ValueIndexError::UnsupportedFormat,
+                "{flags:#x}"
+            );
+        }
     }
 
     #[test]
@@ -2003,7 +1945,11 @@ mod tests {
             MemoryBlockStore::new(&mut budget, "bad value bounds", 4 << 20, 32).unwrap();
         let mut roster_bytes = vec![0u8; ROSTER_HEADER + ORDERED_BLOCK_REF_HEADER];
         roster_bytes[..4].copy_from_slice(
-            &(1 | ROSTER_CHAINED | ROSTER_BLOCK_FILTERS | ROSTER_ORDERED_BOUNDS).to_le_bytes(),
+            &(1 | ROSTER_CHAINED
+                | ROSTER_BLOCK_FILTERS
+                | ROSTER_ORDERED_BOUNDS
+                | ROSTER_EXACT_KEY_HASHES)
+                .to_le_bytes(),
         );
         let bounds = ROSTER_HEADER + FILTERED_BLOCK_REF;
         roster_bytes[bounds..bounds + 4].copy_from_slice(&1u32.to_le_bytes());
@@ -2282,7 +2228,13 @@ mod tests {
         // A root with no local data blocks and a prior roster is the shape
         // produced when a generation ends exactly on a full roster node.
         let mut chained = [0u8; ROSTER_HEADER];
-        chained[..4].copy_from_slice(&ROSTER_CHAINED.to_le_bytes());
+        chained[..4].copy_from_slice(
+            &(ROSTER_CHAINED
+                | ROSTER_BLOCK_FILTERS
+                | ROSTER_ORDERED_BOUNDS
+                | ROSTER_EXACT_KEY_HASHES)
+                .to_le_bytes(),
+        );
         chained[4..36].copy_from_slice(&base.roster.0);
         let root = store.put(&chained, BlockType::ValueIndexRoster, 3).unwrap();
         let handle = ValueIndexHandle {

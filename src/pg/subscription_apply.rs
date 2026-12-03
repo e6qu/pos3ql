@@ -285,6 +285,9 @@ pub struct SubscriptionApply {
     arena: Arena,
     /// SQL cursors that triggers fired by applied changes open.
     cursors: crate::sql::cursor::CursorPool,
+    /// The prepared statements and routine input plans the trigger bodies of
+    /// applied changes run with on the statement executor.
+    sqlprep: crate::sql::prep::SqlPreparedPool,
     trigger_response: FixedBuf,
     copy_transition_scratch: crate::sql::exec::CopyTransitionRows,
     remote: RemoteTransaction,
@@ -302,6 +305,7 @@ impl SubscriptionApply {
             ))
             .saturating_add(config.subscription_arena_bytes)
             .saturating_add(crate::sql::cursor::CursorPool::budget_bytes(config))
+            .saturating_add(crate::sql::prep::SqlPreparedPool::budget_bytes(config))
             .saturating_add(TRIGGER_RESPONSE_BYTES)
             .saturating_add(crate::sql::exec::CopyTransitionRows::budget_bytes(config))
             .saturating_add(crate::sql::guc::SeqSession::extra_budget_bytes(
@@ -347,6 +351,7 @@ impl SubscriptionApply {
                 config.subscription_arena_bytes,
             )?,
             cursors: crate::sql::cursor::CursorPool::new(config, budget)?,
+            sqlprep: crate::sql::prep::SqlPreparedPool::new(config, budget)?,
             trigger_response: FixedBuf::new(
                 budget,
                 "subscription_trigger_response",
@@ -408,7 +413,7 @@ impl SubscriptionApply {
             crate::sql::txn::CommitTarget::Ordinary,
             crate::sql::CursorCommitContext {
                 cursors: &mut self.cursors,
-                plans: None,
+                plans: &mut self.sqlprep,
                 arena: &self.arena,
             },
             &self.arena,
@@ -559,14 +564,20 @@ impl SubscriptionApply {
             worker.copy_transition_scratch.clear();
             worker.trigger_response.clear();
             let mut responder = Responder::new(&mut worker.trigger_response);
-            engine.copy_start(
-                &setup,
-                &mut worker.txn,
-                &worker.guc,
-                &mut worker.cursors,
-                &worker.arena,
-                &mut responder,
-            )?;
+            // The table's copy owns the plans its trigger calls prepare
+            // until it finishes.
+            let owner = worker.sqlprep.transient_owner(0)?;
+            crate::sql::type_input_plans::with_owner(owner, || {
+                engine.copy_start(
+                    &setup,
+                    &mut worker.txn,
+                    &worker.guc,
+                    &mut worker.cursors,
+                    &mut worker.sqlprep,
+                    &worker.arena,
+                    &mut responder,
+                )
+            })?;
             Ok(setup)
         })
     }
@@ -592,9 +603,11 @@ impl SubscriptionApply {
                         &mut worker.txn,
                         &worker.guc,
                         &mut worker.cursors,
+                        &mut worker.sqlprep,
                         &worker.arena,
                         &mut responder,
                         &mut worker.copy_transition_scratch,
+                        crate::sql::StreamedAttempt::First,
                     ),
                 )
                 .map(|_| ());
@@ -624,9 +637,11 @@ impl SubscriptionApply {
                         &mut worker.txn,
                         &worker.guc,
                         &mut worker.cursors,
+                        &mut worker.sqlprep,
                         &worker.arena,
                         &mut responder,
                         &mut worker.copy_transition_scratch,
+                        crate::sql::StreamedAttempt::First,
                     ),
                 )
                 .map(|_| ());
@@ -648,6 +663,7 @@ impl SubscriptionApply {
                 &mut worker.txn,
                 &worker.guc,
                 &mut worker.cursors,
+                &mut worker.sqlprep,
                 &mut responder,
                 crate::sql::SubscriptionCopyWorkspace::new(
                     &mut worker.arena,
@@ -655,6 +671,7 @@ impl SubscriptionApply {
                 ),
             );
             worker.copy_transition_scratch.clear();
+            worker.sqlprep.clear_request_type_inputs();
             result
         })
     }
@@ -934,8 +951,9 @@ impl SubscriptionApply {
                 let mut responder = Responder::new(&mut self.trigger_response);
                 responder.begin_discard_query_output(ExplainSerialize::None);
                 let result = {
-                    let session = crate::sql::exec::ReplicationSession::new(
-                        self.guc.seq_session(),
+                    let session = crate::sql::SubscriptionSession::new(
+                        &self.guc,
+                        &mut self.sqlprep,
                         &mut self.cursors,
                         &mut responder,
                     );
@@ -983,8 +1001,9 @@ impl SubscriptionApply {
                 let mut responder = Responder::new(&mut self.trigger_response);
                 responder.begin_discard_query_output(ExplainSerialize::None);
                 let result = {
-                    let session = crate::sql::exec::ReplicationSession::new(
-                        self.guc.seq_session(),
+                    let session = crate::sql::SubscriptionSession::new(
+                        &self.guc,
+                        &mut self.sqlprep,
                         &mut self.cursors,
                         &mut responder,
                     );
@@ -1031,8 +1050,9 @@ impl SubscriptionApply {
                 let mut responder = Responder::new(&mut self.trigger_response);
                 responder.begin_discard_query_output(ExplainSerialize::None);
                 let result = {
-                    let session = crate::sql::exec::ReplicationSession::new(
-                        self.guc.seq_session(),
+                    let session = crate::sql::SubscriptionSession::new(
+                        &self.guc,
+                        &mut self.sqlprep,
                         &mut self.cursors,
                         &mut responder,
                     );

@@ -6,10 +6,11 @@ use core::mem::size_of;
 use core::ops::{Index, IndexMut};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use super::pending_keys::{PendingKeyIndex, PendingKeySetupError};
 use super::{
     CommittedHistory, CommittedVersion, CommittedVersionSlot, PendingChange, PendingVersionSlot,
     PendingVersions, RowHome, RowLoc, RowState, committed_row_version_capacity,
-    pending_row_version_capacity,
+    pending_key_entry_capacity, pending_key_registration_capacity, pending_row_version_capacity,
 };
 use crate::config::Config;
 use crate::mem::budget::{Budget, BudgetError};
@@ -62,6 +63,8 @@ impl<T> IndexMut<usize> for RowVersionPool<T> {
 
 pub(super) struct RowVersionState {
     pub(super) pending_row_versions: RowVersionPool<PendingVersionSlot>,
+    /// Key hashes of the pending versions, released with them.
+    pub(super) pending_keys: PendingKeyIndex,
     pub(super) committed_row_versions: RowVersionPool<CommittedVersionSlot>,
     pub(super) history_pressure_changed: bool,
 }
@@ -115,17 +118,25 @@ impl RowVersionPools {
         super::row_reads::RowMetadataPool::allocation_bytes(config)
     }
 
-    pub(super) fn new(config: &Config, budget: &mut Budget) -> Result<Self, BudgetError> {
+    pub(super) fn new(config: &Config, budget: &mut Budget) -> Result<Self, PendingKeySetupError> {
         budget.draw(Self::control_bytes(), "row-version pool controls")?;
+        let metadata = super::row_reads::RowMetadataPool::new(config, budget)?;
+        let pending_row_versions = RowVersionPool::new(
+            budget,
+            "pending_row_versions",
+            pending_row_version_capacity(config),
+        )?;
+        let pending_keys = PendingKeyIndex::new(
+            budget,
+            pending_key_entry_capacity(config),
+            pending_key_registration_capacity(config),
+        )?;
         Ok(Self {
             history_pressure: std::sync::atomic::AtomicBool::new(false),
-            metadata: super::row_reads::RowMetadataPool::new(config, budget)?,
+            metadata,
             state: RwLock::new(RowVersionState {
-                pending_row_versions: RowVersionPool::new(
-                    budget,
-                    "pending_row_versions",
-                    pending_row_version_capacity(config),
-                )?,
+                pending_row_versions,
+                pending_keys,
                 committed_row_versions: RowVersionPool::new(
                     budget,
                     "committed_row_versions",
@@ -249,6 +260,7 @@ pub(super) fn push_pending_version(
                 previous,
                 change,
                 prepared_keys: None,
+                keys: 0,
             };
             slot
         }
@@ -260,6 +272,7 @@ pub(super) fn push_pending_version(
                 previous,
                 change,
                 prepared_keys: None,
+                keys: 0,
             })
             .map_err(|_| {
                 sql_err!(
@@ -289,6 +302,7 @@ pub(super) fn pop_pending_version(
     debug_assert!(entry.used);
     let previous = entry.previous;
     let change = entry.change;
+    state.pending_keys.release(core::mem::take(&mut entry.keys));
     entry.prepared_keys = None;
     entry.used = false;
     entry.previous = *free;
@@ -321,6 +335,7 @@ pub(super) fn release_pending_chain(state: &mut RowVersionState, versions: Pendi
         let entry = &mut pool[index];
         debug_assert!(entry.used);
         let previous = entry.previous;
+        state.pending_keys.release(core::mem::take(&mut entry.keys));
         entry.prepared_keys = None;
         entry.used = false;
         entry.previous = *free;
@@ -574,6 +589,7 @@ mod tests {
         config.max_row_versions_per_row = capacity;
         let mut budget = Budget::new(
             capacity * (size_of::<PendingVersionSlot>() + size_of::<CommittedVersionSlot>())
+                + PendingKeyIndex::budget_bytes(capacity, 1)
                 + RowVersionPools::metadata_budget_bytes(&config),
         );
         RowVersionPools {
@@ -582,6 +598,7 @@ mod tests {
             state: RwLock::new(RowVersionState {
                 pending_row_versions: RowVersionPool::new(&mut budget, "test pending", capacity)
                     .unwrap(),
+                pending_keys: PendingKeyIndex::new(&mut budget, capacity, 1).unwrap(),
                 committed_row_versions: RowVersionPool::new(&mut budget, "test history", capacity)
                     .unwrap(),
                 history_pressure_changed: false,
@@ -1020,6 +1037,10 @@ mod tests {
         let bytes = RowVersionPools::control_bytes()
             + RowVersionPools::metadata_budget_bytes(&config)
             + pending_row_version_capacity(&config) * size_of::<PendingVersionSlot>()
+            + PendingKeyIndex::budget_bytes(
+                pending_key_entry_capacity(&config),
+                pending_key_registration_capacity(&config),
+            )
             + committed_row_version_capacity(&config) * size_of::<CommittedVersionSlot>();
         let mut budget = Budget::new(bytes);
         let pools = RowVersionPools::new(&config, &mut budget).unwrap();

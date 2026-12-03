@@ -1,13 +1,7 @@
 use super::*;
 
 fn assert_idle(engine: &Engine, bytes: usize) {
-    assert!(
-        engine
-            .dml_scratch
-            .slots
-            .iter()
-            .all(|lease| lease.capacity() == 0)
-    );
+    assert!(engine.test_dml_scratch_idle());
     crate::mem::guard::forbid_alloc(|| {
         assert!(engine.storage.row_work.lease::<u8>(bytes).is_ok());
     });

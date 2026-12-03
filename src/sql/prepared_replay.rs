@@ -8,7 +8,7 @@ use crate::storage::{AccessClass, AccessObject, SqlName, Storage};
 use crate::wal::WalOp;
 
 pub(super) fn stage_catalog_record(
-    storage: &mut Storage,
+    storage: &Storage,
     transaction: &mut TxnState,
     operation: WalOp<'_>,
     record_lsn: u64,

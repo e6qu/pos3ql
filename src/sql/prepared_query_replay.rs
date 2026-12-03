@@ -9,7 +9,7 @@ use crate::util::StackStr;
 use crate::wal::{TriggerTargetKind, WalOp};
 
 pub(super) fn stage_query_record(
-    storage: &mut Storage,
+    storage: &Storage,
     transaction: &mut TxnState,
     operation: &WalOp<'_>,
     arena: &Arena,
@@ -672,7 +672,7 @@ fn checked_trigger(
 }
 
 fn record_trigger_change(
-    storage: &mut Storage,
+    storage: &Storage,
     transaction: &mut TxnState,
     slot: usize,
     change: TriggerAlter,

@@ -28,5 +28,5 @@ pub(super) mod regex;
 pub(crate) mod string;
 pub mod system;
 pub(super) mod typmod;
-pub(super) mod uuid;
+pub(crate) mod uuid;
 pub(super) mod xml;

@@ -146,7 +146,7 @@ fn sql_table_return_checks_keep_each_completed_row_and_domain_call() {
     ] {
         let mut config = test_config(&format!("sql-table-domain-progress-{mode:?}"));
         config.transaction_mode = mode;
-        config.execution_control_bytes = 64 << 10;
+        config.execution_control_bytes = 96 << 10;
         config.execution_control_leases = 64;
         config.row_work_bytes = 128 << 10;
         config.row_work_leases = 64;
@@ -509,7 +509,7 @@ fn sql_return_checks_resume_after_the_body_without_reissuing_values() {
         for later in [false, true] {
             let mut config = test_config(&format!("sql-return-check-progress-{mode:?}-{later}"));
             config.transaction_mode = mode;
-            config.execution_control_bytes = 64 << 10;
+            config.execution_control_bytes = 96 << 10;
             config.execution_control_leases = 64;
             config.row_work_bytes = 128 << 10;
             config.row_work_leases = 64;

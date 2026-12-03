@@ -7,7 +7,7 @@ use crate::storage::foreign::{
 
 #[inline(never)]
 fn stage_foreign_record(
-    storage: &mut Storage,
+    storage: &Storage,
     transaction: &mut TxnState,
     operation: &WalOp<'_>,
     namespace: &[PreparedForeignNamespace],
@@ -312,7 +312,7 @@ fn batch_namespace(
 }
 
 pub(super) fn stage_batch(
-    storage: &mut Storage,
+    storage: &Storage,
     transaction: &mut TxnState,
     batch: &[(u64, &[u8])],
     _arena: &Arena,
@@ -463,7 +463,7 @@ fn restore_committed_record(
 /// Startup is exclusive: a rejected committed batch aborts recovery before any
 /// connection is served. This path shares final-key admission with PREPARE.
 pub(super) fn restore_committed_batch(
-    storage: &mut Storage,
+    storage: &Storage,
     batch: &[(u64, &[u8])],
     _arena: &Arena,
 ) -> Result<(), SqlError> {

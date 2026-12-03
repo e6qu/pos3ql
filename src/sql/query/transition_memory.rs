@@ -327,17 +327,18 @@ impl Steps<'_, '_> {
     }
 }
 
-/// A modelled state's value had no PostgreSQL size here.
-fn unsized_value() -> SqlError {
+/// A modelled state received a value its aggregate cannot be given (a
+/// broken invariant, not a user error).
+fn unexpected_input() -> SqlError {
     sql_err!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "the memory of a hash aggregate's transition state over a value without a PostgreSQL storage size is not supported"
+        sqlstate::INTERNAL_ERROR,
+        "a hash aggregate's transition state received a value its memory model cannot hold"
     )
 }
 
 /// The requested bytes of a size, which fit aset.c's `MaxAllocSize`.
 fn bytes(size: usize) -> Result<u32, SqlError> {
-    u32::try_from(size).map_err(|_| unsized_value())
+    u32::try_from(size).map_err(|_| unexpected_input())
 }
 
 /// One transition state of a hash aggregate, as its rows feed it.
@@ -450,7 +451,7 @@ fn numeric_var(
         return Ok(None);
     }
     let count = value.ndigits();
-    let slots = digits.get_mut(..count).ok_or_else(unsized_value)?;
+    let slots = digits.get_mut(..count).ok_or_else(unexpected_input)?;
     for (at, slot) in slots.iter_mut().enumerate() {
         *slot = value.digit(at);
     }
@@ -495,10 +496,7 @@ fn advance<'a>(
             let presented = |detoast: bool| -> Result<u32, SqlError> {
                 match form {
                     CopiedForm::Fixed(size) => Ok(u32::from(size)),
-                    _ => bytes(
-                        value_written_size(None, &value, state.computed || detoast)
-                            .ok_or_else(unsized_value)?,
-                    ),
+                    _ => bytes(value_written_size(None, &value, state.computed || detoast)),
                 }
             };
             match *held {
@@ -551,7 +549,7 @@ fn advance<'a>(
                 Datum::Null => None,
                 Datum::Numeric(number) if !int8 => Some(number),
                 Datum::Int8(number) if int8 => Some(Numeric::from_i64_stack(number, &mut stack)),
-                _ => return Err(unsized_value()),
+                _ => return Err(unexpected_input()),
             };
             let mut digits = [0i16; 2 * crate::sql::numeric::MAX_NDIGITS];
             if let Some(number) = input
@@ -581,7 +579,7 @@ fn advance<'a>(
             if value.is_null() {
                 return Ok(());
             }
-            let value = bytes(length(&value).ok_or_else(unsized_value)?)?;
+            let value = bytes(length(&value).ok_or_else(unexpected_input)?)?;
             let (mut len, mut maxlen) = match *held {
                 GroupMemory::String { len, maxlen } => (len, maxlen),
                 _ => {
@@ -593,7 +591,7 @@ fn advance<'a>(
             let delimiter = if extra.is_null() {
                 None
             } else {
-                Some(bytes(length(&extra).ok_or_else(unsized_value)?)?)
+                Some(bytes(length(&extra).ok_or_else(unexpected_input)?)?)
             };
             for appended in delimiter.into_iter().chain([value]) {
                 // `enlargeStringInfo` doubles the buffer until the bytes and
@@ -633,8 +631,7 @@ fn advance<'a>(
                 allocated *= 2;
             }
             if !value.is_null() {
-                let element =
-                    stored(None, Some(state.input_type), &value).ok_or_else(unsized_value)?;
+                let element = stored(None, Some(state.input_type), &value);
                 if !element.layout.by_value {
                     // `PG_DETOAST_DATUM_COPY` gives a varlena a four-byte
                     // header; `datumCopy` copies a fixed-length value.
@@ -713,10 +710,10 @@ mod tests {
         // a block of its own (49392 bytes).
         let rows: [(usize, Observed<'static>); 5000] =
             core::array::from_fn(|row| (row % 5, called(Datum::Text("v123"), Datum::Text(","))));
-        let mut set = AllocSet::new(8 << 20, 8192, 8192);
+        let mut set = AllocSet::new(8 << 20, 8192);
         replay(StateMemory::StringAgg, &rows, 5, &mut set);
         assert_eq!(set.allocated(), 131_072);
-        let mut set = AllocSet::new(8192, 1024, 1024);
+        let mut set = AllocSet::new(8192, 1024);
         replay(StateMemory::StringAgg, &rows, 5, &mut set);
         assert_eq!(set.allocated(), 49_392);
     }

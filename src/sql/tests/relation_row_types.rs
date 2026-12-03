@@ -366,14 +366,14 @@ fn whole_row_constraints_and_indexes_name_depend_and_print_like_postgresql() {
     );
     for predicate in ["wr = '(7,x7)'::wr", "wr = ROW(7, 'x7')::wr"] {
         // PostgreSQL's choice of an expression index is outside the
-        // modeled paths, which EXPLAIN reports rather than guess.
-        assert_eq!(
-            sqlstate(
+        // modeled paths; EXPLAIN prints the plan pos3ql runs.
+        assert!(
+            !rows(
                 &mut engine,
                 &mut budget,
                 &format!("EXPLAIN (COSTS OFF) SELECT a FROM wr WHERE {predicate}"),
-            ),
-            "0A000",
+            )
+            .is_empty(),
             "{predicate}"
         );
         assert_eq!(

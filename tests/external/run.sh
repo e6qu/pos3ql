@@ -94,6 +94,9 @@ write_credentials "$POS3QL_CREDENTIALS_FILE" "$S3_TEST_ACCESS_KEY" "$S3_TEST_SEC
 #   overlay    row-map pressure: 5000 rows through a 1024-entry map, plus
 #              value-indexed uniqueness enforcement across the spill boundary
 #   ingest     beyond-memtable ingest, paced compaction, cold starts
+#   workers    sql_workers reloads between 1 and max_sql_workers under
+#              mixed client load, then kill -9 under load and recovery
+#              (POS3QL_WORKERS_SECONDS sizes the reload phase)
 #   torture    randomized crash torture against real PostgreSQL
 #              (POS3QL_TORTURE_ROUNDS / POS3QL_TORTURE_SEED size one run,
 #              so CI can split the depth across seeds)
@@ -252,7 +255,11 @@ operations_listen_addr = 127.0.0.1:${OPERATIONS_PORT}
 operations_max_connections = 4
 data_dir = ${WORK}/${data_name}
 max_connections = 8
-query_workspace_slots = 2
+query_workspace_slots = 4
+# Statement steps run on several SQL workers in every group; the workers
+# group reloads sql_workers between 1 and max_sql_workers.
+max_sql_workers = 4
+sql_workers = 2
 memtable_bytes = 16MiB
 wal_bytes = 16MiB
 object_store = on
@@ -323,7 +330,7 @@ ok "server up (pid $SERVER_PID)"
 
 step "operational health, readiness, metrics and capacity"
 if POS3QL_PORT=$PG_PORT POS3QL_OPERATIONS_PORT=$OPERATIONS_PORT \
-    POS3QL_EXPECTED_QUERY_WORKSPACES=2 \
+    POS3QL_EXPECTED_QUERY_WORKSPACES=4 \
     POS3QL_WRITER_PROBE_GATE_FILE="$WRITER_PROBE_GATE_FILE" \
     python3 "$EXT/operations_probe.py" \
     > "$WORK/operations.out" 2>&1; then
@@ -946,6 +953,29 @@ merged_cold=$("$PSQL" -h 127.0.0.1 -p "$PG_PORT" -U postgres -X -t -A -F'|' \
   -c "DROP TABLE spilly" >/dev/null || bad "DROP TABLE spilly failed"
 
 fi # ingest
+
+if want workers; then
+
+step "SQL workers: reload sql_workers under load, then kill -9 and recover"
+ensure_psycopg_venv || exit 1
+if P3_BIN="$POS3QL_BIN" P3_CONF="$WORK/server.conf" P3_PORT=$PG_PORT \
+   P3_OPERATIONS_PORT=$OPERATIONS_PORT P3_LOG="$WORK/server.log" P3_INITIAL_PID=$SERVER_PID \
+   "$VENV/bin/python" "$EXT/sql_workers_stress.py" \
+     --seconds "${POS3QL_WORKERS_SECONDS:-20}" > "$WORK/workers.out" 2>&1; then
+  ok "SQL workers ($(tr '\n' ' ' < "$WORK/workers.out"))"
+else
+  bad "SQL workers"
+  tail -40 "$WORK/workers.out"
+  printf '%s\n' '--- pos3ql server log after SQL worker stress ---'
+  tail -80 "$WORK/server.log"
+fi
+# The script killed the server it was given; start the next one.
+lsof -ti tcp:"$PG_PORT" -sTCP:LISTEN | xargs kill -9 2>/dev/null || true
+sleep 0.3
+start_pos3ql "$WORK/server.conf" "$WORK/server.log" "$PG_PORT"
+SERVER_PID=$START_PID
+
+fi # workers
 
 if want torture; then
 
@@ -1592,7 +1622,7 @@ if [[ "$PG_SUBSCRIBER_AVAILABLE" == true && "$SUB_PG_STARTED" == true ]]; then
   step "replica-role apply compared with PostgreSQL 18"
   if ensure_psycopg_venv && "$VENV/bin/python" "$EXT/subscription_replica_role_diff.py" \
     --publisher "$SUB_PG_PORT" --control "$SUBSCRIBER_PG_PORT" --candidate "$SUB_POS3QL_PORT"; then
-    ok "PostgreSQL-published orphans, skipped foreign key actions and replica triggers match PostgreSQL"
+    ok "PostgreSQL-published orphans, skipped foreign key actions, replica triggers and PL/pgSQL calls match PostgreSQL"
   else
     bad "PostgreSQL-published replica-role apply comparison"
     postgresql_subscriber_log
@@ -1603,7 +1633,7 @@ if [[ "$PG_SUBSCRIBER_AVAILABLE" == true ]]; then
   step "replica-role apply from a pos3ql publisher compared with PostgreSQL 18"
   if ensure_psycopg_venv && "$VENV/bin/python" "$EXT/subscription_replica_role_diff.py" \
     --publisher "$SUB_POS3QL_PORT" --control "$SUBSCRIBER_PG_PORT" --candidate "$PG_PORT"; then
-    ok "pos3ql-published orphans, skipped foreign key actions and replica triggers match PostgreSQL"
+    ok "pos3ql-published orphans, skipped foreign key actions, replica triggers and PL/pgSQL calls match PostgreSQL"
   else
     bad "pos3ql-published replica-role apply comparison"
     postgresql_subscriber_log

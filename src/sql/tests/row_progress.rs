@@ -1057,3 +1057,75 @@ fn condition_rechecks_rows_changed_while_waiting() {
     drop((holder, writer, engine));
     std::fs::remove_dir_all(config.data_dir).unwrap();
 }
+
+/// A shared step that reaches a routine call parks the statement, and the
+/// exclusive step that resumes it may lease another query workspace, where
+/// the statement is analysed again at other addresses. The uncorrelated
+/// subquery that ran before the call is still the same one and replays
+/// where it first ran, so it does not run again among the call's inputs.
+#[test]
+fn kept_subquery_replays_when_statement_resumes_in_another_workspace() {
+    const SQL: &str = "UPDATE u490 SET v = 1 \
+         WHERE id IN (SELECT g FROM generate_series(2, 3) g) AND q490('after subquery', id) > 0";
+    let mut config = test_config("row-progress-kept-subquery-workspace");
+    config.query_workspace_slots = 2;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut writer = ConfiguredTransactionSession::new(&config, &mut budget);
+    writer.success(
+        &mut engine,
+        "CREATE FUNCTION q490(tag text, x int) RETURNS int LANGUAGE plpgsql AS $$ \
+         BEGIN RAISE NOTICE '% %', tag, x; RETURN x; END $$; \
+         CREATE TABLE u490 (id int PRIMARY KEY, v int); \
+         INSERT INTO u490 VALUES (1, 0), (2, 0), (3, 0);",
+        true,
+    );
+    writer.send.clear();
+    writer.arena.reset();
+    let mut status = {
+        let _shared = crate::sql::step_gate::SharedStep::enter();
+        run_protocol(&mut engine, &mut writer, SQL, false, 0, false)
+    };
+    let mut workspace = usize::try_from(writer.connection_id).unwrap() % 2;
+    let mut stops = 0;
+    while let ExecutionStatus::Blocked {
+        completed_statements,
+        ..
+    } = status
+    {
+        stops += 1;
+        assert!(stops < 10, "{status:?}");
+        // Each resumption runs in the workspace the previous step did not.
+        workspace = 1 - workspace;
+        engine.select_query_workspace(QueryWorkspaceId::from_index(workspace));
+        engine.bind_query_connection(writer.connection_id);
+        writer.arena.recycle_front();
+        let mut responder = Responder::new(&mut writer.send);
+        status = crate::mem::guard::forbid_alloc(|| {
+            engine.execute_simple_from_selected(
+                SQL,
+                completed_statements,
+                &writer.arena,
+                &mut writer.transaction,
+                &mut writer.pool,
+                &mut writer.cursors,
+                &writer.guc,
+                &mut responder,
+                writer.connection_id,
+                false,
+            )
+        })
+        .unwrap();
+    }
+    let output = writer.send.readable().to_vec();
+    let text = String::from_utf8_lossy(&output).to_string();
+    assert!(stops > 0, "the shared step never stopped: {text}");
+    assert_eq!(
+        notice_messages(&output),
+        ["after subquery 2", "after subquery 3"],
+        "{text}"
+    );
+    assert!(text.contains("UPDATE 2"), "{text}");
+    drop((writer, engine));
+    std::fs::remove_dir_all(config.data_dir).unwrap();
+}

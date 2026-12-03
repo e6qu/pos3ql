@@ -289,3 +289,40 @@ fn compared_subplans_print_their_comparison() {
         ]
     );
 }
+
+/// A semi or anti join whose condition is an `OR` runs with pos3ql's own
+/// estimate where PostgreSQL estimates the condition arm by arm.
+#[test]
+fn or_conditions_of_analyzed_semi_and_anti_joins_run() {
+    let config = test_config("semi-anti-join-or-conditions");
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE so_t (a int, b int); CREATE TABLE so_u (a int, b int); \
+         INSERT INTO so_t SELECT g, g + 1000 FROM generate_series(1, 100) g; \
+         INSERT INTO so_u SELECT g, g + 1060 FROM generate_series(1, 50) g; \
+         ANALYZE so_t; ANALYZE so_u",
+        true,
+    );
+    // PostgreSQL 18.6 returns these counts.
+    for (query, count) in [
+        (
+            "SELECT count(*) FROM so_t t WHERE EXISTS \
+             (SELECT 1 FROM so_u u WHERE t.a = u.a OR t.b = u.b)",
+            "90",
+        ),
+        (
+            "SELECT count(*) FROM so_t t WHERE NOT EXISTS \
+             (SELECT 1 FROM so_u u WHERE t.a = u.a OR t.b = u.b)",
+            "10",
+        ),
+    ] {
+        assert_eq!(
+            both_executors(&mut session, &mut engine, query),
+            [count],
+            "{query}"
+        );
+    }
+}

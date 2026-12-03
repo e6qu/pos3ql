@@ -130,6 +130,8 @@ impl RoutineInvocationState {
         );
         output.pending_replay.set(self.pending_replay.get());
         output.pending_firing.set(self.pending_firing.get());
+        output.inline_firing.set(self.inline_firing.get());
+        output.engine_firing.set(self.engine_firing.get());
         let results = self.results.borrow();
         for index in 0..results.len() {
             let saved = invocation_results::result_at(&results, source, index)?;
@@ -214,14 +216,12 @@ mod ownership_tests {
                     let text = scratch.alloc_str("completed value").unwrap();
                     let fields = [
                         super::super::super::types::RecordField {
-                            form: crate::storage::StoredForm::Inline,
                             name: "nullable_domain",
                             type_oid: 123456,
                             type_mod: -1,
                             value: Datum::Null,
                         },
                         super::super::super::types::RecordField {
-                            form: crate::storage::StoredForm::Inline,
                             name: "payload",
                             type_oid: super::super::super::types::oid::TEXT,
                             type_mod: -1,
@@ -244,7 +244,6 @@ mod ownership_tests {
                         calls.resolve(
                             &routine,
                             &[Datum::Text(text)],
-                            &[crate::sql::toast::DatumForm::Formed],
                             scratch,
                             scratch,
                             None,

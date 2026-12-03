@@ -13,7 +13,7 @@ fn table_name_publication_remaps_index_keys_and_includes_before_rebinding() {
     ] {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage
             .create_schema(SqlName::parse("binding_schema").unwrap())
             .unwrap();
@@ -92,7 +92,7 @@ fn table_name_publication_remaps_index_keys_and_includes_before_rebinding() {
 fn fixture() -> (Storage, usize, usize) {
     let config = test_config();
     let mut budget = test_budget(&config);
-    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
     let unrelated = storage
         .create_table(make_def(
             "unrelated_lookup",
@@ -121,12 +121,12 @@ fn assert_unrelated_lookup_progress(storage: &Storage, unrelated: usize, target:
             });
             send.send(result).unwrap();
         });
-        let progress = receive.recv_timeout(crate::test_wait::HANG);
+        let progress = receive.recv_timeout(crate::test_wait::hang());
         let before_release = progress.is_ok();
         drop(held);
         let result = match progress {
             Ok(result) => result,
-            Err(_) => receive.recv_timeout(crate::test_wait::HANG).unwrap(),
+            Err(_) => receive.recv_timeout(crate::test_wait::hang()).unwrap(),
         };
         assert_eq!(result, (Some(target), Some(target), None, None));
         assert!(
@@ -171,7 +171,7 @@ fn table_name_lookup_selected_writer_revalidates_name_and_incarnation() {
             send.send(result).unwrap();
         });
         started_receive
-            .recv_timeout(crate::test_wait::HANG)
+            .recv_timeout(crate::test_wait::hang())
             .unwrap();
         let premature = receive.recv_timeout(Duration::from_millis(100));
         held.edit_committed(storage.reserve_table_definition_revision().unwrap())
@@ -183,7 +183,7 @@ fn table_name_lookup_selected_writer_revalidates_name_and_incarnation() {
         let selected = if let Some(result) = result {
             result
         } else {
-            receive.recv_timeout(crate::test_wait::HANG).unwrap()
+            receive.recv_timeout(crate::test_wait::hang()).unwrap()
         };
         assert!(
             waited,
@@ -312,7 +312,7 @@ fn table_name_lookup_tracks_create_rename_rollback_and_drop_visibility() {
 
 #[test]
 fn table_name_lookup_exclusive_edits_publish_names_database_and_stamp() {
-    let (mut storage, _, target) = fixture();
+    let (storage, _, target) = fixture();
     crate::mem::guard::forbid_alloc(|| {
         {
             let revision = storage.reserve_table_definition_revision().unwrap();
@@ -339,7 +339,7 @@ fn table_name_lookup_exclusive_edits_publish_names_database_and_stamp() {
         let other = storage.find_table("lookup_schema", "exclusive_lookup");
         crate::sql::set_execution_database_oid(prior_database);
         assert_eq!(other, Some(target));
-        storage.tables[target].ownership_mut().owner = BOOTSTRAP_ROLE;
+        storage.tables[target].with_ownership(|ownership| ownership.owner = BOOTSTRAP_ROLE);
         storage.tables[target].identity_mut().existence = CatalogDdlState::Absent;
         assert_eq!(
             storage.find_table("lookup_schema", "exclusive_lookup"),

@@ -40,15 +40,14 @@ pub use pattern::{like_match, regex_split_count_pub, regex_split_piece_at_pub, r
 pub(crate) use pattern::{regex_substring, similar_to_posix, sql_regex_substring};
 
 pub(crate) use operators::arithmetic;
+pub(crate) use operators::hash_key_catalog;
 pub(crate) use operators::{
     binary, builtin_record_field_type_name, check_record_field_types, coerce_unknown, membership_eq,
 };
 pub use operators::{
     compare_datums, compare_datums_collated, compare_datums_with_catalog, hash_key,
-    hash_key_collated,
 };
 use operators::{compare_text_collated, logic, range_mismatch, unary};
-pub(crate) use operators::{hash_key_catalog, hash_key_collated_catalog};
 
 pub use crate::sql::error_text::{DiagnosticText, DiagnosticWriter};
 
@@ -144,6 +143,27 @@ std::thread_local! {
         const { core::cell::RefCell::new(None) };
 }
 
+/// This thread's pending error diagnostic and deferred folding error, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+pub(crate) struct ThreadCarry(Option<Diagnostic>, Option<SqlError>);
+
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(None, None)
+}
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(
+        PENDING_DIAGNOSTIC.with(|slot| slot.borrow_mut().take()),
+        DEFERRED_FOLD_ERROR.with(|slot| slot.borrow_mut().take()),
+    )
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(diagnostic, fold_error): ThreadCarry) {
+    PENDING_DIAGNOSTIC.with(|slot| *slot.borrow_mut() = diagnostic);
+    DEFERRED_FOLD_ERROR.with(|slot| *slot.borrow_mut() = fold_error);
+}
+
 pub fn stash_diagnostic(detail: Option<DiagnosticText>, hint: Option<DiagnosticText>) {
     stash_full_diagnostic(Diagnostic::new(detail, hint, ErrorObjects::default()));
 }
@@ -224,6 +244,16 @@ enum ErrorOrigin {
     /// An [`InternalControl::IoWait`] for cache space that checkpoint cleanup
     /// frees, rather than for an object read.
     CacheSpaceWait,
+    /// An [`InternalControl::IoWait`] that stops a shared step before what
+    /// only an exclusive step may do; the statement reruns exclusively.
+    ExclusiveStepWait,
+    /// An [`InternalControl::IoWait`] for a free commit queue slot, which a
+    /// published commit's receipt returns.
+    CommitSlotWait,
+    /// An [`InternalControl::LockWait`] that parks a writing statement in a
+    /// shared step before what only an exclusive step may do; it resumes
+    /// where it stopped, exclusively, as after a row-lock wait.
+    ExclusiveStepLockWait,
     /// A retained plan node's build did not fit `plan_build_bytes`; the
     /// statement can still run the general executor's way.
     PlanBuild,
@@ -299,10 +329,27 @@ impl SqlState {
         self.1 == ErrorOrigin::CacheSpaceWait
     }
 
+    /// Whether this internal I/O wait resumes on a freed commit queue slot.
+    pub(crate) fn awaits_commit_slot(self) -> bool {
+        self.1 == ErrorOrigin::CommitSlotWait
+    }
+
+    /// Whether this internal I/O wait reruns its statement as an exclusive
+    /// step.
+    pub(crate) fn awaits_exclusive_step(self) -> bool {
+        matches!(
+            self.1,
+            ErrorOrigin::ExclusiveStepWait | ErrorOrigin::ExclusiveStepLockWait
+        )
+    }
+
     pub(crate) fn internal_control(self) -> Option<InternalControl> {
         match self.1 {
             ErrorOrigin::Control(control) => Some(control),
-            ErrorOrigin::CacheSpaceWait => Some(InternalControl::IoWait),
+            ErrorOrigin::CacheSpaceWait
+            | ErrorOrigin::ExclusiveStepWait
+            | ErrorOrigin::CommitSlotWait => Some(InternalControl::IoWait),
+            ErrorOrigin::ExclusiveStepLockWait => Some(InternalControl::LockWait),
             ErrorOrigin::Sql
             | ErrorOrigin::InputExpression
             | ErrorOrigin::TypeModifierCoercion
@@ -457,6 +504,47 @@ impl SqlError {
         // A message the error text pool cannot hold stays its own `54000`.
         if error.sqlstate == sqlstate::INTERNAL_IO_WAIT {
             error.sqlstate.1 = ErrorOrigin::CacheSpaceWait;
+        }
+        error
+    }
+
+    /// An internal I/O wait that reruns the statement as an exclusive step.
+    /// Every path treats it as [`InternalControl::IoWait`]; only the parked
+    /// connection's wake condition differs.
+    pub(crate) fn exclusive_step_wait() -> Self {
+        let mut error = Self::formatted(
+            sqlstate::INTERNAL_IO_WAIT.into(),
+            format_args!("statement waits for an exclusive step"),
+        );
+        if error.sqlstate == sqlstate::INTERNAL_IO_WAIT {
+            error.sqlstate.1 = ErrorOrigin::ExclusiveStepWait;
+        }
+        error
+    }
+
+    /// An internal lock wait that parks a writing statement and resumes it
+    /// where it stopped in an exclusive step. Every path treats it as
+    /// [`InternalControl::LockWait`]; only the wake condition differs.
+    pub(crate) fn exclusive_step_lock_wait() -> Self {
+        let mut error = Self::formatted(
+            sqlstate::INTERNAL_LOCK_WAIT.into(),
+            format_args!("statement waits for an exclusive step"),
+        );
+        if error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT {
+            error.sqlstate.1 = ErrorOrigin::ExclusiveStepLockWait;
+        }
+        error
+    }
+
+    /// An internal I/O wait for a free commit queue slot. Every path treats
+    /// it as [`InternalControl::IoWait`]; only the wake condition differs.
+    pub(crate) fn commit_slot_wait() -> Self {
+        let mut error = Self::formatted(
+            sqlstate::INTERNAL_IO_WAIT.into(),
+            format_args!("commit waits for a commit queue slot"),
+        );
+        if error.sqlstate == sqlstate::INTERNAL_IO_WAIT {
+            error.sqlstate.1 = ErrorOrigin::CommitSlotWait;
         }
         error
     }
@@ -992,18 +1080,6 @@ fn same_resolved_column<'a>(row: &impl ColumnLookup<'a>, a: &Expr, b: &Expr) -> 
 pub(crate) struct EnclosingRow<'s, 'a>(pub(crate) &'s dyn ColumnLookup<'a>);
 
 impl<'b, 'a: 'b> ColumnLookup<'b> for EnclosingRow<'_, 'a> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        self.0.stored_form(qualifier, name)
-    }
-
-    fn datum_header(&self, qualifier: Option<&str>, name: &str) -> crate::sql::toast::DatumHeader {
-        self.0.datum_header(qualifier, name)
-    }
-
     fn resolve_column_type_unsuggested(
         &self,
         qualifier: Option<&str>,
@@ -1111,23 +1187,6 @@ impl RoutineVariables<'_, '_> {
 }
 
 impl<'b, 'a: 'b> ColumnLookup<'b> for RoutineVariables<'_, 'a> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        self.lookup(qualifier, name)?;
-        self.0.stored_form(qualifier, name)
-    }
-
-    fn datum_header(&self, qualifier: Option<&str>, name: &str) -> crate::sql::toast::DatumHeader {
-        if self.names(qualifier, name) {
-            self.0.datum_header(qualifier, name)
-        } else {
-            crate::sql::toast::DatumHeader::Tuple
-        }
-    }
-
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'b>, SqlError> {
         if self.names(qualifier, name) {
             return self.0.lookup(qualifier, name);
@@ -1208,24 +1267,10 @@ impl<'b, 'a: 'b> ColumnLookup<'b> for RoutineVariables<'_, 'a> {
 pub trait ColumnLookup<'a> {
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError>;
 
-    /// The TOAST form of the column's value when it is a stored datum the
-    /// statement passes on (PostgreSQL passes a stored value on unchanged);
-    /// `None` for a value the statement formed.
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, SqlError>;
-
-    /// The varlena header of the datum the column holds: one read from a
-    /// tuple unless, like a PL/pgSQL variable a simple expression assigned
-    /// or a parameter passed an unrecorded datum, the column holds another.
-    fn datum_header(
-        &self,
-        _qualifier: Option<&str>,
-        _name: &str,
-    ) -> crate::sql::toast::DatumHeader {
-        crate::sql::toast::DatumHeader::Tuple
+    /// The comparison collations bound for this row's scope, with the shape
+    /// of the scope they were bound in. `None` resolves them per call.
+    fn comparison_collations(&self) -> Option<(&ComparisonCollations, ScopeShape)> {
+        None
     }
 
     /// [`Self::lookup`] for a caller that may still find the column in an
@@ -1498,45 +1543,6 @@ fn whole_row_value<'a>(
         Some(ColType::Composite(Some(slot))) => Datum::Composite { slot, fields },
         _ => Datum::Record(fields),
     }
-}
-
-/// The fields of a whole-row reference to `table` holding the TOAST forms
-/// their stored values keep: `toast_build_flattened_tuple` fetches a value
-/// saved out of line back in line and keeps a compressed one compressed. A
-/// field whose form the row cannot name is [`StoredForm::Unmodelled`].
-///
-/// [`StoredForm::Unmodelled`]: crate::storage::StoredForm::Unmodelled
-pub(crate) fn whole_row_formed_fields<'a>(
-    row: &dyn ColumnLookup<'a>,
-    table: &str,
-    fields: &'a [RecordField<'a>],
-    arena: &'a Arena,
-) -> Result<&'a [RecordField<'a>], SqlError> {
-    use crate::storage::StoredForm;
-    let form_of = |field: &RecordField<'a>| {
-        if field.form != StoredForm::Inline || !crate::sql::toast::may_be_toasted(&field.value) {
-            return field.form;
-        }
-        match row.stored_form(Some(table), field.name) {
-            Ok(form) => form.unwrap_or(StoredForm::Inline).fetched(),
-            Err(_) => StoredForm::Unmodelled,
-        }
-    };
-    if fields.iter().all(|field| form_of(field) == field.form) {
-        return Ok(fields);
-    }
-    let formed = arena
-        .alloc_slice_with(fields.len(), |at| RecordField {
-            form: form_of(&fields[at]),
-            ..fields[at]
-        })
-        .map_err(|_| {
-            sql_err!(
-                sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                "whole-row value exceeds the statement arena"
-            )
-        })?;
-    Ok(formed)
 }
 
 /// Static type identity retained until a context decides how PostgreSQL
@@ -2205,14 +2211,6 @@ impl crate::sql::exec::ColTypeResolver for RuntimeColumnTypes<'_, '_> {
 /// A reference to a lookup is itself a lookup, so `&dyn ColumnLookup` can be
 /// passed to the generic `eval`/`where_passes` helpers.
 impl<'a, T: ColumnLookup<'a> + ?Sized> ColumnLookup<'a> for &T {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, SqlError> {
-        (**self).stored_form(qualifier, name)
-    }
-
     fn outer_aggregate(&self, call: *const Expr<'_>) -> Option<Datum<'a>> {
         (**self).outer_aggregate(call)
     }
@@ -2486,16 +2484,6 @@ pub(crate) fn empty_scope_column_error(qualifier: Option<&str>, name: &str) -> S
 }
 
 impl<'a> ColumnLookup<'a> for NoColumns {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
-
     fn is_empty_scope(&self) -> bool {
         true
     }
@@ -2824,12 +2812,6 @@ pub trait CatalogAccess {
         validate_catalog_reference_cast(source, target)
     }
 
-    /// Whether `name`, as a call names it, finds a SQL function whose call
-    /// PostgreSQL's planner may replace by its body (`inline_function`).
-    fn names_inlinable_sql_function(&self, _name: &str) -> bool {
-        false
-    }
-
     /// PostgreSQL's `inline_function` for `call`, a routine call whose
     /// arguments are folded, typed by `columns`; `active` names the
     /// functions whose inlined bodies enclose it.
@@ -3053,7 +3035,7 @@ pub trait CatalogAccess {
         &self,
         _slot: crate::storage::TypeCreation,
         _physical_fields: u16,
-        _text: crate::sql::types::CompositeSpelling<'a>,
+        _text: &'a str,
         _arena: &'a Arena,
     ) -> Result<Datum<'a>, SqlError> {
         Err(sql_err!(
@@ -3080,7 +3062,7 @@ pub trait CatalogAccess {
         &self,
         _slot: crate::storage::TypeCreation,
         _physical_fields: u16,
-        _text: crate::sql::types::CompositeSpelling<'a>,
+        _text: &'a str,
         _arena: &'a Arena,
     ) -> Result<&'a [super::types::RecordField<'a>], SqlError> {
         Err(sql_err!(
@@ -3260,20 +3242,16 @@ pub trait CatalogAccess {
         Ok(None)
     }
 
-    /// Calls a stored routine or catalog operator: its result, and how the
-    /// routine held the datum it returned.
+    /// Calls a stored routine or catalog operator.
     fn call_routine<'a>(
         &self,
         _target: RoutineCallTarget<'_>,
         _arguments: &[&'a Expr<'a>],
         _argument_type_oids: &[i32],
         _argument_collation: &dyn Fn(&'a Expr<'a>) -> Result<Option<DerivedCollation>, SqlError>,
-        _evaluate: &mut dyn FnMut(
-            &'a Expr<'a>,
-        )
-            -> Result<(Datum<'a>, crate::sql::toast::DatumForm), SqlError>,
+        _evaluate: &mut dyn FnMut(&'a Expr<'a>) -> Result<Datum<'a>, SqlError>,
         _arena: &'a Arena,
-    ) -> Result<(Datum<'a>, crate::sql::toast::DatumForm), SqlError> {
+    ) -> Result<Datum<'a>, SqlError> {
         Err(sql_err!(
             sqlstate::INTERNAL_ERROR,
             "resolved routine execution is unavailable"
@@ -3282,23 +3260,15 @@ pub trait CatalogAccess {
     /// Executes a support function already bound to a durable catalog object.
     /// Aggregate and JSON conversion definitions use this boundary so a later
     /// rename cannot turn a validated dependency into an unresolved text lookup.
-    /// `argument_forms` says how the caller holds each argument, which the
-    /// routine is passed unchanged; the result comes with how the routine
-    /// holds it.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a bound support call carries its arguments' values, forms and types"
-    )]
     fn call_routine_oid<'a>(
         &self,
         _oid: i32,
         _arguments: &[Datum<'a>],
-        _argument_forms: &[crate::sql::toast::DatumForm],
         _argument_type_oids: &[i32],
         _input_collation: super::ast::Collation,
         _access: RoutineCallAccess,
         _arena: &'a Arena,
-    ) -> Result<Option<(Datum<'a>, crate::sql::toast::DatumForm)>, SqlError> {
+    ) -> Result<Option<Datum<'a>>, SqlError> {
         Ok(None)
     }
     /// JSON's Other category may use a function cast after array/composite
@@ -3329,17 +3299,11 @@ pub trait CatalogAccess {
         Ok(None)
     }
 
-    /// Runs a selected cast of `value`, held as `form`, which a cast
-    /// function is passed unchanged.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "a cast runs on a value with its held form, typmod, collation and storage"
-    )]
+    /// Runs a selected cast of `value`.
     fn execute_bound_cast<'a>(
         &self,
         _cast: &BoundCast,
         _value: Datum<'a>,
-        _form: crate::sql::toast::DatumForm,
         _target_type_mod: i32,
         _input_collation: super::ast::Collation,
         _arena: &'a Arena,
@@ -3355,20 +3319,17 @@ pub trait CatalogAccess {
         clippy::too_many_arguments,
         reason = "cast execution preserves target type modifier and input collation"
     )]
-    /// `form` is how the caller holds `value`, which a cast function is
-    /// passed unchanged.
     fn cast_defined<'a>(
         &self,
         _source_oid: i32,
         _target_oid: i32,
         _target_type_mod: i32,
         _value: Datum<'a>,
-        _form: crate::sql::toast::DatumForm,
         _context: DefinedCastContext,
         _input_collation: super::ast::Collation,
         _arena: &'a Arena,
         _sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
-    ) -> Result<Option<(Datum<'a>, crate::sql::toast::DatumForm)>, SqlError> {
+    ) -> Result<Option<Datum<'a>>, SqlError> {
         Ok(None)
     }
     /// Whether resolving this unqualified symbol can select a user-defined
@@ -3395,7 +3356,6 @@ pub trait CatalogAccess {
         &self,
         _name: &str,
         _arguments: [Datum<'a>; 2],
-        _argument_forms: [crate::sql::toast::DatumForm; 2],
         _argument_type_oids: [i32; 2],
         _input_collation: super::ast::Collation,
         _argument_collations: [super::ast::Collation; 2],
@@ -4016,7 +3976,7 @@ pub trait CatalogAccess {
     fn enum_creation_of_name(&self, _type_name: &str) -> Option<crate::storage::TypeCreation> {
         None
     }
-    /// Casts `value`, held as `form`, to a catalog-defined domain, enum, or
+    /// Casts `value` to a catalog-defined domain, enum, or
     /// its automatically-created array type. `Ok(None)` means the name is not
     /// a visible user-defined type; `Some` contains the fully coerced and
     /// validated value.
@@ -4027,7 +3987,6 @@ pub trait CatalogAccess {
         _coercion: DomainCoercion,
         _arena: &'a Arena,
         _sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
-        _form: crate::sql::toast::DatumForm,
     ) -> Result<Option<Datum<'a>>, SqlError> {
         Ok(None)
     }
@@ -4418,14 +4377,6 @@ impl<'a> StatementSubqueryScope<'_, 'a> {
 }
 
 impl<'a> ColumnLookup<'a> for StatementSubqueryScope<'_, 'a> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        self.row.stored_form(qualifier, name)
-    }
-
     fn resolve_column_type_unsuggested(
         &self,
         qualifier: Option<&str>,
@@ -5323,31 +5274,15 @@ pub(crate) fn custom_plan_parameter<'v>(index: u32) -> Option<Datum<'v>> {
     (index < len).then(|| unsafe { *values.add(index).cast::<Datum<'v>>() })
 }
 
-std::thread_local! {
-    /// [`fold`] met a call PostgreSQL's planner may inline that it could not
-    /// inline: no column types were in view, or the call has a shape
-    /// [`CatalogAccess::inline_sql_function`] reports unmodeled.
-    static UNINLINED_CALL_FOLDED: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-}
-
-/// Runs `fold`, a planner folding of a statement, and reports whether it
-/// met a call of a SQL function PostgreSQL's planner may inline that the
-/// folding left in place without deciding it.
-pub(crate) fn folding_uninlined_calls<T>(fold: impl FnOnce() -> T) -> (T, bool) {
-    let prior = UNINLINED_CALL_FOLDED.with(|seen| seen.replace(false));
-    let result = fold();
-    let seen = UNINLINED_CALL_FOLDED.with(|seen| seen.replace(prior));
-    (result, seen)
-}
+std::thread_local! {}
 
 /// What [`CatalogAccess::inline_sql_function`] decided for a call.
 pub enum Inlining<'a> {
-    /// PostgreSQL keeps the call (`inline_function` returns NULL).
+    /// The call stays: PostgreSQL keeps it (`inline_function` returns
+    /// NULL), or pos3ql does not inline its shape.
     Kept,
     /// The call's body with its arguments in place of its parameters.
     Inlined(InlinedCall<'a>),
-    /// PostgreSQL may inline the call, in a shape pos3ql does not model.
-    Unmodeled,
 }
 
 /// A SQL function call replaced by its body, as `inline_function` does.
@@ -5551,16 +5486,6 @@ fn fold<'a>(
             .map(|node| &*node)
             .map_err(|_| super::query::arena_full_pub())
     };
-    if folding.columns.is_none()
-        && let Expr::Call {
-            kind: super::ast::CallKind::Routine,
-            name,
-            ..
-        } = expression
-        && catalog.is_some_and(|catalog| catalog.names_inlinable_sql_function(name))
-    {
-        UNINLINED_CALL_FOLDED.with(|seen| seen.set(true));
-    }
     match expression {
         Expr::Null
         | Expr::Bool(_)
@@ -5968,7 +5893,6 @@ fn fold<'a>(
                     arena,
                 )? {
                     Inlining::Kept => {}
-                    Inlining::Unmodeled => UNINLINED_CALL_FOLDED.with(|seen| seen.set(true)),
                     Inlining::Inlined(call) => {
                         let node = ActiveFunction {
                             oid: call.oid,
@@ -6291,8 +6215,6 @@ fn invalid_escape_string() -> SqlError {
 pub struct OperatorEvaluation<'a> {
     pub value: Datum<'a>,
     pub first_argument: Datum<'a>,
-    /// How the operator's function held the datum it returned.
-    pub form: crate::sql::toast::DatumForm,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -6307,9 +6229,6 @@ struct BinaryExpression<'expression, 'a> {
     right: &'expression Expr<'a>,
     search_catalog: bool,
     nulls: OperatorNulls,
-    /// The written operator expression, which a user-defined operator's
-    /// result is recorded against.
-    site: Option<&'expression Expr<'a>>,
 }
 
 fn validate_enum_operator_types<'a>(
@@ -7185,7 +7104,6 @@ fn eval_binary_values<'a>(
         right,
         search_catalog,
         nulls,
-        site,
     } = expression;
     let comparison = operators::Comparison::from_binary(operator);
     if search_catalog
@@ -7200,19 +7118,12 @@ fn eval_binary_values<'a>(
             coercion_input_collation(left, row, hooks.catalog)?,
             coercion_input_collation(right, row, hooks.catalog)?,
         ];
-        // The operator's function is passed its operands' datums as the
-        // operands hold them.
-        let forms = [
-            crate::sql::toast::held_form(left, row, hooks.catalog, &l)?,
-            crate::sql::toast::held_form(right, row, hooks.catalog, &r)?,
-        ];
         if let Some(value) = crate::sql::query::with_call_arguments(
             left.folds_to_constant() && right.folds_to_constant(),
             || {
                 catalog.call_operator(
                     name,
                     [l, r],
-                    forms,
                     [left_oid, right_oid],
                     input_collation,
                     argument_collations,
@@ -7221,9 +7132,6 @@ fn eval_binary_values<'a>(
                 )
             },
         )? {
-            if let Some(site) = site {
-                crate::sql::toast::record_call_result(site, &value.value, value.form);
-            }
             return Ok(value);
         }
     }
@@ -7335,7 +7243,6 @@ fn eval_binary_values<'a>(
         return Ok(OperatorEvaluation {
             value,
             first_argument: l,
-            form: crate::sql::toast::DatumForm::Formed,
         });
     }
     if (l.is_null() || r.is_null())
@@ -7350,7 +7257,6 @@ fn eval_binary_values<'a>(
             return Ok(OperatorEvaluation {
                 value: Datum::Null,
                 first_argument: l,
-                form: crate::sql::toast::DatumForm::Formed,
             });
         }
     }
@@ -7389,7 +7295,6 @@ fn eval_binary_values<'a>(
         return Ok(OperatorEvaluation {
             value,
             first_argument: l,
-            form: crate::sql::toast::DatumForm::Formed,
         });
     }
     if matches!(
@@ -7401,7 +7306,6 @@ fn eval_binary_values<'a>(
         return Ok(OperatorEvaluation {
             value: operators::array_set_op(operator, l, r, hooks.catalog)?,
             first_argument: l,
-            form: crate::sql::toast::DatumForm::Formed,
         });
     }
     if let Some(comparison) = comparison
@@ -7412,7 +7316,6 @@ fn eval_binary_values<'a>(
         return Ok(OperatorEvaluation {
             value: Datum::Bool(comparison.holds(ordering)),
             first_argument: l,
-            form: crate::sql::toast::DatumForm::Formed,
         });
     }
     if comparison.is_some()
@@ -7425,7 +7328,6 @@ fn eval_binary_values<'a>(
         return Ok(OperatorEvaluation {
             value: operators::record_compare(operator, a, b, &type_name)?,
             first_argument: l,
-            form: crate::sql::toast::DatumForm::Formed,
         });
     }
     Ok(OperatorEvaluation {
@@ -7433,7 +7335,6 @@ fn eval_binary_values<'a>(
             unknown_operand_input_failure(error, [(left, left_unknown), (right, right_unknown)])
         })?,
         first_argument: l,
-        form: crate::sql::toast::DatumForm::Formed,
     })
 }
 
@@ -7516,7 +7417,6 @@ fn materialize_acl_value<'a>(
         Datum::Record(fields) => {
             let materialized = arena
                 .alloc_slice_with(fields.len(), |_| RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "",
                     type_oid: 0,
                     type_mod: -1,
@@ -7534,7 +7434,6 @@ fn materialize_acl_value<'a>(
         Datum::Composite { slot, fields } => {
             let materialized = arena
                 .alloc_slice_with(fields.len(), |_| RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "",
                     type_oid: 0,
                     type_mod: -1,
@@ -8095,7 +7994,6 @@ fn eval_full_unpositioned<'a>(
             }
         }
         let position = super::query::input_progress::enter_expression(expression)?;
-        let written = expression;
         let bound;
         let expression = if let (
             Some(oid),
@@ -8220,13 +8118,6 @@ fn eval_full_unpositioned<'a>(
             // unsaved value makes a later expression restart unsafe.
             super::query::record_unowned_value();
         }
-        // A call bound to its routine ran as a copy; its result belongs to
-        // the written call.
-        if let Ok(value) = &result
-            && !core::ptr::eq(expression, written)
-        {
-            crate::sql::toast::moved_call_result(expression, written, value);
-        }
         result
     };
     super::query::input_progress::value(
@@ -8234,26 +8125,6 @@ fn eval_full_unpositioned<'a>(
         arena,
         evaluate,
     )
-}
-
-/// A routine call's argument `expression` over `row` and how it holds its
-/// value: PostgreSQL passes the datum the expression gives on unchanged. A
-/// parameter `$n` holds its value as `param_forms` records, or as a
-/// client's bound value formed by its type's input when it records none.
-pub(crate) fn routine_argument<'a>(
-    expression: &'a Expr<'a>,
-    arena: &'a Arena,
-    params: &[Datum<'a>],
-    param_forms: &[crate::sql::toast::DatumForm],
-    row: &impl ColumnLookup<'a>,
-    hooks: &EvalHooks<'_, 'a>,
-) -> Result<(Datum<'a>, crate::sql::toast::DatumForm), SqlError> {
-    let value = eval_full(expression, arena, params, row, hooks)?;
-    let form = match expression {
-        Expr::Param(number) if let Some(form) = param_forms.get(*number as usize - 1) => *form,
-        _ => crate::sql::toast::held_form(expression, row, hooks.catalog, &value)?,
-    };
-    Ok((value, form))
 }
 
 pub(crate) fn bound_literal_value<'a>(
@@ -8525,16 +8396,18 @@ fn eval_full_inner<'a>(
     row: &impl ColumnLookup<'a>,
     hooks: &EvalHooks<'_, 'a>,
 ) -> Result<Datum<'a>, SqlError> {
-    if let Some(deferred) = hooks.subs.and_then(|subs| {
-        subs.deferred
-            .iter()
-            .find(|deferred| core::ptr::eq(deferred.node, (expression as *const Expr).cast()))
-    }) && hooks.subs.is_some_and(|subs| {
-        !subs
-            .scalars
-            .iter()
-            .any(|(node, _, _)| core::ptr::eq(*node, expression))
-    }) {
+    // A rewritten copy of a sublink (a condition placed on a join or scan)
+    // reads the slot of the one it copies.
+    if let Some(deferred) = hooks
+        .subs
+        .and_then(|subs| DeferredSubquery::find(subs.deferred, expression))
+        && hooks.subs.is_some_and(|subs| {
+            !subs
+                .scalars
+                .iter()
+                .any(|(node, _, _)| core::ptr::eq(*node, expression))
+        })
+    {
         let scalars;
         // A subquery run for this row reaches the statement's slots for the
         // uncorrelated subqueries nested in it.
@@ -8724,12 +8597,7 @@ fn eval_full_inner<'a>(
             Some(fields) if row.whole_row_is_scalar(table) => {
                 Ok(fields.first().map(|f| f.value).unwrap_or(Datum::Null))
             }
-            Some(fields) => Ok(whole_row_value(
-                row,
-                hooks.catalog,
-                table,
-                whole_row_formed_fields(row, table, fields, arena)?,
-            )),
+            Some(fields) => Ok(whole_row_value(row, hooks.catalog, table, fields)),
             None => Ok(Datum::Null), // outer-join null row
         },
         Expr::Bool(b) => Ok(Datum::Bool(b)),
@@ -8758,12 +8626,7 @@ fn eval_full_inner<'a>(
                     Ok(Some(fields)) if row.whole_row_is_scalar(name) => {
                         Ok(fields.first().map(|f| f.value).unwrap_or(Datum::Null))
                     }
-                    Ok(Some(fields)) => Ok(whole_row_value(
-                        row,
-                        hooks.catalog,
-                        name,
-                        whole_row_formed_fields(row, name, fields, arena)?,
-                    )),
+                    Ok(Some(fields)) => Ok(whole_row_value(row, hooks.catalog, name, fields)),
                     Ok(None) => Ok(Datum::Null),
                     Err(_) => Err(crate::sql::error_position::column_reference(
                         e, qualifier, name,
@@ -8921,7 +8784,6 @@ fn eval_full_inner<'a>(
                 right,
                 search_catalog: true,
                 nulls: OperatorNulls::RoutineStrictness,
-                site: Some(expression),
             },
             arena,
             params,
@@ -9073,12 +8935,11 @@ fn eval_full_inner<'a>(
                 }
                 if let Some(target_oid) = target_oid
                     && source_oid != target_oid
-                    && let Some((value, form)) = catalog.cast_defined(
+                    && let Some(value) = catalog.cast_defined(
                         source_oid,
                         target_oid,
                         type_mod,
                         v,
-                        crate::sql::toast::held_form(operand, row, hooks.catalog, &v)?,
                         defined_cast_context(context),
                         coercion_input_collation(operand, row, hooks.catalog)?,
                         arena,
@@ -9092,7 +8953,6 @@ fn eval_full_inner<'a>(
                             value, target, type_mod, coercion, arena,
                         );
                     }
-                    crate::sql::toast::record_call_result(expression, &value, form);
                     return Ok(value);
                 }
             }
@@ -9168,14 +9028,8 @@ fn eval_full_inner<'a>(
             // resolve and validate there.
             if ColType::from_sql_name(type_name).is_none() {
                 if let Some(cat) = hooks.catalog
-                    && let Some(value) = cat.cast_user_type(
-                        type_name,
-                        v,
-                        coercion,
-                        arena,
-                        hooks.sequences,
-                        crate::sql::toast::held_form(operand, row, hooks.catalog, &v)?,
-                    )?
+                    && let Some(value) =
+                        cat.cast_user_type(type_name, v, coercion, arena, hooks.sequences)?
                 {
                     return Ok(value);
                 }
@@ -9344,18 +9198,14 @@ fn eval_full_inner<'a>(
                     if let RoutineCallTarget::Builtin { oid, schema } = target {
                         selected_builtin = Some((oid, schema));
                     } else {
-                        let (value, form) = catalog.call_routine(
+                        return catalog.call_routine(
                             target,
                             args,
                             types,
                             &|argument| routine_argument_collation(argument, row, hooks.catalog),
-                            &mut |argument| {
-                                routine_argument(argument, arena, params, &[], row, hooks)
-                            },
+                            &mut |argument| eval_full(argument, arena, params, row, hooks),
                             arena,
-                        )?;
-                        crate::sql::toast::record_call_result(expression, &value, form);
-                        return Ok(value);
+                        );
                     }
                 }
                 if let Some(oid) = bound_oid
@@ -9395,7 +9245,6 @@ fn eval_full_inner<'a>(
                         right: args[1],
                         search_catalog: false,
                         nulls: OperatorNulls::RoutineStrictness,
-                        site: None,
                     },
                     arena,
                     params,
@@ -9418,7 +9267,6 @@ fn eval_full_inner<'a>(
                     star,
                     builtin: selected_builtin,
                     kind,
-                    site: Some(expression),
                 },
                 arena,
                 params,
@@ -10477,9 +10325,103 @@ pub(crate) fn resolve_comparison_collation<'a>(
     row: &impl ColumnLookup<'a>,
     catalog: Option<&dyn CatalogAccess>,
 ) -> Result<crate::sql::ast::Collation, SqlError> {
-    let left = expression_collation(left, row, catalog)?;
-    let right = expression_collation(right, row, catalog)?;
-    required_comparison_collation(merge_derived_collations(left, right)?)
+    let bound = row.comparison_collations();
+    if let Some((bound, shape)) = bound
+        && let Some(collation) = bound.get(left, right, shape)
+    {
+        return Ok(collation);
+    }
+    let derived_left = expression_collation(left, row, catalog)?;
+    let derived_right = expression_collation(right, row, catalog)?;
+    let collation =
+        required_comparison_collation(merge_derived_collations(derived_left, derived_right)?)?;
+    if let Some((bound, shape)) = bound {
+        bound.bind(left, right, shape, collation);
+    }
+    Ok(collation)
+}
+
+/// The visible FROM items, items and merged columns of the scope a
+/// comparison's collation was bound in: names resolve alike only in the same
+/// shape.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ScopeShape {
+    pub(crate) visible: usize,
+    pub(crate) items: usize,
+    pub(crate) merged: usize,
+}
+
+#[derive(Clone, Copy)]
+struct BoundComparison {
+    left: *const (),
+    right: *const (),
+    shape: ScopeShape,
+    collation: crate::sql::ast::Collation,
+}
+
+/// Comparison collations bound once per query scope. PostgreSQL assigns a
+/// comparison's collation when it analyses the statement; here operand nodes
+/// are shared, so each scope binds the collation of a comparison (keyed by its
+/// operand nodes, which outlive the scope) the first time a row of it
+/// evaluates the comparison, and every later row reads it. Only a resolved
+/// collation is bound: an error or an indeterminate collation is derived again
+/// for each row, where it is reported.
+pub struct ComparisonCollations {
+    entries: [core::cell::Cell<Option<BoundComparison>>; COMPARISON_COLLATION_ENTRIES],
+}
+
+const COMPARISON_COLLATION_ENTRIES: usize = 32;
+
+impl ComparisonCollations {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: [const { core::cell::Cell::new(None) }; COMPARISON_COLLATION_ENTRIES],
+        }
+    }
+
+    fn entry(
+        &self,
+        left: *const (),
+        right: *const (),
+    ) -> &core::cell::Cell<Option<BoundComparison>> {
+        let hash = (left as usize >> 3) ^ (right as usize >> 3).rotate_left(17);
+        &self.entries[hash % COMPARISON_COLLATION_ENTRIES]
+    }
+
+    fn get(
+        &self,
+        left: &Expr<'_>,
+        right: &Expr<'_>,
+        shape: ScopeShape,
+    ) -> Option<crate::sql::ast::Collation> {
+        let (left, right) = (
+            core::ptr::from_ref(left).cast::<()>(),
+            core::ptr::from_ref(right).cast::<()>(),
+        );
+        self.entry(left, right)
+            .get()
+            .filter(|bound| bound.left == left && bound.right == right && bound.shape == shape)
+            .map(|bound| bound.collation)
+    }
+
+    fn bind(
+        &self,
+        left: &Expr<'_>,
+        right: &Expr<'_>,
+        shape: ScopeShape,
+        collation: crate::sql::ast::Collation,
+    ) {
+        let (left, right) = (
+            core::ptr::from_ref(left).cast::<()>(),
+            core::ptr::from_ref(right).cast::<()>(),
+        );
+        self.entry(left, right).set(Some(BoundComparison {
+            left,
+            right,
+            shape,
+            collation,
+        }));
+    }
 }
 
 fn required_comparison_collation(
@@ -11056,7 +10998,8 @@ pub(crate) fn resolved_expression_collation<'a>(
     row: &impl ColumnLookup<'a>,
     catalog: Option<&dyn CatalogAccess>,
 ) -> Result<crate::sql::ast::Collation, SqlError> {
-    required_comparison_collation(expression_collation(expression, row, catalog)?)
+    // A comparison of an expression with itself needs exactly its collation.
+    resolve_comparison_collation(expression, expression, row, catalog)
 }
 
 /// Returns result metadata without requiring a usable comparison collation.
@@ -11343,17 +11286,9 @@ fn execute_array_constructor<'a>(
     let element = plan.element;
     let vals = super::array::alloc_items(arena, plan.inputs.len())?;
     for (target, input) in vals.iter_mut().zip(plan.inputs) {
-        let (value, form) = match input.nested {
-            Some(nested) => (
-                execute_array_constructor(nested, arena, params, row, hooks)?,
-                crate::sql::toast::DatumForm::Formed,
-            ),
-            None => {
-                let value = eval_full(input.expression, arena, params, row, hooks)?;
-                let form =
-                    crate::sql::toast::held_form(input.expression, row, hooks.catalog, &value)?;
-                (value, form)
-            }
+        let value = match input.nested {
+            Some(nested) => execute_array_constructor(nested, arena, params, row, hooks)?,
+            None => eval_full(input.expression, arena, params, row, hooks)?,
         };
         let value = match input.cast {
             Some(cast) => {
@@ -11366,7 +11301,6 @@ fn execute_array_constructor<'a>(
                     .execute_bound_cast(
                         cast,
                         value,
-                        form,
                         plan.target_type_mod,
                         coercion_input_collation(input.expression, row, hooks.catalog)?,
                         arena,
@@ -11389,7 +11323,6 @@ fn execute_array_constructor<'a>(
                         plan.coercion,
                         arena,
                         hooks.sequences,
-                        crate::sql::toast::DatumForm::Unknown,
                     )?
                     .ok_or_else(|| {
                         sql_err!(
@@ -11502,7 +11435,6 @@ fn coerce_array_constructor_element<'a>(
                 coercion,
                 arena,
                 hooks.sequences,
-                crate::sql::toast::DatumForm::Unknown,
             )?
             .ok_or_else(|| {
                 sql_err!(
@@ -11522,25 +11454,13 @@ fn coerce_array_constructor_element<'a>(
     }
     match value {
         Datum::Bpchar(text) if ct == ColType::Bpchar => Ok(Datum::Text(text)),
-        // The catalog spells the element with its fields' forms.
-        Datum::Composite { slot, fields } if matches!(ct, ColType::Composite(expected) if expected == Some(slot)) => {
+        Datum::Composite { slot, .. } if matches!(ct, ColType::Composite(expected) if expected == Some(slot)) => {
             match hooks.catalog {
                 Some(catalog) => catalog.composite_array_element(value, slot, arena),
-                None if fields
-                    .iter()
-                    .any(|field| field.form != crate::storage::StoredForm::Inline) =>
-                {
-                    Err(sql_err!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "named composite catalog access is unavailable"
-                    ))
-                }
                 None => Ok(Datum::CompositeText {
                     slot,
                     physical_fields: 0,
-                    text: crate::sql::types::CompositeSpelling::plain(
-                        arena.alloc_str_display(value).map_err(|_| arena_full())?,
-                    ),
+                    text: arena.alloc_str_display(value).map_err(|_| arena_full())?,
                 }),
             }
         }
@@ -12018,12 +11938,11 @@ pub(crate) fn builtin_operator_function<'a>(
             let value = if source == target.oid() {
                 value
             } else if let Some(catalog) = hooks.catalog
-                && let Some((value, _)) = catalog.cast_defined(
+                && let Some(value) = catalog.cast_defined(
                     source,
                     target.oid(),
                     -1,
                     value,
-                    crate::sql::toast::held_form(expression, row, hooks.catalog, &value)?,
                     DefinedCastContext::Implicit,
                     coercion_input_collation(expression, row, hooks.catalog)?,
                     arena,
@@ -12083,7 +12002,6 @@ pub(crate) fn builtin_operator_function<'a>(
                 right,
                 search_catalog: false,
                 nulls: OperatorNulls::RoutineStrictness,
-                site: None,
             },
             values[0],
             values[1],
@@ -12133,7 +12051,6 @@ pub(crate) fn call_builtin_oid<'a>(
                 star: false,
                 builtin: Some((oid, declaration.schema)),
                 kind: super::ast::CallKind::Routine,
-                site: None,
             },
             arena,
             values,
@@ -12150,8 +12067,6 @@ struct CallSyntax<'slice, 'text> {
     star: bool,
     builtin: Option<(i32, &'static str)>,
     kind: super::ast::CallKind,
-    /// The written call, which a routine's result is recorded against.
-    site: Option<&'slice Expr<'text>>,
 }
 
 impl CallSyntax<'static, 'static> {
@@ -12162,7 +12077,6 @@ impl CallSyntax<'static, 'static> {
             star: false,
             builtin: None,
             kind: super::ast::CallKind::Routine,
-            site: None,
         }
     }
 }
@@ -12182,7 +12096,6 @@ fn call<'a>(
         star,
         builtin,
         kind,
-        site,
     } = syntax;
     let args = if let Some((oid, _)) = builtin {
         if let Some(catalog) = hooks.catalog {
@@ -12271,12 +12184,20 @@ fn call<'a>(
                 .unwrap_or(written_name)
         })
     };
-    // Sequence calls replay from the statement's log, so they protect
-    // themselves as replayable effects.
-    if super::ast::is_volatile_function(name)
-        && !matches!(name, "nextval" | "setval" | "currval" | "lastval")
-    {
-        super::query::protect_unreplayable_effect();
+    // A volatile built-in may change shared state, so a shared step reruns
+    // exclusively before calling one. Sequence calls replay from the
+    // statement's log, so they protect themselves as replayable effects.
+    if super::ast::is_volatile_function(name) {
+        // A sequence reserves or sets its value in one hold of the sequence
+        // catalog's lock, so a writing statement takes values beside other
+        // writers; every other volatile call runs exclusively.
+        let sequence = matches!(name, "nextval" | "setval" | "currval" | "lastval");
+        if !(sequence && crate::sql::step_gate::in_writer_statement()) {
+            crate::sql::step_gate::require_exclusive()?;
+        }
+        if !sequence {
+            super::query::protect_unreplayable_effect();
+        }
     }
     if let Some((oid, _)) = builtin
         && let Some(result) = builtin_operator_function(oid, args, arena, params, row, hooks)
@@ -12484,18 +12405,14 @@ fn call<'a>(
             if matches!(target, RoutineCallTarget::Builtin { .. }) {
                 return undefined_function(written_name, args, row, hooks);
             }
-            let (value, form) = catalog.call_routine(
+            return catalog.call_routine(
                 target,
                 args,
                 argument_type_oids,
                 &|argument| routine_argument_collation(argument, row, hooks.catalog),
-                &mut |argument| routine_argument(argument, arena, params, &[], row, hooks),
+                &mut |argument| eval_full(argument, arena, params, row, hooks),
                 arena,
-            )?;
-            if let Some(site) = site {
-                crate::sql::toast::record_call_result(site, &value, form);
-            }
-            return Ok(value);
+            );
         }
     }
     match name {
@@ -12801,14 +12718,12 @@ fn call<'a>(
             let fields = arena
                 .alloc_slice_copy(&[
                     super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "x",
                         type_oid,
                         type_mod: -1,
                         value,
                     },
                     super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "n",
                         type_oid: super::types::oid::INT4,
                         type_mod: -1,
@@ -13120,14 +13035,12 @@ fn call<'a>(
             let fields = arena
                 .alloc_slice_copy(&[
                     super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "key",
                         type_oid: super::types::oid::TEXT,
                         type_mod: -1,
                         value: Datum::Text(key),
                     },
                     super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "value",
                         type_oid: value_oid,
                         type_mod: -1,
@@ -13165,28 +13078,24 @@ fn call<'a>(
             let fields = arena
                 .alloc_slice_copy(&[
                     super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "grantor",
                         type_oid: super::types::oid::OID,
                         type_mod: -1,
                         value: Datum::Oid(value.grantor),
                     },
                     super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "grantee",
                         type_oid: super::types::oid::OID,
                         type_mod: -1,
                         value: Datum::Oid(value.grantee),
                     },
                     super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "privilege_type",
                         type_oid: super::types::oid::TEXT,
                         type_mod: -1,
                         value: Datum::Text(value.privilege),
                     },
                     super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "is_grantable",
                         type_oid: super::types::oid::BOOL,
                         type_mod: -1,
@@ -13232,14 +13141,12 @@ fn call<'a>(
             let fields = arena
                 .alloc_slice_copy(&[
                     super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "option_name",
                         type_oid: super::types::oid::TEXT,
                         type_mod: -1,
                         value: option_name,
                     },
                     super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "option_value",
                         type_oid: super::types::oid::TEXT,
                         type_mod: -1,
@@ -13318,14 +13225,12 @@ fn call<'a>(
             let fields = arena
                 .alloc_slice_copy(&[
                     super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "last_value",
                         type_oid: super::types::oid::INT8,
                         type_mod: -1,
                         value: Datum::Int8(last_value),
                     },
                     super::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: "is_called",
                         type_oid: super::types::oid::BOOL,
                         type_mod: -1,
@@ -14166,7 +14071,7 @@ pub fn record_star_expand<'a>(
 ) -> Result<&'a [super::types::RecordField<'a>], SqlError> {
     if let Expr::WholeRow(table) = base {
         let fields = row.whole_row_expansion_fields(table, arena)?;
-        return whole_row_formed_fields(row, table, fields, arena);
+        return Ok(fields);
     }
     if let Expr::Column {
         qualifier: None,
@@ -14177,7 +14082,7 @@ pub fn record_star_expand<'a>(
             .is_err_and(|error| error.sqlstate == sqlstate::UNDEFINED_COLUMN)
     {
         let fields = row.whole_row_expansion_fields(name, arena)?;
-        return whole_row_formed_fields(row, name, fields, arena);
+        return Ok(fields);
     }
     match eval_full(base, arena, params, row, hooks)? {
         Datum::Record(fields) | Datum::Composite { fields, .. } => Ok(fields),
@@ -15228,7 +15133,6 @@ pub(crate) fn input_error<'a>(
             DomainCoercion::Input,
             arena,
             hooks.sequences,
-            crate::sql::toast::DatumForm::Unknown,
         ) {
             Ok(Some(_)) => return Ok(None),
             Ok(None) => None,
@@ -16626,17 +16530,6 @@ mod tests {
                 }
                 struct Columns;
                 impl<'a> ColumnLookup<'a> for Columns {
-                    fn stored_form(
-                        &self,
-                        qualifier: Option<&str>,
-                        name: &str,
-                    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError>
-                    {
-                        // A lookup of names and types, with no stored values.
-                        let _ = (qualifier, name);
-                        Ok(None)
-                    }
-
                     fn lookup(&self, _: Option<&str>, _: &str) -> Result<Datum<'a>, SqlError> {
                         panic!("collation inference must not evaluate an argument")
                     }
@@ -16695,17 +16588,6 @@ mod tests {
         }];
         struct Columns;
         impl<'a> ColumnLookup<'a> for Columns {
-            fn stored_form(
-                &self,
-                qualifier: Option<&str>,
-                name: &str,
-            ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError>
-            {
-                // A lookup of names and types, with no stored values.
-                let _ = (qualifier, name);
-                Ok(None)
-            }
-
             fn lookup(&self, _: Option<&str>, _: &str) -> Result<Datum<'a>, SqlError> {
                 panic!("collation inference must not read row values")
             }
@@ -16863,7 +16745,6 @@ mod tests {
                 &self,
                 _: &str,
                 arguments: [Datum<'a>; 2],
-                _: [crate::sql::toast::DatumForm; 2],
                 _: [i32; 2],
                 collation: Collation,
                 _: [Collation; 2],
@@ -16875,7 +16756,6 @@ mod tests {
                 Ok(Some(OperatorEvaluation {
                     value: Datum::Bool(true),
                     first_argument: arguments[0],
-                    form: crate::sql::toast::DatumForm::Formed,
                 }))
             }
         }
@@ -16969,12 +16849,11 @@ mod tests {
                 target: i32,
                 target_type_mod: i32,
                 _: Datum<'a>,
-                _: crate::sql::toast::DatumForm,
                 context: DefinedCastContext,
                 collation: Collation,
                 _: &'a Arena,
                 _sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
-            ) -> Result<Option<(Datum<'a>, crate::sql::toast::DatumForm)>, SqlError> {
+            ) -> Result<Option<Datum<'a>>, SqlError> {
                 if target == crate::sql::types::oid::TEXT {
                     return Ok(None);
                 }
@@ -16983,10 +16862,7 @@ mod tests {
                 assert_eq!(context, DefinedCastContext::Explicit);
                 assert_eq!(target_type_mod, -1);
                 self.0.set(collation);
-                Ok(Some((
-                    Datum::Int4(42),
-                    crate::sql::toast::DatumForm::Formed,
-                )))
+                Ok(Some(Datum::Int4(42)))
             }
         }
         with_arena(|arena| {
@@ -17321,17 +17197,6 @@ mod tests {
     fn whole_row_argument_types_do_not_read_values() {
         struct SchemaOnly;
         impl<'a> ColumnLookup<'a> for SchemaOnly {
-            fn stored_form(
-                &self,
-                qualifier: Option<&str>,
-                name: &str,
-            ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError>
-            {
-                // A lookup of names and types, with no stored values.
-                let _ = (qualifier, name);
-                Ok(None)
-            }
-
             fn lookup(&self, _: Option<&str>, _: &str) -> Result<Datum<'a>, SqlError> {
                 panic!("type inference must not read a row");
             }
@@ -17391,17 +17256,6 @@ mod tests {
             }
         }
         impl<'a> ColumnLookup<'a> for Hidden {
-            fn stored_form(
-                &self,
-                qualifier: Option<&str>,
-                name: &str,
-            ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError>
-            {
-                // A lookup of names and types, with no stored values.
-                let _ = (qualifier, name);
-                Ok(None)
-            }
-
             fn lookup(&self, _: Option<&str>, _: &str) -> Result<Datum<'a>, SqlError> {
                 Err(sql_err!(
                     sqlstate::UNDEFINED_TABLE,

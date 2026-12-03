@@ -52,7 +52,7 @@ impl Storage {
                 drop(lifecycle);
                 return Err(self.catalog_ddl_wait_error(transaction, owner, name.as_str()));
             }
-            let mut publication = match row_ownership::try_mutex(
+            let mut publication = match row_ownership::try_write(
                 &table.publication,
                 "table publication lock poisoned",
             ) {
@@ -269,7 +269,7 @@ mod tests {
         let mut config = test_config();
         config.max_tables = 1;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let slot = storage
             .create_table(make_def("original_table", &[]))
             .unwrap();

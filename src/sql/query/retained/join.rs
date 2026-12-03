@@ -217,31 +217,28 @@ impl HashTable {
             }
         }
         const COLUMNS: [u16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-        crate::sql::eval::hash_key_collated_catalog(
+        crate::sql::eval::hash_key_catalog(
             storage,
             txid,
             &keys[..self.shape.count],
             &COLUMNS[..self.shape.count],
-            &self.shape.collations[..self.shape.count],
         )
         .map(Some)
     }
 
-    /// Adds one build row, whose values keep the stored forms `forms`. A row
-    /// with a NULL key can never match: it is kept, outside every bucket,
-    /// only when unmatched build rows return.
+    /// Adds one build row. A row with a NULL key can never match: it is kept,
+    /// outside every bucket, only when unmatched build rows return.
     fn insert(
         &mut self,
         storage: &Storage,
         txid: u32,
         values: &[Datum<'_>],
-        forms: &[crate::storage::StoredForm],
     ) -> Result<(), SqlError> {
         let hash = self.hash(storage, txid, values, true)?;
         if hash.is_none() && !self.shape.preserve_build {
             return Ok(());
         }
-        let length = crate::sql::exec::projected_row_len_formed(values, forms)?;
+        let length = crate::sql::exec::projected_row_len(values)?;
         let start = self.rows.len();
         let offset = |value: usize| {
             u32::try_from(value).map_err(|_| {
@@ -269,9 +266,8 @@ impl HashTable {
         for _ in 0..length {
             self.rows.push_reserved(0).map_err(build_full)?;
         }
-        crate::sql::exec::encode_projected_formed_into(
+        crate::sql::exec::encode_projected_into(
             values,
-            forms,
             &mut self.rows.as_mut_slice()[start..start + length],
         )?;
         let bucket = hash.map(|hash| (hash as usize) & (self.buckets.len() - 1));
@@ -1243,9 +1239,7 @@ impl<'a> JoinState<'a> {
                         .get(level.table)
                         .expect("build definition")
                         .n_columns;
-                    let mut forms = [crate::storage::StoredForm::Inline; MAX_COLUMNS];
-                    pending.stored_forms(scope, level.table, &mut forms[..values.len()])?;
-                    table.insert(storage, txid, &values[..width], &forms[..width])
+                    table.insert(storage, txid, &values[..width])
                 });
                 // SAFETY: the decoded values were consumed by the insert.
                 unsafe { work.rewind_to(work_mark) };
@@ -1397,14 +1391,7 @@ impl<'a> JoinState<'a> {
                 ),
             };
             pending.decode_table(scope, level.table, values)?;
-            let forms = work
-                .alloc_slice_with(values.len(), |_| crate::storage::StoredForm::Inline)
-                .map_err(|_| arena_full())?;
-            pending.stored_forms(scope, level.table, forms)?;
-            bound[level.table] = Some(scan::BoundRow::Values {
-                values,
-                forms: scan::RowForms::Listed(forms),
-            });
+            bound[level.table] = Some(scan::BoundRow::Values { values });
             rowids[level.table] = rowid;
         }
         each(&scan::JoinRow {

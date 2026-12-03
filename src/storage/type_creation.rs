@@ -135,7 +135,7 @@ mod tests {
     #[test]
     fn shared_type_creation_uses_names_without_waiting_for_unrelated_definitions() {
         for kind in KINDS {
-            let mut storage = fixture(TransactionMode::Mvcc);
+            let storage = fixture(TransactionMode::Mvcc);
             let table = storage
                 .create_table(make_def("unrelated_name", &[("id", ColType::Int4, false)]))
                 .unwrap();
@@ -151,7 +151,7 @@ mod tests {
                     finished.send(()).unwrap();
                     created
                 });
-                let progress = received.recv_timeout(crate::test_wait::HANG);
+                let progress = received.recv_timeout(crate::test_wait::hang());
                 drop(held);
                 let created = writer.join().unwrap().unwrap();
                 assert!(progress.is_ok());
@@ -163,7 +163,7 @@ mod tests {
     #[test]
     fn shared_type_creation_keeps_retiring_names_until_comment_cleanup() {
         for kind in KINDS {
-            let mut storage = fixture(TransactionMode::Mvcc);
+            let storage = fixture(TransactionMode::Mvcc);
             let table = storage
                 .create_table(make_def("cleanup_name", &[("id", ColType::Int4, false)]))
                 .unwrap();
@@ -194,7 +194,7 @@ mod tests {
                     finished.send(()).unwrap();
                     result
                 });
-                let progress = received.recv_timeout(crate::test_wait::HANG);
+                let progress = received.recv_timeout(crate::test_wait::hang());
                 drop(comments);
                 dropper.join().unwrap();
                 let (independent, conflicting) = writer.join().unwrap();

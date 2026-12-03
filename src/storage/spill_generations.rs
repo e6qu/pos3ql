@@ -2287,7 +2287,7 @@ impl SpillGenerationSnapshot {
         self.clear();
         let table = storage.table(table_slot);
         let definition = table.definition.read();
-        let publication = table.publication();
+        let publication = table.publication_read();
         self.image = SpillGenerationImage::capture(
             &definition,
             publication.generation,
@@ -2748,7 +2748,7 @@ mod tests {
             config.memtable_bytes
                 + Storage::extra_budget_bytes(&config)
                 + OwnedObjectStore::budget_bytes(&config)
-                + SpillReader::budget_bytes(true, 3)
+                + SpillReader::budget_bytes(true, 3, 1)
                 + (1 << 20),
         );
         let base = OwnedObjectStore::new(&config, &mut budget, "blocks/").unwrap();
@@ -2789,7 +2789,7 @@ mod tests {
         }
         let handle = writer.finish(&mut store, 7).unwrap().unwrap();
         let blocks = Arc::new(Mutex::new(store));
-        let reader = SpillReader::new(&mut budget, 3, Some(Arc::clone(&blocks)), None).unwrap();
+        let reader = SpillReader::new(&mut budget, 3, 1, Some(Arc::clone(&blocks)), None).unwrap();
         let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage.attach_spill(reader);
         let mut definition = make_def(label, &[("id", ColType::Int4, false)]);
@@ -2836,7 +2836,7 @@ mod tests {
                     blocks.try_lock().is_ok(),
                     "callbacks must not hold the block store"
                 );
-                assert!(storage.tables[*table].publication.try_lock().is_ok());
+                assert!(storage.tables[*table].publication.try_write().is_ok());
                 let mut nested = 0;
                 assert!(storage.probe_value_binding(*table, 0, 11, |_, key| {
                     assert_eq!(key, Some(b"key".as_slice()));
@@ -3645,7 +3645,7 @@ mod tests {
         let mut config = test_config();
         config.max_spill_generations_per_table = 3;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("coherent", &[("id", ColType::Int4, true)]))
             .unwrap();
@@ -3701,7 +3701,7 @@ mod tests {
         let mut budget = Budget::new(
             Storage::extra_budget_bytes(&config)
                 + config.memtable_bytes
-                + SpillReader::budget_bytes(false, 3)
+                + SpillReader::budget_bytes(false, 3, 1)
                 + EphemeralBlockStore::budget_bytes(bytes)
                 + (1 << 20),
         );
@@ -3742,7 +3742,7 @@ mod tests {
             .unwrap();
         let replacement = writer.finish(&mut blocks).unwrap().unwrap();
         let blocks = Arc::new(Mutex::new(blocks));
-        let reader = SpillReader::new(&mut budget, 3, None, Some(blocks)).unwrap();
+        let reader = SpillReader::new(&mut budget, 3, 1, None, Some(blocks)).unwrap();
         let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage.attach_spill(reader);
         let mut definition = make_def(label, &[("id", ColType::Int4, true)]);
@@ -3765,7 +3765,7 @@ mod tests {
         use crate::storage::SpilledRowRepresentation;
         use crate::storage::row_scans::cursor::{RowCursor, RowCursorBuffers};
         let PointFixture {
-            mut storage,
+            storage,
             table,
             roots,
             mut arena,
@@ -3856,7 +3856,7 @@ mod tests {
     #[test]
     fn statement_files_keep_real_scan_roots_after_walks_and_arena_are_released() {
         let PointFixture {
-            mut storage,
+            storage,
             table,
             roots,
             mut arena,
@@ -3897,7 +3897,7 @@ mod tests {
     #[test]
     fn statement_files_release_after_source_error_replacement_and_storage_retirement() {
         let PointFixture {
-            mut storage,
+            storage,
             table,
             roots,
             arena,
@@ -4528,12 +4528,14 @@ mod tests {
             let reader = storage.spill.as_ref().unwrap();
             assert!(
                 reader
+                    .local()
                     .cursor_contexts
                     .iter()
                     .all(|slot| slot.try_lock().is_ok())
             );
             assert!(
                 reader
+                    .local()
                     .scan_contexts
                     .iter()
                     .all(|slot| slot.try_lock().is_ok())
@@ -4566,7 +4568,7 @@ mod tests {
         assert_send_sync::<super::super::row_walks::ImmutableRowScan<'static>>();
         for statement in [false, true] {
             let PointFixture {
-                mut storage,
+                storage,
                 table,
                 roots,
                 arena,
@@ -4653,7 +4655,7 @@ mod tests {
     #[test]
     fn owned_immutable_scan_callbacks_release_contexts_and_keep_admission() {
         let PointFixture {
-            mut storage,
+            storage,
             table,
             roots,
             arena,
@@ -4717,12 +4719,14 @@ mod tests {
             let reader = storage.spill.as_ref().unwrap();
             assert!(
                 reader
+                    .local()
                     .cursor_contexts
                     .iter()
                     .all(|slot| slot.try_lock().is_ok())
             );
             assert!(
                 reader
+                    .local()
                     .scan_contexts
                     .iter()
                     .all(|slot| slot.try_lock().is_ok())
@@ -4790,7 +4794,7 @@ mod tests {
     fn owned_ordered_rows_keep_saved_versions_without_live_metadata() {
         for statement in [false, true] {
             let PointFixture {
-                mut storage,
+                storage,
                 table,
                 roots,
                 arena,
@@ -4979,7 +4983,7 @@ mod tests {
         let mut config = test_config();
         config.max_spill_generations_per_table = 2;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("receipt", &[("id", ColType::Int4, true)]))
             .unwrap();
@@ -5475,7 +5479,7 @@ mod tests {
     #[test]
     fn retained_object_rows_keep_versions_schema_and_deletions_after_retirement() {
         let PointFixture {
-            mut storage,
+            storage,
             table,
             roots,
             arena,
@@ -5593,7 +5597,7 @@ mod tests {
             }
         }
         let PointFixture {
-            mut storage,
+            storage,
             table,
             roots,
             path,
@@ -5699,7 +5703,7 @@ mod tests {
         config.query_workspace_slots = 1;
         config.max_spill_generations_per_table = 1;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("query_roots", &[("id", ColType::Int4, true)]))
             .unwrap();
@@ -5745,7 +5749,7 @@ mod tests {
     fn retained_object_rows_preserve_scan_capacity_and_reuse_only_after_last_reader() {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("source_capacity", &[("id", ColType::Int4, true)]))
             .unwrap();
@@ -5821,7 +5825,7 @@ mod tests {
         let mut config = test_config();
         config.max_spill_generations_per_table = 2;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def(
                 "query_root_failure",
@@ -5871,7 +5875,7 @@ mod tests {
         let mut budget = Budget::new(
             Storage::extra_budget_bytes(&config)
                 + config.memtable_bytes
-                + SpillReader::budget_bytes(false, 2)
+                + SpillReader::budget_bytes(false, 2, 1)
                 + EphemeralBlockStore::budget_bytes(bytes)
                 + (1 << 20),
         );
@@ -5891,7 +5895,7 @@ mod tests {
         }
         let root = writer.finish(&mut blocks).unwrap().unwrap();
         let blocks = Arc::new(Mutex::new(blocks));
-        let reader = SpillReader::new(&mut budget, 2, None, Some(blocks)).unwrap();
+        let reader = SpillReader::new(&mut budget, 2, 1, None, Some(blocks)).unwrap();
         let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
         storage.attach_spill(reader);
         let mut definition = make_def("retiring_query", &[("id", ColType::Int4, true)]);
@@ -6124,7 +6128,7 @@ mod tests {
         let mut config = test_config();
         config.max_spill_generations_per_table = 1;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("retained_sst", &[("id", ColType::Int4, true)]))
             .unwrap();

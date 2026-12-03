@@ -876,7 +876,7 @@ pub(crate) fn btree_build_layout<'a>(
     let no_size = || {
         sql_err!(
             sqlstate::FEATURE_NOT_SUPPORTED,
-            "sizing a btree entry of index \"{}\" holding a value with no PostgreSQL size here is not supported",
+            "an entry of index \"{}\" that fits only if PostgreSQL compresses a value whose compression is not modelled is not supported",
             key.name.as_str()
         )
     };

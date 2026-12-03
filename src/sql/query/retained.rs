@@ -214,46 +214,6 @@ impl PendingRow<'_> {
         self.decode_table(scope, 0, values)
     }
 
-    /// The stored form of each column of this row as scope source `table`
-    /// into `forms`.
-    fn stored_forms(
-        &self,
-        scope: &QueryScope<'_>,
-        table: usize,
-        forms: &mut [crate::storage::StoredForm],
-    ) -> Result<(), SqlError> {
-        let bytes = match &self.row {
-            RetainedRow::Singleton | RetainedRow::Null => {
-                forms.fill(crate::storage::StoredForm::Inline);
-                return Ok(());
-            }
-            RetainedRow::Literal(values) | RetainedRow::Saved { values, .. } => {
-                forms.fill(crate::storage::StoredForm::Inline);
-                crate::sql::exec::projected_stored_forms(values, forms);
-                return Ok(());
-            }
-            RetainedRow::Current { bytes, .. } => *bytes,
-            RetainedRow::Physical(row) => match row.representation() {
-                SpilledRowRepresentation::Encoded(bytes) => bytes,
-                SpilledRowRepresentation::Values(&crate::storage::SpilledValues {
-                    encoded,
-                    ..
-                }) => encoded,
-            },
-        };
-        let definition = scope
-            .defs
-            .stored(table)
-            .expect("physical source definition");
-        let mut schema = [ColType::Bool; MAX_COLUMNS];
-        definition.schema(&mut schema);
-        // A PAX row encodes the leading columns its scan reads.
-        let width = rowenc::encoded_column_count(bytes)?.min(definition.n_columns);
-        forms.fill(crate::storage::StoredForm::Inline);
-        rowenc::stored_forms(bytes, &schema[..width], forms)?;
-        Ok(())
-    }
-
     /// Decodes this row as scope source `table` into `values`.
     fn decode_table<'row>(
         &'row self,
@@ -273,9 +233,13 @@ impl PendingRow<'_> {
                 .defs
                 .stored(table)
                 .expect("physical source definition");
-            let mut schema = [ColType::Bool; MAX_COLUMNS];
-            definition.schema(&mut schema);
-            return rowenc::decode(bytes, &schema[..definition.n_columns], values);
+            let columns = definition.columns();
+            return rowenc::decode_typed(
+                bytes,
+                columns.len(),
+                |column| columns[column].ctype,
+                values,
+            );
         }
         let RetainedRow::Physical(row) = &self.row else {
             return Ok(());
@@ -286,9 +250,8 @@ impl PendingRow<'_> {
             .expect("physical source definition");
         match row.representation() {
             SpilledRowRepresentation::Encoded(bytes) => {
-                let mut schema = [ColType::Bool; MAX_COLUMNS];
-                definition.schema(&mut schema);
-                rowenc::decode(bytes, &schema[..definition.n_columns], values)
+                let columns = definition.columns();
+                rowenc::decode_typed(bytes, columns.len(), |column| columns[column].ctype, values)
             }
             SpilledRowRepresentation::Values(&crate::storage::SpilledValues {
                 values: decoded,
@@ -309,8 +272,8 @@ impl PendingRow<'_> {
 
 enum InputBytes<'a> {
     Encoded(&'a [u8]),
-    /// A stored row's columns and their stored forms.
-    Values(&'a [Datum<'a>], &'a [crate::storage::StoredForm]),
+    /// A stored row's columns.
+    Values(&'a [Datum<'a>]),
 }
 
 #[derive(Clone, Copy)]
@@ -1685,11 +1648,11 @@ fn literal_rows<'a>(
         params,
         None,
         None,
-        &mut |values, forms| {
+        &mut |values| {
             let row = rows.get_mut(next).ok_or_else(|| {
                 sql_err!(sqlstate::INTERNAL_ERROR, "literal source row count changed")
             })?;
-            *row = crate::sql::exec::encode_projected_formed(values, forms, arena)?;
+            *row = crate::sql::exec::encode_projected_pub(values, arena)?;
             next += 1;
             Ok(())
         },
@@ -2013,6 +1976,7 @@ pub(crate) fn appended_select<'a>(
             windows: &[],
             written: crate::sql::ast::WrittenQuery::PLAIN,
             minmax_subquery: None,
+            instrument_origin: None,
             cursor_fraction: crate::sql::ast::CursorFraction::ALL,
         })
         .map_err(|_| arena_full())?;
@@ -2101,6 +2065,7 @@ pub(crate) fn set_query_select<'a>(
             windows: &[],
             written: crate::sql::ast::WrittenQuery::PLAIN,
             minmax_subquery: None,
+            instrument_origin: None,
             cursor_fraction: crate::sql::ast::CursorFraction::ALL,
         })
         .map(|select| &*select)
@@ -2144,7 +2109,6 @@ fn next_appended_row<'a, 'w>(
             continue;
         }
         let mut values = crate::mem::arena::ArenaList::new(work);
-        let mut forms = crate::mem::arena::ArenaList::new(work);
         for index in 0..branch.statement_items_len() {
             let item = branch.evaluate_statement_item(
                 index,
@@ -2156,8 +2120,7 @@ fn next_appended_row<'a, 'w>(
                 None,
                 work,
             )?;
-            let (item, item_forms) = item;
-            for (value, form) in item.iter().zip(item_forms) {
+            for value in item {
                 let target = targets.get(values.len()).ok_or_else(|| {
                     sql_err!(
                         sqlstate::SYNTAX_ERROR,
@@ -2165,9 +2128,6 @@ fn next_appended_row<'a, 'w>(
                     )
                 })?;
                 let coerced = super::setops::coerce_set_value(*value, *target, work)?;
-                forms
-                    .push(crate::sql::toast::converted_form(value, &coerced, *form))
-                    .map_err(|_| arena_full())?;
                 values.push(coerced).map_err(|_| arena_full())?;
             }
         }
@@ -2177,8 +2137,7 @@ fn next_appended_row<'a, 'w>(
                 "each UNION query must have the same number of columns"
             ));
         }
-        let bytes =
-            crate::sql::exec::encode_projected_formed(values.as_slice(), forms.as_slice(), work)?;
+        let bytes = crate::sql::exec::encode_projected_pub(values.as_slice(), work)?;
         branch.finish_statement_row(state_arena, true);
         return Ok(Some(bytes));
     }
@@ -2650,8 +2609,6 @@ impl<'a> RetainedSelect<'a> {
         };
         let mut values = [Datum::Null; MAX_COLUMNS];
         pending.decode(&self.scope, &mut values)?;
-        let mut forms = [crate::storage::StoredForm::Inline; MAX_COLUMNS];
-        pending.stored_forms(&self.scope, 0, &mut forms)?;
         let width = self
             .scope
             .defs
@@ -2661,7 +2618,7 @@ impl<'a> RetainedSelect<'a> {
         each(
             Some(rowid),
             Some(version),
-            InputBytes::Values(&values[..width], &forms[..width]),
+            InputBytes::Values(&values[..width]),
         )
     }
 
@@ -2670,9 +2627,7 @@ impl<'a> RetainedSelect<'a> {
         self.pending_input(|_, _, bytes| {
             let length = match bytes {
                 InputBytes::Encoded(bytes) => bytes.len(),
-                InputBytes::Values(values, forms) => {
-                    crate::sql::exec::projected_row_len_formed(values, forms)?
-                }
+                InputBytes::Values(values) => crate::sql::exec::projected_row_len(values)?,
             };
             Ok(INPUT_HEADER + length)
         })
@@ -2691,8 +2646,8 @@ impl<'a> RetainedSelect<'a> {
             );
             match bytes {
                 InputBytes::Encoded(bytes) => rest.copy_from_slice(bytes),
-                InputBytes::Values(values, forms) => {
-                    crate::sql::exec::encode_projected_formed_into(values, forms, rest)?;
+                InputBytes::Values(values) => {
+                    crate::sql::exec::encode_projected_into(values, rest)?;
                 }
             }
             Ok(())
@@ -4396,7 +4351,7 @@ impl<'a> RetainedSelect<'a> {
         sequence: Option<&dyn SequenceAccess>,
         invocations: Option<&RoutineInvocationState>,
         frame_arena: &'frame Arena,
-    ) -> Result<(&'frame [Datum<'frame>], &'frame [StoredForm]), SqlError> {
+    ) -> Result<&'frame [Datum<'frame>], SqlError> {
         let items = self.plan.items();
         if let Some(sort) = self.plan.sort()
             && sort.has_current()
@@ -4425,20 +4380,14 @@ impl<'a> RetainedSelect<'a> {
                 subs: subqueries.as_ref(),
                 ..super::super::eval::NO_HOOKS
             };
-            let (value, form) = grouping.with_group(&self.scope, work, &hooks, |row, hooks| {
-                let value = eval_full(expression, work, params, row, hooks)?;
-                // A grouped output reads grouping keys, whose forms the
-                // grouping does not keep.
-                Ok((value, crate::sql::toast::grouped_form(expression, &value)?))
+            let value = grouping.with_group(&self.scope, work, &hooks, |row, hooks| {
+                eval_full(expression, work, params, row, hooks)
             })?;
             let detached = frame_arena
                 .alloc_slice_with(1, |_| Datum::Null)
                 .map_err(|_| arena_full())?;
             detached[0] = super::super::exec::detach_routine_datum(value, frame_arena)?;
-            let forms = frame_arena
-                .alloc_slice_copy(&[form])
-                .map_err(|_| arena_full())?;
-            return Ok((&*detached, &*forms));
+            return Ok(&*detached);
         }
         let catalog = StorageCatalog {
             storage,
@@ -4456,7 +4405,6 @@ impl<'a> RetainedSelect<'a> {
         };
         self.plan.with_row(&self.scope, work, |row| {
             let mut projected = [Datum::Null; MAX_PROJ];
-            let mut forms = [StoredForm::Inline; MAX_PROJ];
             let width = project_row(
                 &items[index..index + 1],
                 &self.scope,
@@ -4465,7 +4413,6 @@ impl<'a> RetainedSelect<'a> {
                 params,
                 &hooks,
                 &mut projected,
-                &mut forms,
                 None,
             )?;
             let detached = frame_arena
@@ -4474,10 +4421,7 @@ impl<'a> RetainedSelect<'a> {
             for (output, value) in detached.iter_mut().zip(projected[..width].iter()) {
                 *output = super::super::exec::detach_routine_datum(*value, frame_arena)?;
             }
-            let forms = frame_arena
-                .alloc_slice_copy(&forms[..width])
-                .map_err(|_| arena_full())?;
-            Ok((&*detached, &*forms))
+            Ok(&*detached)
         })
     }
 

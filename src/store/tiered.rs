@@ -228,6 +228,7 @@ impl<S: BlockStore> BlockStore for Layer<S> {
         }
     }
 
+    #[cfg(test)]
     fn disable_async_gets(&mut self) {
         match self {
             Layer::Base(store) => store.disable_async_gets(),
@@ -274,6 +275,7 @@ impl<S: BlockStore> BlockStore for Layer<S> {
         }
     }
 
+    #[cfg(test)]
     fn pending_read_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
         match self {
             Layer::Base(store) => store.pending_read_fd(slot),
@@ -281,10 +283,15 @@ impl<S: BlockStore> BlockStore for Layer<S> {
         }
     }
 
-    fn pending_read_wants_write(&self, slot: usize) -> bool {
+    fn watch_pending_read(
+        &mut self,
+        slot: usize,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
         match self {
-            Layer::Base(store) => store.pending_read_wants_write(slot),
-            Layer::Disk(cache) => cache.pending_read_wants_write(slot),
+            Layer::Base(store) => store.watch_pending_read(slot, queue, token),
+            Layer::Disk(cache) => cache.watch_pending_read(slot, queue, token),
         }
     }
 
@@ -468,6 +475,7 @@ impl<S: BlockStore> BlockStore for TieredStore<S> {
         }
     }
 
+    #[cfg(test)]
     fn disable_async_gets(&mut self) {
         match self {
             TieredStore::WithRam(cache) => cache.disable_async_gets(),
@@ -514,6 +522,7 @@ impl<S: BlockStore> BlockStore for TieredStore<S> {
         }
     }
 
+    #[cfg(test)]
     fn pending_read_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
         match self {
             TieredStore::WithRam(cache) => cache.pending_read_fd(slot),
@@ -521,10 +530,15 @@ impl<S: BlockStore> BlockStore for TieredStore<S> {
         }
     }
 
-    fn pending_read_wants_write(&self, slot: usize) -> bool {
+    fn watch_pending_read(
+        &mut self,
+        slot: usize,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
         match self {
-            TieredStore::WithRam(cache) => cache.pending_read_wants_write(slot),
-            TieredStore::WithoutRam(layer) => layer.pending_read_wants_write(slot),
+            TieredStore::WithRam(cache) => cache.watch_pending_read(slot, queue, token),
+            TieredStore::WithoutRam(layer) => layer.watch_pending_read(slot, queue, token),
         }
     }
 

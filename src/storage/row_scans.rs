@@ -148,7 +148,7 @@ impl Storage {
                 super::row_ownership::acquire(|| {
                     Ok((
                         table.definition.try_read_for_batch()?,
-                        super::row_ownership::try_mutex(
+                        super::row_ownership::try_read(
                             &table.publication,
                             "table publication lock poisoned",
                         )?,

@@ -355,14 +355,13 @@ impl Storage {
         oid: i32,
     ) -> Result<IndexStatisticsCapture<'_>, SqlError> {
         let (owner, database, created_at) =
-            crate::sql::catalog::index_statistics_source(self, transaction, oid).ok_or_else(
-                || {
+            crate::sql::catalog::index_statistics_source(self, transaction, oid, Some(table))
+                .ok_or_else(|| {
                     sql_err!(
                         sqlstate::SERIALIZATION_FAILURE,
                         "index statistics source changed"
                     )
-                },
-            )?;
+                })?;
         if database != current_database()
             || !matches!(owner, IndexStatisticsOwner::Implicit(slot) | IndexStatisticsOwner::Explicit(slot) if usize::from(slot) == table)
         {

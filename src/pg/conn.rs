@@ -461,6 +461,9 @@ impl PendingResponse {
 }
 
 pub struct Conn {
+    /// This connection's SQL thread-locals while no thread works for it
+    /// (see `crate::sql::thread_carry`).
+    thread_state: Option<crate::sql::thread_carry::ThreadState>,
     stream: Option<TcpStream>,
     pub recv: FixedBuf,
     pub send: FixedBuf,
@@ -529,6 +532,10 @@ pub struct Conn {
     /// Each resource has its own wake condition; cache progress cannot retry
     /// an unrelated object download.
     parked_wait: crate::sql::StatementWait,
+    /// What this connection's statements left on the engine handle when its
+    /// last step ended (a protocol reset of a parked statement, say). The
+    /// next step's handle takes it back, whichever worker runs it.
+    pub(crate) engine_carry: crate::sql::HandleCarry,
     /// Absolute deadline for the current lock acquisition. `None` means
     /// `lock_timeout = 0`; the reactor uses this to wake an otherwise idle
     /// server and retry the retained frontend message as a timeout error.
@@ -659,6 +666,7 @@ impl Conn {
             });
         }
         Ok(Self {
+            thread_state: Some(crate::sql::thread_carry::ThreadState::fresh()),
             stream: None,
             recv: FixedBuf::new(budget, "conn_recv", config.conn_recv_buffer_bytes)?,
             send: FixedBuf::new(budget, "conn_send", config.conn_send_buffer_bytes)?,
@@ -724,6 +732,7 @@ impl Conn {
             parked: false,
             parked_generation: 0,
             parked_wait: crate::sql::StatementWait::Lock,
+            engine_carry: crate::sql::HandleCarry::default(),
             parked_deadline: None,
             resume_statement: 0,
             respool_statement: None,
@@ -740,9 +749,33 @@ impl Conn {
     /// behind an unacknowledged one would otherwise wait for the client's
     /// delayed acknowledgement. A socket that cannot be configured is not
     /// served.
+    /// Installs this connection's SQL thread-locals on the calling thread,
+    /// which now works for it until [`Self::leave_thread`].
+    pub(crate) fn enter_thread(&mut self) {
+        self.thread_state
+            .take()
+            .expect("another thread is working for this connection")
+            .enter();
+    }
+
+    /// Moves this connection's SQL thread-locals off the calling thread.
+    pub(crate) fn leave_thread(&mut self) {
+        assert!(
+            self.thread_state.is_none(),
+            "no thread entered this connection"
+        );
+        self.thread_state = Some(crate::sql::thread_carry::ThreadState::leave());
+    }
+
     pub fn open(&mut self, stream: TcpStream, id: i32) -> std::io::Result<()> {
         stream.set_nonblocking(true)?;
         stream.set_nodelay(true)?;
+        assert!(
+            self.thread_state.is_some(),
+            "a thread is working for a closed connection"
+        );
+        self.thread_state = Some(crate::sql::thread_carry::ThreadState::fresh());
+
         self.stream = Some(stream);
         self.recv.clear();
         self.send.clear();
@@ -795,6 +828,7 @@ impl Conn {
         self.parked_wait = crate::sql::StatementWait::Lock;
         self.parked_deadline = None;
         self.command_deadline = None;
+        self.engine_carry = crate::sql::HandleCarry::default();
         self.resume_statement = 0;
         self.respool_statement = None;
         self.tls = None;
@@ -1001,7 +1035,12 @@ impl Conn {
 
     /// Ends the parked statement with `message`, consuming only its frontend
     /// message (and, for the extended protocol, input through Sync).
-    fn abort_parked(&mut self, engine: &mut Engine, code: impl AsRef<str>, message: &str) -> bool {
+    fn abort_parked(
+        &mut self,
+        engine: &mut Engine,
+        code: impl crate::pg::respond::ClientSqlState,
+        message: &str,
+    ) -> bool {
         if self.txn.staged_commit().is_some() {
             self.txn.defer_concurrent_index_cancel();
             return false;
@@ -1018,6 +1057,7 @@ impl Conn {
         // The next Query starts at its first statement.
         self.resume_statement = 0;
         self.respool_statement = None;
+        self.sqlprep.end_request_notices();
         let extended = match (&self.copy, &self.copy_refused) {
             (Some(copy), _) => copy.extended,
             (None, Some(refused)) => refused.extended,
@@ -1430,6 +1470,11 @@ impl Conn {
                 crate::sql::StatementWait::ReplicationSlot => {
                     self.parked_generation != engine.replication_slot_releases()
                 }
+                crate::sql::StatementWait::CommitSlot => {
+                    self.parked_generation != engine.commit_slot_releases()
+                }
+                // The retry is the exclusive step it waited for.
+                crate::sql::StatementWait::ExclusiveStep => true,
             };
         if !ready {
             return None;
@@ -1475,6 +1520,32 @@ impl Conn {
         })
     }
 
+    /// Whether this connection's next step must run alone (see
+    /// `sql::step_gate`). Only a ready client outside replication, COPY and
+    /// termination, in no transaction an exclusive step worked in, may share.
+    pub(crate) fn needs_exclusive_step(&self) -> bool {
+        !matches!(self.phase, Phase::Ready | Phase::SkipToSync)
+            || self.replication != ReplicationMode::None
+            || self.replication_stream.is_some()
+            || self.replication_completion_pending
+            || self.copy.is_some()
+            || self.copy_refused.is_some()
+            || self.is_terminating()
+            || (self.parked && self.parked_wait == crate::sql::StatementWait::ExclusiveStep)
+            || self.txn.needs_exclusive_step()
+    }
+
+    /// Records, after an exclusive step, that its transaction may now hold
+    /// effects.
+    pub(crate) fn note_exclusive_step(&mut self) {
+        self.txn.note_exclusive_step();
+    }
+
+    /// Whether a statement of this connection waits to be retried.
+    pub(crate) const fn is_parked(&self) -> bool {
+        self.parked
+    }
+
     pub(crate) fn parked_wait_remaining(&self) -> Option<Duration> {
         if !self.parked {
             return None;
@@ -1496,10 +1567,19 @@ impl Conn {
         let client = (self.parked_wait == crate::sql::StatementWait::ClientOutput
             && self.transport_output_empty())
         .then_some(Duration::ZERO);
-        [lock, sleep, client, self.statement_wait_remaining()]
-            .into_iter()
-            .flatten()
-            .min()
+        // No event will report an exclusive step's turn: it is ready now.
+        let exclusive = (self.parked_wait == crate::sql::StatementWait::ExclusiveStep)
+            .then_some(Duration::ZERO);
+        [
+            lock,
+            sleep,
+            client,
+            exclusive,
+            self.statement_wait_remaining(),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Time until the parked `pg_sleep` call's wake time.
@@ -1927,6 +2007,9 @@ impl Conn {
             self.authenticated_database = Some(database.slot);
         }
         let lock_timeout_expired = self.lock_timeout_expired();
+        // Login triggers and their commit act for this connection, such as
+        // its advisory statement record, as its queries do.
+        engine.bind_query_connection(self.id);
         let login_trigger_result = if self.phase == Phase::AwaitLoginCommit {
             engine
                 .check_cancellable_commit_wait(&mut self.txn, &self.guc, lock_timeout_expired)
@@ -2306,8 +2389,31 @@ impl Conn {
             return Step::Close;
         }
 
+        // A shared step takes only the messages of ordinary queries and
+        // Terminate, which only ends the connection: the reactor tears the
+        // session down between batches, before a later query runs. Any
+        // other message waits, unread, for an exclusive step.
+        if crate::sql::step_gate::in_shared_step()
+            && !matches!(
+                msg_type,
+                wire::FMSG_QUERY
+                    | wire::FMSG_TERMINATE
+                    | wire::FMSG_PARSE
+                    | wire::FMSG_BIND
+                    | wire::FMSG_DESCRIBE
+                    | wire::FMSG_EXECUTE
+                    | wire::FMSG_SYNC
+                    | wire::FMSG_FLUSH
+                    | wire::FMSG_CLOSE
+            )
+        {
+            self.park(crate::sql::StatementWait::ExclusiveStep, 0);
+            return Step::Parked;
+        }
+
         if self.replication_stream.is_some() {
             let step = self.process_replication_stream_message(engine, msg_type, total);
+
             if !matches!(step, Step::Close) {
                 self.recv.consume(total);
             }
@@ -2384,16 +2490,21 @@ impl Conn {
                     Step::Close
                 };
             }
-            ext_err(
-                &mut self.send,
-                &mut self.phase,
-                error.sqlstate,
-                error.message.as_str(),
-            )
+            self.extended_engine_error(engine, error)
         } else {
             match msg_type {
                 wire::FMSG_QUERY => self.handle_query(engine, total),
                 wire::FMSG_TERMINATE => Step::Close,
+                wire::FMSG_SYNC
+                    if self.txn.is_implicit()
+                        && crate::sql::step_gate::in_shared_step()
+                        && !self.txn.commits_shared() =>
+                {
+                    // A commit that must run alone waits, unread, for an
+                    // exclusive step.
+                    self.park(crate::sql::StatementWait::ExclusiveStep, 0);
+                    Step::Parked
+                }
                 wire::FMSG_SYNC => {
                     let lock_timeout_expired = self.lock_timeout_expired();
                     let result = if self.txn.is_implicit() {
@@ -2410,29 +2521,27 @@ impl Conn {
                                     &self.guc,
                                     crate::sql::CursorCommitContext {
                                         cursors: &mut self.cursors,
-                                        plans: Some(&mut self.sqlprep),
+                                        plans: &mut self.sqlprep,
                                         arena: &self.arena,
                                     },
                                     &self.arena,
                                     &mut responder,
+                                    crate::sql::CommitResumption::Request,
                                 )
                             })
                     } else {
                         Ok(())
                     };
                     if let Err(error) = result {
-                        if (error.sqlstate == sqlstate::INTERNAL_IO_WAIT
-                            || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
-                            && self.txn.commit_pending()
-                        {
-                            let wait = if self.txn.staged_commit().is_some() {
-                                crate::sql::StatementWait::ObjectIo
-                            } else {
-                                crate::sql::StatementWait::of_internal(error.sqlstate)
-                            };
+                        if is_engine_wait(&error) && self.txn.staged_commit().is_some() {
+                            let wait = crate::sql::StatementWait::ObjectIo;
                             self.park(wait, engine.statement_wait_generation(wait, self.id));
                             engine.park_backend_statement(self.id, self.parked_wait);
                             return Step::Parked;
+                        }
+                        // The commit runs again once its wait ends.
+                        if let Some(parked) = self.park_engine_wait(engine, &error) {
+                            return parked;
                         }
                         self.cursors.on_rollback();
                         if output(&mut self.send, &mut self.overflow)
@@ -2660,6 +2769,9 @@ impl Conn {
             match decoded {
                 Ok(value) => arguments[index] = value,
                 Err(error) => {
+                    if let Some(parked) = self.park_engine_wait(engine, &error) {
+                        return parked;
+                    }
                     return self.function_call_error(
                         engine,
                         error.sqlstate,
@@ -2700,7 +2812,7 @@ impl Conn {
     fn function_call_error(
         &mut self,
         engine: &mut Engine,
-        state: impl AsRef<str>,
+        state: impl crate::pg::respond::ClientSqlState,
         message: &str,
     ) -> Step {
         self.finish_lock_wait();
@@ -2711,7 +2823,7 @@ impl Conn {
         }
         let mut responder = output(&mut self.send, &mut self.overflow);
         if responder
-            .error(state.as_ref(), message)
+            .error(state, message)
             .and_then(|()| responder.ready_for_query(self.txn.status_byte()))
             .is_ok()
         {
@@ -2733,10 +2845,7 @@ impl Conn {
     /// transaction and answers; CopyFail aborts on the client's behalf.
     fn process_copy_message(&mut self, engine: &mut Engine, msg_type: u8, total: usize) -> Step {
         match msg_type {
-            wire::FMSG_COPY_DATA => {
-                self.copy_data_chunk(engine, total);
-                Step::Continue
-            }
+            wire::FMSG_COPY_DATA => self.copy_data_chunk(engine, total),
             wire::FMSG_COPY_DONE => self.copy_finish(engine),
             // PostgreSQL has already reported a failed COPY's error, so the
             // client's CopyFail ends it without another.
@@ -2753,6 +2862,7 @@ impl Conn {
                 let extended = self.copy.as_ref().expect("in copy-in mode").extended;
                 engine.copy_abort(&mut self.txn, &self.guc);
                 self.copy_transition_scratch.clear();
+                self.sqlprep.clear_request_type_inputs();
                 self.copy = None;
                 self.copy_buf.clear();
                 engine.finish_backend_statement(&self.txn, self.id);
@@ -2779,6 +2889,7 @@ impl Conn {
                 let extended = self.copy.as_ref().expect("in copy-in mode").extended;
                 engine.copy_abort(&mut self.txn, &self.guc);
                 self.copy_transition_scratch.clear();
+                self.sqlprep.clear_request_type_inputs();
                 self.copy = None;
                 self.copy_buf.clear();
                 let mut responder = output(&mut self.send, &mut self.overflow);
@@ -3079,10 +3190,11 @@ impl Conn {
         )
     }
 
-    fn copy_data_chunk(&mut self, engine: &mut Engine, total: usize) {
-        // Stage the chunk; a row larger than the staging buffer is the
-        // COPY's first error (drained like any other).
-        let overflowed = {
+    fn copy_data_chunk(&mut self, engine: &mut Engine, total: usize) -> Step {
+        // Stage the chunk, unless it is staged already for a row that waited;
+        // a row larger than the staging buffer is the COPY's first error
+        // (drained like any other).
+        let overflowed = !self.copy.as_ref().expect("in copy-in mode").waiting && {
             let payload = &self.recv.readable()[5..total];
             !self.copy_buf.append(payload)
         };
@@ -3105,9 +3217,9 @@ impl Conn {
             .fmt
             .binary
         {
-            self.copy_binary_chunk(engine);
-            return;
+            return self.copy_binary_chunk(engine);
         }
+        let lock_timeout_expired = self.lock_timeout_expired();
         let copy = self.copy.as_mut().expect("in copy-in mode");
         let csv = copy.setup.fmt.csv;
         let (quote, escape) = (copy.setup.fmt.quote, copy.setup.fmt.escape);
@@ -3130,9 +3242,15 @@ impl Conn {
                         self.copy_buf.capacity()
                     ));
                 }
-                return;
+                return Step::Continue;
             };
-            self.arena.reset();
+            // A resumed row keeps the sequence values its statement arena
+            // retains for replay.
+            if copy.waiting {
+                self.arena.recycle_front();
+            } else {
+                self.arena.reset();
+            }
             {
                 let line = &self.copy_buf.readable()[..line_end];
                 if copy.header_pending {
@@ -3151,11 +3269,18 @@ impl Conn {
                 } else if crate::sql::copy::is_end_marker(line) {
                     copy.end_seen = true;
                 } else {
-                    copy.line = copy.line.saturating_add(1).saturating_add(if csv {
-                        crate::sql::copy::csv_quoted_newlines(line, quote, escape)
-                    } else {
-                        0
-                    });
+                    let attempt = crate::sql::StreamedAttempt::after(
+                        core::mem::take(&mut copy.waiting),
+                        lock_timeout_expired,
+                    );
+                    let resumed = attempt != crate::sql::StreamedAttempt::First;
+                    if !resumed {
+                        copy.line = copy.line.saturating_add(1).saturating_add(if csv {
+                            crate::sql::copy::csv_quoted_newlines(line, quote, escape)
+                        } else {
+                            0
+                        });
+                    }
                     let frame = crate::sql::error_context::CopyFrame::new(copy.line, false);
                     let (outcome, conversion) = {
                         let mut responder = output(&mut self.send, &mut self.overflow);
@@ -3167,9 +3292,11 @@ impl Conn {
                                 &mut self.txn,
                                 &self.guc,
                                 &mut self.cursors,
+                                &mut self.sqlprep,
                                 &self.arena,
                                 &mut responder,
                                 &mut self.copy_transition_scratch,
+                                attempt,
                             ),
                         );
                         (outcome, frame.conversion())
@@ -3177,6 +3304,10 @@ impl Conn {
                     match outcome {
                         Ok(crate::sql::exec::CopyRowOutcome::Stored) => copy.count += 1,
                         Ok(crate::sql::exec::CopyRowOutcome::Filtered) => {}
+                        Err(error) if is_engine_wait(&error) => {
+                            copy.waiting = true;
+                            return self.park_copy(engine, &error);
+                        }
                         Err(error) => record_copy_input_error(
                             &mut self.send,
                             copy,
@@ -3185,17 +3316,30 @@ impl Conn {
                             conversion,
                         ),
                     }
+                    if resumed {
+                        // The row's wait, and its lock_timeout, are over.
+                        self.parked_deadline = None;
+                    }
                 }
             }
             self.copy_buf.consume(line_end + 1);
         }
     }
 
+    /// Parks a COPY whose row or end waits; its message runs it again.
+    fn park_copy(&mut self, engine: &mut Engine, error: &SqlError) -> Step {
+        let wait = crate::sql::StatementWait::of_internal(error.sqlstate);
+        self.park(wait, engine.statement_wait_generation(wait, self.id));
+        engine.park_backend_statement(self.id, self.parked_wait);
+        Step::Parked
+    }
+
     /// COPY FROM BINARY: consume the file header once, then decode each
     /// length-framed row until the -1 trailer. A row spanning several CopyData
     /// chunks is assembled in `copy_buf` before it is decoded.
-    fn copy_binary_chunk(&mut self, engine: &mut Engine) {
+    fn copy_binary_chunk(&mut self, engine: &mut Engine) -> Step {
         use crate::sql::copy::{BinaryFrame, BinaryHeader, binary_frame, binary_header};
+        let lock_timeout_expired = self.lock_timeout_expired();
         let copy = self.copy.as_mut().expect("in copy-in mode");
         if copy.binary_header_pending {
             match binary_header(self.copy_buf.readable()) {
@@ -3206,7 +3350,7 @@ impl Conn {
                             "COPY binary header exceeds the buffer"
                         ));
                     }
-                    return;
+                    return Step::Continue;
                 }
                 BinaryHeader::Bad => {
                     if copy.failed.is_none() {
@@ -3217,7 +3361,7 @@ impl Conn {
                     }
                     copy.binary_header_pending = false;
                     self.copy_buf.clear();
-                    return;
+                    return Step::Continue;
                 }
                 BinaryHeader::Done(len) => {
                     copy.binary_header_pending = false;
@@ -3235,7 +3379,7 @@ impl Conn {
                             self.copy_buf.capacity()
                         ));
                     }
-                    return;
+                    return Step::Continue;
                 }
                 BinaryFrame::Bad => {
                     if copy.failed.is_none() {
@@ -3245,16 +3389,27 @@ impl Conn {
                         ));
                     }
                     self.copy_buf.clear();
-                    return;
+                    return Step::Continue;
                 }
                 BinaryFrame::Trailer => {
                     copy.end_seen = true;
                     self.copy_buf.consume(2);
                 }
                 BinaryFrame::Row(len) => {
-                    self.arena.reset();
+                    if copy.waiting {
+                        self.arena.recycle_front();
+                    } else {
+                        self.arena.reset();
+                    }
                     if !copy.end_seen && copy.failed.is_none() {
-                        copy.line = copy.line.saturating_add(1);
+                        let attempt = crate::sql::StreamedAttempt::after(
+                            core::mem::take(&mut copy.waiting),
+                            lock_timeout_expired,
+                        );
+                        let resumed = attempt != crate::sql::StreamedAttempt::First;
+                        if !resumed {
+                            copy.line = copy.line.saturating_add(1);
+                        }
                         let row = &self.copy_buf.readable()[..len];
                         let frame = crate::sql::error_context::CopyFrame::new(copy.line, true);
                         let outcome = {
@@ -3267,16 +3422,26 @@ impl Conn {
                                     &mut self.txn,
                                     &self.guc,
                                     &mut self.cursors,
+                                    &mut self.sqlprep,
                                     &self.arena,
                                     &mut responder,
                                     &mut self.copy_transition_scratch,
+                                    attempt,
                                 ),
                             )
                         };
                         match outcome {
                             Ok(crate::sql::exec::CopyRowOutcome::Stored) => copy.count += 1,
                             Ok(crate::sql::exec::CopyRowOutcome::Filtered) => {}
+                            Err(error) if is_engine_wait(&error) => {
+                                copy.waiting = true;
+                                return self.park_copy(engine, &error);
+                            }
                             Err(e) => fail_copy(copy, &mut self.copy_error_context, e),
+                        }
+                        if resumed {
+                            // The row's wait, and its lock_timeout, are over.
+                            self.parked_deadline = None;
                         }
                     }
                     self.copy_buf.consume(len);
@@ -3302,10 +3467,18 @@ impl Conn {
             .setup
             .fmt
             .binary;
+        let ending = self
+            .copy
+            .as_ref()
+            .is_some_and(|copy| copy.waiting && self.copy_buf.is_empty());
         // A final line without a trailing newline is still a line (text/CSV).
         if !binary && !self.copy_buf.is_empty() {
             let copy = self.copy.as_mut().expect("in copy-in mode");
-            self.arena.reset();
+            if copy.waiting {
+                self.arena.recycle_front();
+            } else {
+                self.arena.reset();
+            }
             let line = self.copy_buf.readable();
             if copy.header_pending {
                 copy.line = copy.line.saturating_add(1);
@@ -3321,7 +3494,14 @@ impl Conn {
                 && copy.failed.is_none()
                 && !crate::sql::copy::is_end_marker(line)
             {
-                copy.line = copy.line.saturating_add(1);
+                let attempt = crate::sql::StreamedAttempt::after(
+                    core::mem::take(&mut copy.waiting),
+                    lock_timeout_expired,
+                );
+                let resumed = attempt != crate::sql::StreamedAttempt::First;
+                if !resumed {
+                    copy.line = copy.line.saturating_add(1);
+                }
                 let frame = crate::sql::error_context::CopyFrame::new(copy.line, false);
                 let (outcome, conversion) = {
                     let mut responder = output(&mut self.send, &mut self.overflow);
@@ -3333,9 +3513,11 @@ impl Conn {
                             &mut self.txn,
                             &self.guc,
                             &mut self.cursors,
+                            &mut self.sqlprep,
                             &self.arena,
                             &mut responder,
                             &mut self.copy_transition_scratch,
+                            attempt,
                         ),
                     );
                     (outcome, frame.conversion())
@@ -3343,6 +3525,10 @@ impl Conn {
                 match outcome {
                     Ok(crate::sql::exec::CopyRowOutcome::Stored) => copy.count += 1,
                     Ok(crate::sql::exec::CopyRowOutcome::Filtered) => {}
+                    Err(error) if is_engine_wait(&error) => {
+                        copy.waiting = true;
+                        return self.park_copy(engine, &error);
+                    }
                     Err(error) => record_copy_input_error(
                         &mut self.send,
                         copy,
@@ -3351,10 +3537,21 @@ impl Conn {
                         conversion,
                     ),
                 }
+                if resumed {
+                    // The row's wait, and its lock_timeout, are over.
+                    self.parked_deadline = None;
+                }
             }
             self.copy_buf.clear();
         }
+        // The end of the data waited before; it runs again, resumed.
+        if ending {
+            self.arena.recycle_front();
+        } else {
+            self.arena.reset();
+        }
         let mut copy = self.copy.take().expect("in copy-in mode");
+        copy.waiting = false;
         let extended = copy.extended;
         let outcome = match copy.failed.take() {
             Some(e) => {
@@ -3370,7 +3567,7 @@ impl Conn {
                         &self.guc,
                         crate::sql::CursorCommitContext {
                             cursors: &mut self.cursors,
-                            plans: Some(&mut self.sqlprep),
+                            plans: &mut self.sqlprep,
                             arena: &self.arena,
                         },
                         &mut responder,
@@ -3380,13 +3577,13 @@ impl Conn {
                         } else {
                             crate::sql::CopyFinishMode::ImplicitTransaction
                         },
+                        crate::sql::StreamedAttempt::after(ending, lock_timeout_expired),
                     )
                     .map(|()| copy.count)
             }
         };
         if let Err(error) = &outcome
-            && (error.sqlstate == sqlstate::INTERNAL_IO_WAIT
-                || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
+            && is_engine_wait(error)
             && (self.txn.staged_commit().is_some() || self.txn.commit_admission().is_some())
         {
             let wait = if self.txn.staged_commit().is_some() {
@@ -3399,7 +3596,19 @@ impl Conn {
             engine.park_backend_statement(self.id, self.parked_wait);
             return Step::Parked;
         }
+        // A trigger at the end of the data waited and rolled back to its
+        // start: the end runs again.
+        if let Err(error) = &outcome
+            && is_engine_wait(error)
+            && self.txn.is_active()
+        {
+            copy.waiting = true;
+            self.copy = Some(copy);
+            return self.park_copy(engine, error);
+        }
         self.copy_transition_scratch.clear();
+        // The routine input plans the COPY's rows prepared end with it.
+        self.sqlprep.clear_request_type_inputs();
         self.finish_lock_wait();
         let failed = outcome.is_err();
         if failed && !self.txn.is_active() {
@@ -3548,18 +3757,17 @@ impl Conn {
         if let Err(error) =
             engine.begin_extended_parse(&mut self.txn, &self.guc, self.id, statement_kind)
         {
+            // Its snapshot waits for a commit that is installing.
+            if let Some(parked) = self.park_engine_wait(engine, &error) {
+                return parked;
+            }
             if self.txn.is_explicit() {
                 self.txn.failed = true;
             } else {
                 engine.rollback_txn(&mut self.txn, &self.guc);
                 self.cursors.on_rollback();
             }
-            return ext_err(
-                &mut self.send,
-                &mut self.phase,
-                error.sqlstate,
-                error.message.as_str(),
-            );
+            return self.extended_engine_error(engine, error);
         }
 
         // A closed name may still have bound portals. Its bytes are reusable
@@ -3614,12 +3822,7 @@ impl Conn {
         let plan = match self.sqlprep.reserve_plan_ids(1) {
             Ok(plan) => plan,
             Err(error) => {
-                return ext_err(
-                    &mut self.send,
-                    &mut self.phase,
-                    error.sqlstate,
-                    error.message.as_str(),
-                );
+                return self.extended_engine_error(engine, error);
             }
         };
         let lock_timeout_expired = self.lock_timeout_expired();
@@ -3641,15 +3844,10 @@ impl Conn {
         };
         let bound_inputs = match bound_inputs {
             Ok(Ok(inputs)) => inputs.encoded,
-            Ok(Err(error))
-                if error.sqlstate == sqlstate::INTERNAL_IO_WAIT
-                    || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT =>
-            {
-                let wait = crate::sql::StatementWait::of_internal(error.sqlstate);
-                self.park(wait, engine.statement_wait_generation(wait, self.id));
-                return Step::Parked;
-            }
             Ok(Err(error)) => {
+                if let Some(parked) = self.park_engine_wait(engine, &error) {
+                    return parked;
+                }
                 self.sqlprep.clear_request_type_inputs();
                 if self.txn.is_explicit() {
                     self.txn.failed = true;
@@ -3657,12 +3855,7 @@ impl Conn {
                     engine.rollback_txn(&mut self.txn, &self.guc);
                     self.cursors.on_rollback();
                 }
-                return ext_err(
-                    &mut self.send,
-                    &mut self.phase,
-                    error.sqlstate,
-                    error.message.as_str(),
-                );
+                return self.extended_engine_error(engine, error);
             }
             Err(WireFull) => return Step::Close,
         };
@@ -3698,6 +3891,9 @@ impl Conn {
         let (param_oid_bytes, bound_inputs) = match analyzed {
             Ok(analyzed) => analyzed,
             Err(error) => {
+                if let Some(parked) = self.park_engine_wait(engine, &error) {
+                    return parked;
+                }
                 self.sqlprep.clear_request_type_inputs();
                 if self.txn.is_explicit() {
                     self.txn.failed = true;
@@ -3705,12 +3901,7 @@ impl Conn {
                     engine.rollback_txn(&mut self.txn, &self.guc);
                     self.cursors.on_rollback();
                 }
-                return ext_err(
-                    &mut self.send,
-                    &mut self.phase,
-                    error.sqlstate,
-                    error.message.as_str(),
-                );
+                return self.extended_engine_error(engine, error);
             }
         };
         let entry = &mut self.prepared[slot];
@@ -3775,6 +3966,38 @@ impl Conn {
             Ok(()) => Step::Continue,
             Err(WireFull) => Step::Close,
         }
+    }
+
+    /// Ends an extended-protocol message (Parse, Bind, Describe, Execute)
+    /// with an engine error, or parks it on an engine wait (a row lock, an
+    /// installing commit, an object read): the retained message runs again
+    /// when the wait ends, and the client never sees the wait. It is the
+    /// one way these messages report an engine error.
+    fn extended_engine_error(&mut self, engine: &mut Engine, error: SqlError) -> Step {
+        if let Some(parked) = self.park_engine_wait(engine, &error) {
+            return parked;
+        }
+        let mut responder = Responder::new(&mut self.send);
+        if responder
+            .error(error.sqlstate, error.message.as_str())
+            .is_err()
+        {
+            return Step::Close;
+        }
+        self.phase = Phase::SkipToSync;
+        Step::Continue
+    }
+
+    /// Parks the message being processed when `error` is an engine wait,
+    /// before anything undoes the work the message runs again.
+    fn park_engine_wait(&mut self, engine: &mut Engine, error: &SqlError) -> Option<Step> {
+        if !is_engine_wait(error) {
+            return None;
+        }
+        let wait = crate::sql::StatementWait::of_internal(error.sqlstate);
+        self.park(wait, engine.statement_wait_generation(wait, self.id));
+        engine.park_backend_statement(self.id, self.parked_wait);
+        Some(Step::Parked)
     }
 
     fn handle_bind(&mut self, engine: &mut Engine, total: usize) -> Step {
@@ -3903,14 +4126,7 @@ impl Conn {
             n_params != 0,
         ) {
             Ok(snapshot) => snapshot,
-            Err(error) => {
-                return ext_err(
-                    &mut self.send,
-                    &mut self.phase,
-                    error.sqlstate,
-                    error.message.as_str(),
-                );
-            }
+            Err(error) => return self.extended_engine_error(engine, error),
         };
         if !result_formats.matches_column_count(1) || result_formats.any_binary() {
             // A per-column result-format list needs the query's described
@@ -3927,14 +4143,7 @@ impl Conn {
                 self.prepared[stmt_slot].type_inputs(),
             ) {
                 Ok(oids) => oids,
-                Err(error) => {
-                    return ext_err(
-                        &mut self.send,
-                        &mut self.phase,
-                        error.sqlstate,
-                        error.message.as_str(),
-                    );
-                }
+                Err(error) => return self.extended_engine_error(engine, error),
             };
             let mark = self.send.mark();
             let described = {
@@ -4032,14 +4241,7 @@ impl Conn {
                 self.guc.seq_session(),
             ) {
                 Ok(encoded) => encoded,
-                Err(error) => {
-                    return ext_err(
-                        &mut self.send,
-                        &mut self.phase,
-                        error.sqlstate,
-                        error.message.as_str(),
-                    );
-                }
+                Err(error) => return self.extended_engine_error(engine, error),
             };
             let portal = &mut self.portals[slot];
             let plan = if n_params == 0 {
@@ -4048,12 +4250,7 @@ impl Conn {
                 match self.sqlprep.reserve_plan_ids(1) {
                     Ok(plan) => crate::sql::type_input_plans::Owner::ProtocolPortal(plan),
                     Err(error) => {
-                        return ext_err(
-                            &mut self.send,
-                            &mut self.phase,
-                            error.sqlstate,
-                            error.message.as_str(),
-                        );
+                        return self.extended_engine_error(engine, error);
                     }
                 }
             };
@@ -4085,12 +4282,7 @@ impl Conn {
         ) {
             Ok(parameters) => parameters,
             Err(error) => {
-                return ext_err(
-                    &mut self.send,
-                    &mut self.phase,
-                    error.sqlstate,
-                    error.message.as_str(),
-                );
+                return self.extended_engine_error(engine, error);
             }
         };
         let prepared = &self.prepared[stmt_slot];
@@ -4113,23 +4305,7 @@ impl Conn {
         });
         match planned {
             Ok(Ok(())) => {}
-            Ok(Err(error))
-                if error.sqlstate == sqlstate::INTERNAL_IO_WAIT
-                    || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT =>
-            {
-                let wait = crate::sql::StatementWait::of_internal(error.sqlstate);
-                self.park(wait, engine.statement_wait_generation(wait, self.id));
-                engine.park_backend_statement(self.id, self.parked_wait);
-                return Step::Parked;
-            }
-            Ok(Err(error)) => {
-                return ext_err(
-                    &mut self.send,
-                    &mut self.phase,
-                    error.sqlstate,
-                    error.message.as_str(),
-                );
-            }
+            Ok(Err(error)) => return self.extended_engine_error(engine, error),
             Err(WireFull) => return Step::Close,
         }
         self.pending_bind = None;
@@ -4215,12 +4391,7 @@ impl Conn {
 
         engine.bind_query_connection(self.id);
         if let Err(error) = engine.restore_protocol_session(&self.txn, &self.guc) {
-            return ext_err(
-                &mut self.send,
-                &mut self.phase,
-                error.sqlstate,
-                error.message.as_str(),
-            );
+            return self.extended_engine_error(engine, error);
         }
         self.arena.reset();
         let n_params = self.prepared[slot].n_params;
@@ -4235,12 +4406,7 @@ impl Conn {
         ) {
             Ok(oids) => oids,
             Err(error) => {
-                return ext_err(
-                    &mut self.send,
-                    &mut self.phase,
-                    error.sqlstate,
-                    error.message.as_str(),
-                );
+                return self.extended_engine_error(engine, error);
             }
         };
         let mut responder = Responder::for_describe(&mut self.send, portal_formats);
@@ -4351,12 +4517,7 @@ impl Conn {
             ) {
                 Ok(parameters) => parameters,
                 Err(error) => {
-                    return ext_err(
-                        &mut self.send,
-                        &mut self.phase,
-                        error.sqlstate,
-                        error.message.as_str(),
-                    );
+                    return self.extended_engine_error(engine, error);
                 }
             };
 
@@ -4650,6 +4811,7 @@ impl Conn {
                     header_pending,
                     binary_header_pending,
                     extended: true,
+                    waiting: false,
                 });
                 self.copy_buf.clear();
                 return Step::Continue;
@@ -4915,6 +5077,7 @@ impl Conn {
                         header_pending,
                         binary_header_pending,
                         extended: false,
+                        waiting: false,
                     });
                     self.copy_buf.clear();
                     self.recv.consume(total);
@@ -5027,12 +5190,7 @@ impl Conn {
                 self.id,
             )
         {
-            return ext_err(
-                &mut self.send,
-                &mut self.phase,
-                error.sqlstate,
-                error.message.as_str(),
-            );
+            return self.extended_engine_error(engine, error);
         }
         if !self.result_streams.get(index).is_active() {
             return ext_err(
@@ -6663,6 +6821,16 @@ struct CopyInProgress {
     /// Extended-query COPY completes with CommandComplete/ErrorResponse only;
     /// ReadyForQuery belongs to a later Sync. Simple-query COPY sends it here.
     extended: bool,
+    /// A row or the end of the data waited: it rolled back, its input stays
+    /// staged in `copy_buf`, and the parked message runs it again without
+    /// staging that message's data a second time.
+    waiting: bool,
+}
+
+/// An engine wait (a row lock, an installing commit, an object read): it
+/// parks the message that raised it, which runs again when the wait ends.
+fn is_engine_wait(error: &SqlError) -> bool {
+    error.sqlstate == sqlstate::INTERNAL_IO_WAIT || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT
 }
 
 /// Fails the COPY with `error`, keeping its context for the report at the
@@ -7113,8 +7281,10 @@ fn ext_parse_err(
     Step::Continue
 }
 
-fn ext_err<S: AsRef<str>>(send: &mut FixedBuf, phase: &mut Phase, code: S, message: &str) -> Step {
-    let code = code.as_ref();
+/// Ends an extended-protocol message with an error whose code the caller
+/// spells. An engine error goes through [`Conn::extended_engine_error`]
+/// instead, which parks an engine wait.
+fn ext_err(send: &mut FixedBuf, phase: &mut Phase, code: &str, message: &str) -> Step {
     let mut responder = Responder::new(send);
     if responder.error(code, message).is_err() {
         return Step::Close;
@@ -9833,12 +10003,7 @@ mod tests {
 
     #[test]
     fn fast_path_large_objects_use_postgresql_function_call_frames() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory =
-            std::env::temp_dir().join(format!("pos3ql-fast-path-{}-{suffix}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("fast-path");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.object_store_on = true;
@@ -9847,8 +10012,11 @@ mod tests {
         config.wal_upload_sync = true;
         config.block_cache_bytes = 0;
         config.disk_cache_bytes = 0;
-        config.object_store_bucket =
-            format!("fast-path-large-object-{}-{suffix}", std::process::id());
+        config.object_store_bucket = directory
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         crate::object_store::sim::drop_namespace(&config.object_store_bucket);
         config.max_tables = 8;
         config.row_overlay_slots = 256;
@@ -10048,6 +10216,79 @@ mod tests {
         }
     }
 
+    /// A Parse whose command snapshot meets another connection's installing
+    /// commit parks and runs again once the commit is installed; the client
+    /// never sees the engine wait.
+    #[test]
+    fn transaction_admission_parks_a_parse_until_the_commit_installs() {
+        let directory =
+            std::env::temp_dir().join(format!("pos3ql-parse-admission-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&directory);
+        let mut config = Config::default_dev();
+        config.data_dir = directory.to_string_lossy().into_owned();
+        config.object_store_on = false;
+        config.wal_upload = false;
+        config.max_connections = 2;
+        config.max_tables = 2;
+        config.row_overlay_slots = 16;
+        config.txn_rows = 16;
+        let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
+        let mut engine = Engine::new(&config, &mut budget).unwrap();
+        let mut reader = Conn::new(&config, &mut budget).unwrap();
+        let mut writer = Conn::new(&config, &mut budget).unwrap();
+        reader.enter_ready_for_tests(&engine);
+        reader.id = 1;
+        writer.enter_ready_for_tests(&engine);
+        writer.id = 2;
+        writer.recv.append(&frontend(wire::FMSG_QUERY, b"BEGIN\0"));
+        assert!(matches!(
+            crate::mem::guard::forbid_alloc(|| writer.process_message(&mut engine)),
+            Step::Continue
+        ));
+        let installing = engine
+            .publication_storage_for_tests()
+            .begin_transaction_installation(
+                writer.txn.txid,
+                engine.publication_storage_for_tests().visible_lsn(),
+            )
+            .unwrap();
+        let parse = frontend(wire::FMSG_PARSE, b"\0SELECT 1\0\0\0");
+        reader.recv.append(&parse);
+        assert!(matches!(
+            crate::mem::guard::forbid_alloc(|| reader.process_message(&mut engine)),
+            Step::Parked
+        ));
+        assert!(reader.send.readable().is_empty());
+        assert_eq!(reader.recv.readable(), parse);
+        assert!(reader.parked);
+        installing.complete();
+        let generation = engine.lock_generation();
+        let response = crate::mem::guard::forbid_alloc(|| {
+            reader.retry_parked(&mut engine, &[0; 16], generation, false)
+        })
+        .unwrap();
+        assert!(matches!(response.after, After::Continue));
+        assert!(!reader.parked);
+        assert_eq!(
+            backend_kinds(reader.send.readable()),
+            [wire::MSG_PARSE_COMPLETE]
+        );
+        reader.send.clear();
+        reader.recv.append(&frontend(wire::FMSG_SYNC, b""));
+        assert!(matches!(
+            crate::mem::guard::forbid_alloc(|| reader.process_message(&mut engine)),
+            Step::Continue
+        ));
+        assert_eq!(
+            backend_kinds(reader.send.readable()),
+            [wire::MSG_READY_FOR_QUERY]
+        );
+        drop(reader);
+        drop(writer);
+        drop(engine);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
     #[test]
     fn binary_bind_shape_uses_declared_polymorphic_parameter_types() {
         fn message(conn: &mut Conn, engine: &mut Engine, kind: u8, payload: &[u8]) -> Vec<u8> {
@@ -10140,14 +10381,7 @@ mod tests {
 
     #[test]
     fn extended_binary_char_bind_and_result_preserve_the_raw_byte() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "pos3ql-binary-char-{}-{suffix}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("binary-char");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.object_store_on = true;
@@ -10156,7 +10390,11 @@ mod tests {
         config.wal_upload_sync = true;
         config.block_cache_bytes = 0;
         config.disk_cache_bytes = 0;
-        config.object_store_bucket = format!("binary-char-{}-{suffix}", std::process::id());
+        config.object_store_bucket = directory
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         crate::object_store::sim::drop_namespace(&config.object_store_bucket);
         config.max_connections = 1;
         config.max_tables = 8;
@@ -10235,14 +10473,7 @@ mod tests {
 
     #[test]
     fn extended_binary_aclitem_result_is_rejected_at_execute() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "pos3ql-binary-aclitem-{}-{suffix}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("binary-aclitem");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.max_tables = 8;
@@ -10318,14 +10549,7 @@ mod tests {
 
     #[test]
     fn extended_binary_refcursor_bind_and_result_preserve_type_identity() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "pos3ql-binary-refcursor-{}-{suffix}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("binary-refcursor");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.max_tables = 8;
@@ -10443,14 +10667,7 @@ mod tests {
 
     #[test]
     fn extended_binary_array_bind_and_result_preserve_declared_subscripts() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "pos3ql-binary-array-subscripts-{}-{suffix}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("binary-array-subscripts");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.max_tables = 8;
@@ -10547,14 +10764,7 @@ mod tests {
 
     #[test]
     fn extended_portal_returns_dynamic_explain_analyze_result() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "pos3ql-dynamic-explain-wire-{}-{suffix}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("dynamic-explain-wire");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.max_tables = 8;
@@ -10649,14 +10859,7 @@ mod tests {
 
     #[test]
     fn extended_portal_accepts_generic_explain_without_inspecting_bound_values() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "pos3ql-generic-explain-wire-{}-{suffix}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("generic-explain-wire");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.max_tables = 8;
@@ -11205,7 +11408,7 @@ mod tests {
             0
         );
         client
-            .set_read_timeout(Some(crate::test_wait::HANG))
+            .set_read_timeout(Some(crate::test_wait::hang()))
             .unwrap();
         let config = Config::default_dev();
         let mut budget = Budget::new(256 << 20);
@@ -12259,8 +12462,12 @@ mod tests {
                     "{outcome}: no commit GET reached the server"
                 );
                 crate::mem::guard::forbid_alloc(|| {
-                    for slot in 0..engine.block_read_slots() {
-                        engine.advance_pending_block_read(slot).unwrap();
+                    let slots = engine.maintenance().block_read_slots();
+                    for slot in 0..slots {
+                        engine
+                            .maintenance()
+                            .advance_pending_block_read(slot)
+                            .unwrap();
                     }
                 });
                 std::thread::yield_now();
@@ -12282,8 +12489,12 @@ mod tests {
                 while conn.txn.staged_commit().is_none() {
                     assert!(conn.parked && std::time::Instant::now() < deadline);
                     crate::mem::guard::forbid_alloc(|| {
-                        for slot in 0..engine.block_read_slots() {
-                            engine.advance_pending_block_read(slot).unwrap();
+                        let slots = engine.maintenance().block_read_slots();
+                        for slot in 0..slots {
+                            engine
+                                .maintenance()
+                                .advance_pending_block_read(slot)
+                                .unwrap();
                         }
                         let _ = conn.retry_parked(&mut engine, &[0; 16], 0, true);
                     });

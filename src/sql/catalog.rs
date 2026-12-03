@@ -10206,10 +10206,13 @@ fn visit_indexes(
 }
 
 /// Counters belong to the index's table, which may be a scanned child partition.
+/// A caller that knows that table names it in `table`, so a scan's per-probe
+/// lookup visits one table's indexes rather than the catalog's.
 pub(crate) fn index_statistics_source(
     storage: &Storage,
     transaction: u32,
     oid: i32,
+    table: Option<usize>,
 ) -> Option<(
     crate::storage::IndexStatisticsOwner,
     crate::storage::DatabaseOid,
@@ -10220,7 +10223,7 @@ pub(crate) fn index_statistics_source(
         storage,
         transaction,
         None,
-        TableSelection::All,
+        table.map_or(TableSelection::All, TableSelection::Table),
         ExplicitIndexes::Scanned,
         |index| {
             if index.oid == oid {
@@ -11582,16 +11585,14 @@ pub(crate) fn function_oid_visibility(storage: &Storage, txid: u32, oid: i32) ->
         )
     } else {
         let slot = storage.routine_slot_by_oid(oid, txid)?;
-        let routine = storage.routine_for(slot, txid);
-        for (index, argument) in routine.arguments().iter().enumerate() {
-            argument_oids[index] =
+        let identity = storage.routine_identity_for(slot, txid)?;
+        let mut count = 0;
+        while let Some(argument) = storage.routine_argument_for(slot, txid, count) {
+            argument_oids[count] =
                 storage.routine_type_oid(argument.ctype, argument.user_type, txid)?;
+            count += 1;
         }
-        (
-            routine.schema_for(txid),
-            routine.name_for(txid),
-            &argument_oids[..routine.argument_count],
-        )
+        (identity.schema, identity.name, &argument_oids[..count])
     };
     let Some(rank) = storage.path_namespace_rank(schema.as_str(), txid) else {
         return Some(false);
@@ -11604,26 +11605,32 @@ pub(crate) fn function_oid_visibility(storage: &Storage, txid: u32, oid: i32) ->
     }) {
         return Some(false);
     }
+    // Each routine is read in place, an argument at a time: copying every
+    // definition made this check cost a catalog copy per routine.
     for slot in 0..storage.routine_count() {
-        if !storage.routine_slot_visible_to(slot, txid) {
+        let Some(identity) = storage.routine_identity_for(slot, txid) else {
             continue;
-        }
-        let routine = storage.routine_for(slot, txid);
-        if routine.name_for(txid) != name
-            || routine.arguments().len() != arguments.len()
+        };
+        if identity.name != name
+            || storage
+                .routine_argument_for(slot, txid, arguments.len())
+                .is_some()
             || !storage
-                .path_namespace_rank(routine.schema_for(txid).as_str(), txid)
+                .path_namespace_rank(identity.schema.as_str(), txid)
                 .is_some_and(|other| other < rank)
         {
             continue;
         }
-        if routine
-            .arguments()
-            .iter()
-            .zip(arguments)
-            .all(|(argument, oid)| {
-                storage.routine_type_oid(argument.ctype, argument.user_type, txid) == Some(*oid)
-            })
+        let mut matched = 0;
+        while let Some(argument) = storage.routine_argument_for(slot, txid, matched) {
+            if arguments.get(matched).copied()
+                != storage.routine_type_oid(argument.ctype, argument.user_type, txid)
+            {
+                break;
+            }
+            matched += 1;
+        }
+        if matched == arguments.len() && storage.routine_argument_for(slot, txid, matched).is_none()
         {
             return Some(false);
         }
@@ -23965,16 +23972,6 @@ fn index_operator_classes<'a>(
 struct TableColumnTypes<'a>(&'a TableDef);
 
 impl<'a> ColumnLookup<'a> for TableColumnTypes<'_> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // A lookup of names and types, with no stored values.
-        let _ = (qualifier, name);
-        Ok(None)
-    }
-
     fn lookup(&self, _qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
         Err(sql_err!(
             sqlstate::UNDEFINED_COLUMN,
@@ -30732,6 +30729,7 @@ fn pg_settings<'a>(arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
             "max_connections" => "100",
             "max_locks_per_transaction" => "64",
             "max_prepared_transactions" => "0",
+            "max_sql_workers" | "sql_workers" => "1",
             "password_encryption" => "scram-sha-256",
             "search_path" => "\"$user\", public",
             "server_version" => crate::pg::REPORTED_SERVER_VERSION,
@@ -30786,6 +30784,8 @@ fn pg_settings<'a>(arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
                 | "max_connections"
                 | "max_locks_per_transaction"
                 | "max_prepared_transactions"
+                | "max_sql_workers"
+                | "sql_workers"
         ) || crate::sql::guc::int_setting_metadata(name).is_some()
         {
             "integer"
@@ -30808,8 +30808,11 @@ fn pg_settings<'a>(arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
                 | "max_connections"
                 | "max_locks_per_transaction"
                 | "max_prepared_transactions"
+                | "max_sql_workers"
         ) {
             "postmaster"
+        } else if name == "sql_workers" {
+            "sighup"
         } else if matches!(
             name,
             "event_triggers"
@@ -30893,6 +30896,10 @@ fn pg_settings<'a>(arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
                     text(bounds[1].as_str(), arena)?,
                 )
             }
+            None if matches!(name, "max_sql_workers" | "sql_workers") => {
+                const _: () = assert!(crate::config::MAX_SQL_WORKERS == 64);
+                (text("1", arena)?, text("64", arena)?)
+            }
             None => match planner.as_ref().and_then(|planner| planner.bounds) {
                 Some((min, max)) => (text(min.as_str(), arena)?, text(max.as_str(), arena)?),
                 None => (Datum::Null, Datum::Null),
@@ -30939,6 +30946,7 @@ fn pg_settings<'a>(arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
                         | "plpgsql.extra_warnings"
                         | "plpgsql.extra_errors" => "Customized Options",
                         "work_mem" => "Resource Usage / Memory",
+                        "max_sql_workers" | "sql_workers" => "Resource Usage / Worker Processes",
                         "jit_provider" => "Client Connection Defaults / Shared Library Preloading",
                         _ if developer.is_some() => "Developer Options",
                         "session_replication_role" => {
@@ -30964,6 +30972,8 @@ fn pg_settings<'a>(arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
                         }
                         "plpgsql.check_asserts" => "Perform checks given in ASSERT statements.",
                         "jit_provider" => "JIT provider to use.",
+                        "max_sql_workers" => "Sets the number of SQL CPU worker threads started.",
+                        "sql_workers" => "Sets how many SQL CPU workers run statements.",
                         _ if developer.is_some() => {
                             developer.map_or("", |setting| setting.description)
                         }

@@ -762,6 +762,15 @@ pub struct ReplicationClient {
     backend_pid: i32,
 }
 
+impl std::os::fd::AsFd for ReplicationClient {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.stream
+            .as_ref()
+            .expect("bound replication worker")
+            .as_fd()
+    }
+}
+
 /// All immutable replication-stream parameters are parsed and selected before
 /// socket creation.  Passing one value makes a client unable to accidentally
 /// combine an endpoint with another subscription's slot or progress frontier.
@@ -1075,11 +1084,43 @@ impl ReplicationClient {
         Ok(())
     }
 
+    /// postgres_fdw's `pgfdw_conn_check`: whether the remote end closed. An
+    /// unbound client is closed. PostgreSQL answers only where `poll` reports
+    /// `POLLRDHUP`; elsewhere this is `None` (SQL NULL).
+    pub fn peer_closed(&self) -> Option<bool> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            if !self.is_bound() {
+                return Some(true);
+            }
+            let mut descriptor = libc::pollfd {
+                fd: self.raw_fd(),
+                events: libc::POLLRDHUP,
+                revents: 0,
+            };
+            loop {
+                let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
+                if result < 0
+                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                {
+                    continue;
+                }
+                if result < 0 {
+                    return Some(true);
+                }
+                return Some(
+                    descriptor.revents
+                        & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
+                        != 0,
+                );
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        None
+    }
+
     pub fn raw_fd(&self) -> std::os::fd::RawFd {
-        self.stream
-            .as_ref()
-            .expect("bound replication worker")
-            .raw_fd()
+        std::os::fd::AsRawFd::as_raw_fd(&std::os::fd::AsFd::as_fd(self))
     }
 
     pub fn wants_write(&self) -> bool {

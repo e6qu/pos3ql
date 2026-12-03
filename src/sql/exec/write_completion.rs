@@ -393,6 +393,9 @@ struct WriteCompletionState {
     cursor: CompletionCursor,
     selected: Option<AfterFiring>,
     firing: Option<trigger_firing::SuspendedTriggerFiring>,
+    /// The selected referential action's progress across a wait, leased
+    /// only while such an action waits.
+    action: Option<MutableSlice<constraints::ReferentialActionProgress>>,
     target: crate::storage::TriggerTarget,
     definitions: crate::storage::TableDefinitionImages,
     transitions: transition_rows::SavedTransitionRowSets,
@@ -442,6 +445,7 @@ impl SuspendedWriteCompletion {
                 cursor,
                 selected: Some(selected),
                 firing: None,
+                action: None,
                 target,
                 definitions,
                 transitions,
@@ -556,10 +560,39 @@ impl WriteCompletionState {
                 query::reopen_reads_after_kept_work();
             }
             let mark = arena.mark();
-            let result =
-                run_selected_firing(context, &self.definitions, self.target, rows, selected);
+            let mut action = self
+                .action
+                .take()
+                .and_then(|mut kept| kept.pop())
+                .unwrap_or_else(constraints::ReferentialActionProgress::resumable);
+            let result = run_selected_firing(
+                context,
+                &self.definitions,
+                self.target,
+                rows,
+                selected,
+                &mut action,
+            );
+            if action.waiting() {
+                let kept = context
+                    .storage()
+                    .execution_control
+                    .lease(1)
+                    .map_err(control_flow::execution_full)
+                    .and_then(|mut kept| {
+                        kept.push_reserved(action)
+                            .map_err(control_flow::execution_full)?;
+                        Ok(kept)
+                    });
+                match kept {
+                    Ok(kept) => self.action = Some(kept),
+                    Err(error) => return sql_fail(error),
+                }
+            }
             // Every firing has completed or transferred its values and lexical
-            // execution into the returned owner before temporary syntax leaves.
+            // execution into the returned owner before temporary syntax leaves;
+            // a waiting referential action keeps its calls in the arena's
+            // retained tail.
             unsafe { arena.rewind_to(mark) };
             match result {
                 Ok(None) => self.selected = None,
@@ -631,6 +664,7 @@ fn run_selected_firing<'run>(
     target: crate::storage::TriggerTarget,
     transitions: TransitionRowSets<'run>,
     selected: AfterFiring,
+    action: &mut constraints::ReferentialActionProgress,
 ) -> Result<Option<(trigger_firing::SuspendedTriggerFiring, SqlError)>, SqlError> {
     let mut context = context.for_trigger();
     let selected = match selected {
@@ -639,7 +673,7 @@ fn run_selected_firing<'run>(
             trigger_slot: None,
             ..
         }) => {
-            constraints::fire_queued_key_check_event(&mut context, index)?;
+            constraints::fire_queued_key_check_event(&mut context, index, action)?;
             return Ok(None);
         }
         AfterFiring::Row(selected) => selected,
@@ -659,32 +693,24 @@ fn run_selected_firing<'run>(
         .then(|| transitions.for_event(event.event))
         .flatten();
     let rows = queued_transition_rows(&mut context, &trigger, selected, own)?;
-    let ((old, old_forms), (new, new_forms)) = if selected.statement {
-        ((None, &[][..]), (None, &[][..]))
+    let (old, new) = if selected.statement {
+        (None, None)
     } else {
         let mut schema = [ColType::Bool; MAX_COLUMNS];
         definition.schema(&mut schema);
-        // An event's row keeps the forms its values were stored in.
-        let mut decode =
-            |tuple| -> Result<(Option<&'run mut [Datum<'run>]>, &'run [DatumForm]), SqlError> {
-                let Some(tuple) = tuple else {
-                    return Ok((None, &[]));
-                };
-                let schema = &schema[..definition.n_columns];
-                let bytes = context.txn.trigger_event_tuple(tuple, context.arena)?;
-                let values = context
-                    .arena
-                    .alloc_slice_with(definition.n_columns, |_| Datum::Null)
-                    .map_err(|_| super::super::query::arena_full_pub())?;
-                rowenc::decode(bytes, schema, values)?;
-                let mut stored = [crate::storage::StoredForm::Inline; MAX_COLUMNS];
-                rowenc::stored_forms(bytes, schema, &mut stored)?;
-                let forms = context
-                    .arena
-                    .alloc_slice_with(schema.len(), |column| DatumForm::Stored(stored[column]))
-                    .map_err(|_| super::super::query::arena_full_pub())?;
-                Ok((Some(values), &*forms))
+        let mut decode = |tuple| -> Result<Option<&'run mut [Datum<'run>]>, SqlError> {
+            let Some(tuple) = tuple else {
+                return Ok(None);
             };
+            let schema = &schema[..definition.n_columns];
+            let bytes = context.txn.trigger_event_tuple(tuple, context.arena)?;
+            let values = context
+                .arena
+                .alloc_slice_with(definition.n_columns, |_| Datum::Null)
+                .map_err(|_| super::super::query::arena_full_pub())?;
+            rowenc::decode(bytes, schema, values)?;
+            Ok(Some(values))
+        };
         (decode(event.old)?, decode(event.new)?)
     };
     context.txn.fire_trigger_event(selected.index)?;
@@ -711,10 +737,6 @@ fn run_selected_firing<'run>(
         false,
         old.map(|row| &*row),
         new,
-        trigger_firing::FiringForms {
-            old: old_forms,
-            new: new_forms,
-        },
         rows,
     )?;
     match firing.execute(&mut context) {

@@ -14,14 +14,16 @@ merges, and a milestone when its "done when" is demonstrated.
 pos3ql is finished when every condition below holds on the `main` branch and
 is shown by a check anyone can rerun:
 
-1. **Compatibility.** Every PostgreSQL 18 built-in function, operator, type
-   and command is either verified against PostgreSQL 18.6 by an executed test
-   or rejected with an explicit error (usually `0A000`). Every item in
-   [Close application compatibility gaps](#close-application-compatibility-gaps)
-   is closed or turned into such an error. The client suites (psql,
-   pg_dump/pg_restore, psycopg2, psycopg 3, SQLAlchemy, Alembic, pgJDBC,
-   Npgsql, node-postgres, pgx), the differential corpora and the vendored
-   regression schedule pass on every native target.
+1. **Compatibility.** At the [public interface](#the-public-interface), every
+   PostgreSQL 18 built-in function, operator, type and command is either
+   verified against PostgreSQL 18.6 by an executed test or rejected with an
+   explicit error (usually `0A000`). Every item in
+   [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface)
+   and [Implement refused features](#implement-refused-features) is closed or
+   turned into such an error. The client suites (psql, pg_dump/pg_restore,
+   psycopg2, psycopg 3, SQLAlchemy, Alembic, pgJDBC, Npgsql, node-postgres,
+   pgx), the differential corpora and the vendored regression schedule pass on
+   every native target.
 2. **Durability.** A confirmed commit survives loss of the server's disk:
    the empty-cache recovery tests pass in both transaction modes (`mvcc` and
    `locking`).
@@ -29,7 +31,9 @@ is shown by a check anyone can rerun:
    storage, except where durable commit order requires it. A test with a
    delayed object-store GET shows another client making progress.
 4. **Several cores.** Read, write and mixed workloads scale with the number of
-   SQL workers, and every correctness gate passes with several workers.
+   SQL workers. The number is fixed at startup and changes by configuration
+   reload without losing work. Every correctness gate passes with several
+   workers and while the number changes.
 5. **Fixed memory.** All memory, disk and concurrency limits are set before
    startup; no runtime heap growth occurs; running out gives a named error;
    shared pools follow demand.
@@ -42,12 +46,57 @@ One active process publishes to each object-store prefix and keeps commits in
 durable order. That order does not require running every read, upload or SQL
 statement one at a time.
 
+## The public interface
+
+pos3ql matches PostgreSQL 18 where applications, drivers and tools can depend
+on the behavior. It does not spend effort reproducing PostgreSQL's internal
+choices: object storage has different latency, request costs and caching than
+PostgreSQL's disk pages, so pos3ql plans and stores data its own way.
+
+**Public: must match PostgreSQL 18.**
+
+- SQL syntax and meaning: result rows, column names and types, ordered
+  results under `ORDER BY`, row counts and command tags, and side effects
+  (rows written, sequence values, trigger and routine calls, notices).
+- Errors: SQLSTATE, message, detail, hint, context and position.
+- The wire protocol, authentication, `COPY` formats and logical replication
+  messages.
+- Transactions, isolation and locking as applications observe them.
+- Catalog and system view contents that clients and tools read, and
+  settings: names, accepted values, validation and `SHOW` output.
+- `EXPLAIN`'s syntax, option validation and output format: the text layout
+  and the node and field names of `FORMAT JSON`, `XML` and `YAML`.
+
+**pos3ql's own: documented, not matched.**
+
+- Plan choice, join order, cost and row estimates, and every `EXPLAIN` figure
+  (costs, rows, `BUFFERS`, memory, sort methods, page counts).
+- Row order where SQL leaves it unspecified: without `ORDER BY`, among rows
+  with equal sort keys, and the rows `LIMIT` keeps without `ORDER BY`.
+- Physical sizes and positions: `pg_column_size` of stored values,
+  `relpages` and `reltuples`, `ctid` values, TOAST compression and index page
+  layout. Generated OID values and the physical order of catalog rows.
+
+**Example:** `SELECT * FROM orders WHERE customer = 17` must return the same
+rows as PostgreSQL. Whether `EXPLAIN` shows an index scan or a sequential
+scan, and in which order the rows arrive, is pos3ql's choice.
+
+No statement is refused because pos3ql cannot reproduce a figure from the
+second list. `EXPLAIN` prints the plan pos3ql actually runs, with its own
+figures. Planner settings (`enable_hashjoin`, `random_page_cost`, `work_mem`)
+stay accepted and validated as in PostgreSQL; the
+[query planning guide](docs/query-planning.md) says which ones steer pos3ql's
+planner.
+
 ## Where we are
 
 SQL, transactions in `mvcc` and `locking` modes, PostgreSQL clients, indexes,
 logical replication, backup and recovery from object storage work today and
 are compared with PostgreSQL 18 in CI. Object-store requests overlap and
-commits share uploads. SQL runs on one CPU worker. Queries, cursors, routines,
+commits share uploads. SQL runs on a reloadable pool of CPU worker threads;
+reads and DML writes, with their foreign-key checks and triggers, run side
+by side, and their transactions commit under a short commit lock; DDL,
+`COPY`, `SET`, savepoints and serializable writing commits run alone. Queries, cursors, routines,
 triggers and writes pause during a storage wait and resume where they stopped;
 joins planned as nested loops, hash joins and `Materialize` run as pull nodes
 that do the same. Client commits pause while saving retained cursor inputs
@@ -55,37 +104,53 @@ and checking eligible deferred foreign keys. DDL, `COPY`, PL/pgSQL cursor reads,
 other commit work, replication apply and a few write steps still block the worker
 ([execution model](docs/architecture.md#execution-model)).
 
+The planner is a port of PostgreSQL 18's, and many tests compare its plans,
+costs and `EXPLAIN` figures exactly. `EXPLAIN` now prints the plan pos3ql
+runs, with its own figures, where it used to refuse a shape or figure it could
+not reproduce; hash aggregates are sized by pos3ql's own accounting, and a
+grouping whose hash order pos3ql does not replay returns its rows in key
+order. Values without a PostgreSQL size are sized as pos3ql forms them, and
+the differential harness compares results without an outer `ORDER BY` as
+sets. `EXPLAIN` of every `MERGE` prints the join its executor runs, and
+`EXPLAIN` accepts exactly the statements PostgreSQL's grammar explains. The
+[public interface](#the-public-interface) above retires the rest of that
+goal.
+
 The project's core bet, that commits through object storage give useful
 latency and cost compared with PostgreSQL, is untested: the newest comparison
 (2026-09-23) ran MinIO and SeaweedFS on the benchmark host against an older
-revision, and nothing has been measured on separate machines. Deployment
-measurements are deferred while reader isolation, bounded cleanup and
-resumability are finished.
+revision, and nothing has been measured on separate machines.
 
 ## Milestones
 
-Reader isolation and bounded cleanup lead implementation, followed by
-resumability. Each PR completes a related set of behavior and its tests.
-Compatibility work continues alongside these milestones.
+Each PR completes a related set of behavior and its tests.
 
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | In progress | — |
-| 2 | [Pause and resume every query path](#pause-and-resume-every-query-path) | In progress (pull executor) | — |
-| 3 | [Run SQL on several CPU workers](#run-sql-on-several-cpu-workers) | Not started | 1, 2 |
-| 4 | [Close application compatibility gaps](#close-application-compatibility-gaps) | In progress alongside 1–3 | — |
-| 5 | [Share fixed capacity by demand](#share-fixed-capacity-by-demand) | Partly done | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | Not started | — |
+| 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
+| 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
+| 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
+| 6 | [Share fixed capacity by demand](#share-fixed-capacity-by-demand) | Partly done | — |
+| 7 | [Plan queries for object storage](#plan-queries-for-object-storage) | Not started | 2, deployment baseline |
 | — | [Measure a first deployment baseline](#measure-a-first-deployment-baseline) | Deferred | — |
-| — | [Qualify production deployment](#qualify-production-deployment) | Deferred | 1–5, deployment baseline |
-| — | [Adapt batching and layout with feedback control](#adapt-batching-and-layout-with-feedback-control) | Designed; non-blocking | 5, deployment baseline |
+| — | [Qualify production deployment](#qualify-production-deployment) | Deferred | 1–7, deployment baseline |
+| — | [Adapt batching and layout with feedback control](#adapt-batching-and-layout-with-feedback-control) | Designed; non-blocking | 6, deployment baseline |
 
-Review the milestone order once deployment measurements resume.
+Milestone 2 comes before the workers because it corrects the gates the
+workers must pass and removes work that no longer counts. The workers no
+longer wait for every path to pause: a statement that blocks holds only its
+own worker, and shrinking the pool waits for it (see milestone 3). Pausing
+still matters for the [no-stalls condition](#the-finish-line).
 
 ### Measure a first deployment baseline
 
 **Goal:** a dated, reproducible measurement of commit latency, read latency
 and object-storage cost per transaction against PostgreSQL 18, taken in
-practice on separate machines. It tests the project's core bet.
+practice on separate machines. It tests the project's core bet and supplies
+the figures [object-storage planning](#plan-queries-for-object-storage)
+needs.
 
 **Step 1, on one machine.** Everything here runs on a developer host or
 runner with Docker; it readies the harness so step 2 is a rerun, not a
@@ -131,8 +196,8 @@ been reviewed against it.
 
 **Goal:** a reader finishes with the rows and definitions it selected while
 schema changes, commits and maintenance continue; cleanup never removes
-anything a reader or backup still needs. With pausing, this is a prerequisite
-for several CPU workers.
+anything a reader or backup still needs. This is a prerequisite for several
+CPU workers.
 
 **Remaining:**
 
@@ -168,307 +233,198 @@ keep readers on their selected objects and values, new reads see whole
 commits, and the rollback, savepoint, prepared-transaction, capacity and
 empty-cache recovery tests pass.
 
-### Pause and resume every query path
+### Match PostgreSQL at the public interface
 
-**Goal:** a statement waiting for object storage or another connection's lock
-gives up the CPU worker and later resumes exactly where it stopped. The
-[execution model](docs/architecture.md#execution-model) describes what pauses
-today, and [query planning](docs/query-planning.md#pull-based-join-executor)
-the pull executor.
-
-**Finish the pull executor (in progress), in this order:**
-
-1. [x] The general executor uses the same pull nodes as retained readers for
-   modeled joins. Merge join, `Memoize` and `Unique` pull rows (`997`), and
-   `EXPLAIN ANALYZE` counts their work, including semi-joins that make an
-   input unique (`1000`, `1002`). The push-based runner is gone. The general
-   executor keeps node stores in statement memory so joins of 33 and 130
-   relations fit (`972`, `978`). It runs each `LATERAL` subquery in full per
-   outer row.
-2. [x] Run supported pulled-up subqueries on retained join nodes. `DECLARE`
-   keeps the join's input snapshots and produces rows on `FETCH`. Simple
-   queries and paged portals resume semi and anti joins on cold reads.
-   Merge sorts and semi-join duplicate elimination use statement scratch
-   for their ordering keys (`994` covers the first fetch with a small cursor
-   arena). The next step covers remaining sort, group and `LATERAL` shapes.
-3. [ ] Keep sorts on the `tuplesort` port, `HashAggregate` on `hashagg.rs`
-   and `LATERAL` bodies as subtrees a retained reader can resume. Retained
-   ordered joins keep their input across cold waits and use leased tuplesort
-   runs, bounded heaps and incremental batches. Modeled sequential `LATERAL`
-   scans retain their qualification and constant bounds for each outer row.
-   Their transient cost plans use the statement's planning arena.
-   Grouped joins with a defined output order retain count, integer and Boolean
-   transition states. `HashAggregate` supplies hash order for unordered count
-   groupings over joins with integer or Boolean keys. Early input release in
-   incremental and top-N sorts, sorts that outgrow the leases, hash-order
-   aggregation with variable transition states, and other `LATERAL` plans
-   remain open.
-4. [x] `DECLARE` and PL/pgSQL `OPEN` plan for `cursor_tuple_fraction`;
-   `EXPLAIN DECLARE` shows that plan, adding `Materialize` for a scrollable
-   cursor when its nodes cannot run backward (`995`). The fixture loads the
-   same seed rows in bounded transactions for the 256 KiB forced-spill run.
-5. [ ] Keep grouped and set-operation cursor plans sensitive to the tuple
-   fraction. `EXPLAIN` for scrollable cursors moves InitPlans onto
-   `Materialize`, and `ANALYZE` reports rows from its forward pass (`995`).
-6. [ ] Plan joins of never-analyzed tables with PostgreSQL's search and
-   retire the retained reader's `JoinState` levels and
-   `MAX_RETAINED_SOURCES` eight-item limit. This depends on steps 1–3 so
-   streams and cursors can keep pulling rows.
-
-**Other paths that still block or restart:**
-
-- [ ] A wait inside a write in a function called from a query no longer
-  restarts the statement.
-- [ ] PL/pgSQL cursor reads (`OPEN`, `FETCH`, cursor `FOR` loops) pause on
-  storage reads (their lock waits already do).
-- [ ] A top-level `SELECT` the retained reader cannot hold no longer restarts
-  once per first call of a SQL-language routine (work grows with the square of
-  those calls): retain `DISTINCT` over routine output, grouping sets,
-  groupings whose keys or inputs call routines, correlated subqueries,
-  object-store sorts, sorts over non-volatile routine output, and index-probed
-  joins.
-- [ ] A write whose scan runs a volatile built-in pauses instead of reading
-  its rows synchronously.
-- [ ] Reads after an `AFTER` event's first effect pause (a trigger body that
-  writes, then reads cold data, blocks today).
-- [ ] `AFTER` work (foreign key checks included) of a data-modifying `WITH`
-  main statement, of rule steps inside a routine body, and of writes inside
-  functions called from a restartable statement pauses: give them the step
-  record of their enclosing write's attempt loop. A data-modifying `WITH`
-  main statement's row selection pauses.
-- [ ] A join reading a data-modifying `WITH` query pulls it as PostgreSQL's
-  plan does (a nested loop under `LATERAL`, or a hash join that hashes the
-  other input) instead of reading it whole at its first read.
-- [ ] `INSTEAD OF` view rows, DDL, `COPY`, replication apply and deferred
-  triggers pause on storage reads.
-- [ ] Row progress for data-modifying `WITH` inside routine bodies, so a
-  routine call after their first row change no longer fails with `0A000`
-  (`SQL row expression requires retained write progress`).
-- [ ] `INSERT ... SELECT` from a source calling user routines streams with
-  per-row result storage released once the row is written (today it
-  materializes, and a source larger than the work arena fails with `54000`).
-  Calls in a materialized source's `WHERE`, join conditions, subqueries,
-  aggregate arguments or set-operation branches run per row, so they see rows
-  the statement inserts.
-- [ ] Retained shapes beyond joins: correlated and grouped or bounded
-  subqueries (rewinding a child tree per outer row instead of re-analysing);
-  set operations other than `UNION ALL` (and `UNION ALL` under `ORDER BY`
-  or with volatile or routine-calling expressions). Eligible `UNION ALL`
-  cursors fetch through their branches and can rewind across them;
-  set-returning functions with non-constant arguments, user-defined ones and
-  column definition lists (`jsonb_to_recordset(...) AS t(a int)`).
-- [ ] Object-store sorts stream through a run reader per stream (today a
-  large ordered `SELECT` there spools, and a paged portal over one buffers in
-  `portal_result_bytes`). Declared cursors use the retained sort and read the
-  retained shapes as they fetch instead of running the query at the first
-  read (a scrollable cursor ordered by a non-column expression re-evaluates
-  volatile output; a row-locking cursor over a join locks per fetch).
-- [ ] Retained position checkpoints bound a scrollable cursor's reread when it
-  moves back (today it rereads from the first row).
-- [ ] In object-store mode a join or grouping opens as a stream before it
-  runs: the retained readers report the general executor's analysis errors
-  and resume concurrent cold reads without stalling.
-- [x] Client `COMMIT` and implicit Query and Sync commits retain held cursor
-  input and deferred foreign-key checks across pre-publication waits. Finished
-  cursors and events are kept, and a canceled or expired commit rolls back
-  before staging. Tests hold a real HTTP object read, run a second client,
-  check effects and cursor positions, and recover the commit from object storage
-  after dropping its reply and local data.
-- [ ] Extend pre-publication waits to cursor queries that materialize as a unit,
-  SQL run inside cursor expressions, mixed deferred queues and other deferred
-  constraint work. Carry the progress through PL/pgSQL transaction control,
-  prepared transactions and internal commit callers, including COPY completion.
-
-**Done when:**
-
-- Statements past their first effect no longer block the worker on storage
-  reads; the blocking list in the
-  [execution model](docs/architecture.md#execution-model) is empty except
-  where durable commit order requires it.
-- Resumed work keeps its definitions, inputs, settings, effective user,
-  command visibility, timestamps and deadline. Sequence calls, advisory locks,
-  audit writes and delivered rows happen once, across repeated waits.
-- A failed save leaves the live call usable; internal waits never trigger user
-  error handlers; savepoint boundaries hold.
-- Cancellation, timeout, rollback, disconnect and completion release saved
-  state, inside startup pools (4,096-row results fit the 4 MiB statement
-  arena).
-- Tests with a delayed object-store GET show another client progressing, with
-  empty caches, both transaction modes, both wire protocols, triggers and
-  nested functions, and give PostgreSQL 18's rows, audit writes, sequence
-  values, types, errors and rollback.
-
-### Run SQL on several CPU workers
-
-**Goal:** independent connections use several CPU cores. Each connection keeps
-its command order, and every confirmed transaction stays recoverable.
-
-**Remaining:**
-
-- [ ] A fixed worker pool chosen before startup.
-- [ ] Per-worker temporary execution state; shared rows, definitions, locks
-  and transactions protected without a global statement lock.
-- [ ] Database and account identity, fair queues, cancellation, storage waits
-  and commit order preserved across workers.
-- [ ] Overload returns explicit errors.
-
-**Done when:** read, write and mixed workloads scale with workers and every
-correctness gate passes with several workers.
-
-### Close application compatibility gaps
-
-**Goal:** applications that use supported PostgreSQL 18 features work
-unchanged; anything else fails with an explicit error. This is the complete
-known gap list, in priority order: finish work in progress, then fix results
-that differ from PostgreSQL without an error, then implement features that
-are refused today. A newly found gap goes into its group here or is fixed in
-the PR that finds it.
-
-The [compatibility guide](docs/postgresql-18-compatibility.md) and
-[query planning guide](docs/query-planning.md) describe current behavior.
+**Goal:** every statement pos3ql runs gives PostgreSQL 18's results, errors and
+effects at the [public interface](#the-public-interface); nothing there
+differs without an error; nothing is refused only because pos3ql cannot
+reproduce an internal figure; and no effort goes into the internal figures.
 Fixture numbers refer to `tests/external/differential_exact/`.
 
-#### 1. Finish work in progress
+**Narrow the checks to the public interface:**
 
-- [ ] **TOAST stored forms in routines.** PostgreSQL passes a stored
-  (compressed or out-of-line) datum on unchanged. A function's result
-  (PL/pgSQL `RETURN`, a SQL function's inlined body or result tuple, a folded
-  IMMUTABLE call, a user-defined operator or cast), the arguments a
-  user-defined cast, operator or aggregate transition function is passed,
-  and a procedure's output parameters keep their forms (`998`). A row
-  trigger's `NEW` and `OLD` (a `BEFORE` trigger's `NEW` as `heap_form_tuple`
-  forms it, `OLD` and an `AFTER` trigger's `NEW` as stored, including queued,
-  deferred and engine-moved firings), an explicit domain cast's `VALUE`, an
-  aggregate's transition state, sorted and `DISTINCT` inputs and final
-  function state, and an array constructor element's cast keep theirs
-  (`1010`, `1011`). Written rows in `UPDATE ... FROM`, `MERGE`, view
-  triggers and partition moves keep the forms checked by fixture `1014`.
-  Still open where the form decides a size (`pg_column_size`):
-  - trigger rows on foreign tables, forms passed by logical replication,
-    and a routine write's local variable under automatic custom versus
-    generic plan selection. Forced custom and generic plans carry the
-    forms checked in fixture `1014`;
-  - `VALUE` of a domain checked by a table write, a routine argument's
-    coercion or a validation scan;
-  - a SQL function body that returns a parameter without being inlined: its
-    form depends on PostgreSQL's plan cache, which plans the first five calls
-    of a session with the parameter folded into a detoasted constant and later
-    ones generically with the parameter passed on; and a SQL procedure's or
-    data-modifying SQL function's result row.
-- [ ] **TOAST stored forms in the executor:** the input datum `min`, `max`,
-  `any_value`, `mode`, `percentile_disc` and window value functions return,
-  grouping keys, scalar subqueries, window rows, index-only scans, `RETURNING`
-  rows, a passed value's `varchar(n)` or `char(n)` length coercion, `lz4`, and
-  compression of types other than text, `bytea`, `json`, `xml`, `tsvector`,
-  `path` and `polygon`. `pg_column_size` of such a value, and `relpages`,
-  `ANALYZE` or `CREATE INDEX` over a table storing it, are `0A000`; so are
-  `EXPLAIN (ANALYZE, BUFFERS)` of writing a row TOAST compresses and
-  `pg_column_size` of a short value an aggregate, window function or subquery
-  passes on (PostgreSQL keeps its one-byte header).
-- [ ] **Composite stored forms:** the one-byte header a short composite gets
-  when a sort or materialized CTE forms it into a tuple, or when a stored one
-  passes through a derived table, sort or materialized CTE (pos3ql reports the
-  four-byte one); a derived table's whole-row output PostgreSQL pulls up; a
-  composite column TOAST compresses as a whole (its header holds the row
-  type's OID, which pos3ql assigns differently); a field of an array element
-  (`(v[1]).a`) and the fields of whole rows `array_agg` collects; a dropped
-  column's value in a stored row type that is not fixed-width by-value; an
-  array of composites holding compressed fields inside a stored composite;
-  binary logical replication of an array of a named composite type. Each is
-  `0A000`.
-- [ ] **Index sizes in `pg_class`.** `CREATE INDEX`, `REINDEX`, `VACUUM`,
-  `ANALYZE` and `TRUNCATE` count an index's `relpages` and `reltuples` as
-  PostgreSQL 18.6 does, from the btree its build lays out, and `TRUNCATE`
-  resets them in place only for a table created or truncated in the current
-  subtransaction (`996`). Not yet:
-  a btree grown by inserts has the pages PostgreSQL's page splits and
-  deduplication leave (an index created before 6,000 inserts is costed and
-  counted as built, 8.00 below PostgreSQL's full scan); a hash, GIN, GiST,
-  SP-GiST or BRIN index over rows keeps the counts last measured (0 when
-  never: only their empty layouts are modelled); `VACUUM` recounts entries
-  once dead rows reach 2% of the table's pages, approximating the
-  index-vacuum bypass; `ANALYZE` past its sample counts a partial index's
-  entries exactly where PostgreSQL scales the sample's share; keys repeating
-  under twice on average (`g % 1501` over 3,000 rows) lay out one page larger
-  than `nbtsplitloc`'s choices.
-- [ ] **Aggregate states and sorts:** transition states without a PostgreSQL
-  size (hash aggregates over more than seven grouping columns; `json_agg`,
-  `range_agg`, ordered-set aggregates, `array_agg` of arrays, `min`/`max` of
-  arrays, records and bit strings: `0A000`); `GROUP BY` state streams instead
-  of materializing; the modeled-join grouping sort and incremental sort
-  batches are charged against `work_mem` through the `tuplesort` model; rows
-  beyond the external sorter's first 256 KiB chunk sort ties in PostgreSQL's
-  order (needs `work_mem`-sized run buffers and a streaming merge over up to
-  500 tapes); a bounded sort outgrowing its heap under `EXPLAIN ANALYZE`
-  (`0A000`).
+- [ ] Equal-key rows under `ORDER BY` are compared as groups in every
+  harness (unordered results already compare as sets); a `LIMIT` without
+  `ORDER BY` checks its row count and that each row exists, and an aggregate
+  whose result depends on input order (`string_agg(x, ',')` without its own
+  `ORDER BY`) is rewritten in the fixture with one.
+- [ ] `EXPLAIN` fixtures (200 of the 716 exact fixtures run `EXPLAIN`) check
+  option validation, errors, and that the output has PostgreSQL's format: the
+  text layout, and the node and field names of `FORMAT JSON`, `XML` and
+  `YAML`. Plan shape, costs, rows, `BUFFERS`, memory and sort figures are not
+  compared with PostgreSQL. Fixtures that only compared figures are deleted;
+  pos3ql's own plans are covered by tests of its planner.
+- [ ] Fixtures that compare `relpages`, `reltuples`, `ctid` values, generated
+  OIDs or the physical order of catalog rows check pos3ql's documented values
+  instead. (Done: fixtures no longer compare `pg_column_size` of stored
+  values; it reports pos3ql's formed size.)
 
-#### 2. Results that differ without an error
+**Remove refusals that guard only an internal figure:**
 
-**Query results and row order**
+- [x] `EXPLAIN`, `EXPLAIN ANALYZE`, `BUFFERS` and `VERBOSE` describe the plan
+  pos3ql runs, with its own figures: windows, subplans, partition and
+  inheritance members, foreign members and joins over foreign scans,
+  `ON CONFLICT`, `LATERAL` while `enable_memoize` is on, self-joins and joins
+  outside the join search, writes with subqueries or joined through an index,
+  uninlined SQL functions, parallel-scan candidates, rule actions inserting
+  several rows, hash aggregates and sorts without a PostgreSQL memory figure,
+  bounded sorts, merge joins that spill, and pruning by a subquery value.
+  `VERBOSE` omits an `Output:` line the deparser cannot print; `BUFFERS`
+  counts nothing for pages outside its model. The second `EXPLAIN` path
+  describes the executor's own plan where the ported planner reports a shape
+  outside its model (`Planned::Outside`: index paths it does not cost, more
+  than 32 indexes or conditions, join clauses other than comparisons, trees of
+  more than 256 members) and for joins and writes the join search does not
+  plan; both paths print the plan that runs.
+- [x] `EXPLAIN` of every `MERGE` prints the join its general executor runs:
+  into a view (its base table, filtered by the views) or through `INSTEAD OF`
+  triggers, `ONLY` a partitioned table or a pruning that keeps no member, a
+  target with row security, a source read by its own query (subquery,
+  function, `WITH` query, join, view, row security, inheritance), `ON`
+  conditions with subqueries, a filtered `VALUES` source, and nested loops
+  without statistics. A foreign member raises PostgreSQL's `cannot execute
+  MERGE on relation` error. `MERGE`'s subplans are numbered and attached as
+  PostgreSQL's (`RETURNING`, `ON`, then each action's values and condition,
+  `ON` again for `WHEN NOT MATCHED BY SOURCE`).
+- [x] Join keys and conditions print through the deparser; one it has no text
+  for is an internal error. The join search does not hash a key type the
+  executor cannot hash, so hash joins, `Memoize` and hashed unique-ification
+  never meet one.
+- [x] `EXPLAIN` accepts PostgreSQL 18's `ExplainableStmt` set (`SELECT`,
+  `VALUES`, `TABLE`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, `DECLARE`,
+  `EXECUTE`, `CREATE TABLE AS`, `SELECT INTO`, `CREATE MATERIALIZED VIEW`,
+  `REFRESH MATERIALIZED VIEW`) and raises PostgreSQL's syntax error at the
+  token where any other statement leaves the grammar.
+- [x] A semi or anti join whose condition is an `OR` runs with pos3ql's own
+  estimate instead of failing the query (`join search: ... is not
+  supported`).
+- [x] `CREATE TABLE ... AS EXECUTE name [(arguments)]` runs a prepared
+  `SELECT`, `VALUES` or set query into a new table, with PostgreSQL's order
+  of checks (relation, then statement, arguments, then "prepared statement is
+  not a SELECT"), `IF NOT EXISTS`, column name lists, `WITH NO DATA`
+  (`SELECT 0`) and plan-cache counts; `EXPLAIN [ANALYZE]` prints the prepared
+  statement's plan. `EXPLAIN ANALYZE` of one whose prepared statement is an
+  `INSERT`, `UPDATE`, `DELETE` or `MERGE` runs the write (and the queries its
+  rules add) and fills the table from its `RETURNING` rows; without
+  `RETURNING` the write runs and no table is created, and `WITH NO DATA` runs
+  nothing. PL/pgSQL dynamic `EXECUTE` runs the form; its `USING` values are
+  not the parameters of the prepared statement's arguments.
+- [x] `CREATE TABLE AS` and `CREATE TABLE ... AS EXECUTE` of a query with
+  data-modifying `WITH` queries run them, read or not; a materialized view
+  with one fails with PostgreSQL's `0A000`.
+- [x] A `$n` in a query analysed without parameters raises PostgreSQL's
+  `42P02` "there is no parameter $n" at the `$`: `CREATE VIEW`, and `CREATE
+  TABLE AS` or `CREATE MATERIALIZED VIEW` given no values. A materialized view
+  given `USING` values fails with "materialized views may not be defined
+  using bound parameters"; any other PL/pgSQL dynamic utility command takes
+  `USING` values (`CREATE TABLE AS` reads them).
+- [x] PL/pgSQL `ROW_COUNT` after `CREATE TABLE AS` or `CREATE MATERIALIZED
+  VIEW`, static or dynamic, is the rows it stored (0 for `WITH NO DATA` and
+  `REFRESH MATERIALIZED VIEW`).
+- [x] A static `CREATE TABLE AS` in a PL/pgSQL or SQL routine reads the
+  routine's parameters (`$1` included) and variables, as PostgreSQL binds them
+  as parameters; a materialized view reading one fails with "materialized
+  views may not be defined using bound parameters".
+- [x] `CREATE TABLE AS` with fewer column names than the query renames the
+  first columns; too many raise PostgreSQL's "too many column names were
+  specified".
+- [x] A target-list column takes a keyword as its label without `AS`
+  exactly when PostgreSQL's `BareColLabel` does: `SELECT 1 asc` labels the
+  column `asc`, while `SELECT 1 day` is a syntax error and `CREATE TABLE t AS
+  SELECT 1 WITH NO DATA` reads `WITH NO DATA` instead of a column `with`.
+- [x] An error about a scalar subquery (`UPDATE t SET a = (SELECT '1')`,
+  `INSERT ... VALUES ((SELECT '1'))`) reports PostgreSQL's position, its
+  opening parenthesis, also when a rewrite copied the subquery's query.
+- [x] No query fails because the join search's model lacks a shape (an
+  outside scan, an outer join order, a self-join removal it cannot apply, a
+  parenthesized or full `USING` join it does not read): the executor runs
+  its own join, which `EXPLAIN` prints. An analyzed join of columns with more
+  than 10000 most common values cannot occur (the statistics target's
+  limit) and is an internal error.
+- [x] An uncorrelated subquery in a write's join runs once: `MERGE`'s `ON`,
+  conditions and action values, and `UPDATE`/`DELETE ... FROM` conditions
+  keep one result per statement, and `EXPLAIN ANALYZE` counts it in the
+  subplan `EXPLAIN` prints (a rebound copy of a subquery counts as the
+  original). Subqueries in a `SELECT`'s join conditions are numbered before
+  its `WHERE`'s, as `preprocess_qual_conditions` numbers them.
+- [x] An `UPDATE ... FROM` or `DELETE ... USING` whose condition reads one
+  relation and uncorrelated subqueries runs the planned join `EXPLAIN`
+  prints, its scan filtered by that condition, and `EXPLAIN ANALYZE` counts
+  every node; a correlated subquery still runs the per-target-row scan, whose
+  join `EXPLAIN ANALYZE` prints without counts.
+- [x] `EXPLAIN ANALYZE` of a write rules rewrite into several queries counts
+  its `RETURNING` rows at the query returning them (the original for a `DO
+  ALSO` rule, the rule's action for `DO INSTEAD`), not as zero.
+- [x] A join's scan tests the error-safe conjuncts of its relation that read
+  InitPlans or hashed SubPlans, from `WHERE` and from an inner join's `ON`,
+  where `EXPLAIN` prints them, so `EXPLAIN ANALYZE` counts the rows they
+  remove at that scan as PostgreSQL does.
+- [x] Hash aggregates over more than seven grouping columns, with transition
+  states outside the memory model (`json_agg`, `range_agg`, ordered-set,
+  `array_agg` of arrays, `min`/`max` of arrays, records and bit strings), or
+  after a session ran one under `work_mem` below 1MB, are sized by pos3ql's
+  own accounting against `work_mem`. A grouping or `DISTINCT` whose hash order
+  pos3ql does not replay returns its rows in key order. Hash joins, `Memoize`
+  and hashed unique-ification hash enum, array, range, record and `jsonb`
+  keys with their types' hash functions.
+- [x] `EXPLAIN (ANALYZE, BUFFERS)` of a write that compresses a value works,
+  counting the row as pos3ql forms it.
+- [ ] A btree entry over 2,704 bytes that fits only if PostgreSQL compresses a
+  value whose compression pos3ql does not model (`an entry of index ... is
+  not supported`) is decided without the model, once the index size error
+  becomes pos3ql's own limit.
+- [ ] Unique index builds PostgreSQL would sort in parallel or beyond 64 MB
+  `maintenance_work_mem` report duplicates as PostgreSQL does (`0A000` today).
+- [ ] Error details that name a row position (`index row size ... exceeds
+  btree version 4 maximum 2704`, `989`; the partner row of a GiST exclusion
+  violation) always appear and name pos3ql's position and scan order.
+- [ ] Delete the code that exists only to reproduce internal figures, once no
+  public behavior depends on it: btree
+  page-split and placement models (`nbtsort`, `nbtsplitloc`), heap placement
+  and free-space-map order, `BUFFERS` page models,
+  index `relpages` and `reltuples` counting, and tie order in external sorts.
+  Keep statistics, the join search and the estimates the planner uses to
+  choose plans.
+- [ ] Rewrite the [query planning guide](docs/query-planning.md) to describe
+  pos3ql's own plans, figures and sizes. (The compatibility guide's
+  [large values section](docs/postgresql-18-compatibility.md#large-values-and-their-size-toast)
+  is done: TOAST stored forms are gone; the row-too-big and btree entry
+  errors are decided from the values, and `pg_column_size` reports the formed
+  size.)
+
+**Fix results that differ without an error:**
 
 - [ ] Postponed select lists (`make_sort_input_target`): a volatile or
   routine-calling list runs after the sort and limit (it runs for every input
   row today).
 - [ ] `WITH` queries: a query PostgreSQL runs once runs whole at its first
   read, and a recursive one read by a join runs an iteration at a time, so
-  rows PostgreSQL never computes are evaluated (and can error); a join reads
-  the whole query; a declared cursor runs it at its first `FETCH`; a reader
-  past an earlier stop reruns it (`0A000` when volatile).
+  rows PostgreSQL never computes are evaluated (and can error); a reader past
+  an earlier stop reruns it (`0A000` when volatile).
 - [ ] Derived tables drop unread outputs (`remove_unused_subquery_outputs`):
   `SELECT * FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 10 / t.x) s)` fails on
   a zero `x` today.
-- [ ] Row order: equal-key rows reaching a window sort in quicksort order; a
-  join's `DISTINCT` with an `ORDER BY` on some of its columns; tables whose
-  rows vary in width arrive in PostgreSQL's free-space-map order.
-- [ ] A short value a subquery PostgreSQL does not materialize passes on
-  (`(SELECT a || '' x ... LIMIT 5) s`, a subquery without `FROM`) keeps its
-  four-byte header; `pg_column_size` reports the packed one-byte form today.
+- [ ] A scrollable cursor ordered by a non-column expression evaluates
+  volatile output once per row (it re-evaluates it today); a row-locking
+  cursor over a join locks as PostgreSQL does (per fetch today).
+- [ ] A `WITH` query that one reader of a materialized `INSERT ... SELECT`
+  source reads row by row and a later reader reads whole (an aggregate, a
+  sort or a join over it) runs its calls as the source materializes; in
+  PostgreSQL the first reader's rows see the rows inserted before them:
+  with `f` counting `t`'s rows, `WITH c AS (SELECT f() AS n FROM s) INSERT
+  INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c` gives every `n`
+  the same count. The later reader needs the source's rows to stream rather
+  than materialize.
+- [ ] Constant folding of aggregate arguments, window specifications, `FROM`
+  subqueries, `MERGE` into a view, join conditions inside a parenthesized join
+  and custom plan parameters, where folding decides whether PostgreSQL raises
+  an error or sends a notice before reading rows.
 - [ ] Parameter inference follows PostgreSQL's left-to-right analysis (some
   `42P18` and `42804` cases are accepted today).
 - [ ] `ON CONFLICT DO NOTHING` without a target on a table with a deferrable
   constraint skips a row an earlier arbiter skips (`55000` today).
 
-**Plans and `EXPLAIN` figures**
-
-- [ ] Retire the legacy `EXPLAIN` path: a plan outside the PostgreSQL model
-  either matches PostgreSQL or fails with `0A000`. Today `COSTS OFF` and
-  `EXPLAIN ANALYZE` print pos3ql's own plan for such queries (hashing the
-  second of two relations, nested loops for three or more, sorting before a
-  join's `DISTINCT ... ORDER BY`, `HashAggregate` for a false condition, no
-  flattened distinct union of more than two inputs, `Unique` before `Sort`,
-  `top-N heapsort` reported as `external merge` once input spills).
-- [ ] Join and general `GROUP BY` estimates apply statistics objects.
-- [ ] Parenthesized inner joins follow PostgreSQL's join order instead of the
-  written one (a cross product when an outer join is present or the first
-  members share no condition: over 20 s for 400, 300 and 200 rows).
-- [ ] Never-analyzed tables estimate as `estimate_rel_size` does (ten pages)
-  and size their indexes as `CREATE INDEX` built them (an ordered index scan
-  costs 20 too much on a text-keyed btree of 8,000 rows today).
-- [ ] Stable expressions the model cannot evaluate (user functions) estimate
-  as PostgreSQL does; the selectivity estimate's extra evaluation of a stable
-  call compared with an indexed column is modelled.
-- [ ] Heap placement after large updates (pruned pages, HOT chains).
-- [ ] `BUFFERS`: an index scan read in part counts one page more than
-  PostgreSQL; the visibility map clears every page after any change since
-  `VACUUM`.
-- [ ] Hash value types without a PostgreSQL size (arrays, `jsonb`, ranges,
-  records) in a `Hash` node report pos3ql's bytes.
-- [ ] Generic plan choice compares the generic plan's cost with the custom
-  plans' average (`choose_custom_plan`); today it switches after five
-  executions.
-- [ ] Cumulative counters for `CREATE INDEX`'s heap scan, the heap fetches of
-  bitmap and index-only scans (`idx_tup_fetch`), and partition index scans
-  read only for their order.
-- [ ] Range and multirange histograms; `compute_distinct_stats` for types
-  without an ordering; the binary form of a composite value inside a
-  statistics array (sent as text today).
-- [ ] postgres_fdw: a foreign scan's printed cost (zero today); a join over a
-  `WITH` query reading a foreign table, remote grouping with `DISTINCT`,
-  windows over groups, `LIMIT` with a remote order by grouping keys,
-  postponed volatile expressions and local `GROUP BY` under `LIMIT` follow
-  PostgreSQL's costs.
-
-**Messages, notices and positions**
+**Messages, notices and positions:**
 
 - [ ] Notice and error positions: an `INSERT ... SELECT` output literal, an
   `ARRAY[...]` cast as a whole, PL/pgSQL statements, `''::tsquery` notices,
@@ -513,31 +469,18 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   PostgreSQL does.
 - [ ] `DROP` messages: casts, operator classes and families, extensions,
   policies, triggers, rules, indexes and `DROP OWNED` describe dependents
-  through the `pg_depend` walk, and `pg_event_trigger_dropped_objects` orders
-  every statement's objects by it (a TOAST table's and a dropped column's
-  order included); `DROP COLUMN` with inheritance children reports `cannot
-  drop desired object(s)`; exclusion constraints join the shared `2BP01`
-  report; `DROP ROLE`'s `DETAIL` lists `pg_shdepend` rows in physical order
-  (needs a durable stamp per owner change).
-- [ ] A GiST exclusion violation names the partner PostgreSQL's index scan
-  finds first. The `index row size ... exceeds btree version 4 maximum 2704`
-  error's DETAIL (`989`) names the row's tuple only while the table has had
-  rows inserted and none updated, deleted, rolled back or vacuumed since its
-  statistics were counted, and not for a row `ALTER TABLE` rewrites; an index
-  build names the first oversized row in scan order where PostgreSQL uses key
-  order. These need a heap position (`ctid`) model. A value under 511 bytes
-  passed on compressed is sized as formed (PostgreSQL indexes the compressed
-  datum as it is).
+  through the `pg_depend` walk, and `pg_event_trigger_dropped_objects` lists
+  every statement's objects; `DROP COLUMN` with inheritance children reports
+  `cannot drop desired object(s)`; exclusion constraints join the shared
+  `2BP01` report.
 
-**Catalog contents**
+**Catalog contents:**
 
 - [ ] `pg_prepared_statements` lists protocol statements.
 - [ ] `pg_type` lists `information_schema`'s view row types (needs the pinned
   reference image).
 - [ ] Shipped `pg_description` text of built-in conversions and collations;
   built-in `pg_conversion` rows.
-- [ ] `pg_type`, `pg_operator` and `pg_opfamily` return built-in rows in a
-  fresh cluster's physical order.
 - [ ] `pg_rewrite` lists built-in views' rules (145 `_RETURN` rules,
   `pg_settings_u`, `pg_settings_n`) and has `ev_qual` and `ev_action`.
 - [ ] `pg_trigger` lists the internal `PK_ConstraintTrigger_*` and
@@ -547,24 +490,528 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   attached to the parent's plain unique index instead of building a copy.
 - [ ] `fillfactor` prints as written (`'070'`); view `reloptions` list in the
   order set, with an explicit `security_invoker=false`.
+- [ ] `pg_statistic` and `pg_stats` hold range and multirange histograms and
+  distinct statistics for types without an ordering; a composite value inside
+  a statistics array is sent in binary form (as text today).
 
-**Performance gaps**
+**Done when:** the checks compare only the public interface; no statement is
+refused for an internal figure; the items above are closed; and the client
+suites, differential corpora and regression schedule pass on every native
+target.
 
-- [ ] postgres_fdw join pushdown (`foreign_join_ok`) and estimates for join
-  inputs (a foreign table joined with other relations, under column aliases
-  or in a derived table below a join is read whole, and `EXPLAIN` of it fails
-  with `0A000`); a SQL cursor or PL/pgSQL `FOR` loop over a foreign query
-  fetches only the batches its reads need; a correlated subquery fetches only
-  the columns it reads; InitPlans of `numeric`, character, time and interval
-  types, correlated outer columns and a custom plan's argument values are
-  shipped as parameters.
-- [ ] `\dfS+` over 3,400 routines takes 0.5 s against PostgreSQL's 0.24 s
-  (release builds, one host, 2026-11-13): resolve each call once while
-  planning, and fold a routine's statement once per session.
+### Run SQL on a reloadable pool of CPU workers
 
-#### 3. Features refused today
+**Goal:** independent connections use several CPU cores. The number of SQL
+workers is fixed at startup and can be changed by configuration reload
+without losing work: connections, transactions, cursors, prepared statements
+and running statements continue, and every confirmed transaction stays
+recoverable.
 
-These fail with `0A000` (or the code shown) and need implementing.
+**Settings:**
+
+- `max_sql_workers` (startup only): the threads, stacks and per-worker
+  execution memory reserved at startup. It never grows, so the fixed-memory
+  rule holds.
+- `sql_workers` (reloadable, 1 to `max_sql_workers`): how many workers take
+  work. `SIGHUP` or `SELECT pg_reload_conf()` applies it, as credential reload
+  does today. A value out of range leaves the current count, logs the error
+  and increments a failure counter.
+
+**Example:** a server started with `max_sql_workers = 16` and
+`sql_workers = 4` can move to 12 workers under load and back to 4 at night,
+without dropping a connection. Moving past 16 needs a restart or a
+[controlled replacement](docs/operations.md#controlled-replacement).
+
+**Done:** `max_sql_workers` threads start before the allocator freezes,
+each with the 128 MiB query stack; workers beyond `sql_workers` park and own
+no work. Each reactor turn hands its queued connection steps to the active
+workers as one batch and waits for it, so a connection's next step, or a
+paused statement's resumption, runs on any active worker. An execution
+gate runs reads, DML writers with their foreign-key checks and triggers,
+and the commits of transactions whose steps were all shared as shared steps
+side by side, and every other step exclusively
+([shared and exclusive steps](docs/architecture.md#execution-model)); a
+shared read that reaches an effect reruns exclusively before it, and a
+writer parks there and resumes exclusively. Each connection owns its thread-local engine state
+(published identity, search path, clocks, effect epochs, write-order memos,
+UUIDv7 time; `src/sql/thread_carry.rs`) between steps, each query workspace
+owns its record shapes, and per-step scratch is reserved once per worker.
+`SIGHUP` and `pg_reload_conf()` reread `sql_workers`; `SHOW`, `pg_settings`
+(`sighup` and `postmaster` contexts) and `/metrics` report the workers. A
+server test changes `sql_workers` 1 to 4 under concurrent writes, sequences
+and transactions and checks each happens once. The external suite's server
+runs 4 workers (2 active) and the differential server 4 (3 active);
+`tests/external/sql_workers_stress.py` (CI: torture shard a, 5 ms object
+store) reloads `sql_workers` 1 to 4 to 1 and to invalid values under
+autocommit, transactional, two-phase and cursor load, checks every
+acknowledged write and sequence value once and every read, then kills the
+server under load and checks recovery.
+
+**Remaining:**
+
+- [x] Shared storage and journal: statements, including DDL and its
+  rollback, use `&Storage`; its catalogs, table definitions, ownership and
+  counters are behind their own locks and atomics. Only recovery replay and
+  heap compaction take `&mut Storage`. The journal (`Wal`) has one lock for
+  the durable buffer, which keeps the single commit order, and a lock per
+  transaction stage, claimed by compare-and-swap on its transaction id (lock
+  order: stage, then journal).
+- [x] Split the engine into a shared part and one handle per worker.
+  `EngineShared` (storage, journal, configuration, workspace pool, block
+  reads) is `Send + Sync`, checked at compile time; its counters and
+  generations are atomics, the prepared transactions, notifications and
+  connection counts have their own locks, and the publisher state (commit
+  queue, publication state, in-flight publication, checkpointer, local
+  cleanup, temporary spills, failures, maintenance scratch) is one
+  `Mutex<Publisher>`. Only `&mut Engine` accessors (`publisher`,
+  `maintenance`, `prepared_transactions`, `notify`) lock them, and the guard
+  keeps the handle borrowed, so no engine call can take a lock its caller
+  holds (lock order: publisher, then prepared transactions). Each SQL
+  worker runs its steps on its own `Engine` handle, which holds the step's
+  outputs (pending `COPY`, result stream hand-off, protocol reset) and the
+  query workspace it selected; a workspace moves from the shared pool into
+  the handle and back at the end of the step, so it has one owner at a
+  time. Outputs a step leaves behind (a parked statement's protocol reset)
+  move out with its connection (`HandleCarry`) and back into whichever
+  handle runs the connection's next step. The reactor's handle holds no
+  workspace: its own engine work (subscription apply, logical replication
+  output, detached commits, session teardown) borrows one from the pool
+  between batches, when no step runs, and returns it cleared before the next
+  batch; waiters that work wakes run in a batch after it returns the
+  workspace. A client that sent Terminate and closed its socket is torn down
+  (rollback, temporary relations, locks) before the other events of the
+  reactor turn that saw the close, and Terminate needs no exclusive step,
+  so a query another session sends after a driver's close never sees the
+  closed session's temporary objects. An engine wait (lock, I/O, routine
+  handoff) never becomes an ErrorResponse: the wire's error writers take
+  only a client SQLSTATE, and an engine wait reaching one ends the process.
+  Bind parks on every engine wait, including a snapshot that waits for an
+  installing commit. A reactor I/O failure names its operation
+  (`RunError`). Every reactor registration is removed while its descriptor
+  is still open, since a closed number can name a file another thread opened
+  at once: the server deregisters its own sockets before closing them, and an
+  object request's socket carries its registration (`io::Watched`), which
+  drops first when any thread closes the socket. Queue operations take a
+  borrowed descriptor, nothing deregisters by number, and removing a
+  registration the caller does not hold is an error. A panic on any server thread aborts the process after printing its
+  report, whatever the build's panic strategy, so a dead worker cannot
+  leave the server hung. A parked statement may resume in another workspace,
+  where it is analysed again at other addresses, so the routine invocation
+  log knows each kept uncorrelated subquery (initPlan) by its offset in the
+  workspace's arenas (`NodeIdentity`) and replays it where it first ran.
+- [x] Run reads side by side. A step picks its gate mode before it starts:
+  shared for a read (`SELECT`, set operation, `SHOW`, `EXPLAIN` without
+  row locks or a data-modifying `WITH`) of a connection between messages
+  whose transaction changed nothing, exclusive otherwise and whenever one
+  worker is active. A shared step never upgrades in place (an upgrader
+  holding read guards could deadlock an exclusive waiter); at a volatile or
+  user routine call, `nextval`, a row lock, nested data modification, any
+  other statement or a non-query message it stops, parks
+  (`Extension`/`ExclusiveStep`) and reruns exclusively. That restart is free
+  because a shared step writes no client output before it ends, and every
+  statement effect, journal record and atomic block-read scope asserts it
+  runs exclusively. Every journaled statement effect (routine input
+  preparation, function calls, cursors, dynamic plans, statistics
+  functions) stops a shared read at its one entry, on the simple and
+  extended protocol paths alike, and so does PL/pgSQL's first load in a
+  session, whose placeholder warning a rerun would otherwise drop. A rerun
+  of a request's first statement keeps the parse-time notices the stopped
+  attempt reported and does not report them again. Read-path shared state is lock- or atomic-protected
+  (backend activity, transaction start, snapshot leases, catalog image
+  caches, statistics); per-connection state is keyed by connection. A
+  server test runs four readers beside a writer and checks every result,
+  each committed write's visibility and the shared step count.
+- [x] Give the carried thread-local state owners. The zone table is one
+  read-only process table, each worker installs the engine's error text pool
+  at startup, routine-log numbers come from one process counter, and
+  effect-epoch bumps take process-unique values. Each connection owns its
+  per-session and per-statement values (published identity, search path and
+  visibility, clocks, diagnostics, effect epochs, write-order memos,
+  `EXPLAIN (BUFFERS)` misses, UUIDv7 time) between steps, and the reactor
+  enters them before any engine call it makes for the connection. Each query
+  workspace owns its record shape registry. Storage's spill readers, scan
+  and cursor contexts, value scratch, external sort readers, index and
+  comparison arenas, and the join search pool are reserved once per worker.
+  The block store's read owner and atomic read scopes belong to the calling
+  thread. Collation and domain-graph scratch stay single shared locks (leaf
+  locks, held only within one call).
+- [x] Commit read-only transactions beside reads. `BEGIN`, `COMMIT` and
+  `ROLLBACK` are shared statements; a transaction whose every step was
+  shared commits or rolls back in its shared step under the engine's commit
+  lock, which serializes commits and rollbacks with each other only. Its
+  commit sweep (sequence advances, statistics, index counts) stages
+  revisions, so reads that move those counts meanwhile stay dirty for the
+  next commit. Journal records, journal commits and atomic read scopes
+  assert an exclusive step or the commit lock. A response's durable
+  position comes from the step's own commit (the journal records each
+  thread's last commit position), not the journal position before and after
+  the step. A server test runs four readers' repeatable-read blocks beside a
+  writer; another checks unique-key waits (23505 after the holder commits,
+  success after it rolls back), an update behind `FOR UPDATE` re-checking
+  the committed row in READ COMMITTED, 40001 in REPEATABLE READ, 40P01 for
+  exactly one of two crossed lockers, and concurrent increments kept, all
+  with four workers.
+- [x] Run DML writers side by side. `INSERT`, `UPDATE`, `DELETE`, `MERGE`,
+  data-modifying `WITH` and locking queries run as writing statements in
+  shared steps. What only an exclusive step may do (a volatile call other
+  than a sequence function, a routine called by the statement, DDL)
+  parks a writing statement as a lock wait (`ExclusiveStepLockWait`), and it
+  resumes there exclusively; its rows, row locks and sequence values belong
+  to its own transaction, so nothing reruns. A unique or exclusion check
+  claims its table's keys (`src/storage/key_claims.rs`) until the checked
+  row is published, as PostgreSQL's btree checks under the page lock, so a
+  second inserter waits for the first's transaction and then gets `23505`
+  or proceeds. Row locks use the startup-sized lock table with its
+  wait-for graph (`40P01`). `nextval`/`setval` reserve in one hold of the
+  sequence catalog's lock. `create_large_object` now checks the identifier
+  and claims its slot under one lock hold. Statement effects assert an
+  exclusive step or a writing statement; journal records also accept the
+  commit lock. The server test runs four writers on one row, separate rows,
+  a serial key and a foreign key in autocommit and transaction blocks,
+  asserts they ran in shared steps, and checks unique waits, `FOR UPDATE`
+  re-checks, `40001`, `40P01` and `23503`; the same scenarios give the same
+  results on PostgreSQL 18.7.
+- [x] Commit writing transactions, and run foreign-key checks and
+  triggers, beside other steps. A transaction whose every step was shared
+  changed only rows it owns; it commits in a shared step under the commit
+  lock (`TxnState::commits_shared`). Between admission, validation and
+  installation, another writer cannot touch its rows (they are pending and
+  row-locked), its key and generation preparations are per-row and its own,
+  sequence, index-count and statistics sweeps stage revisions, and readers
+  wait on the admission fence while it installs. The one cross-writer gap,
+  a unique check's committed pass and pending pass straddling the row's
+  publication, is closed by publishing each row under its table's key
+  claim; the commit lock releases the thread's own claims first, so no
+  claim holder waits for it. A shared step that would install a queued
+  commit that must run alone resumes exclusively. Foreign-key checks fire
+  in the writing statement's step and take `FOR KEY SHARE` on the parent
+  row in the lock table, so a parent's delete and a child's insert wait for
+  each other as in PostgreSQL 18; trigger bodies and referential actions
+  write in the same step, and a body reaching anything else (a volatile
+  call, a utility command) parks and resumes exclusively. That includes a
+  domain literal's check calling a volatile function while a body
+  statement or expression binds its checked inputs: in a shared step that
+  call waits before it runs, so the binding runs again from its start on
+  resume, its sequence values replayed. In an exclusive step, a row-lock
+  or object-read wait after one of the binding's check calls completed
+  still fails with `0A000`: the binding keeps no log to resume the calls
+  it finished. A BEFORE STATEMENT trigger, a referential action's
+  included, counts as fired once per table and operation only after its
+  body ran: a firing that waits releases that claim, and the attempt that
+  runs again fires it from the start. A referential action's query has its
+  own invocation log, so a trigger it fires can call PL/pgSQL functions:
+  the call runs on the engine and a wait resumes the action with its
+  finished calls and rows (it failed with `0A000`, `PL/pgSQL functions
+  require a resumable query executor`, before). Server tests run
+  `274_referential_action_queries.sql`'s cascades, in memory and with a
+  forced spill, and cascades whose
+  statement and row trigger bodies wait, on both protocols and four
+  workers, matching PostgreSQL 18.7's notices. Another runs the child's
+  BEFORE and AFTER, statement and row triggers of ON DELETE and ON UPDATE
+  CASCADE, SET NULL and SET DEFAULT, each calling a volatile PL/pgSQL
+  function that raises a notice and inserts a row, for parent changes from
+  plain statements, PL/pgSQL and SQL functions, a data-modifying `WITH`
+  query, `MERGE` and an explicit transaction, matching PostgreSQL 18.7's
+  notices, logged rows and child rows. A trigger body's write running
+  without the engine runs its actions inside the body's firing, which moves
+  to the engine at a routine call; a server test deletes parents from BEFORE
+  and AFTER row trigger bodies whose cascades fire such triggers. A session's
+  deferred constraint triggers fire on the engine at `SET CONSTRAINTS ...
+  IMMEDIATE`, `PREPARE TRANSACTION` and `COMMIT`, so their bodies call
+  PL/pgSQL functions (they failed with `0A000` before); a wait rolls the
+  boundary back to its start with its events re-armed, notices withdrawn and
+  sequence values replayed, and the statement fires them again. A server
+  test runs `INITIALLY DEFERRED` and `DEFERRABLE` triggers through `SET
+  CONSTRAINTS` by name and `ALL`, `COMMIT`, `PREPARE TRANSACTION` with
+  `COMMIT PREPARED` and a failing check's `23514` at `COMMIT`, with bodies
+  that write, raise notices, call a volatile PL/pgSQL function and wait for
+  a row lock, on four workers, in memory and with a forced spill, on both
+  protocols, matching PostgreSQL 18.7. Server tests also run
+  `265_trigger_input_visibility.sql`'s trigger on four workers, in memory
+  and with a forced spill, and a check taking a sequence value before its
+  call waits, matching PostgreSQL 18.7. An `INSERT ... SELECT` source that
+  calls volatile user routines runs its `WHERE`, inner join conditions,
+  derived tables, `WITH` queries read once, `VALUES` lists, views and rule
+  actions row by row with the insert, as PostgreSQL pulls it, so each call
+  sees the rows inserted before it (a rule action's source evaluated every
+  call first before). A
+  data-modifying `WITH` query run whole (in a routine body, a `DO` block, a
+  trigger, a cursor or `CREATE TABLE AS`) keeps its own invocation log and
+  row progress, so its PL/pgSQL calls run on the engine (they failed with
+  `0A000`, `PL/pgSQL functions require a resumable query executor`,
+  before). In a PL/pgSQL body (static or `EXECUTE`), a SQL function, a
+  procedure, a trigger or a `DO` block, an `INSERT ... SELECT` reading a
+  data-modifying `WITH` query directly runs on the engine's driven write as
+  at top level, each row written after the query's step that returned it,
+  `RETURNING ... INTO` stopping after its second row (fixture 1017). A
+  SQL function whose final statement is `WITH ... INSERT ... RETURNING` is
+  accepted (`CREATE FUNCTION` failed with `42P13`), and the statement's row
+  count is its main statement's after the queries that run after it; an
+  attempt that kept the main statement passes its kept `RETURNING` rows to
+  the capture again. A server test runs both, with aggregates, sorts and
+  outer joins computing their input first, on four workers, in memory and
+  with a forced
+  spill, on both protocols, matching PostgreSQL 18.7. A lock waiter
+  whose blocker released between the waiter's check and its wait
+  registration is retried: it reports the lock generation its step began
+  with. The server test runs four writers' autocommit and block commits,
+  serial keys, foreign-key checks and a trigger's insert and asserts no
+  exclusive step ran; parent-delete and child-insert waits give `23503` or
+  succeed exactly as PostgreSQL 18.7 does.
+  A commit that finds every `commit_queue_slots` slot taken (commits
+  awaiting publication or their owners' receipts) waits
+  (`Extension`/`CommitQueueSlot`) for a receipt to return one and then
+  resumes from its staged journal, as one that finds the WAL upload buffer
+  full waits for the pending publication; neither is an error, as in
+  PostgreSQL. A server test commits six sessions through one slot.
+- [x] Unique and foreign-key checks read only the uncommitted rows that may
+  hold their key. Each checked row used to read every uncommitted row of its
+  table, so a bulk insert into a keyed table took quadratic time. A pending
+  key index reserved at startup (`src/storage/pending_keys.rs`) now holds,
+  for each key a check probes, the key hash of every uncommitted row
+  version. The entries are owned by their versions and released with them
+  at commit, rollback and savepoint rollback. A rollback that exposes an
+  image older than the key's first probe rebuilds the key, and every
+  candidate row is compared by its bytes. Unit tests count the rows a
+  check reads: inserting 800 rows after 400 reads at most twice as many,
+  in both transaction modes. The insert of 400 keyed rows used to read
+  79,800 rows.
+- [x] Per-row catalog reads no longer copy whole definitions. Domain,
+  routine, trigger and other catalog lookups read the matching entry in
+  place under one lock hold instead of copying each definition (a domain
+  holds 40 checks, a routine 100 parameters) once per candidate. A scan's
+  index probe finds its statistics among its own table's indexes, not the
+  whole catalog's, and a scanned row decodes against its definition's
+  column types without first filling a 1,664-entry type array. Server tests
+  that waited a fixed 300 ms for a writer to block now wait until
+  `pg_stat_activity` shows the lock wait. Debug-build times on one host
+  (2026-12-03), before and after: `shared_steps_read_beside_each_other_and_writers_stay_exact`
+  29.8 s and 11.5 s, `referential_action_triggers_call_routines` 22.4 s and
+  8.0 s, `writes_keep_progress_across_routine_calls_and_waits` 19.3 s and
+  7.7 s, `copy_from_triggers_call_routines` 16.6 s and 7.3 s,
+  `insert_source_subqueries_and_limits_call_row_by_row` 11.3 s and 6.2 s.
+- [x] Expression and partial unique indexes and exclusion constraints read
+  only the rows that may share a written row's key. The pending key index
+  keys a unique index by its evaluated key, absent for rows outside its
+  predicate, and an exclusion constraint by its `=` elements; committed rows
+  come from the index's value binding, and an exclusion constraint whose `=`
+  elements are plain columns gets one on those columns. Each candidate's
+  predicate and key are evaluated again and compared under the index's
+  equality. A unit test counts the rows compared: 400 rows into a table
+  with all three used to compare 159,600 pairs and now compare at most 1,200,
+  and 800 more after commit at most twice that. Expression and partial
+  unique checks now hold the table's key claim, as plain unique checks do,
+  so two writers cannot both pass the check before either publishes.
+- [x] Text keys hash by their bytes under every collation. A text key under
+  the database collation used to share one hash with every other text key,
+  so a unique probe on a text column read every row. The database
+  collation now breaks the locale's ties bytewise, as PostgreSQL's
+  `varstr_cmp` does for deterministic collations, so equal text is equal
+  bytes; `CREATE COLLATION ... (deterministic = false)` is rejected as
+  PostgreSQL rejects it for providers other than ICU. Value-index
+  generations carry a format flag for the new hash, and older generations
+  are rejected rather than probed.
+- [x] Comparison collations are bound once per query scope. A comparison
+  resolved its operands' collation for every row by looking their columns
+  up by name; each scope now keeps the resolved collation of each
+  comparison it evaluates, keyed by the comparison and the scope's shape.
+- [x] Readers of one table share its publication lock. The lock was an
+  exclusive mutex taken once per row by every walk, so concurrent readers
+  of one table queued on it; it is now a reader-writer lock that only
+  publication changes hold exclusively. Catalog iterators skip entries their
+  caller does not want under one lock hold instead of copying each entry
+  out, and a parameterized nested-loop probe keeps its first probe's index
+  choice and statistics instead of capturing both for every outer row.
+  Debug-build times on one host (2026-12-03) for the five server tests
+  above, in the same order: 6.8 s, 7.2 s, 6.7 s, 6.6 s and 6.1 s.
+- [x] A grouped or windowed query runs its `WHERE` calls once per input row.
+  Grouping and windows scan their input several times, and each scan used to
+  evaluate the conditions again, so `SELECT max(g) FROM s WHERE f() GROUP BY
+  g` called `f` three times per row. Conditions that call a volatile function
+  or a user routine, or read a correlated subquery, now run in the first scan
+  to reach each row, which keeps the verdict in one bit of the statement
+  arena for the later scans (fixture 1016).
+- [x] A `WHERE` evaluates its cheap conditions before its routine calls, as
+  PostgreSQL orders conditions by cost. A user routine called with constant
+  arguments used to cost nothing, so in `x IN (SELECT t.g FROM t WHERE t.g =
+  s.g AND f())` it ran once per row of `t`; it now costs as any routine call
+  and runs once per outer row (fixture 1016).
+- [ ] Run `COPY FROM`, `SET`, savepoints, serializable writing commits and
+  two-phase commit beside other steps. They run exclusively today (and a
+  transaction block runs exclusively after its first such statement):
+  - `COPY FROM STDIN` rows park on a lock wait and run again from the same
+    CopyData message, but each row reads inside an atomic read scope that
+    never yields, so a row cannot park on an object read and resume on
+    another worker; a writing step that reached an exclusive-only action
+    would have nowhere to resume.
+  - `SET` and savepoints change session and transaction state that their
+    rollback and the commit path read; they taint the rest of the block.
+  - A serializable writing commit validates against the conflicts other
+    steps record while they run; validation and publication are not atomic
+    against that recording.
+  - `PREPARE TRANSACTION`, `COMMIT PREPARED` and `ROLLBACK PREPARED` stage
+    lock images and resolve another transaction's state.
+- [ ] Let the reactor serve sockets while steps run, instead of waiting for
+  each batch; cancellation, settings changes, termination and notifications
+  for a running connection then wait in a per-connection mailbox.
+- [ ] Shared rows, definitions, catalog images, locks, transactions,
+  sequences, statistics and caches are protected without a global statement
+  lock; the single publisher keeps durable commit order.
+- [ ] Database and account identity, fair queues, cancellation, timeouts,
+  storage waits and commit order are preserved across workers.
+- [x] Changing `sql_workers`: a retiring worker takes no new step, finishes
+  the step it is running and then parks; added workers unpark and take steps.
+  A reload never cancels, restarts or repeats a statement. Today a change
+  applies between batches, when no step runs; once steps run while the
+  reactor serves sockets, a reload during a change must apply the newest
+  value once the change settles.
+- [ ] Overload returns explicit errors.
+- [x] Report configured and parked workers, per-worker busy time and steps,
+  and reload successes and failures in `/metrics`; `SHOW sql_workers` and
+  `SHOW max_sql_workers` return the values in effect.
+- [ ] Run the `sql::` statement corpus through shared steps in the unit
+  suite, so a statement that reaches an exclusive-only action from a shared
+  step fails locally, not first in the multi-worker differential runs.
+- [ ] Tests: every correctness gate (differential corpora, drivers,
+  regression schedule, MVCC comparison, empty-cache recovery) runs with
+  several workers (done for `run.sh` and `differential.sh` servers; the
+  stand-alone harnesses that write their own configurations still start
+  one). A stress test changes `sql_workers` repeatedly (1 to N to
+  1) under mixed reads, writes, cursors, prepared transactions and delayed
+  object-store GETs. It checks that sequence values, audit writes and
+  delivered rows happen exactly once, and that a crash during a change
+  recovers every confirmed commit. Done: ThreadSanitizer runs the library
+  tests (server, carried state, storage, memory and runtime shards) in CI.
+
+**Done when:** read, write and mixed workloads scale with workers, every
+correctness gate passes with several workers and while their number changes,
+and no work is lost or repeated across reloads.
+
+### Pause and resume the remaining paths
+
+**Goal:** a statement waiting for object storage or another connection's lock
+gives up the CPU worker and later resumes exactly where it stopped. The
+[execution model](docs/architecture.md#execution-model) describes what pauses
+today, and [query planning](docs/query-planning.md#pull-based-join-executor)
+the pull executor. With several workers, a path that still blocks holds one
+worker instead of the server.
+
+**Finish the pull executor (in progress), in this order:**
+
+1. [x] The general executor uses the same pull nodes as retained readers for
+   modeled joins. Merge join, `Memoize` and `Unique` pull rows (`997`), and
+   `EXPLAIN ANALYZE` counts their work, including semi-joins that make an
+   input unique (`1000`, `1002`). The push-based runner is gone. The general
+   executor keeps node stores in statement memory so joins of 33 and 130
+   relations fit (`972`, `978`). It runs each `LATERAL` subquery in full per
+   outer row.
+2. [x] Run supported pulled-up subqueries on retained join nodes. `DECLARE`
+   keeps the join's input snapshots and produces rows on `FETCH`. Simple
+   queries and paged portals resume semi and anti joins on cold reads.
+   Merge sorts and semi-join duplicate elimination use statement scratch
+   for their ordering keys (`994` covers the first fetch with a small cursor
+   arena). The next step covers remaining sort, group and `LATERAL` shapes.
+3. [ ] Keep sorts, `HashAggregate` and `LATERAL` bodies as subtrees a
+   retained reader can resume. Retained ordered joins keep their input across
+   cold waits and use leased sort runs, bounded heaps and incremental batches.
+   Modeled sequential `LATERAL` scans retain their qualification and constant
+   bounds for each outer row. Grouped joins with a defined output order retain
+   count, integer and Boolean transition states. Early input release in
+   incremental and top-N sorts, sorts that outgrow the leases, hash
+   aggregation with variable transition states, `GROUP BY` state that streams
+   instead of materializing, and other `LATERAL` plans remain open.
+4. [x] `DECLARE` and PL/pgSQL `OPEN` plan for `cursor_tuple_fraction`;
+   `EXPLAIN DECLARE` shows that plan, adding `Materialize` for a scrollable
+   cursor when its nodes cannot run backward (`995`). The fixture loads the
+   same seed rows in bounded transactions for the 256 KiB forced-spill run.
+5. [ ] Run every join on pull nodes and retire the retained reader's
+   `JoinState` levels and `MAX_RETAINED_SOURCES` eight-item limit. Depends on
+   step 3 so streams and cursors keep pulling rows.
+
+**Other paths that still block or restart:**
+
+- [ ] A wait inside a write in a function called from a query no longer
+  restarts the statement.
+- [ ] PL/pgSQL cursor reads (`OPEN`, `FETCH`, cursor `FOR` loops) pause on
+  storage reads (their lock waits already do).
+- [ ] A top-level `SELECT` the retained reader cannot hold no longer restarts
+  once per first call of a SQL-language routine (work grows with the square of
+  those calls): retain `DISTINCT` over routine output, grouping sets,
+  groupings whose keys or inputs call routines, correlated subqueries,
+  object-store sorts, sorts over non-volatile routine output, and index-probed
+  joins.
+- [ ] A write whose scan runs a volatile built-in pauses instead of reading
+  its rows synchronously.
+- [ ] Reads after an `AFTER` event's first effect pause (a trigger body that
+  writes, then reads cold data, blocks today).
+- [ ] `AFTER` work (foreign key checks included) of a data-modifying `WITH`
+  main statement, of rule steps inside a routine body, and of writes inside
+  functions called from a restartable statement pauses: give them the step
+  record of their enclosing write's attempt loop. A data-modifying `WITH`
+  main statement's row selection pauses.
+- [ ] A join reading a data-modifying `WITH` query pulls it as a nested loop
+  under `LATERAL` or as a hash join that hashes the other input, instead of
+  reading it whole at its first read.
+- [ ] `INSTEAD OF` view rows, DDL, `COPY`, replication apply and deferred
+  triggers pause on storage reads.
+- [ ] `INSERT ... SELECT` from a source calling user routines streams with
+  per-row result storage released once the row is written (today it
+  materializes, and a source larger than the work arena fails with `54000`).
+- [ ] Retained shapes beyond joins: correlated and grouped or bounded
+  subqueries (rewinding a child tree per outer row instead of re-analysing);
+  set operations other than `UNION ALL` (and `UNION ALL` under `ORDER BY`
+  or with volatile or routine-calling expressions). Eligible `UNION ALL`
+  cursors fetch through their branches and can rewind across them;
+  set-returning functions with non-constant arguments, user-defined ones and
+  column definition lists (`jsonb_to_recordset(...) AS t(a int)`).
+- [ ] Object-store sorts stream through a run reader per stream (today a
+  large ordered `SELECT` there spools, and a paged portal over one buffers in
+  `portal_result_bytes`). Declared cursors use the retained sort and read the
+  retained shapes as they fetch instead of running the query at the first
+  read; a declared cursor over a `WITH` query runs it as it fetches.
+- [ ] Retained position checkpoints bound a scrollable cursor's reread when it
+  moves back (today it rereads from the first row).
+- [ ] In object-store mode a join or grouping opens as a stream before it
+  runs: the retained readers report the general executor's analysis errors
+  and resume concurrent cold reads without stalling.
+- [x] Client `COMMIT` and implicit Query and Sync commits retain held cursor
+  input and deferred foreign-key checks across pre-publication waits. Finished
+  cursors and events are kept, and a canceled or expired commit rolls back
+  before staging. Tests hold a real HTTP object read, run a second client,
+  check effects and cursor positions, and recover the commit from object storage
+  after dropping its reply and local data.
+- [ ] Extend pre-publication waits to cursor queries that materialize as a unit,
+  SQL run inside cursor expressions, mixed deferred queues and other deferred
+  constraint work. Carry the progress through PL/pgSQL transaction control,
+  prepared transactions and internal commit callers, including COPY completion.
+
+**Done when:**
+
+- Statements past their first effect no longer block the worker on storage
+  reads; the blocking list in the
+  [execution model](docs/architecture.md#execution-model) is empty except
+  where durable commit order requires it.
+- Resumed work keeps its definitions, inputs, settings, effective user,
+  command visibility, timestamps and deadline. Sequence calls, advisory locks,
+  audit writes and delivered rows happen once, across repeated waits.
+- A failed save leaves the live call usable; internal waits never trigger user
+  error handlers; savepoint boundaries hold.
+- Cancellation, timeout, rollback, disconnect and completion release saved
+  state, inside startup pools (4,096-row results fit the 4 MiB statement
+  arena).
+- Tests with a delayed object-store GET show another client progressing, with
+  empty caches, both transaction modes, both wire protocols, triggers and
+  nested functions, and give PostgreSQL 18's rows, audit writes, sequence
+  values, types, errors and rollback.
+
+### Implement refused features
+
+**Goal:** applications that use supported PostgreSQL 18 features work
+unchanged; anything else fails with an explicit error. These statements fail
+with `0A000` (or the code shown) today. A newly found gap goes here or into
+[milestone 2](#match-postgresql-at-the-public-interface), or is fixed in the
+PR that finds it. The [compatibility guide](docs/postgresql-18-compatibility.md)
+describes current behavior.
 
 **Built-in audit**
 
@@ -575,122 +1022,21 @@ These fail with `0A000` (or the code shown) and need implementing.
 - [ ] Renaming or moving a built-in function changes its catalog entry: every
   built-in name lookup consults a renamed or moved row.
 
-**Joins**
+**Joins and plans**
 
-- [ ] Other `LATERAL` subqueries in the search: joins, grouping or volatile
-  calls inside them, outer columns read outside their `WHERE`, a target list
-  other than all their columns in order (a kept `Subquery Scan`), `LEFT JOIN
-  LATERAL`, and queries filtering, grouping or ordering by their columns
-  (`EXPLAIN` of them fails while `enable_memoize` is on).
-- [ ] GEQO reclaims each tour's arena memory, as PostgreSQL frees a tour's
-  memory context, so joins up to `max_join_relations` plan in the default
-  statement arena (a 150-relation `USING` chain exhausts 32 MiB today, `54000`),
-  and equivalence classes past 64 (a chain of more than 64 left joins) fit.
-- [ ] Hash join keys of types without a ported hash function (`numeric`):
-  plan them (the search avoids them, and a one-batch table that outgrows its
-  memory fails).
-- [ ] `GROUP BY` of an expression other than a full join's merged column
-  (when costs print); conditions comparing expressions of several relations
-  other than by a mergeable equality (`COALESCE(a.id, 0) < b.id`); an `OR` of
-  join conditions under a semi or anti join (`clauselist_selectivity_or`
-  under `eqjoinsel_semi`), and an `OR` join clause an indexed relation's
-  parameterized scan evaluates (filter or `BitmapOr`); a constant equated with
-  an outer join's column that another outer join nulls.
-- [ ] Merge join over a partly sorted outer input (`Incremental Sort`), over
-  an input in order that is not a plain unfiltered index scan under `EXPLAIN
-  ANALYZE`, and a merge join's spilling sort.
-- [ ] Derived tables kept as subqueries (`SubqueryScan`); a subquery reading
-  `LATERAL` or outer columns is pulled up; a single-relation query drops a
-  trivial `Subquery Scan`; a `LATERAL` subquery prints its own `Filter`; a
-  join condition over a derived table names the `WITH` query's relation.
-- [ ] `UPDATE ... FROM` and `DELETE ... USING` through the search (`EXPLAIN`
-  of one that joins through an index); joined ones reaching foreign rows
-  qualify them in the change loop; a routine reading a joined column is
-  costed as PostgreSQL does.
+- [ ] Joins of many relations plan in the default statement arena: GEQO
+  reclaims each tour's memory (a 150-relation `USING` chain exhausts 32 MiB
+  today, `54000`), and equivalence classes past 64 (a chain of more than 64
+  left joins) fit.
 - [ ] Parenthesized and `USING` joins: a merged column needing a coercion
   (`int` with `bigint`) or merging more than two columns, a member named as a
   later FROM item, a whole-row reference to the join, a `USING` join nested in
   a parenthesized join inside another, `USING ... AS`, nested aliased joins.
-- [ ] Joins outside the search with costs (`810`), including `INSERT`s whose
-  values need uncosted coercions, `INSERT` into a view, a write whose source
-  the planner does not model, a rule action of several `VALUES` rows, a
-  coerced `INSERT` source value and a subquery in `ON CONFLICT`.
-
-**Other plans and `EXPLAIN`**
-
-- [ ] Single-table index paths: non-btree access methods; expression indexes
-  calling a user routine or type after inlining; set-returning SQL functions
-  inlined with a `LATERAL` argument; window `PARTITION BY` over an
-  expression; regular expressions with embedded options or a director
-  (`(?i)`, `***=`); statistics-object MCV lists of other types than those
-  estimated today; sub-partitioned tables whose partitions have index paths;
-  `ORDER BY` of an index expression of a tree; a tree with a foreign member
-  beside indexed members; `Index Searches` of array or skip-array scans over
-  several leaf pages.
-- [ ] Single-table aggregate costing for `DISTINCT`/`ORDER BY` aggregate
-  inputs, user-defined aggregates, expressions over aggregates, `ORDER BY` of
-  an aggregate and grouping by expressions (pos3ql's estimate today, without
-  an error); grouping sets outside the cost model.
-- [ ] `BUFFERS` of scans of the legacy executor and subplans without a page
-  model, of hash joins in batches, and of a scan or InitPlan running a
-  subplan.
-- [ ] Windows: window functions inside expressions or the `ORDER BY`; windows
-  over one relation's groups; merging clauses equal after
-  `optimize_window_clauses`; run conditions (`find_window_run_conditions`); a
-  window sort's `Memory` and tuplestore `Maximum Storage`; `EXPLAIN ANALYZE`
-  of windows over an index scan, under a limit or over a join's groups, and of
-  frames and functions beyond the default and `ROWS UNBOUNDED PRECEDING`
-  frames, `row_number`, `rank`, `dense_rank` and plain aggregates.
-- [ ] Presorted aggregates' sort under `EXPLAIN ANALYZE`.
-- [ ] Hash aggregates: `aset.c`'s recycled executor and transition contexts
-  after a session's hash aggregate under `work_mem` below 1MB (from the next
-  statement on while the bucket array is within 8 kB or a transition value
-  takes more than 1 kB); `EXPLAIN ANALYZE` of one that spills rows holding
-  columns besides its keys, or whose group estimate lies outside the cost
-  model.
-- [ ] Unique index builds PostgreSQL would sort in parallel or beyond 64 MB
-  `maintenance_work_mem` (on duplicates).
-- [ ] Subplans: a correlated subplan in an `OR` or compared with a column;
-  row subqueries as subplans; a correlated subquery of a join; group lines of
-  a window's own incremental sort or one under a `LIMIT`; `ANALYZE` figures
-  of an `ALL` subplan's `Materialize`; a subquery reading a relation named
-  like the query's, or a second reading the same relation (PostgreSQL names
-  it `t_1`); hashing an expression key or joining unique subquery rows
-  instead of probing an index per row.
-- [ ] `WITH` queries in plans: a materialized `WITH` inside a subquery reads
-  enclosing columns (`42P01` today); a `CTE Scan` under a scalar subquery's
-  InitPlan, and a subplan reading an enclosing materialized `WITH`, print
-  figures instead of `(never executed)`; a data-modifying `WITH`'s `INSERT
-  ... SELECT` prints `ANALYZE` figures; an `IN` over a subquery whose `WITH`
-  runs once is pulled up.
-- [ ] `VERBOSE` output lists: joined `UPDATE`/`DELETE` other than one FROM
-  table read sequentially; `MERGE` from `VALUES` with `NOT MATCHED BY SOURCE`
-  or with subqueries in its lists; several-row `INSERT`s omitting columns or
-  using `DEFAULT`; defaulted identity, serial or generated columns; `INSERT
-  ... SELECT ... RETURNING`; `INSERT` into a view; `(record).*` items; a sort
-  below a postponed select list; an `EXISTS` subplan's list. Also per-node
-  `WAL`, trigger time lines, and `Heap Fetches`/`Heap Blocks` on the legacy
-  path.
-- [ ] Partitioned tables and inheritance trees: a member index on a column
-  the query reads; `EXPLAIN ANALYZE` of pruning by a subquery reading an
-  enclosing query; writes with a correlated, set or row subquery or one in
-  `RETURNING`; full or anti join with an emptied partitioned table, outer join
-  with an emptied inheritance tree; a foreign member shipping only some
-  conditions; `VERBOSE` over foreign members; whole-row references to a child
-  with its own columns. Joins and grouping over them use PostgreSQL's
-  methods; an erroring `WHERE` conjunct runs at its scan; a hash join with an
-  empty build reads at most one outer row; a derived table pulled into an
-  outer join prints under PostgreSQL's name.
-- [ ] `MERGE` plans for sources without statistics (PostgreSQL merges them),
-  sources other than a table or `VALUES`, indexes on other columns `ON` reads
-  or on the outer relation's keys, partial or expression indexes, and row
-  security.
-- [ ] `ON CONFLICT DO UPDATE ... WHERE` (`Conflict Filter`) in `EXPLAIN`;
-  inference `WHERE` proves `OR`, `IN` and non-integer ranges as
+- [ ] A materialized `WITH` inside a subquery reads enclosing columns
+  (`42P01` today).
+- [ ] `ON CONFLICT` inference proves `OR`, `IN` and non-integer ranges in its
+  `WHERE` against a partial unique index's predicate, as
   `predicate_implied_by` does.
-- [ ] Constant folding of aggregate arguments, window specifications, `FROM`
-  subqueries, `MERGE` into a view, join conditions inside a parenthesized join
-  and custom plan parameters.
 
 **Rows, records and routines**
 
@@ -711,8 +1057,9 @@ These fail with `0A000` (or the code shown) and need implementing.
 - [ ] A `READ COMMITTED` recheck of a row joined through a `LATERAL` subquery
   or a `UNION ALL` branch that reads tables.
 - [ ] Rule actions reading other relations, and `INSERT`s whose query has
-  volatile output, stream their derived relation; an `INSERT ... SELECT` whose
-  condition and output both call routines interleaves them per row.
+  volatile output, stream their derived relation.
+- [ ] Joined `UPDATE ... FROM` and `DELETE ... USING` reaching foreign rows
+  qualify them in the change loop.
 
 **Schema objects**
 
@@ -736,9 +1083,9 @@ These fail with `0A000` (or the code shown) and need implementing.
 - [ ] `COPY` to or from a server file or program, `COPY ... FREEZE`, and
   `ENCODING` other than UTF8: implement, or record each as an architecture
   boundary in the compatibility guide.
-- [ ] `ANALYZE VERBOSE` and `VACUUM VERBOSE` reports of sampled pages,
-  timing and buffer usage return `0A000`. Maintenance option validation
-  and table selection are covered by `1013` and `1015`.
+- [ ] `ANALYZE VERBOSE` and `VACUUM VERBOSE` reports (pos3ql's own figures in
+  PostgreSQL's message layout). Maintenance option validation and table
+  selection are covered by `1013` and `1015`.
 
 **Logical replication and postgres_fdw**
 
@@ -751,6 +1098,9 @@ These fail with `0A000` (or the code shown) and need implementing.
   ([B-351](BUGS.md)).
 - [ ] libpq options beyond host, hostaddr, port, dbname, user, password,
   connect_timeout, application_name and sslmode (`HV00D`).
+- [ ] A SQL cursor or PL/pgSQL `FOR` loop over a foreign query fetches only
+  the batches its reads need; a correlated subquery fetches only the columns
+  it reads.
 
 **Done when:** every item above is closed or fails with an explicit error
 recorded in the compatibility guide, the built-in audit list covers every
@@ -800,6 +1150,53 @@ lists the shared pools today.
 runtime heap growth occurs, release after errors is safe, and the
 measurement matrix supports any claimed embedded minimum.
 
+### Plan queries for object storage
+
+**Goal:** the planner chooses plans by what reads cost on pos3ql's storage
+tiers (resident rows, block cache, disk cache, object storage), not by
+PostgreSQL's disk-page costs. It keeps PostgreSQL's join search and
+statistics as machinery. Figures come from the
+[deployment baseline](#measure-a-first-deployment-baseline).
+
+**Remaining:**
+
+- [ ] Cost model: object GET latency and request price, ranged and whole-object
+  reads, column groups a query needs, Bloom filter and value-index pruning,
+  cache residency, and read-ahead overlap, each from measured figures with
+  explicit settings.
+- [ ] Estimates the choice depends on: never-analyzed tables, stable
+  expressions the model cannot evaluate, statistics objects in join and
+  `GROUP BY` estimates, and hash table sizes by pos3ql's memory accounting.
+- [ ] Plan shapes that cost too much today: parenthesized inner joins keep
+  the written order, giving a cross product when an outer join is present or
+  the first members share no condition (over 20 s for 400, 300 and 200 rows);
+  merge joins over partly sorted input; hash join keys of every hashable type;
+  `OR` join conditions under semi and anti joins and in parameterized scans.
+- [ ] Generic versus custom plan choice compares costs instead of switching
+  after five executions; grouped and set-operation cursor plans favour first
+  rows by `cursor_tuple_fraction`.
+- [ ] postgres_fdw join pushdown (`foreign_join_ok`), estimates for foreign
+  join inputs (a foreign table joined with other relations is read whole
+  today), remote grouping and ordering under `LIMIT`, and InitPlan values and
+  correlated outer columns shipped as parameters.
+- [ ] Planning work: `\dfS+` over 3,400 routines takes 0.5 s against
+  PostgreSQL's 0.24 s (release builds, one host, 2026-11-13): resolve each
+  call once while planning, and fold a routine's statement once per session.
+- [ ] Exclusion constraints with no `=` element on a plain column, such as
+  `EXCLUDE USING gist (span WITH &&)` or an `=` element on an expression,
+  still compare a written row with every committed row of the table, and a
+  `DEFERRABLE` exclusion constraint does at commit. Narrowing them needs an
+  index that answers overlap and containment, as GiST does in PostgreSQL;
+  a hash names only rows with equal elements. The same holds for a unique
+  index position compared by a user-defined operator class, whose equality
+  is a SQL function with no hash.
+- [ ] Benchmarks show the chosen plans beat the PostgreSQL-cost choices on
+  cold and warm caches at equal resources.
+
+**Done when:** the cost model's inputs are measured and documented, and the
+baseline workloads show plans chosen for object storage at least as fast as
+the PostgreSQL-cost choices.
+
 ### Qualify production deployment
 
 **Goal:** a user can choose hardware and trust failover from published
@@ -810,8 +1207,8 @@ evidence.
 - [ ] A documented, tested replacement procedure from object storage that
   reroutes clients.
 - [ ] Extend the baseline to useful data sizes, joins, large catalogs,
-  maintenance, several workers, logical replicas, delays, recovery and
-  multi-host failover with real client routing.
+  maintenance, several workers and worker-count changes, logical replicas,
+  delays, recovery and multi-host failover with real client routing.
 - [ ] Run each scenario repeatedly on pinned hardware with independent object
   storage and both PostgreSQL controls.
 

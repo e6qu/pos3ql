@@ -133,10 +133,10 @@ impl HttpObjectServer {
                 let (mut stream, request, received) = waiting.swap_remove(index);
                 stream.set_nonblocking(false).unwrap();
                 stream
-                    .set_read_timeout(Some(crate::test_wait::HANG))
+                    .set_read_timeout(Some(crate::test_wait::hang()))
                     .unwrap();
                 stream
-                    .set_write_timeout(Some(crate::test_wait::HANG))
+                    .set_write_timeout(Some(crate::test_wait::hang()))
                     .unwrap();
                 let request = *request;
                 let headers = std::str::from_utf8(&request[..header_end]).unwrap();

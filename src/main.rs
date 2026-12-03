@@ -14,7 +14,7 @@ const SERVER_STARTUP_STACK_BYTES: usize = pos3ql::sql::exec::QUERY_STACK_BYTES;
 
 enum ProcessError {
     Startup(String),
-    EventLoop(std::io::Error),
+    EventLoop(pos3ql::server::RunError),
 }
 
 impl From<String> for ProcessError {
@@ -24,6 +24,15 @@ impl From<String> for ProcessError {
 }
 
 fn main() -> ExitCode {
+    // A panic on any thread (the reactor, an SQL worker) is a fault the
+    // server cannot continue past: report it and abort at once, whatever the
+    // build's panic strategy, so no thread dies alone while the others wait
+    // for it.
+    let report = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        report(info);
+        std::process::abort();
+    }));
     let worker = std::thread::Builder::new()
         .name("pos3ql-server".to_string())
         .stack_size(SERVER_STARTUP_STACK_BYTES)
@@ -39,11 +48,7 @@ fn main() -> ExitCode {
                     ProcessError::EventLoop(error) => {
                         pos3ql::logging::error_args(
                             "process",
-                            format_args!(
-                                "event loop failed: kind={:?} os_error={:?}",
-                                error.kind(),
-                                error.raw_os_error()
-                            ),
+                            format_args!("event loop failed: {error}"),
                         );
                     }
                 }
@@ -339,5 +344,7 @@ fn load_config() -> Result<(Config, Operation), String> {
 fn load_config_file(path: &str) -> Result<Config, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|error| format!("cannot read config '{path}': {error}"))?;
-    Config::parse(&text).map_err(|error| format!("{path}: {error}"))
+    let mut config = Config::parse(&text).map_err(|error| format!("{path}: {error}"))?;
+    config.config_file = path.to_string();
+    Ok(config)
 }

@@ -21,6 +21,10 @@ pub struct SqlPreparedPool {
     slots: Vec<Slot>,
     request: FixedBuf,
     request_owner: Option<RequestInputOwner>,
+    /// The running simple-query request's parse notices reached its output.
+    /// A rerun of its first statement keeps that output, so it must not
+    /// report them again.
+    request_notices: bool,
     pub(crate) routine_inputs: super::type_input_plans::RoutineInputPlans,
     pub(crate) plan_invalidations:
         std::sync::Arc<super::plan_invalidations::LocalPlanInvalidations>,
@@ -140,7 +144,7 @@ impl PreparedTypeOids<'_> {
 }
 
 impl SqlPreparedPool {
-    pub fn budget_bytes(config: &Config) -> usize {
+    pub const fn budget_bytes(config: &Config) -> usize {
         config
             .max_prepared
             .saturating_add(1)
@@ -178,6 +182,7 @@ impl SqlPreparedPool {
             slots,
             request,
             request_owner: None,
+            request_notices: false,
             routine_inputs,
             plan_invalidations: super::plan_invalidations::LocalPlanInvalidations::new(
                 config.routine_input_slots,
@@ -354,7 +359,19 @@ impl SqlPreparedPool {
         Ok(())
     }
 
+    /// Records that the running request reported its parse notices, and
+    /// whether an earlier attempt already had.
+    pub(crate) fn note_request_notices(&mut self) -> bool {
+        core::mem::replace(&mut self.request_notices, true)
+    }
+
+    /// Ends the running request's notice record without its other state.
+    pub(crate) fn end_request_notices(&mut self) {
+        self.request_notices = false;
+    }
+
     pub(crate) fn clear_request_type_inputs(&mut self) {
+        self.request_notices = false;
         self.request_owner = None;
         self.request.clear();
         if let Some(generation) = self.transient_plan.take() {

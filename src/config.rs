@@ -49,6 +49,16 @@ pub struct Config {
     /// the current serialized execution topology, while larger values reserve
     /// private state for the configured worker range.
     pub query_workspace_slots: usize,
+    /// SQL CPU worker threads started at startup, each with its own query
+    /// stack. Startup only; at most `query_workspace_slots`, because every
+    /// running step holds a workspace.
+    pub max_sql_workers: usize,
+    /// Workers that take steps, 1 to `max_sql_workers`. A configuration
+    /// reload rereads it.
+    pub sql_workers: usize,
+    /// The file this configuration was read from, which a reload rereads
+    /// for `sql_workers`. Empty when it came from no file.
+    pub config_file: String,
     /// Authentication: trust | password | md5 | scram-sha-256.
     pub auth: String,
     /// Initial `postgres` role credential for password, MD5, or SCRAM authentication.
@@ -467,6 +477,19 @@ impl Drop for TestDataDirCleanup {
     }
 }
 
+/// An empty directory that no other test in this process shares. Tests run on
+/// parallel threads; a shared directory lets one test remove files another is
+/// opening, and macOS then fails the open with EINVAL rather than ENOENT.
+#[cfg(test)]
+pub(crate) fn unique_test_dir(label: &str) -> std::path::PathBuf {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("pos3ql-{label}-{}-{sequence}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 impl Config {
     /// Role catalog slots: `max_roles` (including `postgres`) plus
     /// PostgreSQL's predefined roles, which are always present.
@@ -492,6 +515,9 @@ impl Config {
             data_dir: "./data".to_string(),
             max_connections: 64,
             query_workspace_slots: 1,
+            max_sql_workers: 1,
+            sql_workers: 1,
+            config_file: String::new(),
             auth: "trust".to_string(),
             password: String::new(),
             conn_recv_buffer_bytes: 64 * KIB,
@@ -763,6 +789,14 @@ impl Config {
                 }
                 "query_workspace_slots" => {
                     config.query_workspace_slots =
+                        parse_count(value).map_err(|m| ConfigError::at(line_no, m))? as usize
+                }
+                "max_sql_workers" => {
+                    config.max_sql_workers =
+                        parse_count(value).map_err(|m| ConfigError::at(line_no, m))? as usize
+                }
+                "sql_workers" => {
+                    config.sql_workers =
                         parse_count(value).map_err(|m| ConfigError::at(line_no, m))? as usize
                 }
                 "max_replication_slots" => {
@@ -1627,6 +1661,31 @@ impl Config {
                 "query_workspace_slots must be between 1 and max_connections".to_string(),
             ));
         }
+        if seen.iter().any(|name| name == "max_sql_workers")
+            && !seen.iter().any(|name| name == "sql_workers")
+        {
+            return Err(ConfigError::at(
+                0,
+                "sql_workers must be set explicitly when max_sql_workers is set".to_string(),
+            ));
+        }
+        if config.max_sql_workers == 0
+            || config.max_sql_workers > config.query_workspace_slots
+            || config.max_sql_workers > MAX_SQL_WORKERS
+        {
+            return Err(ConfigError::at(
+                0,
+                format!(
+                    "max_sql_workers must be between 1 and query_workspace_slots, at most {MAX_SQL_WORKERS}"
+                ),
+            ));
+        }
+        if config.sql_workers == 0 || config.sql_workers > config.max_sql_workers {
+            return Err(ConfigError::at(
+                0,
+                "sql_workers must be between 1 and max_sql_workers".to_string(),
+            ));
+        }
         // Server TLS needs a certificate and a key: refuse a half-configured
         // toggle rather than silently accept plaintext.
         if config.tls_on {
@@ -2400,6 +2459,214 @@ fn parse_size(value: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("size '{value}' overflows"))
 }
 
+/// Most SQL CPU workers a server starts: `/metrics` reports each one.
+pub const MAX_SQL_WORKERS: usize = 64;
+/// Longest configuration file path a reload reopens.
+pub(crate) const CONFIG_PATH_BYTES: usize = 1024;
+/// Longest configuration line a reload inspects for the worker settings.
+const RELOAD_LINE_BYTES: usize = 4096;
+
+/// What a configuration reload found for the SQL worker settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerReload {
+    pub(crate) sql_workers: usize,
+    /// The file names a `max_sql_workers` other than the running one, which
+    /// only a restart applies.
+    pub(crate) max_sql_workers_changed: bool,
+}
+
+/// Why a reload left `sql_workers` unchanged.
+#[derive(Debug)]
+pub(crate) struct ReloadError(pub(crate) crate::util::StackStr<256>);
+
+impl fmt::Display for ReloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0.as_str())
+    }
+}
+
+macro_rules! reload_error {
+    ($($arg:tt)*) => {{
+        let mut message = crate::util::StackStr::<256>::new();
+        let _ = fmt::Write::write_fmt(&mut message, format_args!($($arg)*));
+        ReloadError(message)
+    }};
+}
+
+/// Rereads `sql_workers` (and checks `max_sql_workers`) from the
+/// configuration file at `path` with fixed buffers, for a reload after
+/// startup. Lines follow [`Config::parse`]: `key = value`, `#` comments.
+/// Other settings are not reread; they apply at the next start.
+pub(crate) fn reread_worker_settings(
+    path: &str,
+    running_max_sql_workers: usize,
+) -> Result<WorkerReload, ReloadError> {
+    let mut c_path = [0u8; CONFIG_PATH_BYTES + 1];
+    if path.len() > CONFIG_PATH_BYTES || path.bytes().any(|byte| byte == 0) {
+        return Err(reload_error!(
+            "configuration path is not a path of at most {CONFIG_PATH_BYTES} bytes"
+        ));
+    }
+    c_path[..path.len()].copy_from_slice(path.as_bytes());
+    // libc directly: the standard library copies a long path to the heap.
+    let fd = unsafe { libc::open(c_path.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(reload_error!(
+            "cannot open configuration file: {}",
+            crate::util::IoErrorText(&std::io::Error::last_os_error())
+        ));
+    }
+    struct Close(i32);
+    impl Drop for Close {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+    let _close = Close(fd);
+    let mut scan = WorkerSettingScan::default();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let read = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if read < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(reload_error!(
+                "cannot read configuration file: {}",
+                crate::util::IoErrorText(&error)
+            ));
+        }
+        if read == 0 {
+            break;
+        }
+        for &byte in &chunk[..read as usize] {
+            scan.byte(byte)?;
+        }
+    }
+    scan.finish(running_max_sql_workers)
+}
+
+struct WorkerSettingScan {
+    line: [u8; RELOAD_LINE_BYTES],
+    len: usize,
+    overflow: bool,
+    line_no: usize,
+    sql_workers: Option<u32>,
+    max_sql_workers: Option<u32>,
+}
+
+impl Default for WorkerSettingScan {
+    fn default() -> Self {
+        Self {
+            line: [0; RELOAD_LINE_BYTES],
+            len: 0,
+            overflow: false,
+            line_no: 1,
+            sql_workers: None,
+            max_sql_workers: None,
+        }
+    }
+}
+
+impl WorkerSettingScan {
+    fn byte(&mut self, byte: u8) -> Result<(), ReloadError> {
+        if byte != b'\n' {
+            if self.len == self.line.len() {
+                self.overflow = true;
+            } else {
+                self.line[self.len] = byte;
+                self.len += 1;
+            }
+            return Ok(());
+        }
+        self.end_line()?;
+        self.line_no += 1;
+        Ok(())
+    }
+
+    fn end_line(&mut self) -> Result<(), ReloadError> {
+        let line_no = self.line_no;
+        let len = core::mem::take(&mut self.len);
+        let overflow = core::mem::take(&mut self.overflow);
+        let bytes = &self.line[..len];
+        let text = match core::str::from_utf8(bytes) {
+            Ok(text) => text,
+            // A cut long line may end inside a character; its key is whole.
+            Err(error) if overflow => {
+                core::str::from_utf8(&bytes[..error.valid_up_to()]).expect("valid prefix")
+            }
+            Err(_) => return Err(reload_error!("config line {line_no}: not UTF-8")),
+        };
+        if overflow {
+            // A line longer than the buffer may only set another setting.
+            let prefix = text.split('#').next().unwrap_or("");
+            return match prefix.split_once('=') {
+                Some((key, _)) if !matches!(key.trim(), "sql_workers" | "max_sql_workers") => {
+                    Ok(())
+                }
+                _ if prefix.len() < text.len() && prefix.trim().is_empty() => Ok(()),
+                _ => Err(reload_error!(
+                    "config line {line_no}: longer than {RELOAD_LINE_BYTES} bytes"
+                )),
+            };
+        }
+        let line = text.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            return Ok(());
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            return Err(reload_error!("config line {line_no}: expected key = value"));
+        };
+        let key = key.trim();
+        let target = match key {
+            "sql_workers" => &mut self.sql_workers,
+            "max_sql_workers" => &mut self.max_sql_workers,
+            _ => return Ok(()),
+        };
+        if target.is_some() {
+            return Err(reload_error!(
+                "config line {line_no}: duplicate setting '{key}'"
+            ));
+        }
+        let value = value.trim();
+        *target = Some(
+            value
+                .parse()
+                .map_err(|_| reload_error!("config line {line_no}: invalid count '{value}'"))?,
+        );
+        Ok(())
+    }
+
+    fn finish(mut self, running_max_sql_workers: usize) -> Result<WorkerReload, ReloadError> {
+        if self.len != 0 || self.overflow {
+            self.end_line()?;
+        }
+        let max_sql_workers_changed =
+            self.max_sql_workers.map_or(1, |max| max as usize) != running_max_sql_workers;
+        let sql_workers = match (self.sql_workers, self.max_sql_workers) {
+            (Some(value), _) => value as usize,
+            (None, Some(_)) => {
+                return Err(reload_error!(
+                    "sql_workers must be set explicitly when max_sql_workers is set"
+                ));
+            }
+            (None, None) => 1,
+        };
+        if sql_workers == 0 || sql_workers > running_max_sql_workers {
+            return Err(reload_error!(
+                "sql_workers = {sql_workers} is outside 1 to max_sql_workers ({running_max_sql_workers})"
+            ));
+        }
+        Ok(WorkerReload {
+            sql_workers,
+            max_sql_workers_changed,
+        })
+    }
+}
+
 fn parse_count(value: &str) -> Result<u32, String> {
     value
         .trim()
@@ -2962,6 +3229,132 @@ sql_arena_bytes = 4096
                 "query_workspace_slots must be between 1 and max_connections"
             );
         }
+    }
+
+    const REQUIRED_CAPACITIES: &str = "\ntransaction_mode = mvcc\ncatalog_history_bytes = 16MiB\nrow_history_slots = 65536\nrow_overlay_slots = 8192\nrow_work_bytes = 8MiB\nrow_work_leases = 128\nexecution_control_bytes = 256KiB\nexecution_control_leases = 256\ndefinition_image_slots = 256\ntable_metadata_bytes = 64MiB\ntable_metadata_leases = 8192\nstatistics_bytes = 1MiB\nstatistics_leases = 1024\nresult_spool_bytes = 16MiB\nresult_spool_leases = 64\nplan_build_bytes = 16MiB\nplan_build_leases = 64\nresult_stream_bytes = 256KiB\nresult_stream_slots = 2\nindex_statistics_slots = 4096\ntrigger_event_spill_bytes = 0\nerror_text_bytes = 1MiB\nerror_text_leases = 64\n";
+
+    #[test]
+    fn sql_workers_are_explicit_and_bounded_by_workspaces() {
+        let defaults = Config::parse(REQUIRED_CAPACITIES).unwrap();
+        assert_eq!((defaults.max_sql_workers, defaults.sql_workers), (1, 1));
+        let config = Config::parse(&format!(
+            "query_workspace_slots = 8\nmax_sql_workers = 8\nsql_workers = 3\n{REQUIRED_CAPACITIES}"
+        ))
+        .unwrap();
+        assert_eq!((config.max_sql_workers, config.sql_workers), (8, 3));
+        for (text, message) in [
+            (
+                "query_workspace_slots = 8\nmax_sql_workers = 8\n",
+                "sql_workers must be set explicitly when max_sql_workers is set",
+            ),
+            (
+                "query_workspace_slots = 2\nmax_sql_workers = 3\nsql_workers = 1\n",
+                "max_sql_workers must be between 1 and query_workspace_slots, at most 64",
+            ),
+            (
+                "max_connections = 128\nquery_workspace_slots = 65\nmax_sql_workers = 65\nsql_workers = 1\n",
+                "max_sql_workers must be between 1 and query_workspace_slots, at most 64",
+            ),
+            (
+                "query_workspace_slots = 4\nmax_sql_workers = 0\nsql_workers = 1\n",
+                "max_sql_workers must be between 1 and query_workspace_slots, at most 64",
+            ),
+            (
+                "query_workspace_slots = 4\nmax_sql_workers = 4\nsql_workers = 5\n",
+                "sql_workers must be between 1 and max_sql_workers",
+            ),
+            (
+                "query_workspace_slots = 4\nmax_sql_workers = 4\nsql_workers = 0\n",
+                "sql_workers must be between 1 and max_sql_workers",
+            ),
+            (
+                "sql_workers = 2\n",
+                "sql_workers must be between 1 and max_sql_workers",
+            ),
+        ] {
+            let error = Config::parse(&format!("{text}{REQUIRED_CAPACITIES}")).unwrap_err();
+            assert_eq!(error.message, message, "{text}");
+        }
+    }
+
+    #[test]
+    fn reload_rereads_sql_workers_with_fixed_buffers() {
+        let path = std::env::temp_dir().join(format!(
+            "pos3ql-reload-sql-workers-{}.conf",
+            std::process::id()
+        ));
+        let path_text = path.to_str().unwrap().to_owned();
+        let reread = |text: &str, max: usize| {
+            std::fs::write(&path, text).unwrap();
+            crate::mem::guard::forbid_alloc(|| reread_worker_settings(&path_text, max))
+        };
+        let long_value = "x".repeat(RELOAD_LINE_BYTES + 10);
+        assert_eq!(
+            reread(
+                &format!(
+                    "# comment\nmax_sql_workers = 8 # started\npassword = {long_value}\nsql_workers=5"
+                ),
+                8
+            )
+            .unwrap(),
+            WorkerReload {
+                sql_workers: 5,
+                max_sql_workers_changed: false,
+            }
+        );
+        assert_eq!(
+            reread("max_sql_workers = 16\nsql_workers = 2\n", 8).unwrap(),
+            WorkerReload {
+                sql_workers: 2,
+                max_sql_workers_changed: true,
+            }
+        );
+        assert_eq!(
+            reread("listen_addr = 127.0.0.1:5433\n", 1).unwrap(),
+            WorkerReload {
+                sql_workers: 1,
+                max_sql_workers_changed: false,
+            }
+        );
+        for (text, message) in [
+            (
+                "max_sql_workers = 8\nsql_workers = 9\n",
+                "sql_workers = 9 is outside 1 to max_sql_workers (8)",
+            ),
+            (
+                "max_sql_workers = 8\nsql_workers = 0\n",
+                "sql_workers = 0 is outside 1 to max_sql_workers (8)",
+            ),
+            (
+                "max_sql_workers = 8\n",
+                "sql_workers must be set explicitly when max_sql_workers is set",
+            ),
+            (
+                "sql_workers = 2\nsql_workers = 3\n",
+                "config line 2: duplicate setting 'sql_workers'",
+            ),
+            (
+                "sql_workers = many\n",
+                "config line 1: invalid count 'many'",
+            ),
+            ("max_sql_workers 8\n", "config line 1: expected key = value"),
+        ] {
+            let error = reread(text, 8).unwrap_err();
+            assert_eq!(error.0.as_str(), message, "{text}");
+        }
+        let long_key = format!("sql_workers = {}\n", "1".repeat(RELOAD_LINE_BYTES));
+        assert_eq!(
+            reread(&long_key, 8).unwrap_err().0.as_str(),
+            "config line 1: longer than 4096 bytes"
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert!(
+            reread_worker_settings(&path_text, 8)
+                .unwrap_err()
+                .0
+                .as_str()
+                .starts_with("cannot open configuration file")
+        );
     }
 
     #[test]

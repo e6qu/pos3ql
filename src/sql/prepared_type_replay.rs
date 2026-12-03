@@ -11,7 +11,7 @@ use crate::storage::{
 use crate::wal::WalOp;
 
 pub(super) fn stage_type_record(
-    storage: &mut Storage,
+    storage: &Storage,
     transaction: &mut TxnState,
     operation: &WalOp<'_>,
     _record_lsn: u64,
@@ -398,7 +398,7 @@ fn missing(kind: &str) -> SqlError {
 }
 
 fn stage_domain(
-    storage: &mut Storage,
+    storage: &Storage,
     transaction: &mut TxnState,
     slot: usize,
     definition: &DomainDef,
@@ -447,7 +447,7 @@ fn stage_domain(
 }
 
 fn stage_composite(
-    storage: &mut Storage,
+    storage: &Storage,
     transaction: &mut TxnState,
     slot: usize,
     definition: &CompositeDef,
@@ -482,7 +482,7 @@ fn stage_composite(
 
 #[allow(clippy::too_many_arguments)]
 fn stage_enum(
-    storage: &mut Storage,
+    storage: &Storage,
     transaction: &mut TxnState,
     slot: usize,
     created_at: u64,
@@ -517,7 +517,7 @@ fn stage_enum(
 }
 
 fn stage_enum_identity(
-    storage: &mut Storage,
+    storage: &Storage,
     transaction: &mut TxnState,
     schema: &str,
     name: &str,

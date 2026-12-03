@@ -343,7 +343,7 @@ mod tests {
             assert!(first_block.payload.iter().all(|byte| *byte == b'a'));
             assert!(second_block.payload.iter().all(|byte| *byte == b'b'));
             reply(&mut second, "second");
-            held.recv_timeout(crate::test_wait::HANG).unwrap();
+            held.recv_timeout(crate::test_wait::hang()).unwrap();
             reply(&mut first, "first");
         });
         let capacity = 2 * super::super::BLOCK_SIZE;

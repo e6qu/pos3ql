@@ -3,6 +3,9 @@
 //! One scan collects the distinct group keys, a second folds each group's
 //! aggregates, and `HAVING` filters the result — sort-based throughout, so no
 //! hash table is needed and no key encoding has to survive between phases.
+//! The passes read the same input rows in the same order; a `WHERE` condition
+//! a pass cannot repeat (a volatile or routine call, a correlated subquery)
+//! runs once per input row, and later passes reuse its verdict.
 //! `GROUPING SETS` (and the `ROLLUP` / `CUBE` spellings) run this per set, with
 //! the columns a set collapses reading NULL.
 
@@ -14,7 +17,6 @@ use crate::sql::eval::{ColumnLookup, EvalHooks, SqlError, eval_full, sqlstate};
 use crate::sql::types::{ColType, Datum};
 use crate::sql_err;
 use crate::stack_format;
-use crate::storage::StoredForm;
 
 use crate::sql::exec::MAX_PROJ;
 
@@ -45,38 +47,186 @@ pub(super) fn compare_group_rows(
     Ok(core::cmp::Ordering::Equal)
 }
 
-/// With correlated subqueries in WHERE, the filter cannot run inside
-/// `scan_source` (their values change per row): apply WHERE to this row, its
-/// correlated subqueries running as the condition reaches them. With none
-/// this is a no-op (the scan already filtered).
-pub(super) fn row_passes_correlated_where<'a>(
-    where_correlated: &'a [&'a Expr<'a>],
-    where_clause: Option<&'a Expr<'a>>,
-    arena: &'a Arena,
-    params: &[Datum<'a>],
-    hooks: &EvalHooks<'_, 'a>,
-    row: &JoinRow<'_, 'a, '_>,
-    outer: Option<&dyn ColumnLookup<'a>>,
-) -> Result<bool, SqlError> {
-    if where_correlated.is_empty() {
-        return Ok(true);
+/// The `WHERE` conditions a grouping evaluates per input row outside its
+/// scans: those reading a correlated subquery, and those calling a volatile
+/// function or a user routine. Every pass reads the same rows in the same
+/// order, so the first pass to reach a row keeps its verdict and the later
+/// passes reuse it: each call runs once per input row, as in PostgreSQL's
+/// single read of the aggregate's input. The verdicts take a bit per row of
+/// the persistent tail; exhausting it is the arena's named error.
+pub(crate) struct InputFilter<'a> {
+    /// The correlated subqueries the `WHERE` reads.
+    correlated: &'a [&'a Expr<'a>],
+    /// The conditions with calls, which the scans do not apply.
+    calls: Option<&'a Expr<'a>>,
+    /// What runs per row: the whole `WHERE` when it reads a correlated
+    /// subquery, otherwise the conditions with calls.
+    condition: Option<&'a Expr<'a>>,
+    verdicts: core::cell::RefCell<ArenaList<'a, u64>>,
+    rows: core::cell::Cell<usize>,
+    next: core::cell::Cell<usize>,
+}
+
+impl<'a> InputFilter<'a> {
+    /// The filter for `statement`'s `WHERE`, and the statement whose
+    /// `WHERE` keeps only the conditions the scans may repeat.
+    pub(crate) fn split(
+        statement: &'a Select<'a>,
+        storage: &Storage,
+        txid: u32,
+        correlated: &[&'a Expr<'a>],
+        arena: &'a Arena,
+    ) -> Result<(&'a Select<'a>, Self), SqlError> {
+        let whole = statement.where_clause;
+        let correlated = correlated_in_expression(whole, correlated, arena)?;
+        let (statement, calls) = split_call_conditions(statement, storage, txid, arena)?;
+        let condition = if correlated.is_empty() { calls } else { whole };
+        let filter = Self {
+            correlated,
+            calls,
+            condition,
+            verdicts: core::cell::RefCell::new(ArenaList::new_persistent(arena)),
+            rows: core::cell::Cell::new(0),
+            next: core::cell::Cell::new(0),
+        };
+        Ok((statement, filter))
     }
-    let base = hooks.subs.expect("outer subqueries prepared");
-    // Only the verdict escapes: the subqueries' values and the condition's
-    // scratch are reclaimed even when the scan keeps each row's allocations.
-    let mark = arena.mark();
-    let passes = super::subquery::correlated_where_passes(
-        base,
-        where_clause,
-        row,
-        outer,
-        arena,
-        params,
-        hooks,
-    );
-    // SAFETY: nothing the evaluation allocated escapes its verdict.
-    unsafe { arena.rewind_to(mark) };
-    passes
+
+    /// The correlated subqueries the `WHERE` reads; the scans skip the
+    /// conditions that read them.
+    pub(super) fn correlated(&self) -> &'a [&'a Expr<'a>] {
+        self.correlated
+    }
+
+    /// The conditions with calls, which the scans do not apply.
+    pub(super) fn calls(&self) -> Option<&'a Expr<'a>> {
+        self.calls
+    }
+
+    /// A pass starts reading the input from its first row.
+    pub(super) fn start_pass(&self) {
+        self.next.set(0);
+    }
+
+    /// Whether the pass's next input row passes the conditions.
+    pub(super) fn passes(
+        &self,
+        arena: &'a Arena,
+        params: &[Datum<'a>],
+        hooks: &EvalHooks<'_, 'a>,
+        row: &JoinRow<'_, 'a, '_>,
+        outer: Option<&dyn ColumnLookup<'a>>,
+    ) -> Result<bool, SqlError> {
+        let Some(condition) = self.condition else {
+            return Ok(true);
+        };
+        let index = self.next.get();
+        self.next.set(index + 1);
+        let (word, bit) = (index / 64, 1u64 << (index % 64));
+        if index < self.rows.get() {
+            let verdicts = self.verdicts.borrow();
+            return Ok(verdicts.borrowed_slice()[word] & bit != 0);
+        }
+        if index != self.rows.get() {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a grouping pass skipped input rows"
+            ));
+        }
+        // Only the verdict escapes: the subqueries' values and the
+        // condition's scratch are reclaimed even when the scan keeps each
+        // row's allocations.
+        let mark = arena.mark();
+        let verdict = match hooks.subs {
+            Some(base) => super::subquery::correlated_where_passes(
+                base,
+                Some(condition),
+                row,
+                outer,
+                arena,
+                params,
+                hooks,
+            ),
+            None => super::plan::where_passes(
+                condition,
+                arena,
+                params,
+                &super::scan::Chained { inner: row, outer },
+                hooks,
+            ),
+        };
+        // SAFETY: nothing the evaluation allocated escapes its verdict.
+        unsafe { arena.rewind_to(mark) };
+        let passes = verdict?;
+        let mut verdicts = self.verdicts.borrow_mut();
+        if bit == 1 {
+            verdicts.push(0).map_err(|_| arena_full())?;
+        }
+        if passes {
+            verdicts.as_mut_slice().map_err(|_| arena_full())?[word] |= bit;
+        }
+        self.rows.set(index + 1);
+        Ok(passes)
+    }
+}
+
+/// Splits the `WHERE` conjuncts that call a volatile function or a user
+/// routine out of `statement`: the scans apply the rest, and an
+/// [`InputFilter`] runs these once per input row.
+fn split_call_conditions<'a>(
+    statement: &'a Select<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<(&'a Select<'a>, Option<&'a Expr<'a>>), SqlError> {
+    let Some(predicate) = statement.where_clause else {
+        return Ok((statement, None));
+    };
+    let calls = |expression: &Expr<'_>| {
+        expression
+            .find_function(&|name, arity| {
+                crate::sql::ast::is_volatile_function(name)
+                    || storage.has_non_aggregate_routine_candidate(name, arity, txid)
+            })
+            .is_some()
+    };
+    if !calls(predicate) {
+        return Ok((statement, None));
+    }
+    let mut conjuncts = [predicate; super::plan::MAX_CONJUNCTS];
+    let mut count = 0;
+    if !super::plan::flatten_and(predicate, &mut conjuncts, &mut count) {
+        conjuncts[0] = predicate;
+        count = 1;
+    }
+    let and = |left: Option<&'a Expr<'a>>, right: &'a Expr<'a>| -> Result<_, SqlError> {
+        Ok(Some(match left {
+            None => right,
+            Some(left) => &*arena
+                .alloc(Expr::Binary {
+                    source_position: crate::sql::ast::SourcePosition::UNKNOWN,
+                    operator: crate::sql::ast::BinaryOp::And,
+                    left,
+                    right,
+                })
+                .map_err(|_| arena_full())?,
+        }))
+    };
+    let (mut kept, mut deferred) = (None, None);
+    for conjunct in &conjuncts[..count] {
+        if calls(conjunct) {
+            deferred = and(deferred, conjunct)?;
+        } else {
+            kept = and(kept, conjunct)?;
+        }
+    }
+    let statement = arena
+        .alloc(Select {
+            where_clause: kept,
+            ..*statement
+        })
+        .map_err(|_| arena_full())?;
+    Ok((statement, deferred))
 }
 
 /// The outer-row lookup for a correlated subquery re-evaluated per GROUP:
@@ -95,17 +245,6 @@ struct GroupRow<'g, 's, 'd, 'a> {
 }
 
 impl<'a> ColumnLookup<'a> for GroupRow<'_, '_, '_, 'a> {
-    fn stored_form(
-        &self,
-        qualifier: Option<&str>,
-        name: &str,
-    ) -> Result<Option<crate::storage::StoredForm>, crate::sql::eval::SqlError> {
-        // This row does not keep its values' stored forms.
-        Ok(crate::sql::toast::unknown_form(
-            &self.lookup(qualifier, name)?,
-        ))
-    }
-
     fn outer_aggregate(&self, call: *const Expr<'_>) -> Option<Datum<'a>> {
         self.aggregates
             .iter()
@@ -197,7 +336,7 @@ pub(super) fn groups_for_mask<'a>(
     hooks: &EvalHooks<'_, 'a>,
     scan_where: Option<&'a Expr<'a>>,
     correlated: &'a [&'a Expr<'a>],
-    where_correlated: &'a [&'a Expr<'a>],
+    filter: &InputFilter<'a>,
     outer: Option<&dyn ColumnLookup<'a>>,
     mask: GroupingSet<'a>,
     group_collations: &[Collation],
@@ -242,7 +381,7 @@ pub(super) fn groups_for_mask<'a>(
         // between the keys and the input position.
         let input_columns =
             if input_sort.measured() && !grouping_sort_is_keys(statement, agg_nodes, mask) {
-                Some(grouping_input_columns(statement, agg_nodes)?)
+                grouping_input_columns(statement, agg_nodes)?
             } else {
                 None
             };
@@ -250,7 +389,7 @@ pub(super) fn groups_for_mask<'a>(
         if input_sort.measured() {
             let columns: [usize; GROUPING_INPUT_WIDTH] = core::array::from_fn(|column| column);
             sorter.size_as_postgres(
-                instrument::SortTuples::new(Some(&columns[..sorted_width]), 0, false),
+                instrument::SortTuples::new(Some(&columns[..sorted_width]), 0, false)?,
                 None,
                 txid,
             );
@@ -269,6 +408,7 @@ pub(super) fn groups_for_mask<'a>(
         let mut at = 0u32;
         // Keying the rows is not one of the plan's scans; the update pass is.
         let _keying = instrument::suspend();
+        filter.start_pass();
         super::join_exec::scan_statement_source(
             statement,
             true,
@@ -284,15 +424,7 @@ pub(super) fn groups_for_mask<'a>(
             pax_demand,
             planned,
             &mut |row| {
-                if !row_passes_correlated_where(
-                    where_correlated,
-                    statement.where_clause,
-                    arena,
-                    params,
-                    hooks,
-                    row,
-                    outer,
-                )? {
+                if !filter.passes(arena, params, hooks, row, outer)? {
                     return Ok(true);
                 }
                 let _row_binding = super::subquery::bind_correlated_row(
@@ -330,7 +462,6 @@ pub(super) fn groups_for_mask<'a>(
                             blocks,
                             sorted_width + 1,
                             |i| {
-                                // Grouped rows read back without their forms.
                                 let value = if i < n_keys {
                                     key_vals[i]
                                 } else if i < sorted_width {
@@ -338,7 +469,7 @@ pub(super) fn groups_for_mask<'a>(
                                 } else {
                                     Datum::Int4(row_idx as i32)
                                 };
-                                Ok((value, StoredForm::Inline))
+                                Ok(value)
                             },
                             &mut compare,
                         )
@@ -404,7 +535,7 @@ pub(super) fn groups_for_mask<'a>(
             && input_sort.measured()
             && !grouping_sort_is_keys(statement, agg_nodes, mask)
         {
-            Some(grouping_input_columns(statement, agg_nodes)?)
+            grouping_input_columns(statement, agg_nodes)?
         } else {
             None
         };
@@ -418,6 +549,7 @@ pub(super) fn groups_for_mask<'a>(
             // Keying the rows is not one of the plan's scans; the update
             // pass is.
             let _keying = instrument::suspend();
+            filter.start_pass();
             super::join_exec::scan_statement_source(
                 statement,
                 false,
@@ -433,15 +565,7 @@ pub(super) fn groups_for_mask<'a>(
                 pax_demand,
                 planned,
                 &mut |row| {
-                    if !row_passes_correlated_where(
-                        where_correlated,
-                        statement.where_clause,
-                        arena,
-                        params,
-                        hooks,
-                        row,
-                        outer,
-                    )? {
+                    if !filter.passes(arena, params, hooks, row, outer)? {
                         return Ok(true);
                     }
                     let _row_binding = super::subquery::bind_correlated_row(
@@ -689,15 +813,7 @@ pub(super) fn groups_for_mask<'a>(
             state.hold(held, arena, arena)?;
         }
         let mut visit = |row: &JoinRow<'_, 'a, '_>| {
-            if !row_passes_correlated_where(
-                where_correlated,
-                statement.where_clause,
-                arena,
-                params,
-                hooks,
-                row,
-                outer,
-            )? {
+            if !filter.passes(arena, params, hooks, row, outer)? {
                 return Ok(true);
             }
             // Correlated subqueries inside aggregate arguments re-evaluate
@@ -772,6 +888,7 @@ pub(super) fn groups_for_mask<'a>(
         // A plain aggregate's join PostgreSQL's join search plans runs that
         // plan.
         let _measured_later = measure_pass.then(instrument::suspend);
+        filter.start_pass();
         super::join_exec::scan_statement_source(
             statement,
             recycling_safe || hold_values,
@@ -826,7 +943,6 @@ pub(super) fn groups_for_mask<'a>(
             &group_of[..row_count],
             rep_keys,
             &columns[..count],
-            grouping_sort_is_keys(statement, agg_nodes, mask),
             transitions,
             storage,
             txid,
@@ -872,17 +988,6 @@ pub(super) fn groups_for_mask<'a>(
         }
         _ => None,
     };
-    // Outside one plain table and a modeled join, PostgreSQL may hash the
-    // grouping (a correlated subquery's, grouping sets', one over a derived
-    // table, function or `VALUES`): its work context may join the session's
-    // freelist. The model cannot tell, so it is noted.
-    if n_keys > 0
-        && (outer.is_some()
-            || !statement.grouping_sets.is_empty()
-            || (order.is_none() && !one_table))
-    {
-        crate::sql::guc::note_hash_aggregate();
-    }
     let mut output_count = 0usize;
     let mut consumed = 0usize;
     // The groups `HAVING` removed, counted once the groups the plan reads are
@@ -1106,6 +1211,7 @@ pub(super) fn groups_for_mask<'a>(
         };
         let mut read = 0usize;
         if wanted > 0 {
+            filter.start_pass();
             super::join_exec::scan_statement_source(
                 statement,
                 true,
@@ -1121,15 +1227,7 @@ pub(super) fn groups_for_mask<'a>(
                 pax_demand,
                 planned,
                 &mut |row| {
-                    if !row_passes_correlated_where(
-                        where_correlated,
-                        statement.where_clause,
-                        arena,
-                        params,
-                        hooks,
-                        row,
-                        outer,
-                    )? {
+                    if !filter.passes(arena, params, hooks, row, outer)? {
                         return Ok(true);
                     }
                     read += 1;
@@ -1295,17 +1393,8 @@ pub(super) fn hashed_order(
         scratch: arena,
     };
     for (length, key) in entry_lens.iter_mut().zip(keys) {
-        *length = super::postgres_memory::projected_tuple_len(
-            Some(&value_sizing),
-            key,
-            Some(positions),
-        )
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "a hash aggregate grouping by a value without a PostgreSQL storage size is not supported"
-                )
-            })?;
+        *length =
+            super::postgres_memory::projected_tuple_len(Some(&value_sizing), key, Some(positions));
     }
     super::hashagg::hashed_group_order(
         storage.plan_build(),
@@ -1592,17 +1681,6 @@ fn one_plain_table(storage: &Storage, scope: &QueryScope<'_>, txid: u32) -> bool
             .is_ok_and(|slot| storage.foreign_table(slot, txid).is_none())
 }
 
-/// The error for a grouping of one table whose order PostgreSQL's plan
-/// decides and the planner model does not: `reason` names what is not
-/// modelled.
-fn unmodeled_grouping(reason: &str) -> SqlError {
-    sql_err!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "the row order of {} is not supported; order the rows by every grouping key",
-        reason
-    )
-}
-
 /// How a one-table `SELECT DISTINCT` forms its rows.
 pub(super) enum DistinctPlan {
     /// A sort and `Unique`: the rows in key order.
@@ -1614,35 +1692,6 @@ pub(super) enum DistinctPlan {
         len: usize,
         sizing: super::postgres_memory::HashAggSizing,
     },
-    /// A `DISTINCT` whose hash order is not modelled: more than one
-    /// distinct row fails with `0A000`.
-    Unmodeled(UnmodeledOrder),
-}
-
-/// Why a `DISTINCT`'s hash order is not modelled.
-#[derive(Clone, Copy)]
-pub(super) enum UnmodeledOrder {
-    /// The planner model leaves the query out.
-    Plan(&'static str),
-    /// A key of this type has no ported hash function.
-    KeyType(ColType),
-}
-
-impl UnmodeledOrder {
-    pub(super) fn error(self) -> SqlError {
-        match self {
-            Self::Plan(reason) => unmodeled_grouping(reason),
-            Self::KeyType(ctype) => unhashed_key_type(ctype),
-        }
-    }
-}
-
-fn unhashed_key_type(ctype: ColType) -> SqlError {
-    sql_err!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "the hash order of a key of type {} is not supported; order the rows by every key column",
-        ctype.name()
-    )
 }
 
 /// Whether `statement`'s `ORDER BY` orders its rows totally whatever order
@@ -1784,9 +1833,8 @@ fn grouping_order_irrelevant<'a>(
 }
 
 /// How a one-table `SELECT DISTINCT` PostgreSQL's planner plans forms its
-/// rows, `None` for any other query. A `DISTINCT` whose hash order the
-/// model does not decide fails with `0A000` unless its `ORDER BY` names
-/// every output column.
+/// rows, `None` for any other query. A `DISTINCT` whose hash order pos3ql
+/// does not replay returns its rows in key order.
 pub(super) fn hashed_distinct_plan<'a>(
     storage: &Storage,
     scope: &QueryScope<'a>,
@@ -1802,10 +1850,6 @@ pub(super) fn hashed_distinct_plan<'a>(
         || statement.having.is_some()
         || !one_plain_table(storage, scope, txid)
     {
-        // PostgreSQL may hash a `DISTINCT` the model leaves out (over a join,
-        // a grouping, a derived table or a function): its work context may
-        // join the session's freelist.
-        crate::sql::guc::note_hash_aggregate();
         return Ok(None);
     }
     let unobserved = order_unobserved(statement);
@@ -1843,10 +1887,7 @@ pub(super) fn hashed_distinct_plan<'a>(
         (false, Some(grouping)) => crate::sql::explain::grouping_strategy(
             storage, txid, grouping, true, scope, from, &columns, arena,
         )?,
-        _ => {
-            crate::sql::guc::note_hash_aggregate();
-            crate::sql::explain::GroupingStrategy::Unmodeled("a DISTINCT outside the planner model")
-        }
+        _ => None,
     };
     let mut items = ArenaList::new(arena);
     let mut all_items = true;
@@ -1870,25 +1911,14 @@ pub(super) fn hashed_distinct_plan<'a>(
                 scope,
                 arena,
             )?);
+    // A `DISTINCT` whose hash order pos3ql does not replay returns its rows
+    // in key order.
     let hashed = match strategy {
-        crate::sql::explain::GroupingStrategy::Sorted => return Ok(Some(DistinctPlan::Sorted)),
-        crate::sql::explain::GroupingStrategy::Hashed(hashed) => hashed,
-        crate::sql::explain::GroupingStrategy::Unmodeled(_) if irrelevant => {
-            return Ok(Some(DistinctPlan::Sorted));
-        }
-        crate::sql::explain::GroupingStrategy::Unmodeled(reason) => {
-            return Ok(Some(DistinctPlan::Unmodeled(UnmodeledOrder::Plan(reason))));
-        }
+        Some(hashed) if !irrelevant => hashed,
+        _ => return Ok(Some(DistinctPlan::Sorted)),
     };
-    match hash_order_supported(&hashed, storage, txid) {
-        Ok(true) => {}
-        Ok(false) => return Ok(Some(DistinctPlan::Sorted)),
-        Err(_) if irrelevant => return Ok(Some(DistinctPlan::Sorted)),
-        Err(ctype) => {
-            return Ok(Some(DistinctPlan::Unmodeled(UnmodeledOrder::KeyType(
-                ctype,
-            ))));
-        }
+    if !matches!(hash_order_supported(&hashed, storage, txid), Ok(true)) {
+        return Ok(Some(DistinctPlan::Sorted));
     }
     let grouping = crate::sql::explain::distinct_as_grouping(statement, scope, arena)?
         .expect("a hashed DISTINCT is a grouping");
@@ -1935,15 +1965,6 @@ pub(super) fn hashed_distinct_rows<'a>(
                 len,
                 sizing,
             }) => (positions, len, sizing),
-            Some(DistinctPlan::Unmodeled(unmodeled)) => {
-                // One distinct row has one order. Rows with equal images are
-                // equal; unequal images may still be equal values, which fails
-                // as several rows.
-                if rows.iter().any(|row| *row != rows[0]) {
-                    return Err(unmodeled.error());
-                }
-                return Ok(None);
-            }
             Some(DistinctPlan::Sorted) | None => return Ok(None),
         };
     let width = planner_statement(statement, scope, storage, txid, arena)?
@@ -2068,7 +2089,7 @@ pub(super) fn groups_in_key_order<'a>(
     match crate::sql::explain::grouping_strategy(
         storage, txid, planned, distinct, scope, from, &columns, arena,
     )? {
-        crate::sql::explain::GroupingStrategy::Hashed(hashed) => Ok(!matches!(
+        Some(hashed) => Ok(!matches!(
             hash_order_supported(&hashed, storage, txid),
             Ok(true)
         )),
@@ -2111,17 +2132,13 @@ fn hashed_table_group_order<'a>(
     {
         return Ok(None);
     }
-    let hashed = match strategy {
-        crate::sql::explain::GroupingStrategy::Sorted => return Ok(None),
-        crate::sql::explain::GroupingStrategy::Hashed(hashed) => hashed,
-        crate::sql::explain::GroupingStrategy::Unmodeled(reason) => {
-            return Err(unmodeled_grouping(reason));
-        }
+    // A grouping whose hash order pos3ql does not replay returns its groups
+    // in key order.
+    let Some(hashed) = strategy else {
+        return Ok(None);
     };
-    match hash_order_supported(&hashed, storage, txid) {
-        Ok(true) => {}
-        Ok(false) => return Ok(None),
-        Err(ctype) => return Err(unhashed_key_type(ctype)),
+    if !matches!(hash_order_supported(&hashed, storage, txid), Ok(true)) {
+        return Ok(None);
     }
     // Each hashed key's position among the stored group keys: the first
     // `GROUP BY` entry naming it.
@@ -2177,28 +2194,27 @@ fn modeled_group_order<'a>(
         let positions = arena
             .alloc_slice_with(group.keys.len(), |at| group.keys[at].0)
             .map_err(|_| arena_full())?;
-        let sizing = group.hash_agg.ok_or_else(|| {
-            sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "the row order of a hashed grouping over a join whose transition states have no modelled size is not supported; order the rows by every grouping key"
-            )
-        })?;
-        let figures = hashed_order(
-            storage,
-            txid,
-            arena,
-            group_of,
-            keys,
-            positions,
-            sizing,
-            transitions,
-            order,
-        )?;
-        if figures.is_none() {
-            return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "the hash order of this grouping key type is not supported"
-            ));
+        // A grouping whose hash order pos3ql does not replay returns its
+        // groups in key order, the order `group_of` numbers them in.
+        let replayed = match group.hash_agg {
+            Some(sizing) => hashed_order(
+                storage,
+                txid,
+                arena,
+                group_of,
+                keys,
+                positions,
+                sizing,
+                transitions,
+                order,
+            )?
+            .is_some(),
+            None => false,
+        };
+        if !replayed {
+            for (at, slot) in order.iter_mut().enumerate() {
+                *slot = at as u32;
+            }
         }
     } else {
         crate::util::try_sort_unstable_by(order, |&left, &right| {
@@ -2252,13 +2268,15 @@ pub(super) fn grouped_rows<'a>(
     // PostgreSQL accepts `SELECT * FROM t GROUP BY a, b, c`.
     let statement = expand_grouped_stars(statement, scope, outer, storage, txid, arena)?;
     check_grouped_columns(statement, scope, agg_nodes)?;
+    let (statement, filter) = InputFilter::split(statement, storage, txid, correlated, arena)?;
+    let call_conditions = filter.calls();
 
     let expressions: &mut [&Expr] = arena
         .alloc_slice_with(
             statement.items.len()
                 + statement.group_by.len()
                 + agg_nodes.len()
-                + 2
+                + 3
                 + statement.order_by.len(),
             |_| &Expr::Null,
         )
@@ -2287,6 +2305,10 @@ pub(super) fn grouped_rows<'a>(
         expressions[count] = predicate;
         count += 1;
     }
+    if let Some(predicate) = call_conditions {
+        expressions[count] = predicate;
+        count += 1;
+    }
     for order in statement.order_by {
         expressions[count] = order.expression;
         count += 1;
@@ -2302,14 +2324,14 @@ pub(super) fn grouped_rows<'a>(
     // Pass 1: count rows, so group storage can be arena-allocated. WHERE
     // with correlated subqueries is applied per row here too, so every pass
     // sees the same filtered sequence.
-    let where_correlated = correlated_in_expression(statement.where_clause, correlated, arena)?;
-    let scan_where = correlated_scan_conjuncts(statement.where_clause, where_correlated, arena)?;
+    let scan_where = correlated_scan_conjuncts(statement.where_clause, filter.correlated(), arena)?;
     let mut row_count = 0usize;
     // A global aggregate has one group even for an empty source. It needs no
     // per-row group assignments and must not execute its source just to size them.
     if !statement.group_by.is_empty() {
         // Sizing the groups is not one of the plan's scans.
         let _sizing = instrument::suspend();
+        filter.start_pass();
         super::join_exec::scan_statement_source(
             statement,
             true,
@@ -2325,15 +2347,7 @@ pub(super) fn grouped_rows<'a>(
             pax_columns,
             &planned,
             &mut |row| {
-                if !row_passes_correlated_where(
-                    where_correlated,
-                    statement.where_clause,
-                    arena,
-                    params,
-                    hooks,
-                    row,
-                    outer,
-                )? {
+                if !filter.passes(arena, params, hooks, row, outer)? {
                     return Ok(true);
                 }
                 row_count += 1;
@@ -2449,7 +2463,7 @@ pub(super) fn grouped_rows<'a>(
             hooks,
             scan_where,
             correlated,
-            where_correlated,
+            &filter,
             outer,
             mask,
             group_collations,
@@ -2558,9 +2572,9 @@ pub(super) fn grouped_rows<'a>(
         // So is the `Sort` over a one-table grouping returned in its hash
         // table's order.
         if modeled || hash_ordered {
-            let tuples = instrument::SortTuples::new(Some(&columns[..count]), 0, bounded.is_some())
-                .ok_or_else(instrument::unsized_value)?
-                .computed(computed);
+            let tuples =
+                instrument::SortTuples::new(Some(&columns[..count]), 0, bounded.is_some())?
+                    .computed(computed);
             let (_, space) = tuples.sort_rows(source, arena, out_rows, bounded, &mut |a, b| {
                 compare(&a, &b)
             })?;
@@ -2701,8 +2715,7 @@ pub(super) fn grouped_select<'a>(
                 Err(error) => return sql_fail(error),
             };
         }
-        // Grouped output rows do not carry their keys' forms.
-        match super::emit_data_row(storage, txid, arena, responder, &out[..width], &[]) {
+        match super::emit_data_row(storage, txid, arena, responder, &out[..width]) {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return sql_fail(error),
             Err(wire) => return Err(wire),
@@ -3199,8 +3212,7 @@ pub(super) fn ungrouped_column<'e, 'a>(
 /// Under `EXPLAIN ANALYZE`, records what PostgreSQL's hash aggregate
 /// reports for these groups: each input row, in arrival order, looks its
 /// group (`group_of`) up, and a group's first row adds its representative
-/// tuple of the hashed `columns` of its key (`rep_keys`). `keys_spill` says
-/// a spilled row holds only its keys, so its tape bytes are known.
+/// tuple of the hashed `columns` of its key (`rep_keys`).
 #[expect(clippy::too_many_arguments, reason = "query pipeline plumbing")]
 pub(super) fn record_hash_agg_memory(
     aggregate: instrument::Node,
@@ -3208,7 +3220,6 @@ pub(super) fn record_hash_agg_memory(
     group_of: &[u32],
     rep_keys: &[&[u8]],
     columns: &[usize],
-    keys_spill: bool,
     transitions: Option<super::transition_memory::TransitionLog<'_>>,
     storage: &Storage,
     txid: u32,
@@ -3217,7 +3228,8 @@ pub(super) fn record_hash_agg_memory(
     let order = arena
         .alloc_slice_with(rep_keys.len(), |_| 0u32)
         .map_err(|_| arena_full())?;
-    let Some(figures) = hashed_order(
+    // A key type without a ported hash function reports no figures.
+    if let Some(figures) = hashed_order(
         storage,
         txid,
         arena,
@@ -3227,20 +3239,9 @@ pub(super) fn record_hash_agg_memory(
         sizing,
         transitions,
         order,
-    )?
-    else {
-        return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "EXPLAIN ANALYZE of a hash aggregate over a key type without a ported hash function is not supported"
-        ));
-    };
-    if figures.batches > 1 && !keys_spill {
-        return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "EXPLAIN ANALYZE of a hash aggregate that spills rows holding more than its keys is not supported"
-        ));
+    )? {
+        aggregate.hash_agg_figures(figures);
     }
-    aggregate.hash_agg_figures(figures);
     Ok(())
 }
 
@@ -3312,7 +3313,6 @@ pub(super) fn record_distinct_hash_memory(
         group_of,
         &keys[..groups as usize],
         columns,
-        true,
         None,
         storage,
         txid,
@@ -3374,10 +3374,11 @@ impl<'a> GroupingInputColumns<'a> {
     }
 }
 
+/// `None` past [`MAX_INPUT_COLUMNS`]: the sort is then sized by its keys.
 fn grouping_input_columns<'a>(
     statement: &'a Select<'a>,
     agg_nodes: &[(*const Expr<'a>, &'a Expr<'a>)],
-) -> Result<GroupingInputColumns<'a>, SqlError> {
+) -> Result<Option<GroupingInputColumns<'a>>, SqlError> {
     let mut collected = GroupingInputColumns {
         columns: [None; MAX_INPUT_COLUMNS],
         len: 0,
@@ -3400,13 +3401,7 @@ fn grouping_input_columns<'a>(
             collected.len += 1;
         })?;
     }
-    if overflow {
-        return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "EXPLAIN ANALYZE of a grouping sort whose aggregates read more than 64 columns is not supported"
-        ));
-    }
-    Ok(collected)
+    Ok((!overflow).then_some(collected))
 }
 
 fn grouping_sort_is_keys(

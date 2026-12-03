@@ -863,7 +863,7 @@ impl Storage {
     /// Exclusive startup access includes prepared definitions. Versions of one
     /// owner may share an identity; distinct tables or domains may not.
     pub(crate) fn validate_restored_constraint_identities(
-        &mut self,
+        &self,
         saved_sequence: u64,
     ) -> Result<(), SqlError> {
         for (_, database) in self.databases_visible_to(0) {
@@ -980,9 +980,9 @@ mod tests {
         let mut config = test_config();
         config.max_tables = 2;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let mut restored_budget = test_budget(&config);
-        let mut restored = Storage::new(&config, &mut restored_budget, 0).unwrap();
+        let restored = Storage::new(&config, &mut restored_budget, 0).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             let mut definition = make_def(
                 "key_owner",
@@ -1103,7 +1103,7 @@ mod tests {
         let mut config = test_config();
         config.max_tables = 2;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             let slot = storage
                 .create_table(checked_table("constraint_owner"))
@@ -1159,7 +1159,7 @@ mod tests {
         let mut config = test_config();
         config.max_tables = 2;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         crate::mem::guard::forbid_alloc(|| {
             let first = storage
                 .create_table(checked_table("first_constraint_owner"))

@@ -15,6 +15,7 @@ struct PreparedPendingWrite {
     change: PendingChange,
     existed: bool,
     track_statistics: bool,
+    keys: super::pending_keys::PreparedPendingKeys,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,6 +331,7 @@ impl Storage {
             }
             definition.schema(&mut schema)
         };
+        let keys = self.prepare_pending_keys(table, txid, image, &schema[..columns])?;
         let resident = self.resident_row_state(table, rowid)?;
         if let Some(owner) = resident
             .as_ref()
@@ -411,6 +413,7 @@ impl Storage {
             },
             existed: existed || (expected.is_none() && committed.is_some()),
             track_statistics,
+            keys,
         })
     }
 
@@ -430,6 +433,7 @@ impl Storage {
             change,
             existed,
             track_statistics,
+            keys,
         } = prepared;
         let table = target.table();
         if table >= self.tables.len() {
@@ -448,7 +452,7 @@ impl Storage {
                     panic!("table definition lock poisoned")
                 }
             };
-            let publication = super::row_ownership::try_mutex(
+            let publication = super::row_ownership::try_write(
                 &self.tables[table].publication,
                 "table publication lock poisoned",
             )?;
@@ -483,6 +487,9 @@ impl Storage {
             .as_ref()
             .is_some_and(|image| !self.heap.accepts_publication(image))
         {
+            return Ok(PendingPublication::Retry);
+        }
+        if keys.stale(&versions) {
             return Ok(PendingPublication::Retry);
         }
         let current = rows.get(&rowid).copied();
@@ -539,12 +546,18 @@ impl Storage {
                 self.max_row_versions_per_row
             ));
         }
+        keys.admit(&versions)?;
         let identity = push_pending_version(
             &mut versions.pending_row_versions,
             &mut state.pending,
             self.max_row_versions_per_row,
             change,
         )?;
+        keys.publish(
+            &mut versions,
+            state.pending.tail.expect("pushed pending version"),
+            rowid,
+        );
         if self.transaction_mode == crate::config::TransactionMode::Mvcc
             && state.pending.len() == 1
             && state.has_committed_version()
@@ -569,7 +582,7 @@ impl Storage {
             && let Err(error) =
                 self.record_relation_write(change.txid, table, existed, change.loc.is_some())
         {
-            Self::restore_pending_locked(&mut versions, &mut rows, rowid, change.txid, undo);
+            Self::restore_pending_locked(&mut versions, &mut rows, table, rowid, change.txid, undo);
             return Err(error);
         }
         Ok(PendingPublication::Written(undo))
@@ -590,12 +603,13 @@ impl Storage {
         if !undo.source.matches(self, table, definition.identity) {
             return;
         }
-        Self::restore_pending_locked(&mut versions, &mut rows, rowid, txid, undo);
+        Self::restore_pending_locked(&mut versions, &mut rows, table, rowid, txid, undo);
     }
 
     fn restore_pending_locked(
         versions: &mut RowVersionState,
         rows: &mut RowEntries,
+        table: usize,
         rowid: u64,
         txid: u32,
         undo: PendingWriteUndo,
@@ -611,6 +625,14 @@ impl Storage {
             return;
         }
         pop_pending_version(versions, &mut state.pending);
+        // The older image is the row's newest again; a key registered after
+        // it was published has no entry for it yet.
+        if let Some(slot) = state.pending.tail
+            && versions.pending_row_versions[slot].change.loc.is_some()
+        {
+            let head = versions.pending_row_versions[slot].keys;
+            versions.pending_keys.expose(table, head);
+        }
         // A committed deletion still shadows older immutable SST images.
         if (!state.has_committed_version() && state.history.is_empty() && state.pending.is_none())
             || Self::redundant_spilled_row_state(state)
@@ -638,7 +660,7 @@ mod tests {
 
     fn fixture(config: &Config) -> (Storage, usize) {
         let mut budget = test_budget(config);
-        let mut storage = Storage::new(config, &mut budget, 0).unwrap();
+        let storage = Storage::new(config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def("publication", &[("id", ColType::Int4, false)]))
             .unwrap();
@@ -854,7 +876,7 @@ mod tests {
     fn statement_row_source_rejects_foreign_storage_before_indexing_its_table_slot() {
         let mut config = test_config();
         config.max_tables = 3;
-        let (mut first, _) = fixture(&config);
+        let (first, _) = fixture(&config);
         first
             .create_table(make_def("second_source", &[("id", ColType::Int4, false)]))
             .unwrap();
@@ -929,7 +951,7 @@ mod tests {
 
     #[test]
     fn row_definition_admission_retry_keeps_the_original_schema_after_relocation_and_wait() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let input = storage.heap.append_row_image(&[Datum::Int4(1)]).unwrap();
         let mut scratch = relocation_scratch();
         crate::mem::guard::forbid_alloc(|| {
@@ -999,7 +1021,7 @@ mod tests {
 
     #[test]
     fn row_definition_admission_uses_private_column_count_and_allows_unrelated_edits() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let other = storage
             .create_table(make_def(
                 "other_definition",
@@ -1151,7 +1173,7 @@ mod tests {
 
     #[test]
     fn row_undo_source_wait_releases_owners_and_preserves_unrelated_progress() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let other = storage
             .create_table(make_def("undo_progress", &[("id", ColType::Int4, false)]))
             .unwrap();
@@ -1217,7 +1239,7 @@ mod tests {
 
     #[test]
     fn row_undo_source_survives_definition_changes_but_rejects_retirement_and_database_rebinding() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         crate::mem::guard::forbid_alloc(|| {
             let image = storage.heap.append_row_image(&[Datum::Int4(1)]).unwrap();
             let undo = storage
@@ -1388,7 +1410,7 @@ mod tests {
     #[test]
     fn owned_write_inputs_mixed_allocations_publish_and_release_with_fixed_memory() {
         for tracked in [true, false] {
-            let (mut storage, table) = fixture(&test_config());
+            let (storage, table) = fixture(&test_config());
             let mut scratch = relocation_scratch();
             let mut budget = Budget::new(4096);
             let arena = crate::mem::arena::Arena::new(&mut budget, "owned writes", 4096).unwrap();
@@ -1464,7 +1486,7 @@ mod tests {
     fn owned_write_inputs_failed_publication_drops_unconsumed_rewrite_images() {
         let mut config = test_config();
         config.max_row_versions_per_row = 1;
-        let (mut storage, table) = fixture(&config);
+        let (storage, table) = fixture(&config);
         let mut scratch = relocation_scratch();
         let mut budget = Budget::new(4096);
         let arena =
@@ -1517,7 +1539,7 @@ mod tests {
 
     #[test]
     fn pending_image_ownership_insert_survives_relocation_before_publication() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let mut scratch = relocation_scratch();
         storage.heap.append_bytes(b"unpublished garbage").unwrap();
         let location = storage.heap.append_row(&[Datum::Int4(41)]).unwrap();
@@ -1617,7 +1639,7 @@ mod tests {
     fn pending_image_ownership_capacity_error_releases_old_allocation() {
         let mut config = test_config();
         config.memtable_bytes = 128;
-        let (mut storage, table) = fixture(&config);
+        let (storage, table) = fixture(&config);
         let mut scratch = relocation_scratch();
         let filler = [0u8; 128];
         let location = storage.heap.append_row(&[Datum::Int4(41)]).unwrap();
@@ -1665,7 +1687,7 @@ mod tests {
 
     #[test]
     fn pending_image_ownership_reused_target_rejects_before_relocation_retry() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let mut scratch = relocation_scratch();
         let location = storage.heap.append_row(&[Datum::Int4(41)]).unwrap();
         crate::mem::guard::forbid_alloc(|| {
@@ -1791,7 +1813,7 @@ mod tests {
 
     #[test]
     fn shared_row_publication_defers_definition_waits_without_reserving_other_tables() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let other = storage
             .create_table(make_def(
                 "unrelated_admission",
@@ -1811,7 +1833,7 @@ mod tests {
                     crate::mem::guard::forbid_alloc(|| storage.publish_pending_write(prepared));
                 send.send(result).unwrap();
             });
-            let result = receive.recv_timeout(crate::test_wait::HANG);
+            let result = receive.recv_timeout(crate::test_wait::hang());
             // Release before assertions so even the blocking regression can
             // finish its scope without stranding a worker.
             if matches!(result, Ok(Ok(PendingPublication::DefinitionBusy))) {
@@ -2268,7 +2290,7 @@ mod tests {
 
     #[test]
     fn shared_row_publication_rejects_retired_table_preparations() {
-        let (mut storage, table) = fixture(&test_config());
+        let (storage, table) = fixture(&test_config());
         let location = storage.heap.append_row(&[Datum::Int4(1)]).unwrap();
         let stale = storage
             .prepare_pending_write(table, 1, 7, 1, Some(location), true)

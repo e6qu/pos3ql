@@ -29,6 +29,24 @@ std::thread_local! {
     static SESSION_FIELD_ORDER: Cell<FieldOrder> = const { Cell::new(FieldOrder::Mdy) };
 }
 
+/// This thread's session date field order, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadCarry(FieldOrder);
+
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(FieldOrder::Mdy)
+}
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(SESSION_FIELD_ORDER.with(Cell::get))
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(order): ThreadCarry) {
+    SESSION_FIELD_ORDER.with(|cell| cell.set(order));
+}
+
 /// Publishes the DateStyle field order that input reads numbers in.
 pub fn set_session_field_order(order: FieldOrder) {
     SESSION_FIELD_ORDER.with(|value| value.set(order));

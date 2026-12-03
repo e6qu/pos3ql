@@ -43,6 +43,24 @@ std::thread_local! {
     static THREAD_MISSES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
+/// This thread's RAM miss count, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadCarry(u64);
+
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(0)
+}
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(THREAD_MISSES.with(core::cell::Cell::get))
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(misses): ThreadCarry) {
+    THREAD_MISSES.with(|cell| cell.set(misses));
+}
+
 /// The RAM misses the calling thread's block reads have taken so far.
 pub(crate) fn thread_misses() -> u64 {
     THREAD_MISSES.with(core::cell::Cell::get)

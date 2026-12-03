@@ -9,8 +9,6 @@
 //! (REL_18_6): `executor/nodeMaterial.c`, `utils/sort/tuplestore.c`.
 
 use super::postgres_memory::Tuplestore;
-use crate::sql::eval::{SqlError, sqlstate};
-use crate::sql_err;
 
 #[derive(Clone, Copy)]
 struct Pointer {
@@ -45,16 +43,16 @@ impl MaterialStore {
 
     /// `ExecMaterial`: the next row, from the tuplestore when the read
     /// pointer is not at its end, else appended from the input.
-    pub(crate) fn next(&mut self, lengths: &[usize]) -> Result<(), SqlError> {
+    pub(crate) fn next(&mut self, lengths: &[usize]) {
         if !self.pointers[0].eof {
             if self.pointers[0].current < self.store.count() {
                 self.pointers[0].current += 1;
-                return Ok(());
+                return;
             }
             self.pointers[0].eof = true;
         }
         let Some(&length) = lengths.get(self.appended) else {
-            return Ok(());
+            return;
         };
         // `tuplestore_puttupleslot` moves a mark at the end past the row.
         if self.pointers[1].eof {
@@ -64,14 +62,7 @@ impl MaterialStore {
             };
         }
         self.store.put(length);
-        if self.store.spilled() {
-            return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "EXPLAIN ANALYZE of a merge join whose inner rows outgrow work_mem is not supported"
-            ));
-        }
         self.appended += 1;
-        Ok(())
     }
 
     /// `ExecMaterialMarkPos`.
@@ -94,7 +85,8 @@ impl MaterialStore {
             .filter(|pointer| !pointer.eof)
             .fold(count, |oldest, pointer| oldest.min(pointer.current));
         let removed = oldest.saturating_sub(1);
-        if removed == 0 {
+        // A tuplestore written to its file trims nothing.
+        if removed == 0 || self.store.spilled() {
             return;
         }
         self.store.update_most();
@@ -115,8 +107,9 @@ impl MaterialStore {
         }
     }
 
-    /// The most bytes the tuplestore held (`tuplestore_get_stats`).
-    pub(crate) fn finish(self) -> usize {
-        self.store.finish().1
+    /// Whether the tuplestore wrote its file, and the most bytes it held
+    /// (`tuplestore_get_stats`).
+    pub(crate) fn finish(self) -> (bool, usize) {
+        self.store.finish()
     }
 }

@@ -161,6 +161,39 @@ std::thread_local! {
     static TABLE_REWRITE_CONTEXT: core::cell::Cell<Option<TableRewriteContext>> = const { core::cell::Cell::new(None) };
 }
 
+/// This thread's session and current role and database name, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+pub(crate) struct ThreadCarry(
+    crate::storage::SessionIdentity,
+    crate::storage::SessionIdentity,
+    crate::util::StackStr<64>,
+);
+
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    let mut database = crate::util::StackStr::new();
+    let _ = core::fmt::Write::write_str(&mut database, "postgres");
+    ThreadCarry(
+        crate::storage::SessionIdentity::bootstrap(),
+        crate::storage::SessionIdentity::bootstrap(),
+        database,
+    )
+}
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(
+        SESSION_USER.with(core::cell::Cell::get),
+        CURRENT_USER.with(core::cell::Cell::get),
+        CURRENT_DATABASE.with(|name| *name.borrow()),
+    )
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(session, current, database): ThreadCarry) {
+    SESSION_USER.with(|cell| cell.set(session));
+    CURRENT_USER.with(|cell| cell.set(current));
+    CURRENT_DATABASE.with(|name| *name.borrow_mut() = database);
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct TableRewriteContext {
     pub relation_oid: i32,
@@ -601,21 +634,18 @@ fn object_address_record<'a>(
     let fields = arena
         .alloc_slice_copy(&[
             crate::sql::types::RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "classid",
                 type_oid: crate::sql::types::oid::OID,
                 type_mod: -1,
                 value: Datum::Oid(class_id as u32),
             },
             crate::sql::types::RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "objid",
                 type_oid: crate::sql::types::oid::OID,
                 type_mod: -1,
                 value: Datum::Oid(object_id as u32),
             },
             crate::sql::types::RecordField {
-                form: crate::storage::StoredForm::Inline,
                 name: "objsubid",
                 type_oid: crate::sql::types::oid::INT4,
                 type_mod: -1,
@@ -646,14 +676,12 @@ fn identify_object_record<'a>(
         arena
             .alloc_slice_copy(&[
                 crate::sql::types::RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "type",
                     type_oid: crate::sql::types::oid::TEXT,
                     type_mod: -1,
                     value: Datum::Text(object_type),
                 },
                 crate::sql::types::RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "object_names",
                     type_oid: crate::sql::types::oid::TEXT_ARRAY,
                     type_mod: -1,
@@ -667,7 +695,6 @@ fn identify_object_record<'a>(
                     },
                 },
                 crate::sql::types::RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "object_args",
                     type_oid: crate::sql::types::oid::TEXT_ARRAY,
                     type_mod: -1,
@@ -686,14 +713,12 @@ fn identify_object_record<'a>(
         arena
             .alloc_slice_copy(&[
                 crate::sql::types::RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "type",
                     type_oid: crate::sql::types::oid::TEXT,
                     type_mod: -1,
                     value: Datum::Text(object_type),
                 },
                 crate::sql::types::RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "schema",
                     type_oid: crate::sql::types::oid::TEXT,
                     type_mod: -1,
@@ -705,7 +730,6 @@ fn identify_object_record<'a>(
                     },
                 },
                 crate::sql::types::RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "name",
                     type_oid: crate::sql::types::oid::TEXT,
                     type_mod: -1,
@@ -717,7 +741,6 @@ fn identify_object_record<'a>(
                     },
                 },
                 crate::sql::types::RecordField {
-                    form: crate::storage::StoredForm::Inline,
                     name: "identity",
                     type_oid: crate::sql::types::oid::TEXT,
                     type_mod: -1,
@@ -1590,7 +1613,6 @@ pub(crate) fn dispatch<'a>(
                 let columns = crate::sql::catalog::available_extension_function_columns(versions);
                 let fields = arena
                     .alloc_slice_with(columns.len(), |field| crate::sql::types::RecordField {
-                        form: crate::storage::StoredForm::Inline,
                         name: columns[field].0,
                         type_oid: columns[field].1.oid(),
                         value: values[field],
@@ -3381,23 +3403,17 @@ pub(crate) fn dispatch<'a>(
                 arity(0)?;
                 Ok(Datum::Text("UTF8"))
             }
-            // The bytes a value takes in a tuple (`toast_raw_datum_size`'s
-            // stored size): a stored column's short varlena has a one-byte
-            // header, a computed value the four-byte one. A column long
-            // enough to be compressed is refused, as its size depends on
-            // pglz.
+            // The bytes pos3ql forms the value in: a fixed-width type its
+            // width, a varlena its data and a four-byte header, a C string
+            // its bytes and terminator. A stored value is neither packed nor
+            // compressed, so the size does not depend on where the value was
+            // read from. Sizes are pos3ql's own, not PostgreSQL's.
             "pg_column_size" => {
                 arity(1)?;
                 let value = eval_full(args[0], arena, params, row, hooks)?;
                 if value.is_null() {
                     return Ok(Datum::Null);
                 }
-                let unsized_value = || {
-                    sql_err!(
-                        sqlstate::FEATURE_NOT_SUPPORTED,
-                        "pg_column_size of a value with no PostgreSQL size here is not supported"
-                    )
-                };
                 let hint = match super::super::expression_type_identity(args[0], row, hooks)? {
                     super::super::ExpressionTypeIdentity::Known(oid) => Some(oid),
                     super::super::ExpressionTypeIdentity::Unresolved => None,
@@ -3407,67 +3423,17 @@ pub(crate) fn dispatch<'a>(
                     catalog: hooks.catalog,
                     scratch: arena,
                 };
-                // A grouped query's output reads its grouping keys.
-                let grouping_key = crate::sql::toast::GroupingKey(value);
-                let source: &dyn ColumnLookup<'a> = if hooks.group.is_some() {
-                    &grouping_key
-                } else {
-                    row
-                };
-                // A stored composite column is sized as the datum stored,
-                // which keeps a dropped attribute's value.
-                let sized = match (args[0], value) {
-                    (
-                        crate::sql::ast::Expr::Column { qualifier, name },
-                        Datum::Composite { slot, .. },
-                    ) => match source.lookup(*qualifier, name) {
-                        Ok(read @ Datum::CompositeText { slot: stored, .. }) if stored == slot => {
-                            read
-                        }
-                        _ => value,
-                    },
-                    _ => value,
-                };
                 let stored =
-                    crate::sql::query::postgres_memory::stored(Some(&sizing), hint, &sized)
-                        .ok_or_else(unsized_value)?;
+                    crate::sql::query::postgres_memory::stored(Some(&sizing), hint, &value);
                 let layout = stored.layout;
-                // `toast_datum_size`: a stored datum TOAST compressed or saved
-                // out of line has that size.
-                match crate::sql::toast::passed_form(args[0], source, hooks.catalog, &value)? {
-                    crate::storage::rowenc::StoredForm::Compressed(size)
-                    | crate::storage::rowenc::StoredForm::External { saved: size, .. } => {
-                        return Ok(Datum::Int4(size as i32));
-                    }
-                    crate::storage::rowenc::StoredForm::Unmodelled => {
-                        return Err(sql_err!(
-                            sqlstate::FEATURE_NOT_SUPPORTED,
-                            "pg_column_size of a value whose TOAST form is not modelled is not supported"
-                        ));
-                    }
-                    crate::storage::rowenc::StoredForm::Inline => {}
-                }
                 let size = if layout.length > 0 {
                     layout.length as usize
                 } else if layout.length == -1 {
-                    // Tuple forming gives a short value of a type it may
-                    // pack a one-byte header, which the stored datum keeps.
-                    let packs = layout.storage != b'p' && stored.payload < 127;
-                    let stored_datum = packs
-                        && crate::sql::toast::reads_stored_datum(args[0], source, &value)?
-                            .ok_or_else(|| {
-                                sql_err!(
-                                    sqlstate::FEATURE_NOT_SUPPORTED,
-                                    "pg_column_size of a value an aggregate, window function, subquery or function call may pass on from a stored row is not supported"
-                                )
-                            })?;
-                    if stored_datum {
-                        stored.payload + 1
-                    } else {
-                        stored.payload + 4
-                    }
+                    stored.payload + 4
                 } else {
-                    return Err(unsized_value());
+                    // A C string (`cstring`, `unknown`): its bytes and the
+                    // terminator.
+                    crate::storage::statistics::scalar::raw_value_length(&value) + 1
                 };
                 Ok(Datum::Int4(size as i32))
             }

@@ -192,6 +192,11 @@ pub(super) struct StatementSequenceScope<'arena, 'session> {
 }
 
 impl StatementSequenceScope<'_, '_> {
+    /// Whether this scope is the statement's own, not one inside it.
+    pub(super) fn is_outermost(&self) -> bool {
+        self.previous.is_null()
+    }
+
     pub(super) fn finish(&self, session: &SeqSession) -> Result<(), SqlError> {
         if !self.previous.is_null() {
             return Ok(());
@@ -1376,6 +1381,10 @@ pub(crate) fn statement_effect<'a>(
     output: &'a Arena,
     execute: impl FnOnce() -> StatementEffectAttempt<'a>,
 ) -> Result<&'a [super::types::Datum<'a>], SqlError> {
+    // A journaled effect belongs to an exclusive step or a writing
+    // statement (the rule `protect_statement_effects` asserts): a shared
+    // read reruns exclusively before it.
+    super::step_gate::require_writer()?;
     with_statement_context(|context| {
         let Some((arena, session)) = context else {
             return execute().result;

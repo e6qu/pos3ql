@@ -479,6 +479,9 @@ pub struct TxnState {
     /// bookkeeping and target checks require it. Trigger, rule and foreign key
     /// selection follow the worker's `session_replication_role` instead.
     pub replication_apply: bool,
+    /// An exclusive step worked in this transaction, so it may hold effects;
+    /// every later step of it runs exclusively too (see `sql::step_gate`).
+    exclusive_work: bool,
     extension_script: bool,
     snapshot_lsn: Option<u64>,
     snapshot_taken: bool,
@@ -1477,6 +1480,7 @@ impl TxnState {
             deferrable: false,
             sources: TransactionSources::default(),
             replication_apply: false,
+            exclusive_work: false,
             extension_script: false,
             snapshot_lsn: None,
             snapshot_taken: false,
@@ -1784,6 +1788,41 @@ impl TxnState {
         }
     }
 
+    /// Records that an exclusive step works in this transaction, if one is
+    /// active.
+    pub(crate) fn note_exclusive_step(&mut self) {
+        if self.is_active() {
+            self.exclusive_work = true;
+        }
+    }
+
+    /// Whether only an exclusive step may continue this transaction: one
+    /// worked in it, or the commit under way must run alone.
+    pub(crate) fn needs_exclusive_step(&self) -> bool {
+        self.is_active() && self.exclusive_work
+            || (self.staged_commit.is_some()
+                || self.commit_admission.is_some()
+                || self.commit_preparation.is_some())
+                && !self.commits_shared()
+    }
+
+    /// Every step of the transaction was shared, so it changed at most rows
+    /// it owns, and no trigger event waits for the commit: it commits in a
+    /// shared step under the commit lock. A serializable transaction that
+    /// wrote rows commits exclusively, since its conflict validation and its
+    /// publication are not atomic against the conflicts other steps record.
+    pub(crate) fn commits_shared(&self) -> bool {
+        self.changed_only_rows()
+            && self.trigger_queue_is_empty()
+            && (self.touched.is_empty() || self.isolation != TransactionIsolation::Serializable)
+    }
+
+    /// Every step of the transaction was shared, so it changed at most rows
+    /// it owns: it may roll back in a shared step under the commit lock.
+    pub(crate) fn changed_only_rows(&self) -> bool {
+        !self.exclusive_work && self.ddl.is_empty() && self.truncates.is_empty()
+    }
+
     pub(crate) fn activate_transaction_clock(&mut self) {
         let start = *self
             .transaction_start
@@ -1818,6 +1857,7 @@ impl TxnState {
         self.read_only = control.read_only;
         self.deferrable = control.deferrable;
         self.replication_apply = control.replication_apply;
+        self.exclusive_work = true;
         self.snapshot_lsn = control.snapshot_lsn;
         self.snapshot_taken = control.snapshot_taken;
         self.transaction_start = control.transaction_start;
@@ -2239,9 +2279,12 @@ impl TxnState {
     }
 
     /// Whether the waiting statement keeps work and output it already did:
-    /// its next run continues instead of starting again.
+    /// its next run continues instead of starting again. A saved procedure or
+    /// `DO` body keeps its finished statements and their notices and rows.
     pub(crate) fn retains_statement_progress(&self) -> bool {
-        self.pending_write_completion.is_some() || self.retained_write.is_some()
+        self.pending_write_completion.is_some()
+            || self.retained_write.is_some()
+            || self.pending_procedure.is_some()
     }
 
     #[cfg(test)]
@@ -3157,6 +3200,17 @@ impl TxnState {
         Ok(!core::mem::replace(&mut entry.before_fired, true))
     }
 
+    /// Undoes [`Self::claim_before_statement`] for an attempt that waited
+    /// while its BEFORE STATEMENT triggers fired and will fire them again.
+    pub(crate) fn release_before_statement(
+        &mut self,
+        table: u16,
+        event: u8,
+    ) -> Result<(), SqlError> {
+        self.statement_table_events(table, event)?.before_fired = false;
+        Ok(())
+    }
+
     /// Starts queuing `table`'s AFTER STATEMENT triggers for `event` in the
     /// statement owning the running write's AFTER events: those an earlier
     /// change of the same table and operation queued and that have not
@@ -3294,6 +3348,11 @@ impl TxnState {
     /// The identity one past the last queued event.
     pub(crate) fn trigger_events_end(&self) -> u64 {
         self.trigger_events.end()
+    }
+
+    /// No row event or trigger event was ever queued in this transaction.
+    pub(crate) fn trigger_queue_is_empty(&self) -> bool {
+        self.pending_row_events.entries.is_empty() && self.trigger_events.end() == 0
     }
 
     pub(crate) fn has_deferred_triggers(&mut self) -> Result<bool, SqlError> {
@@ -3708,7 +3767,11 @@ impl TxnState {
                 "row definition selection belongs to another transaction"
             ));
         }
-        let undo = storage.write_pending_image(target, rowid, command, image, statistics)?;
+        let written = storage.write_pending_image(target, rowid, command, image, statistics);
+        // The row is published (or not written): other writers' key checks
+        // of the table may proceed.
+        storage.release_table_keys(target.table());
+        let undo = written?;
         if let Err(error) = self.touch(target.table() as u32, rowid, undo) {
             storage.restore_pending(target.table(), rowid, self.txid, undo);
             return Err(error);
@@ -3809,7 +3872,7 @@ impl TxnState {
 
     pub(crate) fn record_catalog_change(
         &mut self,
-        storage: &mut crate::storage::Storage,
+        storage: &crate::storage::Storage,
         undo: DdlUndo,
     ) -> Result<(), SqlError> {
         if let Err(error) = self.record_ddl(storage, undo.clone()) {
@@ -4051,6 +4114,7 @@ impl TxnState {
         self.deferrable = false;
         self.sources = TransactionSources::default();
         self.replication_apply = false;
+        self.exclusive_work = false;
         self.extension_script = false;
         self.snapshot_lsn = None;
         self.snapshot_taken = false;

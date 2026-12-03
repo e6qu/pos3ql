@@ -399,7 +399,7 @@ mod tests {
         let mut config = test_config();
         config.table_metadata_leases = 64;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def(
                 "truncate_identity",
@@ -477,7 +477,7 @@ mod tests {
     fn index_invalidations_keep_the_parent_identity_while_its_drop_is_pending() {
         let config = test_config();
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def(
                 "invalidation_parent",

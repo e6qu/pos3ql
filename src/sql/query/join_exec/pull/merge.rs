@@ -190,7 +190,8 @@ impl<'a> MergeRecord<'a> {
             // mark still needs.
             nodes.material.store_opened();
             if let Some((store, _)) = counts.material {
-                nodes.material.stored_space(false, store.finish());
+                let (disk, bytes) = store.finish();
+                nodes.material.stored_space(disk, bytes);
             }
             counts.inner_reached
         } else {
@@ -580,17 +581,9 @@ impl<'a> Step<'_, '_, 'a> {
         let inner_relids = cx.model.plan.path(join.inner).relids;
         let record = merge_record(self.records, id);
         record.counts.inner_opened = true;
-        // An input counted as far as fetched is read whole uncounted.
-        let in_part = match record.in_part {
-            Some(None) => {
-                return Err(crate::sql_err!(
-                    crate::sql::eval::sqlstate::FEATURE_NOT_SUPPORTED,
-                    "EXPLAIN ANALYZE of a merge join over an input in order without a sort is not supported"
-                ));
-            }
-            Some(Some(_)) => true,
-            None => false,
-        };
+        // An input counted as far as fetched is read whole uncounted; any
+        // other input counts the rows pos3ql reads.
+        let in_part = matches!(record.in_part, Some(Some(_)));
         {
             let _suspended = in_part.then(instrument::suspend);
             if record.removed_before.is_some() {
@@ -643,7 +636,7 @@ impl<'a> Step<'_, '_, 'a> {
             };
         }
         if let Some((store, lengths)) = record.counts.material.as_mut() {
-            store.next(lengths.as_slice())?;
+            store.next(lengths.as_slice());
         }
         match fetched {
             Some(at) => {

@@ -903,6 +903,7 @@ impl<'a> Parser<'a> {
                 self.arena_expr(Expr::BitLit(s))
             }
             Tok::Param(n) => {
+                let at = self.peek_at;
                 self.advance()?;
                 // PostgreSQL's `PARAM opt_indirection`: `$1.field`, `$1.*`.
                 let positional = super::procedural_positional(n).or_else(|| {
@@ -934,6 +935,7 @@ impl<'a> Parser<'a> {
                     },
                     None => {
                         self.max_param = self.max_param.max(n);
+                        self.first_param.get_or_insert((n, at));
                         self.arena_expr(Expr::Param(n))?
                     }
                 };

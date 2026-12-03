@@ -118,7 +118,7 @@ impl Storage {
     }
 
     /// Recovery has exclusive access; provisional WAL reservations do not use this path.
-    pub(crate) fn restore_visible_lsn(&mut self, lsn: u64) {
+    pub(crate) fn restore_visible_lsn(&self, lsn: u64) {
         self.snapshot_state().admission.visible_lsn = lsn;
     }
 

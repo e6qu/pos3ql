@@ -13,7 +13,7 @@ use crate::mem::arena::Arena;
 use crate::sql::ast::{Expr, FromClause};
 use crate::sql::eval::{ColumnLookup, EvalHooks, SequenceAccess, SqlError};
 use crate::sql::types::Datum;
-use crate::storage::{Storage, StoredForm};
+use crate::storage::Storage;
 
 use super::scan::{
     BoundRow, Chained, JoinRow, PaxFullRowReason, PaxReadDemand, pax_column_demand,
@@ -60,7 +60,7 @@ impl<'a> JoinedFromRow<'a> {
                 } else {
                     Datum::Null
                 };
-                return Ok((oid, StoredForm::Inline));
+                return Ok(oid);
             }
             if index >= columns + scope.n {
                 let table = index - columns - scope.n;
@@ -71,11 +71,11 @@ impl<'a> JoinedFromRow<'a> {
                     .flatten()
                     .and_then(|rowid| i64::try_from(rowid).ok())
                     .map_or(Datum::Null, Datum::Int8);
-                return Ok((rowid, StoredForm::Inline));
+                return Ok(rowid);
             }
             if index >= columns {
                 let present = row.table_present(index - columns) == Some(true);
-                return Ok((Datum::Bool(present), StoredForm::Inline));
+                return Ok(Datum::Bool(present));
             }
             let mut column = index;
             for table in 0..scope.n {
@@ -85,10 +85,7 @@ impl<'a> JoinedFromRow<'a> {
                         .table_values(table)
                         .and_then(|values| values.get(column).copied())
                         .unwrap_or(Datum::Null);
-                    let form = row
-                        .column_form(table, column)?
-                        .unwrap_or(StoredForm::Inline);
-                    return Ok((value, form));
+                    return Ok(value);
                 }
                 column -= n_columns;
             }
@@ -139,18 +136,12 @@ impl<'a> JoinedFromRow<'a> {
                 })
                 .map_err(|_| arena_full())?;
             let values: &'a [Datum<'a>] = values;
-            let forms = arena
-                .alloc_slice_with(n_columns, |index| {
-                    crate::sql::exec::projected_stored_form(self.0, start + index)
-                })
-                .map_err(|_| arena_full())?;
             *slot = Some(BoundRow::Values {
                 values: if values[n_columns].is_null() {
                     &values[..n_columns]
                 } else {
                     values
                 },
-                forms: super::scan::RowForms::Listed(forms),
             });
         }
         let rowids = arena
@@ -496,8 +487,7 @@ pub(super) fn recheck_lateral_select<'a>(
                     hooks,
                     &mut values,
                 )?;
-                // The rerun binds these values without their stored forms.
-                let value = |column: usize| Ok((values[column], StoredForm::Inline));
+                let value = |column: usize| Ok(values[column]);
                 let len = crate::sql::exec::projected_row_len_by(width, value)?;
                 let output = arena
                     .alloc_persistent_slice_with(len, |_| 0u8)
@@ -610,7 +600,6 @@ pub(crate) struct TargetHashPlan {
     /// Equi-key column pairs (target column, FROM item column).
     keys: [(usize, usize); 8],
     key_count: usize,
-    collations: [crate::sql::ast::Collation; 8],
 }
 
 impl TargetHashPlan {
@@ -715,14 +704,11 @@ pub(crate) fn target_hash_plan<'a>(
         return Ok(None);
     }
     let mut keys = [(0, 0); 8];
-    let mut collations = [crate::sql::ast::Collation::None; 8];
     keys[..layout.keys.len()].copy_from_slice(layout.keys);
-    collations[..layout.keys.len()].copy_from_slice(layout.collations);
     Ok(Some(TargetHashPlan {
         slot,
         keys,
         key_count: layout.keys.len(),
-        collations,
     }))
 }
 
@@ -747,7 +733,6 @@ pub(crate) struct MergeJoinPlan<'a> {
     /// The hash join's keys: (target column, source column name).
     keys: [(usize, &'a str); 8],
     key_count: usize,
-    collations: [crate::sql::ast::Collation; 8],
     /// The `ON` conjuncts each part of the plan checks: the scan of the
     /// target and of the source (each relation's own conditions, unless the
     /// join keeps its unmatched rows), the hash join's key equalities, and
@@ -771,21 +756,24 @@ impl<'a> MergeJoinPlan<'a> {
         &self.keys[..self.key_count]
     }
 
-    pub(crate) fn collations(&self) -> &[crate::sql::ast::Collation] {
-        &self.collations[..self.key_count]
-    }
-
     /// Whether the join is a hash join.
     pub(crate) fn hashed(&self) -> bool {
         self.key_count != 0
     }
 
-    /// The join without its hash keys: the nested loop over the source rows
-    /// a `MERGE` of relations without statistics runs.
-    pub(crate) fn unplanned(self) -> Self {
-        Self {
+    /// The join a `MERGE` of relations without statistics runs, and whether
+    /// the source is its outer relation: a nested loop over the source rows,
+    /// or over the target rows when only the target's unmatched rows are
+    /// kept; a join keeping both sides' unmatched rows hashes as planned.
+    pub(crate) fn unplanned(self) -> (Self, bool) {
+        let looped = Self {
             key_count: 0,
             ..self
+        };
+        match (self.preserves_source, self.preserves_target) {
+            (true, true) if self.hashed() => (self, true),
+            (false, true) => (looped, false),
+            _ => (looped, true),
         }
     }
 
@@ -828,7 +816,6 @@ pub(crate) fn merge_join_plan<'a>(
         preserves_target: preserves(MergeMatchKind::NotMatchedBySource),
         keys: [(0, ""); 8],
         key_count: 0,
-        collations: [crate::sql::ast::Collation::None; 8],
         conditions: MergeConditions {
             join: Some(statement.on),
             ..MergeConditions::default()
@@ -897,9 +884,6 @@ pub(crate) fn merge_join_plan<'a>(
                 .alloc_str(source.columns[source_column].name.as_str())
                 .map_err(|_| arena_full())?;
             plan.keys[index] = (target_column, name);
-            plan.collations[index] =
-                super::scan::join_key_collation(&scope, (0, target_column), (1, source_column))
-                    .expect("hash keys have a collation");
         }
         plan.key_count = count;
     }
@@ -1052,12 +1036,11 @@ impl TargetHashPlan {
                         return Ok(None);
                     }
                 }
-                crate::sql::eval::hash_key_collated_catalog(
+                crate::sql::eval::hash_key_catalog(
                     storage,
                     txid,
                     &keys[..self.key_count],
                     &hash_columns[..self.key_count],
-                    &self.collations[..self.key_count],
                 )
                 .map(Some)
             })();
@@ -1099,12 +1082,11 @@ impl<'a> TargetHash<'a> {
             }
         }
         let hash_columns: [u16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-        let hash = crate::sql::eval::hash_key_collated_catalog(
+        let hash = crate::sql::eval::hash_key_catalog(
             storage,
             txid,
             &keys[..plan.key_count],
             &hash_columns[..plan.key_count],
-            &plan.collations[..plan.key_count],
         )?;
         let head = self.buckets[hash as usize & (self.buckets.len() - 1)];
         let chain = || {
@@ -1144,7 +1126,6 @@ pub(crate) struct JoinedWriteJoin<'a> {
     /// The hash join's keys, each an equality between the relations.
     keys: [JoinedWriteKey<'a>; 8],
     key_count: usize,
-    collations: [crate::sql::ast::Collation; 8],
     /// Whether the FROM table is the outer relation, the target being
     /// hashed or rescanned.
     pub(crate) source_outer: bool,
@@ -1190,10 +1171,6 @@ impl<'a> JoinedWriteJoin<'a> {
     /// The hash join's keys; empty for a nested loop.
     pub(crate) fn keys(&self) -> &[JoinedWriteKey<'a>] {
         &self.keys[..self.key_count]
-    }
-
-    pub(crate) fn collations(&self) -> &[crate::sql::ast::Collation] {
-        &self.collations[..self.key_count]
     }
 
     pub(crate) fn hashed(&self) -> bool {
@@ -1346,10 +1323,25 @@ pub(crate) fn joined_write_join<'a>(
         (Expr::RoutineParam { .. }, _) => true,
         _ => false,
     };
-    let tables =
-        |expression: &Expr<'_>| super::plan::expr_tables_with(expression, &scope, &constant);
-    // Every conjunct reads a relation and no subquery: PostgreSQL gates the
-    // join on the others, or runs them as subplans.
+    // An uncorrelated subquery runs once (an InitPlan, or a hashed SubPlan's
+    // set): a constant of the statement, as a routine variable is.
+    let fixed = |expression: &Expr<'_>| {
+        constant(expression)
+            || matches!(
+                expression,
+                Expr::Subquery(_)
+                    | Expr::Exists(_)
+                    | Expr::ArraySubquery(_)
+                    | Expr::RowSubquery { .. }
+                    | Expr::InSubquery { .. }
+                    | Expr::QuantifiedSubquery { .. }
+            )
+    };
+    let tables = |expression: &Expr<'_>| super::plan::expr_tables_with(expression, &scope, &fixed);
+    // Every conjunct reads a relation. One reading subqueries reads one
+    // relation, whose scan PostgreSQL filters by it, and only uncorrelated
+    // subqueries; PostgreSQL gates the join on the others, or runs a
+    // correlated one as a subplan per row.
     let mut conjuncts = [&Expr::Null; super::plan::MAX_CONJUNCTS];
     let mut count = 0;
     if let Some(condition) = where_clause {
@@ -1357,7 +1349,15 @@ pub(crate) fn joined_write_join<'a>(
             return Ok(None);
         }
         for &conjunct in &conjuncts[..count] {
-            if conjunct.contains_subquery() || !matches!(tables(conjunct), Some(1..=3)) {
+            let subqueries = conjunct.contains_subquery();
+            let allowed = if subqueries { 1..=2 } else { 1..=3 };
+            if !tables(conjunct).is_some_and(|mask| allowed.contains(&mask))
+                || (subqueries
+                    && (base.col_alias.is_some()
+                        || super::subquery::expression_has_correlated_subquery(
+                            conjunct, storage, txid, arena,
+                        )?))
+            {
                 return Ok(None);
             }
         }
@@ -1369,7 +1369,6 @@ pub(crate) fn joined_write_join<'a>(
         source_name: arena.alloc_str(scope.names[1]).map_err(|_| arena_full())?,
         keys: [JoinedWriteKey::NONE; 8],
         key_count: 0,
-        collations: [crate::sql::ast::Collation::None; 8],
         source_outer: false,
         method: JoinedWriteMethod::Rescanned,
         inner_unique: false,
@@ -1420,20 +1419,16 @@ pub(crate) fn joined_write_join<'a>(
         }
         let target_column = column(target_side).map(|(_, column)| column);
         let source_column = column(source_side).map(|(_, column)| column);
-        let collation = match (target_column, source_column) {
+        let hashable = match (target_column, source_column) {
             (Some(target_column), Some(source_column)) => {
-                match super::scan::join_key_collation(
-                    &scope,
-                    (0, target_column),
-                    (1, source_column),
-                ) {
-                    Some(collation) => collation,
-                    None => return Ok(None),
-                }
+                super::scan::join_key_collation(&scope, (0, target_column), (1, source_column))
+                    .is_some()
             }
-            _ if target_type.is_collatable() || source_type.is_collatable() => return Ok(None),
-            _ => crate::sql::ast::Collation::None,
+            _ => !(target_type.is_collatable() || source_type.is_collatable()),
         };
+        if !hashable {
+            return Ok(None);
+        }
         // A key the conditions equate with a constant or another expression
         // makes the join's equality implied, as PostgreSQL's equivalence
         // classes do.
@@ -1473,7 +1468,6 @@ pub(crate) fn joined_write_join<'a>(
             target_column,
             source_column,
         };
-        plan.collations[plan.key_count] = collation;
         plan.key_count += 1;
         is_key[index] = true;
     }

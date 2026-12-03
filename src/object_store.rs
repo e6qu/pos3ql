@@ -585,6 +585,19 @@ impl Client {
         }
     }
 
+    /// Watches the owned request's socket on the reactor's queue; see
+    /// [`S3Client::watch_pending`]. The simulator has no socket.
+    pub(crate) fn watch_pending(
+        &mut self,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
+        match self {
+            Self::S3(client) => client.watch_pending(queue, token),
+            Self::Simulator(_) => Ok(false),
+        }
+    }
+
     /// One bounded page, with callbacks only after the entire page validates.
     pub(crate) fn list_page(
         &mut self,

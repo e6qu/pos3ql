@@ -88,6 +88,11 @@ struct RowResume {
     returning: Option<transition_rows::SavedTransitionRows>,
     /// Statement-wide row state the write keeps besides its counters.
     state: Option<transition_rows::SavedTransitionRows>,
+    /// The source rows a `LIMIT` or `OFFSET` counted before this row.
+    window: u64,
+    /// The rows of the `WITH` queries the source reads more than once that
+    /// their first readers computed before this row.
+    shared: Option<transition_rows::SavedTransitionRows>,
     /// A PL/pgSQL `INTO` destination's count of returned rows and its first
     /// row, from the attempts before this one.
     into_rows: Option<transition_rows::SavedTransitionRows>,
@@ -244,6 +249,8 @@ pub(crate) struct RowProgress {
     command: Option<SuspendedTriggerSql>,
     returning: Option<transition_rows::SavedTransitionRows>,
     state: Option<transition_rows::SavedTransitionRows>,
+    window: u64,
+    shared: Option<transition_rows::SavedTransitionRows>,
     started: bool,
     unrestartable: bool,
     /// One record per level at which multi-step statements nest inside one
@@ -304,6 +311,8 @@ impl RowProgress {
             command: None,
             returning: None,
             state: None,
+            window: 0,
+            shared: None,
             started: false,
             unrestartable: false,
             implicit_level: 0,
@@ -332,7 +341,7 @@ impl RowProgress {
     pub(crate) fn keep_source_row(
         &mut self,
         index: usize,
-        values: super::SourceRow<'_>,
+        values: &[Datum<'_>],
         arena: &Arena,
         pool: &std::sync::Arc<LeasePool>,
     ) -> Result<(), SqlError> {
@@ -344,16 +353,15 @@ impl RowProgress {
             return Ok(());
         }
         let mark = arena.mark();
-        let saved = projected::encode_projected_formed(values.values, values.forms, arena)
-            .and_then(|row| {
-                transition_rows::SavedTransitionRows::capture(
-                    TransitionRows {
-                        old: core::slice::from_ref(&row),
-                        new: &[],
-                    },
-                    pool,
-                )
-            });
+        let saved = projected::encode_projected_pub(values, arena).and_then(|row| {
+            transition_rows::SavedTransitionRows::capture(
+                TransitionRows {
+                    old: core::slice::from_ref(&row),
+                    new: &[],
+                },
+                pool,
+            )
+        });
         // SAFETY: the encoded row was copied into the saved owner.
         unsafe { arena.rewind_to(mark) };
         self.source_row = Some((index, saved?));
@@ -415,7 +423,7 @@ impl RowProgress {
         &self,
         index: usize,
         arena: &'out Arena,
-    ) -> Result<Option<super::SourceRow<'out>>, SqlError> {
+    ) -> Result<Option<&'out [Datum<'out>]>, SqlError> {
         let Some((_, saved)) = self.source_row.as_ref().filter(|(kept, _)| *kept == index) else {
             return Ok(None);
         };
@@ -434,12 +442,7 @@ impl RowProgress {
         let values = arena
             .alloc_slice_copy(&values[..width])
             .map_err(|_| crate::sql::query::arena_full_pub())?;
-        let forms = arena
-            .alloc_slice_with(width, |column| {
-                projected::projected_stored_form(row, column)
-            })
-            .map_err(|_| crate::sql::query::arena_full_pub())?;
-        Ok(Some(super::SourceRow { values, forms }))
+        Ok(Some(&*values))
     }
 
     /// A step's attempt starts at `mark`: a row an earlier step ended at
@@ -527,10 +530,13 @@ impl RowProgress {
         self.resume.as_ref().map_or(0, |resume| resume.start.index)
     }
 
-    /// The error for a routine call that running after a rollback would
-    /// hide this attempt's changed rows from: the step nesting capacity when
-    /// a statement nested past it, else the missing row progress.
-    pub(crate) fn progress_required(&self) -> SqlError {
+    /// The error for a routine call that this write cannot keep its
+    /// progress for: the step nesting capacity when a statement nested past
+    /// it, else `reason`.
+    pub(crate) fn progress_required(
+        &self,
+        reason: super::write_attempts::UnkeptProgress,
+    ) -> SqlError {
         if self.steps_exhausted {
             sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -539,7 +545,7 @@ impl RowProgress {
                 self.step_levels
             )
         } else {
-            super::write_attempts::retained_progress_required()
+            reason.error()
         }
     }
 
@@ -695,6 +701,8 @@ impl RowProgress {
         self.resume = None;
         self.returning = None;
         self.state = None;
+        self.window = 0;
+        self.shared = None;
         Ok(())
     }
 
@@ -789,6 +797,14 @@ impl RowProgress {
         unsafe { arena.rewind_to(mark) };
         self.steps[level].saved = Some(saved?);
         Ok(())
+    }
+
+    /// [`Self::resumed_steps_at`] at the claimed statement's level.
+    pub(crate) fn resumed_steps<'a>(
+        &self,
+        arena: &'a Arena,
+    ) -> Result<Option<ResumedSteps<'a>>, SqlError> {
+        self.resumed_steps_at(self.implicit_level, arena)
     }
 
     /// The steps an interrupted attempt kept at a claimed `level`, copied
@@ -1016,6 +1032,52 @@ impl RowProgress {
         unsafe { arena.rewind_to(mark) };
         self.state = Some(saved?);
         Ok(())
+    }
+
+    /// Keeps the count of source rows a `LIMIT` or `OFFSET` counted before
+    /// the unfinished row, so the next attempt's window continues there.
+    pub(super) fn keep_window(&mut self, counted: u64) {
+        if self.running.is_some() {
+            self.window = counted;
+        }
+    }
+
+    /// The count [`Self::keep_window`] kept.
+    pub(super) fn resumed_window(&self) -> u64 {
+        self.resume.as_ref().map_or(0, |resume| resume.window)
+    }
+
+    /// Keeps the shared `WITH` query rows the source's first readers
+    /// computed with the unfinished row, so the next attempt's later
+    /// readers read them instead of running the query's calls again.
+    pub(super) fn keep_shared(
+        &mut self,
+        rows: &[&[u8]],
+        pool: &std::sync::Arc<LeasePool>,
+    ) -> Result<(), SqlError> {
+        if self.running.is_none() {
+            return Ok(());
+        }
+        self.shared = Some(transition_rows::SavedTransitionRows::capture(
+            TransitionRows {
+                old: rows,
+                new: &[],
+            },
+            pool,
+        )?);
+        Ok(())
+    }
+
+    /// The rows [`Self::keep_shared`] kept.
+    pub(super) fn resumed_shared<'out>(
+        &'out self,
+        arena: &'out Arena,
+    ) -> Result<Option<&'out [&'out [u8]]>, SqlError> {
+        self.resume
+            .as_ref()
+            .and_then(|resume| resume.shared.as_ref())
+            .map(|saved| saved.restore(arena).map(|rows| rows.old))
+            .transpose()
     }
 
     /// Keeps the foreign rows a batched INSERT queued, one encoded row per
@@ -1260,7 +1322,15 @@ impl RowProgress {
         self.resume = None;
         self.returning = None;
         self.state = None;
+        self.window = 0;
+        self.shared = None;
         self.started = true;
+        // A call in this stage rolls back no further than its start.
+        query::with_active_routine_invocations(|log| {
+            if let Some((calls, _)) = log {
+                calls.forget_inline_firing();
+            }
+        });
         if self.rows_resumable {
             query::reopen_statement_reads();
         }
@@ -1419,6 +1489,8 @@ impl RowProgress {
             transitions,
             returning,
             state: self.state.take(),
+            window: core::mem::take(&mut self.window),
+            shared: self.shared.take(),
             into_rows: None,
             selection: kept_selection,
         });
@@ -1451,9 +1523,11 @@ impl RowProgress {
                 mark: resume.start.mark,
                 output: resume.start.output,
             })),
-            _ if self.unrestartable => Err(self.progress_required()),
+            _ if self.unrestartable => {
+                Err(self.progress_required(super::write_attempts::UnkeptProgress::ForeignRows))
+            }
             (None, Some(start)) if txn.transaction_effect_mark() != start.effects => {
-                Err(self.progress_required())
+                Err(self.progress_required(super::write_attempts::UnkeptProgress::OutsideRows))
             }
             (None, Some(start)) => Ok(Some(UnfinishedRow {
                 mark: start.mark,

@@ -23,8 +23,7 @@ struct Fixture {
 /// and the first to finish removes its directory.
 fn fixture(name: &str) -> Fixture {
     let mut config = Config::default_dev();
-    config.data_dir = std::env::temp_dir()
-        .join(format!("pos3ql-sleep-{name}-{}", std::process::id()))
+    config.data_dir = crate::config::unique_test_dir(&format!("sleep-{name}"))
         .to_string_lossy()
         .into_owned();
     config.remove_test_data_dir_on_drop();

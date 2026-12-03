@@ -10,11 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Longest a fixture waits for a peer or thread before reporting a hang.
-pub(crate) const HANG: Duration = Duration::from_secs(60);
+pub(crate) fn hang() -> Duration {
+    Duration::from_secs(60)
+}
 
 /// Deadline for one fixture wait that starts now.
 pub(crate) fn deadline() -> Instant {
-    Instant::now() + HANG
+    Instant::now() + hang()
 }
 
 /// Reads an HTTP request head (and any bytes after it) into `buffer` for a
@@ -58,7 +60,7 @@ pub(crate) fn read_request_head(
             Err(error) => panic!("read request headers: {error}"),
         }
     };
-    stream.set_read_timeout(Some(HANG)).unwrap();
-    stream.set_write_timeout(Some(HANG)).unwrap();
+    stream.set_read_timeout(Some(hang())).unwrap();
+    stream.set_write_timeout(Some(hang())).unwrap();
     Some((received, head))
 }

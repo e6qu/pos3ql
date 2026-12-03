@@ -25,7 +25,7 @@ impl ValueKeyPreparation {
         let (definition, publication) = row_ownership::acquire(|| {
             Ok((
                 storage.tables[table].definition.try_read_for_batch()?,
-                row_ownership::try_mutex(
+                row_ownership::try_read(
                     &storage.tables[table].publication,
                     "table publication lock poisoned",
                 )?,
@@ -82,6 +82,21 @@ impl ValueKeyPreparation {
     }
 
     pub(super) fn index(&self, storage: &Storage, created_at: u64) -> Result<IndexDef, SqlError> {
+        self.find_index(storage, created_at)?.ok_or_else(|| {
+            sql_err!(
+                sqlstate::SERIALIZATION_FAILURE,
+                "index definition changed while its keys were being prepared"
+            )
+        })
+    }
+
+    /// The index created at `created_at` in this table shape, if the
+    /// transaction sees one.
+    pub(super) fn find_index(
+        &self,
+        storage: &Storage,
+        created_at: u64,
+    ) -> Result<Option<IndexDef>, SqlError> {
         let (definition, indexes) = row_ownership::acquire(|| {
             Ok((
                 storage.tables[self.target.table()]
@@ -91,7 +106,7 @@ impl ValueKeyPreparation {
             ))
         });
         self.validate_definition(storage, &definition)?;
-        indexes
+        Ok(indexes
             .iter()
             .find(|index| {
                 index.visible_to(self.target.transaction())
@@ -101,13 +116,7 @@ impl ValueKeyPreparation {
             })
             .and_then(|index| {
                 storage.project_index_binding_locked(*index, &definition, self.target.transaction())
-            })
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::SERIALIZATION_FAILURE,
-                    "index definition changed while its keys were being prepared"
-                )
-            })
+            }))
     }
 }
 
@@ -126,11 +135,13 @@ impl ValueBindingRead {
         table: usize,
         binding: usize,
     ) -> Result<Self, SqlError> {
-        let transaction = storage.tables[table].publication().enforcer_transaction;
+        let transaction = storage.tables[table]
+            .publication_read()
+            .enforcer_transaction;
         let definition = storage.table_def(table, transaction);
         let target = storage.table_definition_target(table, transaction, &definition);
         let (enforcer, layout) = {
-            let publication = storage.tables[table].publication();
+            let publication = storage.tables[table].publication_read();
             if publication.enforcer_transaction != transaction {
                 return Err(ValueKeyPreparation::changed());
             }
@@ -409,12 +420,11 @@ impl PreparedRowKeys {
                         }
                         result.hashes[result.count] = (
                             binding,
-                            hash_key_collated_catalog(
+                            hash_key_catalog(
                                 storage,
                                 result.evaluation_txid,
                                 &values[..n_columns],
                                 enforcer.columns(),
-                                &enforcer.collations[..enforcer.n_cols],
                             )?,
                         );
                         result.count += 1;
@@ -591,7 +601,7 @@ mod tests {
 
     #[test]
     fn key_preparation_index_undo_restores_roots_with_no_metadata_space() {
-        let (mut storage, table) = fixture(4);
+        let (storage, table) = fixture(4);
         let original = storage.tables[table].enforcers();
         let mut index = IndexDef {
             schema: SqlName::parse("public").unwrap(),
@@ -656,7 +666,7 @@ mod tests {
 
     #[test]
     fn key_preparation_failed_rebuild_preserves_working_cache_and_releases_candidates() {
-        let (mut storage, table) = fixture(2);
+        let (storage, table) = fixture(2);
         crate::mem::guard::forbid_alloc(|| {
             let before = storage.tables[table].enforcers();
             assert_eq!(key_rows(&storage, table, 1), 1);
@@ -702,7 +712,7 @@ mod tests {
 
     #[test]
     fn key_preparation_expression_failure_preserves_working_bindings() {
-        let (mut storage, table) = fixture(4);
+        let (storage, table) = fixture(4);
         crate::mem::guard::forbid_alloc(|| {
             let before = storage.tables[table].enforcers();
             let mut index = IndexDef {
@@ -783,7 +793,7 @@ mod tests {
         let mut config = test_config();
         config.query_workspace_slots = 0;
         let mut budget = test_budget(&config);
-        let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+        let storage = Storage::new(&config, &mut budget, 0).unwrap();
         let table = storage
             .create_table(make_def(
                 "key_orders",
@@ -816,7 +826,7 @@ mod tests {
             config.definition_image_slots = 2;
             let capacity = config.definition_image_slots;
             let mut budget = test_budget(&config);
-            let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+            let storage = Storage::new(&config, &mut budget, 0).unwrap();
             let mut definition = make_def(
                 "key_orders",
                 &[
@@ -868,7 +878,7 @@ mod tests {
 
     #[test]
     fn key_preparation_recovery_reuses_unexposed_buffers_and_keeps_durable_identity() {
-        let (mut storage, table) = fixture(2);
+        let (storage, table) = fixture(2);
         crate::mem::guard::forbid_alloc(|| {
             let handle = crate::store::ValueIndexHandle {
                 roster: crate::store::BlockId([9; 32]),
@@ -1000,7 +1010,7 @@ mod tests {
 
     #[test]
     fn key_preparation_index_commit_preserves_prepared_rows_without_another_reservation() {
-        let (mut storage, table) = fixture(2);
+        let (storage, table) = fixture(2);
         crate::mem::guard::forbid_alloc(|| {
             let index = IndexDef {
                 schema: SqlName::parse("public").unwrap(),
@@ -1047,7 +1057,7 @@ mod tests {
 
     #[test]
     fn key_preparation_index_drop_retains_remaining_caches_with_a_full_pool() {
-        let (mut storage, table) = fixture(4);
+        let (storage, table) = fixture(4);
         crate::mem::guard::forbid_alloc(|| {
             let mut index = IndexDef {
                 schema: SqlName::parse("public").unwrap(),
@@ -1216,7 +1226,7 @@ mod tests {
 
     #[test]
     fn key_preparation_retained_definition_rejects_later_index_lookup_after_rename() {
-        let (mut storage, table) = fixture(4);
+        let (storage, table) = fixture(4);
         crate::mem::guard::forbid_alloc(|| {
             let index = IndexDef {
                 schema: SqlName::parse("public").unwrap(),
@@ -1261,7 +1271,7 @@ mod tests {
 
     #[test]
     fn key_preparation_selects_the_visible_replacement_of_a_retained_index_identity() {
-        let (mut storage, table) = fixture(4);
+        let (storage, table) = fixture(4);
         crate::mem::guard::forbid_alloc(|| {
             let mut definition = IndexDef {
                 schema: SqlName::parse("public").unwrap(),

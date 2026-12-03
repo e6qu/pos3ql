@@ -346,11 +346,11 @@ impl ExternalSorter {
     /// rows when a limit bounds it; set after [`Self::reset`].
     pub(crate) fn size_as_postgres(
         &mut self,
-        tuples: Option<crate::sql::query::instrument::SortTuples>,
+        tuples: crate::sql::query::instrument::SortTuples,
         bound: Option<usize>,
         txid: u32,
     ) {
-        self.postgres = tuples;
+        self.postgres = Some(tuples);
         self.bound = bound;
         self.txid = txid;
     }
@@ -399,27 +399,17 @@ impl ExternalSorter {
         else {
             return Ok(None);
         };
-        if model.bounded() && self.heap_charge.is_none() {
-            // Only an analyzed statement reports the figure.
-            if !crate::sql::query::instrument::active() {
-                return Ok(None);
-            }
-            return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "EXPLAIN ANALYZE of a bounded sort whose rows outgrew a chunk is not supported"
-            ));
-        }
         Ok(Some(model.space(self.heap_charge)))
     }
 
-    /// Encodes and appends one self-describing projected row, each value with
-    /// the stored form it carries, without touching the statement arena.
+    /// Encodes and appends one self-describing projected row without touching
+    /// the statement arena.
     pub(crate) fn push_projected_by<'a>(
         &mut self,
         storage: &crate::storage::Storage,
         store: &mut dyn BlockStore,
         columns: usize,
-        mut value_at: impl FnMut(usize) -> Result<(Datum<'a>, crate::storage::StoredForm), SqlError>,
+        mut value_at: impl FnMut(usize) -> Result<Datum<'a>, SqlError>,
         compare: &mut impl FnMut(&[u8], &[u8]) -> Result<Ordering, SqlError>,
     ) -> Result<(), SqlError> {
         let projected_len = projected_row_len_by(columns, &mut value_at)?;
@@ -985,7 +975,7 @@ mod tests {
                         } else {
                             Datum::Int8(ordinal)
                         };
-                        Ok((value, crate::storage::StoredForm::Inline))
+                        Ok(value)
                     },
                     &mut compare,
                 )
@@ -1020,7 +1010,7 @@ mod tests {
                     &storage,
                     &mut store,
                     1,
-                    |_| Ok((Datum::Text(&oversized), crate::storage::StoredForm::Inline)),
+                    |_| Ok(Datum::Text(&oversized)),
                     &mut compare,
                 )
                 .is_err(),

@@ -289,7 +289,7 @@ pub(super) fn allocate(
         storage.reset_implicit_index_statistics(slot);
         storage.clear_table_rows(slot);
         let mut state = table.definition.write();
-        let mut publication = match super::row_ownership::try_mutex(
+        let mut publication = match super::row_ownership::try_write(
             &table.publication,
             "table publication lock poisoned",
         ) {

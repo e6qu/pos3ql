@@ -199,7 +199,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_prepared_cast(
-        &mut self,
+        &self,
         identity: CatalogPosition,
         mut definition: CastDef,
         transaction: u32,
@@ -658,7 +658,7 @@ impl Storage {
     }
 
     pub(crate) fn restore_prepared_large_object(
-        &mut self,
+        &self,
         oid: LargeObjectOid,
         created_at: u64,
         allocated: bool,

@@ -603,6 +603,24 @@ thread_local! {
     static PLPGSQL_USED: Cell<bool> = const { Cell::new(false) };
 }
 
+/// This thread's PL/pgSQL load flag, which moves with the engine between SQL threads
+/// (see `crate::sql::thread_carry`).
+#[derive(Clone, Copy)]
+pub(crate) struct ThreadCarry(bool);
+
+/// The values a thread that never ran SQL holds: a new connection's.
+pub(crate) fn fresh_thread_carry() -> ThreadCarry {
+    ThreadCarry(false)
+}
+
+pub(crate) fn take_thread_carry() -> ThreadCarry {
+    ThreadCarry(PLPGSQL_USED.with(Cell::get))
+}
+
+pub(crate) fn put_thread_carry(ThreadCarry(used): ThreadCarry) {
+    PLPGSQL_USED.with(|cell| cell.set(used));
+}
+
 /// Records that the running statement compiled PL/pgSQL, which loads it as
 /// PostgreSQL loads its library on first use.
 pub(crate) fn note_plpgsql_use() {
@@ -635,11 +653,11 @@ pub(crate) fn load_active_plpgsql(
     may_set: &dyn Fn(&str) -> bool,
 ) -> Result<(), SqlError> {
     with_active_state(|guc| {
-        guc.load_plpgsql(responder, may_set).map_err(|_| {
-            sql_err!(
+        guc.load_plpgsql(responder, may_set).unwrap_or_else(|_| {
+            Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "response buffer is full while loading PL/pgSQL"
-            )
+            ))
         })
     })
 }
@@ -2101,14 +2119,6 @@ pub struct GucState {
     seq_session: SeqSession,
     random: Cell<PrngState>,
     custom: CustomNames,
-    /// The smallest aset.c chunk limit of a hash aggregate's work context
-    /// PostgreSQL may have returned to its backend's freelist of contexts
-    /// with default sizes in an earlier statement of this session
-    /// ([`DEFAULT_CHUNK_LIMIT`] while none can have been), and that limit
-    /// for this statement's hash aggregates, which reach the freelist when
-    /// it ends.
-    reused_chunk_limit: Cell<u32>,
-    pending_chunk_limit: Cell<u32>,
 }
 
 pub(crate) struct RoutineConfigScope {
@@ -2206,24 +2216,6 @@ impl Default for GucState {
 }
 
 impl GucState {
-    /// A statement starts: the work contexts of the hash aggregates the
-    /// statements before it built are on the session's freelist now.
-    pub(crate) fn begin_statement(&self) {
-        self.reused_chunk_limit.set(
-            self.reused_chunk_limit
-                .get()
-                .min(self.pending_chunk_limit.get()),
-        );
-        self.pending_chunk_limit.set(DEFAULT_CHUNK_LIMIT);
-    }
-
-    /// The running attempt of a statement stops to wait and will run again
-    /// from its start: the hash aggregates it noted do not reach the
-    /// freelist before that rerun, which notes them anew.
-    pub(crate) fn discard_statement_attempt(&self) {
-        self.pending_chunk_limit.set(DEFAULT_CHUNK_LIMIT);
-    }
-
     pub(crate) fn statement_settings(&self) -> StatementSettings {
         let state = self.store.borrow();
         StatementSettings {
@@ -2490,13 +2482,22 @@ impl GucState {
     /// invalid one, or one `may_set` refuses, is dropped with PostgreSQL's
     /// warning); then its prefix is reserved and each other placeholder under
     /// it is removed with a warning.
+    ///
+    /// Loading is a session effect a statement rerun does not repeat, so its
+    /// warnings must reach the client: a shared read reruns exclusively
+    /// before it (a writing statement owns its effects and resumes rather
+    /// than reruns), and a load that warns keeps the statement from
+    /// yielding afterwards.
     pub(crate) fn load_plpgsql(
         &self,
         responder: &mut crate::pg::respond::Responder,
         may_set: &dyn Fn(&str) -> bool,
-    ) -> Result<(), crate::pg::wire::WireFull> {
+    ) -> Result<Result<(), SqlError>, crate::pg::wire::WireFull> {
         if self.custom.plpgsql_loaded.get() {
-            return Ok(());
+            return Ok(Ok(()));
+        }
+        if let Err(error) = crate::sql::step_gate::require_writer() {
+            return Ok(Err(error));
         }
         for (name, bit) in PLPGSQL_PARAMETERS {
             let Some(slot) = self.custom.find(name) else {
@@ -2507,6 +2508,7 @@ impl GucState {
                 .set(self.custom.removed.get() | (1 << slot));
             let mut state = self.store.borrow_mut();
             adopt_placeholder(&mut state, slot, name, bit, may_set, &mut |error| {
+                crate::sql::query::protect_unreplayable_effect();
                 responder.warning(error.sqlstate, error.message.as_str())
             })?;
         }
@@ -2519,6 +2521,7 @@ impl GucState {
             self.custom
                 .removed
                 .set(self.custom.removed.get() | (1 << slot));
+            crate::sql::query::protect_unreplayable_effect();
             crate::sql::eval::stash_diagnostic(
                 Some(crate::sql::eval::DiagnosticText::copy(
                     "\"plpgsql\" is now a reserved prefix.",
@@ -2541,7 +2544,7 @@ impl GucState {
                 publish_active_setting(self, name);
             }
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     pub(crate) fn source(&self, name: &str) -> &'static str {
@@ -2610,8 +2613,6 @@ impl GucState {
             seq_session: SeqSession::new(),
             random: Cell::new(PrngState::UNINITIALIZED),
             custom: CustomNames::new(),
-            reused_chunk_limit: Cell::new(DEFAULT_CHUNK_LIMIT),
-            pending_chunk_limit: Cell::new(DEFAULT_CHUNK_LIMIT),
         }
     }
 
@@ -4804,62 +4805,6 @@ pub(crate) fn hash_memory_bytes() -> f64 {
     f64::from(work_mem_kilobytes()) * 1024.0 * planner_value("hash_mem_multiplier")
 }
 
-/// aset.c's `ALLOC_CHUNK_LIMIT`: the chunk limit of a context made with
-/// the default block sizes.
-pub(crate) const DEFAULT_CHUNK_LIMIT: u32 = 8192;
-
-/// The chunk limit aset.c gives the work context `CreateWorkExprContext`
-/// makes under `work_mem` kilobytes: its largest block is
-/// `pg_prevpower2_size_t(work_mem * 1024 / 16)` clamped to 8 kB to 8 MB, and
-/// the limit halves from 8192 until a chunk and its header fit a quarter of
-/// that block less its header (`ALLOC_CHUNK_FRACTION`).
-pub(crate) fn work_context_chunk_limit(work_mem: i32) -> u32 {
-    let bytes = u64::try_from(work_mem).unwrap_or(0) * 1024 / 16;
-    let previous = if bytes == 0 { 0 } else { 1u64 << bytes.ilog2() };
-    let block = previous.clamp(8 * 1024, 8 * 1024 * 1024);
-    let mut limit = u64::from(DEFAULT_CHUNK_LIMIT);
-    while limit + 16 > (block - 40) / 4 {
-        limit >>= 1;
-    }
-    limit as u32
-}
-
-/// Records that PostgreSQL initializes a hashed or mixed `Agg` in the
-/// running statement (run or explained) under the current `work_mem`: its
-/// work context joins the session's freelist when the statement ends, and
-/// aset.c keeps its chunk limit when a later context with default sizes
-/// reuses it.
-pub(crate) fn note_hash_aggregate() {
-    let limit = work_context_chunk_limit(work_mem_kilobytes());
-    if limit == DEFAULT_CHUNK_LIMIT {
-        return;
-    }
-    ACTIVE_GUC.with(|active| {
-        let pointer = active.get();
-        if pointer.is_null() {
-            return;
-        }
-        // SAFETY: `enter_eval_scope` owns the pointer's dynamic extent.
-        let state = unsafe { &*pointer };
-        state
-            .pending_chunk_limit
-            .set(state.pending_chunk_limit.get().min(limit));
-    });
-}
-
-/// The smallest chunk limit a context with default sizes this statement
-/// creates may carry from the session's freelist ([`note_hash_aggregate`]).
-pub(crate) fn reused_context_chunk_limit() -> u32 {
-    ACTIVE_GUC.with(|active| {
-        let pointer = active.get();
-        if pointer.is_null() {
-            return DEFAULT_CHUNK_LIMIT;
-        }
-        // SAFETY: `enter_eval_scope` owns the pointer's dynamic extent.
-        unsafe { &*pointer }.reused_chunk_limit.get()
-    })
-}
-
 pub(crate) fn work_mem_kilobytes() -> i32 {
     ACTIVE_GUC.with(|active| {
         let pointer = active.get();
@@ -4882,18 +4827,6 @@ pub(crate) fn planner_value(name: &str) -> f64 {
         }
         // SAFETY: `enter_eval_scope` owns the pointer's dynamic extent.
         unsafe { &*pointer }.store.borrow().current.planner.0[index]
-    })
-}
-
-/// How the active session chooses a custom or generic plan.
-pub(crate) fn active_plan_cache_mode() -> PlanCacheMode {
-    ACTIVE_GUC.with(|active| {
-        let pointer = active.get();
-        if pointer.is_null() {
-            return PlanCacheMode::Auto;
-        }
-        // SAFETY: `enter_eval_scope` owns the pointer's dynamic extent.
-        unsafe { &*pointer }.plan_cache_mode()
     })
 }
 
@@ -5241,6 +5174,8 @@ pub(crate) fn validate_search_path(value: &str) -> Result<(), SqlError> {
 #[derive(Clone, Copy)]
 enum ReadOnlyParameterContext {
     Startup,
+    /// Set by the configuration file and applied by a reload.
+    Reload,
     Internal,
 }
 
@@ -5250,11 +5185,15 @@ fn read_only_parameter_context(name: &str) -> Option<ReadOnlyParameterContext> {
         "max_connections",
         "max_locks_per_transaction",
         "max_prepared_transactions",
+        "max_sql_workers",
     ]
     .iter()
     .any(|parameter| name.eq_ignore_ascii_case(parameter))
     {
         return Some(ReadOnlyParameterContext::Startup);
+    }
+    if name.eq_ignore_ascii_case("sql_workers") {
+        return Some(ReadOnlyParameterContext::Reload);
     }
     if [
         "server_version",
@@ -5288,6 +5227,11 @@ fn read_only_parameter(name: &str) -> SqlError {
         Some(ReadOnlyParameterContext::Startup) => sql_err!(
             sqlstate::CANT_CHANGE_RUNTIME_PARAM,
             "parameter \"{}\" cannot be changed without restarting the server",
+            name
+        ),
+        Some(ReadOnlyParameterContext::Reload) => sql_err!(
+            sqlstate::CANT_CHANGE_RUNTIME_PARAM,
+            "parameter \"{}\" cannot be changed now",
             name
         ),
         _ => sql_err!(
@@ -5333,20 +5277,6 @@ fn invalid_setting_value(param: &str, v: &str) -> SqlError {
 #[cfg(all(test, not(feature = "sql-fixture-suite")))]
 mod ownership_tests {
     use super::*;
-
-    #[test]
-    fn a_waiting_attempts_hash_aggregates_reach_the_freelist_only_after_its_rerun() {
-        let guc = GucState::new();
-        guc.begin_statement();
-        guc.pending_chunk_limit.set(1024);
-        // The attempt waits for a block and runs again from its start.
-        guc.discard_statement_attempt();
-        guc.begin_statement();
-        assert_eq!(guc.reused_chunk_limit.get(), DEFAULT_CHUNK_LIMIT);
-        guc.pending_chunk_limit.set(1024);
-        guc.begin_statement();
-        assert_eq!(guc.reused_chunk_limit.get(), 1024);
-    }
 
     #[test]
     fn routine_exit_keeps_unlisted_local_settings_and_publishes_restored_values() {

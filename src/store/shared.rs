@@ -1,5 +1,6 @@
 //! Borrow a shared store for each operation; reader callbacks own no store guard.
 
+#[cfg(test)]
 use std::os::fd::RawFd;
 use std::time::Instant;
 use {crate::mem::mutex::Mutex, crate::mem::mutex::MutexGuard};
@@ -71,6 +72,7 @@ impl<Store: BlockStore + ?Sized> BlockStore for SharedBlockStore<'_, Store> {
         self.lock().enable_async_gets();
     }
 
+    #[cfg(test)]
     fn disable_async_gets(&mut self) {
         self.lock().disable_async_gets();
     }
@@ -99,12 +101,18 @@ impl<Store: BlockStore + ?Sized> BlockStore for SharedBlockStore<'_, Store> {
         self.lock().async_reads_busy()
     }
 
+    #[cfg(test)]
     fn pending_read_fd(&self, slot: usize) -> Option<RawFd> {
         self.lock().pending_read_fd(slot)
     }
 
-    fn pending_read_wants_write(&self, slot: usize) -> bool {
-        self.lock().pending_read_wants_write(slot)
+    fn watch_pending_read(
+        &mut self,
+        slot: usize,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
+        self.lock().watch_pending_read(slot, queue, token)
     }
 
     fn advance_pending_read(&mut self, slot: usize) -> Result<bool, StoreError> {
@@ -169,6 +177,7 @@ mod tests {
         fn enable_async_gets(&mut self) {
             self.enabled = true;
         }
+        #[cfg(test)]
         fn disable_async_gets(&mut self) {
             self.enabled = false;
         }

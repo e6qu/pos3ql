@@ -5,7 +5,6 @@ use super::function_execution::FunctionOwner;
 use super::*;
 use crate::mem::lease_pool::SharedSlice;
 use crate::sql::{query, sequence, type_input_plans, type_inputs};
-use crate::storage::StoredForm;
 
 struct StoredSource {
     path: crate::storage::PathContext,
@@ -233,7 +232,6 @@ impl SqlResult {
         txid: u32,
         sequences: &dyn crate::sql::eval::SequenceAccess,
         write: bool,
-        row_form: crate::sql::toast::DatumForm,
         arena: &Arena,
     ) -> Result<(), SqlError> {
         match self {
@@ -248,20 +246,12 @@ impl SqlResult {
                         || source.declared_result(storage, txid, arena),
                         arena,
                     )?;
-                    let (captured, form) = if write {
-                        let coerced = coerce_sql_result(
-                            captured,
-                            source,
-                            storage,
-                            txid,
-                            arena,
-                            Some(sequences),
-                        )?;
-                        (coerced, row_form.converted(&captured, &coerced))
+                    let captured = if write {
+                        coerce_sql_result(captured, source, storage, txid, arena, Some(sequences))?
                     } else {
-                        (captured, row_form)
+                        captured
                     };
-                    value.replace_held(&[captured], &[form])?;
+                    value.replace(&[captured])?;
                     *present = true;
                     *checked = write;
                 }
@@ -290,7 +280,6 @@ impl SqlResult {
                     }
                     let fields = arena
                         .alloc_slice_with(values.len(), |index| crate::sql::types::RecordField {
-                            form: crate::storage::StoredForm::Inline,
                             name: "",
                             type_oid: values[index].type_oid(),
                             type_mod: -1,
@@ -358,44 +347,6 @@ impl SqlResult {
 /// declaration alone.
 fn inlinable_declaration(routine: &crate::storage::RoutineDef) -> bool {
     inline_attempted(routine) && !routine.attributes.strict
-}
-
-/// Whether a call of `routine` may be replaced by its body as PostgreSQL's
-/// `inline_function` does: a SQL function passing the declaration checks
-/// whose body is one `SELECT` of one plain expression. The checks of the
-/// call's arguments and the body's volatility and strictness come later.
-pub(crate) fn sql_function_body_inlinable(
-    routine: &crate::storage::RoutineDef,
-    arena: &Arena,
-) -> bool {
-    if routine.language != crate::storage::RoutineLanguage::Sql || !inline_attempted(routine) {
-        return false;
-    }
-    let Ok(name) = arena.alloc_str(routine.name.as_str()) else {
-        return false;
-    };
-    // A `RETURN` body is the expression of one `SELECT`.
-    let body = if routine.body_kind == crate::storage::RoutineBodyKind::Return {
-        arena.alloc_str_display(format_args!("SELECT {}", routine.body.as_str()))
-    } else {
-        arena.alloc_str(routine.body.as_str())
-    };
-    let Ok(body) = body else {
-        return false;
-    };
-    let Ok(mut parser) = crate::sql::Parser::new(body, arena)
-        .and_then(|parser| parser.with_routine_parameters(name, routine.arguments()))
-    else {
-        return false;
-    };
-    let mut statements = crate::mem::arena::ArenaList::new(arena);
-    while let Ok(Some(statement)) = parser.next_stmt() {
-        if statements.push(statement).is_err() {
-            return false;
-        }
-    }
-    crate::sql::planner_inputs::inline::simple_expression(statements.as_slice())
-        .is_some_and(|expression| !expression.contains_subquery())
 }
 
 /// Whether `inline_function` passes its declaration showstoppers and goes on
@@ -488,6 +439,9 @@ struct SqlExecution {
     step: usize,
     finished_body: bool,
     pending_query: Option<query::RoutineInvocationState>,
+    /// The rows a retained call's waiting write changed: its next run
+    /// continues at the unfinished row.
+    pending_progress: Option<super::RowProgress>,
     pending_write: Option<write_completion::PendingNestedWrite>,
     command: Option<crate::sql::txn::SuspendedTriggerSql>,
     step_position: Option<sequence::SavedStatementPosition>,
@@ -749,37 +703,11 @@ impl SqlExecution {
             } => {
                 let arena = context.arena;
                 if !*present {
-                    return Ok(FunctionOutput::Scalar(
-                        Datum::Null,
-                        crate::sql::toast::DatumForm::Formed,
-                    ));
+                    return Ok(FunctionOutput::Scalar(Datum::Null));
                 }
-                let mut row_form = [crate::sql::toast::DatumForm::Unknown];
-                value.held_forms(&mut row_form)?;
-                let form = match (row_form[0], parsed.program.result) {
-                    (
-                        crate::sql::toast::DatumForm::Stored(stored),
-                        query::RoutineFunctionResult::Query(result),
-                    ) => {
-                        // The caller's argument forms do not reach a body
-                        // run here.
-                        let form = query::sql_function_result_form(
-                            self.source.inlining(&parsed.program),
-                            result,
-                            Some(stored),
-                            &crate::sql::toast::UNRECORDED_ARGUMENTS,
-                        );
-                        if self.source.planned_with_constants {
-                            crate::sql::toast::DatumForm::Formed
-                        } else {
-                            form
-                        }
-                    }
-                    (form, _) => form,
-                };
                 let value = value.read(0, arena)?;
                 if *checked {
-                    return Ok(FunctionOutput::Scalar(value, form));
+                    return Ok(FunctionOutput::Scalar(value));
                 }
                 let txid = context.txn.txid;
                 execute_procedural_query(
@@ -798,9 +726,7 @@ impl SqlExecution {
                         )
                     },
                 )
-                .map(|converted| {
-                    FunctionOutput::Scalar(converted, form.converted(&value, &converted))
-                })
+                .map(FunctionOutput::Scalar)
             }
         };
         if output.is_ok() {
@@ -881,7 +807,7 @@ impl SqlExecution {
                         .as_ref()
                         .map(|saved| (saved.path, saved.view()));
                     let scalar = capture && !self.source.kind.is_set_returning();
-                    let mut emit = |values: &[Datum], forms: &[StoredForm]| {
+                    let mut emit = |values: &[Datum]| {
                         if capture {
                             self.result.capture(
                                 &self.source,
@@ -891,9 +817,6 @@ impl SqlExecution {
                                 txid,
                                 sequences,
                                 false,
-                                crate::sql::toast::DatumForm::Stored(
-                                    forms.first().copied().unwrap_or(StoredForm::Inline),
-                                ),
                                 arena,
                             )
                         } else {
@@ -974,13 +897,19 @@ impl SqlExecution {
     ) -> Result<(), SqlError> {
         let arena = context.arena;
         let owner = arena.retention_owner();
-        let calls = self
+        let mut calls = self
             .pending_query
             .take()
             .unwrap_or_else(|| query::RoutineInvocationState::new(owner, self.policy));
         calls.require_arena(owner)?;
         let replay = sequence::begin_replay_cursor()?;
-        let mut progress = super::RowProgress::new(context.storage())?;
+        let retained = self.policy == query::RoutineExecution::Retained;
+        let mut progress = match self.pending_progress.take() {
+            Some(progress) => progress,
+            None if retained => super::RowProgress::retained(context.storage())?,
+            None => super::RowProgress::new(context.storage())?,
+        };
+        let mut kept = false;
         let result = loop {
             sequence::rewind_replay_cursor(replay)?;
             calls.begin_attempt();
@@ -1045,8 +974,6 @@ impl SqlExecution {
                          sequences: &dyn crate::sql::eval::SequenceAccess,
                          values: &[Datum]| {
                             if capture {
-                                // A `RETURNING` row does not carry its
-                                // values' forms.
                                 self.result.capture(
                                     &self.source,
                                     shape,
@@ -1055,17 +982,26 @@ impl SqlExecution {
                                     txid,
                                     sequences,
                                     true,
-                                    crate::sql::toast::DatumForm::Unknown,
                                     arena,
                                 )
                             } else {
                                 Ok(())
                             }
                         };
-                    if matches!(
-                        statement,
-                        Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
-                    ) {
+                    // An insert reading a data-modifying `WITH` query runs
+                    // row by row with the query's steps, as a top-level one.
+                    let driven = match statement {
+                        Stmt::With { ctes, statement } => {
+                            crate::sql::insert_reads_write_query(ctes, statement)
+                        }
+                        _ => false,
+                    };
+                    if driven
+                        || matches!(
+                            statement,
+                            Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
+                        )
+                    {
                         execute_nested_data_modification(
                             context,
                             statement,
@@ -1128,11 +1064,16 @@ impl SqlExecution {
                         Ok(unfinished) => unfinished,
                         Err(error) => break Err(error),
                     };
-                    if unfinished.is_none()
+                    let moved = (unfinished.is_some() || !progress.changed_rows())
+                        && calls.move_inline_firing_to_engine();
+                    if !moved
+                        && unfinished.is_none()
                         && changed_effects
                         && !calls.pending_firing_started_at(effects.transaction)
                     {
-                        break Err(progress.progress_required());
+                        break Err(progress.progress_required(
+                            super::write_attempts::UnkeptProgress::OutsideRows,
+                        ));
                     }
                     let PlpgsqlExecHost::Routine {
                         engine,
@@ -1149,6 +1090,9 @@ impl SqlExecution {
                         context.txn,
                         unfinished.map_or(mark, |row| row.mark),
                     );
+                    if moved {
+                        continue;
+                    }
                     let pending = calls.take_pending().ok_or_else(|| {
                         sql_err!(
                             sqlstate::INTERNAL_ERROR,
@@ -1172,19 +1116,27 @@ impl SqlExecution {
                         break Err(error);
                     }
                 }
-                Err(error)
-                    if (changed_effects || progress.changed_rows())
-                        && control_flow::is_execution_wait(&error) =>
-                {
-                    break Err(super::write_attempts::retained_progress_required());
+                // A retained call keeps the rows its write changed; any
+                // other call's statement runs again from before the call.
+                Err(error) if retained && super::is_wait(&error) => {
+                    kept = super::write_attempts::keep_waiting_rows(
+                        context,
+                        &mut progress,
+                        &mut calls,
+                        &error,
+                        owner,
+                        self.policy,
+                    )?;
+                    break Err(error);
                 }
                 Err(error) => break Err(error),
             }
         };
-        if self.policy == query::RoutineExecution::Retained
-            && result.as_ref().is_err_and(control_flow::is_execution_wait)
-        {
+        if retained && result.as_ref().is_err_and(control_flow::is_execution_wait) {
             self.pending_query = Some(calls);
+            if kept {
+                self.pending_progress = Some(progress);
+            }
         }
         result
     }
@@ -1355,6 +1307,7 @@ pub(in crate::sql) fn execute_sql_function<'a>(
             step: 0,
             finished_body: false,
             pending_query: None,
+            pending_progress: None,
             pending_write: None,
             command: None,
             step_position: None,

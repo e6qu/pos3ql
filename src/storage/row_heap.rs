@@ -81,7 +81,10 @@ pub(super) struct RowHeapState {
 // One append owner initializes the disjoint tail before releasing that frontier.
 // Retained Arc owners prohibit mutation and reuse of their ranges. Appends
 // hold a read guard through initialization; relocation destinations require
-// unique allocation ownership.
+// unique allocation ownership, observed while or before taking the write guard.
+// A row read's byte accesses outlive its read guard, so dropping the read
+// takes and releases that guard once more: a writer that sees the allocation
+// unretained and holds the write guard then happens after every such access.
 unsafe impl Sync for RowHeapState {}
 
 #[derive(Clone)]
@@ -95,6 +98,13 @@ impl Deref for HeapRowRead {
 
     fn deref(&self) -> &[u8] {
         self.bytes(self.location)
+    }
+}
+
+impl Drop for HeapRowRead {
+    fn drop(&mut self) {
+        // A poisoned guard still orders this read's accesses before the writer.
+        drop(self.state.read());
     }
 }
 
@@ -419,7 +429,7 @@ impl RowHeap {
     /// A retained source stays untouched; only an unretained buffer can change.
     /// Publication follows successful byte and row-location preflight and movement.
     pub(super) fn with_relocation(
-        &mut self,
+        &self,
         move_rows: impl FnOnce(&mut HeapRelocation<'_>) -> Result<RelocationCompleted, SqlError>,
     ) -> Result<(), SqlError> {
         let mut publication = self
@@ -491,22 +501,6 @@ impl RowHeap {
             super::rowenc::encode(values, out);
             Ok(())
         })
-    }
-
-    /// [`Self::append_row_image`] of a table row whose values are stored in
-    /// `forms`.
-    pub(crate) fn append_table_row_image(
-        &self,
-        values: &[crate::sql::types::Datum<'_>],
-        forms: &[super::rowenc::StoredForm],
-    ) -> Result<HeapRowRead, SqlError> {
-        self.append_image_with(
-            super::rowenc::encoded_len_with_forms(values, forms),
-            |out| {
-                super::rowenc::encode_with_forms(values, forms, out);
-                Ok(())
-            },
-        )
     }
 
     #[cfg(test)]
@@ -1239,7 +1233,7 @@ mod tests {
 
     #[test]
     fn sliced_heap_cleanup_heap_cancel_allows_exclusive_reuse_and_retry() {
-        let mut heap = heap(32);
+        let heap = heap(32);
         crate::mem::guard::forbid_alloc(|| {
             let location = heap.append_bytes(b"keep").unwrap();
             let mut copy = heap
@@ -1877,7 +1871,7 @@ mod tests {
 
     #[test]
     fn shared_heap_append_retained_bytes_survive_copy_relocation_and_busy_retry() {
-        let mut heap = heap(16);
+        let heap = heap(16);
         heap.append_bytes(b"dead").unwrap();
         let first = heap.append_bytes(b"keep").unwrap();
         crate::mem::guard::forbid_alloc(|| {
@@ -1945,7 +1939,7 @@ mod tests {
 
     #[test]
     fn shared_heap_append_copy_relocation_progresses_while_old_bytes_are_read() {
-        let mut heap = heap(16);
+        let heap = heap(16);
         heap.append_bytes(b"dead").unwrap();
         let location = heap.append_bytes(b"keep").unwrap();
         let old = heap.get(location).unwrap();

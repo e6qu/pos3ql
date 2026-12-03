@@ -218,7 +218,7 @@ fn parse_writer_fence(bytes: &[u8]) -> Result<(&str, WriterToken), &'static str>
     Ok((state, token))
 }
 
-pub(crate) const MANIFEST_HEADER: &str = "pos3ql-manifest-v50";
+pub(crate) const MANIFEST_HEADER: &str = "pos3ql-manifest-v51";
 
 struct ManifestMetadata {
     lsn: u64,
@@ -1070,7 +1070,7 @@ impl TemporarySpiller {
     /// restart discards both the temporary catalog and this file.
     pub(crate) fn spill_step(
         &mut self,
-        storage: &mut Storage,
+        storage: &Storage,
         sort_scratch: &mut FixedVec<(u64, RowHome)>,
     ) -> Result<Option<usize>, SqlError> {
         self.reclaim(storage)?;
@@ -1307,6 +1307,108 @@ fn commit_object_identity(key: &str) -> Option<CommitBatchId> {
     })
 }
 
+/// The block store statements read durable blocks through. Engine handles
+/// share it, so a statement opens read scopes and records its read owner
+/// without the checkpointer that publishes.
+#[derive(Clone)]
+pub(crate) struct BlockReads(std::sync::Arc<Mutex<TieredStore<OwnedObjectStore>>>);
+
+impl core::ops::Deref for BlockReads {
+    type Target = std::sync::Arc<Mutex<TieredStore<OwnedObjectStore>>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl BlockReads {
+    pub(crate) fn atomic_block_read_scope(&self) -> AtomicBlockReadScope {
+        let scope = self.deferred_atomic_block_read_scope();
+        scope.activate();
+        scope
+    }
+
+    pub(crate) fn deferred_atomic_block_read_scope(&self) -> AtomicBlockReadScope {
+        AtomicBlockReadScope {
+            blocks: std::sync::Arc::clone(&self.0),
+            active: core::cell::Cell::new(false),
+        }
+    }
+
+    pub(crate) fn enable_async_block_reads(&self) {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .enable_async_gets();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn disable_async_block_reads(&self) {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .disable_async_gets();
+    }
+
+    pub(crate) fn set_read_owner(&self, owner: Option<crate::store::ReadOwner>) {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .set_read_owner(owner);
+    }
+
+    pub(crate) fn begin_statement_reads(
+        &self,
+        owner: crate::store::ReadOwner,
+        restarted: bool,
+        progress: usize,
+    ) -> Result<(), SqlError> {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .begin_statement_reads(owner, restarted, progress)
+            .map_err(|error| sst_to_sql(crate::store::SstError::Store(error)))
+    }
+
+    pub(crate) fn statement_progressed(&self, owner: crate::store::ReadOwner) {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .statement_progressed(owner);
+    }
+
+    pub(crate) fn forget_statement_reads(&self, owner: crate::store::ReadOwner) {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .forget_statement_reads(owner);
+    }
+
+    pub(crate) fn cancel_read_owner(&self, owner: crate::store::ReadOwner) {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .cancel_read_owner(owner);
+    }
+
+    pub(crate) fn owner_awaits_read(&self, owner: crate::store::ReadOwner) -> bool {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .owner_awaits_read(owner)
+    }
+
+    pub(crate) fn read_capacity_generation(&self) -> u64 {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .read_capacity_generation()
+    }
+}
+
 /// Restores the caller's mode after errors and nested atomic execution.
 #[must_use]
 pub(crate) struct AtomicBlockReadScope {
@@ -1442,7 +1544,7 @@ pub(crate) struct Checkpointer {
     /// Immutable table/index blocks through the startup-sized RAM/disk caches.
     /// Storage's spilled-row reader shares this stack. Pending object requests
     /// own their buffers after the short metadata guard ends.
-    blocks: std::sync::Arc<Mutex<TieredStore<OwnedObjectStore>>>,
+    blocks: BlockReads,
     /// Scratch shared by checkpoint, merge and garbage-collection turns.
     sst_arena: Arena,
     parameter_acl_arena: Arena,
@@ -1825,7 +1927,7 @@ impl Checkpointer {
         let valid = self.merge_job_is_current(storage, &job);
         if !valid {
             self.maintenance_read_wait = None;
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
             self.block_output
                 .discard(&mut self.block_uploads)
                 .map_err(upload_to_sql)?;
@@ -1834,7 +1936,7 @@ impl Checkpointer {
         }
         if self
             .maintenance_read_wait
-            .is_some_and(|wait| wait.generation == self.read_capacity_generation())
+            .is_some_and(|wait| wait.generation == self.blocks.read_capacity_generation())
             && self
                 .blocks
                 .lock()
@@ -1869,13 +1971,13 @@ impl Checkpointer {
             Err(error) if error.sqlstate == sqlstate::INTERNAL_IO_WAIT => {
                 self.maintenance_read_wait = Some(MaintenanceReadWait {
                     producer: PhysicalOutputOwner::Merge,
-                    generation: self.read_capacity_generation(),
+                    generation: self.blocks.read_capacity_generation(),
                 });
                 self.merge_job = Some(job);
                 return Ok(());
             }
             Err(error) => {
-                self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+                self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
                 // A read can fail after cursors, checksum or writer state changed.
                 // Retry the same immutable pair with one coherent empty output.
                 self.block_output
@@ -1915,9 +2017,9 @@ impl Checkpointer {
         );
         match outcome {
             MergeBeatOutcome::Continue => self.merge_job = Some(job),
-            MergeBeatOutcome::Cancel => self.cancel_read_owner(MAINTENANCE_READ_OWNER),
+            MergeBeatOutcome::Cancel => self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER),
             MergeBeatOutcome::Finished(merged) => {
-                self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+                self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
                 self.merge_done[job.slot] = Some(CompletedMerge {
                     at: job.at,
                     old0: job.old0,
@@ -2536,7 +2638,7 @@ impl Checkpointer {
             physical_output_owner: None,
             table_job: None,
             commit_publication: None,
-            blocks,
+            blocks: BlockReads(blocks),
             sst_arena: Arena::new(budget, "checkpoint sst", SST_ARENA_BYTES)
                 .map_err(CheckpointSetupError::Budget)?,
             parameter_acl_arena: Arena::new(
@@ -2721,90 +2823,10 @@ impl Checkpointer {
             .and_then(|install| install.handle)
     }
 
-    pub(crate) fn atomic_block_read_scope(&self) -> AtomicBlockReadScope {
-        let scope = self.deferred_atomic_block_read_scope();
-        scope.activate();
-        scope
-    }
-
-    pub(crate) fn deferred_atomic_block_read_scope(&self) -> AtomicBlockReadScope {
-        AtomicBlockReadScope {
-            blocks: std::sync::Arc::clone(&self.blocks),
-            active: core::cell::Cell::new(false),
-        }
-    }
-
-    pub(crate) fn enable_async_block_reads(&mut self) {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .enable_async_gets();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn disable_async_block_reads(&mut self) {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .disable_async_gets();
-    }
-
-    pub(crate) fn set_read_owner(&mut self, owner: Option<crate::store::ReadOwner>) {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .set_read_owner(owner);
-    }
-
-    pub(crate) fn begin_statement_reads(
-        &mut self,
-        owner: crate::store::ReadOwner,
-        restarted: bool,
-        progress: usize,
-    ) -> Result<(), SqlError> {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .base_mut()
-            .begin_statement_reads(owner, restarted, progress)
-            .map_err(|error| sst_to_sql(crate::store::SstError::Store(error)))
-    }
-
-    pub(crate) fn statement_progressed(&mut self, owner: crate::store::ReadOwner) {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .base_mut()
-            .statement_progressed(owner);
-    }
-
-    pub(crate) fn forget_statement_reads(&mut self, owner: crate::store::ReadOwner) {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .base_mut()
-            .forget_statement_reads(owner);
-    }
-
-    pub(crate) fn cancel_read_owner(&mut self, owner: crate::store::ReadOwner) {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .cancel_read_owner(owner);
-    }
-
-    pub(crate) fn owner_awaits_read(&self, owner: crate::store::ReadOwner) -> bool {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .owner_awaits_read(owner)
-    }
-
-    pub(crate) fn read_capacity_generation(&self) -> u64 {
-        self.blocks
-            .lock()
-            .expect("block store lock poisoned")
-            .read_capacity_generation()
+    /// The durable block store's statement read state, shared with every
+    /// engine handle.
+    pub(crate) fn block_reads(&self) -> BlockReads {
+        self.blocks.clone()
     }
 
     pub(crate) fn block_read_slots(&self) -> usize {
@@ -2836,6 +2858,7 @@ impl Checkpointer {
             || self.commit_publication.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn pending_block_read_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
         self.blocks
             .lock()
@@ -2843,11 +2866,19 @@ impl Checkpointer {
             .pending_read_fd(slot)
     }
 
-    pub(crate) fn pending_block_read_wants_write(&self, slot: usize) -> bool {
+    /// Watches block read slot `slot`'s socket on the reactor's queue with
+    /// `token`, under the block store's lock, so the socket stays open while
+    /// the queue acts on it. Returns whether a read is watched.
+    pub(crate) fn watch_block_read(
+        &self,
+        slot: usize,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
         self.blocks
             .lock()
             .expect("block store lock poisoned")
-            .pending_read_wants_write(slot)
+            .watch_pending_read(slot, queue, token)
     }
 
     pub(crate) fn advance_pending_block_read(
@@ -3280,57 +3311,39 @@ impl Checkpointer {
                 .map_or(0, |uploads| uploads.slots())
     }
 
-    pub(crate) fn pending_background_io_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
-        if slot == self.background_io_slots() - 1 {
-            return self.file_io.fd();
+    /// Watches background request slot `slot`'s socket on the reactor's
+    /// queue with `token`. Returns whether a request is watched.
+    pub(crate) fn watch_background_io(
+        &mut self,
+        slot: usize,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
+        let slots = self.background_io_slots();
+        if slot == slots - 1 {
+            return self.file_io.watch(queue, token);
         }
-        if slot == self.background_io_slots() - 2 {
-            return self.metadata_io.fd();
+        if slot == slots - 2 {
+            return self.metadata_io.watch(queue, token);
         }
-        if slot < self.uploads.slots() {
-            self.uploads.fd(slot)
-        } else if slot < self.uploads.slots() + self.block_uploads.slots() {
-            self.block_uploads.fd(slot - self.uploads.slots())
-        } else if slot
-            < self.uploads.slots() + self.block_uploads.slots() + self.manifest_uploads.slots()
-        {
+        let uploads = self.uploads.slots();
+        let block_uploads = self.block_uploads.slots();
+        let manifest_uploads = self.manifest_uploads.slots();
+        if slot < uploads {
+            self.uploads.watch(slot, queue, token)
+        } else if slot < uploads + block_uploads {
+            self.block_uploads.watch(slot - uploads, queue, token)
+        } else if slot < uploads + block_uploads + manifest_uploads {
             self.manifest_uploads
-                .fd(slot - self.uploads.slots() - self.block_uploads.slots())
+                .watch(slot - uploads - block_uploads, queue, token)
         } else {
             self.credential_uploads
-                .as_ref()
+                .as_mut()
                 .expect("reserved credential upload slot")
-                .fd(slot
-                    - self.uploads.slots()
-                    - self.block_uploads.slots()
-                    - self.manifest_uploads.slots())
-        }
-    }
-
-    pub(crate) fn pending_background_io_wants_write(&self, slot: usize) -> bool {
-        if slot == self.background_io_slots() - 1 {
-            return self.file_io.wants_write();
-        }
-        if slot == self.background_io_slots() - 2 {
-            return self.metadata_io.wants_write();
-        }
-        if slot < self.uploads.slots() {
-            self.uploads.wants_write(slot)
-        } else if slot < self.uploads.slots() + self.block_uploads.slots() {
-            self.block_uploads.wants_write(slot - self.uploads.slots())
-        } else if slot
-            < self.uploads.slots() + self.block_uploads.slots() + self.manifest_uploads.slots()
-        {
-            self.manifest_uploads
-                .wants_write(slot - self.uploads.slots() - self.block_uploads.slots())
-        } else {
-            self.credential_uploads
-                .as_ref()
-                .expect("reserved credential upload slot")
-                .wants_write(
-                    slot - self.uploads.slots()
-                        - self.block_uploads.slots()
-                        - self.manifest_uploads.slots(),
+                .watch(
+                    slot - uploads - block_uploads - manifest_uploads,
+                    queue,
+                    token,
                 )
         }
     }
@@ -3451,7 +3464,7 @@ impl Checkpointer {
 
     pub(crate) fn maintenance_reads_ready(&self) -> bool {
         self.maintenance_read_wait
-            .is_none_or(|wait| wait.generation != self.read_capacity_generation())
+            .is_none_or(|wait| wait.generation != self.blocks.read_capacity_generation())
     }
 
     pub(crate) fn independent_output_ready(&self, storage: &Storage) -> bool {
@@ -10211,7 +10224,7 @@ impl Checkpointer {
     /// capacity bounds recovery.
     fn rehydrate_block_sst(
         &mut self,
-        storage: &mut Storage,
+        storage: &Storage,
         slot: usize,
         sst_index: u32,
         count: u64,
@@ -10289,8 +10302,8 @@ impl Checkpointer {
     /// heap, and overlay transition before another statement runs. Remote
     /// garbage maintenance remains pending and is either paced by later beats
     /// or drained explicitly by [`Self::finish_maintenance`].
-    pub(crate) fn checkpoint(&mut self, storage: &mut Storage) -> Result<Option<u64>, SqlError> {
-        let _atomic_reads = self.atomic_block_read_scope();
+    pub(crate) fn checkpoint(&mut self, storage: &Storage) -> Result<Option<u64>, SqlError> {
+        let _atomic_reads = self.blocks.atomic_block_read_scope();
         if self.credential_install_pending() {
             return Err(sql_err!(
                 sqlstate::INTERNAL_IO_WAIT,
@@ -10391,7 +10404,7 @@ impl Checkpointer {
     /// bandwidth. Unpublished blocks remain orphans for a later garbage sweep.
     pub(crate) fn checkpoint_step(
         &mut self,
-        storage: &mut Storage,
+        storage: &Storage,
         priority: CapturePriority,
     ) -> Result<CheckpointStep, SqlError> {
         self.gc_yields_to_capture = false;
@@ -14290,9 +14303,9 @@ impl Checkpointer {
     /// exactly once. Errors retain the next uninstalled item, never the old CAS.
     pub(crate) fn advance_manifest_publication(
         &mut self,
-        storage: &mut Storage,
+        storage: &Storage,
     ) -> Result<CheckpointStep, SqlError> {
-        let _atomic_reads = self.atomic_block_read_scope();
+        let _atomic_reads = self.blocks.atomic_block_read_scope();
         let publication = self
             .manifest_publication
             .take()
@@ -14676,7 +14689,7 @@ impl Checkpointer {
         let mut job = self.table_job.take().expect("scheduled table output");
         if !Self::table_slice_matches(storage, &job) {
             self.maintenance_read_wait = None;
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
             self.block_output
                 .discard(&mut self.block_uploads)
                 .map_err(upload_to_sql)?;
@@ -14702,7 +14715,7 @@ impl Checkpointer {
             job.phase,
             TableSlicePhase::Finish(_) | TableSlicePhase::Clean
         ) {
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
             return self.complete_table_slice(storage, job);
         }
         #[cfg(feature = "checkpoint-profile")]
@@ -14847,13 +14860,13 @@ impl Checkpointer {
         {
             self.maintenance_read_wait = Some(MaintenanceReadWait {
                 producer: PhysicalOutputOwner::Table,
-                generation: self.read_capacity_generation(),
+                generation: self.blocks.read_capacity_generation(),
             });
             self.table_job = Some(job);
             return Ok(());
         }
         if result.is_err() {
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
         }
         if writer_failed {
             self.block_output
@@ -15805,7 +15818,7 @@ impl Checkpointer {
             .expect("checked by checkpoint scheduler");
         if !Self::value_schedule_job_is_current(storage, &job) {
             self.maintenance_read_wait = None;
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
             self.slice_writer.reset();
             self.source_cursor.reset();
             self.roster_scratch.clear();
@@ -15921,17 +15934,17 @@ impl Checkpointer {
         {
             self.maintenance_read_wait = Some(MaintenanceReadWait {
                 producer: PhysicalOutputOwner::IndexSchedule,
-                generation: self.read_capacity_generation(),
+                generation: self.blocks.read_capacity_generation(),
             });
             self.value_schedule_job = Some(job);
             return Ok(());
         }
         if result.is_err() {
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
         }
         match result {
             Ok(Some(source)) => {
-                self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+                self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
                 self.finish_value_schedule(job, source);
             }
             Ok(None) => self.value_schedule_job = Some(job),
@@ -16009,7 +16022,7 @@ impl Checkpointer {
         let mut job = self.value_job.take().expect("checked by caller");
         if !Self::value_job_is_current(storage, &job) {
             self.maintenance_read_wait = None;
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
             self.value_writer.reset();
             self.roster_scratch.clear();
             self.value_changed_rowids.clear();
@@ -16055,17 +16068,17 @@ impl Checkpointer {
         {
             self.maintenance_read_wait = Some(MaintenanceReadWait {
                 producer: PhysicalOutputOwner::Index,
-                generation: self.read_capacity_generation(),
+                generation: self.blocks.read_capacity_generation(),
             });
             self.value_job = Some(job);
             return Ok(());
         }
         if result.is_err() {
-            self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+            self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
         }
         match result {
             Ok(Some(handle)) => {
-                self.cancel_read_owner(MAINTENANCE_READ_OWNER);
+                self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
                 if self.pending_value_installs.len() == self.pending_value_installs.capacity() {
                     self.reset_value_index_output(&mut job);
                     self.value_job = Some(job);
@@ -18671,7 +18684,7 @@ fn verify_extension_object_key(
 
 #[inline(never)]
 fn finish_pending(
-    storage: &mut Storage,
+    storage: &Storage,
     slot_of: &mut Vec<Option<usize>>,
     pending: &mut Option<(usize, u64, TableDefBuilder, usize)>,
 ) -> Result<(), CheckpointSetupError> {
@@ -18747,7 +18760,7 @@ fn finish_pending(
     Ok(())
 }
 
-fn load_publication(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetupError> {
+fn load_publication(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split(' ');
     let _ = words.next();
     let name = words
@@ -18844,7 +18857,7 @@ fn load_publication(storage: &mut Storage, line: &str) -> Result<(), CheckpointS
     Ok(())
 }
 
-fn load_replication_slot(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetupError> {
+fn load_replication_slot(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split(' ');
     let _ = words.next();
     let name = words
@@ -18877,7 +18890,7 @@ fn load_replication_slot(storage: &mut Storage, line: &str) -> Result<(), Checkp
         })
 }
 
-fn load_policy(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetupError> {
+fn load_policy(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split(' ');
     if words.next() != Some("pol") {
         return Err(CheckpointSetupError::Corrupt("policy record"));
@@ -18974,7 +18987,7 @@ fn load_policy(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetupE
         .map(|_| ())
 }
 
-fn load_trigger(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetupError> {
+fn load_trigger(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split_ascii_whitespace();
     if words.next() != Some("trg") {
         return Err(CheckpointSetupError::Corrupt("trigger record"));
@@ -19239,10 +19252,7 @@ fn load_trigger(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetup
     Ok(())
 }
 
-fn load_partition_trigger_state(
-    storage: &mut Storage,
-    line: &str,
-) -> Result<(), CheckpointSetupError> {
+fn load_partition_trigger_state(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split_ascii_whitespace();
     if words.next() != Some("trgs") {
         return Err(CheckpointSetupError::Corrupt(
@@ -19295,7 +19305,7 @@ fn load_partition_trigger_state(
         })
 }
 
-fn load_subscription(storage: &mut Storage, line: &str) -> Result<(), CheckpointSetupError> {
+fn load_subscription(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split(' ');
     let _ = words.next();
     let name = words
@@ -19524,10 +19534,7 @@ fn load_subscription(storage: &mut Storage, line: &str) -> Result<(), Checkpoint
     Ok(())
 }
 
-fn load_subscription_relation(
-    storage: &mut Storage,
-    line: &str,
-) -> Result<(), CheckpointSetupError> {
+fn load_subscription_relation(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError> {
     let mut words = line.split(' ');
     let _ = words.next();
     let created_at = parse_field(words.next(), "subscription relation creation stamp")?;
@@ -19582,7 +19589,7 @@ fn load_subscription_relation(
 
 #[inline(never)]
 fn load_view(
-    storage: &mut Storage,
+    storage: &Storage,
     line: &str,
     catalog_sequence: u64,
 ) -> Result<(), CheckpointSetupError> {
@@ -19843,7 +19850,7 @@ fn parse_membership_position(
 
 #[inline(never)]
 fn load_matview(
-    storage: &mut Storage,
+    storage: &Storage,
     line: &str,
     catalog_sequence: u64,
 ) -> Result<(), CheckpointSetupError> {
@@ -20712,7 +20719,7 @@ fn parse_partition_bound_manifest(
 mod stored_dependency_tests {
     #[test]
     fn manifest_views_reject_invalid_and_oversized_paths_before_installing_metadata() {
-        let (_checkpoint, mut storage, _, _config) = index_gc_fixture("invalid-manifest-paths", 16);
+        let (_checkpoint, storage, _, _config) = index_gc_fixture("invalid-manifest-paths", 16);
         let oversized = "a".repeat(crate::sql::guc::SEARCH_PATH_BYTES + 1);
         let oversized_utf8 = "é".repeat(crate::sql::guc::SEARCH_PATH_BYTES / 2 + 1);
         for path in [
@@ -20731,7 +20738,7 @@ mod stored_dependency_tests {
             );
             assert!(
                 matches!(
-                    load_view(&mut storage, &view, 2),
+                    load_view(&storage, &view, 2),
                     Err(CheckpointSetupError::Corrupt(
                         "invalid view creation search path"
                     ))
@@ -20747,7 +20754,7 @@ mod stored_dependency_tests {
             );
             assert!(
                 matches!(
-                    load_matview(&mut storage, &matview, 2),
+                    load_matview(&storage, &matview, 2),
                     Err(CheckpointSetupError::Corrupt(
                         "invalid materialized-view creation search path"
                     ))
@@ -20828,13 +20835,14 @@ mod stored_dependency_tests {
             config.memtable_bytes
                 + Storage::extra_budget_bytes(&config)
                 + Checkpointer::budget_bytes(&config)
-                + crate::storage::SpillReader::budget_bytes(true, 3),
+                + crate::storage::SpillReader::budget_bytes(true, 3, 1),
         );
         let checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
         let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
         let reader = crate::storage::SpillReader::new(
             &mut budget,
             3,
+            config.max_sql_workers,
             Some(checkpointer.block_stack()),
             None,
         )
@@ -20858,7 +20866,7 @@ mod stored_dependency_tests {
 
     #[test]
     fn manifest_round_trip_preserves_independent_inline_and_named_key_identities() {
-        let (mut checkpoint, mut storage, inline, config) =
+        let (mut checkpoint, storage, inline, config) =
             index_gc_fixture("constraint-identity-manifest", 16);
         let mut definition = TableDefBuilder::empty();
         definition.schema = SqlName::parse("public").unwrap();
@@ -21127,7 +21135,7 @@ mod stored_dependency_tests {
                     }
                 }
             });
-            checkpoint.enable_async_block_reads();
+            checkpoint.block_reads().enable_async_block_reads();
             let deadline = crate::test_wait::deadline();
             while requests.load(Ordering::Acquire) == 0 {
                 for slot in 0..checkpoint.block_read_slots() {
@@ -21211,7 +21219,7 @@ mod stored_dependency_tests {
         use std::time::{Duration, Instant};
         let (mut checkpoint, mut storage, _table, config) =
             index_gc_fixture("manifest-backup-retry", 16);
-        assert!(checkpoint.checkpoint(&mut storage).unwrap().is_some());
+        assert!(checkpoint.checkpoint(&storage).unwrap().is_some());
         checkpoint.finish_maintenance(&storage).unwrap();
         storage.set_lsn(7);
         for _ in 0..64 {
@@ -21220,7 +21228,7 @@ mod stored_dependency_tests {
             }
             assert!(matches!(
                 checkpoint
-                    .checkpoint_step(&mut storage, CapturePriority::Ordinary)
+                    .checkpoint_step(&storage, CapturePriority::Ordinary)
                     .unwrap(),
                 super::CheckpointStep::Working
             ));
@@ -21239,7 +21247,7 @@ mod stored_dependency_tests {
             }
         }
         let error = checkpoint
-            .advance_manifest_publication(&mut storage)
+            .advance_manifest_publication(&storage)
             .err()
             .expect("exhausted request attempts must retain a root retry");
         assert_eq!(error.sqlstate, "58030");
@@ -21255,7 +21263,7 @@ mod stored_dependency_tests {
             lsn: 7,
             at: Instant::now(),
         });
-        assert_eq!(checkpoint.checkpoint(&mut storage).unwrap(), Some(7));
+        assert_eq!(checkpoint.checkpoint(&storage).unwrap(), Some(7));
         let key = format!("{}manifest", config.object_store_prefix);
         assert_eq!(namespace.borrow().object_bytes(&key).unwrap(), captured);
         assert!(namespace.borrow().blind_overwrites.is_empty());
@@ -21273,7 +21281,7 @@ mod stored_dependency_tests {
 
         fn request(stream: &mut TcpStream) -> (String, Vec<u8>) {
             stream
-                .set_read_timeout(Some(crate::test_wait::HANG))
+                .set_read_timeout(Some(crate::test_wait::hang()))
                 .unwrap();
             let mut bytes = Vec::new();
             let mut part = [0u8; 4096];
@@ -21501,7 +21509,7 @@ mod stored_dependency_tests {
             } else {
                 "merge-finishing-gc"
             };
-            let (mut checkpoint, mut storage, table, config) = index_gc_fixture(label, 32);
+            let (mut checkpoint, storage, table, config) = index_gc_fixture(label, 32);
             let mut saved = [None; 4];
             for (index, value) in [b"first".as_slice(), b"second", b"merged", b"orphan"]
                 .into_iter()
@@ -21548,7 +21556,7 @@ mod stored_dependency_tests {
             if finish_before_cleanup {
                 assert!(matches!(
                     checkpoint
-                        .checkpoint_step(&mut storage, CapturePriority::Ordinary)
+                        .checkpoint_step(&storage, CapturePriority::Ordinary)
                         .unwrap(),
                     CheckpointStep::Working
                 ));
@@ -21617,8 +21625,7 @@ mod stored_dependency_tests {
 
     #[test]
     fn index_file_owners_garbage_collection_retains_old_graph_until_last_owner_and_backup() {
-        let (mut checkpoint, mut storage, table, config) =
-            index_gc_fixture("index-gc-retention", 4);
+        let (mut checkpoint, storage, table, config) = index_gc_fixture("index-gc-retention", 4);
         let old = write_gc_index(&checkpoint, b"old");
         let new = write_gc_index(&checkpoint, b"new");
         storage
@@ -21655,7 +21662,7 @@ mod stored_dependency_tests {
             )
             .unwrap();
         let manifest = format!(
-            "pos3ql-manifest-v50\nlsn 7\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nvix 0 1 0 0 - {} 1 7\ntypes_end\nend\n",
+            "pos3ql-manifest-v51\nlsn 7\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nvix 0 1 0 0 - {} 1 7\ntypes_end\nend\n",
             index_gc_hex(old.roster)
         );
         // Two backups and two readers share the same graph at the four-block limit.
@@ -21865,7 +21872,7 @@ mod stored_dependency_tests {
         let (mut checkpoint, mut storage, table, config) = index_gc_fixture("late-file-owner", 32);
         let old = write_gc_index(&checkpoint, b"old");
         let new = write_gc_index(&checkpoint, b"new");
-        let install = |storage: &mut Storage, handle| {
+        let install = |storage: &Storage, handle| {
             storage
                 .install_value_binding(
                     table,
@@ -21912,7 +21919,7 @@ mod stored_dependency_tests {
 
     #[test]
     fn index_file_owners_garbage_collection_errors_precede_any_deletion() {
-        let (mut checkpoint, mut storage, table, config) = index_gc_fixture("index-gc-errors", 1);
+        let (mut checkpoint, storage, table, config) = index_gc_fixture("index-gc-errors", 1);
         let live = write_gc_index(&checkpoint, b"live");
         let orphan = write_gc_index(&checkpoint, b"orphan");
         storage
@@ -21990,8 +21997,8 @@ mod stored_dependency_tests {
         use std::os::fd::AsRawFd;
         use std::os::unix::net::UnixStream;
 
-        let (mut checkpointer, config) = atomic_scope_fixture("streamed-prefix");
-        checkpointer.enable_async_block_reads();
+        let (checkpointer, config) = atomic_scope_fixture("streamed-prefix");
+        checkpointer.block_reads().enable_async_block_reads();
         let blocks = checkpointer.block_stack();
         let (socket, mut peer) = UnixStream::pair().unwrap();
         socket.set_nonblocking(true).unwrap();
@@ -22005,7 +22012,9 @@ mod stored_dependency_tests {
             buffer.clear();
             overflow.clear();
             crate::mem::guard::forbid_alloc(|| {
-                let reads = checkpointer.deferred_atomic_block_read_scope();
+                let reads = checkpointer
+                    .block_reads()
+                    .deferred_atomic_block_read_scope();
                 let effects = crate::sql::query::enter_statement_read_effect_scope(Some(&reads));
                 let mut responder = crate::pg::respond::Responder::new(&mut buffer);
                 if mode != 0 {
@@ -22046,7 +22055,7 @@ mod stored_dependency_tests {
                         assert_eq!(sent[0], b'D');
                         assert_eq!(sent[12], b'D');
                         assert_eq!(responder.buffer.readable().len(), 12);
-                        let nested = checkpointer.atomic_block_read_scope();
+                        let nested = checkpointer.block_reads().atomic_block_read_scope();
                         drop(nested);
                         assert!(!blocks.lock().unwrap().async_gets_enabled());
                     }
@@ -22062,17 +22071,17 @@ mod stored_dependency_tests {
 
     #[test]
     fn atomic_block_reads_nested_scope_restores_outer_mode_after_an_error() {
-        let (mut checkpointer, config) = atomic_scope_fixture("atomic-scope-nested");
+        let (checkpointer, config) = atomic_scope_fixture("atomic-scope-nested");
         let blocks = checkpointer.block_stack();
         crate::mem::guard::forbid_alloc(|| {
-            let initial = checkpointer.atomic_block_read_scope();
+            let initial = checkpointer.block_reads().atomic_block_read_scope();
             assert!(!blocks.lock().unwrap().async_gets_enabled());
             drop(initial);
             assert!(!blocks.lock().unwrap().async_gets_enabled());
-            checkpointer.enable_async_block_reads();
-            let outer = checkpointer.atomic_block_read_scope();
+            checkpointer.block_reads().enable_async_block_reads();
+            let outer = checkpointer.block_reads().atomic_block_read_scope();
             let fail = || -> Result<(), ()> {
-                let _nested = checkpointer.atomic_block_read_scope();
+                let _nested = checkpointer.block_reads().atomic_block_read_scope();
                 assert!(!blocks.lock().unwrap().async_gets_enabled());
                 Err(())
             };
@@ -22087,18 +22096,20 @@ mod stored_dependency_tests {
 
     #[test]
     fn atomic_block_reads_deferred_effect_outlives_an_inner_atomic_operation() {
-        let (mut checkpointer, config) = atomic_scope_fixture("atomic-scope-deferred");
-        checkpointer.enable_async_block_reads();
+        let (checkpointer, config) = atomic_scope_fixture("atomic-scope-deferred");
+        checkpointer.block_reads().enable_async_block_reads();
         let blocks = checkpointer.block_stack();
         crate::mem::guard::forbid_alloc(|| {
-            let statement = checkpointer.deferred_atomic_block_read_scope();
+            let statement = checkpointer
+                .block_reads()
+                .deferred_atomic_block_read_scope();
             assert!(blocks.lock().unwrap().async_gets_enabled());
-            let inner = checkpointer.atomic_block_read_scope();
+            let inner = checkpointer.block_reads().atomic_block_read_scope();
             statement.activate();
             statement.activate();
             drop(inner);
             assert!(!blocks.lock().unwrap().async_gets_enabled());
-            checkpointer.enable_async_block_reads();
+            checkpointer.block_reads().enable_async_block_reads();
             assert!(!blocks.lock().unwrap().async_gets_enabled());
             drop(statement);
             assert!(blocks.lock().unwrap().async_gets_enabled());
@@ -22109,14 +22120,18 @@ mod stored_dependency_tests {
 
     #[test]
     fn atomic_block_reads_inactive_statement_keeps_async_and_owners_can_drop_out_of_order() {
-        let (mut checkpointer, config) = atomic_scope_fixture("atomic-scope-order");
-        checkpointer.enable_async_block_reads();
+        let (checkpointer, config) = atomic_scope_fixture("atomic-scope-order");
+        checkpointer.block_reads().enable_async_block_reads();
         let blocks = checkpointer.block_stack();
         crate::mem::guard::forbid_alloc(|| {
-            drop(checkpointer.deferred_atomic_block_read_scope());
+            drop(
+                checkpointer
+                    .block_reads()
+                    .deferred_atomic_block_read_scope(),
+            );
             assert!(blocks.lock().unwrap().async_gets_enabled());
-            let first = checkpointer.atomic_block_read_scope();
-            let second = checkpointer.atomic_block_read_scope();
+            let first = checkpointer.block_reads().atomic_block_read_scope();
+            let second = checkpointer.block_reads().atomic_block_read_scope();
             drop(first);
             assert!(!blocks.lock().unwrap().async_gets_enabled());
             drop(second);
@@ -22128,10 +22143,12 @@ mod stored_dependency_tests {
 
     #[test]
     fn atomic_block_reads_scope_owns_its_controls_after_checkpointer_drop() {
-        let (mut checkpointer, config) = atomic_scope_fixture("atomic-scope-owner");
-        checkpointer.enable_async_block_reads();
+        let (checkpointer, config) = atomic_scope_fixture("atomic-scope-owner");
+        checkpointer.block_reads().enable_async_block_reads();
         let blocks = checkpointer.block_stack();
-        let scope = crate::mem::guard::forbid_alloc(|| checkpointer.atomic_block_read_scope());
+        let scope = crate::mem::guard::forbid_alloc(|| {
+            checkpointer.block_reads().atomic_block_read_scope()
+        });
         drop(checkpointer);
         crate::mem::guard::forbid_alloc(|| {
             assert!(!blocks.lock().unwrap().async_gets_enabled());
@@ -22484,7 +22501,7 @@ mod stored_dependency_tests {
 
     #[test]
     fn maintenance_metadata_reader_release_cannot_sweep_unpublished_checkpoint_files() {
-        let (mut checkpoint, mut storage, table, config) =
+        let (mut checkpoint, storage, table, config) =
             index_gc_fixture("reader-release-unpublished-files", 32);
         let mut saved = Vec::with_capacity(2);
         for rowid in 1u64..=2 {
@@ -22568,7 +22585,7 @@ mod stored_dependency_tests {
         for _ in 0..128 {
             if matches!(
                 checkpoint
-                    .checkpoint_step(&mut storage, CapturePriority::Ordinary)
+                    .checkpoint_step(&storage, CapturePriority::Ordinary)
                     .unwrap(),
                 CheckpointStep::Published { .. }
             ) {
@@ -22718,7 +22735,7 @@ mod stored_dependency_tests {
             );
             let empty_list =
                 b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
-            let manifest = b"pos3ql-manifest-v50\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n";
+            let manifest = b"pos3ql-manifest-v51\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n";
             let body: &[u8] = match phase {
                 "rows" | "index" => &root_body,
                 "manifest" => manifest,
@@ -22820,8 +22837,8 @@ mod stored_dependency_tests {
 
     #[test]
     fn maintenance_metadata_saved_manifest_capacity_fails_before_any_deletion() {
-        let (mut checkpoint, mut storage, _, config) = index_gc_fixture("gc-manifest-capacity", 32);
-        checkpoint.checkpoint(&mut storage).unwrap();
+        let (mut checkpoint, storage, _, config) = index_gc_fixture("gc-manifest-capacity", 32);
+        checkpoint.checkpoint(&storage).unwrap();
         let orphan = write_gc_index(&checkpoint, b"orphan kept after rejection");
         let mut budget = Budget::new(16);
         checkpoint.manifest_buf =
@@ -22849,7 +22866,7 @@ mod stored_dependency_tests {
         let mut budget = Budget::new(Checkpointer::budget_bytes(&config));
         let mut checkpoint = Checkpointer::new(&config, &mut budget).unwrap();
         assert_eq!(budget.remaining(), 0);
-        let manifest = b"pos3ql-manifest-v50\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n";
+        let manifest = b"pos3ql-manifest-v51\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n";
         for index in 0..65 {
             checkpoint
                 .client
@@ -22892,9 +22909,9 @@ mod stored_dependency_tests {
 
     #[test]
     fn maintenance_metadata_stalled_journal_does_not_block_checkpoint_publication() {
-        let (mut checkpoint, mut storage, _, config) =
+        let (mut checkpoint, storage, _, config) =
             index_gc_fixture("journal-checkpoint-overlap", 32);
-        checkpoint.checkpoint(&mut storage).unwrap();
+        checkpoint.checkpoint(&storage).unwrap();
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut metadata_config = config.clone();
         metadata_config.object_store_sim = false;
@@ -22919,7 +22936,7 @@ mod stored_dependency_tests {
         for _ in 0..128 {
             if matches!(
                 checkpoint
-                    .checkpoint_step(&mut storage, CapturePriority::Ordinary)
+                    .checkpoint_step(&storage, CapturePriority::Ordinary)
                     .unwrap(),
                 CheckpointStep::Published { .. }
             ) {
@@ -23405,7 +23422,7 @@ mod stored_dependency_tests {
                     + (1 << 20);
                 let saved = {
                     let mut budget = Budget::new(bytes);
-                    let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
+                    let storage = Storage::new(&config, &mut budget, 0).unwrap();
                     let mut checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
                     let mut definition = TableDefBuilder::empty();
                     definition.schema = SqlName::parse("public").unwrap();
@@ -23463,7 +23480,7 @@ mod stored_dependency_tests {
                     let mut budget = Budget::new(bytes);
                     let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
                     let mut checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
-                    let mut manifest = String::from("pos3ql-manifest-v50\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\n");
+                    let mut manifest = String::from("pos3ql-manifest-v51\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\n");
                     for (oid, name) in [(first_oid, first_name), (second_oid, second_name)] {
                         let encoded = name
                             .as_bytes()
@@ -23489,7 +23506,7 @@ mod stored_dependency_tests {
                     let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
                     let mut checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
                     assert!(matches!(checkpointer.load_manifest_text(&mut storage,
-                        "pos3ql-manifest-v50\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nsset 73616d706c65 6669727374\nsset 73616d706c65 7365636f6e64\ntypes_end\nend\n"),
+                        "pos3ql-manifest-v51\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nsset 73616d706c65 6669727374\nsset 73616d706c65 7365636f6e64\ntypes_end\nend\n"),
                         Err(CheckpointSetupError::Corrupt("duplicate system setting record"))));
                     assert_eq!(storage.system_settings().find(|(_, image)| image.live).unwrap().1
                         .value.as_str(), "first");
@@ -23498,7 +23515,7 @@ mod stored_dependency_tests {
                     let mut budget = Budget::new(bytes);
                     let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
                     let mut checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
-                    let manifest = format!("pos3ql-manifest-v50\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nptx 10 1 2 0 5 10 6669727374\nptx {transaction_id} 1 2 0 5 10 {gid}\ntypes_end\nend\n");
+                    let manifest = format!("pos3ql-manifest-v51\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nptx 10 1 2 0 5 10 6669727374\nptx {transaction_id} 1 2 0 5 10 {gid}\ntypes_end\nend\n");
                     match checkpointer.load_manifest_text(&mut storage, &manifest) {
                         Err(CheckpointSetupError::ObjectStore(message)) => {
                             assert!(message.contains("duplicate prepared transaction catalog identity"));
@@ -23711,7 +23728,9 @@ mod stored_dependency_tests {
                 "pos3ql-manifest-v46",
                 "pos3ql-manifest-v47",
                 "pos3ql-manifest-v48",
-                "pos3ql-manifest-v50 trailing",
+                "pos3ql-manifest-v49",
+                "pos3ql-manifest-v50",
+                "pos3ql-manifest-v51 trailing",
             ] {
                 let rejected = stack_format!(512, "{header}\n{body}");
                 assert!(matches!(
@@ -23793,11 +23812,11 @@ mod stored_dependency_tests {
 
     #[test]
     fn backup_commit_floor_includes_prepared_transactions_and_logical_slots() {
-        let manifest = b"pos3ql-manifest-v50\nlsn 100\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nptx 7 41 50 0 5 10 78\nrslot 736c6f74 60 70 0\ntypes_end\nend\n";
+        let manifest = b"pos3ql-manifest-v51\nlsn 100\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nptx 7 41 50 0 5 10 78\nrslot 736c6f74 60 70 0\ntypes_end\nend\n";
         assert_eq!(manifest_lsn(manifest).unwrap(), 100);
         assert_eq!(manifest_commit_retention_floor(manifest).unwrap(), 40);
 
-        let slot_only = b"pos3ql-manifest-v50\nlsn 100\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nrslot 736c6f74 60 70 0\ntypes_end\nend\n";
+        let slot_only = b"pos3ql-manifest-v51\nlsn 100\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nrslot 736c6f74 60 70 0\ntypes_end\nend\n";
         assert_eq!(manifest_commit_retention_floor(slot_only).unwrap(), 60);
     }
 
@@ -24211,7 +24230,7 @@ mod stored_dependency_tests {
         let mut manifest = FixedBuf::new(&mut budget, "manifest", 1024).unwrap();
         manifest
             .append(
-                b"pos3ql-manifest-v50\nlsn 7\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n",
+                b"pos3ql-manifest-v51\nlsn 7\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n",
             );
         let before = manifest.readable().to_vec();
         retag_manifest_root(&mut manifest, replacement).unwrap();

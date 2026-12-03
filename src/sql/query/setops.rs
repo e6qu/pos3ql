@@ -1417,16 +1417,16 @@ where
 /// Runs `analyse` again, the pass over branch `index` of `tree` that found a
 /// column missing, with the branches before it as `*SELECT* n` in reach of
 /// the column's spelling suggestion, as [`visit_set_branches`] does for a
-/// pass that walks the branches in order. An earlier branch that cannot be
-/// described without its enclosing query leaves the suggestion to the
-/// failing branch's own FROM items.
+/// pass that walks the branches in order. `outer` is the enclosing row that
+/// correlated branches read.
 pub(super) fn reanalyse_with_earlier_branches(
     tree: &SetTree<'_>,
     index: usize,
     storage: &Storage,
     txid: u32,
     arena: &Arena,
-    analyse: impl FnOnce() -> Result<(), SqlError>,
+    outer: Option<&dyn ColumnLookup<'_>>,
+    analyse: &mut dyn FnMut() -> Result<(), SqlError>,
 ) -> Result<(), SqlError> {
     let mut leaves = ArenaList::new(arena);
     collect_set_leaves(tree, &mut leaves)?;
@@ -1439,15 +1439,22 @@ pub(super) fn reanalyse_with_earlier_branches(
     let branches = arena
         .alloc_slice_with(index, |_| ("", &[] as &[&str]))
         .map_err(|_| arena_full())?;
+    // The description reads only the enclosing row's types.
+    let outer_types = outer.map(super::scope::OuterColumnTypes);
     for (number, leaf) in leaves[..index].iter().enumerate() {
         let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
         let mut types = [0; MAX_PROJ];
-        let described = crate::sql::error_position::preserving_pending(|| {
-            describe_leaf(storage, leaf, txid, &mut columns, arena, &mut types, None)
-        });
-        let Ok(count) = described else {
-            return analyse();
-        };
+        let count = describe_leaf(
+            storage,
+            leaf,
+            txid,
+            &mut columns,
+            arena,
+            &mut types,
+            outer_types
+                .as_ref()
+                .map(|types| types as &dyn ColumnLookup<'_>),
+        )?;
         branches[number] = earlier_branch(number + 1, &columns[..count], arena)?;
     }
     crate::sql::column_suggestion::with_set_branches(branches, analyse)

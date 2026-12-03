@@ -453,9 +453,11 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   parameters, sequence, database and large-object values, SQL/JSON result
   types) are reported there, in PostgreSQL's order.
 - [x] Column-not-found errors carry PostgreSQL's `Perhaps you meant` hint,
-  or its out-of-reach DETAIL, searching set-operation branches, `excluded`
-  and an `INSERT` source's target as PostgreSQL's range tables do; PL/pgSQL
-  handlers read them through `GET STACKED DIAGNOSTICS`.
+  or its out-of-reach DETAIL, searching set-operation branches (correlated
+  ones described with their enclosing query), enclosing queries, `excluded`
+  and an `INSERT` source's table or view target as PostgreSQL's range tables
+  do, in dynamic SQL too; PL/pgSQL handlers read them through
+  `GET STACKED DIAGNOSTICS`.
 - [ ] Wrong error codes: a whole-row reference (`SELECT t FROM t`) has the
   table's row type (`record` today, so `WHERE t = '(1,a)'` gives `42883`); a
   subquery's `t.*` naming an enclosing query's item (`42601`/`42P01`); `INSERT

@@ -75,6 +75,8 @@ fn exception_handlers_see_the_notes_the_client_would() {
         for sql in [
             "CREATE TABLE ht (abc int, abe int, xyz int)",
             "CREATE TABLE hu (abc int, qqq int)",
+            "CREATE VIEW hv AS SELECT abc, abe, xyz FROM ht",
+            "CREATE VIEW hx (pqr, stu) AS SELECT abc, xyz FROM ht",
             "CREATE FUNCTION diag(query text) RETURNS text LANGUAGE plpgsql AS $$
              DECLARE detail text; hint text;
              BEGIN
@@ -96,7 +98,11 @@ fn exception_handlers_see_the_notes_the_client_would() {
                  SELECT diag('INSERT INTO ht SELECT xyz FROM hu');
                  SELECT diag('SELECT * FROM ht a JOIN ht b ON a.abc = b.abe WHERE xyz = 1');
                  SELECT diag('SELECT abc FROM ht UNION SELECT abd FROM hu');
-                 SELECT diag('SELECT * FROM ht WHERE EXISTS (SELECT 1 FROM hu WHERE qqq = xyy)')"
+                 SELECT diag('SELECT * FROM ht WHERE EXISTS (SELECT 1 FROM hu WHERE qqq = xyy)');
+                 SELECT diag('INSERT INTO hv SELECT xyz FROM hu');
+                 SELECT diag('INSERT INTO hx SELECT stv FROM hu');
+                 SELECT diag('SELECT * FROM ht WHERE EXISTS (SELECT ht.xyz AS zzq FROM hu UNION SELECT zzz FROM hu)');
+                 SELECT diag('SELECT (SELECT max(z) FROM (SELECT ht.abe AS mmm FROM hu UNION ALL SELECT mmn FROM hu) s(z)) FROM ht')"
             )),
             [
                 "|Perhaps you meant to reference the column \"ht.abc\" or the column \"ht.abe\".",
@@ -104,6 +110,12 @@ fn exception_handlers_see_the_notes_the_client_would() {
                 "|",
                 "|Perhaps you meant to reference the column \"hu.abc\" or the column \"*SELECT* 1.abc\".",
                 "|Perhaps you meant to reference the column \"ht.xyz\".",
+                "There is a column named \"xyz\" in table \"hv\", but it cannot be referenced from this part of the query.|",
+                "|Perhaps you meant to reference the column \"hx.stu\".",
+                // A correlated earlier branch is described with the query
+                // around it.
+                "|Perhaps you meant to reference the column \"*SELECT* 1.zzq\".",
+                "|Perhaps you meant to reference the column \"*SELECT* 1.mmm\".",
             ]
         );
         // An error the handler does not catch keeps its notes for the client.

@@ -9,6 +9,8 @@ CREATE TABLE ht (abc int, abe int, xyz int, "Mixed" int);
 CREATE TABLE hu (abc int, qqq int);
 CREATE TABLE hw (abc int, abe int);
 CREATE UNIQUE INDEX ON ht (abc);
+CREATE VIEW hv AS SELECT abc, abe, xyz FROM ht;
+CREATE VIEW hx (pqr, stu) AS SELECT abc, xyz FROM ht;
 CREATE FUNCTION diag(query text) RETURNS TABLE (state text, message text, detail text, hint text)
 LANGUAGE plpgsql AS $$
 BEGIN
@@ -46,6 +48,16 @@ SELECT q, d.* FROM unnest(ARRAY[
   'INSERT INTO ht SELECT xyz FROM hu',
   'INSERT INTO ht SELECT qqx FROM hu',
   'INSERT INTO ht (abc) SELECT ht.abc FROM hu',
+  'INSERT INTO hv SELECT xyz FROM hu',
+  'INSERT INTO hv AS t SELECT xyz FROM hu',
+  'INSERT INTO hv (abc) SELECT hv.abc FROM hu',
+  'INSERT INTO hx SELECT stu FROM hu',
+  'INSERT INTO hx SELECT stv FROM hu',
+  'SELECT * FROM ht WHERE EXISTS (SELECT ht.xyz AS zzq FROM hu UNION SELECT zzz FROM hu)',
+  'SELECT * FROM ht WHERE EXISTS (SELECT ht.xyz + hu.qqq AS zzq FROM hu UNION SELECT zzz FROM hu)',
+  'SELECT * FROM ht WHERE abc IN (SELECT qqq FROM hu WHERE hu.abc = ht.abe UNION SELECT qqx FROM hu)',
+  'SELECT * FROM ht, LATERAL (SELECT ht.xyz AS lat FROM hu UNION SELECT lau FROM hu) s',
+  'SELECT (SELECT max(z) FROM (SELECT ht.abe AS mmm FROM hu UNION ALL SELECT mmn FROM hu) s(z)) FROM ht',
   'INSERT INTO ht (abc) VALUES (1) ON CONFLICT (abc) DO UPDATE SET abe = excluded.abd',
   'INSERT INTO ht (abc) VALUES (1) ON CONFLICT (abc) DO UPDATE SET abe = abd',
   'UPDATE ht SET abc = abd',

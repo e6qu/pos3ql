@@ -11,7 +11,7 @@ use crate::sql::ast::{
     Expr, FrameBound, FromClause, Join, JoinKind, QualName, Select, SelectItem, SetQuery, SetTree,
     Stmt, TableRef,
 };
-use crate::sql::eval::{SqlError, sqlstate};
+use crate::sql::eval::{ColumnLookup, SqlError, sqlstate};
 use crate::sql::exec::{ColTypeResolver, StaticTypeMeta, intrinsic_record_field_meta};
 use crate::sql::types::ColType;
 use crate::sql_err;
@@ -49,6 +49,116 @@ trait EnclosingColumns {
     /// Offers the levels' FROM items, innermost first, to a missing column's
     /// spelling suggestion, as PostgreSQL searches the enclosing queries.
     fn suggest(&self, suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>);
+
+    /// Runs `run` with the levels' columns by type, innermost first and the
+    /// routine's variables (`transition`) last, as the enclosing row that a
+    /// correlated set-operation branch's description reads.
+    fn with_row(
+        &self,
+        transition: Option<&dyn ColTypeResolver>,
+        run: &mut dyn FnMut(&dyn ColumnLookup<'_>) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError>;
+}
+
+/// A pass run with an optional enclosing row.
+type WithOuterRow<'r> = dyn FnMut(Option<&dyn ColumnLookup<'_>>) -> Result<(), SqlError> + 'r;
+
+/// The enclosing row of a query whose enclosing levels are `enclosing`, or
+/// only the routine's variables.
+fn with_enclosing_row(
+    context: CollectionContext<'_>,
+    run: &mut WithOuterRow<'_>,
+) -> Result<(), SqlError> {
+    match (context.enclosing, context.transition) {
+        (Some(enclosing), transition) => enclosing.with_row(transition, &mut |row| run(Some(row))),
+        (None, Some(transition)) => run(Some(&super::scope::ResolverColumns(transition))),
+        (None, None) => run(None),
+    }
+}
+
+/// A level's columns by type, its `RETURNING` list's `old` and `new` naming
+/// the written target as [`EnclosingLevel::mark`] resolves them.
+struct LevelTypes<'s, 'd> {
+    scope: super::scope::ScopeTypes<'s, 'd>,
+    returning: Option<([&'s str; 2], &'s str)>,
+}
+
+impl LevelTypes<'_, '_> {
+    fn qualifier<'q>(&'q self, qualifier: Option<&'q str>) -> Option<&'q str> {
+        match (qualifier, self.returning) {
+            (Some(written), Some((aliases, target))) if aliases.contains(&written) => Some(target),
+            _ => qualifier,
+        }
+    }
+}
+
+impl<'a> ColumnLookup<'a> for LevelTypes<'_, '_> {
+    fn suggest_columns(
+        &self,
+        suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,
+    ) {
+        ColumnLookup::<'a>::suggest_columns(&self.scope, suggestion);
+    }
+
+    fn whole_row_field_metadata(
+        &self,
+        table: &str,
+        index: usize,
+        catalog: Option<&dyn crate::sql::eval::CatalogAccess>,
+    ) -> Option<(crate::util::StackStr<64>, StaticTypeMeta)> {
+        let table = self.qualifier(Some(table)).unwrap_or(table);
+        ColumnLookup::<'a>::whole_row_field_metadata(&self.scope, table, index, catalog)
+    }
+
+    fn column_type_mod(&self, qualifier: Option<&str>, name: &str) -> i32 {
+        ColumnLookup::<'a>::column_type_mod(&self.scope, self.qualifier(qualifier), name)
+    }
+
+    fn resolve_column_type(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Result<ColType, SqlError> {
+        ColumnLookup::<'a>::resolve_column_type(&self.scope, self.qualifier(qualifier), name)
+    }
+
+    fn is_empty_scope(&self) -> bool {
+        ColumnLookup::<'a>::is_empty_scope(&self.scope)
+    }
+
+    fn lookup(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Result<crate::sql::types::Datum<'a>, SqlError> {
+        self.scope.lookup(self.qualifier(qualifier), name)
+    }
+
+    fn col_type(&self, qualifier: Option<&str>, name: &str) -> Option<ColType> {
+        ColumnLookup::<'a>::col_type(&self.scope, self.qualifier(qualifier), name)
+    }
+
+    fn collation(&self, qualifier: Option<&str>, name: &str) -> crate::sql::ast::Collation {
+        ColumnLookup::<'a>::collation(&self.scope, self.qualifier(qualifier), name)
+    }
+
+    fn column_user_type(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+    ) -> Option<crate::storage::UserTypeName> {
+        ColumnLookup::<'a>::column_user_type(&self.scope, self.qualifier(qualifier), name)
+    }
+
+    fn whole_row_is_scalar(&self, table: &str) -> bool {
+        let table = self.qualifier(Some(table)).unwrap_or(table);
+        ColumnLookup::<'a>::whole_row_is_scalar(&self.scope, table)
+    }
+
+    fn whole_row_type(&self, table: &str) -> Option<ColType> {
+        let table = self.qualifier(Some(table)).unwrap_or(table);
+        ColumnLookup::<'a>::whole_row_type(&self.scope, table)
+    }
 }
 
 /// A query level around a subquery. A level without a schema (one reading a
@@ -106,6 +216,38 @@ impl EnclosingColumns for EnclosingLevel<'_, '_, '_> {
         }
         if let Some(parent) = self.parent {
             parent.suggest(suggestion);
+        }
+    }
+
+    fn with_row(
+        &self,
+        transition: Option<&dyn ColTypeResolver>,
+        run: &mut dyn FnMut(&dyn ColumnLookup<'_>) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        // A level without a schema resolves every name in `mark`, so no
+        // column is found missing beneath it.
+        let Some(scope) = self.scope else {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "an enclosing query level without a column schema cannot describe a branch"
+            ));
+        };
+        let own = LevelTypes {
+            scope: super::scope::ScopeTypes(scope),
+            returning: self.returning,
+        };
+        match (self.parent, transition) {
+            (Some(parent), transition) => parent.with_row(transition, &mut |outer| {
+                run(&super::Chained {
+                    inner: &own,
+                    outer: Some(outer),
+                })
+            }),
+            (None, Some(transition)) => run(&super::Chained {
+                inner: &own,
+                outer: Some(&super::scope::ResolverColumns(transition)),
+            }),
+            (None, None) => run(&own),
         }
     }
 }
@@ -5628,9 +5770,17 @@ fn collect_set_tree<'a>(
                     // earlier branches too, which PostgreSQL's range table
                     // holds.
                     Err(error) if index > 0 && error.sqlstate == sqlstate::UNDEFINED_COLUMN => {
-                        super::setops::reanalyse_with_earlier_branches(
-                            tree, index, storage, txid, arena, collect,
-                        )?;
+                        with_enclosing_row(context, &mut |outer| {
+                            super::setops::reanalyse_with_earlier_branches(
+                                tree,
+                                index,
+                                storage,
+                                txid,
+                                arena,
+                                outer,
+                                &mut collect,
+                            )
+                        })?;
                         return Err(error);
                     }
                     collected => collected?,

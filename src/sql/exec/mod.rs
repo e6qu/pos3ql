@@ -112086,30 +112086,6 @@ fn prepare_insert_select_casts<'a>(
     let relation = storage
         .resolve_relation(statement.table.schema, statement.table.name, txid)
         .ok_or_else(|| sql_err!(sqlstate::UNDEFINED_TABLE, "relation does not exist"))?;
-    let table = match relation {
-        crate::storage::ResolvedRelation::Table(table) => Some(storage.table_def(table, txid)),
-        _ => None,
-    };
-    crate::sql::column_suggestion::with_insert_target(
-        statement.alias.unwrap_or(statement.table.name),
-        table.as_ref().map_or(&[][..], |table| table.columns()),
-        || {
-            prepare_insert_select_casts_for(
-                statement, select, storage, txid, arena, outer, relation,
-            )
-        },
-    )
-}
-
-fn prepare_insert_select_casts_for<'a>(
-    statement: &Insert<'_>,
-    select: &Select<'_>,
-    storage: &Storage,
-    txid: u32,
-    arena: &'a Arena,
-    outer: Option<&dyn ColumnLookup<'_>>,
-    relation: crate::storage::ResolvedRelation,
-) -> Result<&'a [PlannedAssignmentCast<'a>], SqlError> {
     let (table_definition, view_definition) = match relation {
         crate::storage::ResolvedRelation::Table(table) => {
             (Some(storage.table_def(table, txid)), None)
@@ -112130,6 +112106,26 @@ fn prepare_insert_select_casts_for<'a>(
         (_, Some(definition)) => crate::storage::RelationDefinition::from_definition(definition),
         _ => unreachable!("resolved INSERT target"),
     };
+    crate::sql::column_suggestion::with_insert_target(
+        statement.alias.unwrap_or(statement.table.name),
+        definition.columns(),
+        || {
+            prepare_insert_select_casts_for(
+                statement, select, storage, txid, arena, outer, definition,
+            )
+        },
+    )
+}
+
+fn prepare_insert_select_casts_for<'a>(
+    statement: &Insert<'_>,
+    select: &Select<'_>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'_>>,
+    definition: crate::storage::RelationDefinition<'_>,
+) -> Result<&'a [PlannedAssignmentCast<'a>], SqlError> {
     let count = if statement.columns.is_empty() {
         definition.n_columns
     } else {

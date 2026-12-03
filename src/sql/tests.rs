@@ -18009,8 +18009,7 @@ fn qualified_routine_dependencies_bind_string_arguments() {
 }
 
 fn test_config(name: &str) -> Config {
-    let dir = std::env::temp_dir().join(format!("pos3ql-engine-{}-{}", std::process::id(), name));
-    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::config::unique_test_dir(&format!("engine-{name}"));
     let mut config = Config::default_dev();
     config.data_dir = dir.to_str().unwrap().to_string();
     config.memtable_bytes = 1 << 20;

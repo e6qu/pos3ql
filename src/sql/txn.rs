@@ -2279,9 +2279,12 @@ impl TxnState {
     }
 
     /// Whether the waiting statement keeps work and output it already did:
-    /// its next run continues instead of starting again.
+    /// its next run continues instead of starting again. A saved procedure or
+    /// `DO` body keeps its finished statements and their notices and rows.
     pub(crate) fn retains_statement_progress(&self) -> bool {
-        self.pending_write_completion.is_some() || self.retained_write.is_some()
+        self.pending_write_completion.is_some()
+            || self.retained_write.is_some()
+            || self.pending_procedure.is_some()
     }
 
     #[cfg(test)]

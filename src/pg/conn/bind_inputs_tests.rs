@@ -115,8 +115,7 @@ fn bind_payload(portal: &str, parameters: &[Option<&[u8]>]) -> Vec<u8> {
 
 fn config(name: &str, mode: crate::config::TransactionMode) -> Config {
     let mut config = Config::default_dev();
-    config.data_dir = std::env::temp_dir()
-        .join(format!("pos3ql-{name}-{}-{mode:?}", std::process::id()))
+    config.data_dir = crate::config::unique_test_dir(&format!("{name}-{mode:?}"))
         .to_string_lossy()
         .into_owned();
     config.remove_test_data_dir_on_drop();

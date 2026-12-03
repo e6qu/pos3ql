@@ -852,15 +852,14 @@ worker instead of the server.
   reading it whole at its first read.
 - [ ] `INSTEAD OF` view rows, DDL, `COPY`, replication apply and deferred
   triggers pause on storage reads.
-- [ ] Row progress for data-modifying `WITH` inside routine bodies, so a
-  routine call after their first row change no longer fails with `0A000`
-  (`SQL row expression requires retained write progress`).
-- [ ] A write through an updatable view hands its `AFTER` work (its base
-  table's triggers and referential actions) to the engine as a table write
-  does. Today a routine call there after the first row change fails with
-  `0A000` (`SQL row expression requires retained write progress`):
-  `CREATE VIEW v AS SELECT * FROM t`, an `AFTER INSERT` trigger on `t` that
-  performs a PL/pgSQL function, then `INSERT INTO v VALUES (1), (2)`.
+- [ ] A data-modifying `WITH` query inside a PL/pgSQL, SQL-language or
+  dynamic routine body calls PL/pgSQL functions in its own expressions, with
+  row progress so each call sees the rows written before it. Today such a
+  call fails with `0A000` (`PL/pgSQL functions require a resumable query
+  executor`): `WITH w AS (INSERT INTO t SELECT f(g) FROM generate_series(1,
+  3) g RETURNING a) SELECT count(*) INTO n FROM w` in a PL/pgSQL body, where
+  `f` is a PL/pgSQL function. Triggers fired by such a write already call
+  routines.
 - [ ] `INSERT ... SELECT` from a source calling user routines streams with
   per-row result storage released once the row is written (today it
   materializes, and a source larger than the work arena fails with `54000`).

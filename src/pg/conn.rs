@@ -2007,6 +2007,9 @@ impl Conn {
             self.authenticated_database = Some(database.slot);
         }
         let lock_timeout_expired = self.lock_timeout_expired();
+        // Login triggers and their commit act for this connection, such as
+        // its advisory statement record, as its queries do.
+        engine.bind_query_connection(self.id);
         let login_trigger_result = if self.phase == Phase::AwaitLoginCommit {
             engine
                 .check_cancellable_commit_wait(&mut self.txn, &self.guc, lock_timeout_expired)
@@ -10042,12 +10045,7 @@ mod tests {
 
     #[test]
     fn fast_path_large_objects_use_postgresql_function_call_frames() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory =
-            std::env::temp_dir().join(format!("pos3ql-fast-path-{}-{suffix}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("fast-path");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.object_store_on = true;
@@ -10056,8 +10054,11 @@ mod tests {
         config.wal_upload_sync = true;
         config.block_cache_bytes = 0;
         config.disk_cache_bytes = 0;
-        config.object_store_bucket =
-            format!("fast-path-large-object-{}-{suffix}", std::process::id());
+        config.object_store_bucket = directory
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         crate::object_store::sim::drop_namespace(&config.object_store_bucket);
         config.max_tables = 8;
         config.row_overlay_slots = 256;
@@ -10349,14 +10350,7 @@ mod tests {
 
     #[test]
     fn extended_binary_char_bind_and_result_preserve_the_raw_byte() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "pos3ql-binary-char-{}-{suffix}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("binary-char");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.object_store_on = true;
@@ -10365,7 +10359,11 @@ mod tests {
         config.wal_upload_sync = true;
         config.block_cache_bytes = 0;
         config.disk_cache_bytes = 0;
-        config.object_store_bucket = format!("binary-char-{}-{suffix}", std::process::id());
+        config.object_store_bucket = directory
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
         crate::object_store::sim::drop_namespace(&config.object_store_bucket);
         config.max_connections = 1;
         config.max_tables = 8;
@@ -10444,14 +10442,7 @@ mod tests {
 
     #[test]
     fn extended_binary_aclitem_result_is_rejected_at_execute() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "pos3ql-binary-aclitem-{}-{suffix}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("binary-aclitem");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.max_tables = 8;
@@ -10527,14 +10518,7 @@ mod tests {
 
     #[test]
     fn extended_binary_refcursor_bind_and_result_preserve_type_identity() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "pos3ql-binary-refcursor-{}-{suffix}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("binary-refcursor");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.max_tables = 8;
@@ -10652,14 +10636,7 @@ mod tests {
 
     #[test]
     fn extended_binary_array_bind_and_result_preserve_declared_subscripts() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "pos3ql-binary-array-subscripts-{}-{suffix}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("binary-array-subscripts");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.max_tables = 8;
@@ -10756,14 +10733,7 @@ mod tests {
 
     #[test]
     fn extended_portal_returns_dynamic_explain_analyze_result() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "pos3ql-dynamic-explain-wire-{}-{suffix}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("dynamic-explain-wire");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.max_tables = 8;
@@ -10858,14 +10828,7 @@ mod tests {
 
     #[test]
     fn extended_portal_accepts_generic_explain_without_inspecting_bound_values() {
-        use core::sync::atomic::{AtomicU32, Ordering};
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let suffix = NEXT.fetch_add(1, Ordering::Relaxed);
-        let directory = std::env::temp_dir().join(format!(
-            "pos3ql-generic-explain-wire-{}-{suffix}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&directory);
+        let directory = crate::config::unique_test_dir("generic-explain-wire");
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.max_tables = 8;

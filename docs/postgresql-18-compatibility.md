@@ -1482,7 +1482,8 @@ messages are:
 | Message | Example cause |
 |---|---|
 | `expression wait requires an owned invocation log` | A routine call that waits inside an expression no saved statement owns, such as a SQL-language function body replayed by its caller in retained `AFTER` trigger work |
-| `SQL row expression requires retained write progress` | A write without row progress (a data-modifying `WITH` inside a routine body) that changed one row, then calls a function for the next row that must wait |
+| `routine call cannot resume a write that changed data outside the rows it keeps` | A routine call that stops a write after the write changed data that is neither in a row it keeps nor in a trigger firing it can rerun on the engine; rolling that change back would hide it from the call, and keeping it would repeat it |
+| `routine call cannot resume a write that changed foreign rows` | A routine call that stops a write outside any row after the write changed a foreign table's remote rows, which a rollback cannot undo |
 | `expression restart requires owned volatile values` | Restarting would repeat an unsaved `random()` or clock value |
 
 Constraint triggers deferred to `COMMIT` also return `0A000` for a reached

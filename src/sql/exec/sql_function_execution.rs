@@ -439,6 +439,9 @@ struct SqlExecution {
     step: usize,
     finished_body: bool,
     pending_query: Option<query::RoutineInvocationState>,
+    /// The rows a retained call's waiting write changed: its next run
+    /// continues at the unfinished row.
+    pending_progress: Option<super::RowProgress>,
     pending_write: Option<write_completion::PendingNestedWrite>,
     command: Option<crate::sql::txn::SuspendedTriggerSql>,
     step_position: Option<sequence::SavedStatementPosition>,
@@ -894,13 +897,19 @@ impl SqlExecution {
     ) -> Result<(), SqlError> {
         let arena = context.arena;
         let owner = arena.retention_owner();
-        let calls = self
+        let mut calls = self
             .pending_query
             .take()
             .unwrap_or_else(|| query::RoutineInvocationState::new(owner, self.policy));
         calls.require_arena(owner)?;
         let replay = sequence::begin_replay_cursor()?;
-        let mut progress = super::RowProgress::new(context.storage())?;
+        let retained = self.policy == query::RoutineExecution::Retained;
+        let mut progress = match self.pending_progress.take() {
+            Some(progress) => progress,
+            None if retained => super::RowProgress::retained(context.storage())?,
+            None => super::RowProgress::new(context.storage())?,
+        };
+        let mut kept = false;
         let result = loop {
             sequence::rewind_replay_cursor(replay)?;
             calls.begin_attempt();
@@ -981,7 +990,7 @@ impl SqlExecution {
                         };
                     if matches!(
                         statement,
-                        Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
+                        Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
                     ) {
                         execute_nested_data_modification(
                             context,
@@ -1045,11 +1054,16 @@ impl SqlExecution {
                         Ok(unfinished) => unfinished,
                         Err(error) => break Err(error),
                     };
-                    if unfinished.is_none()
+                    let moved = (unfinished.is_some() || !progress.changed_rows())
+                        && calls.move_inline_firing_to_engine();
+                    if !moved
+                        && unfinished.is_none()
                         && changed_effects
                         && !calls.pending_firing_started_at(effects.transaction)
                     {
-                        break Err(progress.progress_required());
+                        break Err(progress.progress_required(
+                            super::write_attempts::UnkeptProgress::OutsideRows,
+                        ));
                     }
                     let PlpgsqlExecHost::Routine {
                         engine,
@@ -1066,6 +1080,9 @@ impl SqlExecution {
                         context.txn,
                         unfinished.map_or(mark, |row| row.mark),
                     );
+                    if moved {
+                        continue;
+                    }
                     let pending = calls.take_pending().ok_or_else(|| {
                         sql_err!(
                             sqlstate::INTERNAL_ERROR,
@@ -1089,19 +1106,27 @@ impl SqlExecution {
                         break Err(error);
                     }
                 }
-                Err(error)
-                    if (changed_effects || progress.changed_rows())
-                        && control_flow::is_execution_wait(&error) =>
-                {
-                    break Err(super::write_attempts::retained_progress_required());
+                // A retained call keeps the rows its write changed; any
+                // other call's statement runs again from before the call.
+                Err(error) if retained && super::is_wait(&error) => {
+                    kept = super::write_attempts::keep_waiting_rows(
+                        context,
+                        &mut progress,
+                        &mut calls,
+                        &error,
+                        owner,
+                        self.policy,
+                    )?;
+                    break Err(error);
                 }
                 Err(error) => break Err(error),
             }
         };
-        if self.policy == query::RoutineExecution::Retained
-            && result.as_ref().is_err_and(control_flow::is_execution_wait)
-        {
+        if retained && result.as_ref().is_err_and(control_flow::is_execution_wait) {
             self.pending_query = Some(calls);
+            if kept {
+                self.pending_progress = Some(progress);
+            }
         }
         result
     }
@@ -1272,6 +1297,7 @@ pub(in crate::sql) fn execute_sql_function<'a>(
             step: 0,
             finished_body: false,
             pending_query: None,
+            pending_progress: None,
             pending_write: None,
             command: None,
             step_position: None,

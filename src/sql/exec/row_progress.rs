@@ -521,10 +521,13 @@ impl RowProgress {
         self.resume.as_ref().map_or(0, |resume| resume.start.index)
     }
 
-    /// The error for a routine call that running after a rollback would
-    /// hide this attempt's changed rows from: the step nesting capacity when
-    /// a statement nested past it, else the missing row progress.
-    pub(crate) fn progress_required(&self) -> SqlError {
+    /// The error for a routine call that this write cannot keep its
+    /// progress for: the step nesting capacity when a statement nested past
+    /// it, else `reason`.
+    pub(crate) fn progress_required(
+        &self,
+        reason: super::write_attempts::UnkeptProgress,
+    ) -> SqlError {
         if self.steps_exhausted {
             sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -533,7 +536,7 @@ impl RowProgress {
                 self.step_levels
             )
         } else {
-            super::write_attempts::retained_progress_required()
+            reason.error()
         }
     }
 
@@ -1255,6 +1258,12 @@ impl RowProgress {
         self.returning = None;
         self.state = None;
         self.started = true;
+        // A call in this stage rolls back no further than its start.
+        query::with_active_routine_invocations(|log| {
+            if let Some((calls, _)) = log {
+                calls.forget_inline_firing();
+            }
+        });
         if self.rows_resumable {
             query::reopen_statement_reads();
         }
@@ -1445,9 +1454,11 @@ impl RowProgress {
                 mark: resume.start.mark,
                 output: resume.start.output,
             })),
-            _ if self.unrestartable => Err(self.progress_required()),
+            _ if self.unrestartable => {
+                Err(self.progress_required(super::write_attempts::UnkeptProgress::ForeignRows))
+            }
             (None, Some(start)) if txn.transaction_effect_mark() != start.effects => {
-                Err(self.progress_required())
+                Err(self.progress_required(super::write_attempts::UnkeptProgress::OutsideRows))
             }
             (None, Some(start)) => Ok(Some(UnfinishedRow {
                 mark: start.mark,

@@ -586,10 +586,18 @@ impl Engine {
                 Ok(unfinished) => unfinished,
                 Err(error) => return Ok(Err(error)),
             };
-            if unfinished.is_none() && txn.transaction_effect_mark() != effects {
+            let moved = (unfinished.is_some() || !progress.changed_rows())
+                && calls.move_inline_firing_to_engine();
+            if !moved
+                && unfinished.is_none()
+                && txn.transaction_effect_mark() != effects
+                && !calls.pending_firing_started_at(effects)
+            {
                 // Running the call after a rollback would hide the row's
                 // earlier changes from it, unlike PostgreSQL.
-                return Ok(Err(exec::retained_progress_required()));
+                return Ok(Err(
+                    progress.progress_required(exec::UnkeptProgress::OutsideRows)
+                ));
             }
             let (rollback, output) =
                 unfinished.map_or((mark, None), |row| (row.mark, Some(row.output)));
@@ -600,6 +608,9 @@ impl Engine {
                 return Ok(Err(error));
             }
             self.dml_scratch.clear();
+            if moved {
+                continue;
+            }
             let Some(pending) = calls.take_pending() else {
                 return Ok(Err(sql_err!(
                     sqlstate::INTERNAL_ERROR,

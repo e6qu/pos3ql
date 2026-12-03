@@ -52,11 +52,34 @@ impl<'a> WriteAttemptEffects<'a> {
     }
 }
 
-pub(crate) fn retained_progress_required() -> SqlError {
-    sql_err!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "SQL row expression requires retained write progress"
-    )
+/// Why a write cannot keep its progress for a routine call that stopped it.
+/// Every other stop keeps the changed rows, or rolls back only changes the
+/// next attempt makes again before the call.
+#[derive(Clone, Copy)]
+pub(crate) enum UnkeptProgress {
+    /// Before the call, the write changed data outside every row it keeps,
+    /// such as in its statement-level work. Running the call after rolling
+    /// that back would hide it from the call, unlike PostgreSQL; keeping it
+    /// would repeat it in the next attempt.
+    OutsideRows,
+    /// The write changed a foreign server's rows. A rollback cannot undo
+    /// them, so the write cannot run again from its start.
+    ForeignRows,
+}
+
+impl UnkeptProgress {
+    pub(crate) fn error(self) -> SqlError {
+        match self {
+            Self::OutsideRows => sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "routine call cannot resume a write that changed data outside the rows it keeps"
+            ),
+            Self::ForeignRows => sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "routine call cannot resume a write that changed foreign rows"
+            ),
+        }
+    }
 }
 
 fn host_changed() -> SqlError {
@@ -193,11 +216,14 @@ pub(super) fn execute_procedural_write<'a, S: WriteRetention, T>(
                     Ok(unfinished) => unfinished,
                     Err(error) => break Err(error),
                 };
-                if unfinished.is_none()
+                let moved = (unfinished.is_some() || !progress.changed_rows())
+                    && calls.move_inline_firing_to_engine();
+                if !moved
+                    && unfinished.is_none()
                     && effects.changed(context)
                     && !calls.pending_firing_started_at(effects.transaction)
                 {
-                    break Err(progress.progress_required());
+                    break Err(progress.progress_required(UnkeptProgress::OutsideRows));
                 }
                 let PlpgsqlExecHost::Routine {
                     engine,
@@ -224,6 +250,9 @@ pub(super) fn execute_procedural_write<'a, S: WriteRetention, T>(
                         unsafe { arena.rewind_to(front) };
                     }
                 }
+                if moved {
+                    continue;
+                }
                 let pending = calls.take_pending().ok_or_else(|| {
                     sql_err!(
                         sqlstate::INTERNAL_ERROR,
@@ -247,14 +276,8 @@ pub(super) fn execute_procedural_write<'a, S: WriteRetention, T>(
                     break Err(error);
                 }
             }
-            Err(error)
-                if !retained
-                    && !handed_off
-                    && control_flow::is_execution_wait(&error)
-                    && (effects.changed(context) || progress.changed_rows()) =>
-            {
-                break Err(retained_progress_required());
-            }
+            // A frame that is not retained runs again from its call: the
+            // statement that made the call rolls back to before it.
             Err(wait) if retained && !handed_off && is_wait(&wait) => {
                 kept = keep_waiting_rows(context, &mut progress, &mut calls, &wait, owner, policy)?;
                 break Err(wait);
@@ -285,7 +308,7 @@ pub(crate) static KEPT_ROW_WAITS: std::sync::atomic::AtomicUsize =
 /// back to its first start and keeps fresh progress, so it runs again from
 /// there. A routine body that waited keeps its partial work. `false` leaves
 /// the rollback of the whole statement to the caller.
-fn keep_waiting_rows(
+pub(super) fn keep_waiting_rows(
     context: &mut TriggerExecContext<'_, '_, '_>,
     progress: &mut RowProgress,
     calls: &mut query::RoutineInvocationState,

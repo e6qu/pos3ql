@@ -130,6 +130,8 @@ impl RoutineInvocationState {
         );
         output.pending_replay.set(self.pending_replay.get());
         output.pending_firing.set(self.pending_firing.get());
+        output.inline_firing.set(self.inline_firing.get());
+        output.engine_firing.set(self.engine_firing.get());
         let results = self.results.borrow();
         for index in 0..results.len() {
             let saved = invocation_results::result_at(&results, source, index)?;

@@ -8430,6 +8430,349 @@ mod tests {
         }
     }
 
+    /// A write keeps its progress when a routine call or a wait stops it,
+    /// so each call sees every change made before it in the statement, as in
+    /// PostgreSQL: writes through auto-updatable, `INSTEAD OF` and
+    /// `WITH CHECK OPTION` views hand their base table's `AFTER` work to the
+    /// engine; a `BEFORE ROW` trigger that writes stays visible to a later
+    /// trigger's call; and a function's write that waits after changing a row
+    /// continues or restarts with its statement. Notices, rows and errors are
+    /// PostgreSQL 18.7's; row order is unspecified, so they compare sorted.
+    #[test]
+    fn writes_keep_progress_across_routine_calls_and_waits() {
+        struct Step {
+            sql: &'static str,
+            data: Option<&'static str>,
+            /// Another session holds this uncommitted insert and rolls it back
+            /// after 300 ms, so the step waits on its second row.
+            hold: Option<&'static str>,
+            notices: &'static [&'static str],
+            error: Option<(&'static str, &'static str)>,
+        }
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let setup = [
+            "CREATE TABLE wp_log (tag text, a int)",
+            "CREATE FUNCTION wp_note(tag text, x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE NOTICE '% % sees %', tag, x, (SELECT count(*) FROM wp_log WHERE a = x); INSERT INTO wp_log VALUES (tag, x); RETURN x; END $$",
+            "CREATE TABLE wp_t (a int)",
+            "CREATE VIEW wp_v AS SELECT a FROM wp_t",
+            "CREATE VIEW wp_cv AS SELECT a FROM wp_t WHERE a < 100 WITH CHECK OPTION",
+            "CREATE FUNCTION wp_after() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'DELETE' THEN PERFORM wp_note('after ' || tg_op, old.a); ELSE PERFORM wp_note('after ' || tg_op, new.a); END IF; RETURN NULL; END $$",
+            "CREATE TRIGGER wp_t_after AFTER INSERT OR UPDATE OR DELETE ON wp_t FOR EACH ROW EXECUTE FUNCTION wp_after()",
+            "CREATE TABLE wp_b (a int)",
+            "CREATE FUNCTION wp_before_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'DELETE' THEN INSERT INTO wp_log VALUES ('write ' || tg_op, old.a); RETURN old; END IF; INSERT INTO wp_log VALUES ('write ' || tg_op, new.a); RETURN new; END $$",
+            "CREATE FUNCTION wp_before_call() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'DELETE' THEN PERFORM wp_note('call ' || tg_op, old.a); RETURN old; END IF; PERFORM wp_note('call ' || tg_op, new.a); RETURN new; END $$",
+            "CREATE TRIGGER wp_b1 BEFORE INSERT OR UPDATE OR DELETE ON wp_b FOR EACH ROW EXECUTE FUNCTION wp_before_write()",
+            "CREATE TRIGGER wp_b2 BEFORE INSERT OR UPDATE OR DELETE ON wp_b FOR EACH ROW EXECUTE FUNCTION wp_before_call()",
+            "CREATE VIEW wp_iv AS SELECT a FROM wp_b",
+            "CREATE FUNCTION wp_instead() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF tg_op = 'INSERT' THEN INSERT INTO wp_b VALUES (new.a); RETURN new; ELSIF tg_op = 'UPDATE' THEN UPDATE wp_b SET a = new.a WHERE a = old.a; RETURN new; END IF; DELETE FROM wp_b WHERE a = old.a; RETURN old; END $$",
+            "CREATE TRIGGER wp_iv_instead INSTEAD OF INSERT OR UPDATE OR DELETE ON wp_iv FOR EACH ROW EXECUTE FUNCTION wp_instead()",
+            "CREATE TABLE wp_src (k int, tag text)",
+            "INSERT INTO wp_src VALUES (7, 'seven'), (8, 'eight')",
+            "CREATE TABLE wp_m (a int, b int)",
+            "CREATE FUNCTION wp_sql_merge() RETURNS int LANGUAGE sql VOLATILE AS $$ MERGE INTO wp_m t USING (SELECT g FROM generate_series(1, 3) g) s ON t.a = s.g WHEN NOT MATCHED THEN INSERT VALUES (s.g, wp_note('merge', s.g)); SELECT count(*)::int FROM wp_m $$",
+            "CREATE TABLE wp_u (k int PRIMARY KEY)",
+            "CREATE FUNCTION wp_two(tag text, x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE NOTICE 'start % %', tag, x; INSERT INTO wp_u VALUES (x), (x + 1000); INSERT INTO wp_log VALUES (tag, x); RETURN x; END $$",
+            "CREATE FUNCTION wp_sql_two(x int) RETURNS int LANGUAGE sql VOLATILE AS $$ INSERT INTO wp_u VALUES (x), (x + 1000); SELECT x $$",
+            "CREATE TABLE wp_w (a int, b int)",
+        ];
+        let steps = [
+            Step {
+                sql: "INSERT INTO wp_v VALUES (1), (2)",
+                data: None,
+                hold: None,
+                notices: &["after INSERT 1 sees 0", "after INSERT 2 sees 0"],
+                error: None,
+            },
+            Step {
+                sql: "UPDATE wp_v SET a = a + 10",
+                data: None,
+                hold: None,
+                notices: &["after UPDATE 11 sees 0", "after UPDATE 12 sees 0"],
+                error: None,
+            },
+            Step {
+                sql: "DELETE FROM wp_v WHERE a = 12",
+                data: None,
+                hold: None,
+                notices: &["after DELETE 12 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "INSERT INTO wp_cv VALUES (3), (4)",
+                data: None,
+                hold: None,
+                notices: &["after INSERT 3 sees 0", "after INSERT 4 sees 0"],
+                error: None,
+            },
+            Step {
+                sql: "UPDATE wp_cv SET a = a + 10 WHERE a IN (3, 4)",
+                data: None,
+                hold: None,
+                notices: &["after UPDATE 13 sees 0", "after UPDATE 14 sees 0"],
+                error: None,
+            },
+            Step {
+                sql: "INSERT INTO wp_cv VALUES (5), (500)",
+                data: None,
+                hold: None,
+                notices: &[],
+                error: Some(("44000", "new row violates check option for view \"wp_cv\"")),
+            },
+            Step {
+                sql: "DELETE FROM wp_cv WHERE a = 14",
+                data: None,
+                hold: None,
+                notices: &["after DELETE 14 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "INSERT INTO wp_b VALUES (1), (2)",
+                data: None,
+                hold: None,
+                notices: &["call INSERT 1 sees 2", "call INSERT 2 sees 2"],
+                error: None,
+            },
+            Step {
+                sql: "UPDATE wp_b SET a = a + 10",
+                data: None,
+                hold: None,
+                notices: &["call UPDATE 11 sees 2", "call UPDATE 12 sees 3"],
+                error: None,
+            },
+            Step {
+                sql: "DELETE FROM wp_b WHERE a = 12",
+                data: None,
+                hold: None,
+                notices: &["call DELETE 12 sees 5"],
+                error: None,
+            },
+            Step {
+                sql: "INSERT INTO wp_b SELECT g FROM generate_series(30, 31) g",
+                data: None,
+                hold: None,
+                notices: &["call INSERT 30 sees 1", "call INSERT 31 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "MERGE INTO wp_b t USING (VALUES (30), (32)) s(a) ON t.a = s.a WHEN MATCHED THEN UPDATE SET a = t.a + 100 WHEN NOT MATCHED THEN INSERT VALUES (s.a)",
+                data: None,
+                hold: None,
+                notices: &["call UPDATE 130 sees 1", "call INSERT 32 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "WITH w AS (INSERT INTO wp_b VALUES (40), (41) RETURNING a) SELECT a FROM w ORDER BY a",
+                data: None,
+                hold: None,
+                notices: &["call INSERT 40 sees 1", "call INSERT 41 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "INSERT INTO wp_iv VALUES (7), (8) RETURNING a",
+                data: None,
+                hold: None,
+                notices: &["call INSERT 7 sees 1", "call INSERT 8 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "UPDATE wp_iv SET a = a + 10 FROM wp_src s WHERE wp_iv.a = s.k RETURNING wp_note(s.tag, wp_iv.a), s.tag",
+                data: None,
+                hold: None,
+                notices: &[
+                    "call UPDATE 17 sees 1",
+                    "seven 17 sees 2",
+                    "call UPDATE 18 sees 1",
+                    "eight 18 sees 2",
+                ],
+                error: None,
+            },
+            Step {
+                sql: "DELETE FROM wp_iv USING wp_src s WHERE wp_iv.a = s.k + 10 RETURNING wp_note(s.tag, wp_iv.a), s.tag",
+                data: None,
+                hold: None,
+                notices: &[
+                    "call DELETE 17 sees 4",
+                    "seven 17 sees 5",
+                    "call DELETE 18 sees 4",
+                    "eight 18 sees 5",
+                ],
+                error: None,
+            },
+            Step {
+                sql: "SELECT wp_sql_merge()",
+                data: None,
+                hold: None,
+                notices: &["merge 2 sees 3", "merge 1 sees 3", "merge 3 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "COPY wp_b FROM STDIN",
+                data: Some(
+                    "50
+51
+",
+                ),
+                hold: None,
+                notices: &["call INSERT 50 sees 1", "call INSERT 51 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "BEGIN",
+                data: None,
+                hold: None,
+                notices: &[],
+                error: None,
+            },
+            Step {
+                sql: "COPY wp_b FROM STDIN (FORMAT csv)",
+                data: Some(
+                    "52
+53
+",
+                ),
+                hold: None,
+                notices: &["call INSERT 52 sees 1", "call INSERT 53 sees 1"],
+                error: None,
+            },
+            Step {
+                sql: "COMMIT",
+                data: None,
+                hold: None,
+                notices: &[],
+                error: None,
+            },
+            Step {
+                sql: "SELECT wp_two('select', 1)",
+                data: None,
+                hold: Some("INSERT INTO wp_u VALUES (1001)"),
+                notices: &["start select 1"],
+                error: None,
+            },
+            Step {
+                sql: "INSERT INTO wp_w VALUES (2, wp_two('values', 2))",
+                data: None,
+                hold: Some("INSERT INTO wp_u VALUES (1002)"),
+                notices: &["start values 2"],
+                error: None,
+            },
+            Step {
+                sql: "SELECT wp_sql_two(3)",
+                data: None,
+                hold: Some("INSERT INTO wp_u VALUES (1003)"),
+                notices: &[],
+                error: None,
+            },
+            Step {
+                sql: "DO $$BEGIN PERFORM wp_sql_two(4); END$$",
+                data: None,
+                hold: Some("INSERT INTO wp_u VALUES (1004)"),
+                notices: &[],
+                error: None,
+            },
+            Step {
+                sql: "DO $$BEGIN PERFORM wp_two('do', 5); END$$",
+                data: None,
+                hold: Some("INSERT INTO wp_u VALUES (1005)"),
+                notices: &["start do 5"],
+                error: None,
+            },
+        ];
+        let finals = [
+            (
+                "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM wp_log",
+                "after INSERT 1, call INSERT 1, merge 1, select 1, write INSERT 1, after INSERT 2, call INSERT 2, merge 2, values 2, write INSERT 2, after INSERT 3, merge 3, after INSERT 4, do 5, call INSERT 7, write INSERT 7, call INSERT 8, write INSERT 8, after UPDATE 11, call UPDATE 11, write UPDATE 11, after DELETE 12, after UPDATE 12, call DELETE 12, call UPDATE 12, write DELETE 12, write UPDATE 12, after UPDATE 13, after DELETE 14, after UPDATE 14, call DELETE 17, call UPDATE 17, seven 17, seven 17, write DELETE 17, write UPDATE 17, call DELETE 18, call UPDATE 18, eight 18, eight 18, write DELETE 18, write UPDATE 18, call INSERT 30, write INSERT 30, call INSERT 31, write INSERT 31, call INSERT 32, write INSERT 32, call INSERT 40, write INSERT 40, call INSERT 41, write INSERT 41, call INSERT 50, write INSERT 50, call INSERT 51, write INSERT 51, call INSERT 52, write INSERT 52, call INSERT 53, write INSERT 53, call UPDATE 130, write UPDATE 130",
+            ),
+            (
+                "SELECT string_agg(a::text, ', ' ORDER BY a) FROM wp_t",
+                "11, 13",
+            ),
+            (
+                "SELECT string_agg(a::text, ', ' ORDER BY a) FROM wp_b",
+                "11, 31, 32, 40, 41, 50, 51, 52, 53, 130",
+            ),
+            (
+                "SELECT string_agg(a || ':' || b, ', ' ORDER BY a) FROM wp_m",
+                "1:1, 2:2, 3:3",
+            ),
+            (
+                "SELECT string_agg(k::text, ', ' ORDER BY k) FROM wp_u",
+                "1, 2, 3, 4, 5, 1001, 1002, 1003, 1004, 1005",
+            ),
+            (
+                "SELECT string_agg(a || ':' || b, ', ' ORDER BY a) FROM wp_w",
+                "2:2",
+            ),
+        ];
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("write-progress", |_| {}), ("write-progress-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            for extended in [false, true] {
+                let mut control = TestClient::connect(address);
+                for statement in setup {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for step in &steps {
+                    let context = format!("{name} extended={extended} {}", step.sql);
+                    session.notices.clear();
+                    let run = |session: &mut TestClient| match step.data {
+                        Some(data) => session.copy_in(step.sql, data.as_bytes(), 3, extended),
+                        None if extended => session.extended(step.sql),
+                        None => session.query(step.sql),
+                    };
+                    let result = match step.hold {
+                        None => run(&mut session),
+                        Some(hold) => {
+                            control.query("BEGIN").unwrap();
+                            control.query(hold).unwrap();
+                            std::thread::scope(|scope| {
+                                let waiter = scope.spawn(|| run(&mut session));
+                                std::thread::sleep(std::time::Duration::from_millis(300));
+                                assert!(!waiter.is_finished(), "{context} did not wait");
+                                control.query("ROLLBACK").unwrap();
+                                waiter.join().unwrap()
+                            })
+                        }
+                    };
+                    match (result, step.error) {
+                        (Ok(_), None) => {}
+                        (Err((code, message)), Some((expected_code, expected_message))) => {
+                            assert_eq!(
+                                (code.as_str(), message.as_str()),
+                                (expected_code, expected_message),
+                                "{context}"
+                            );
+                        }
+                        (result, _) => panic!("{context}: {result:?}"),
+                    }
+                    let mut notices = session.notices.clone();
+                    notices.sort();
+                    let mut expected = step.notices.to_vec();
+                    expected.sort_unstable();
+                    assert_eq!(notices, expected, "{context}");
+                }
+                for (sql, expected) in finals {
+                    assert_eq!(session.value(sql), expected, "{name} extended={extended}");
+                }
+                drop(session);
+                for statement in [
+                    "DROP VIEW wp_v, wp_cv, wp_iv",
+                    "DROP TABLE wp_log, wp_t, wp_b, wp_src, wp_m, wp_u, wp_w",
+                    "DROP FUNCTION wp_note, wp_after, wp_before_write, wp_before_call, wp_instead, wp_sql_merge, wp_two, wp_sql_two",
+                ] {
+                    control.query(statement).unwrap();
+                }
+            }
+            super::on_signal(libc::SIGTERM);
+            server.join().unwrap();
+        }
+    }
+
     /// A session's temporary relations end with its connection: a query
     /// another session sends after a client sent Terminate and closed its
     /// socket finds none of them, even when both reach the server in one

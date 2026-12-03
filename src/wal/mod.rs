@@ -15935,9 +15935,10 @@ mod tests {
     }
 
     fn temp_dir(name: &str) -> String {
-        let dir = std::env::temp_dir().join(format!("pos3ql-wal-{}-{}", std::process::id(), name));
-        let _ = std::fs::remove_dir_all(&dir);
-        dir.to_str().unwrap().to_string()
+        crate::config::unique_test_dir(&format!("wal-{name}"))
+            .to_str()
+            .unwrap()
+            .to_string()
     }
 
     fn sample_exclusion_options() -> crate::storage::ExclusionKeyOptions {

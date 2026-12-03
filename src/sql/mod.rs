@@ -14069,14 +14069,20 @@ impl Engine {
                 Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => {}
                 outcome => return outcome,
             }
-            if txn.transaction_effect_mark() != effects && !calls.pending_firing_started_at(effects)
+            let moved = calls.move_inline_firing_to_engine();
+            if !moved
+                && txn.transaction_effect_mark() != effects
+                && !calls.pending_firing_started_at(effects)
             {
                 // Running the call after a rollback would hide the attempt's
                 // changes from it, unlike PostgreSQL.
-                return Err(exec::retained_progress_required());
+                return Err(exec::UnkeptProgress::OutsideRows.error());
             }
             self.rollback_waiting_statement(txn, mark);
             responder.truncate_to(output)?;
+            if moved {
+                continue;
+            }
             let pending = calls.take_pending().ok_or_else(|| {
                 sql_err!(
                     sqlstate::INTERNAL_ERROR,
@@ -17845,14 +17851,23 @@ impl Engine {
                 break (query::StepRegion::finish(start, work)?, false);
             }
             let unfinished = progress.unfinished_row(txn)?;
-            if unfinished.is_none() && txn.transaction_effect_mark() != effects {
+            let moved = (unfinished.is_some() || !progress.changed_rows())
+                && calls.move_inline_firing_to_engine();
+            if !moved
+                && unfinished.is_none()
+                && txn.transaction_effect_mark() != effects
+                && !calls.pending_firing_started_at(effects)
+            {
                 // Running the call after a rollback would hide the attempt's
                 // changes from it, unlike PostgreSQL.
-                return Err(exec::retained_progress_required());
+                return Err(progress.progress_required(exec::UnkeptProgress::OutsideRows));
             }
             // A query that kept rows undoes only its unfinished row.
             self.rollback_waiting_statement(txn, unfinished.map_or(mark, |row| row.mark));
             self.dml_scratch.clear();
+            if moved {
+                continue;
+            }
             let Some(pending) = calls.take_pending() else {
                 return Err(sql_err!(
                     sqlstate::INTERNAL_ERROR,
@@ -20637,26 +20652,28 @@ impl Engine {
             Stmt::Merge(merge) => Some(merge.target),
             _ => None,
         };
-        let rule_table = direct_relation.and_then(|relation| {
+        // A write through a view hands its base table's AFTER work over as a
+        // table write does.
+        let rule_target = direct_relation.and_then(|relation| {
             match self
                 .shared
                 .storage
                 .resolve_relation(relation.schema, relation.name, txn.txid)
             {
-                Some(crate::storage::ResolvedRelation::Table(table)) => Some(table),
+                Some(crate::storage::ResolvedRelation::Table(table)) => {
+                    Some(crate::storage::RuleTarget::Table(table as u16))
+                }
+                Some(crate::storage::ResolvedRelation::View(view)) => {
+                    Some(crate::storage::RuleTarget::View(view as u16))
+                }
                 _ => None,
             }
         });
         let has_rules = |event| {
-            rule_table.is_some_and(|table| {
+            rule_target.is_some_and(|target| {
                 self.shared
                     .storage
-                    .firing_rules_for(
-                        crate::storage::RuleTarget::Table(table as u16),
-                        event,
-                        guc.session_replication_role(),
-                        txn.txid,
-                    )
+                    .firing_rules_for(target, event, guc.session_replication_role(), txn.txid)
                     .next()
                     .is_some()
             })
@@ -20671,7 +20688,7 @@ impl Engine {
             Stmt::Delete(_) => has_rules(crate::storage::RewriteEvent::Delete),
             _ => false,
         };
-        let completion_handoff = rule_table.is_some() && !rule_steps;
+        let completion_handoff = rule_target.is_some() && !rule_steps;
         // Every attempt reads under the statement's snapshot: a routine
         // completed between attempts must not show its changes to the next.
         let source_snapshot = self
@@ -20860,13 +20877,19 @@ impl Engine {
                 Ok(unfinished) => unfinished,
                 Err(error) => return Ok(Err(error)),
             };
-            if unfinished.is_none()
+            // The rollback below keeps every changed row but the unfinished one.
+            let moved = (unfinished.is_some() || !progress.changed_rows())
+                && invocations.move_inline_firing_to_engine();
+            if !moved
+                && unfinished.is_none()
                 && txn.transaction_effect_mark() != effects
                 && !invocations.pending_firing_started_at(effects)
             {
                 // Running the call after a rollback would hide the attempt's
                 // changes from it, unlike PostgreSQL.
-                return Ok(Err(progress.progress_required()));
+                return Ok(Err(
+                    progress.progress_required(exec::UnkeptProgress::OutsideRows)
+                ));
             }
             // A write that kept rows undoes only its unfinished row.
             let (rollback, output_mark) =
@@ -20881,6 +20904,9 @@ impl Engine {
             // Keep prior invocation results below the mark and reclaim only
             // the materialization that will be rebuilt on the next attempt.
             unsafe { arena.rewind_to(attempt_arena_mark) };
+            if moved {
+                continue;
+            }
             let Some(pending) = invocations.take_pending() else {
                 return Ok(Err(sql_err!(
                     sqlstate::INTERNAL_ERROR,

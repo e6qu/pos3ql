@@ -477,6 +477,19 @@ impl Drop for TestDataDirCleanup {
     }
 }
 
+/// An empty directory that no other test in this process shares. Tests run on
+/// parallel threads; a shared directory lets one test remove files another is
+/// opening, and macOS then fails the open with EINVAL rather than ENOENT.
+#[cfg(test)]
+pub(crate) fn unique_test_dir(label: &str) -> std::path::PathBuf {
+    static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let sequence = NEXT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("pos3ql-{label}-{}-{sequence}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
+}
+
 impl Config {
     /// Role catalog slots: `max_roles` (including `postgres`) plus
     /// PostgreSQL's predefined roles, which are always present.

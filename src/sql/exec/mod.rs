@@ -1500,6 +1500,32 @@ struct JoinedReturningValues<'r, 'a> {
     values: &'r [Datum<'r>],
 }
 
+impl<'r, 'a> JoinedReturningValues<'r, 'a> {
+    /// The joined row a resumed `RETURNING` stage reads: the one its change
+    /// saw, saved with it, so the row is not joined again. `from` is the
+    /// statement's `FROM` or `USING` when it has a `RETURNING` list.
+    fn resumed(
+        table: crate::sql::ast::QualName<'a>,
+        alias: Option<&'a str>,
+        from: Option<&'a crate::sql::ast::FromClause<'a>>,
+        saved: Option<&'r [Datum<'r>]>,
+    ) -> Result<Option<Self>, SqlError> {
+        match (from, saved) {
+            (Some(from), Some(values)) => Ok(Some(Self {
+                table,
+                alias,
+                from,
+                values,
+            })),
+            (None, _) => Ok(None),
+            (Some(_), None) => Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a resumed RETURNING row lost its joined row"
+            )),
+        }
+    }
+}
+
 /// `RETURNING` of `UPDATE ... FROM` or `DELETE ... USING`: `old` and `new`
 /// name the target's images; every other name resolves in the joined row of
 /// the target and the FROM items, where an unqualified name present in two
@@ -1836,8 +1862,8 @@ pub(crate) use row_progress::{RetainedWrite, RowProgress, StepRecord, is_wait};
 mod write_completion;
 #[cfg(test)]
 pub(crate) use write_attempts::KEPT_ROW_WAITS;
+pub(crate) use write_attempts::UnkeptProgress;
 use write_attempts::execute_procedural_write;
-pub(crate) use write_attempts::retained_progress_required;
 mod deferred_source;
 pub(super) use write_completion::SuspendedWriteCompletion;
 pub(super) use write_completion::resume as resume_write_completion;
@@ -92020,10 +92046,15 @@ pub(crate) fn instead_of_view_dml<'a>(
                     ) {
                         Ok(None) => {}
                         Ok(Some(saved)) => {
-                            if update.from.is_some() {
-                                // The joined row is not kept with the change.
-                                return sql_fail(retained_progress_required());
-                            }
+                            let joined = match JoinedReturningValues::resumed(
+                                update.table,
+                                update.alias,
+                                update.from.filter(|_| !returning.is_empty()),
+                                saved.joined,
+                            ) {
+                                Ok(joined) => joined,
+                                Err(error) => return sql_fail(error),
+                            };
                             match emit_row_returning(
                                 progress.as_deref_mut(),
                                 ChangedRow {
@@ -92041,7 +92072,7 @@ pub(crate) fn instead_of_view_dml<'a>(
                                 returning,
                                 saved.old,
                                 saved.new,
-                                None,
+                                joined,
                                 arena,
                                 params,
                                 responder,
@@ -92310,10 +92341,15 @@ pub(crate) fn instead_of_view_dml<'a>(
                     ) {
                         Ok(None) => {}
                         Ok(Some(saved)) => {
-                            if delete.using.is_some() {
-                                // The joined row is not kept with the change.
-                                return sql_fail(retained_progress_required());
-                            }
+                            let joined = match JoinedReturningValues::resumed(
+                                delete.table,
+                                delete.alias,
+                                delete.using.filter(|_| !returning.is_empty()),
+                                saved.joined,
+                            ) {
+                                Ok(joined) => joined,
+                                Err(error) => return sql_fail(error),
+                            };
                             match emit_row_returning(
                                 progress.as_deref_mut(),
                                 ChangedRow {
@@ -92331,7 +92367,7 @@ pub(crate) fn instead_of_view_dml<'a>(
                                 returning,
                                 saved.old,
                                 saved.new,
-                                None,
+                                joined,
                                 arena,
                                 params,
                                 responder,
@@ -96462,20 +96498,14 @@ pub(crate) fn update<'a>(
             if let Some(resumed) = resumed_returning {
                 // The row changed in an earlier attempt; only its RETURNING
                 // values remain, with the joined row they read.
-                let joined = match (returning_from, resumed.joined) {
-                    (Some(from), Some(values)) => Some(JoinedReturningValues {
-                        table: statement.table,
-                        alias: statement.alias,
-                        from,
-                        values,
-                    }),
-                    (None, _) => None,
-                    (Some(_), None) => {
-                        return sql_fail(sql_err!(
-                            sqlstate::INTERNAL_ERROR,
-                            "a resumed RETURNING row lost its joined row"
-                        ));
-                    }
+                let joined = match JoinedReturningValues::resumed(
+                    statement.table,
+                    statement.alias,
+                    returning_from,
+                    resumed.joined,
+                ) {
+                    Ok(joined) => joined,
+                    Err(error) => return sql_fail(error),
                 };
                 match emit_row_returning(
                     progress.as_deref_mut(),
@@ -98282,25 +98312,14 @@ pub(crate) fn delete<'a>(
                     statement.returning,
                     resumed.old,
                     resumed.new,
-                    // The joined USING row the RETURNING stage read, saved
-                    // with it: the row is not qualified again.
-                    match (
+                    match JoinedReturningValues::resumed(
+                        statement.table,
+                        statement.alias,
                         statement.using.filter(|_| !statement.returning.is_empty()),
                         resumed.joined,
                     ) {
-                        (Some(using), Some(values)) => Some(JoinedReturningValues {
-                            table: statement.table,
-                            alias: statement.alias,
-                            from: using,
-                            values,
-                        }),
-                        (None, _) => None,
-                        (Some(_), None) => {
-                            return sql_fail(sql_err!(
-                                sqlstate::INTERNAL_ERROR,
-                                "a resumed RETURNING row lost its joined row"
-                            ));
-                        }
+                        Ok(joined) => joined,
+                        Err(error) => return sql_fail(error),
                     },
                     arena,
                     params,

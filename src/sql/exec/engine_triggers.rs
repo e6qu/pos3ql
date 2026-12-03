@@ -11,6 +11,11 @@
 //! firing at the same log position and takes that result instead of running
 //! the body again, so the body's effects, sequence values and notices happen
 //! once.
+//!
+//! A body that changed the transaction without the engine is undone when a
+//! later call stops its row, which would hide its changes from that call.
+//! The write then drops the call and moves that firing to the engine in the
+//! next attempt, so its result is logged and its changes stay visible.
 
 use super::*;
 use crate::sql::query::{self, TriggerCall};
@@ -121,21 +126,39 @@ pub(super) fn fire<'s, 'a, 'b>(
     let start = query::active_invocation_position().ok_or_else(log_changed)?;
     let replay = crate::sql::sequence::begin_replay_cursor()?;
     let effects = context.txn.transaction_effect_mark();
+    let defer = || {
+        query::with_active_routine_invocations(|log| match log {
+            Some((calls, statement)) => calls.defer_trigger(
+                query::DeferredFiring {
+                    start,
+                    replay,
+                    effects,
+                    call,
+                },
+                arguments,
+                statement,
+            ),
+            None => log_changed(),
+        })
+    };
+    let on_engine = query::with_active_routine_invocations(|log| {
+        log.is_some_and(|(calls, _)| calls.firing_runs_on_engine(start))
+    });
+    if on_engine {
+        // A call later in the row needs this body's changes kept.
+        return Err(defer());
+    }
     match run(context, new) {
-        Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => {
-            Err(query::with_active_routine_invocations(|log| match log {
-                Some((calls, statement)) => calls.defer_trigger(
-                    query::DeferredFiring {
-                        start,
-                        replay,
-                        effects,
-                        call,
-                    },
-                    arguments,
-                    statement,
-                ),
-                None => log_changed(),
-            }))
+        Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => Err(defer()),
+        Ok(kept) => {
+            if context.txn.transaction_effect_mark() != effects {
+                query::with_active_routine_invocations(|log| {
+                    if let Some((calls, _)) = log {
+                        calls.note_inline_firing_effects(start);
+                    }
+                });
+            }
+            Ok(kept)
         }
         outcome => outcome,
     }

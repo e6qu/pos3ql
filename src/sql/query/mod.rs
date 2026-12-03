@@ -2157,6 +2157,14 @@ pub(crate) struct RoutineInvocationState {
     /// The engine is running a collected index key call, whose result
     /// goes to [`Self::key_calls`].
     completing_key_call: Cell<bool>,
+    /// Where the first trigger firing that ran without the engine and
+    /// changed the transaction started, since the attempt or its current
+    /// row began. A later call in the row must not run after a rollback that
+    /// hides those changes.
+    inline_firing: Cell<Option<usize>>,
+    /// The firing that starts at this log position runs on the engine, so
+    /// its effects are logged and stay visible to the calls after it.
+    engine_firing: Cell<Option<usize>>,
 }
 
 /// What a statement keeps of its foreign scans across attempts.
@@ -2806,6 +2814,8 @@ impl RoutineInvocationState {
             engine_calls_only: false,
             key_calls: Cell::new(index_key_calls::KeyCalls::new()),
             completing_key_call: Cell::new(false),
+            inline_firing: Cell::new(None),
+            engine_firing: Cell::new(None),
         }
     }
 
@@ -3208,6 +3218,7 @@ impl RoutineInvocationState {
         self.attempt.set(self.attempt.get().wrapping_add(1));
         self.pending.set(None);
         self.pending_firing.set(None);
+        self.inline_firing.set(None);
         self.inputs.seek(first.inputs);
     }
 
@@ -3409,6 +3420,45 @@ impl RoutineInvocationState {
         effects: crate::sql::txn::TransactionEffectMark,
     ) -> bool {
         self.pending_firing.get() == Some(effects)
+    }
+
+    /// A firing that started at `start` ran without the engine and changed
+    /// the transaction.
+    pub(crate) fn note_inline_firing_effects(&self, start: InvocationPosition) {
+        if self.inline_firing.get().is_none() {
+            self.inline_firing.set(Some(start.calls));
+        }
+    }
+
+    /// A row of the attempt starts: earlier rows' firings stay changed.
+    pub(crate) fn forget_inline_firing(&self) {
+        self.inline_firing.set(None);
+    }
+
+    /// Whether the firing starting at `start` runs on the engine.
+    pub(crate) fn firing_runs_on_engine(&self, start: InvocationPosition) -> bool {
+        self.engine_firing.get() == Some(start.calls)
+    }
+
+    /// When a call stops an attempt after a firing in its row changed the
+    /// transaction without the engine, rolling the row back would hide those
+    /// changes from the call. Instead the pending call is dropped and that
+    /// firing runs on the engine in the next attempt, so its result is logged
+    /// and its changes stay when a later call stops the row. `false` when no
+    /// such firing exists or it already ran on the engine.
+    pub(crate) fn move_inline_firing_to_engine(&self) -> bool {
+        let Some(position) = self.inline_firing.take() else {
+            return false;
+        };
+        if self.engine_firing.get() == Some(position) {
+            return false;
+        }
+        self.engine_firing.set(Some(position));
+        self.pending.set(None);
+        self.pending_replay.set(None);
+        self.pending_firing.set(None);
+        self.pending_restricted.set(false);
+        true
     }
 
     pub(crate) fn position(&self) -> InvocationPosition {

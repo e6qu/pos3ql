@@ -192,6 +192,11 @@ pub(super) struct StatementSequenceScope<'arena, 'session> {
 }
 
 impl StatementSequenceScope<'_, '_> {
+    /// Whether this scope is the statement's own, not one inside it.
+    pub(super) fn is_outermost(&self) -> bool {
+        self.previous.is_null()
+    }
+
     pub(super) fn finish(&self, session: &SeqSession) -> Result<(), SqlError> {
         if !self.previous.is_null() {
             return Ok(());

@@ -870,48 +870,18 @@ pub(crate) enum CopyFinishMode {
     ImplicitTransaction,
 }
 
-/// The prepared statements of the session a transaction end belongs to.
-pub(crate) enum CommitPlans<'a> {
-    /// A client session's: its deferred trigger bodies run on the statement
-    /// executor, so they call routines and park on waits.
-    Session(&'a mut SqlPreparedPool),
-    /// A replication apply worker keeps no prepared statements, so its
-    /// commit runs deferred trigger bodies without the statement executor,
-    /// as it runs its rows' triggers: a routine call there that needs the
-    /// executor fails with `0A000`.
-    ApplyWorker,
-}
-
-impl CommitPlans<'_> {
-    pub(crate) fn reborrow(&mut self) -> CommitPlans<'_> {
-        match self {
-            Self::Session(plans) => CommitPlans::Session(plans),
-            Self::ApplyWorker => CommitPlans::ApplyWorker,
-        }
-    }
-
-    fn session(&mut self) -> Option<&mut SqlPreparedPool> {
-        match self {
-            Self::Session(plans) => Some(plans),
-            Self::ApplyWorker => None,
-        }
-    }
-}
-
-/// The cursors a transaction end closes or saves, and the session plans its
-/// deferred triggers run with.
+/// The cursors a transaction end closes or saves, and the session's
+/// prepared statements, which its deferred trigger bodies run with.
 pub(crate) struct CursorCommitContext<'a> {
     pub(crate) cursors: &'a mut cursor::CursorPool,
-    pub(crate) plans: CommitPlans<'a>,
+    pub(crate) plans: &'a mut SqlPreparedPool,
     pub(crate) arena: &'a Arena,
 }
 
 impl CursorCommitContext<'_> {
     fn retire_closed(&mut self) {
-        if let Some(plans) = self.plans.session()
-            && !type_input_plans::has_active_plan()
-        {
-            plans
+        if !type_input_plans::has_active_plan() {
+            self.plans
                 .routine_inputs
                 .retire_invalid_cursors(|generation| self.cursors.contains_plan_owner(generation));
         }
@@ -1159,13 +1129,75 @@ pub(crate) struct CursorStatementContext<'a, 'response> {
 }
 
 /// Mutable session state used while ingesting one streamed COPY row.
+/// Which run of a streamed statement part (a `COPY FROM` row or end) this is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StreamedAttempt {
+    First,
+    /// A run after a wait, replaying the sequence values and advisory locks
+    /// the waiting run took.
+    Resumed,
+    /// A run after a wait outlived `lock_timeout`: waiting again cancels it,
+    /// its notices up to the wait sent, as PostgreSQL's statement is.
+    LockTimedOut,
+}
+
+impl StreamedAttempt {
+    pub(crate) const fn after(waited: bool, lock_timeout_expired: bool) -> Self {
+        match (waited, lock_timeout_expired) {
+            (false, _) => Self::First,
+            (true, false) => Self::Resumed,
+            (true, true) => Self::LockTimedOut,
+        }
+    }
+}
+
+/// How a client transaction's commit continues after one of its deferred
+/// triggers waits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum CommitResumption {
+    /// `COMMIT` runs again as its statement does, which replays the sequence
+    /// values and advisory locks it took.
+    Statement,
+    /// The commit ending a request or extended-protocol batch resumes on its
+    /// own, its trigger bodies run again from their start.
+    Request,
+}
+
 pub struct CopyRowContext<'a, 'response> {
     txn: &'a mut TxnState,
     guc: &'a GucState,
     cursors: &'a mut cursor::CursorPool,
+    sqlprep: &'a mut SqlPreparedPool,
     arena: &'a Arena,
     responder: &'a mut Responder<'response>,
     transition_rows: &'a mut exec::CopyTransitionRows,
+    /// Whether the row waited before and runs again from the same input.
+    attempt: StreamedAttempt,
+}
+
+/// The apply worker's settings, prepared statements, cursors and response
+/// buffer, which its replicated changes' trigger bodies run with.
+pub(crate) struct SubscriptionSession<'a, 'response> {
+    guc: &'a GucState,
+    sqlprep: &'a mut SqlPreparedPool,
+    cursors: &'a mut cursor::CursorPool,
+    responder: &'a mut Responder<'response>,
+}
+
+impl<'a, 'response> SubscriptionSession<'a, 'response> {
+    pub(crate) fn new(
+        guc: &'a GucState,
+        sqlprep: &'a mut SqlPreparedPool,
+        cursors: &'a mut cursor::CursorPool,
+        responder: &'a mut Responder<'response>,
+    ) -> Self {
+        Self {
+            guc,
+            sqlprep,
+            cursors,
+            responder,
+        }
+    }
 }
 
 pub(crate) struct SubscriptionCopyWorkspace<'a> {
@@ -1186,21 +1218,29 @@ impl<'a> SubscriptionCopyWorkspace<'a> {
 }
 
 impl<'a, 'response> CopyRowContext<'a, 'response> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a COPY row carries every per-connection execution service"
+    )]
     pub(crate) fn new(
         txn: &'a mut TxnState,
         guc: &'a GucState,
         cursors: &'a mut cursor::CursorPool,
+        sqlprep: &'a mut SqlPreparedPool,
         arena: &'a Arena,
         responder: &'a mut Responder<'response>,
         transition_rows: &'a mut exec::CopyTransitionRows,
+        attempt: StreamedAttempt,
     ) -> Self {
         Self {
             txn,
             guc,
             cursors,
+            sqlprep,
             arena,
             responder,
             transition_rows,
+            attempt,
         }
     }
 }
@@ -5044,23 +5084,13 @@ impl Engine {
         binding: crate::pg::subscription_apply::RelationBinding,
         tuple: crate::pg::pginput::Tuple<'_>,
         arena: &Arena,
-        session: exec::ReplicationSession<'_, '_>,
+        session: SubscriptionSession<'_, '_>,
     ) -> Result<(), SqlError> {
         let _atomic_reads = self.atomic_block_read_scope();
         let role = self.subscription_apply_role(stream, binding.table_slot(), txn.txid)?;
         let _role = eval::funcs::system::enter_current_user(role);
-        let trigger_context =
-            &mut exec::ReplicationTriggerContext::new(session, self.work.row_cursor_buffers());
-        let result = exec::apply_replication_insert(
-            &self.shared.storage,
-            txn,
-            binding,
-            tuple,
-            arena,
-            trigger_context,
-        );
-        result.and_then(|()| {
-            exec::finish_replication_row(&self.shared.storage, txn, arena, trigger_context)
+        self.apply_subscription_row(txn, arena, session, |storage, txn, trigger_context| {
+            exec::apply_replication_insert(storage, txn, binding, tuple, arena, trigger_context)
         })
     }
 
@@ -5071,23 +5101,13 @@ impl Engine {
         binding: crate::pg::subscription_apply::RelationBinding,
         old: crate::pg::pginput::OldTuple<'_>,
         arena: &Arena,
-        session: exec::ReplicationSession<'_, '_>,
+        session: SubscriptionSession<'_, '_>,
     ) -> Result<(), SqlError> {
         let _atomic_reads = self.atomic_block_read_scope();
         let role = self.subscription_apply_role(stream, binding.table_slot(), txn.txid)?;
         let _role = eval::funcs::system::enter_current_user(role);
-        let trigger_context =
-            &mut exec::ReplicationTriggerContext::new(session, self.work.row_cursor_buffers());
-        let result = exec::apply_replication_delete(
-            &self.shared.storage,
-            txn,
-            binding,
-            old,
-            arena,
-            trigger_context,
-        );
-        result.and_then(|()| {
-            exec::finish_replication_row(&self.shared.storage, txn, arena, trigger_context)
+        self.apply_subscription_row(txn, arena, session, |storage, txn, trigger_context| {
+            exec::apply_replication_delete(storage, txn, binding, old, arena, trigger_context)
         })
     }
 
@@ -5098,24 +5118,76 @@ impl Engine {
         binding: crate::pg::subscription_apply::RelationBinding,
         update: exec::ReplicationUpdate<'_>,
         arena: &Arena,
-        session: exec::ReplicationSession<'_, '_>,
+        session: SubscriptionSession<'_, '_>,
     ) -> Result<(), SqlError> {
         let _atomic_reads = self.atomic_block_read_scope();
         let role = self.subscription_apply_role(stream, binding.table_slot(), txn.txid)?;
         let _role = eval::funcs::system::enter_current_user(role);
-        let trigger_context =
-            &mut exec::ReplicationTriggerContext::new(session, self.work.row_cursor_buffers());
-        let result = exec::apply_replication_update(
-            &self.shared.storage,
-            txn,
-            binding,
-            update,
-            arena,
-            trigger_context,
-        );
-        result.and_then(|()| {
-            exec::finish_replication_row(&self.shared.storage, txn, arena, trigger_context)
+        self.apply_subscription_row(txn, arena, session, |storage, txn, trigger_context| {
+            exec::apply_replication_update(storage, txn, binding, update, arena, trigger_context)
         })
+    }
+
+    /// Applies one replicated row change through `apply`. Its `BEFORE` row
+    /// triggers and expressions call routines through the change's
+    /// invocation log, and its AFTER row triggers then fire on the statement
+    /// executor, so `ENABLE ALWAYS` and `ENABLE REPLICA` trigger bodies call
+    /// PL/pgSQL functions as PostgreSQL's apply worker runs them.
+    fn apply_subscription_row(
+        &mut self,
+        txn: &mut TxnState,
+        arena: &Arena,
+        session: SubscriptionSession<'_, '_>,
+        mut apply: impl FnMut(
+            &Storage,
+            &mut TxnState,
+            &mut exec::ReplicationTriggerContext<'_, '_>,
+        ) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        let SubscriptionSession {
+            guc,
+            sqlprep,
+            cursors,
+            responder,
+        } = session;
+        // Each change owns the plans its calls prepare, as a statement does.
+        let owner = sqlprep.transient_owner(0)?;
+        let result = self.run_streamed_part(
+            txn,
+            guc,
+            arena,
+            responder,
+            owner,
+            false,
+            StreamedAttempt::First,
+            |engine, txn, responder| {
+                engine.write_row_with_invocations(
+                    txn,
+                    guc,
+                    sqlprep,
+                    cursors,
+                    arena,
+                    responder,
+                    |engine, txn, cursors, responder| {
+                        apply(
+                            &engine.shared.storage,
+                            txn,
+                            &mut exec::ReplicationTriggerContext::new(
+                                exec::ReplicationSession::new(
+                                    guc.seq_session(),
+                                    cursors,
+                                    responder,
+                                ),
+                                engine.work.row_cursor_buffers(),
+                            ),
+                        )
+                    },
+                )?;
+                exec::finish_replication_row(engine, guc, sqlprep, cursors, txn, arena, responder)
+            },
+        );
+        sqlprep.clear_request_type_inputs();
+        result
     }
 
     pub(crate) fn begin_subscription_subtransaction(
@@ -10383,7 +10455,7 @@ impl Engine {
         let shared = std::sync::Arc::clone(&self.shared);
         let _commit = step_gate::CommitLock::enter(&shared.commit_lock);
         let _atomic_reads = self.atomic_block_read_scope();
-        self.commit_with_cursor_reads(txn, guc, target, cursors, arena, responder, false)
+        self.commit_with_cursor_reads(txn, guc, target, cursors, arena, responder, None)
     }
 
     /// The client retains the commit message and its output across a wait.
@@ -10394,6 +10466,7 @@ impl Engine {
         cursors: CursorCommitContext<'_>,
         arena: &Arena,
         responder: &mut Responder,
+        resumption: CommitResumption,
     ) -> Result<(), SqlError> {
         self.commit_with_cursor_reads(
             txn,
@@ -10402,8 +10475,55 @@ impl Engine {
             cursors,
             arena,
             responder,
-            true,
+            Some(resumption),
         )
+    }
+
+    /// Runs a commit's constraint triggers. Outside a statement they run in
+    /// their own sequence and advisory lock scope, kept across a wait, so a
+    /// `resumed` attempt replays the values and locks the waiting one took.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "commit triggers run with every per-connection execution service"
+    )]
+    fn commit_constraint_attempt(
+        &mut self,
+        txn: &mut TxnState,
+        guc: &GucState,
+        cursors: &mut cursor::CursorPool,
+        sqlprep: &mut SqlPreparedPool,
+        arena: &Arena,
+        responder: &mut Responder,
+        resumed: bool,
+    ) -> Result<(), SqlError> {
+        let scope = sequence::enter_statement(
+            arena,
+            guc.seq_session(),
+            resumed,
+            Some(self.shared.storage.advisory_journal()),
+        );
+        let outermost = scope.is_outermost();
+        if outermost && let Err(error) = self.shared.storage.begin_advisory_statement() {
+            scope.discard(guc.seq_session());
+            return Err(error);
+        }
+        match self.commit_constraint_checks(txn, guc, cursors, sqlprep, arena, responder) {
+            Ok(()) => scope.finish(guc.seq_session()),
+            Err(error) if is_commit_wait(&error) => {
+                if outermost {
+                    if let Err(error) = sequence::ensure_statement_effects_replayable() {
+                        scope.discard(guc.seq_session());
+                        return Err(error);
+                    }
+                    self.shared.storage.preserve_advisory_statement();
+                }
+                Err(error)
+            }
+            Err(error) => {
+                scope.discard(guc.seq_session());
+                Err(error)
+            }
+        }
     }
 
     #[expect(
@@ -10418,8 +10538,9 @@ impl Engine {
         mut cursors: CursorCommitContext<'_>,
         arena: &Arena,
         responder: &mut Responder,
-        resumable: bool,
+        resumption: Option<CommitResumption>,
     ) -> Result<(), SqlError> {
+        let resumable = resumption.is_some();
         let _active_cursors = cursor::enter_active(&*cursors.cursors as *const _);
         if let Some(pending) = txn
             .staged_commit()
@@ -10438,19 +10559,27 @@ impl Engine {
         }
         use txn::CommitPreparationStep::{Deferred, DeferredAfterCursors, HoldCursors};
         let restarting = txn.commit_preparing();
+        // The first constraint attempt of a restarted commit is the one that
+        // waited.
+        let mut resume_checks = restarting;
         let result = (|| {
             if !restarting {
                 let can_park = resumable && txn.is_active();
-                if can_park
-                    && exec::commit_checks_can_resume(txn).map_err(|error| (false, error))?
-                {
+                let checks_resume = can_park
+                    && exec::commit_checks_can_resume(txn).map_err(|error| (false, error))?;
+                if checks_resume {
                     txn.begin_commit_preparation(Deferred, self.read_owner);
+                } else if can_park && resumption == Some(CommitResumption::Request) {
+                    // Trigger bodies run again from their start after a wait,
+                    // which rolls them back.
+                    txn.begin_commit_preparation(Deferred, self.read_owner);
+                    txn.set_commit_preparation_step(Deferred, None);
                 } else {
                     self.fire_constraint_trigger_boundary(
                         txn,
                         guc,
                         cursors.cursors,
-                        cursors.plans.reborrow(),
+                        &mut *cursors.plans,
                         arena,
                         responder,
                         exec::TriggerQueueBoundary::Transaction,
@@ -10474,22 +10603,27 @@ impl Engine {
             }
 
             if txn.commit_preparation_step() == Some(Deferred) {
-                self.commit_constraint_checks(
+                let triggers = !txn.has_commit_constraint_progress();
+                self.commit_constraint_attempt(
                     txn,
                     guc,
                     cursors.cursors,
-                    cursors.plans.reborrow(),
+                    &mut *cursors.plans,
                     arena,
                     responder,
+                    core::mem::take(&mut resume_checks),
                 )
                 .map_err(|error| (is_commit_wait(&error), error))?;
                 txn.set_commit_preparation_step(HoldCursors, None);
+                if triggers {
+                    query::reopen_reads_after_kept_work();
+                }
             }
             if txn.commit_preparation_step() != Some(DeferredAfterCursors) {
                 self.save_hold_cursors(
                     txn,
                     cursors.cursors,
-                    cursors.plans.session(),
+                    &mut *cursors.plans,
                     guc,
                     cursors.arena,
                     responder,
@@ -10513,17 +10647,20 @@ impl Engine {
                 }
             }
             // Saving held rows can run functions that queue more constraints.
-            self.commit_constraint_checks(
+            self.commit_constraint_attempt(
                 txn,
                 guc,
                 cursors.cursors,
-                cursors.plans.reborrow(),
+                &mut *cursors.plans,
                 arena,
                 responder,
+                resume_checks,
             )
             .map_err(|error| {
                 let retry = is_commit_wait(&error)
-                    && (!txn.commit_preparing() || txn.has_commit_constraint_progress());
+                    && (!txn.commit_preparing()
+                        || txn.has_commit_constraint_progress()
+                        || resumption == Some(CommitResumption::Request));
                 (
                     retry,
                     if retry {
@@ -10574,7 +10711,7 @@ impl Engine {
                 crate::sql::txn::CommitTarget::Ordinary,
                 CursorCommitContext {
                     cursors,
-                    plans: crate::sql::CommitPlans::Session(sqlprep),
+                    plans: sqlprep,
                     arena,
                 },
                 arena,
@@ -10799,7 +10936,7 @@ impl Engine {
             txn,
             guc,
             cursors,
-            CommitPlans::Session(sqlprep),
+            sqlprep,
             arena,
             responder,
             exec::TriggerQueueBoundary::Transaction,
@@ -11069,11 +11206,11 @@ impl Engine {
         result
     }
 
-    /// Fires the events `boundary` selects. A session's trigger bodies run
-    /// on the statement executor; a wait in one rolls the boundary's work
-    /// back to its start, events re-armed, output withdrawn and sequence
-    /// values kept for replay, so the statement that runs it again fires
-    /// every event once, from the first.
+    /// Fires the events `boundary` selects, their trigger bodies on the
+    /// statement executor. A wait in one rolls the boundary's work back to
+    /// its start, events re-armed, output and settings withdrawn and
+    /// sequence values kept for replay, so the statement that runs it again
+    /// fires every event once, from the first.
     #[expect(
         clippy::too_many_arguments,
         reason = "the boundary carries every per-connection execution service"
@@ -11083,7 +11220,7 @@ impl Engine {
         txn: &mut TxnState,
         guc: &GucState,
         cursors: &mut cursor::CursorPool,
-        plans: CommitPlans<'_>,
+        sqlprep: &mut SqlPreparedPool,
         arena: &Arena,
         responder: &mut Responder,
         boundary: exec::TriggerQueueBoundary,
@@ -11104,29 +11241,17 @@ impl Engine {
             self.shared.storage.lock_mark(),
         );
         let output = responder.mark();
+        let settings = guc.statement_settings();
         let replay = sequence::begin_replay_cursor()?;
-        let result = match plans {
-            CommitPlans::Session(sqlprep) => exec::fire_constraint_triggers(
-                self, guc, sqlprep, cursors, txn, arena, responder, boundary,
-            ),
-            CommitPlans::ApplyWorker => exec::fire_constraint_triggers_without_engine(
-                &self.shared.storage,
-                txn,
-                arena,
-                &mut exec::TriggerServices::new(
-                    guc.seq_session(),
-                    cursors,
-                    self.work.row_cursor_buffers(),
-                ),
-                responder,
-                boundary,
-            ),
-        };
+        let result = exec::fire_constraint_triggers(
+            self, guc, sqlprep, cursors, txn, arena, responder, boundary,
+        );
         if let Err(error) = &result
             && is_commit_wait(error)
         {
             self.rollback_waiting_statement(txn, start);
             responder.truncate_to(output)?;
+            guc.restore_statement_settings(settings);
             sequence::rewind_replay_cursor(replay)?;
         }
         result
@@ -11137,7 +11262,7 @@ impl Engine {
         txn: &mut TxnState,
         guc: &GucState,
         cursors: &mut cursor::CursorPool,
-        plans: CommitPlans<'_>,
+        sqlprep: &mut SqlPreparedPool,
         arena: &Arena,
         responder: &mut Responder,
     ) -> Result<(), SqlError> {
@@ -11146,7 +11271,7 @@ impl Engine {
                 txn,
                 guc,
                 cursors,
-                plans,
+                sqlprep,
                 arena,
                 responder,
                 exec::TriggerQueueBoundary::Transaction,
@@ -12747,7 +12872,7 @@ impl Engine {
                     txn,
                     guc,
                     cursors,
-                    CommitPlans::Session(sqlprep),
+                    sqlprep,
                     arena,
                     responder,
                     exec::TriggerQueueBoundary::Constraints(None),
@@ -12760,7 +12885,7 @@ impl Engine {
                         txn,
                         guc,
                         cursors,
-                        CommitPlans::Session(&mut *sqlprep),
+                        &mut *sqlprep,
                         arena,
                         responder,
                         exec::TriggerQueueBoundary::Constraints(Some(identity)),
@@ -13824,6 +13949,226 @@ impl Engine {
         Ok(scope)
     }
 
+    /// Runs one part of a statement its connection streams: a `COPY FROM`
+    /// row or end, or a replicated change. The part replays the sequence
+    /// values (and, with `advisory`, the advisory locks) a run of it took
+    /// before a wait; a wait rolls it back to its start, its output and
+    /// settings withdrawn, so running it again, resumed, from the same input
+    /// takes effect once. The routine input plans its expressions and
+    /// trigger calls prepare belong to `owner`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a streamed part carries its session's replay services"
+    )]
+    fn run_streamed_part<T>(
+        &mut self,
+        txn: &mut TxnState,
+        guc: &GucState,
+        arena: &Arena,
+        responder: &mut Responder,
+        owner: type_input_plans::Owner,
+        advisory: bool,
+        attempt: StreamedAttempt,
+        part: impl FnOnce(&mut Self, &mut TxnState, &mut Responder) -> Result<T, SqlError>,
+    ) -> Result<T, SqlError> {
+        let scope = sequence::enter_statement(
+            arena,
+            guc.seq_session(),
+            attempt != StreamedAttempt::First,
+            advisory.then(|| self.shared.storage.advisory_journal()),
+        );
+        let advisory = advisory && scope.is_outermost();
+        if advisory && let Err(error) = self.shared.storage.begin_advisory_statement() {
+            scope.discard(guc.seq_session());
+            return Err(error);
+        }
+        let start = txn.statement_mark(
+            self.shared.wal.stage_mark(txn.txid),
+            self.shared.storage.lock_mark(),
+        );
+        let output = responder.mark();
+        let settings = guc.statement_settings();
+        match type_input_plans::with_owner(owner, || part(self, txn, responder)) {
+            Ok(value) => {
+                scope.finish(guc.seq_session())?;
+                Ok(value)
+            }
+            Err(error)
+                if error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT
+                    && attempt == StreamedAttempt::LockTimedOut =>
+            {
+                scope.discard(guc.seq_session());
+                self.rollback_waiting_statement(txn, start);
+                Err(sql_err!(
+                    sqlstate::LOCK_NOT_AVAILABLE,
+                    "canceling statement due to lock timeout"
+                ))
+            }
+            Err(error) if is_commit_wait(&error) => {
+                if let Err(error) = sequence::ensure_statement_effects_replayable() {
+                    scope.discard(guc.seq_session());
+                    return Err(error);
+                }
+                if advisory {
+                    self.shared.storage.preserve_advisory_statement();
+                }
+                self.rollback_waiting_statement(txn, start);
+                responder.truncate_to(output)?;
+                guc.restore_statement_settings(settings);
+                Err(error)
+            }
+            Err(error) => {
+                scope.discard(guc.seq_session());
+                Err(error)
+            }
+        }
+    }
+
+    /// Writes one row whose `BEFORE` row triggers and expressions run without
+    /// the statement executor, with the row's own invocation log, as an
+    /// `INSERT` does: a routine call or trigger body that needs the executor
+    /// stops the attempt, which rolls back; the engine runs it, and the next
+    /// attempt takes its result instead of running it again.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the row's calls run with every per-connection execution service"
+    )]
+    fn write_row_with_invocations<T>(
+        &mut self,
+        txn: &mut TxnState,
+        guc: &GucState,
+        sqlprep: &mut SqlPreparedPool,
+        cursors: &mut cursor::CursorPool,
+        arena: &Arena,
+        responder: &mut Responder,
+        mut attempt: impl FnMut(
+            &mut Self,
+            &mut TxnState,
+            &mut cursor::CursorPool,
+            &mut Responder,
+        ) -> Result<T, SqlError>,
+    ) -> Result<T, SqlError> {
+        let owner = arena.retention_owner();
+        let calls =
+            query::RoutineInvocationState::new(owner, query::RoutineExecution::StatementReplay);
+        let replay = sequence::begin_replay_cursor()?;
+        loop {
+            sequence::rewind_replay_cursor(replay)?;
+            calls.begin_attempt();
+            let mark = txn.statement_mark(
+                self.shared.wal.stage_mark(txn.txid),
+                self.shared.storage.lock_mark(),
+            );
+            let output = responder.mark();
+            let effects = txn.transaction_effect_mark();
+            let outcome = query::with_routine_invocation_scope(
+                Some(query::RoutineInvocationContext::new(&calls, owner)),
+                || attempt(self, txn, cursors, responder),
+            );
+            match outcome {
+                Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => {}
+                outcome => return outcome,
+            }
+            if txn.transaction_effect_mark() != effects && !calls.pending_firing_started_at(effects)
+            {
+                // Running the call after a rollback would hide the attempt's
+                // changes from it, unlike PostgreSQL.
+                return Err(exec::retained_progress_required());
+            }
+            self.rollback_waiting_statement(txn, mark);
+            responder.truncate_to(output)?;
+            let pending = calls.take_pending().ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "row write yielded without a pending call"
+                )
+            })?;
+            match self.complete_pending_routine(
+                pending, &calls, owner, arena, txn, sqlprep, cursors, guc, responder,
+            ) {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => return Err(error),
+                Err(WireFull) => {
+                    return Err(sql_err!(
+                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        "row write response exceeds the send buffer"
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Stores one COPY FROM row through `store`. Its `BEFORE` row triggers
+    /// and expressions call routines through the row's invocation log; a
+    /// wait rolls the row back to its start, captured transition rows
+    /// included, and the caller runs it again, resumed, from the same input.
+    fn copy_row<'a>(
+        &mut self,
+        setup: &exec::CopySetup,
+        context: CopyRowContext<'a, '_>,
+        mut store: impl FnMut(
+            &Storage,
+            &mut TxnState,
+            &mut exec::TriggerServices<'_>,
+            &mut Responder,
+            &mut exec::CopyTransitionRows,
+        ) -> Result<exec::CopyRowOutcome, SqlError>,
+    ) -> Result<exec::CopyRowOutcome, SqlError> {
+        let CopyRowContext {
+            txn,
+            guc,
+            cursors,
+            sqlprep,
+            arena,
+            responder,
+            transition_rows,
+            attempt,
+        } = context;
+        let _settings = self.enter_copy_session(setup, txn, guc, responder)?;
+        query::check_timeout()?;
+        self.maintenance().check_writer_fence()?;
+        let _atomic_reads = self.atomic_block_read_scope();
+        // The plans a COPY's rows prepare last until it ends.
+        let owner = sqlprep.transient_owner(0)?;
+        self.run_streamed_part(
+            txn,
+            guc,
+            arena,
+            responder,
+            owner,
+            true,
+            attempt,
+            |engine, txn, responder| {
+                engine.write_row_with_invocations(
+                    txn,
+                    guc,
+                    sqlprep,
+                    cursors,
+                    arena,
+                    responder,
+                    |engine, txn, cursors, responder| {
+                        let captured = transition_rows.mark();
+                        let stored = store(
+                            &engine.shared.storage,
+                            txn,
+                            &mut exec::TriggerServices::new(
+                                guc.seq_session(),
+                                cursors,
+                                engine.work.row_cursor_buffers(),
+                            ),
+                            responder,
+                            transition_rows,
+                        );
+                        if stored.is_err() {
+                            transition_rows.rewind_to(captured);
+                        }
+                        stored
+                    },
+                )
+            },
+        )
+    }
+
     /// One complete COPY data line (no trailing newline).
     pub(crate) fn copy_row_line<'a>(
         &mut self,
@@ -13832,25 +14177,23 @@ impl Engine {
         frame: &error_context::CopyFrame<'a>,
         context: CopyRowContext<'a, '_>,
     ) -> Result<exec::CopyRowOutcome, SqlError> {
-        let _settings =
-            self.enter_copy_session(setup, context.txn, context.guc, context.responder)?;
-        query::check_timeout()?;
-        self.maintenance().check_writer_fence()?;
-        let _atomic_reads = self.atomic_block_read_scope();
-        exec::copy_row(
-            &self.shared.storage,
-            context.txn,
-            &mut exec::TriggerServices::new(
-                context.guc.seq_session(),
-                context.cursors,
-                self.work.row_cursor_buffers(),
-            ),
+        let arena = context.arena;
+        self.copy_row(
             setup,
-            line,
-            frame,
-            context.arena,
-            context.responder,
-            context.transition_rows,
+            context,
+            |storage, txn, services, responder, transition_rows| {
+                exec::copy_row(
+                    storage,
+                    txn,
+                    services,
+                    setup,
+                    line,
+                    frame,
+                    arena,
+                    responder,
+                    transition_rows,
+                )
+            },
         )
     }
 
@@ -13874,51 +14217,43 @@ impl Engine {
         frame: &error_context::CopyFrame<'a>,
         context: CopyRowContext<'a, '_>,
     ) -> Result<exec::CopyRowOutcome, SqlError> {
-        let _settings =
-            self.enter_copy_session(setup, context.txn, context.guc, context.responder)?;
-        query::check_timeout()?;
-        self.maintenance().check_writer_fence()?;
-        let _atomic_reads = self.atomic_block_read_scope();
-        exec::copy_row_binary(
-            &self.shared.storage,
-            context.txn,
-            &mut exec::TriggerServices::new(
-                context.guc.seq_session(),
-                context.cursors,
-                self.work.row_cursor_buffers(),
-            ),
+        let arena = context.arena;
+        self.copy_row(
             setup,
-            row,
-            frame,
-            context.arena,
-            context.responder,
-            context.transition_rows,
+            context,
+            |storage, txn, services, responder, transition_rows| {
+                exec::copy_row_binary(
+                    storage,
+                    txn,
+                    services,
+                    setup,
+                    row,
+                    frame,
+                    arena,
+                    responder,
+                    transition_rows,
+                )
+            },
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "COPY's statement triggers run with every per-connection execution service"
+    )]
     pub fn copy_start(
         &mut self,
         setup: &exec::CopySetup,
         txn: &mut TxnState,
         guc: &GucState,
         cursors: &mut cursor::CursorPool,
+        sqlprep: &mut SqlPreparedPool,
         arena: &Arena,
         responder: &mut Responder,
     ) -> Result<(), SqlError> {
         let _settings = self.enter_copy_session(setup, txn, guc, responder)?;
         let _atomic_reads = self.atomic_block_read_scope();
-        exec::copy_statement_begin(
-            &self.shared.storage,
-            txn,
-            setup,
-            &mut exec::TriggerServices::new(
-                guc.seq_session(),
-                cursors,
-                self.work.row_cursor_buffers(),
-            ),
-            arena,
-            responder,
-        )
+        exec::copy_statement_begin(self, guc, sqlprep, cursors, txn, setup, arena, responder)
     }
 
     pub(crate) fn subscription_copy_setup(
@@ -13931,9 +14266,12 @@ impl Engine {
         exec::subscription_copy_setup(&self.shared.storage, schema, table, columns, txid)
     }
 
-    /// Ends a successful COPY FROM: an implicit transaction commits here
-    /// (this was the statement's end); an explicit one stays open, exactly
-    /// as INSERT inside BEGIN would.
+    /// Ends a successful COPY FROM: its buffered rows are written out and its
+    /// AFTER triggers fire; an implicit transaction then commits (this was
+    /// the statement's end), its deferred triggers firing with the others;
+    /// an explicit one stays open, exactly as INSERT inside BEGIN would. A
+    /// wait in a trigger rolls the triggers back to their start, so the
+    /// caller runs this again, a later `attempt`, from the same message.
     #[expect(
         clippy::too_many_arguments,
         reason = "COPY completion includes connection cursor lifecycle"
@@ -13947,6 +14285,7 @@ impl Engine {
         responder: &mut Responder,
         inserted: &mut exec::CopyTransitionRows,
         finish: CopyFinishMode,
+        attempt: StreamedAttempt,
     ) -> Result<(), SqlError> {
         let _settings = self.enter_copy_session(setup, txn, guc, responder)?;
         let _atomic_reads = self.atomic_block_read_scope();
@@ -13963,32 +14302,61 @@ impl Engine {
         } else {
             exec::TriggerQueueBoundary::Statement
         };
-        self.work.reset();
-        let result = {
-            let (work, row_buffers) = self.work.cursor_parts();
-            Self::finish_copy_statement(
-                &self.shared.storage,
-                work,
-                setup,
-                txn,
-                guc,
-                cursors.cursors,
-                row_buffers,
-                responder,
-                inserted,
-                boundary,
-            )
+        let arena = cursors.arena;
+        // A resumed end wrote its rows out before it waited.
+        let flushed = if attempt != StreamedAttempt::First {
+            Ok(())
+        } else {
+            exec::copy_flush(&self.shared.storage, txn, setup, arena, inserted).map_err(|error| {
+                if is_commit_wait(&error) {
+                    sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "COPY FROM's row flush attempted to wait"
+                    )
+                } else {
+                    error
+                }
+            })
         };
-        setup.release_snapshot();
-        if let Err(error) = result {
-            if transaction_boundary {
-                cursors.on_rollback();
+        let result = flushed
+            .and_then(|()| cursors.plans.transient_owner(0))
+            .and_then(|owner| {
+                self.run_streamed_part(
+                    txn,
+                    guc,
+                    arena,
+                    responder,
+                    owner,
+                    true,
+                    attempt,
+                    |engine, txn, responder| {
+                        engine.finish_copy_statement(
+                            setup,
+                            txn,
+                            guc,
+                            cursors.cursors,
+                            cursors.plans,
+                            arena,
+                            responder,
+                            inserted,
+                            boundary,
+                        )
+                    },
+                )
+            });
+        match result {
+            Err(error) if is_commit_wait(&error) => return Err(error),
+            Err(error) => {
+                setup.release_snapshot();
+                if transaction_boundary {
+                    cursors.on_rollback();
+                }
+                self.copy_abort(txn, guc);
+                return Err(error);
             }
-            self.copy_abort(txn, guc);
-            return Err(error);
+            Ok(()) => setup.release_snapshot(),
         }
         if transaction_boundary {
-            let arena = cursors.arena;
             return self.commit_txn_with_triggers(
                 txn,
                 guc,
@@ -14001,12 +14369,17 @@ impl Engine {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "COPY completion runs triggers with every per-connection execution service"
+    )]
     pub(crate) fn subscription_copy_finish(
         &mut self,
         setup: &exec::CopySetup,
         txn: &mut TxnState,
         guc: &GucState,
         cursors: &mut cursor::CursorPool,
+        sqlprep: &mut SqlPreparedPool,
         responder: &mut Responder,
         workspace: SubscriptionCopyWorkspace<'_>,
     ) -> Result<(), SqlError> {
@@ -14016,22 +14389,41 @@ impl Engine {
             return self.finish_pending_transaction(txn, guc);
         }
         workspace.arena.reset();
+        let arena = &*workspace.arena;
         let boundary = if txn.is_implicit() {
             exec::TriggerQueueBoundary::Transaction
         } else {
             exec::TriggerQueueBoundary::Statement
         };
-        Self::finish_copy_statement(
+        exec::copy_flush(
             &self.shared.storage,
-            workspace.arena,
+            txn,
             setup,
+            arena,
+            workspace.transition_rows,
+        )?;
+        let owner = sqlprep.transient_owner(0)?;
+        self.run_streamed_part(
             txn,
             guc,
-            cursors,
-            self.work.row_cursor_buffers(),
+            arena,
             responder,
-            workspace.transition_rows,
-            boundary,
+            owner,
+            false,
+            StreamedAttempt::First,
+            |engine, txn, responder| {
+                engine.finish_copy_statement(
+                    setup,
+                    txn,
+                    guc,
+                    cursors,
+                    sqlprep,
+                    arena,
+                    responder,
+                    workspace.transition_rows,
+                    boundary,
+                )
+            },
         )?;
         if txn.is_implicit() {
             return self.commit_txn(txn, guc);
@@ -14039,39 +14431,30 @@ impl Engine {
         Ok(())
     }
 
+    /// COPY's statement end after its rows are written out: its AFTER
+    /// triggers, then the constraint triggers `boundary` selects, on the
+    /// statement executor.
     #[expect(
         clippy::too_many_arguments,
-        reason = "COPY completion binds its statement state and caller-owned fixed scratch"
+        reason = "COPY completion runs triggers with every per-connection execution service"
     )]
     fn finish_copy_statement(
-        storage: &Storage,
-        arena: &Arena,
+        &mut self,
         setup: &exec::CopySetup,
         txn: &mut TxnState,
         guc: &GucState,
         cursors: &mut cursor::CursorPool,
-        row_buffers: &mut crate::storage::RowCursorBuffers,
+        sqlprep: &mut SqlPreparedPool,
+        arena: &Arena,
         responder: &mut Responder,
-        inserted: &mut exec::CopyTransitionRows,
+        inserted: &exec::CopyTransitionRows,
         boundary: exec::TriggerQueueBoundary,
     ) -> Result<(), SqlError> {
-        let _files = setup.restore_snapshot(storage)?;
-        exec::copy_statement_end(
-            storage,
-            txn,
-            setup,
-            &mut exec::TriggerServices::new(guc.seq_session(), cursors, row_buffers),
-            arena,
-            responder,
-            inserted,
+        exec::copy_after_triggers(
+            self, guc, sqlprep, cursors, txn, setup, arena, responder, inserted,
         )?;
-        exec::fire_constraint_triggers_without_engine(
-            storage,
-            txn,
-            arena,
-            &mut exec::TriggerServices::new(guc.seq_session(), cursors, row_buffers),
-            responder,
-            boundary,
+        self.fire_constraint_trigger_boundary(
+            txn, guc, cursors, sqlprep, arena, responder, boundary,
         )?;
         txn.compact_trigger_events();
         Ok(())
@@ -14225,6 +14608,7 @@ impl Engine {
             query::check_timeout()
         };
         if result.is_err() {
+            sequence::finish_statement(guc.seq_session());
             self.rollback_txn(txn, guc);
         }
         result
@@ -14664,7 +15048,7 @@ impl Engine {
                             txn,
                             guc,
                             cursors,
-                            CommitPlans::Session(&mut *sqlprep),
+                            &mut *sqlprep,
                             arena,
                             responder,
                             exec::TriggerQueueBoundary::Statement,
@@ -14896,11 +15280,12 @@ impl Engine {
                     guc,
                     CursorCommitContext {
                         cursors,
-                        plans: crate::sql::CommitPlans::Session(sqlprep),
+                        plans: sqlprep,
                         arena,
                     },
                     arena,
                     responder,
+                    CommitResumption::Request,
                 )
             {
                 if (e.sqlstate == sqlstate::INTERNAL_IO_WAIT
@@ -15263,7 +15648,7 @@ impl Engine {
                                 ),
                                 CursorCommitContext {
                                     cursors,
-                                    plans: crate::sql::CommitPlans::Session(sqlprep),
+                                    plans: sqlprep,
                                     arena,
                                 },
                                 arena,
@@ -15391,7 +15776,7 @@ impl Engine {
                                     txn,
                                     guc,
                                     cursors,
-                                    CommitPlans::Session(&mut *sqlprep),
+                                    &mut *sqlprep,
                                     arena,
                                     responder,
                                     exec::TriggerQueueBoundary::Statement,
@@ -15410,7 +15795,7 @@ impl Engine {
                                         txn::CommitTarget::Utility(command),
                                         CursorCommitContext {
                                             cursors,
-                                            plans: crate::sql::CommitPlans::Session(sqlprep),
+                                            plans: sqlprep,
                                             arena,
                                         },
                                         arena,
@@ -15739,7 +16124,7 @@ impl Engine {
                     crate::sql::txn::CommitTarget::Ordinary,
                     CursorCommitContext {
                         cursors,
-                        plans: crate::sql::CommitPlans::Session(sqlprep),
+                        plans: sqlprep,
                         arena,
                     },
                     arena,
@@ -20276,24 +20661,17 @@ impl Engine {
                     .is_some()
             })
         };
-        let completion_handoff = rule_table.is_some()
-            && [
-                crate::storage::RewriteEvent::Insert,
-                crate::storage::RewriteEvent::Update,
-                crate::storage::RewriteEvent::Delete,
-            ]
-            .into_iter()
-            .all(|event| !has_rules(event));
         // A rule-rewritten statement's steps hand their AFTER work over one
         // step at a time; the statement replies after its last step. Only
         // the statement's own event decides: rules on other events never
-        // split it into steps.
+        // split it into steps, and its one write hands its completion over.
         let rule_steps = match main_statement {
             Stmt::Insert(_) => has_rules(crate::storage::RewriteEvent::Insert),
             Stmt::Update(_) => has_rules(crate::storage::RewriteEvent::Update),
             Stmt::Delete(_) => has_rules(crate::storage::RewriteEvent::Delete),
             _ => false,
         };
+        let completion_handoff = rule_table.is_some() && !rule_steps;
         // Every attempt reads under the statement's snapshot: a routine
         // completed between attempts must not show its changes to the next.
         let source_snapshot = self
@@ -23922,7 +24300,7 @@ impl Engine {
                 crate::sql::txn::CommitTarget::Ordinary,
                 CursorCommitContext {
                     cursors,
-                    plans: crate::sql::CommitPlans::Session(sqlprep),
+                    plans: sqlprep,
                     arena,
                 },
                 arena,
@@ -24892,11 +25270,12 @@ impl Engine {
             guc,
             CursorCommitContext {
                 cursors,
-                plans: crate::sql::CommitPlans::Session(sqlprep),
+                plans: sqlprep,
                 arena,
             },
             arena,
             responder,
+            CommitResumption::Statement,
         ) {
             return Ok(Err(error));
         }
@@ -28205,7 +28584,8 @@ impl Engine {
                         ));
                         return Ok(Ok(()));
                     }
-                    if let Err(error) = self.copy_start(&setup, txn, guc, cursors, arena, responder)
+                    if let Err(error) =
+                        self.copy_start(&setup, txn, guc, cursors, sqlprep, arena, responder)
                     {
                         return Ok(Err(error));
                     }
@@ -30927,7 +31307,7 @@ impl Engine {
         &mut self,
         txn: &mut TxnState,
         cursors: &mut cursor::CursorPool,
-        sqlprep: Option<&mut SqlPreparedPool>,
+        sqlprep: &mut SqlPreparedPool,
         guc: &GucState,
         arena: &Arena,
         responder: &mut Responder,
@@ -30935,13 +31315,6 @@ impl Engine {
         if cursors.next_hold_source().is_none() && cursors.next_hold_fill().is_none() {
             return Ok(());
         }
-        // Only a client session declares WITH HOLD cursors.
-        let sqlprep = sqlprep.ok_or_else(|| {
-            sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "a held cursor has no session prepared-statement pool"
-            )
-        })?;
         while let Some((at, fill)) = cursors.next_hold_fill() {
             let _atomic_reads = self.atomic_block_read_scope();
             match fill {

@@ -1622,7 +1622,7 @@ if [[ "$PG_SUBSCRIBER_AVAILABLE" == true && "$SUB_PG_STARTED" == true ]]; then
   step "replica-role apply compared with PostgreSQL 18"
   if ensure_psycopg_venv && "$VENV/bin/python" "$EXT/subscription_replica_role_diff.py" \
     --publisher "$SUB_PG_PORT" --control "$SUBSCRIBER_PG_PORT" --candidate "$SUB_POS3QL_PORT"; then
-    ok "PostgreSQL-published orphans, skipped foreign key actions and replica triggers match PostgreSQL"
+    ok "PostgreSQL-published orphans, skipped foreign key actions, replica triggers and PL/pgSQL calls match PostgreSQL"
   else
     bad "PostgreSQL-published replica-role apply comparison"
     postgresql_subscriber_log
@@ -1633,7 +1633,7 @@ if [[ "$PG_SUBSCRIBER_AVAILABLE" == true ]]; then
   step "replica-role apply from a pos3ql publisher compared with PostgreSQL 18"
   if ensure_psycopg_venv && "$VENV/bin/python" "$EXT/subscription_replica_role_diff.py" \
     --publisher "$SUB_POS3QL_PORT" --control "$SUBSCRIBER_PG_PORT" --candidate "$PG_PORT"; then
-    ok "pos3ql-published orphans, skipped foreign key actions and replica triggers match PostgreSQL"
+    ok "pos3ql-published orphans, skipped foreign key actions, replica triggers and PL/pgSQL calls match PostgreSQL"
   else
     bad "pos3ql-published replica-role apply comparison"
     postgresql_subscriber_log

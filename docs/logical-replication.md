@@ -148,9 +148,19 @@ valid entries. The cache is reserved at startup: about 6.5 MiB per worker at the
 default 64 entries, or about 104 MiB across the default 16 subscription
 workers. Lowering `subscription_relation_capacity` reduces it after restart.
 Each worker also reserves one session's cursor pool (`max_cursors` cursors, see
-[cursor capacity](postgresql-18-compatibility.md#cursor-capacity)), so a
-trigger fired by an applied change can open and fetch SQL cursors; they close
+[cursor capacity](postgresql-18-compatibility.md#cursor-capacity)) and one
+session's prepared-statement space (`(max_prepared + 1) * prepared_bytes` plus
+`routine_input_slots` plan records), so a trigger fired by an applied change
+can open and fetch SQL cursors and call PL/pgSQL functions. The cursors close
 when the applied transaction ends.
+
+**User example:** a subscriber table has
+`ALTER TABLE orders ENABLE ALWAYS TRIGGER audit`, where `audit` runs
+`PERFORM log_change(NEW.id)` and `log_change` is a PL/pgSQL function that
+inserts a row. The initial table copy and every replicated `INSERT`, `UPDATE`
+and `DELETE` run `audit` and `log_change` once per row, as PostgreSQL's apply
+worker does, and so do `ENABLE ALWAYS` constraint triggers, deferred ones at
+the applied transaction's commit.
 
 The [subscription catalog](https://www.postgresql.org/docs/18/catalog-pg-subscription.html)
 is shared across SQL databases. `pg_subscription.subdbid` names each

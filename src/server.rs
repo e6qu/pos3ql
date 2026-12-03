@@ -5725,6 +5725,66 @@ mod tests {
             rows[0][0].clone().unwrap()
         }
 
+        /// Runs `COPY ... FROM STDIN`, sending `data` in CopyData messages
+        /// of at most `chunk` bytes, then CopyDone. The extended protocol
+        /// sends Parse, Bind, Execute and Flush, and Sync after CopyDone.
+        fn copy_in(
+            &mut self,
+            sql: &str,
+            data: &[u8],
+            chunk: usize,
+            extended: bool,
+        ) -> Result<QueryRows, (String, String)> {
+            use std::io::Write;
+            fn frame(kind: u8, body: &[u8]) -> Vec<u8> {
+                let mut message = vec![kind];
+                message.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+                message.extend_from_slice(body);
+                message
+            }
+            let mut message = Vec::new();
+            if extended {
+                let mut parse = b"\0".to_vec();
+                parse.extend_from_slice(sql.as_bytes());
+                parse.extend_from_slice(b"\0\0\0");
+                message.extend(frame(b'P', &parse));
+                message.extend(frame(b'B', b"\0\0\0\0\0\0\0\0"));
+                message.extend(frame(b'E', b"\0\0\0\0\0"));
+                message.extend(frame(b'H', b""));
+            } else {
+                let mut query = sql.as_bytes().to_vec();
+                query.push(0);
+                message.extend(frame(b'Q', &query));
+            }
+            self.stream.write_all(&message).unwrap();
+            loop {
+                let (kind, payload) = self.message();
+                match kind {
+                    b'G' => break,
+                    b'N' => {
+                        let message = payload
+                            .split(|byte| *byte == 0)
+                            .find_map(|field| field.strip_prefix(b"M"))
+                            .unwrap();
+                        self.notices
+                            .push(String::from_utf8_lossy(message).into_owned());
+                    }
+                    b'1' | b'2' if extended => {}
+                    kind => panic!("{sql}: unexpected message {}", kind as char),
+                }
+            }
+            let mut messages = Vec::new();
+            for part in data.chunks(chunk) {
+                messages.extend(frame(b'd', part));
+            }
+            messages.extend(frame(b'c', b""));
+            if extended {
+                messages.extend(frame(b'S', b""));
+            }
+            self.stream.write_all(&messages).unwrap();
+            self.read_until_ready()
+        }
+
         /// Runs `sql` through the extended protocol, unnamed statement and
         /// portal, text results: Parse, Bind, Describe, Execute, Sync.
         fn extended(&mut self, sql: &str) -> Result<QueryRows, (String, String)> {
@@ -7130,6 +7190,50 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// A parent change through an updatable view, or on a table with rules
+    /// for other events, runs its ON DELETE and ON UPDATE CASCADE actions at
+    /// statement end, over both protocols, as PostgreSQL 18.7 does.
+    #[test]
+    fn referential_actions_run_through_views_and_rule_tables() {
+        let (server, address, _operations) = start_four_worker_server("view-rule-actions", |_| {});
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        let runs: [(&str, Run); 2] = [
+            ("simple", TestClient::query),
+            ("extended", TestClient::extended),
+        ];
+        for (protocol, run) in runs {
+            let mut session = TestClient::connect(address);
+            for statement in [
+                "DROP TABLE IF EXISTS c, p CASCADE",
+                "CREATE TABLE p(id integer PRIMARY KEY)",
+                "CREATE TABLE c(id integer PRIMARY KEY, parent integer REFERENCES p \
+                 ON DELETE CASCADE ON UPDATE CASCADE)",
+                "INSERT INTO p SELECT generate_series(1, 6)",
+                "INSERT INTO c SELECT g, g FROM generate_series(1, 6) g",
+                "CREATE VIEW v AS SELECT * FROM p",
+                "DELETE FROM v WHERE id = 1",
+                "UPDATE v SET id = 102 WHERE id = 2",
+                "CREATE RULE r AS ON INSERT TO p DO ALSO NOTIFY x",
+                "DELETE FROM p WHERE id = 3",
+                "UPDATE p SET id = 104 WHERE id = 4",
+                "DROP RULE r ON p",
+                "CREATE RULE r AS ON DELETE TO p DO ALSO NOTIFY x",
+                "UPDATE p SET id = 105 WHERE id = 5",
+            ] {
+                if let Err(error) = run(&mut session, statement) {
+                    panic!("{protocol} {statement}: {error:?}");
+                }
+            }
+            assert_eq!(
+                session.value("SELECT string_agg(id || ':' || parent, ',' ORDER BY id) FROM c"),
+                "2:102,4:104,5:105,6:6",
+                "{protocol}"
+            );
+        }
+        super::on_signal(libc::SIGTERM);
+        server.join().unwrap();
+    }
+
     /// The child's BEFORE and AFTER, statement and row triggers of ON
     /// DELETE and ON UPDATE CASCADE, SET NULL and SET DEFAULT each call a
     /// volatile PL/pgSQL function that raises a notice and writes a row. The
@@ -7824,6 +7928,500 @@ mod tests {
                     ("SELECT v FROM ct_lock", "3"),
                 ] {
                     assert_eq!(session.value(sql), expected, "{name} {protocol}");
+                }
+            }
+            drop(control);
+            super::on_signal(libc::SIGTERM);
+            server.join().unwrap();
+        }
+    }
+
+    /// `COPY FROM STDIN` fires its BEFORE and AFTER statement and row
+    /// triggers, a non-deferrable constraint trigger at its end and, with
+    /// autocommit, the deferred ones at its commit; each body writes a row,
+    /// raises a notice and calls a volatile PL/pgSQL function that does the
+    /// same. The data arrives in several CopyData messages, text and CSV,
+    /// with autocommit and inside `BEGIN`. A BEFORE row body, an AFTER row
+    /// body and a deferred body each wait for a row lock and run once after
+    /// it is released, the rows before them stored once, as does a deferred
+    /// body at an `INSERT`'s implicit commit; a wait that outlives
+    /// `lock_timeout` cancels the COPY, and a failing check rolls it back,
+    /// each with its error. On SQL workers, in memory and with
+    /// a forced spill, notices, errors and rows match PostgreSQL 18.7.
+    #[test]
+    fn copy_from_triggers_call_routines() {
+        /// Whether another session holds the row lock some trigger body
+        /// waits for, and releases it after 300 ms or only after the step.
+        enum Lock {
+            Free,
+            Released,
+            Held,
+        }
+        struct CopyStep {
+            sql: &'static str,
+            data: Option<&'static str>,
+            lock: Lock,
+            notices: &'static [&'static str],
+            error: Option<(&'static str, &'static str)>,
+        }
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let functions = [
+            "CREATE FUNCTION cp_note(note text) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RAISE NOTICE 'note %', note; INSERT INTO cp_log(note) VALUES (note); RETURN 1; END $$",
+            "CREATE FUNCTION cp_trace() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE label text := tg_name || ' ' || CASE WHEN tg_level = 'ROW' THEN new.id::text ELSE 'statement' END; BEGIN INSERT INTO cp_log(note) VALUES ('pre ' || label); RAISE NOTICE 'pre %', label; IF tg_level = 'ROW' AND ((tg_name = 'cp_before_row' AND new.id BETWEEN 100 AND 199) OR (tg_name = 'cp_after_row' AND new.id BETWEEN 200 AND 299) OR (tg_name = 'cp_deferred' AND new.id >= 300)) THEN UPDATE cp_lock SET v = v + 1; END IF; PERFORM cp_note(label); IF tg_name = 'cp_check' AND new.id < 0 AND new.id > -100 THEN RAISE EXCEPTION 'negative id %', new.id USING ERRCODE = '23514'; END IF; IF tg_name = 'cp_deferred' AND new.id <= -100 THEN RAISE EXCEPTION 'deferred negative id %', new.id USING ERRCODE = '23514'; END IF; IF tg_when = 'BEFORE' AND tg_level = 'ROW' THEN new.note := new.note || '!'; RETURN new; END IF; RETURN NULL; END $$",
+        ];
+        let tables = [
+            "DROP TABLE IF EXISTS cp, cp_lock, cp_log",
+            "CREATE TABLE cp_log(n serial, note text)",
+            "CREATE TABLE cp_lock(v int)",
+            "INSERT INTO cp_lock VALUES (0)",
+            "CREATE TABLE cp(id int, note text)",
+            "CREATE TRIGGER cp_before_stmt BEFORE INSERT ON cp FOR EACH STATEMENT EXECUTE FUNCTION cp_trace()",
+            "CREATE TRIGGER cp_before_row BEFORE INSERT ON cp FOR EACH ROW EXECUTE FUNCTION cp_trace()",
+            "CREATE TRIGGER cp_after_row AFTER INSERT ON cp FOR EACH ROW EXECUTE FUNCTION cp_trace()",
+            "CREATE TRIGGER cp_after_stmt AFTER INSERT ON cp FOR EACH STATEMENT EXECUTE FUNCTION cp_trace()",
+            "CREATE CONSTRAINT TRIGGER cp_check AFTER INSERT ON cp FOR EACH ROW EXECUTE FUNCTION cp_trace()",
+            "CREATE CONSTRAINT TRIGGER cp_deferred AFTER INSERT ON cp DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION cp_trace()",
+        ];
+        // The notices and errors PostgreSQL 18.7 sends for each statement.
+        let steps = [
+            CopyStep {
+                sql: "COPY cp FROM STDIN",
+                data: Some("1\tone\n2\ttwo\n"),
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 1",
+                    "note cp_before_row 1",
+                    "pre cp_before_row 2",
+                    "note cp_before_row 2",
+                    "pre cp_after_row 1",
+                    "note cp_after_row 1",
+                    "pre cp_check 1",
+                    "note cp_check 1",
+                    "pre cp_after_row 2",
+                    "note cp_after_row 2",
+                    "pre cp_check 2",
+                    "note cp_check 2",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                    "pre cp_deferred 1",
+                    "note cp_deferred 1",
+                    "pre cp_deferred 2",
+                    "note cp_deferred 2",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "BEGIN",
+                data: None,
+                lock: Lock::Free,
+                notices: &[],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN (FORMAT csv)",
+                data: Some("3,\"three, quoted\"\n4,\"multi\nline\"\n"),
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 3",
+                    "note cp_before_row 3",
+                    "pre cp_before_row 4",
+                    "note cp_before_row 4",
+                    "pre cp_after_row 3",
+                    "note cp_after_row 3",
+                    "pre cp_check 3",
+                    "note cp_check 3",
+                    "pre cp_after_row 4",
+                    "note cp_after_row 4",
+                    "pre cp_check 4",
+                    "note cp_check 4",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "COMMIT",
+                data: None,
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_deferred 3",
+                    "note cp_deferred 3",
+                    "pre cp_deferred 4",
+                    "note cp_deferred 4",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN",
+                data: Some("5\tfive\n150\tbefore waits\n6\tsix\n"),
+                lock: Lock::Released,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 5",
+                    "note cp_before_row 5",
+                    "pre cp_before_row 150",
+                    "note cp_before_row 150",
+                    "pre cp_before_row 6",
+                    "note cp_before_row 6",
+                    "pre cp_after_row 5",
+                    "note cp_after_row 5",
+                    "pre cp_check 5",
+                    "note cp_check 5",
+                    "pre cp_after_row 150",
+                    "note cp_after_row 150",
+                    "pre cp_check 150",
+                    "note cp_check 150",
+                    "pre cp_after_row 6",
+                    "note cp_after_row 6",
+                    "pre cp_check 6",
+                    "note cp_check 6",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                    "pre cp_deferred 5",
+                    "note cp_deferred 5",
+                    "pre cp_deferred 150",
+                    "note cp_deferred 150",
+                    "pre cp_deferred 6",
+                    "note cp_deferred 6",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "BEGIN",
+                data: None,
+                lock: Lock::Free,
+                notices: &[],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN (FORMAT csv)",
+                data: Some("7,seven\n250,after waits\n"),
+                lock: Lock::Released,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 7",
+                    "note cp_before_row 7",
+                    "pre cp_before_row 250",
+                    "note cp_before_row 250",
+                    "pre cp_after_row 7",
+                    "note cp_after_row 7",
+                    "pre cp_check 7",
+                    "note cp_check 7",
+                    "pre cp_after_row 250",
+                    "note cp_after_row 250",
+                    "pre cp_check 250",
+                    "note cp_check 250",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "COMMIT",
+                data: None,
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_deferred 7",
+                    "note cp_deferred 7",
+                    "pre cp_deferred 250",
+                    "note cp_deferred 250",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN",
+                data: Some("8\teight\n350\tdeferred waits\n"),
+                lock: Lock::Released,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 8",
+                    "note cp_before_row 8",
+                    "pre cp_before_row 350",
+                    "note cp_before_row 350",
+                    "pre cp_after_row 8",
+                    "note cp_after_row 8",
+                    "pre cp_check 8",
+                    "note cp_check 8",
+                    "pre cp_after_row 350",
+                    "note cp_after_row 350",
+                    "pre cp_check 350",
+                    "note cp_check 350",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                    "pre cp_deferred 8",
+                    "note cp_deferred 8",
+                    "pre cp_deferred 350",
+                    "note cp_deferred 350",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "BEGIN",
+                data: None,
+                lock: Lock::Free,
+                notices: &[],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN (FORMAT csv)",
+                data: Some("9,nine\n360,deferred waits\n"),
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 9",
+                    "note cp_before_row 9",
+                    "pre cp_before_row 360",
+                    "note cp_before_row 360",
+                    "pre cp_after_row 9",
+                    "note cp_after_row 9",
+                    "pre cp_check 9",
+                    "note cp_check 9",
+                    "pre cp_after_row 360",
+                    "note cp_after_row 360",
+                    "pre cp_check 360",
+                    "note cp_check 360",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "COMMIT",
+                data: None,
+                lock: Lock::Released,
+                notices: &[
+                    "pre cp_deferred 9",
+                    "note cp_deferred 9",
+                    "pre cp_deferred 360",
+                    "note cp_deferred 360",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "INSERT INTO cp VALUES (370, 'insert waits')",
+                data: None,
+                lock: Lock::Released,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 370",
+                    "note cp_before_row 370",
+                    "pre cp_after_row 370",
+                    "note cp_after_row 370",
+                    "pre cp_check 370",
+                    "note cp_check 370",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                    "pre cp_deferred 370",
+                    "note cp_deferred 370",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "SET lock_timeout = '200ms'",
+                data: None,
+                lock: Lock::Free,
+                notices: &[],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN",
+                data: Some("14\tfourteen\n170\ttimes out\n15\tfifteen\n"),
+                lock: Lock::Held,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 14",
+                    "note cp_before_row 14",
+                    "pre cp_before_row 170",
+                ],
+                error: Some(("55P03", "canceling statement due to lock timeout")),
+            },
+            CopyStep {
+                sql: "RESET lock_timeout",
+                data: None,
+                lock: Lock::Free,
+                notices: &[],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN",
+                data: Some("10\tten\n-5\tfails\n11\televen\n"),
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 10",
+                    "note cp_before_row 10",
+                    "pre cp_before_row -5",
+                    "note cp_before_row -5",
+                    "pre cp_before_row 11",
+                    "note cp_before_row 11",
+                    "pre cp_after_row 10",
+                    "note cp_after_row 10",
+                    "pre cp_check 10",
+                    "note cp_check 10",
+                    "pre cp_after_row -5",
+                    "note cp_after_row -5",
+                    "pre cp_check -5",
+                    "note cp_check -5",
+                ],
+                error: Some(("23514", "negative id -5")),
+            },
+            CopyStep {
+                sql: "BEGIN",
+                data: None,
+                lock: Lock::Free,
+                notices: &[],
+                error: None,
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN (FORMAT csv)",
+                data: Some("12,twelve\n-150,deferred fails\n"),
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 12",
+                    "note cp_before_row 12",
+                    "pre cp_before_row -150",
+                    "note cp_before_row -150",
+                    "pre cp_after_row 12",
+                    "note cp_after_row 12",
+                    "pre cp_check 12",
+                    "note cp_check 12",
+                    "pre cp_after_row -150",
+                    "note cp_after_row -150",
+                    "pre cp_check -150",
+                    "note cp_check -150",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                ],
+                error: None,
+            },
+            CopyStep {
+                sql: "COMMIT",
+                data: None,
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_deferred 12",
+                    "note cp_deferred 12",
+                    "pre cp_deferred -150",
+                    "note cp_deferred -150",
+                ],
+                error: Some(("23514", "deferred negative id -150")),
+            },
+            CopyStep {
+                sql: "COPY cp FROM STDIN",
+                data: Some("13\tthirteen\n-160\tdeferred fails\n"),
+                lock: Lock::Free,
+                notices: &[
+                    "pre cp_before_stmt statement",
+                    "note cp_before_stmt statement",
+                    "pre cp_before_row 13",
+                    "note cp_before_row 13",
+                    "pre cp_before_row -160",
+                    "note cp_before_row -160",
+                    "pre cp_after_row 13",
+                    "note cp_after_row 13",
+                    "pre cp_check 13",
+                    "note cp_check 13",
+                    "pre cp_after_row -160",
+                    "note cp_after_row -160",
+                    "pre cp_check -160",
+                    "note cp_check -160",
+                    "pre cp_after_stmt statement",
+                    "note cp_after_stmt statement",
+                    "pre cp_deferred 13",
+                    "note cp_deferred 13",
+                    "pre cp_deferred -160",
+                    "note cp_deferred -160",
+                ],
+                error: Some(("23514", "deferred negative id -160")),
+            },
+        ];
+        let logged = "1 pre cp_before_stmt statement | 2 cp_before_stmt statement | 3 pre cp_before_row 1 | 4 cp_before_row 1 | 5 pre cp_before_row 2 | 6 cp_before_row 2 | 7 pre cp_after_row 1 | 8 cp_after_row 1 | 9 pre cp_check 1 | 10 cp_check 1 | 11 pre cp_after_row 2 | 12 cp_after_row 2 | 13 pre cp_check 2 | 14 cp_check 2 | 15 pre cp_after_stmt statement | 16 cp_after_stmt statement | 17 pre cp_deferred 1 | 18 cp_deferred 1 | 19 pre cp_deferred 2 | 20 cp_deferred 2 | 21 pre cp_before_stmt statement | 22 cp_before_stmt statement | 23 pre cp_before_row 3 | 24 cp_before_row 3 | 25 pre cp_before_row 4 | 26 cp_before_row 4 | 27 pre cp_after_row 3 | 28 cp_after_row 3 | 29 pre cp_check 3 | 30 cp_check 3 | 31 pre cp_after_row 4 | 32 cp_after_row 4 | 33 pre cp_check 4 | 34 cp_check 4 | 35 pre cp_after_stmt statement | 36 cp_after_stmt statement | 37 pre cp_deferred 3 | 38 cp_deferred 3 | 39 pre cp_deferred 4 | 40 cp_deferred 4 | 41 pre cp_before_stmt statement | 42 cp_before_stmt statement | 43 pre cp_before_row 5 | 44 cp_before_row 5 | 45 pre cp_before_row 150 | 46 cp_before_row 150 | 47 pre cp_before_row 6 | 48 cp_before_row 6 | 49 pre cp_after_row 5 | 50 cp_after_row 5 | 51 pre cp_check 5 | 52 cp_check 5 | 53 pre cp_after_row 150 | 54 cp_after_row 150 | 55 pre cp_check 150 | 56 cp_check 150 | 57 pre cp_after_row 6 | 58 cp_after_row 6 | 59 pre cp_check 6 | 60 cp_check 6 | 61 pre cp_after_stmt statement | 62 cp_after_stmt statement | 63 pre cp_deferred 5 | 64 cp_deferred 5 | 65 pre cp_deferred 150 | 66 cp_deferred 150 | 67 pre cp_deferred 6 | 68 cp_deferred 6 | 69 pre cp_before_stmt statement | 70 cp_before_stmt statement | 71 pre cp_before_row 7 | 72 cp_before_row 7 | 73 pre cp_before_row 250 | 74 cp_before_row 250 | 75 pre cp_after_row 7 | 76 cp_after_row 7 | 77 pre cp_check 7 | 78 cp_check 7 | 79 pre cp_after_row 250 | 80 cp_after_row 250 | 81 pre cp_check 250 | 82 cp_check 250 | 83 pre cp_after_stmt statement | 84 cp_after_stmt statement | 85 pre cp_deferred 7 | 86 cp_deferred 7 | 87 pre cp_deferred 250 | 88 cp_deferred 250 | 89 pre cp_before_stmt statement | 90 cp_before_stmt statement | 91 pre cp_before_row 8 | 92 cp_before_row 8 | 93 pre cp_before_row 350 | 94 cp_before_row 350 | 95 pre cp_after_row 8 | 96 cp_after_row 8 | 97 pre cp_check 8 | 98 cp_check 8 | 99 pre cp_after_row 350 | 100 cp_after_row 350 | 101 pre cp_check 350 | 102 cp_check 350 | 103 pre cp_after_stmt statement | 104 cp_after_stmt statement | 105 pre cp_deferred 8 | 106 cp_deferred 8 | 107 pre cp_deferred 350 | 108 cp_deferred 350 | 109 pre cp_before_stmt statement | 110 cp_before_stmt statement | 111 pre cp_before_row 9 | 112 cp_before_row 9 | 113 pre cp_before_row 360 | 114 cp_before_row 360 | 115 pre cp_after_row 9 | 116 cp_after_row 9 | 117 pre cp_check 9 | 118 cp_check 9 | 119 pre cp_after_row 360 | 120 cp_after_row 360 | 121 pre cp_check 360 | 122 cp_check 360 | 123 pre cp_after_stmt statement | 124 cp_after_stmt statement | 125 pre cp_deferred 9 | 126 cp_deferred 9 | 127 pre cp_deferred 360 | 128 cp_deferred 360 | 129 pre cp_before_stmt statement | 130 cp_before_stmt statement | 131 pre cp_before_row 370 | 132 cp_before_row 370 | 133 pre cp_after_row 370 | 134 cp_after_row 370 | 135 pre cp_check 370 | 136 cp_check 370 | 137 pre cp_after_stmt statement | 138 cp_after_stmt statement | 139 pre cp_deferred 370 | 140 cp_deferred 370";
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("copy-routines", |_| {}), ("copy-routines-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            let mut control = TestClient::connect(address);
+            for statement in functions {
+                control.query(statement).unwrap();
+            }
+            for extended in [false, true] {
+                for statement in tables {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for step in &steps {
+                    let context =
+                        format!("{name} extended={extended} {} {:?}", step.sql, step.data);
+                    session.notices.clear();
+                    let run = |session: &mut TestClient| match step.data {
+                        // Seven-byte CopyData messages split rows across them.
+                        Some(data) => session.copy_in(step.sql, data.as_bytes(), 7, extended),
+                        None if extended => session.extended(step.sql),
+                        None => session.query(step.sql),
+                    };
+                    let result = match step.lock {
+                        Lock::Free => run(&mut session),
+                        Lock::Released => {
+                            control.query("BEGIN").unwrap();
+                            control.query("SELECT v FROM cp_lock FOR UPDATE").unwrap();
+                            std::thread::scope(|scope| {
+                                let waiter = scope.spawn(|| run(&mut session));
+                                std::thread::sleep(std::time::Duration::from_millis(300));
+                                assert!(!waiter.is_finished(), "{context} did not wait");
+                                control.query("COMMIT").unwrap();
+                                waiter.join().unwrap()
+                            })
+                        }
+                        Lock::Held => {
+                            control.query("BEGIN").unwrap();
+                            control.query("SELECT v FROM cp_lock FOR UPDATE").unwrap();
+                            let result = run(&mut session);
+                            control.query("COMMIT").unwrap();
+                            result
+                        }
+                    };
+                    match (result, step.error) {
+                        (Ok(_), None) => {}
+                        (Err((code, message)), Some((expected_code, expected_message))) => {
+                            assert_eq!(
+                                (code.as_str(), message.as_str()),
+                                (expected_code, expected_message),
+                                "{context}"
+                            );
+                        }
+                        (result, _) => panic!("{context}: {result:?}"),
+                    }
+                    assert_eq!(session.notices, step.notices, "{context}");
+                }
+                for (sql, expected) in [
+                    (
+                        "SELECT string_agg(n || ' ' || note, ' | ' ORDER BY n) FROM cp_log",
+                        logged,
+                    ),
+                    (
+                        "SELECT string_agg(id || ':' || note, ' | ' ORDER BY id) FROM cp",
+                        "1:one! | 2:two! | 3:three, quoted! | 4:multi\nline! | 5:five! | 6:six! | 7:seven! | 8:eight! | 9:nine! | 150:before waits! | 250:after waits! | 350:deferred waits! | 360:deferred waits! | 370:insert waits!",
+                    ),
+                    ("SELECT v FROM cp_lock", "5"),
+                ] {
+                    assert_eq!(session.value(sql), expected, "{name} extended={extended}");
                 }
             }
             drop(control);

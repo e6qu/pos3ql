@@ -1015,7 +1015,7 @@ impl<'a, 'response> ReplicationTriggerContext<'a, 'response> {
 }
 
 /// The apply worker's sequence state, cursors and response buffer, which the
-/// engine joins with its workspace to fire replicated rows' triggers.
+/// engine joins with its workspace to apply a replicated row.
 pub(crate) struct ReplicationSession<'a, 'response> {
     seq_session: &'a crate::sql::guc::SeqSession,
     cursors: &'a mut crate::sql::cursor::CursorPool,
@@ -1036,26 +1036,21 @@ impl<'a, 'response> ReplicationSession<'a, 'response> {
     }
 }
 
-/// Each replicated action ends its row-trigger query before the next action
-/// can reset scratch. Subscription apply never fires statement triggers here.
+/// Fires a replicated action's queued AFTER row triggers on the statement
+/// executor before the next action can reset scratch. Subscription apply
+/// never fires statement triggers here.
 pub(crate) fn finish_replication_row(
-    storage: &Storage,
+    engine: &mut super::Engine,
+    guc: &crate::sql::guc::GucState,
+    sqlprep: &mut super::prep::SqlPreparedPool,
+    cursors: &mut super::cursor::CursorPool,
     txn: &mut TxnState,
     arena: &Arena,
-    context: &mut ReplicationTriggerContext<'_, '_>,
+    responder: &mut Responder,
 ) -> Result<(), SqlError> {
     let depth = txn.trigger_depth();
     fire_statement_row_trigger_events(
-        &mut TriggerExecContext {
-            host: PlpgsqlExecHost::Atomic {
-                storage,
-                services: context.services.reborrow(),
-            },
-            txn,
-            arena,
-            params: crate::sql::eval::NO_PARAMS,
-            responder: context.responder,
-        },
+        &mut engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder),
         depth,
         TransitionRowSets::EMPTY,
     )
@@ -33409,7 +33404,7 @@ impl PlpgsqlExecHost<'_> {
                     crate::sql::txn::CommitTarget::Ordinary,
                     super::CursorCommitContext {
                         cursors,
-                        plans: crate::sql::CommitPlans::Session(sqlprep),
+                        plans: sqlprep,
                         arena,
                     },
                     arena,
@@ -33430,7 +33425,7 @@ impl PlpgsqlExecHost<'_> {
                 // ROLLBACK, a cursor FOR loop's remaining rows are saved
                 // from the transaction that opened it, and survive it.
                 if cursors.hold_pinned() {
-                    engine.save_hold_cursors(txn, cursors, Some(sqlprep), guc, arena, responder)?;
+                    engine.save_hold_cursors(txn, cursors, sqlprep, guc, arena, responder)?;
                     cursors.keep_held_pinned();
                 }
                 engine.rollback_txn_within_statement(txn, guc);
@@ -46242,6 +46237,32 @@ fn fire_statement_row_trigger_events<'a>(
     Ok(())
 }
 
+/// A trigger context on the statement executor: its bodies call routines
+/// and run any statement as at top level.
+fn engine_trigger_context<'s, 'a, 'b>(
+    engine: &'s mut super::Engine,
+    guc: &'s crate::sql::guc::GucState,
+    sqlprep: &'s mut super::prep::SqlPreparedPool,
+    cursors: &'s mut super::cursor::CursorPool,
+    txn: &'s mut TxnState,
+    arena: &'a Arena,
+    responder: &'s mut Responder<'b>,
+) -> TriggerExecContext<'s, 'a, 'b> {
+    TriggerExecContext {
+        host: PlpgsqlExecHost::Routine {
+            engine,
+            guc,
+            sqlprep,
+            cursors,
+            transaction_context: PlpgsqlTransactionContext::Atomic,
+        },
+        txn,
+        arena,
+        params: crate::sql::eval::NO_PARAMS,
+        responder,
+    }
+}
+
 /// Runs the AFTER events the statement at `depth` running as `command` still
 /// has queued: those of its data-modifying `WITH` sub-statements when the
 /// main statement fired no events of its own (a `SELECT`, or a write
@@ -46262,19 +46283,7 @@ pub(crate) fn fire_statement_after_events(
     arena: &Arena,
     responder: &mut Responder,
 ) -> Result<(), SqlError> {
-    let mut context = TriggerExecContext {
-        host: PlpgsqlExecHost::Routine {
-            engine,
-            guc,
-            sqlprep,
-            cursors,
-            transaction_context: PlpgsqlTransactionContext::Atomic,
-        },
-        txn,
-        arena,
-        params: crate::sql::eval::NO_PARAMS,
-        responder,
-    };
+    let mut context = engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder);
     let mut cursor = write_completion::AfterRowCursor::new(depth, command);
     while let Some(firing) = cursor.next(&mut context)? {
         execute_queued_firing(&mut context, firing, None)?;
@@ -46372,56 +46381,7 @@ pub(crate) fn fire_constraint_triggers(
     boundary: TriggerQueueBoundary,
 ) -> Result<(), SqlError> {
     txn.queue_all_pending_row_events()?;
-    fire_constraint_events(
-        &mut TriggerExecContext {
-            host: PlpgsqlExecHost::Routine {
-                engine,
-                guc,
-                sqlprep,
-                cursors,
-                transaction_context: PlpgsqlTransactionContext::Atomic,
-            },
-            txn,
-            arena,
-            params: crate::sql::eval::NO_PARAMS,
-            responder,
-        },
-        boundary,
-    )
-}
-
-/// Fires deferred constraint triggers without the statement executor, for
-/// `COPY`'s statement end and a replication apply worker's commit, which
-/// run their rows' triggers that way too: a body's routine call that needs
-/// the executor fails with `0A000`.
-pub(crate) fn fire_constraint_triggers_without_engine(
-    storage: &Storage,
-    txn: &mut TxnState,
-    arena: &Arena,
-    services: &mut TriggerServices<'_>,
-    responder: &mut Responder,
-    boundary: TriggerQueueBoundary,
-) -> Result<(), SqlError> {
-    txn.queue_all_pending_row_events()?;
-    fire_constraint_events(
-        &mut TriggerExecContext {
-            host: PlpgsqlExecHost::Atomic {
-                storage,
-                services: services.reborrow(),
-            },
-            txn,
-            arena,
-            params: crate::sql::eval::NO_PARAMS,
-            responder,
-        },
-        boundary,
-    )
-}
-
-fn fire_constraint_events(
-    context: &mut TriggerExecContext<'_, '_, '_>,
-    boundary: TriggerQueueBoundary,
-) -> Result<(), SqlError> {
+    let context = &mut engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder);
     let mut next = 0u64;
     while next < context.txn.trigger_events_end() {
         let index = next;
@@ -81196,14 +81156,24 @@ pub(crate) fn subscription_copy_setup(
     })
 }
 
+/// Starts COPY FROM: chooses its insert method and fires its BEFORE
+/// STATEMENT triggers on the statement executor.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the engine host carries every per-connection execution service"
+)]
 pub(crate) fn copy_statement_begin(
-    storage: &Storage,
+    engine: &mut super::Engine,
+    guc: &crate::sql::guc::GucState,
+    sqlprep: &mut super::prep::SqlPreparedPool,
+    cursors: &mut super::cursor::CursorPool,
     txn: &mut TxnState,
     setup: &CopySetup,
-    services: &mut TriggerServices<'_>,
     arena: &Arena,
     responder: &mut Responder,
 ) -> Result<(), SqlError> {
+    let shared = std::sync::Arc::clone(&engine.shared);
+    let storage = &shared.storage;
     let _files = setup.restore_snapshot(storage)?;
     let definition = setup
         .definitions
@@ -81211,16 +81181,7 @@ pub(crate) fn copy_statement_begin(
     let method = copy_insert_method(storage, setup, definition, txn, arena)?;
     *setup.batch.lock().unwrap() = copy_batch::CopyBatch::new(method);
     fire_statement_triggers(
-        TriggerExecContext {
-            host: PlpgsqlExecHost::Atomic {
-                storage,
-                services: services.reborrow(),
-            },
-            txn,
-            arena,
-            params: crate::sql::eval::NO_PARAMS,
-            responder,
-        },
+        engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder),
         setup.table_index,
         definition,
         TriggerEvents::INSERT,
@@ -81229,13 +81190,13 @@ pub(crate) fn copy_statement_begin(
     )
 }
 
-pub(crate) fn copy_statement_end(
+/// Writes out the rows COPY FROM still buffers at the end of its data,
+/// reporting an index error it held back and sending its foreign rows.
+pub(crate) fn copy_flush(
     storage: &Storage,
-    txn: &mut TxnState,
+    txn: &TxnState,
     setup: &CopySetup,
-    services: &mut TriggerServices<'_>,
     arena: &Arena,
-    responder: &mut Responder,
     inserted: &mut CopyTransitionRows,
 ) -> Result<(), SqlError> {
     let _files = setup.restore_snapshot(storage)?;
@@ -81246,7 +81207,32 @@ pub(crate) fn copy_statement_end(
     if let Err(failure) = flushed {
         return Err(failure.raise(definition.name.as_str(), setup.fmt.binary));
     }
-    send_copy_foreign_rows(storage, setup.table_index, txn.txid, inserted, arena)?;
+    send_copy_foreign_rows(storage, setup.table_index, txn.txid, inserted, arena)
+}
+
+/// Fires COPY FROM's AFTER row and statement triggers, with its transition
+/// rows, on the statement executor.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the engine host carries every per-connection execution service"
+)]
+pub(crate) fn copy_after_triggers(
+    engine: &mut super::Engine,
+    guc: &crate::sql::guc::GucState,
+    sqlprep: &mut super::prep::SqlPreparedPool,
+    cursors: &mut super::cursor::CursorPool,
+    txn: &mut TxnState,
+    setup: &CopySetup,
+    arena: &Arena,
+    responder: &mut Responder,
+    inserted: &CopyTransitionRows,
+) -> Result<(), SqlError> {
+    let shared = std::sync::Arc::clone(&engine.shared);
+    let storage = &shared.storage;
+    let _files = setup.restore_snapshot(storage)?;
+    let definition = setup
+        .definitions
+        .definition(storage, setup.table_index, txn.txid)?;
     let replication_role = crate::sql::guc::active_session_replication_role()?;
     let mut transition_capture = if transition_capture_required(
         storage,
@@ -81269,16 +81255,7 @@ pub(crate) fn copy_statement_end(
         }
     }
     fire_after_triggers_with_rows(
-        TriggerExecContext {
-            host: PlpgsqlExecHost::Atomic {
-                storage,
-                services: services.reborrow(),
-            },
-            txn,
-            arena,
-            params: crate::sql::eval::NO_PARAMS,
-            responder,
-        },
+        engine_trigger_context(engine, guc, sqlprep, cursors, txn, arena, responder),
         setup.table_index.into(),
         definition,
         TriggerEvents::INSERT,

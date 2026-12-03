@@ -37,6 +37,15 @@ pub(super) struct QueuedForeignRow {
 /// `ExecForeignBatchInsert` under `CopyMultiInsertBufferFlush`): at most
 /// [`super::copy_batch::MAX_BUFFERED_TUPLES`] rows, in a byte queue of
 /// `foreign_send_bytes` reserved at startup.
+/// A position in [`CopyTransitionRows`].
+#[derive(Clone, Copy)]
+pub(crate) struct CopyRowsMark {
+    rows: usize,
+    bytes: usize,
+    foreign_rows: usize,
+    foreign_bytes: usize,
+}
+
 pub(crate) struct CopyForeignRows {
     rows: FixedVec<QueuedForeignRow>,
     bytes: FixedBuf,
@@ -152,6 +161,34 @@ impl CopyTransitionRows {
             .push(EncodedRow { offset, length })
             .expect("capacity checked before copying");
         Ok(())
+    }
+
+    /// Where the next captured row and queued foreign row go.
+    pub(crate) fn mark(&self) -> CopyRowsMark {
+        CopyRowsMark {
+            rows: self.rows.len(),
+            bytes: self.bytes.len(),
+            foreign_rows: self.foreign.rows.len(),
+            foreign_bytes: self.foreign.bytes.len(),
+        }
+    }
+
+    /// Drops the rows captured or queued after `mark`, for a COPY row that
+    /// rolls back to run again. A flush may have sent and cleared the
+    /// foreign rows since, which leaves nothing of them to drop.
+    pub(crate) fn rewind_to(&mut self, mark: CopyRowsMark) {
+        while self.rows.len() > mark.rows {
+            self.rows.pop();
+        }
+        if self.bytes.len() > mark.bytes {
+            self.bytes.truncate_to(mark.bytes);
+        }
+        while self.foreign.rows.len() > mark.foreign_rows {
+            self.foreign.rows.pop();
+        }
+        if self.foreign.bytes.len() > mark.foreign_bytes {
+            self.foreign.bytes.truncate_to(mark.foreign_bytes);
+        }
     }
 
     pub(super) fn iter(&self) -> impl Iterator<Item = &[u8]> {

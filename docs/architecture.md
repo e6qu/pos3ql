@@ -332,9 +332,23 @@ A client session fires deferred events at `SET CONSTRAINTS ... IMMEDIATE`,
 call PL/pgSQL functions. When one waits, the boundary rolls back to its start:
 its events are re-armed, its notices withdrawn and its sequence values kept
 for replay, so the statement that runs again fires each event once, from the
-first. `COPY FROM` and a subscription's apply worker still fire triggers
-without the executor (`CommitPlans::ApplyWorker` names the latter), so a
-routine call there that needs it fails with `0A000`.
+first. The commit that ends a request or an extended-protocol batch keeps its
+preparation across such a wait and runs the boundary again from its start,
+replaying its sequence values and advisory locks.
+
+`COPY FROM` stores each data row as its own streamed part: the row's `BEFORE`
+triggers and expressions run with the row's invocation log, so a routine call
+moves to the engine as an `INSERT`'s does, and its AFTER, constraint and, with
+autocommit, deferred triggers fire on the engine at the end of the data. A
+wait rolls the row (or the end) back to its start, captured transition rows
+included, and parks the connection with the CopyData or CopyDone message
+unconsumed; the row's input stays staged, so the message runs it again without
+reading the client twice, and earlier rows of the message stay stored once. A
+row that waits past `lock_timeout` runs once more, and its second wait cancels
+the COPY with `55P03` after the notices it sent before waiting. A
+subscription's apply worker runs each replicated change the same way with its
+own prepared-statement pool, reserved at startup, and fires deferred triggers
+at the applied transaction's commit on the engine.
 
 The log is cut into 64 KiB pages: `deferred_trigger_bytes` of them stay in
 memory per connection and older pages move to the `trigger_event_spill_bytes`

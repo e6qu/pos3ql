@@ -173,7 +173,7 @@ pub(crate) struct RoutineInputPlans {
 }
 
 impl RoutineInputPlans {
-    pub(crate) fn budget_bytes(config: &Config) -> usize {
+    pub(crate) const fn budget_bytes(config: &Config) -> usize {
         config
             .routine_input_slots
             .saturating_mul(core::mem::size_of::<Slot>())

@@ -2523,11 +2523,12 @@ impl Conn {
                                     &self.guc,
                                     crate::sql::CursorCommitContext {
                                         cursors: &mut self.cursors,
-                                        plans: crate::sql::CommitPlans::Session(&mut self.sqlprep),
+                                        plans: &mut self.sqlprep,
                                         arena: &self.arena,
                                     },
                                     &self.arena,
                                     &mut responder,
+                                    crate::sql::CommitResumption::Request,
                                 )
                             })
                     } else {
@@ -2846,10 +2847,7 @@ impl Conn {
     /// transaction and answers; CopyFail aborts on the client's behalf.
     fn process_copy_message(&mut self, engine: &mut Engine, msg_type: u8, total: usize) -> Step {
         match msg_type {
-            wire::FMSG_COPY_DATA => {
-                self.copy_data_chunk(engine, total);
-                Step::Continue
-            }
+            wire::FMSG_COPY_DATA => self.copy_data_chunk(engine, total),
             wire::FMSG_COPY_DONE => self.copy_finish(engine),
             // PostgreSQL has already reported a failed COPY's error, so the
             // client's CopyFail ends it without another.
@@ -2866,6 +2864,7 @@ impl Conn {
                 let extended = self.copy.as_ref().expect("in copy-in mode").extended;
                 engine.copy_abort(&mut self.txn, &self.guc);
                 self.copy_transition_scratch.clear();
+                self.sqlprep.clear_request_type_inputs();
                 self.copy = None;
                 self.copy_buf.clear();
                 engine.finish_backend_statement(&self.txn, self.id);
@@ -2892,6 +2891,7 @@ impl Conn {
                 let extended = self.copy.as_ref().expect("in copy-in mode").extended;
                 engine.copy_abort(&mut self.txn, &self.guc);
                 self.copy_transition_scratch.clear();
+                self.sqlprep.clear_request_type_inputs();
                 self.copy = None;
                 self.copy_buf.clear();
                 let mut responder = output(&mut self.send, &mut self.overflow);
@@ -3192,10 +3192,11 @@ impl Conn {
         )
     }
 
-    fn copy_data_chunk(&mut self, engine: &mut Engine, total: usize) {
-        // Stage the chunk; a row larger than the staging buffer is the
-        // COPY's first error (drained like any other).
-        let overflowed = {
+    fn copy_data_chunk(&mut self, engine: &mut Engine, total: usize) -> Step {
+        // Stage the chunk, unless it is staged already for a row that waited;
+        // a row larger than the staging buffer is the COPY's first error
+        // (drained like any other).
+        let overflowed = !self.copy.as_ref().expect("in copy-in mode").waiting && {
             let payload = &self.recv.readable()[5..total];
             !self.copy_buf.append(payload)
         };
@@ -3218,9 +3219,9 @@ impl Conn {
             .fmt
             .binary
         {
-            self.copy_binary_chunk(engine);
-            return;
+            return self.copy_binary_chunk(engine);
         }
+        let lock_timeout_expired = self.lock_timeout_expired();
         let copy = self.copy.as_mut().expect("in copy-in mode");
         let csv = copy.setup.fmt.csv;
         let (quote, escape) = (copy.setup.fmt.quote, copy.setup.fmt.escape);
@@ -3243,9 +3244,15 @@ impl Conn {
                         self.copy_buf.capacity()
                     ));
                 }
-                return;
+                return Step::Continue;
             };
-            self.arena.reset();
+            // A resumed row keeps the sequence values its statement arena
+            // retains for replay.
+            if copy.waiting {
+                self.arena.recycle_front();
+            } else {
+                self.arena.reset();
+            }
             {
                 let line = &self.copy_buf.readable()[..line_end];
                 if copy.header_pending {
@@ -3264,11 +3271,18 @@ impl Conn {
                 } else if crate::sql::copy::is_end_marker(line) {
                     copy.end_seen = true;
                 } else {
-                    copy.line = copy.line.saturating_add(1).saturating_add(if csv {
-                        crate::sql::copy::csv_quoted_newlines(line, quote, escape)
-                    } else {
-                        0
-                    });
+                    let attempt = crate::sql::StreamedAttempt::after(
+                        core::mem::take(&mut copy.waiting),
+                        lock_timeout_expired,
+                    );
+                    let resumed = attempt != crate::sql::StreamedAttempt::First;
+                    if !resumed {
+                        copy.line = copy.line.saturating_add(1).saturating_add(if csv {
+                            crate::sql::copy::csv_quoted_newlines(line, quote, escape)
+                        } else {
+                            0
+                        });
+                    }
                     let frame = crate::sql::error_context::CopyFrame::new(copy.line, false);
                     let (outcome, conversion) = {
                         let mut responder = output(&mut self.send, &mut self.overflow);
@@ -3280,9 +3294,11 @@ impl Conn {
                                 &mut self.txn,
                                 &self.guc,
                                 &mut self.cursors,
+                                &mut self.sqlprep,
                                 &self.arena,
                                 &mut responder,
                                 &mut self.copy_transition_scratch,
+                                attempt,
                             ),
                         );
                         (outcome, frame.conversion())
@@ -3290,6 +3306,10 @@ impl Conn {
                     match outcome {
                         Ok(crate::sql::exec::CopyRowOutcome::Stored) => copy.count += 1,
                         Ok(crate::sql::exec::CopyRowOutcome::Filtered) => {}
+                        Err(error) if is_copy_wait(&error) => {
+                            copy.waiting = true;
+                            return self.park_copy(engine, &error);
+                        }
                         Err(error) => record_copy_input_error(
                             &mut self.send,
                             copy,
@@ -3298,17 +3318,30 @@ impl Conn {
                             conversion,
                         ),
                     }
+                    if resumed {
+                        // The row's wait, and its lock_timeout, are over.
+                        self.parked_deadline = None;
+                    }
                 }
             }
             self.copy_buf.consume(line_end + 1);
         }
     }
 
+    /// Parks a COPY whose row or end waits; its message runs it again.
+    fn park_copy(&mut self, engine: &mut Engine, error: &SqlError) -> Step {
+        let wait = crate::sql::StatementWait::of_internal(error.sqlstate);
+        self.park(wait, engine.statement_wait_generation(wait, self.id));
+        engine.park_backend_statement(self.id, self.parked_wait);
+        Step::Parked
+    }
+
     /// COPY FROM BINARY: consume the file header once, then decode each
     /// length-framed row until the -1 trailer. A row spanning several CopyData
     /// chunks is assembled in `copy_buf` before it is decoded.
-    fn copy_binary_chunk(&mut self, engine: &mut Engine) {
+    fn copy_binary_chunk(&mut self, engine: &mut Engine) -> Step {
         use crate::sql::copy::{BinaryFrame, BinaryHeader, binary_frame, binary_header};
+        let lock_timeout_expired = self.lock_timeout_expired();
         let copy = self.copy.as_mut().expect("in copy-in mode");
         if copy.binary_header_pending {
             match binary_header(self.copy_buf.readable()) {
@@ -3319,7 +3352,7 @@ impl Conn {
                             "COPY binary header exceeds the buffer"
                         ));
                     }
-                    return;
+                    return Step::Continue;
                 }
                 BinaryHeader::Bad => {
                     if copy.failed.is_none() {
@@ -3330,7 +3363,7 @@ impl Conn {
                     }
                     copy.binary_header_pending = false;
                     self.copy_buf.clear();
-                    return;
+                    return Step::Continue;
                 }
                 BinaryHeader::Done(len) => {
                     copy.binary_header_pending = false;
@@ -3348,7 +3381,7 @@ impl Conn {
                             self.copy_buf.capacity()
                         ));
                     }
-                    return;
+                    return Step::Continue;
                 }
                 BinaryFrame::Bad => {
                     if copy.failed.is_none() {
@@ -3358,16 +3391,27 @@ impl Conn {
                         ));
                     }
                     self.copy_buf.clear();
-                    return;
+                    return Step::Continue;
                 }
                 BinaryFrame::Trailer => {
                     copy.end_seen = true;
                     self.copy_buf.consume(2);
                 }
                 BinaryFrame::Row(len) => {
-                    self.arena.reset();
+                    if copy.waiting {
+                        self.arena.recycle_front();
+                    } else {
+                        self.arena.reset();
+                    }
                     if !copy.end_seen && copy.failed.is_none() {
-                        copy.line = copy.line.saturating_add(1);
+                        let attempt = crate::sql::StreamedAttempt::after(
+                            core::mem::take(&mut copy.waiting),
+                            lock_timeout_expired,
+                        );
+                        let resumed = attempt != crate::sql::StreamedAttempt::First;
+                        if !resumed {
+                            copy.line = copy.line.saturating_add(1);
+                        }
                         let row = &self.copy_buf.readable()[..len];
                         let frame = crate::sql::error_context::CopyFrame::new(copy.line, true);
                         let outcome = {
@@ -3380,16 +3424,26 @@ impl Conn {
                                     &mut self.txn,
                                     &self.guc,
                                     &mut self.cursors,
+                                    &mut self.sqlprep,
                                     &self.arena,
                                     &mut responder,
                                     &mut self.copy_transition_scratch,
+                                    attempt,
                                 ),
                             )
                         };
                         match outcome {
                             Ok(crate::sql::exec::CopyRowOutcome::Stored) => copy.count += 1,
                             Ok(crate::sql::exec::CopyRowOutcome::Filtered) => {}
+                            Err(error) if is_copy_wait(&error) => {
+                                copy.waiting = true;
+                                return self.park_copy(engine, &error);
+                            }
                             Err(e) => fail_copy(copy, &mut self.copy_error_context, e),
+                        }
+                        if resumed {
+                            // The row's wait, and its lock_timeout, are over.
+                            self.parked_deadline = None;
                         }
                     }
                     self.copy_buf.consume(len);
@@ -3415,10 +3469,18 @@ impl Conn {
             .setup
             .fmt
             .binary;
+        let ending = self
+            .copy
+            .as_ref()
+            .is_some_and(|copy| copy.waiting && self.copy_buf.is_empty());
         // A final line without a trailing newline is still a line (text/CSV).
         if !binary && !self.copy_buf.is_empty() {
             let copy = self.copy.as_mut().expect("in copy-in mode");
-            self.arena.reset();
+            if copy.waiting {
+                self.arena.recycle_front();
+            } else {
+                self.arena.reset();
+            }
             let line = self.copy_buf.readable();
             if copy.header_pending {
                 copy.line = copy.line.saturating_add(1);
@@ -3434,7 +3496,14 @@ impl Conn {
                 && copy.failed.is_none()
                 && !crate::sql::copy::is_end_marker(line)
             {
-                copy.line = copy.line.saturating_add(1);
+                let attempt = crate::sql::StreamedAttempt::after(
+                    core::mem::take(&mut copy.waiting),
+                    lock_timeout_expired,
+                );
+                let resumed = attempt != crate::sql::StreamedAttempt::First;
+                if !resumed {
+                    copy.line = copy.line.saturating_add(1);
+                }
                 let frame = crate::sql::error_context::CopyFrame::new(copy.line, false);
                 let (outcome, conversion) = {
                     let mut responder = output(&mut self.send, &mut self.overflow);
@@ -3446,9 +3515,11 @@ impl Conn {
                             &mut self.txn,
                             &self.guc,
                             &mut self.cursors,
+                            &mut self.sqlprep,
                             &self.arena,
                             &mut responder,
                             &mut self.copy_transition_scratch,
+                            attempt,
                         ),
                     );
                     (outcome, frame.conversion())
@@ -3456,6 +3527,10 @@ impl Conn {
                 match outcome {
                     Ok(crate::sql::exec::CopyRowOutcome::Stored) => copy.count += 1,
                     Ok(crate::sql::exec::CopyRowOutcome::Filtered) => {}
+                    Err(error) if is_copy_wait(&error) => {
+                        copy.waiting = true;
+                        return self.park_copy(engine, &error);
+                    }
                     Err(error) => record_copy_input_error(
                         &mut self.send,
                         copy,
@@ -3464,10 +3539,21 @@ impl Conn {
                         conversion,
                     ),
                 }
+                if resumed {
+                    // The row's wait, and its lock_timeout, are over.
+                    self.parked_deadline = None;
+                }
             }
             self.copy_buf.clear();
         }
+        // The end of the data waited before; it runs again, resumed.
+        if ending {
+            self.arena.recycle_front();
+        } else {
+            self.arena.reset();
+        }
         let mut copy = self.copy.take().expect("in copy-in mode");
+        copy.waiting = false;
         let extended = copy.extended;
         let outcome = match copy.failed.take() {
             Some(e) => {
@@ -3483,7 +3569,7 @@ impl Conn {
                         &self.guc,
                         crate::sql::CursorCommitContext {
                             cursors: &mut self.cursors,
-                            plans: crate::sql::CommitPlans::Session(&mut self.sqlprep),
+                            plans: &mut self.sqlprep,
                             arena: &self.arena,
                         },
                         &mut responder,
@@ -3493,13 +3579,13 @@ impl Conn {
                         } else {
                             crate::sql::CopyFinishMode::ImplicitTransaction
                         },
+                        crate::sql::StreamedAttempt::after(ending, lock_timeout_expired),
                     )
                     .map(|()| copy.count)
             }
         };
         if let Err(error) = &outcome
-            && (error.sqlstate == sqlstate::INTERNAL_IO_WAIT
-                || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
+            && is_copy_wait(error)
             && (self.txn.staged_commit().is_some() || self.txn.commit_admission().is_some())
         {
             let wait = if self.txn.staged_commit().is_some() {
@@ -3512,7 +3598,19 @@ impl Conn {
             engine.park_backend_statement(self.id, self.parked_wait);
             return Step::Parked;
         }
+        // A trigger at the end of the data waited and rolled back to its
+        // start: the end runs again.
+        if let Err(error) = &outcome
+            && is_copy_wait(error)
+            && self.txn.is_active()
+        {
+            copy.waiting = true;
+            self.copy = Some(copy);
+            return self.park_copy(engine, error);
+        }
         self.copy_transition_scratch.clear();
+        // The routine input plans the COPY's rows prepared end with it.
+        self.sqlprep.clear_request_type_inputs();
         self.finish_lock_wait();
         let failed = outcome.is_err();
         if failed && !self.txn.is_active() {
@@ -4746,6 +4844,7 @@ impl Conn {
                     header_pending,
                     binary_header_pending,
                     extended: true,
+                    waiting: false,
                 });
                 self.copy_buf.clear();
                 return Step::Continue;
@@ -5011,6 +5110,7 @@ impl Conn {
                         header_pending,
                         binary_header_pending,
                         extended: false,
+                        waiting: false,
                     });
                     self.copy_buf.clear();
                     self.recv.consume(total);
@@ -6759,11 +6859,20 @@ struct CopyInProgress {
     /// Extended-query COPY completes with CommandComplete/ErrorResponse only;
     /// ReadyForQuery belongs to a later Sync. Simple-query COPY sends it here.
     extended: bool,
+    /// A row or the end of the data waited: it rolled back, its input stays
+    /// staged in `copy_buf`, and the parked message runs it again without
+    /// staging that message's data a second time.
+    waiting: bool,
 }
 
 /// Fails the COPY with `error`, keeping its context for the report at the
 /// end of the copy: the worker-local context snapshot does not outlive the
 /// input message that raised it.
+/// A wait that parks a COPY until it can run its row or end again.
+fn is_copy_wait(error: &SqlError) -> bool {
+    error.sqlstate == sqlstate::INTERNAL_IO_WAIT || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT
+}
+
 fn fail_copy(copy: &mut CopyInProgress, context: &mut FixedBuf, error: SqlError) {
     context.clear();
     crate::sql::error_context::take(&error, |reported| {

@@ -463,15 +463,6 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `OLD.` column as PostgreSQL does; a SQL function whose earlier statements
   are not queries or data changes type-checks its final statement as
   PostgreSQL does.
-- [ ] A trigger fired by `COPY FROM`, or by a subscription's apply worker,
-  calls PL/pgSQL functions as PostgreSQL 18.7 does. Their row, statement and
-  constraint triggers, including deferred ones at an implicit `COPY`'s
-  commit, run without the statement executor, so a body's call fails with
-  `0A000` (`PL/pgSQL functions require a resumable query executor`):
-  `CREATE TRIGGER t AFTER INSERT ON c FOR EACH ROW EXECUTE FUNCTION f()`,
-  where `f` performs a PL/pgSQL function, then `COPY c FROM STDIN`. `COPY`
-  needs to park and resume between its data messages, and the apply worker
-  needs prepared-statement space for the executor.
 - [ ] `DROP` messages: casts, operator classes and families, extensions,
   policies, triggers, rules, indexes and `DROP OWNED` describe dependents
   through the `pg_depend` walk, and `pg_event_trigger_dropped_objects` lists
@@ -746,11 +737,11 @@ server under load and checks recovery.
 - [ ] Run `COPY FROM`, `SET`, savepoints, serializable writing commits and
   two-phase commit beside other steps. They run exclusively today (and a
   transaction block runs exclusively after its first such statement):
-  - `COPY FROM STDIN` consumes each CopyData message and writes its rows
-    within one step, inside an atomic read scope that never yields; there is
-    no point at which a row could park, keep the rest of the message unread
-    and resume on another worker, so a writing step that reached an
-    exclusive-only action would have nowhere to resume.
+  - `COPY FROM STDIN` rows park on a lock wait and run again from the same
+    CopyData message, but each row reads inside an atomic read scope that
+    never yields, so a row cannot park on an object read and resume on
+    another worker; a writing step that reached an exclusive-only action
+    would have nowhere to resume.
   - `SET` and savepoints change session and transaction state that their
     rollback and the commit path read; they taint the rest of the block.
   - A serializable writing commit validates against the conflicts other
@@ -864,6 +855,12 @@ worker instead of the server.
 - [ ] Row progress for data-modifying `WITH` inside routine bodies, so a
   routine call after their first row change no longer fails with `0A000`
   (`SQL row expression requires retained write progress`).
+- [ ] A write through an updatable view hands its `AFTER` work (its base
+  table's triggers and referential actions) to the engine as a table write
+  does. Today a routine call there after the first row change fails with
+  `0A000` (`SQL row expression requires retained write progress`):
+  `CREATE VIEW v AS SELECT * FROM t`, an `AFTER INSERT` trigger on `t` that
+  performs a PL/pgSQL function, then `INSERT INTO v VALUES (1), (2)`.
 - [ ] `INSERT ... SELECT` from a source calling user routines streams with
   per-row result storage released once the row is written (today it
   materializes, and a source larger than the work arena fails with `54000`).

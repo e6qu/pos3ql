@@ -5209,26 +5209,21 @@ fn run_referential_write<'a>(
     }
 }
 
-/// Runs the queued referential action `index` (CASCADE, SET NULL or SET
-/// DEFAULT) at the end of the statement that deleted or re-keyed the parent
-/// row, as PostgreSQL's action trigger does: it runs the query
-/// `ri_triggers.c` builds (`DELETE FROM ONLY child WHERE ...` or `UPDATE
-/// ONLY child SET ...`) as the child table's owner. Rules rewrite it, the
-/// child's BEFORE triggers fire, and its AFTER events join the queue of the
-/// statement running this event. An error inside it names the query as
-/// context.
-/// A referential action of a trigger body's write that runs without the
-/// engine. Only a trigger firing writes there, and its firing decides where
-/// a routine call in the action runs.
+/// A referential action that runs without the engine: in a trigger body's
+/// write, whose firing decides where a routine call in the action runs, or
+/// at the end of a statement attempt that writes through a view or a table
+/// with rules, whose invocation log takes such a call.
 fn run_referential_write_in_firing<'a>(
     context: &mut super::TriggerExecContext<'_, 'a, '_>,
     statement: &'a crate::sql::ast::Stmt<'a>,
     parameters: &'a [Datum<'a>],
 ) -> Result<(), SqlError> {
-    if !super::engine_triggers::in_firing() {
+    if !super::engine_triggers::in_firing()
+        && crate::sql::query::active_invocation_position().is_none()
+    {
         return Err(sql_err!(
             sqlstate::INTERNAL_ERROR,
-            "a referential action runs outside the statement executor and every trigger firing"
+            "a referential action runs outside the statement executor, a trigger firing and an invocation log"
         ));
     }
     let mut pending = None;
@@ -5250,6 +5245,14 @@ fn run_referential_write_in_firing<'a>(
     result.map(|_| ())
 }
 
+/// Runs the queued referential action `index` (CASCADE, SET NULL or SET
+/// DEFAULT) at the end of the statement that deleted or re-keyed the parent
+/// row, as PostgreSQL's action trigger does: it runs the query
+/// `ri_triggers.c` builds (`DELETE FROM ONLY child WHERE ...` or `UPDATE
+/// ONLY child SET ...`) as the child table's owner. Rules rewrite it, the
+/// child's BEFORE triggers fire, and its AFTER events join the queue of the
+/// statement running this event. An error inside it names the query as
+/// context.
 fn fire_foreign_key_action(
     context: &mut super::TriggerExecContext<'_, '_, '_>,
     index: u64,

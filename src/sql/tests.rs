@@ -250,6 +250,7 @@ fn catalog_publication_unrelated_type_changes_preserve_streamed_copy_and_cold_re
             "BEGIN; COPY catalog_invoices FROM STDIN",
         );
         let (setup, _deadline) = engine.take_pending_copy().expect("unrelated invoice COPY");
+        let mut plans = test_pool(&mut budget);
         for (sql, tag) in [
             (
                 "ALTER DOMAIN catalog_customer_id RENAME TO catalog_account_id",
@@ -306,6 +307,7 @@ fn catalog_publication_unrelated_type_changes_preserve_streamed_copy_and_cold_re
         copy_line(
             &mut engine,
             &mut budget,
+            &mut plans,
             &setup,
             &mut copier,
             &guc,
@@ -600,7 +602,7 @@ fn catalog_publication_schema_cascade_waits_for_affected_readers_only() {
                     crate::sql::txn::CommitTarget::Ordinary,
                     CursorCommitContext {
                         cursors: &mut editor.cursors,
-                        plans: crate::sql::CommitPlans::Session(&mut editor.pool),
+                        plans: &mut editor.pool,
                         arena: &editor.arena,
                     },
                     &editor.arena,
@@ -923,6 +925,7 @@ fn statement_row_rewrite_preserves_selected_bytes_without_blocking_unrelated_cop
         let (setup, _deadline) = engine
             .take_pending_copy()
             .expect("unrelated COPY keeps its snapshot");
+        let mut plans = test_pool(&mut budget);
         run_txn(
             &mut engine,
             &mut budget,
@@ -971,6 +974,7 @@ fn statement_row_rewrite_preserves_selected_bytes_without_blocking_unrelated_cop
         copy_line(
             &mut engine,
             &mut budget,
+            &mut plans,
             &setup,
             &mut copier,
             &guc,
@@ -1094,10 +1098,12 @@ fn statement_row_copy_chunks_reject_a_definition_changed_after_copy_begin() {
         let (setup, _deadline) = engine
             .take_pending_copy()
             .expect("COPY setup retains its original table");
+        let mut plans = test_pool(&mut budget);
         if binary {
             copy_binary_row(
                 &mut engine,
                 &mut budget,
+                &mut plans,
                 &setup,
                 &mut transaction,
                 &guc,
@@ -1110,6 +1116,7 @@ fn statement_row_copy_chunks_reject_a_definition_changed_after_copy_begin() {
             copy_line(
                 &mut engine,
                 &mut budget,
+                &mut plans,
                 &setup,
                 &mut transaction,
                 &guc,
@@ -1145,6 +1152,7 @@ fn statement_row_copy_chunks_reject_a_definition_changed_after_copy_begin() {
             copy_binary_row(
                 &mut engine,
                 &mut budget,
+                &mut plans,
                 &setup,
                 &mut transaction,
                 &guc,
@@ -1156,6 +1164,7 @@ fn statement_row_copy_chunks_reject_a_definition_changed_after_copy_begin() {
             copy_line(
                 &mut engine,
                 &mut budget,
+                &mut plans,
                 &setup,
                 &mut transaction,
                 &guc,
@@ -18616,6 +18625,7 @@ fn run_with_ddl_capacity(
 fn copy_line(
     engine: &mut Engine,
     budget: &mut Budget,
+    plans: &mut SqlPreparedPool,
     setup: &crate::sql::exec::CopySetup,
     txn: &mut TxnState,
     guc: &GucState,
@@ -18633,9 +18643,11 @@ fn copy_line(
             txn,
             guc,
             &mut super::cursor::CursorPool::for_tests(),
+            plans,
             arena,
             &mut responder,
             inserted,
+            super::StreamedAttempt::First,
         ),
     )
 }
@@ -18647,6 +18659,7 @@ fn copy_line(
 fn copy_binary_row(
     engine: &mut Engine,
     budget: &mut Budget,
+    plans: &mut SqlPreparedPool,
     setup: &crate::sql::exec::CopySetup,
     txn: &mut TxnState,
     guc: &GucState,
@@ -18664,9 +18677,11 @@ fn copy_binary_row(
             txn,
             guc,
             &mut super::cursor::CursorPool::for_tests(),
+            plans,
             arena,
             &mut responder,
             inserted,
+            super::StreamedAttempt::First,
         ),
     )
 }
@@ -18674,26 +18689,27 @@ fn copy_binary_row(
 fn finish_copy(
     engine: &mut Engine,
     budget: &mut Budget,
+    plans: &mut SqlPreparedPool,
     setup: &crate::sql::exec::CopySetup,
     txn: &mut TxnState,
     guc: &GucState,
     inserted: &mut crate::sql::exec::CopyTransitionRows,
 ) -> Result<(), SqlError> {
     let mut send = crate::mem::FixedBuf::new(budget, "copy finish response", 1 << 16).unwrap();
-    let arena = Arena::new(budget, "copy finish arena", 1 << 12).unwrap();
-    let mut plans = test_pool(budget);
+    let arena = Arena::new(budget, "copy finish arena", 1 << 18).unwrap();
     let result = engine.copy_finish(
         setup,
         txn,
         guc,
         CursorCommitContext {
             cursors: &mut super::cursor::CursorPool::for_tests(),
-            plans: crate::sql::CommitPlans::Session(&mut plans),
+            plans,
             arena: &arena,
         },
         &mut Responder::new(&mut send),
         inserted,
         CopyFinishMode::ImplicitTransaction,
+        super::StreamedAttempt::First,
     );
     inserted.clear();
     result
@@ -33322,6 +33338,7 @@ fn copy_from_partitioned_parent_routes_each_streamed_row() {
     copy_line(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -33333,6 +33350,7 @@ fn copy_from_partitioned_parent_routes_each_streamed_row() {
     copy_line(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -33344,6 +33362,7 @@ fn copy_from_partitioned_parent_routes_each_streamed_row() {
     finish_copy(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -33433,6 +33452,7 @@ fn interleaved_streamed_copies_keep_transition_rows_connection_private() {
     copy_line(
         &mut engine,
         &mut budget,
+        &mut left_pool,
         &left_setup,
         &mut left_txn,
         &left_guc,
@@ -33444,6 +33464,7 @@ fn interleaved_streamed_copies_keep_transition_rows_connection_private() {
     copy_line(
         &mut engine,
         &mut budget,
+        &mut right_pool,
         &right_setup,
         &mut right_txn,
         &right_guc,
@@ -33455,6 +33476,7 @@ fn interleaved_streamed_copies_keep_transition_rows_connection_private() {
     copy_line(
         &mut engine,
         &mut budget,
+        &mut left_pool,
         &left_setup,
         &mut left_txn,
         &left_guc,
@@ -33466,6 +33488,7 @@ fn interleaved_streamed_copies_keep_transition_rows_connection_private() {
     finish_copy(
         &mut engine,
         &mut budget,
+        &mut right_pool,
         &right_setup,
         &mut right_txn,
         &right_guc,
@@ -33475,6 +33498,7 @@ fn interleaved_streamed_copies_keep_transition_rows_connection_private() {
     finish_copy(
         &mut engine,
         &mut budget,
+        &mut left_pool,
         &left_setup,
         &mut left_txn,
         &left_guc,
@@ -38487,6 +38511,7 @@ fn interval_field_ranges_are_typed_and_enforced_at_every_boundary() {
     copy_line(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut transaction,
         &guc,
@@ -38498,6 +38523,7 @@ fn interval_field_ranges_are_typed_and_enforced_at_every_boundary() {
     finish_copy(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut transaction,
         &guc,
@@ -38534,6 +38560,7 @@ fn interval_field_ranges_are_typed_and_enforced_at_every_boundary() {
     copy_binary_row(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut transaction,
         &guc,
@@ -38545,6 +38572,7 @@ fn interval_field_ranges_are_typed_and_enforced_at_every_boundary() {
     finish_copy(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut transaction,
         &guc,
@@ -41010,6 +41038,7 @@ fn streamed_copy_validates_immediate_deferrable_constraints_at_copy_done() {
     copy_line(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -41021,6 +41050,7 @@ fn streamed_copy_validates_immediate_deferrable_constraints_at_copy_done() {
     copy_line(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -41032,6 +41062,7 @@ fn streamed_copy_validates_immediate_deferrable_constraints_at_copy_done() {
     let error = finish_copy(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -61122,6 +61153,7 @@ fn composite_domain_arrays_keep_the_domain_binary_boundary() {
     copy_binary_row(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut transaction,
         &guc,
@@ -61133,6 +61165,7 @@ fn composite_domain_arrays_keep_the_domain_binary_boundary() {
     finish_copy(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut transaction,
         &guc,
@@ -86798,6 +86831,7 @@ fn statement_snapshot_leases_cover_streaming_copy_completion_and_abort() {
             },
         );
         let (setup, _deadline) = engine.take_pending_copy().expect("streaming COPY setup");
+        let mut plans = test_pool(&mut budget);
         let snapshot = engine.storage.commit_snapshot();
         assert_eq!(engine.storage.oldest_snapshot(), Some(snapshot));
         run_txn(
@@ -86812,6 +86846,7 @@ fn statement_snapshot_leases_cover_streaming_copy_completion_and_abort() {
             copy_binary_row(
                 &mut engine,
                 &mut budget,
+                &mut plans,
                 &setup,
                 &mut transaction,
                 &guc,
@@ -86824,6 +86859,7 @@ fn statement_snapshot_leases_cover_streaming_copy_completion_and_abort() {
             copy_line(
                 &mut engine,
                 &mut budget,
+                &mut plans,
                 &setup,
                 &mut transaction,
                 &guc,
@@ -86845,6 +86881,7 @@ fn statement_snapshot_leases_cover_streaming_copy_completion_and_abort() {
             finish_copy(
                 &mut engine,
                 &mut budget,
+                &mut plans,
                 &setup,
                 &mut transaction,
                 &guc,
@@ -92556,6 +92593,7 @@ fn copy_from_applies_expression_defaults_sequences_and_generated_columns() {
     copy_line(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -92567,6 +92605,7 @@ fn copy_from_applies_expression_defaults_sequences_and_generated_columns() {
     finish_copy(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -92667,6 +92706,7 @@ fn copy_from_postgresql18_controls_preserve_typed_input_boundaries() {
     copy_line(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -92679,6 +92719,7 @@ fn copy_from_postgresql18_controls_preserve_typed_input_boundaries() {
     let conversion = copy_line(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -92694,6 +92735,7 @@ fn copy_from_postgresql18_controls_preserve_typed_input_boundaries() {
     finish_copy(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -92763,6 +92805,7 @@ fn copy_from_where_filters_text_and_binary_rows_before_constraints_or_counting()
         copy_line(
             &mut engine,
             &mut budget,
+            &mut pool,
             &setup,
             &mut txn,
             &guc,
@@ -92778,6 +92821,7 @@ fn copy_from_where_filters_text_and_binary_rows_before_constraints_or_counting()
         copy_line(
             &mut engine,
             &mut budget,
+            &mut pool,
             &setup,
             &mut txn,
             &guc,
@@ -92794,6 +92838,7 @@ fn copy_from_where_filters_text_and_binary_rows_before_constraints_or_counting()
         copy_line(
             &mut engine,
             &mut budget,
+            &mut pool,
             &setup,
             &mut txn,
             &guc,
@@ -92807,6 +92852,7 @@ fn copy_from_where_filters_text_and_binary_rows_before_constraints_or_counting()
     finish_copy(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -92845,6 +92891,7 @@ fn copy_from_where_filters_text_and_binary_rows_before_constraints_or_counting()
         copy_binary_row(
             &mut engine,
             &mut budget,
+            &mut pool,
             &setup,
             &mut txn,
             &guc,
@@ -92858,6 +92905,7 @@ fn copy_from_where_filters_text_and_binary_rows_before_constraints_or_counting()
     finish_copy(
         &mut engine,
         &mut budget,
+        &mut pool,
         &setup,
         &mut txn,
         &guc,
@@ -92930,6 +92978,7 @@ fn binary_copy_rows_reject_malformed_frames_without_panicking() {
         let error = copy_binary_row(
             &mut engine,
             &mut budget,
+            &mut pool,
             &setup,
             &mut txn,
             &guc,
@@ -93002,6 +93051,7 @@ fn binary_copy_enforces_not_null_domain_array_elements() {
         copy_binary_row(
             &mut engine,
             &mut budget,
+            &mut pool,
             &setup,
             &mut txn,
             &guc,
@@ -99429,6 +99479,7 @@ fn statement_files_streamed_copy_keeps_trigger_sources_between_data_messages() {
                     &mut reader.transaction,
                     &reader.guc,
                     &mut reader.cursors,
+                    &mut reader.pool,
                     &arena,
                     &mut Responder::new(&mut send),
                 )
@@ -99443,9 +99494,11 @@ fn statement_files_streamed_copy_keeps_trigger_sources_between_data_messages() {
                     &mut reader.transaction,
                     &reader.guc,
                     &mut reader.cursors,
+                    &mut reader.pool,
                     &arena,
                     &mut responder,
                     &mut transition,
+                    super::StreamedAttempt::First,
                 );
                 if binary {
                     engine
@@ -99497,12 +99550,13 @@ fn statement_files_streamed_copy_keeps_trigger_sources_between_data_messages() {
                         &reader.guc,
                         CursorCommitContext {
                             cursors: &mut reader.cursors,
-                            plans: crate::sql::CommitPlans::Session(&mut reader.pool),
+                            plans: &mut reader.pool,
                             arena: &reader.arena,
                         },
                         &mut Responder::new(&mut send),
                         &mut transition,
                         CopyFinishMode::ImplicitTransaction,
+                        super::StreamedAttempt::First,
                     )
                     .unwrap();
             }

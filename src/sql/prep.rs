@@ -144,7 +144,7 @@ impl PreparedTypeOids<'_> {
 }
 
 impl SqlPreparedPool {
-    pub fn budget_bytes(config: &Config) -> usize {
+    pub const fn budget_bytes(config: &Config) -> usize {
         config
             .max_prepared
             .saturating_add(1)

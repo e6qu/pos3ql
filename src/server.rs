@@ -6277,8 +6277,8 @@ mod tests {
         // Concurrent increments of one row and of separate rows, in
         // autocommit and in transaction blocks, serial keys, foreign-key
         // checks and a trigger's insert are all kept, and the writing
-        // statements, their checks and commits run in shared steps beside
-        // each other: only trigger bodies take an exclusive step.
+        // statements, their checks, triggers and commits run in shared steps
+        // beside each other: none takes an exclusive step.
         let worker_steps = |name: &str| -> f64 {
             let metrics = fetch_metrics(operations);
             (0..4)
@@ -6304,10 +6304,9 @@ mod tests {
                         connection
                             .query("UPDATE accounts SET v = v + 1 WHERE id = 5")
                             .unwrap();
-                        // A serial key takes its value beside other writers
-                        // and a foreign key's check locks its parent row in
-                        // shared steps; the insert stops before its trigger's
-                        // body, which inserts an audit row exclusively.
+                        // A serial key takes its value beside other writers, a
+                        // trigger inserts an audit row, and a foreign key's
+                        // check locks its parent row, all in shared steps.
                         connection
                             .query(&format!("INSERT INTO events (writer) VALUES ({writer})"))
                             .unwrap();
@@ -6337,12 +6336,11 @@ mod tests {
             .into_iter()
             .map(|writer| writer.join().unwrap())
             .collect();
-        // Each round's seven statements and their commits started shared;
-        // only the trigger body of each round's event insert ran exclusively.
+        // Each round's seven statements and their commits ran shared.
         let shared = worker_steps("shared_steps") - shared_before;
         let exclusive = worker_steps("steps") - steps_before - shared;
         assert!(
-            shared >= (WRITERS * ROUNDS * 7) as f64 && exclusive == (WRITERS * ROUNDS) as f64,
+            shared >= (WRITERS * ROUNDS * 7) as f64 && exclusive == 0.0,
             "writers ran {shared} shared and {exclusive} exclusive steps"
         );
         drop(connections);
@@ -6725,11 +6723,13 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// A row trigger fired by a writing statement on a SQL worker runs
-    /// PL/pgSQL whose domain check calls a volatile function, which needs
-    /// the exclusive step: the statement waits for it and completes, as in
-    /// PostgreSQL 18, with the memtable in memory and forced to spill
-    /// (fixture `265_trigger_input_visibility.sql`). Each run uses a new
+    /// A row trigger fired by a writing statement on a SQL worker runs, in
+    /// the statement's shared step, PL/pgSQL whose domain literal's check
+    /// calls a volatile function, which needs the exclusive step: the body
+    /// parks at that statement, resumes there exclusively without repeating
+    /// its earlier effects, and completes as in PostgreSQL 18, with the
+    /// memtable in memory and forced to spill (fixture
+    /// `265_trigger_input_visibility.sql`). Each run uses a new
     /// session: PL/pgSQL coerces the literal and checks the domain when it
     /// first plans the statement, so a session checks it once.
     #[test]
@@ -6785,7 +6785,18 @@ mod tests {
         let configurations: [(&str, Configure); 2] =
             [("trigger-wait", plain), ("trigger-wait-spill", spill)];
         for (name, configure) in configurations {
-            let (server, address, _operations) = start_four_worker_server(name, configure);
+            let (server, address, operations) = start_four_worker_server(name, configure);
+            let worker_steps = |name: &str| -> f64 {
+                let metrics = fetch_metrics(operations);
+                (0..4)
+                    .map(|worker| {
+                        metric(
+                            &metrics,
+                            &format!("pos3ql_sql_worker_{name}_total{{worker=\"{worker}\"}}"),
+                        )
+                    })
+                    .sum()
+            };
             let mut control = TestClient::connect(address);
             for statement in setup {
                 control.query(statement).unwrap();
@@ -6802,8 +6813,18 @@ mod tests {
                     )
                     .unwrap();
                 let mut session = TestClient::connect(address);
+                let shared_before = worker_steps("shared_steps");
+                let steps_before = worker_steps("steps");
                 run(&mut session, "INSERT INTO trigger_input_rows VALUES (1)")
                     .unwrap_or_else(|error| panic!("{name} {protocol}: {error:?}"));
+                // The insert and its body ran shared up to the domain check,
+                // and only the rest of the body ran exclusively.
+                let shared = worker_steps("shared_steps") - shared_before;
+                let exclusive = worker_steps("steps") - steps_before - shared;
+                assert!(
+                    shared >= 1.0 && exclusive == 1.0,
+                    "{name} {protocol}: {shared} shared and {exclusive} exclusive steps"
+                );
                 assert_eq!(
                     session.query(check).unwrap(),
                     std::slice::from_ref(&expected),
@@ -6814,6 +6835,299 @@ mod tests {
             super::on_signal(libc::SIGTERM);
             server.join().unwrap();
         }
+    }
+
+    /// A trigger body's domain literal, in a `PERFORM` or an assignment,
+    /// takes a sequence value in its check before the check's volatile
+    /// function waits for the exclusive step: the resumed binding reuses that
+    /// value instead of taking another, so the values match PostgreSQL
+    /// 18.7's `before:1,check:2,check:3,after:4`.
+    #[test]
+    fn trigger_body_waits_reuse_sequence_values() {
+        let setup = [
+            "CREATE TABLE seq_rows(id integer PRIMARY KEY)",
+            "CREATE TABLE seq_audit(stage text, tick bigint)",
+            "CREATE SEQUENCE seq_checks",
+            "CREATE FUNCTION seq_check(v integer) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$ \
+             BEGIN INSERT INTO seq_audit VALUES ('check', currval('seq_checks')); \
+             RETURN v > 0; END $$",
+            "CREATE DOMAIN seq_positive AS integer \
+             CHECK (nextval('seq_checks') > 0 AND seq_check(VALUE))",
+            "CREATE FUNCTION seq_after() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN END $$",
+            "CREATE TRIGGER seq_after AFTER INSERT ON seq_rows \
+             FOR EACH ROW EXECUTE FUNCTION seq_after()",
+        ];
+        let check = "SELECT string_agg(stage || ':' || tick, ',' ORDER BY tick, stage), \
+                     (SELECT last_value FROM seq_checks) FROM seq_audit";
+        let expected = vec![
+            Some("before:1,check:2,check:3,after:4".to_owned()),
+            Some("4".to_owned()),
+        ];
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        let (server, address, _operations) = start_four_worker_server("trigger-seq", |_| {});
+        let mut control = TestClient::connect(address);
+        for statement in setup {
+            control.query(statement).unwrap();
+        }
+        let bodies = [
+            ("perform", "PERFORM '{1,2}'::seq_positive[];"),
+            ("assignment", "checked := '{1,2}'::seq_positive[];"),
+        ];
+        let runs: [(&str, Run); 2] = [
+            ("simple", TestClient::query),
+            ("extended", TestClient::extended),
+        ];
+        for (form, statement) in bodies {
+            control
+                .query(&format!(
+                    "CREATE OR REPLACE FUNCTION seq_after() RETURNS trigger \
+                     LANGUAGE plpgsql AS $$ \
+                     DECLARE checked seq_positive[]; \
+                     BEGIN \
+                         INSERT INTO seq_audit VALUES ('before', nextval('seq_checks')); \
+                         {statement} \
+                         INSERT INTO seq_audit VALUES ('after', nextval('seq_checks')); \
+                         RETURN NEW; \
+                     END $$"
+                ))
+                .unwrap();
+            for (protocol, run) in runs {
+                control
+                    .query("TRUNCATE seq_rows, seq_audit; ALTER SEQUENCE seq_checks RESTART")
+                    .unwrap();
+                // A new session plans the literal, so its check runs again.
+                let mut session = TestClient::connect(address);
+                run(&mut session, "INSERT INTO seq_rows VALUES (1)")
+                    .unwrap_or_else(|error| panic!("{form} {protocol}: {error:?}"));
+                assert_eq!(
+                    session.query(check).unwrap(),
+                    std::slice::from_ref(&expected),
+                    "{form} {protocol}"
+                );
+            }
+        }
+        drop(control);
+        super::on_signal(libc::SIGTERM);
+        server.join().unwrap();
+    }
+
+    /// Referential actions fire the child's statement and row triggers on
+    /// SQL workers exactly as PostgreSQL 18.7 does
+    /// (`274_referential_action_queries.sql`): each cascade's BEFORE
+    /// STATEMENT trigger runs its body, with the memtable in memory and
+    /// forced to spill, on both protocols.
+    #[test]
+    fn referential_actions_fire_child_statement_triggers() {
+        fn plain(_: &mut crate::config::Config) {}
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let trace = "CREATE FUNCTION trace() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             DECLARE n int; \
+             BEGIN \
+               IF tg_level = 'STATEMENT' THEN \
+                 IF tg_when = 'AFTER' AND tg_op = 'DELETE' THEN \
+                   EXECUTE 'SELECT count(*) FROM old_rows' INTO n; \
+                 ELSIF tg_when = 'AFTER' AND tg_op = 'UPDATE' THEN \
+                   EXECUTE 'SELECT count(*) FROM new_rows' INTO n; \
+                 END IF; \
+                 RAISE NOTICE '% % % % rows=%', tg_table_name, tg_when, tg_level, tg_op, n; \
+                 RETURN NULL; \
+               END IF; \
+               RAISE NOTICE '% % % % % -> %', tg_table_name, tg_when, tg_level, tg_op, old, new; \
+               IF tg_op = 'DELETE' THEN RETURN old; END IF; \
+               RETURN new; \
+             END $$";
+        let tables = [
+            "DROP TABLE IF EXISTS c, p",
+            "CREATE TABLE p(id int PRIMARY KEY)",
+            "CREATE TABLE c(id int, pid int REFERENCES p ON DELETE CASCADE ON UPDATE SET NULL)",
+            "CREATE TRIGGER c_bs BEFORE DELETE OR UPDATE ON c \
+             FOR EACH STATEMENT EXECUTE FUNCTION trace()",
+            "CREATE TRIGGER c_br BEFORE DELETE OR UPDATE ON c \
+             FOR EACH ROW EXECUTE FUNCTION trace()",
+            "CREATE TRIGGER c_ar AFTER DELETE OR UPDATE ON c \
+             FOR EACH ROW EXECUTE FUNCTION trace()",
+            "CREATE TRIGGER c_as AFTER DELETE ON c REFERENCING OLD TABLE AS old_rows \
+             FOR EACH STATEMENT EXECUTE FUNCTION trace()",
+            "CREATE TRIGGER c_asu AFTER UPDATE ON c REFERENCING NEW TABLE AS new_rows \
+             FOR EACH STATEMENT EXECUTE FUNCTION trace()",
+            "CREATE TRIGGER p_as AFTER DELETE ON p REFERENCING OLD TABLE AS old_rows \
+             FOR EACH STATEMENT EXECUTE FUNCTION trace()",
+            "CREATE TRIGGER p_ar AFTER DELETE ON p FOR EACH ROW EXECUTE FUNCTION trace()",
+            "INSERT INTO p VALUES (1), (2), (3), (4)",
+            "INSERT INTO c VALUES (10, 1), (11, 1), (20, 2), (30, 3), (40, 4)",
+        ];
+        // The notices PostgreSQL 18.7 sends for each statement.
+        let statements: [(&str, &[&str]); 3] = [
+            (
+                "DELETE FROM p WHERE id <= 2",
+                &[
+                    "c BEFORE STATEMENT DELETE rows=<NULL>",
+                    "c BEFORE ROW DELETE (10,1) -> <NULL>",
+                    "c BEFORE ROW DELETE (11,1) -> <NULL>",
+                    "p AFTER ROW DELETE (1) -> <NULL>",
+                    "c BEFORE ROW DELETE (20,2) -> <NULL>",
+                    "p AFTER ROW DELETE (2) -> <NULL>",
+                    "p AFTER STATEMENT DELETE rows=2",
+                    "c AFTER ROW DELETE (10,1) -> <NULL>",
+                    "c AFTER ROW DELETE (11,1) -> <NULL>",
+                    "c AFTER ROW DELETE (20,2) -> <NULL>",
+                    "c AFTER STATEMENT DELETE rows=3",
+                ],
+            ),
+            (
+                "UPDATE p SET id = id + 10 WHERE id >= 3",
+                &[
+                    "c BEFORE STATEMENT UPDATE rows=<NULL>",
+                    "c BEFORE ROW UPDATE (30,3) -> (30,)",
+                    "c BEFORE ROW UPDATE (40,4) -> (40,)",
+                    "c AFTER ROW UPDATE (30,3) -> (30,)",
+                    "c AFTER ROW UPDATE (40,4) -> (40,)",
+                    "c AFTER STATEMENT UPDATE rows=2",
+                ],
+            ),
+            (
+                "DELETE FROM p WHERE id = 13",
+                &[
+                    "c BEFORE STATEMENT DELETE rows=<NULL>",
+                    "p AFTER ROW DELETE (13) -> <NULL>",
+                    "p AFTER STATEMENT DELETE rows=1",
+                    "c AFTER STATEMENT DELETE rows=0",
+                ],
+            ),
+        ];
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("ri-triggers", plain), ("ri-triggers-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            let mut control = TestClient::connect(address);
+            control.query(trace).unwrap();
+            let runs: [(&str, Run); 2] = [
+                ("simple", TestClient::query),
+                ("extended", TestClient::extended),
+            ];
+            for (protocol, run) in runs {
+                for statement in tables {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for (statement, expected) in statements {
+                    session.notices.clear();
+                    run(&mut session, statement)
+                        .unwrap_or_else(|error| panic!("{name} {protocol} {statement}: {error:?}"));
+                    assert_eq!(session.notices, expected, "{name} {protocol} {statement}");
+                }
+                assert_eq!(
+                    session
+                        .query("SELECT string_agg(id || ':' || coalesce(pid::text, ''), ',' ORDER BY id) FROM c")
+                        .unwrap(),
+                    [vec![Some("30:,40:".to_owned())]],
+                    "{name} {protocol}"
+                );
+            }
+            drop(control);
+            super::on_signal(libc::SIGTERM);
+            server.join().unwrap();
+        }
+    }
+
+    /// A referential action's BEFORE STATEMENT trigger whose body waits
+    /// for the exclusive step before its first statement (a volatile
+    /// `DECLARE` default) and again inside it still runs its whole body once,
+    /// and so does its BEFORE ROW trigger, which waits after the statement
+    /// trigger ran, as in PostgreSQL 18.7: the statement trigger counts as
+    /// fired only once its body has run.
+    #[test]
+    fn waiting_referential_statement_triggers_run_once() {
+        let setup = [
+            "CREATE FUNCTION bs() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             DECLARE r float := random(); \
+             BEGIN \
+               RAISE NOTICE 'bs % % start', tg_table_name, tg_op; \
+               PERFORM random(); \
+               RAISE NOTICE 'bs % % end', tg_table_name, tg_op; \
+               RETURN NULL; \
+             END $$",
+            "CREATE FUNCTION br() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               RAISE NOTICE 'br % % start', tg_op, old.id; \
+               PERFORM random(); \
+               RAISE NOTICE 'br % % end', tg_op, old.id; \
+               IF tg_op = 'DELETE' THEN RETURN old; END IF; \
+               RETURN new; \
+             END $$",
+        ];
+        let tables = [
+            "DROP TABLE IF EXISTS c2, p2",
+            "CREATE TABLE p2(id int PRIMARY KEY)",
+            "CREATE TABLE c2(id int, pid int REFERENCES p2 ON DELETE CASCADE \
+             ON UPDATE SET NULL)",
+            "CREATE TRIGGER c2_br BEFORE DELETE OR UPDATE ON c2 \
+             FOR EACH ROW EXECUTE FUNCTION br()",
+            "CREATE TRIGGER c2_bs BEFORE DELETE OR UPDATE ON c2 \
+             FOR EACH STATEMENT EXECUTE FUNCTION bs()",
+            "INSERT INTO p2 VALUES (1), (2)",
+            "INSERT INTO c2 VALUES (10, 1), (20, 2)",
+        ];
+        let statements: [(&str, &[&str]); 2] = [
+            (
+                "DELETE FROM p2 WHERE id = 1",
+                &[
+                    "bs c2 DELETE start",
+                    "bs c2 DELETE end",
+                    "br DELETE 10 start",
+                    "br DELETE 10 end",
+                ],
+            ),
+            (
+                "UPDATE p2 SET id = 12 WHERE id = 2",
+                &[
+                    "bs c2 UPDATE start",
+                    "bs c2 UPDATE end",
+                    "br UPDATE 20 start",
+                    "br UPDATE 20 end",
+                ],
+            ),
+        ];
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        let (server, address, _operations) = start_four_worker_server("ri-wait", |_| {});
+        let mut control = TestClient::connect(address);
+        for statement in setup {
+            control.query(statement).unwrap();
+        }
+        let runs: [(&str, Run); 2] = [
+            ("simple", TestClient::query),
+            ("extended", TestClient::extended),
+        ];
+        for (protocol, run) in runs {
+            for statement in tables {
+                control.query(statement).unwrap();
+            }
+            let mut session = TestClient::connect(address);
+            for (statement, expected) in statements {
+                session.notices.clear();
+                run(&mut session, statement)
+                    .unwrap_or_else(|error| panic!("{protocol} {statement}: {error:?}"));
+                assert_eq!(session.notices, expected, "{protocol} {statement}");
+            }
+            assert_eq!(
+                session
+                    .query(
+                        "SELECT string_agg(id || ':' || coalesce(pid::text, ''), ',' \
+                         ORDER BY id) FROM c2"
+                    )
+                    .unwrap(),
+                [vec![Some("20:".to_owned())]],
+                "{protocol}"
+            );
+        }
+        drop(control);
+        super::on_signal(libc::SIGTERM);
+        server.join().unwrap();
     }
 
     /// A session's temporary relations end with its connection: a query

@@ -412,6 +412,22 @@ pub(crate) fn prepared_target_oid(
     })
 }
 
+/// What a wait while checked inputs bind means for the caller. Binding a
+/// domain's input can call the routines of its checks, and in a shared step
+/// the first such call waits for the exclusive step before it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InputWait {
+    /// The caller runs its statement again from the start; inside a
+    /// retained write frame, which cannot, an evaluation that waits is
+    /// refused.
+    Statement,
+    /// A retained write frame resumes its statement or expression at this
+    /// binding, which then runs again from its start. A wait before any
+    /// routine call of the binding completed repeats nothing, so it parks;
+    /// a later one is refused, as with [`Self::Statement`].
+    Restart,
+}
+
 /// A failure converting `candidate`'s literal, at the literal: PostgreSQL
 /// runs the input under the literal's error position callback, so a domain
 /// element's check or its base type's modifier points there too.

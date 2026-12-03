@@ -271,7 +271,7 @@ pub(super) fn merge_through_instead_triggers<'a>(
         if events & event != 0
             && !resuming
             && let Err(error) = fire_statement_triggers_with_rows(
-                TriggerExecContext {
+                &mut TriggerExecContext {
                     host: PlpgsqlExecHost::Atomic {
                         storage,
                         services: services.reborrow(),
@@ -880,7 +880,7 @@ pub(super) fn merge_through_instead_triggers<'a>(
         if events & event != 0
             && !stopped
             && let Err(error) = fire_statement_triggers_with_rows(
-                TriggerExecContext {
+                &mut TriggerExecContext {
                     host: PlpgsqlExecHost::Atomic {
                         storage,
                         services: services.reborrow(),

@@ -664,7 +664,7 @@ server under load and checks recovery.
   re-checks, `40001`, `40P01` and `23503`; the same scenarios give the same
   results on PostgreSQL 18.7.
 - [x] Commit writing transactions, and run foreign-key checks and
-  referential actions, beside other steps. A transaction whose every step was shared
+  triggers, beside other steps. A transaction whose every step was shared
   changed only rows it owns; it commits in a shared step under the commit
   lock (`TxnState::commits_shared`). Between admission, validation and
   installation, another writer cannot touch its rows (they are pending and
@@ -678,18 +678,31 @@ server under load and checks recovery.
   commit that must run alone resumes exclusively. Foreign-key checks fire
   in the writing statement's step and take `FOR KEY SHARE` on the parent
   row in the lock table, so a parent's delete and a child's insert wait for
-  each other as in PostgreSQL 18; referential actions write in the same
-  step. A trigger function's body takes the exclusive step: the writing
-  statement stops before the body's first effect and resumes exclusively,
-  because a body's expressions keep no invocation log in which a wait (a
-  volatile call in a domain check) could resume; a server test runs
+  each other as in PostgreSQL 18; trigger bodies and referential actions
+  write in the same step, and a body reaching anything else (a volatile
+  call, a utility command) parks and resumes exclusively. That includes a
+  domain literal's check calling a volatile function while a body
+  statement or expression binds its checked inputs: in a shared step that
+  call waits before it runs, so the binding runs again from its start on
+  resume, its sequence values replayed. In an exclusive step, a row-lock
+  or object-read wait after one of the binding's check calls completed
+  still fails with `0A000`: the binding keeps no log to resume the calls
+  it finished. A BEFORE STATEMENT trigger, a referential action's
+  included, counts as fired once per table and operation only after its
+  body ran: a firing that waits releases that claim, and the attempt that
+  runs again fires it from the start. Server tests run
+  `274_referential_action_queries.sql`'s cascades, in memory and with a
+  forced spill, and cascades whose
+  statement and row trigger bodies wait, on both protocols and four
+  workers, matching PostgreSQL 18.7's notices. Server tests also run
   `265_trigger_input_visibility.sql`'s trigger on four workers, in memory
-  and with a forced spill. A lock waiter
+  and with a forced spill, and a check taking a sequence value before its
+  call waits, matching PostgreSQL 18.7. A lock waiter
   whose blocker released between the waiter's check and its wait
   registration is retried: it reports the lock generation its step began
   with. The server test runs four writers' autocommit and block commits,
-  serial keys, foreign-key checks and a trigger's insert and asserts only
-  the trigger bodies ran exclusively; parent-delete and child-insert waits give `23503` or
+  serial keys, foreign-key checks and a trigger's insert and asserts no
+  exclusive step ran; parent-delete and child-insert waits give `23503` or
   succeed exactly as PostgreSQL 18.7 does.
   A commit that finds every `commit_queue_slots` slot taken (commits
   awaiting publication or their owners' receipts) waits
@@ -730,11 +743,6 @@ server under load and checks recovery.
 - [x] Report configured and parked workers, per-worker busy time and steps,
   and reload successes and failures in `/metrics`; `SHOW sql_workers` and
   `SHOW max_sql_workers` return the values in effect.
-- [ ] Run trigger function bodies in the writing statement's shared step.
-  Each body expression needs its own invocation log, kept with the
-  firing, so that a wait inside the expression (a volatile call needing
-  the exclusive step) resumes there instead of stopping the statement
-  before the body.
 - [ ] Run the `sql::` statement corpus through shared steps in the unit
   suite, so a statement that reaches an exclusive-only action from a shared
   step fails locally, not first in the multi-worker differential runs.

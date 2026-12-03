@@ -3197,6 +3197,17 @@ impl TxnState {
         Ok(!core::mem::replace(&mut entry.before_fired, true))
     }
 
+    /// Undoes [`Self::claim_before_statement`] for an attempt that waited
+    /// while its BEFORE STATEMENT triggers fired and will fire them again.
+    pub(crate) fn release_before_statement(
+        &mut self,
+        table: u16,
+        event: u8,
+    ) -> Result<(), SqlError> {
+        self.statement_table_events(table, event)?.before_fired = false;
+        Ok(())
+    }
+
     /// Starts queuing `table`'s AFTER STATEMENT triggers for `event` in the
     /// statement owning the running write's AFTER events: those an earlier
     /// change of the same table and operation queued and that have not

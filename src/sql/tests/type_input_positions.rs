@@ -380,6 +380,7 @@ fn accepted_assignment_inline_inputs_follow_expanded_projection_positions() {
             let bindings = type_input_plans::with_owner(type_input_plans::Owner::Backend, || {
                 engine.bind_type_inputs(
                     parser.type_input_candidates(),
+                    crate::sql::type_inputs::InputWait::Statement,
                     &session.arena,
                     &mut session.transaction,
                     &mut session.pool,

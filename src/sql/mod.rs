@@ -937,6 +937,7 @@ struct TypeInputPlanSource<'a, 'c> {
     text: &'a str,
     candidates: &'c [type_inputs::Candidate<'a>],
     captured: Option<type_input_plans::InputImage>,
+    wait: type_inputs::InputWait,
 }
 
 /// The query engine: catalog, memtable storage, WAL, object-storage
@@ -13129,6 +13130,7 @@ impl Engine {
         );
         let bindings = match self.bind_type_inputs(
             parser.type_input_candidates(),
+            type_inputs::InputWait::Statement,
             arena,
             txn,
             sqlprep,
@@ -15906,6 +15908,7 @@ impl Engine {
                             || {
                                 self.bind_type_inputs(
                                     core::slice::from_ref(candidate),
+                                    type_inputs::InputWait::Statement,
                                     arena,
                                     txn,
                                     sqlprep,
@@ -16244,6 +16247,7 @@ impl Engine {
     pub(crate) fn bind_type_inputs<'a>(
         &mut self,
         candidates: &[type_inputs::Candidate<'_>],
+        wait: type_inputs::InputWait,
         arena: &'a Arena,
         txn: &mut TxnState,
         sqlprep: &mut SqlPreparedPool,
@@ -16275,6 +16279,13 @@ impl Engine {
             Err(error) => return Ok(Err(error)),
         };
         let source_snapshot = self.shared.storage.read_snapshot();
+        // Each input's evaluation keeps its log, so a wait shows whether a
+        // routine call of this binding had completed. A shared step's first
+        // routine call waits before it runs (a routine runs only exclusively),
+        // so that wait drops the log and the binding runs again from its
+        // start; a later wait, in an exclusive step, cannot.
+        let restart = wait == type_inputs::InputWait::Restart && txn.retains_write_frame();
+        let calls_completed = core::cell::Cell::new(false);
         let mut count = 0;
         for candidate in candidates {
             let Some(target) =
@@ -16282,12 +16293,13 @@ impl Engine {
             else {
                 continue;
             };
+            let mut log = None;
             let encoded = arena.with_remaining_bytes(|scratch| {
                 let txid = txn.txid;
                 let value = self
                     .execute_retained_expression(
                         scratch,
-                        None,
+                        restart.then_some(&mut log),
                         source_snapshot,
                         query::CatalogReads::Statement,
                         txn,
@@ -16296,6 +16308,9 @@ impl Engine {
                         guc,
                         responder,
                         |storage, _work, sequences, invocations, _cursors| {
+                            if invocations.holds_completed_calls() {
+                                calls_completed.set(true);
+                            }
                             query::with_routine_invocation_scope(
                                 Some(query::RoutineInvocationContext::new(invocations, scratch)),
                                 || {
@@ -16349,6 +16364,23 @@ impl Engine {
             });
             let encoded = match encoded {
                 Ok(Ok(encoded)) => encoded,
+                Ok(Err(error))
+                    if restart
+                        && matches!(
+                            error.sqlstate.internal_control(),
+                            Some(sqlstate::INTERNAL_IO_WAIT | sqlstate::INTERNAL_LOCK_WAIT)
+                        )
+                        && (calls_completed.get()
+                            || log.as_ref().is_some_and(
+                                query::RoutineInvocationState::holds_completed_calls,
+                            )) =>
+                {
+                    // Running the binding again would repeat those calls.
+                    return Ok(Err(sql_err!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "expression wait requires an owned invocation log"
+                    )));
+                }
                 Ok(Err(error)) => return Ok(Err(type_inputs::input_failure(error, candidate))),
                 Err(_) => return Ok(Err(eval::arena_full())),
             };
@@ -21431,6 +21463,7 @@ impl Engine {
                         text: body,
                         candidates: parser.type_input_candidates(),
                         captured: None,
+                        wait: type_inputs::InputWait::Statement,
                     },
                     arena,
                     txn,
@@ -21596,6 +21629,7 @@ impl Engine {
         site: plpgsql_inputs::Site<'a>,
         row: &dyn eval::ColumnLookup<'a>,
         relations: Option<&'a [(&'a str, &'a ast::MaterializedCte<'a>)]>,
+        wait: type_inputs::InputWait,
         arena: &'a Arena,
         txn: &mut TxnState,
         sqlprep: &mut SqlPreparedPool,
@@ -21728,6 +21762,7 @@ impl Engine {
                 text: site.text,
                 candidates,
                 captured: None,
+                wait,
             },
             arena,
             txn,
@@ -21979,6 +22014,7 @@ impl Engine {
                     .as_ref()
                     .map_or(&[], |parser| parser.type_input_candidates()),
                 captured,
+                wait: type_inputs::InputWait::Statement,
             },
             arena,
             txn,
@@ -22011,6 +22047,7 @@ impl Engine {
             text,
             candidates,
             mut captured,
+            wait,
         } = input;
         // Executing ancestors own their descendants until their frames finish.
         // At a plan boundary, dropped/replaced definitions can release quota.
@@ -22144,7 +22181,7 @@ impl Engine {
                             Some(image) => image,
                             None => {
                                 let bindings = match self.bind_type_inputs(
-                                    candidates, arena, txn, sqlprep, cursors, guc, responder,
+                                    candidates, wait, arena, txn, sqlprep, cursors, guc, responder,
                                 ) {
                                     Ok(result) => result?,
                                     Err(_) => {

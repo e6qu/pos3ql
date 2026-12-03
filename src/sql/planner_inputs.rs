@@ -1261,6 +1261,7 @@ impl Engine {
                 text: body,
                 candidates,
                 captured: None,
+                wait: super::type_inputs::InputWait::Statement,
             },
             arena,
             txn,

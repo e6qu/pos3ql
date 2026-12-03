@@ -3183,6 +3183,14 @@ impl RoutineInvocationState {
         Ok(())
     }
 
+    /// Whether running the expression again from its start would repeat a
+    /// routine call this log keeps, completed or suspended. Arguments saved
+    /// for a call still pending are only a continuation: evaluating them
+    /// again repeats no call.
+    pub(crate) fn holds_completed_calls(&self) -> bool {
+        self.results.borrow().len() != 0 || self.suspended.borrow().is_some()
+    }
+
     pub(crate) fn require_replay(&self) -> Result<(), SqlError> {
         if self.unowned_values.get() {
             return Err(sql_err!(

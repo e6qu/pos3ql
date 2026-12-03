@@ -6571,12 +6571,6 @@ fn prepare_trigger_firing<'values, 'schema, 'rows>(
             "built-in trigger function reached the routine firing path"
         ));
     };
-    // A trigger function's body runs in an exclusive step. Its expressions
-    // keep no invocation log of their own, so a wait inside one (for a
-    // volatile call that needs the exclusive step) could not resume there;
-    // the writing statement stops here instead, before the body's first
-    // effect, and resumes exclusively as after a row-lock wait.
-    crate::sql::step_gate::require_exclusive()?;
     context.load_plpgsql()?;
     // A trigger's OLD and NEW hold no virtual generated column's value, which
     // PostgreSQL computes only when a query reads the table. A BEFORE
@@ -34412,6 +34406,12 @@ fn eval_procedural_expression_in<'a>(
                     site,
                     row,
                     row.invocation.materialized_relations,
+                    // The caller resumes an expression it keeps a log for.
+                    if continuation.is_some() {
+                        super::type_inputs::InputWait::Restart
+                    } else {
+                        super::type_inputs::InputWait::Statement
+                    },
                     arena,
                     context.txn,
                     sqlprep,
@@ -34606,6 +34606,7 @@ fn bind_plpgsql_dynamic_query<'a>(
                     site,
                     &NoColumns,
                     scope.invocation.materialized_relations,
+                    super::type_inputs::InputWait::Statement,
                     context.arena,
                     context.txn,
                     sqlprep,
@@ -40329,6 +40330,8 @@ fn prepare_static_plpgsql_statement<'a>(
                 site,
                 row,
                 row.invocation.materialized_relations,
+                // A waiting statement resumes here, before its first effect.
+                super::type_inputs::InputWait::Restart,
                 context.arena,
                 context.txn,
                 sqlprep,
@@ -46680,7 +46683,7 @@ fn trigger_transition_relations<'a>(
 /// constructed from the completed statement images and are only bound for the
 /// aliases declared by that trigger.
 fn fire_statement_triggers_with_rows<'a, Definition0: crate::storage::DefinitionBacking>(
-    mut context: TriggerExecContext<'_, 'a, '_>,
+    context: &mut TriggerExecContext<'_, 'a, '_>,
     target: crate::storage::TriggerTarget,
     definition: &crate::storage::TableDefinition<Definition0>,
     event: u8,
@@ -46690,10 +46693,10 @@ fn fire_statement_triggers_with_rows<'a, Definition0: crate::storage::Definition
 ) -> Result<(), SqlError> {
     let mut cursor = write_completion::StatementTriggerCursor::new();
     while let Some((slot, trigger)) =
-        cursor.next(&context, target, event, before, updated_columns)?
+        cursor.next(context, target, event, before, updated_columns)?
     {
         execute_statement_trigger(
-            &mut context,
+            context,
             Some(slot),
             &trigger,
             target,
@@ -46786,7 +46789,7 @@ fn fire_after_triggers_with_rows<'a, Definition0: crate::storage::DefinitionBack
     let trigger_depth = context.txn.trigger_depth();
     fire_statement_row_trigger_events(&mut context, trigger_depth, rows)?;
     fire_statement_triggers_with_rows(
-        context,
+        &mut context,
         target,
         definition,
         event,
@@ -46800,7 +46803,7 @@ fn fire_after_triggers_with_rows<'a, Definition0: crate::storage::DefinitionBack
 /// fire once per table and operation in a statement, its referential
 /// actions and data-modifying `WITH` sub-statements included.
 fn fire_statement_triggers<'a, Definition0: crate::storage::DefinitionBacking>(
-    context: TriggerExecContext<'_, 'a, '_>,
+    mut context: TriggerExecContext<'_, 'a, '_>,
     table: usize,
     definition: &crate::storage::TableDefinition<Definition0>,
     event: u8,
@@ -46813,15 +46816,21 @@ fn fire_statement_triggers<'a, Definition0: crate::storage::DefinitionBacking>(
     {
         return Ok(());
     }
-    fire_statement_triggers_with_rows(
-        context,
+    let fired = fire_statement_triggers_with_rows(
+        &mut context,
         table.into(),
         definition,
         event,
         before,
         updated_columns,
         None,
-    )
+    );
+    if before && fired.as_ref().is_err_and(control_flow::is_execution_wait) {
+        // The waiting attempt runs again from its start, bodies included:
+        // the triggers have fired only once a body has run to its end.
+        context.txn.release_before_statement(table as u16, event)?;
+    }
+    fired
 }
 
 fn transition_capture_required(
@@ -91318,7 +91327,7 @@ pub(crate) fn fire_view_statement_triggers(
         _ => return Ok(()),
     };
     fire_statement_triggers_with_rows(
-        TriggerExecContext {
+        &mut TriggerExecContext {
             host: PlpgsqlExecHost::Atomic {
                 storage,
                 services: services.reborrow(),

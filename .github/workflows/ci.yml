@@ -395,7 +395,6 @@ jobs:
       # The allocator returns null for an impossible size, as the system
       # allocator does; pos3ql reports that as a named error.
       TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1 allocator_may_return_null=1
-      POS3QL_TEST_HANG_SECONDS: 300
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6

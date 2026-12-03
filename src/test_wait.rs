@@ -9,24 +9,9 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Longest a fixture waits for a peer or thread before reporting a hang:
-/// 60 seconds, or `POS3QL_TEST_HANG_SECONDS` where instrumentation slows
-/// every thread down (ThreadSanitizer runs about twenty times slower).
+/// Longest a fixture waits for a peer or thread before reporting a hang.
 pub(crate) fn hang() -> Duration {
-    static HANG: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *HANG.get_or_init(|| match std::env::var("POS3QL_TEST_HANG_SECONDS") {
-        Ok(seconds) => Duration::from_secs(
-            seconds
-                .parse::<u64>()
-                .ok()
-                .filter(|seconds| *seconds > 0)
-                .unwrap_or_else(|| {
-                    panic!("POS3QL_TEST_HANG_SECONDS must be a positive number, got {seconds:?}")
-                }),
-        ),
-        Err(std::env::VarError::NotPresent) => Duration::from_secs(60),
-        Err(error) => panic!("POS3QL_TEST_HANG_SECONDS is not valid: {error}"),
-    })
+    Duration::from_secs(60)
 }
 
 /// Deadline for one fixture wait that starts now.

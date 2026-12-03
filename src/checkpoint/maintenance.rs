@@ -280,6 +280,13 @@ impl MetadataIo {
     pub(super) fn wants_write(&self) -> bool {
         self.client.pending_wants_write()
     }
+    pub(super) fn watch(
+        &mut self,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
+        self.client.watch_pending(queue, token)
+    }
     pub(super) fn cancel(&mut self) {
         self.client.cancel_request();
         self.keys.clear();

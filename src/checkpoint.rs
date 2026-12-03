@@ -2858,6 +2858,7 @@ impl Checkpointer {
             || self.commit_publication.is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn pending_block_read_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
         self.blocks
             .lock()
@@ -2865,11 +2866,19 @@ impl Checkpointer {
             .pending_read_fd(slot)
     }
 
-    pub(crate) fn pending_block_read_wants_write(&self, slot: usize) -> bool {
+    /// Watches block read slot `slot`'s socket on the reactor's queue with
+    /// `token`, under the block store's lock, so the socket stays open while
+    /// the queue acts on it. Returns whether a read is watched.
+    pub(crate) fn watch_block_read(
+        &self,
+        slot: usize,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
         self.blocks
             .lock()
             .expect("block store lock poisoned")
-            .pending_read_wants_write(slot)
+            .watch_pending_read(slot, queue, token)
     }
 
     pub(crate) fn advance_pending_block_read(
@@ -3302,57 +3311,39 @@ impl Checkpointer {
                 .map_or(0, |uploads| uploads.slots())
     }
 
-    pub(crate) fn pending_background_io_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
-        if slot == self.background_io_slots() - 1 {
-            return self.file_io.fd();
+    /// Watches background request slot `slot`'s socket on the reactor's
+    /// queue with `token`. Returns whether a request is watched.
+    pub(crate) fn watch_background_io(
+        &mut self,
+        slot: usize,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
+        let slots = self.background_io_slots();
+        if slot == slots - 1 {
+            return self.file_io.watch(queue, token);
         }
-        if slot == self.background_io_slots() - 2 {
-            return self.metadata_io.fd();
+        if slot == slots - 2 {
+            return self.metadata_io.watch(queue, token);
         }
-        if slot < self.uploads.slots() {
-            self.uploads.fd(slot)
-        } else if slot < self.uploads.slots() + self.block_uploads.slots() {
-            self.block_uploads.fd(slot - self.uploads.slots())
-        } else if slot
-            < self.uploads.slots() + self.block_uploads.slots() + self.manifest_uploads.slots()
-        {
+        let uploads = self.uploads.slots();
+        let block_uploads = self.block_uploads.slots();
+        let manifest_uploads = self.manifest_uploads.slots();
+        if slot < uploads {
+            self.uploads.watch(slot, queue, token)
+        } else if slot < uploads + block_uploads {
+            self.block_uploads.watch(slot - uploads, queue, token)
+        } else if slot < uploads + block_uploads + manifest_uploads {
             self.manifest_uploads
-                .fd(slot - self.uploads.slots() - self.block_uploads.slots())
+                .watch(slot - uploads - block_uploads, queue, token)
         } else {
             self.credential_uploads
-                .as_ref()
+                .as_mut()
                 .expect("reserved credential upload slot")
-                .fd(slot
-                    - self.uploads.slots()
-                    - self.block_uploads.slots()
-                    - self.manifest_uploads.slots())
-        }
-    }
-
-    pub(crate) fn pending_background_io_wants_write(&self, slot: usize) -> bool {
-        if slot == self.background_io_slots() - 1 {
-            return self.file_io.wants_write();
-        }
-        if slot == self.background_io_slots() - 2 {
-            return self.metadata_io.wants_write();
-        }
-        if slot < self.uploads.slots() {
-            self.uploads.wants_write(slot)
-        } else if slot < self.uploads.slots() + self.block_uploads.slots() {
-            self.block_uploads.wants_write(slot - self.uploads.slots())
-        } else if slot
-            < self.uploads.slots() + self.block_uploads.slots() + self.manifest_uploads.slots()
-        {
-            self.manifest_uploads
-                .wants_write(slot - self.uploads.slots() - self.block_uploads.slots())
-        } else {
-            self.credential_uploads
-                .as_ref()
-                .expect("reserved credential upload slot")
-                .wants_write(
-                    slot - self.uploads.slots()
-                        - self.block_uploads.slots()
-                        - self.manifest_uploads.slots(),
+                .watch(
+                    slot - uploads - block_uploads - manifest_uploads,
+                    queue,
+                    token,
                 )
         }
     }

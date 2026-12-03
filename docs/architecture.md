@@ -49,7 +49,12 @@ memory or the object-storage service. See
 A **reactor** is the event loop that waits for socket readiness and deadlines.
 Each turn it advances ready connections and a bounded amount of maintenance,
 then registers newly opened storage sockets before sleeping, so cleanup keeps
-moving on an idle server.
+moving on an idle server. A registration is always removed while its socket
+is still open: once a socket closes, its descriptor number can name a file
+another thread opened. The reactor deregisters its own sockets before closing
+them, and each storage request's socket carries its registration
+(`src/io/reactor.rs`, `Watched`), which is removed first whenever the request
+closes the socket, on any thread.
 
 SQL CPU work runs on **SQL workers**: `max_sql_workers` threads started at
 startup, of which `sql_workers` take work (a reload changes that count; see

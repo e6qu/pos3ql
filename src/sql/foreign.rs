@@ -3148,10 +3148,14 @@ pub(crate) fn connection_rows<'a>(
             valid: false,
             used_in_transaction: false,
             remote_backend_pid: 0,
-            raw_fd: None,
+            closed: None,
         };
     let mut statuses = [EMPTY; MAX_LISTED_CONNECTIONS];
-    let count = storage.foreign_connections(storage.current_connection_id(), &mut statuses);
+    let count = storage.foreign_connections(
+        storage.current_connection_id(),
+        check_connections,
+        &mut statuses,
+    );
     const NO_ROW: &[u8] = &[];
     let rows = arena
         .alloc_slice_with(count, |_| NO_ROW)
@@ -3198,11 +3202,7 @@ pub(crate) fn connection_rows<'a>(
         };
         values[2] = Datum::Bool(status.valid);
         values[3] = Datum::Bool(status.used_in_transaction);
-        values[4] = if check_connections {
-            connection_closed(status.raw_fd).map_or(Datum::Null, Datum::Bool)
-        } else {
-            Datum::Null
-        };
+        values[4] = status.closed.map_or(Datum::Null, Datum::Bool);
         values[5] = Datum::Int4(status.remote_backend_pid);
         *row = super::exec::encode_projected_pub(&values, arena)?;
     }
@@ -3212,43 +3212,6 @@ pub(crate) fn connection_rows<'a>(
 /// The most cached connections one backend lists; `max_foreign_sessions`
 /// bounds every backend's cache together.
 const MAX_LISTED_CONNECTIONS: usize = 256;
-
-/// postgres_fdw's `pgfdw_conn_check`, which PostgreSQL supports only where
-/// `poll` reports `POLLRDHUP`; elsewhere the column is NULL.
-fn connection_closed(raw_fd: Option<std::os::fd::RawFd>) -> Option<bool> {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        let Some(fd) = raw_fd else {
-            return Some(true);
-        };
-        let mut descriptor = libc::pollfd {
-            fd,
-            events: libc::POLLRDHUP,
-            revents: 0,
-        };
-        loop {
-            let result = unsafe { libc::poll(&mut descriptor, 1, 0) };
-            if result < 0
-                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
-            {
-                continue;
-            }
-            if result < 0 {
-                return Some(true);
-            }
-            return Some(
-                descriptor.revents
-                    & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)
-                    != 0,
-            );
-        }
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    {
-        let _ = raw_fd;
-        None
-    }
-}
 
 /// `postgres_fdw_disconnect(server)` and, with `None`,
 /// `postgres_fdw_disconnect_all()`: closes this backend's cached connections

@@ -262,12 +262,18 @@ impl WriterProbe {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn fd(&self) -> Option<std::os::fd::RawFd> {
         self.client.pending_fd()
     }
 
-    pub(crate) fn wants_write(&self) -> bool {
-        self.client.pending_wants_write()
+    /// Watches the control request's socket on the reactor's queue.
+    pub(crate) fn watch(
+        &mut self,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
+        self.client.watch_pending(queue, token)
     }
 
     pub(super) fn set_admission(&mut self, admission: crate::object_store::RequestAdmission) {

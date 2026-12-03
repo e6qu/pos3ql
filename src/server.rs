@@ -8,7 +8,7 @@
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -91,6 +91,53 @@ static RELOAD_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// reactor. -1 until installed.
 static SHUTDOWN_PIPE_WRITE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
+/// The self-pipe signal handlers write to. It is created once per process and
+/// never closed, so a handler can never write to a number another owner has
+/// reused, and each server reuses it instead of leaking a new pipe. Both ends
+/// are nonblocking: a full pipe already wakes the reactor, so a handler never
+/// blocks on it.
+struct SignalPipe {
+    read: OwnedFd,
+    write: OwnedFd,
+}
+
+static SIGNAL_PIPE: std::sync::OnceLock<SignalPipe> = std::sync::OnceLock::new();
+
+fn signal_pipe() -> std::io::Result<&'static SignalPipe> {
+    if let Some(pipe) = SIGNAL_PIPE.get() {
+        return Ok(pipe);
+    }
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let pipe = unsafe {
+        SignalPipe {
+            read: OwnedFd::from_raw_fd(fds[0]),
+            write: OwnedFd::from_raw_fd(fds[1]),
+        }
+    };
+    for fd in [fds[0], fds[1]] {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags < 0
+                || libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0
+                || libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
+    // Servers start one at a time (`ServerClaim`), so this pipe is the one.
+    Ok(SIGNAL_PIPE.get_or_init(|| pipe))
+}
+
+/// Discards wake-up bytes; the signal flags carry the requests.
+fn drain_signal_pipe(read: BorrowedFd<'_>) {
+    let mut buffer = [0u8; 64];
+    while unsafe { libc::read(read.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) } > 0 {}
+}
+
 /// Signals and the self-pipe above are process-wide, so a process runs one
 /// server at a time: a second `Server::new` fails rather than take them over.
 static SERVER_CLAIMED: AtomicBool = AtomicBool::new(false);
@@ -166,11 +213,14 @@ pub struct Server {
     /// Server-side TLS configuration, built at startup when `tls_on`.
     tls_config: Option<std::sync::Arc<rustls::ServerConfig>>,
     /// Read end of the shutdown self-pipe.
-    shutdown_read: i32,
-    /// One registered socket per fixed durable-block GET slot.
-    block_read_fds: FixedVec<Option<i32>>,
-    background_io_fds: FixedVec<Option<i32>>,
-    writer_probe_fd: Option<i32>,
+    shutdown_read: BorrowedFd<'static>,
+    /// Fixed durable-block GET slots and background request slots. Each
+    /// request's socket carries its own registration (`io::Watched`), so the
+    /// reactor never holds a number its owner may already have closed.
+    block_read_slots: usize,
+    background_io_slots: usize,
+    /// Whether the last reconciliation watched a block read.
+    block_reads_watched: bool,
     read_capacity_generation: u64,
     subscriptions: FixedVec<SubscriptionWorker>,
     operations_listener: Option<TcpListener>,
@@ -562,10 +612,13 @@ struct SubscriptionWorker {
     bootstrap: SubscriptionBootstrapWork,
     name: Option<crate::storage::SqlName>,
     definition: Option<SubscriptionBinding>,
-    registered_fd: Option<i32>,
+    /// Whether `client`'s socket is registered on the reactor. The worker
+    /// deregisters it before the client closes it.
+    registered: bool,
     want_write: bool,
     retry_at: Option<std::time::Instant>,
-    registered_sql_fd: Option<i32>,
+    /// Whether `sql`'s socket is registered on the reactor.
+    sql_registered: bool,
     sql_want_write: bool,
     /// The client runs DROP SUBSCRIPTION's publisher slot drop.
     slot_drop: bool,
@@ -1058,9 +1111,6 @@ impl Server {
                     .saturating_add(OPERATIONS_REQUEST_BYTES)
                     .saturating_add(OPERATIONS_RESPONSE_BYTES),
             ),
-            block_reads
-                .saturating_add(background_io)
-                .saturating_mul(core::mem::size_of::<Option<i32>>()),
             Self::extra_budget_bytes(config),
         ]
         .into_iter()
@@ -1154,11 +1204,11 @@ impl Server {
             }
         })?;
         reactor
-            .register_read(listener.as_raw_fd(), LISTENER_TOKEN)
+            .register_read(listener.as_fd(), LISTENER_TOKEN)
             .map_err(|e| ServerSetupError::Io("register listener", e))?;
         if let Some(listener) = &operations_listener {
             reactor
-                .register_read(listener.as_raw_fd(), OPERATIONS_LISTENER_TOKEN)
+                .register_read(listener.as_fd(), OPERATIONS_LISTENER_TOKEN)
                 .map_err(|e| ServerSetupError::Io("register operations listener", e))?;
         }
 
@@ -1178,9 +1228,6 @@ impl Server {
                 .push(None)
                 .expect("sized to query_workspace_slots");
         }
-        let mut block_read_fds = FixedVec::new(budget, "block_read_fds", block_read_slots)?;
-        let mut background_io_fds =
-            FixedVec::new(budget, "background_io_fds", background_io_slots)?;
         let mut engine = Engine::new(config, budget)?;
         // The reactor selects no query workspace: each step selects the one
         // its connection leased, on its worker's handle.
@@ -1210,16 +1257,6 @@ impl Server {
                 .map_err(|error| {
                     ServerSetupError::Io("subscription TLS", std::io::Error::other(error))
                 })?;
-        for _ in 0..block_read_slots {
-            block_read_fds
-                .push(None)
-                .expect("sized from object_store_get_slots");
-        }
-        for _ in 0..background_io_slots {
-            background_io_fds
-                .push(None)
-                .expect("configured background I/O slots");
-        }
         for i in (0..max_conns as u32).rev() {
             slots
                 .push(Slot {
@@ -1291,10 +1328,10 @@ impl Server {
                     },
                     name: None,
                     definition: None,
-                    registered_fd: None,
+                    registered: false,
                     want_write: false,
                     retry_at: None,
-                    registered_sql_fd: None,
+                    sql_registered: false,
                     sql_want_write: false,
                     slot_drop: false,
                     connect: None,
@@ -1346,21 +1383,11 @@ impl Server {
         }
 
         // Self-pipe for graceful shutdown, woken by the signal handler.
-        let mut pipe_fds = [0i32; 2];
-        if unsafe { libc::pipe(pipe_fds.as_mut_ptr()) } != 0 {
-            return Err(ServerSetupError::Io(
-                "shutdown pipe",
-                std::io::Error::last_os_error(),
-            ));
-        }
-        // Non-blocking read end.
-        unsafe {
-            let flags = libc::fcntl(pipe_fds[0], libc::F_GETFL);
-            libc::fcntl(pipe_fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK);
-        }
-        SHUTDOWN_PIPE_WRITE.store(pipe_fds[1], Ordering::SeqCst);
+        let pipe = signal_pipe().map_err(|e| ServerSetupError::Io("shutdown pipe", e))?;
+        drain_signal_pipe(pipe.read.as_fd());
+        SHUTDOWN_PIPE_WRITE.store(pipe.write.as_raw_fd(), Ordering::SeqCst);
         reactor
-            .register_read_oneshot(pipe_fds[0], SHUTDOWN_TOKEN)
+            .register_read(pipe.read.as_fd(), SHUTDOWN_TOKEN)
             .map_err(|e| ServerSetupError::Io("register shutdown pipe", e))?;
         SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
         RELOAD_REQUESTED.store(false, Ordering::SeqCst);
@@ -1462,10 +1489,10 @@ impl Server {
             refusal,
             auth,
             tls_config,
-            shutdown_read: pipe_fds[0],
-            block_read_fds,
-            background_io_fds,
-            writer_probe_fd: None,
+            shutdown_read: pipe.read.as_fd(),
+            block_read_slots,
+            background_io_slots,
+            block_reads_watched: false,
             read_capacity_generation: 0,
             subscriptions,
             operations_listener,
@@ -1620,12 +1647,8 @@ impl Server {
             for i in 0..n {
                 let event = self.reactor.event(i);
                 if event.token == SHUTDOWN_TOKEN {
-                    // Drain the pipe; the flag is already set.
-                    let mut buffer = [0u8; 64];
-                    while unsafe {
-                        libc::read(self.shutdown_read, buffer.as_mut_ptr().cast(), buffer.len())
-                    } > 0
-                    {}
+                    // The flag is already set.
+                    drain_signal_pipe(self.shutdown_read);
                 } else if event.token == LISTENER_TOKEN {
                     self.accept_pending();
                 } else if event.token == OPERATIONS_LISTENER_TOKEN {
@@ -1665,10 +1688,6 @@ impl Server {
             if let Some(probe) = self.engine.maintenance().writer_probe() {
                 probe.advance(Instant::now());
             }
-            // Reconcile a cancelled control descriptor before other clients
-            // can open sockets and reuse its integer descriptor.
-            self.sync_writer_probe_interest()
-                .during("reconcile the writer probe")?;
             self.advance_operations_probes();
             self.drain_query_dispatches();
             if publication_ready {
@@ -1721,7 +1740,7 @@ impl Server {
                         .during("reconcile subscriptions")?;
                     for slot in 0..server.subscriptions.len() {
                         let worker = &server.subscriptions[slot];
-                        if worker.registered_fd.is_some()
+                        if worker.registered
                             && !worker.apply.awaiting_durability()
                             && worker.client.has_buffered_frame()
                         {
@@ -1749,7 +1768,7 @@ impl Server {
                 self.wake_io_waiters();
                 had_responses |= self.finish_response_batch(None);
             }
-            if self.block_read_fds.iter().all(Option::is_none) {
+            if !self.block_reads_watched {
                 self.engine.enable_async_block_reads();
             }
             // Active checkpoint and compaction work advances even on an
@@ -1802,9 +1821,13 @@ impl Server {
             b"shutdown requested, draining
 ",
         );
-        let _ = self.reactor.deregister(self.listener.as_raw_fd());
-        if let Some(listener) = &self.operations_listener {
-            let _ = self.reactor.deregister(listener.as_raw_fd());
+        if let Err(error) = self.reactor.deregister(self.listener.as_fd()) {
+            log_io("deregister listener", &error);
+        }
+        if let Some(listener) = &self.operations_listener
+            && let Err(error) = self.reactor.deregister(listener.as_fd())
+        {
+            log_io("deregister operations listener", &error);
         }
         for index in 0..self.operations_slots.len() {
             if self.operations_slots[index].stream.is_some() {
@@ -1887,7 +1910,6 @@ impl Server {
         let slot = &mut self.slots[index as usize];
         let id = self.next_conn_id;
         self.next_conn_id = self.next_conn_id.wrapping_add(1).max(1);
-        let fd = stream.as_raw_fd();
         if let Err(e) = slot.conn.open(stream, id) {
             log_io("configure connection socket", &e);
             self.free.push(index).expect("slot was just taken");
@@ -1896,7 +1918,10 @@ impl Server {
         slot.want_read = true;
         slot.want_write = false;
         let token = token_for(index, slot.generation);
-        if let Err(e) = self.reactor.register_read(fd, token) {
+        if let Err(e) = self
+            .reactor
+            .register_read(slot.conn.stream().as_fd(), token)
+        {
             log_io("register connection", &e);
             slot.conn.close();
             slot.generation = slot.generation.wrapping_add(1);
@@ -1976,9 +2001,11 @@ impl Server {
         if !slot.want_read {
             return false;
         }
-        let fd = slot.conn.stream().as_raw_fd();
         let token = token_for(index as u32, slot.generation);
-        match self.reactor.set_read_interest(fd, token, false) {
+        match self
+            .reactor
+            .set_read_interest(slot.conn.stream().as_fd(), token, false)
+        {
             Ok(()) => {
                 slot.want_read = false;
                 true
@@ -2132,9 +2159,11 @@ impl Server {
             if slot.want_read {
                 return;
             }
-            let fd = slot.conn.stream().as_raw_fd();
             let token = token_for(index as u32, slot.generation);
-            match self.reactor.set_read_interest(fd, token, true) {
+            match self
+                .reactor
+                .set_read_interest(slot.conn.stream().as_fd(), token, true)
+            {
                 Ok(()) => {
                     slot.want_read = true;
                     return;
@@ -2197,9 +2226,12 @@ impl Server {
                 let slot = &mut self.slots[index];
                 let read_desired = slot.conn.wants_read();
                 if read_desired != slot.want_read {
-                    let fd = slot.conn.stream().as_raw_fd();
                     let token = token_for(index as u32, slot.generation);
-                    match self.reactor.set_read_interest(fd, token, read_desired) {
+                    match self.reactor.set_read_interest(
+                        slot.conn.stream().as_fd(),
+                        token,
+                        read_desired,
+                    ) {
                         Ok(()) => slot.want_read = read_desired,
                         Err(e) => {
                             log_io("set read interest", &e);
@@ -2210,9 +2242,12 @@ impl Server {
                 }
                 let desired = slot.conn.wants_write();
                 if desired != slot.want_write {
-                    let fd = slot.conn.stream().as_raw_fd();
                     let token = token_for(index as u32, slot.generation);
-                    match self.reactor.set_write_interest(fd, token, desired) {
+                    match self.reactor.set_write_interest(
+                        slot.conn.stream().as_fd(),
+                        token,
+                        desired,
+                    ) {
                         Ok(()) => slot.want_write = desired,
                         Err(e) => {
                             log_io("set write interest", &e);
@@ -2371,127 +2406,58 @@ impl Server {
         Ok(completed)
     }
 
-    /// Reconciles every fixed object-read slot with the reactor. Registration
-    /// failures surface from the loop; a parked query must never wait on an
-    /// unobserved descriptor.
+    /// Reconciles every fixed object-read slot with the reactor. Each slot
+    /// registers its own socket, under the block store's lock, so the socket
+    /// is open whenever the queue acts on it. Registration failures surface
+    /// from the loop; a parked query must never wait on an unobserved
+    /// descriptor.
     fn sync_block_read_interest(&mut self) -> std::io::Result<()> {
         assert_eq!(
-            self.block_read_fds.len(),
+            self.block_read_slots,
             self.engine.maintenance().block_read_slots()
         );
-        for slot in 0..self.block_read_fds.len() {
-            let wanted = self.engine.maintenance().pending_block_read_fd(slot);
-            match (self.block_read_fds[slot], wanted) {
-                (Some(registered), Some(fd)) if registered == fd => {
-                    // A completed or cancelled GET can close `registered` and
-                    // the next connection may receive the same integer fd.
-                    // EV_ADD is idempotent for a live registration and
-                    // recreates the filter after that close.
-                    self.reactor
-                        .register_read(fd, BLOCK_IO_TOKEN - slot as u64)?;
-                }
-                (registered, wanted) => {
-                    if let Some(fd) = registered {
-                        self.reactor
-                            .deregister_owned(fd, BLOCK_IO_TOKEN - slot as u64)?;
-                    }
-                    if let Some(fd) = wanted {
-                        self.reactor
-                            .register_read(fd, BLOCK_IO_TOKEN - slot as u64)?;
-                    }
-                    self.block_read_fds[slot] = wanted;
-                }
-            }
-            if let Some(fd) = wanted {
-                self.reactor.set_write_interest(
-                    fd,
-                    BLOCK_IO_TOKEN - slot as u64,
-                    self.engine
-                        .maintenance()
-                        .pending_block_read_wants_write(slot),
-                )?;
-            }
+        let mut watched = false;
+        for slot in 0..self.block_read_slots {
+            watched |= self.engine.maintenance().watch_block_read(
+                slot,
+                self.reactor.queue(),
+                BLOCK_IO_TOKEN - slot as u64,
+            )?;
         }
+        self.block_reads_watched = watched;
         Ok(())
     }
 
     fn sync_background_io_interest(&mut self) -> std::io::Result<()> {
         assert_eq!(
-            self.background_io_fds.len(),
+            self.background_io_slots,
             self.engine.maintenance().background_io_slots()
         );
-        for slot in 0..self.background_io_fds.len() {
-            let wanted = self.engine.maintenance().pending_background_io_fd(slot);
-            let token = BLOCK_IO_TOKEN - (self.block_read_fds.len() + slot) as u64;
-            match (self.background_io_fds[slot], wanted) {
-                (Some(old), Some(fd)) if old == fd => {
-                    self.reactor.register_read(fd, token)?;
-                }
-                (registered, wanted) => {
-                    if let Some(fd) = registered {
-                        self.reactor.deregister_owned(fd, token)?;
-                    }
-                    if let Some(fd) = wanted {
-                        self.reactor.register_read(fd, token)?;
-                    }
-                    self.background_io_fds[slot] = wanted;
-                }
-            }
-            if let Some(fd) = wanted {
-                self.reactor.set_write_interest(
-                    fd,
-                    token,
-                    self.engine
-                        .maintenance()
-                        .pending_background_io_wants_write(slot),
-                )?;
-            }
+        for slot in 0..self.background_io_slots {
+            let token = BLOCK_IO_TOKEN - (self.block_read_slots + slot) as u64;
+            self.engine
+                .maintenance()
+                .watch_background_io(slot, self.reactor.queue(), token)?;
         }
         Ok(())
     }
 
     fn sync_writer_probe_interest(&mut self) -> std::io::Result<()> {
-        let wanted = self
-            .engine
-            .maintenance()
-            .writer_probe()
-            .and_then(|probe| probe.fd());
-        match (self.writer_probe_fd, wanted) {
-            (Some(old), Some(fd)) if old == fd => {
-                self.reactor.register_read(fd, WRITER_PROBE_TOKEN)?;
-            }
-            (registered, wanted) => {
-                if let Some(fd) = registered {
-                    self.reactor.deregister_owned(fd, WRITER_PROBE_TOKEN)?;
-                }
-                if let Some(fd) = wanted {
-                    self.reactor.register_read(fd, WRITER_PROBE_TOKEN)?;
-                }
-                self.writer_probe_fd = wanted;
-            }
-        }
-        if let Some(fd) = wanted {
-            let writable = self
-                .engine
-                .maintenance()
-                .writer_probe()
-                .expect("reserved probe")
-                .wants_write();
-            self.reactor
-                .set_write_interest(fd, WRITER_PROBE_TOKEN, writable)?;
+        if let Some(probe) = self.engine.maintenance().writer_probe() {
+            probe.watch(self.reactor.queue(), WRITER_PROBE_TOKEN)?;
         }
         Ok(())
     }
 
     fn background_io_slot(&self, token: u64) -> Option<usize> {
         let offset = BLOCK_IO_TOKEN.checked_sub(token)? as usize;
-        let slot = offset.checked_sub(self.block_read_fds.len())?;
-        (slot < self.background_io_fds.len()).then_some(slot)
+        let slot = offset.checked_sub(self.block_read_slots)?;
+        (slot < self.background_io_slots).then_some(slot)
     }
 
     fn block_slot(&self, token: u64) -> Option<usize> {
         let slot = BLOCK_IO_TOKEN.checked_sub(token)? as usize;
-        (slot < self.block_read_fds.len()).then_some(slot)
+        (slot < self.block_read_slots).then_some(slot)
     }
 
     fn subscription_slot(&self, token: u64) -> Option<(usize, bool)> {
@@ -2506,18 +2472,27 @@ impl Server {
         SUBSCRIPTION_TOKEN_BASE + (slot * 2 + usize::from(sql)) as u64
     }
 
-    fn unbind_subscription(&mut self, slot: usize) {
+    /// Removes a worker client's registration while its socket is open,
+    /// before the client closes it.
+    fn deregister_subscription_client(&mut self, slot: usize, sql: bool) {
         let worker = &mut self.subscriptions[slot];
-        if let Some(fd) = worker.registered_fd.take() {
-            let _ = self
-                .reactor
-                .deregister_owned(fd, Self::subscription_token(slot, false));
+        let (client, registered) = if sql {
+            (&worker.sql, &mut worker.sql_registered)
+        } else {
+            (&worker.client, &mut worker.registered)
+        };
+        if !std::mem::take(registered) {
+            return;
         }
-        if let Some(fd) = worker.registered_sql_fd.take() {
-            let _ = self
-                .reactor
-                .deregister_owned(fd, Self::subscription_token(slot, true));
+        if let Err(error) = self.reactor.deregister(client.as_fd()) {
+            log_io("deregister subscription connection", &error);
         }
+    }
+
+    fn unbind_subscription(&mut self, slot: usize) {
+        self.deregister_subscription_client(slot, false);
+        self.deregister_subscription_client(slot, true);
+        let worker = &mut self.subscriptions[slot];
         worker.apply.stop(&mut self.engine);
         worker.client.unbind();
         worker.sql.unbind();
@@ -2579,10 +2554,11 @@ impl Server {
                 {
                     Ok(()) => {
                         worker.slot_drop = true;
-                        let fd = worker.client.raw_fd();
-                        self.reactor
-                            .register_read(fd, Self::subscription_token(slot, false))?;
-                        worker.registered_fd = Some(fd);
+                        self.reactor.register_read(
+                            worker.client.as_fd(),
+                            Self::subscription_token(slot, false),
+                        )?;
+                        worker.registered = true;
                         self.sync_subscription_interest(slot)?;
                     }
                     Err(error) => {
@@ -2698,10 +2674,11 @@ impl Server {
                             worker.name = Some(runtime.stream.name());
                             worker.definition = Some(runtime.into());
                             worker.retry_at = None;
-                            let fd = worker.client.raw_fd();
-                            self.reactor
-                                .register_read(fd, Self::subscription_token(slot, false))?;
-                            worker.registered_fd = Some(fd);
+                            self.reactor.register_read(
+                                worker.client.as_fd(),
+                                Self::subscription_token(slot, false),
+                            )?;
+                            worker.registered = true;
                             self.sync_subscription_interest(slot)?;
                         }
                         Err(_) => {
@@ -2718,18 +2695,21 @@ impl Server {
 
     fn sync_subscription_interest(&mut self, slot: usize) -> std::io::Result<()> {
         let worker = &mut self.subscriptions[slot];
-        let Some(fd) = worker.registered_fd else {
+        if !worker.registered {
             return Ok(());
-        };
+        }
         self.reactor.set_read_interest(
-            fd,
+            worker.client.as_fd(),
             Self::subscription_token(slot, false),
             !worker.apply.awaiting_durability(),
         )?;
         let wanted = worker.client.wants_write();
         if wanted != worker.want_write {
-            self.reactor
-                .set_write_interest(fd, Self::subscription_token(slot, false), wanted)?;
+            self.reactor.set_write_interest(
+                worker.client.as_fd(),
+                Self::subscription_token(slot, false),
+                wanted,
+            )?;
             worker.want_write = wanted;
         }
         Ok(())
@@ -2737,13 +2717,16 @@ impl Server {
 
     fn sync_subscription_sql_interest(&mut self, slot: usize) -> std::io::Result<()> {
         let worker = &mut self.subscriptions[slot];
-        let Some(fd) = worker.registered_sql_fd else {
+        if !worker.sql_registered {
             return Ok(());
-        };
+        }
         let wanted = worker.sql.wants_write();
         if wanted != worker.sql_want_write {
-            self.reactor
-                .set_write_interest(fd, Self::subscription_token(slot, true), wanted)?;
+            self.reactor.set_write_interest(
+                worker.sql.as_fd(),
+                Self::subscription_token(slot, true),
+                wanted,
+            )?;
             worker.sql_want_write = wanted;
         }
         Ok(())
@@ -2805,14 +2788,10 @@ impl Server {
         slot: usize,
         copied_tables: bool,
     ) -> Result<bool, ()> {
-        let worker = &mut self.subscriptions[slot];
-        let binding = worker.definition.ok_or(())?;
+        let binding = self.subscriptions[slot].definition.ok_or(())?;
         if binding.drop_bootstrap_slot {
-            if let Some(fd) = worker.registered_fd.take() {
-                let _ = self
-                    .reactor
-                    .deregister_owned(fd, Self::subscription_token(slot, false));
-            }
+            self.deregister_subscription_client(slot, false);
+            let worker = &mut self.subscriptions[slot];
             worker.client.unbind();
             worker
                 .client
@@ -2821,15 +2800,15 @@ impl Server {
                     binding.bootstrap_slot.ok_or(())?,
                 )
                 .map_err(|_| ())?;
-            let fd = worker.client.raw_fd();
             self.reactor
-                .register_read(fd, Self::subscription_token(slot, false))
+                .register_read(worker.client.as_fd(), Self::subscription_token(slot, false))
                 .map_err(|_| ())?;
-            worker.registered_fd = Some(fd);
+            worker.registered = true;
             worker.want_write = false;
             worker.bootstrap.stage = SubscriptionBootstrapStage::DroppingSyncSlot;
             return Ok(false);
         }
+        let worker = &mut self.subscriptions[slot];
         let snapshot = worker.bootstrap.snapshot.ok_or(())?;
         let result = if copied_tables {
             worker
@@ -2890,16 +2869,16 @@ impl Server {
                     found: 0,
                 });
                 if sql {
-                    let fd = worker.sql.raw_fd();
                     self.reactor
-                        .register_read(fd, Self::subscription_token(slot, true))?;
-                    self.subscriptions[slot].registered_sql_fd = Some(fd);
+                        .register_read(worker.sql.as_fd(), Self::subscription_token(slot, true))?;
+                    worker.sql_registered = true;
                     self.sync_subscription_sql_interest(slot)?;
                 } else {
-                    let fd = worker.client.raw_fd();
-                    self.reactor
-                        .register_read(fd, Self::subscription_token(slot, false))?;
-                    self.subscriptions[slot].registered_fd = Some(fd);
+                    self.reactor.register_read(
+                        worker.client.as_fd(),
+                        Self::subscription_token(slot, false),
+                    )?;
+                    worker.registered = true;
                     self.sync_subscription_interest(slot)?;
                 }
             }
@@ -3186,7 +3165,7 @@ impl Server {
 
     fn buffered_subscription_work(&self) -> bool {
         self.subscriptions.iter().any(|worker| {
-            worker.registered_fd.is_some()
+            worker.registered
                 && !worker.apply.awaiting_durability()
                 && worker.client.has_buffered_frame()
         })
@@ -3298,15 +3277,14 @@ impl Server {
                     .endpoint;
                 match worker.sql.bind_sql(endpoint.connection()) {
                     Ok(()) => {
-                        let fd = worker.sql.raw_fd();
                         if self
                             .reactor
-                            .register_read(fd, Self::subscription_token(slot, true))
+                            .register_read(worker.sql.as_fd(), Self::subscription_token(slot, true))
                             .is_err()
                         {
                             failed = true;
                         } else {
-                            worker.registered_sql_fd = Some(fd);
+                            worker.sql_registered = true;
                             worker.bootstrap.snapshot = Some(snapshot);
                             worker.bootstrap.stage = SubscriptionBootstrapStage::ConnectingSql;
                         }
@@ -3785,9 +3763,11 @@ impl Server {
         }
         let read_desired = slot.conn.wants_read();
         if read_desired != slot.want_read {
-            let fd = slot.conn.stream().as_raw_fd();
             let token = token_for(index as u32, slot.generation);
-            match self.reactor.set_read_interest(fd, token, read_desired) {
+            match self
+                .reactor
+                .set_read_interest(slot.conn.stream().as_fd(), token, read_desired)
+            {
                 Ok(()) => slot.want_read = read_desired,
                 Err(e) => {
                     log_io("set read interest", &e);
@@ -3798,9 +3778,11 @@ impl Server {
         }
         let desired = slot.conn.wants_write();
         if desired != slot.want_write {
-            let fd = slot.conn.stream().as_raw_fd();
             let token = token_for(index as u32, slot.generation);
-            match self.reactor.set_write_interest(fd, token, desired) {
+            match self
+                .reactor
+                .set_write_interest(slot.conn.stream().as_fd(), token, desired)
+            {
                 Ok(()) => slot.want_write = desired,
                 Err(e) => {
                     log_io("set write interest", &e);
@@ -3819,7 +3801,9 @@ impl Server {
             let handoff = self.query_workspaces.cancel(index);
             let slot = &mut self.slots[index];
             if let Some(stream) = slot.conn.close() {
-                let _ = self.reactor.deregister(stream.as_raw_fd());
+                if let Err(error) = self.reactor.deregister(stream.as_fd()) {
+                    log_io("deregister connection", &error);
+                }
                 drop(stream);
             }
             slot.want_read = false;
@@ -3857,10 +3841,11 @@ impl Server {
         }
         let slot = &mut self.slots[index];
         if let Some(stream) = slot.conn.close() {
-            // Closing the fd drops its kqueue registrations; an explicit
-            // deregister first keeps the reactor's view tidy and catches
-            // double-release bugs in debug runs.
-            let _ = self.reactor.deregister(stream.as_raw_fd());
+            // Deregister while the socket is open: once it closes, its
+            // number may name another owner's file.
+            if let Err(error) = self.reactor.deregister(stream.as_fd()) {
+                log_io("deregister connection", &error);
+            }
             drop(stream);
         }
         slot.generation = slot.generation.wrapping_add(1);
@@ -3957,14 +3942,13 @@ impl Server {
                 self.operations_metrics.http_errors.saturating_add(1);
             return;
         };
-        let fd = stream.as_raw_fd();
         let slot = &mut self.operations_slots[index as usize];
         slot.request.clear();
         slot.response.clear();
-        slot.stream = Some(stream);
+        let stream = slot.stream.insert(stream);
         if let Err(error) = self
             .reactor
-            .register_read(fd, Self::operations_token(index as usize))
+            .register_read(stream.as_fd(), Self::operations_token(index as usize))
         {
             log_io("register operational connection", &error);
             self.release_operations(index as usize);
@@ -3986,16 +3970,16 @@ impl Server {
                 match read {
                     Ok(0) => {
                         // A complete HTTP request may half-close its send side.
-                        let fd = self.operations_slots[index]
+                        let stream = self.operations_slots[index]
                             .stream
                             .as_ref()
-                            .unwrap()
-                            .as_raw_fd();
-                        if self
-                            .reactor
-                            .set_read_interest(fd, Self::operations_token(index), false)
-                            .is_err()
-                        {
+                            .expect("open operational slot");
+                        if let Err(error) = self.reactor.set_read_interest(
+                            stream.as_fd(),
+                            Self::operations_token(index),
+                            false,
+                        ) {
+                            log_io("suspend operational request reads", &error);
                             self.release_operations(index);
                         }
                     }
@@ -4630,15 +4614,14 @@ pos3ql_sql_workers_reload_failures_total {}\n\
                 b"HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
             );
         }
-        let fd = slot
-            .stream
-            .as_ref()
-            .expect("open operational slot")
-            .as_raw_fd();
+        let fd = slot.stream.as_ref().expect("open operational slot").as_fd();
         let token = Self::operations_token(index);
-        if self.reactor.set_read_interest(fd, token, false).is_err()
-            || self.reactor.set_write_interest(fd, token, true).is_err()
+        if let Err(error) = self
+            .reactor
+            .set_read_interest(fd, token, false)
+            .and_then(|()| self.reactor.set_write_interest(fd, token, true))
         {
+            log_io("set operational response interest", &error);
             self.release_operations(index);
         }
     }
@@ -4669,8 +4652,10 @@ pos3ql_sql_workers_reload_failures_total {}\n\
     fn release_operations(&mut self, index: usize) {
         self.cancel_operations_probe(index);
         let slot = &mut self.operations_slots[index];
-        if let Some(stream) = slot.stream.take() {
-            let _ = self.reactor.deregister(stream.as_raw_fd());
+        if let Some(stream) = slot.stream.take()
+            && let Err(error) = self.reactor.deregister(stream.as_fd())
+        {
+            log_io("deregister operational connection", &error);
         }
         slot.request.clear();
         slot.response.clear();

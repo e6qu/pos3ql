@@ -1,6 +1,5 @@
 //! Startup-reserved request ownership for concurrent object uploads.
 
-use std::os::fd::RawFd;
 use std::time::{Duration, Instant};
 
 use crate::config::Config;
@@ -501,14 +500,19 @@ impl Uploads {
         self.slots.len()
     }
 
-    pub(crate) fn fd(&self, index: usize) -> Option<RawFd> {
+    #[cfg(test)]
+    pub(crate) fn fd(&self, index: usize) -> Option<std::os::fd::RawFd> {
         self.slots.get(index)?.client.pending_fd()
     }
 
-    pub(crate) fn wants_write(&self, index: usize) -> bool {
-        self.slots
-            .get(index)
-            .is_some_and(|slot| slot.client.pending_wants_write())
+    /// Watches slot `index`'s request socket; see [`Client::watch_pending`].
+    pub(crate) fn watch(
+        &mut self,
+        index: usize,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
+        self.slots[index].client.watch_pending(queue, token)
     }
 
     pub(crate) fn next_deadline(&self) -> Option<Instant> {

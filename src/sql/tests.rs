@@ -98619,7 +98619,12 @@ fn check_cleanup_during_download(
         .pending_block_read_fd(0)
         .expect("GET is suspended");
     let mut reactor = Reactor::new(&mut io_budget, 4).unwrap();
-    reactor.register_read(fd, 7).unwrap();
+    assert!(
+        engine
+            .test_maintenance()
+            .watch_block_read(0, reactor.queue(), 7)
+            .unwrap()
+    );
     crate::mem::guard::forbid_alloc(|| {
         engine.test_maintenance().begin_checkpoint_cleanup(lsn);
         assert!(engine.test_maintenance().checkpoint_can_progress());

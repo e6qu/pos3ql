@@ -143,6 +143,7 @@ fn parse_port(port: &str) -> Result<(), &'static str> {
 }
 
 use super::traffic::Operation;
+use crate::io::{Interest, ReadinessQueue, Watched};
 use crate::object_store::tls;
 
 pub struct S3Client {
@@ -156,7 +157,8 @@ pub struct S3Client {
     region: String,
     credentials: Credentials,
     addressing: ObjectStoreAddressing,
-    stream: Option<tls::Transport>,
+    /// Dropping the transport removes its reactor registration first.
+    stream: Option<Watched<tls::Transport>>,
     /// TLS client state when object-store TLS is on (built at startup).
     tls_context: Option<tls::TlsContext>,
     head: FixedBuf,
@@ -465,7 +467,7 @@ impl S3Client {
             || self
                 .stream
                 .as_ref()
-                .is_some_and(tls::Transport::wants_write)
+                .is_some_and(|stream| stream.wants_write())
     }
 
     fn begin_nonblocking(
@@ -497,7 +499,7 @@ impl S3Client {
                     kind: error.kind(),
                     detail: StackStr::new(),
                 })?;
-            self.stream = Some(match &self.tls_context {
+            self.stream = Some(Watched::new(match &self.tls_context {
                 Some(context) => tls::Transport::tls(stream, &context.config, &context.server_name)
                     .map_err(|error| S3Error::Io {
                         context: "tls",
@@ -505,7 +507,7 @@ impl S3Client {
                         detail: StackStr::new(),
                     })?,
                 None => tls::Transport::plain(stream),
-            });
+            }));
         }
         self.stream
             .as_ref()
@@ -637,13 +639,41 @@ impl S3Client {
         self.pending.is_some()
     }
 
-    /// The socket of the owned request, for reactor registration.
+    /// The socket of the owned request, for the owner's own readiness wait.
     pub fn pending_fd(&self) -> Option<std::os::fd::RawFd> {
         if self.pending.is_some() {
             self.stream.as_ref().map(|s| s.raw_fd())
         } else {
             None
         }
+    }
+
+    /// Watches the owned request's socket on `queue` with `token`, or stops
+    /// watching an idle connection. The registration lives with the socket,
+    /// so closing it cannot strand a registration. Returns whether a request
+    /// is watched.
+    pub(crate) fn watch_pending(
+        &mut self,
+        queue: &ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
+        let write = self.pending_wants_write();
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(false);
+        };
+        if self.pending.is_none() {
+            stream.unwatch()?;
+            return Ok(false);
+        }
+        stream.watch(
+            queue,
+            Interest {
+                token,
+                read: true,
+                write,
+            },
+        )?;
+        Ok(true)
     }
 
     /// Cancels an owned request by closing its transport. A sent write may
@@ -1389,11 +1419,11 @@ impl S3Client {
                 .set_write_timeout(Some(IO_TIMEOUT))
                 .map_err(io("timeout"))?;
             stream.set_nodelay(true).map_err(io("nodelay"))?;
-            self.stream = Some(match &self.tls_context {
+            self.stream = Some(Watched::new(match &self.tls_context {
                 Some(context) => tls::Transport::tls(stream, &context.config, &context.server_name)
                     .map_err(io("tls"))?,
                 None => tls::Transport::plain(stream),
-            });
+            }));
         }
         let stream = self.stream.as_mut().expect("connected above");
         if let Err(e) = stream.write_all(self.head.readable()) {
@@ -2677,9 +2707,7 @@ mod tests {
             std::thread::yield_now();
         }
         let mut reactor = crate::io::Reactor::new(&mut budget, 1).unwrap();
-        reactor
-            .register_read(client.pending_fd().expect("pending chunked GET"), 1)
-            .unwrap();
+        assert!(client.watch_pending(reactor.queue(), 1).unwrap());
         for index in 0..8 {
             assert_eq!(
                 received.recv_timeout(crate::test_wait::HANG).unwrap(),
@@ -2707,6 +2735,49 @@ mod tests {
         assert_eq!(client.body_bytes(), b"hello");
         assert!(!client.has_pending());
         server.join().unwrap();
+    }
+
+    /// Cancelling a watched request closes its socket, and the registration
+    /// goes first, while the socket is still open. A held duplicate keeps the
+    /// socket's file alive (epoll would otherwise keep reporting it), yet the
+    /// reactor reports nothing for the request's token, and reconciling the
+    /// slot afterwards changes nothing on the queue.
+    #[test]
+    fn cancelled_request_removes_its_watch_before_closing() {
+        use std::os::fd::FromRawFd;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = test_config(listener.local_addr().unwrap().port());
+        let mut budget = Budget::new(1 << 20);
+        let mut client = S3Client::new(&config, &mut budget).unwrap();
+        client.enable_async_gets();
+        assert!(matches!(
+            client.get("cancelled", None),
+            Err(S3Error::WouldBlock)
+        ));
+        let (mut peer, _) = listener.accept().unwrap();
+        let mut reactor = crate::io::Reactor::new(&mut budget, 2).unwrap();
+        let queue = reactor.queue().clone();
+        assert!(client.watch_pending(&queue, 5).unwrap());
+        let socket = client.pending_fd().expect("pending GET");
+        let duplicate = unsafe { libc::fcntl(socket, libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(duplicate >= 0, "{}", std::io::Error::last_os_error());
+        let duplicate = unsafe { std::net::TcpStream::from_raw_fd(duplicate) };
+
+        let changes = queue.changes();
+        client.clear_pending();
+        assert_eq!(queue.changes(), changes + 1, "the close removes the watch");
+        assert!(!client.watch_pending(&queue, 5).unwrap());
+        assert_eq!(queue.changes(), changes + 1, "reconciling changes nothing");
+        peer.write_all(b"HTTP/1.1 200 OK\r\n").unwrap();
+        crate::mem::guard::forbid_alloc(|| {
+            assert!(
+                reactor
+                    .wait(Some(std::time::Duration::from_millis(50)))
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+        drop(duplicate);
     }
 
     #[test]

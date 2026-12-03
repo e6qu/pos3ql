@@ -8,7 +8,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::Arc;
 
 use crate::mem::guard;
@@ -51,10 +51,7 @@ impl Transport {
     }
 
     pub(crate) fn raw_fd(&self) -> std::os::fd::RawFd {
-        match self {
-            Transport::Plain(s) => s.as_ref().expect("live plain transport").as_raw_fd(),
-            Transport::Tls(t) => t.as_ref().expect("live session").sock.as_raw_fd(),
-        }
+        self.as_fd().as_raw_fd()
     }
 
     pub(crate) fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
@@ -176,6 +173,15 @@ impl Transport {
         Ok(Transport::Tls(Some(guard::tls_scope(|| {
             Box::new(rustls::StreamOwned::new(session, stream))
         }))))
+    }
+}
+
+impl AsFd for Transport {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            Transport::Plain(s) => s.as_ref().expect("live plain transport").as_fd(),
+            Transport::Tls(t) => t.as_ref().expect("live session").sock.as_fd(),
+        }
     }
 }
 

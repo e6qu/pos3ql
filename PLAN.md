@@ -583,9 +583,13 @@ server under load and checks recovery.
   only a client SQLSTATE, and an engine wait reaching one ends the process.
   Bind parks on every engine wait, including a snapshot that waits for an
   installing commit. A reactor I/O failure names its operation
-  (`RunError`), and the epoll reactor treats a stale registration whose
-  number now names a regular file (`EPERM`) as already removed, as the
-  kqueue one does. A panic on any server thread aborts the process after printing its
+  (`RunError`). Every reactor registration is removed while its descriptor
+  is still open, since a closed number can name a file another thread opened
+  at once: the server deregisters its own sockets before closing them, and an
+  object request's socket carries its registration (`io::Watched`), which
+  drops first when any thread closes the socket. Queue operations take a
+  borrowed descriptor, nothing deregisters by number, and removing a
+  registration the caller does not hold is an error. A panic on any server thread aborts the process after printing its
   report, whatever the build's panic strategy, so a dead worker cannot
   leave the server hung. A parked statement may resume in another workspace,
   where it is analysed again at other addresses, so the routine invocation

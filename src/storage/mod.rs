@@ -17728,7 +17728,11 @@ pub(crate) struct ForeignConnectionStatus {
     pub valid: bool,
     pub used_in_transaction: bool,
     pub remote_backend_pid: i32,
-    pub raw_fd: Option<std::os::fd::RawFd>,
+    /// Whether the remote end closed, when the caller asked and the platform
+    /// can tell (see [`ReplicationClient::peer_closed`]).
+    ///
+    /// [`ReplicationClient::peer_closed`]: crate::pg::replication_client::ReplicationClient::peer_closed
+    pub closed: Option<bool>,
 }
 
 struct ForeignSessionSlot {
@@ -25698,9 +25702,12 @@ impl Storage {
     }
 
     /// The connections `owner` has cached, for `postgres_fdw_get_connections`.
+    /// `check_connections` tests each socket while its slot's lock keeps it
+    /// open.
     pub(crate) fn foreign_connections(
         &self,
         owner: i32,
+        check_connections: bool,
         output: &mut [ForeignConnectionStatus],
     ) -> usize {
         let mut count = 0;
@@ -25723,7 +25730,11 @@ impl Storage {
                 valid: !session.invalidated,
                 used_in_transaction: session.transaction_id.is_some(),
                 remote_backend_pid: slot.client.backend_pid(),
-                raw_fd: slot.client.is_bound().then(|| slot.client.raw_fd()),
+                closed: if check_connections {
+                    slot.client.peer_closed()
+                } else {
+                    None
+                },
             };
             count += 1;
         }

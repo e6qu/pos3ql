@@ -581,8 +581,16 @@ impl OwnedObjectStore {
         });
     }
 
+    #[cfg(test)]
     fn pending_read_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
         self.slots.get(slot)?.client.pending_fd()
+    }
+
+    #[cfg(test)]
+    fn pending_read_wants_write(&self, slot: usize) -> bool {
+        self.slots
+            .get(slot)
+            .is_some_and(|slot| slot.client.pending_wants_write())
     }
 
     fn advance_pending_read(&mut self, slot: usize) -> Result<bool, StoreError> {
@@ -1216,14 +1224,18 @@ impl BlockStore for OwnedObjectStore {
         self.slots.iter().any(|slot| slot.pending_id.is_some())
     }
 
+    #[cfg(test)]
     fn pending_read_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
         self.pending_read_fd(slot)
     }
 
-    fn pending_read_wants_write(&self, slot: usize) -> bool {
-        self.slots
-            .get(slot)
-            .is_some_and(|slot| slot.client.pending_wants_write())
+    fn watch_pending_read(
+        &mut self,
+        slot: usize,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
+        self.slots[slot].client.watch_pending(queue, token)
     }
 
     fn advance_pending_read(&mut self, slot: usize) -> Result<bool, StoreError> {

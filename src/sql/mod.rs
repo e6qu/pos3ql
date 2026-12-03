@@ -32360,18 +32360,18 @@ impl Maintenance<'_> {
             .map_or(0, Checkpointer::background_io_slots)
     }
 
-    pub(crate) fn pending_background_io_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
-        self.publisher
-            .ckpt
-            .as_ref()
-            .and_then(|checkpointer| checkpointer.pending_background_io_fd(slot))
-    }
-
-    pub(crate) fn pending_background_io_wants_write(&self, slot: usize) -> bool {
-        self.publisher
-            .ckpt
-            .as_ref()
-            .is_some_and(|checkpointer| checkpointer.pending_background_io_wants_write(slot))
+    /// Watches background request slot `slot`'s socket on the reactor's
+    /// queue. Returns whether a request is watched.
+    pub(crate) fn watch_background_io(
+        &mut self,
+        slot: usize,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
+        match self.publisher.ckpt.as_mut() {
+            Some(checkpointer) => checkpointer.watch_background_io(slot, queue, token),
+            None => Ok(false),
+        }
     }
 
     pub(crate) fn next_publication_deadline(&self) -> Option<std::time::Instant> {
@@ -32470,6 +32470,7 @@ impl Maintenance<'_> {
             .map_or(0, crate::checkpoint::Checkpointer::block_read_slots)
     }
 
+    #[cfg(test)]
     pub(crate) fn pending_block_read_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
         self.publisher
             .ckpt
@@ -32477,11 +32478,18 @@ impl Maintenance<'_> {
             .and_then(|checkpointer| checkpointer.pending_block_read_fd(slot))
     }
 
-    pub(crate) fn pending_block_read_wants_write(&self, slot: usize) -> bool {
-        self.publisher
-            .ckpt
-            .as_ref()
-            .is_some_and(|checkpointer| checkpointer.pending_block_read_wants_write(slot))
+    /// Watches block read slot `slot`'s socket on the reactor's queue.
+    /// Returns whether a read is watched.
+    pub(crate) fn watch_block_read(
+        &self,
+        slot: usize,
+        queue: &crate::io::ReadinessQueue,
+        token: u64,
+    ) -> std::io::Result<bool> {
+        match self.publisher.ckpt.as_ref() {
+            Some(checkpointer) => checkpointer.watch_block_read(slot, queue, token),
+            None => Ok(false),
+        }
     }
 
     fn block_reads_pending(&self) -> bool {

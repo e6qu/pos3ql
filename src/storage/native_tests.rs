@@ -9642,9 +9642,9 @@ fn foreign_connection_cache_is_mapping_keyed_and_startup_bounded() {
         valid: false,
         used_in_transaction: false,
         remote_backend_pid: 0,
-        raw_fd: None,
+        closed: None,
     }; 4];
-    assert_eq!(storage.foreign_connections(1, &mut statuses), 1);
+    assert_eq!(storage.foreign_connections(1, false, &mut statuses), 1);
     assert!(statuses[0].valid && statuses[0].used_in_transaction);
 
     // A server change marks a connection in use and closes an idle one.
@@ -9653,8 +9653,8 @@ fn foreign_connection_cache_is_mapping_keyed_and_startup_bounded() {
         ForeignConnectionTarget::Server(0),
         crate::storage::ForeignInvalidation::Everyone,
     );
-    assert_eq!(storage.foreign_connections(2, &mut statuses), 0);
-    assert_eq!(storage.foreign_connections(1, &mut statuses), 1);
+    assert_eq!(storage.foreign_connections(2, false, &mut statuses), 0);
+    assert_eq!(storage.foreign_connections(1, false, &mut statuses), 1);
     assert!(!statuses[0].valid);
     let mut busy = [(0u16, 0u64); 2];
     assert_eq!(

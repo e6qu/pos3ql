@@ -52,12 +52,18 @@ macro_rules! delegate_async_block_reads {
             self.inner.async_reads_busy()
         }
 
+        #[cfg(test)]
         fn pending_read_fd(&self, slot: usize) -> Option<std::os::fd::RawFd> {
             self.inner.pending_read_fd(slot)
         }
 
-        fn pending_read_wants_write(&self, slot: usize) -> bool {
-            self.inner.pending_read_wants_write(slot)
+        fn watch_pending_read(
+            &mut self,
+            slot: usize,
+            queue: &crate::io::ReadinessQueue,
+            token: u64,
+        ) -> std::io::Result<bool> {
+            self.inner.watch_pending_read(slot, queue, token)
         }
 
         fn advance_pending_read(&mut self, slot: usize) -> Result<bool, StoreError> {
@@ -477,13 +483,22 @@ pub(crate) trait BlockStore {
     }
 
     /// The socket of an in-flight object read, if this store has one.
+    #[cfg(test)]
     fn pending_read_fd(&self, _slot: usize) -> Option<std::os::fd::RawFd> {
         None
     }
 
-    /// Connect, request bytes and TLS may require write readiness before a response.
-    fn pending_read_wants_write(&self, _slot: usize) -> bool {
-        false
+    /// Watches slot `slot`'s in-flight read socket on the reactor's queue
+    /// with `token` (write interest too while connect, request bytes or TLS
+    /// need it), or stops watching an idle one. Returns whether a read is
+    /// watched.
+    fn watch_pending_read(
+        &mut self,
+        _slot: usize,
+        _queue: &crate::io::ReadinessQueue,
+        _token: u64,
+    ) -> std::io::Result<bool> {
+        Ok(false)
     }
 
     /// Advances an in-flight object read. `Ok(false)` means it remains

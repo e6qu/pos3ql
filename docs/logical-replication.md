@@ -149,7 +149,7 @@ default 64 entries, or about 104 MiB across the default 16 subscription
 workers. Lowering `subscription_relation_capacity` reduces it after restart.
 Each worker also reserves one session's cursor pool (`max_cursors` cursors, see
 [cursor capacity](postgresql-18-compatibility.md#cursor-capacity)) and one
-session's prepared-statement space (`(max_prepared + 1) * prepared_bytes` plus
+session's prepared-statement space (`(max_prepared + max_portals + 2) * prepared_bytes` plus
 `routine_input_slots` plan records), so a trigger fired by an applied change
 can open and fetch SQL cursors and call PL/pgSQL functions. The cursors close
 when the applied transaction ends.

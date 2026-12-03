@@ -2328,10 +2328,9 @@ impl Config {
             crate::sql::cursor::ResultStreams::budget_bytes(self),
             self.sql_arena_bytes,
             crate::sql::exec::CopyTransitionRows::budget_bytes(self),
-            // The SQL pool also owns the active request's type-input record.
-            self.max_prepared
-                .saturating_mul(self.prepared_bytes)
-                .saturating_add(crate::sql::prep::SqlPreparedPool::budget_bytes(self)),
+            // One prepared-statement pool serves SQL and the protocol, and
+            // owns the active request's type-input record.
+            crate::sql::prep::SqlPreparedPool::budget_bytes(self),
             self.max_portals
                 .saturating_mul(self.portal_bytes.saturating_add(self.portal_result_bytes)),
             self.max_tables
@@ -4154,7 +4153,7 @@ sql_arena_bytes = 4096
         let sequence_session = crate::sql::guc::SeqSession::extra_budget_bytes(c.max_sequences);
         let copy_transition = crate::sql::exec::CopyTransitionRows::budget_bytes(&c);
         // Includes the private output reserve sized like the send buffer.
-        let per_connection = 1030
+        let per_connection = 970
             + crate::pg::conn::HELD_NOTIFICATION_BYTES
             + crate::pg::conn::COPY_ERROR_CONTEXT_BYTES
             + crate::sql::cursor::ResultStreams::budget_bytes(&c)

@@ -811,11 +811,10 @@ pub(crate) struct HandleCarry {
 pub(crate) enum ProtocolReset {
     #[default]
     None,
-    Plans {
-        first: u64,
-        count: usize,
-    },
+    /// Prepared statements closed or replanned: their routine input plans
+    /// go once no portal runs them.
     Statements,
+    /// `DISCARD ALL`: portals go too.
     All,
 }
 
@@ -1535,6 +1534,39 @@ impl ProtocolStatement {
             | Stmt::RollbackToSavepoint(_) => Self::TransactionExit,
             _ => Self::Utility,
         }
+    }
+}
+
+/// What a statement returns, for Describe.
+pub(crate) enum Described<'d> {
+    NoData,
+    /// The first `n` described columns.
+    Columns(usize),
+    /// An open cursor's captured RowDescription, and whether the cursor is
+    /// `BINARY`.
+    Cursor(&'d [u8], bool),
+    /// `FETCH` from a cursor that is not open.
+    MissingCursor,
+}
+
+impl Described<'_> {
+    /// A data change or procedure call returns rows only with result columns.
+    fn rows(count: usize) -> Self {
+        if count == 0 {
+            Self::NoData
+        } else {
+            Self::Columns(count)
+        }
+    }
+}
+
+/// The result types `pg_prepared_statements` lists for an analyzed query or
+/// data change: a query always describes its rows; a data change without
+/// `RETURNING` has no result descriptor.
+fn statement_result_types<'t>(statement: &Stmt<'_>, types: &'t [i32]) -> Option<&'t [i32]> {
+    match statement {
+        Stmt::Select(_) | Stmt::SetQuery(_) => Some(types),
+        _ => (!types.is_empty()).then_some(types),
     }
 }
 
@@ -5925,12 +5957,30 @@ impl Engine {
         // local journal (possibly empty after disk loss) already covered.
         let mut segment_tip = replay_floor;
         if let Some(c) = ckpt.as_mut() {
+            // A journaled record that differs from the published one at its
+            // LSN belongs to another history (a stale disk after another
+            // writer published); startup refuses rather than choose either.
+            let mut diverged = None;
             c.replay_commit_batches(replay_floor, |lsn, record| {
                 segment_tip = segment_tip.max(lsn);
-                recovered.entry(lsn).or_insert_with(|| record.to_vec());
+                match recovered.entry(lsn) {
+                    std::collections::btree_map::Entry::Vacant(vacant) => {
+                        vacant.insert(record.to_vec());
+                    }
+                    std::collections::btree_map::Entry::Occupied(journaled) => {
+                        if journaled.get().as_slice() != record && diverged.is_none() {
+                            diverged = Some(lsn);
+                        }
+                    }
+                }
                 Ok(())
             })
             .map_err(EngineSetupError::Checkpoint)?;
+            if let Some(lsn) = diverged {
+                return Err(EngineSetupError::Checkpoint(
+                    crate::checkpoint::CheckpointSetupError::StaleJournal(lsn),
+                ));
+            }
         }
         validate_checkpoint_prepared_batches(&expected_prepared, &recovered)?;
         let workspace_pool = QueryWorkspacePool::new(config, budget, &storage.row_work)?;
@@ -13585,14 +13635,27 @@ impl Engine {
         for (target, column) in result_types.iter_mut().zip(&result_columns[..result_count]) {
             *target = column.type_oid;
         }
-        match sqlprep.store(
-            name,
-            sql,
-            parameter_oids,
-            &result_types[..result_count],
-            bound_inputs,
-        ) {
-            Ok(()) => {
+        // `pg_prepared_statements` lists the query string PREPARE came from.
+        let stored = error_position::with_source_containing(sql, |source| {
+            let source = source.ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "PREPARE text is outside its statement source"
+                )
+            })?;
+            sqlprep.store(prep::NewPrepared {
+                name,
+                origin: prep::PreparedOrigin::Sql,
+                source,
+                text: sql,
+                parameter_types: parameter_oids,
+                result_types: statement_result_types(statement, &result_types[..result_count]),
+                inputs: type_inputs::BoundInputs::Prepared(bound_inputs),
+                kind: ProtocolStatement::for_statement(statement),
+            })
+        });
+        match stored {
+            Ok(_) => {
                 responder.command_complete("PREPARE")?;
                 Ok(Ok(()))
             }
@@ -13606,18 +13669,13 @@ impl Engine {
         sqlprep: &mut SqlPreparedPool,
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
-        if let Some(name) = name {
-            if !sqlprep.remove(name) {
-                return Ok(Err(SqlError::formatted(
-                    SqlState::known(sqlstate::INVALID_SQL_STATEMENT_NAME),
-                    format_args!("prepared statement \"{}\" does not exist", name),
-                )));
-            }
-        } else {
-            sqlprep.clear();
-            if self.protocol_reset != ProtocolReset::All {
-                self.protocol_reset = ProtocolReset::Statements;
-            }
+        match name {
+            Some(name) if !sqlprep.remove(name) => return Ok(Err(prep::missing(name))),
+            Some(_) => {}
+            None => sqlprep.clear(),
+        }
+        if self.protocol_reset == ProtocolReset::None {
+            self.protocol_reset = ProtocolReset::Statements;
         }
         responder.command_complete(if name.is_some() {
             "DEALLOCATE"
@@ -13692,17 +13750,12 @@ impl Engine {
             }
             ast::DiscardTarget::Sequences => guc.seq_session().discard(),
             ast::DiscardTarget::Plans => {
-                let count = sqlprep.capacity();
-                let first = match sqlprep.reserve_plan_ids(count) {
-                    Ok(first) => first,
-                    Err(error) => return Ok(Err(error)),
-                };
+                if let Err(error) = sqlprep.renumber_plans() {
+                    return Ok(Err(error));
+                }
                 sqlprep.routine_inputs.discard_unpinned_plans();
-                if matches!(
-                    self.protocol_reset,
-                    ProtocolReset::None | ProtocolReset::Plans { .. }
-                ) {
-                    self.protocol_reset = ProtocolReset::Plans { first, count };
+                if self.protocol_reset == ProtocolReset::None {
+                    self.protocol_reset = ProtocolReset::Statements;
                 }
             }
             ast::DiscardTarget::Temporary => {}
@@ -16961,15 +17014,21 @@ impl Engine {
     /// converts its literals here, raising their notices and errors at Parse
     /// as PostgreSQL does, and returns the session input map that Bind,
     /// Describe and Execute restore. Other statements are analyzed when they
-    /// run and keep their `admitted` map.
+    /// run and keep their `admitted` map. Also writes the result types
+    /// `pg_prepared_statements` lists, returning their count, or `None` for
+    /// a statement without a result descriptor.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn analyze_protocol_statement<'a>(
         &'a self,
         text: &'a str,
         arena: &'a Arena,
         txn: &TxnState,
+        cursors: &'a cursor::CursorPool,
+        guc: &GucState,
         parameter_oids: &[i32],
         admitted: &'a [u8],
-    ) -> Result<type_inputs::BoundInputs<'a>, SqlError> {
+        result_types: &mut [i32; MAX_PROJ],
+    ) -> Result<(type_inputs::BoundInputs<'a>, Option<usize>), SqlError> {
         let bindings = type_inputs::decode(admitted, arena)?;
         let mut parser = Parser::new(text, arena).map_err(|error| parse_error_to_sql(&error))?;
         parser
@@ -16980,8 +17039,9 @@ impl Engine {
             .next_stmt()
             .map_err(|error| parse_error_to_sql(&error))?
         else {
-            return Ok(type_inputs::BoundInputs::Admitted(admitted));
+            return Ok((type_inputs::BoundInputs::Admitted(admitted), None));
         };
+        let statement = &*arena.alloc(statement).map_err(|_| eval::arena_full())?;
         if !matches!(
             statement,
             Stmt::Select(_)
@@ -16992,13 +17052,30 @@ impl Engine {
                 | Stmt::Delete(_)
                 | Stmt::Merge(_)
         ) {
-            return Ok(type_inputs::BoundInputs::Admitted(admitted));
+            // PostgreSQL's `UtilityTupleDescriptor`: a cursor not yet open
+            // has no descriptor.
+            let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
+            let described = exec::with_bound_parameter_types(parameter_oids, || {
+                self.describe_statement(statement, arena, txn, Some(cursors), guc, &mut columns)
+            })?;
+            let count = match described {
+                Described::NoData | Described::MissingCursor => None,
+                Described::Columns(count) => {
+                    for (target, column) in result_types.iter_mut().zip(&columns[..count]) {
+                        *target = column.type_oid;
+                    }
+                    Some(count)
+                }
+                Described::Cursor(description, _) => Some(
+                    crate::pg::respond::row_description_type_oids(description, result_types),
+                ),
+            };
+            return Ok((type_inputs::BoundInputs::Admitted(admitted), count));
         }
         type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
-        let statement = &*arena.alloc(statement).map_err(|_| eval::arena_full())?;
         let mut result_columns = [ColDesc::new("", 0, 0); MAX_PROJ];
         let source_copies = parser.source_copies();
-        let (_, inputs) =
+        let (count, inputs) =
             error_position::with_statement_source(text, source_copies, true, 0, || {
                 self.analyze_prepared(
                     text,
@@ -17015,7 +17092,11 @@ impl Engine {
                     &mut result_columns,
                 )
             })?;
-        Ok(type_inputs::BoundInputs::Prepared(inputs))
+        for (target, column) in result_types.iter_mut().zip(&result_columns[..count]) {
+            *target = column.type_oid;
+        }
+        let count = statement_result_types(statement, &result_types[..count]).map(<[i32]>::len);
+        Ok((type_inputs::BoundInputs::Prepared(inputs), count))
     }
 
     /// Infers each `$n` parameter's type OID from how it is used, as
@@ -17090,36 +17171,6 @@ impl Engine {
         )
     }
 
-    fn describe_data_modification<'a>(
-        &'a self,
-        statement: &'a Stmt<'a>,
-        arena: &'a Arena,
-        txn: &TxnState,
-        responder: &mut Responder,
-    ) -> Result<bool, WireFull> {
-        let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
-        match self.describe_data_modification_columns(
-            statement,
-            arena,
-            txn,
-            &mut columns,
-            crate::sql::exec::DescriptionTarget::Wire,
-        ) {
-            Ok(count) => {
-                if count == 0 {
-                    responder.no_data()?;
-                } else {
-                    responder.row_description(&columns[..count])?;
-                }
-                Ok(true)
-            }
-            Err(error) => {
-                responder.error(error.sqlstate, error.message.as_str())?;
-                Ok(false)
-            }
-        }
-    }
-
     /// Describe (statement or portal): RowDescription for SELECT/SHOW,
     /// NoData otherwise. Returns whether it succeeded.
     #[allow(clippy::too_many_arguments)]
@@ -17174,67 +17225,89 @@ impl Engine {
                 return Ok(false);
             }
         };
+        let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
+        match self.describe_statement(statement, arena, txn, cursors, guc, &mut columns) {
+            Ok(Described::NoData) => responder.no_data()?,
+            Ok(Described::Columns(count)) => responder.row_description(&columns[..count])?,
+            Ok(Described::Cursor(description, binary)) => {
+                let formats = cursor::fetch_formats(responder.result_formats(), binary);
+                responder.cursor_row_description(description, formats)?;
+            }
+            Ok(Described::MissingCursor) => {
+                let Stmt::FetchCursor { name, .. } = statement else {
+                    unreachable!("only FETCH reads a cursor's description");
+                };
+                responder.error(
+                    eval::sqlstate::UNDEFINED_CURSOR,
+                    stack_format!(96, "cursor \"{name}\" does not exist").as_str(),
+                )?;
+                return Ok(false);
+            }
+            Err(error) => {
+                responder.error(error.sqlstate, error.message.as_str())?;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The rows a statement returns, as Describe reports them and
+    /// `pg_prepared_statements.result_types` lists them.
+    fn describe_statement<'d>(
+        &'d self,
+        statement: &'d Stmt<'d>,
+        arena: &'d Arena,
+        txn: &TxnState,
+        cursors: Option<&'d cursor::CursorPool>,
+        guc: &GucState,
+        columns: &mut [ColDesc<'d>; MAX_PROJ],
+    ) -> Result<Described<'d>, SqlError> {
         match statement {
             Stmt::Explain { options, .. } => {
-                responder.row_description(&[explain::result_column(options.format)])?;
-                Ok(true)
+                columns[0] = explain::result_column(options.format);
+                Ok(Described::Columns(1))
             }
-            Stmt::With { statement, .. } => {
-                self.describe_data_modification(statement, arena, txn, responder)
-            }
-            Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_) => {
-                self.describe_data_modification(statement, arena, txn, responder)
-            }
+            Stmt::With { statement, .. } => self
+                .describe_data_modification_columns(
+                    statement,
+                    arena,
+                    txn,
+                    columns,
+                    exec::DescriptionTarget::Wire,
+                )
+                .map(Described::rows),
+            Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_) => self
+                .describe_data_modification_columns(
+                    statement,
+                    arena,
+                    txn,
+                    columns,
+                    exec::DescriptionTarget::Wire,
+                )
+                .map(Described::rows),
             Stmt::Select(s) => {
                 // Describe the CTE-expanded query so derived columns resolve.
-                let s = match query::expand_ctes(s, &self.shared.storage, txn.txid, arena) {
-                    Ok(x) => x,
-                    Err(e) => {
-                        responder.error(e.sqlstate, e.message.as_str())?;
-                        return Ok(false);
-                    }
-                };
-                let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
-                let described = query::describe_select(
+                let s = query::expand_ctes(s, &self.shared.storage, txn.txid, arena)?;
+                query::describe_select(
                     s,
                     &self.shared.storage,
                     txn.txid,
                     arena,
-                    &mut columns,
+                    columns,
                     exec::DescriptionTarget::Wire,
                     None,
-                );
-                match described {
-                    Ok(n) => {
-                        responder.row_description(&columns[..n])?;
-                        Ok(true)
-                    }
-                    Err(e) => {
-                        responder.error(e.sqlstate, e.message.as_str())?;
-                        Ok(false)
-                    }
-                }
+                )
+                .map(Described::Columns)
             }
-            Stmt::SetQuery(q) => {
-                let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
-                match query::describe_set_query(
-                    &self.shared.storage,
-                    txn.txid,
-                    q,
-                    &mut columns,
-                    arena,
-                    crate::sql::exec::DescriptionTarget::Wire,
-                ) {
-                    Ok(n) => {
-                        responder.row_description(&columns[..n])?;
-                        Ok(true)
-                    }
-                    Err(e) => {
-                        responder.error(e.sqlstate, e.message.as_str())?;
-                        Ok(false)
-                    }
-                }
-            }
+            Stmt::SetQuery(q) => query::describe_set_query(
+                &self.shared.storage,
+                txn.txid,
+                q,
+                columns,
+                arena,
+                crate::sql::exec::DescriptionTarget::Wire,
+            )
+            .map(Described::Columns),
             Stmt::Call {
                 name,
                 arguments,
@@ -17242,99 +17315,68 @@ impl Engine {
                 variadic,
                 ..
             } => {
-                let (slot, _) = match self.select_call_procedure(
+                let (slot, _) = self.select_call_procedure(
                     *name,
                     argument_names,
                     arguments,
                     *variadic,
                     txn.txid,
                     arena,
-                ) {
-                    Ok(selected) => selected,
-                    Err(error) => {
-                        responder.error(error.sqlstate, error.message.as_str())?;
-                        return Ok(false);
-                    }
-                };
+                )?;
                 let routine = self.shared.storage.routine_for(slot, txn.txid);
-                let mut columns =
-                    [ColDesc::new("", types::oid::TEXT, -1); crate::storage::MAX_ROUTINE_ARGUMENTS];
                 let mut count = 0usize;
                 for parameter in routine.parameters() {
                     if !parameter.mode.is_output() {
                         continue;
                     }
-                    let Some(type_oid) = self.shared.storage.routine_type_oid(
-                        parameter.ctype,
-                        parameter.user_type,
-                        txn.txid,
-                    ) else {
-                        responder.error(
-                            sqlstate::INTERNAL_ERROR,
-                            "procedure output type identity is unavailable",
-                        )?;
-                        return Ok(false);
-                    };
+                    let type_oid = self
+                        .shared
+                        .storage
+                        .routine_type_oid(parameter.ctype, parameter.user_type, txn.txid)
+                        .ok_or_else(|| {
+                            sql_err!(
+                                sqlstate::INTERNAL_ERROR,
+                                "procedure output type identity is unavailable"
+                            )
+                        })?;
                     let name = crate::storage::output_column_name(parameter.name, count);
-                    let name = match arena.alloc_str(name.as_str()) {
-                        Ok(name) => name,
-                        Err(_) => {
-                            responder.error(
-                                sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                                "procedure description exceeds the statement arena",
-                            )?;
-                            return Ok(false);
-                        }
-                    };
+                    let name = arena.alloc_str(name.as_str()).map_err(|_| {
+                        sql_err!(
+                            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                            "procedure description exceeds the statement arena"
+                        )
+                    })?;
                     columns[count] = ColDesc::new(name, type_oid, parameter.ctype.typlen());
                     count += 1;
                 }
-                if count == 0 {
-                    responder.no_data()?;
-                } else {
-                    responder.row_description(&columns[..count])?;
-                }
-                Ok(true)
+                Ok(Described::rows(count))
             }
             Stmt::Show(name) => {
                 // A custom parameter keeps the spelling that defined it.
-                let title = match guc.show_title(name) {
-                    Ok(title) => title,
-                    Err(error) => {
-                        responder.error(error.sqlstate, error.message.as_str())?;
-                        return Ok(false);
-                    }
-                };
-                responder.row_description(&[ColDesc::new(title.as_str(), types::oid::TEXT, -1)])?;
-                Ok(true)
+                let title = guc.show_title(name)?;
+                let title = arena
+                    .alloc_str(title.as_str())
+                    .map_err(|_| eval::arena_full())?;
+                columns[0] = ColDesc::new(title, types::oid::TEXT, -1);
+                Ok(Described::Columns(1))
             }
             Stmt::ShowAll => {
-                responder.row_description(&guc::SHOW_ALL_COLUMNS)?;
-                Ok(true)
+                columns[..guc::SHOW_ALL_COLUMNS.len()].copy_from_slice(&guc::SHOW_ALL_COLUMNS);
+                Ok(Described::Columns(guc::SHOW_ALL_COLUMNS.len()))
             }
             Stmt::FetchCursor {
                 name, move_only, ..
             } => {
                 if *move_only {
-                    responder.no_data()?;
-                    return Ok(true);
+                    return Ok(Described::NoData);
                 }
-                let Some((description, formats)) = cursors.and_then(|cursors| {
-                    cursors.fetch_description(name, responder.result_formats())
-                }) else {
-                    responder.error(
-                        eval::sqlstate::UNDEFINED_CURSOR,
-                        stack_format!(96, "cursor \"{name}\" does not exist").as_str(),
-                    )?;
-                    return Ok(false);
-                };
-                responder.cursor_row_description(description, formats)?;
-                Ok(true)
+                Ok(cursors
+                    .and_then(|cursors| cursors.described(name))
+                    .map_or(Described::MissingCursor, |(description, binary)| {
+                        Described::Cursor(description, binary)
+                    }))
             }
-            _ => {
-                responder.no_data()?;
-                Ok(true)
-            }
+            _ => Ok(Described::NoData),
         }
     }
 
@@ -24648,16 +24690,12 @@ impl Engine {
                 format_args!("statement too large for SQL arena"),
             )
         })?;
-        let inputs = arena
-            .alloc_slice_copy(sqlprep.type_inputs(name).ok_or_else(|| {
-                sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "prepared statement type inputs are missing"
-                )
-            })?)
-            .map_err(|_| eval::arena_full())?;
+        let inputs = sqlprep
+            .type_inputs(name)
+            .ok_or_else(|| prepared_statement_missing(name))?
+            .copy_into(arena)?;
         let mut parser = Parser::new(text, arena).map_err(|error| parse_error_to_sql(&error))?;
-        parser.set_type_inputs(type_inputs::decode_session(inputs, arena)?);
+        parser.set_type_inputs(inputs.decode(arena)?);
         let statement = parser
             .next_stmt()
             .map_err(|error| parse_error_to_sql(&error))?
@@ -24672,7 +24710,7 @@ impl Engine {
                 "prepared statement must contain exactly one statement"
             ));
         }
-        type_inputs::validate_prepared(&parser, &self.shared.storage, txid)?;
+        inputs.validate(&parser, &self.shared.storage, txid)?;
         arena
             .alloc(statement)
             .map(|statement| &*statement)
@@ -25925,18 +25963,10 @@ impl Engine {
         };
         let bound_inputs = match sqlprep
             .type_inputs(prepared)
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "prepared statement type inputs are missing"
-                )
-            })
-            .and_then(|bytes| {
-                arena
-                    .alloc_slice_copy(bytes)
-                    .map_err(|_| eval::arena_full())
-            }) {
-            Ok(bytes) => bytes,
+            .ok_or_else(|| prepared_statement_missing(prepared))
+            .and_then(|inputs| inputs.copy_into(arena))
+        {
+            Ok(inputs) => inputs,
             Err(error) => return Ok(Err(error)),
         };
         // `EvaluateParams` checks the argument count, then evaluates them.
@@ -25952,7 +25982,7 @@ impl Engine {
             Ok(prepared) => prepared,
             Err(error) => return Ok(Err(error)),
         };
-        let source_bindings = match type_inputs::decode_session(bound_inputs, arena) {
+        let source_bindings = match bound_inputs.decode(arena) {
             Ok(bindings) => bindings,
             Err(error) => return Ok(Err(error)),
         };
@@ -26784,6 +26814,7 @@ impl Engine {
                 names,
                 *if_exists,
                 *cascade,
+                arena,
                 responder,
             ),
             Stmt::CreateOperatorClass(class) => exec::create_operator_class(
@@ -28781,8 +28812,10 @@ impl Engine {
                 if let Some(sql) = c.query {
                     let seq =
                         sequence::SeqEval::new(&self.shared.storage, guc.seq_session(), txn.txid);
-                    return Ok(
-                        match exec::copy_out_query(
+                    // The written query is analysed in place, so its errors
+                    // point into the statement.
+                    let copied = error_position::with_analysis_in(sql, || {
+                        exec::copy_out_query(
                             &self.shared.storage,
                             txn.txid,
                             sql,
@@ -28791,16 +28824,17 @@ impl Engine {
                             arena,
                             params,
                             responder,
-                        )? {
-                            Ok(count) => {
-                                responder.command_complete(
-                                    crate::stack_format!(32, "COPY {count}").as_str(),
-                                )?;
-                                Ok(())
-                            }
-                            Err(e) => Err(e),
-                        },
-                    );
+                        )
+                    });
+                    return Ok(match copied? {
+                        Ok(count) => {
+                            responder.command_complete(
+                                crate::stack_format!(32, "COPY {count}").as_str(),
+                            )?;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    });
                 }
                 // PostgreSQL enters copy-in before it refuses these targets.
                 let refused = match exec::copy_from_refusal(&self.shared.storage, c, txn.txid) {
@@ -28947,25 +28981,14 @@ impl Engine {
             ),
             Stmt::ExecutePrepared { name, args } => {
                 let Some(text) = sqlprep.get(name) else {
-                    return Ok(Err(SqlError::formatted(
-                        SqlState::known(sqlstate::INVALID_SQL_STATEMENT_NAME),
-                        format_args!("prepared statement \"{}\" does not exist", name),
-                    )));
+                    return Ok(Err(prepared_statement_missing(name)));
                 };
                 let bound_inputs = match sqlprep
                     .type_inputs(name)
-                    .ok_or_else(|| {
-                        sql_err!(
-                            sqlstate::INTERNAL_ERROR,
-                            "prepared statement type inputs are missing"
-                        )
-                    })
-                    .and_then(|bytes| {
-                        arena
-                            .alloc_slice_copy(bytes)
-                            .map_err(|_| eval::arena_full())
-                    }) {
-                    Ok(bytes) => bytes,
+                    .ok_or_else(|| prepared_statement_missing(name))
+                    .and_then(|inputs| inputs.copy_into(arena))
+                {
+                    Ok(inputs) => inputs,
                     Err(error) => return Ok(Err(error)),
                 };
                 // Copy to the arena so the pool borrow ends before the
@@ -29000,14 +29023,14 @@ impl Engine {
                         )));
                     }
                 };
-                let source_bindings = match type_inputs::decode_session(bound_inputs, arena) {
+                let source_bindings = match bound_inputs.decode(arena) {
                     Ok(bindings) => bindings,
                     Err(error) => return Ok(Err(error)),
                 };
                 inner.set_type_inputs(source_bindings);
                 let owner = sqlprep
                     .plan_owner(name)
-                    .expect("a live SQL prepared statement owns its input plans");
+                    .expect("a live prepared statement owns its input plans");
                 type_input_plans::with_owner(owner, || {
                     type_inputs::with_source(
                         type_inputs::Source::RootCommand { statement: 0 },
@@ -29015,11 +29038,9 @@ impl Engine {
                         source_bindings,
                         || match inner.next_stmt() {
                             Ok(Some(statement)) => {
-                                if let Err(error) = type_inputs::validate_prepared(
-                                    &inner,
-                                    &self.shared.storage,
-                                    txn.txid,
-                                ) {
+                                if let Err(error) =
+                                    bound_inputs.validate(&inner, &self.shared.storage, txn.txid)
+                                {
                                     return Ok(Err(error));
                                 }
                                 let choice = sqlprep.choose_plan(name, guc.plan_cache_mode());

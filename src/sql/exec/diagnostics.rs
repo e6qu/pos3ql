@@ -82,6 +82,7 @@ struct Span {
 pub(super) struct PendingError {
     pub(super) error: SqlError,
     diagnostic: Result<Option<PendingDiagnostic>, SqlError>,
+    annotation: crate::sql::error_position::HeldAnnotation,
 }
 
 struct PendingDiagnostic {
@@ -105,8 +106,13 @@ impl PendingDiagnostic {
 
 impl PendingError {
     pub(super) fn capture(error: SqlError, pool: &std::sync::Arc<LeasePool>) -> Self {
+        let annotation = crate::sql::error_position::hold_annotation(&error);
         let diagnostic = Self::capture_diagnostic(&error, pool);
-        Self { error, diagnostic }
+        Self {
+            error,
+            diagnostic,
+            annotation,
+        }
     }
 
     fn capture_diagnostic(
@@ -187,8 +193,19 @@ impl PendingError {
         // could not be saved, fail outside that block rather than entering its
         // handler with an unrelated capacity error.
         let diagnostic = self.diagnostic?;
-        let detail = diagnostic.as_ref().and_then(|d| d.text(d.detail));
-        let hint = diagnostic.as_ref().and_then(|d| d.text(d.hint));
+        if let Some(exhausted) = self.annotation.exhaustion() {
+            return Err(exhausted);
+        }
+        // The client would see an analysis error's computed DETAIL and HINT
+        // beside any its diagnostic carries; so does the handler.
+        let detail = diagnostic
+            .as_ref()
+            .and_then(|d| d.text(d.detail))
+            .or_else(|| self.annotation.detail());
+        let hint = diagnostic
+            .as_ref()
+            .and_then(|d| d.text(d.hint))
+            .or_else(|| self.annotation.hint());
         let objects = diagnostic
             .as_ref()
             .map_or([None; 5], |d| d.objects.map(|span| d.text(span)));
@@ -214,6 +231,7 @@ impl PendingError {
         // A returned error becomes the next mailbox owner. Discard diagnostics
         // left by cleanup, including when the original error had none.
         let _ = crate::sql::eval::take_diagnostic();
+        self.annotation.restore();
         let diagnostic = match self.diagnostic {
             Ok(diagnostic) => diagnostic,
             Err(capacity_error) => return capacity_error,

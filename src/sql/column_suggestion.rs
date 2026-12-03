@@ -32,10 +32,20 @@ pub struct ColumnSuggestion<'n> {
     distance: usize,
     first: Option<Candidate>,
     second: Option<Candidate>,
-    /// A FROM item answering the qualifier has the exact column, so the
-    /// column exists but is out of reach; PostgreSQL then explains why
+    /// The first FROM item answering the qualifier with the exact column,
+    /// which exists but is out of reach; PostgreSQL then explains why
     /// instead of suggesting a spelling.
-    exact: bool,
+    exact: Option<StackStr<{ crate::sql::lexer::MAX_IDENTIFIER_BYTES }>>,
+    /// A second FROM item has the exact column too.
+    exact_again: bool,
+}
+
+/// PostgreSQL's explanation for a column that exists only out of reach.
+pub(crate) enum OutOfReach<'s> {
+    /// One FROM item has it.
+    In(&'s str),
+    /// Several do: the reference must be qualified.
+    Several,
 }
 
 impl<'n> ColumnSuggestion<'n> {
@@ -46,7 +56,8 @@ impl<'n> ColumnSuggestion<'n> {
             distance: MAX_FUZZY_DISTANCE + 1,
             first: None,
             second: None,
-            exact: false,
+            exact: None,
+            exact_again: false,
         }
     }
 
@@ -68,7 +79,10 @@ impl<'n> ColumnSuggestion<'n> {
                 continue;
             }
             if penalty == 0 && column == self.name {
-                self.exact = true;
+                match self.exact {
+                    None => self.exact = Some(StackStr::from_str(relation)),
+                    Some(_) => self.exact_again = true,
+                }
             }
             let distance = levenshtein(column, self.name);
             if distance > self.name.len() / 2 {
@@ -99,7 +113,7 @@ impl<'n> ColumnSuggestion<'n> {
     /// the closest and none matches exactly.
     pub(crate) fn hint(&self) -> Option<StackStr<{ crate::sql::error_position::NOTE_BYTES }>> {
         use core::fmt::Write as _;
-        if self.exact {
+        if self.exact.is_some() {
             return None;
         }
         let first = self.first?;
@@ -121,6 +135,20 @@ impl<'n> ColumnSuggestion<'n> {
             ),
         };
         Some(hint)
+    }
+
+    /// Where the exact column is, when only FROM items out of reach have it.
+    pub(crate) fn out_of_reach(&self) -> Option<OutOfReach<'_>> {
+        let exact = self.exact.as_ref()?;
+        Some(if self.exact_again {
+            OutOfReach::Several
+        } else {
+            OutOfReach::In(exact.as_str())
+        })
+    }
+
+    pub(crate) fn name(&self) -> &str {
+        self.name
     }
 }
 
@@ -206,16 +234,71 @@ pub(crate) fn set_branches_in_reach() -> bool {
     SET_BRANCHES.with(core::cell::Cell::get).is_some()
 }
 
-/// Offers the earlier set-operation branches in reach to `suggestion`.
+/// Offers the earlier set-operation branches and the hidden target in
+/// reach to `suggestion`.
 pub(crate) fn offer_set_branches(suggestion: &mut ColumnSuggestion<'_>) {
-    let Some((branches, count)) = SET_BRANCHES.with(core::cell::Cell::get) else {
-        return;
-    };
-    // SAFETY: `with_set_branches` keeps the slice borrowed while installed.
-    let branches = unsafe { core::slice::from_raw_parts(branches, count) };
-    for (relation, columns) in branches {
+    if let Some((branches, count)) = SET_BRANCHES.with(core::cell::Cell::get) {
+        // SAFETY: `with_set_branches` keeps the slice borrowed while installed.
+        let branches = unsafe { core::slice::from_raw_parts(branches, count) };
+        for (relation, columns) in branches {
+            suggestion.relation(relation, columns.iter().copied());
+        }
+    }
+    if let Some(branch) = HIDDEN_TARGET.with(core::cell::Cell::get) {
+        // SAFETY: `with_hidden_target` keeps the target borrowed while installed.
+        let (relation, columns) = unsafe { *branch };
         suggestion.relation(relation, columns.iter().copied());
     }
+}
+
+std::thread_local! {
+    /// The INSERT target whose source query is being analysed.
+    static HIDDEN_TARGET: core::cell::Cell<Option<*const SetBranch<'static>>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// Runs the analysis of an `INSERT`'s source query with its `target` (its
+/// exposed name and columns) in the enclosing range table, as PostgreSQL
+/// adds it: out of the query's reach, but searched for a missing column's
+/// spelling and for an out-of-reach column or FROM-clause entry.
+pub(crate) fn with_hidden_target<R>(target: &SetBranch<'_>, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<*const SetBranch<'static>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            HIDDEN_TARGET.with(|current| current.set(self.0));
+        }
+    }
+    let installed = core::ptr::from_ref(target).cast::<SetBranch<'static>>();
+    let _restore = Restore(HIDDEN_TARGET.with(|current| current.replace(Some(installed))));
+    run()
+}
+
+/// [`with_hidden_target`] for an INSERT target `name` with `columns`.
+pub(crate) fn with_insert_target<R>(
+    name: &str,
+    columns: &[crate::storage::ColumnMeta],
+    run: impl FnOnce() -> R,
+) -> R {
+    let mut names = [""; crate::storage::MAX_COLUMNS];
+    for (written, column) in names.iter_mut().zip(columns) {
+        *written = column.name.as_str();
+    }
+    with_hidden_target(&(name, &names[..columns.len()]), run)
+}
+
+/// Whether an enclosing INSERT target out of reach is named `name`.
+pub(crate) fn hidden_target_named(name: &str) -> bool {
+    HIDDEN_TARGET
+        .with(core::cell::Cell::get)
+        .is_some_and(|target| {
+            // SAFETY: `with_hidden_target` keeps the target borrowed while installed.
+            unsafe { (*target).0 == name }
+        })
+}
+
+/// Whether earlier set-operation branches or a hidden target are in reach.
+pub(crate) fn enclosing_entries_in_reach() -> bool {
+    set_branches_in_reach() || HIDDEN_TARGET.with(core::cell::Cell::get).is_some()
 }
 
 /// Levenshtein distance in characters with unit costs, as PostgreSQL's

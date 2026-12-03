@@ -1832,8 +1832,13 @@ impl<'storage, 'v, 'callback> Walker<'storage, 'v, 'callback> {
                 );
             }
             // The source inherits procedural variables, not the target table's
-            // columns. Its own FROM entries still resolve in the inner scope.
-            self.select(select, outer, Some(targets))?;
+            // columns. Its own FROM entries still resolve in the inner scope;
+            // the target is in the enclosing range table, out of reach.
+            crate::sql::column_suggestion::with_insert_target(
+                insert.alias.unwrap_or(insert.table.name),
+                definition.columns(),
+                || self.select(select, outer, Some(targets)),
+            )?;
         }
         if let Stmt::Merge(merge) = statement {
             self.expression(merge.on, &columns, &row)?;

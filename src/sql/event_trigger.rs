@@ -2192,12 +2192,13 @@ fn primary_object(
                 qualified(schema.as_str(), relation.as_str())?.as_str()
             )
             .map_err(|_| graph_full())?;
+            // `pg_rewrite` has no namespace or name column of its own.
             let mut object = base_object(
                 catalog::PG_REWRITE_OID,
                 rule.oid(),
                 "rule",
-                Some(schema.as_str()),
-                Some(definition.name.as_str()),
+                None,
+                None,
                 identity,
                 false,
             );
@@ -3555,6 +3556,68 @@ fn capture_original_drops<'a>(
                 )?;
             }
         }
+        // Every object the roles own is one of the statement's targets.
+        Stmt::DropOwned { roles, .. } => {
+            use crate::storage::{AccessClass, AccessObject};
+            let owners = arena
+                .alloc_slice_with(roles.len(), |_| 0u16)
+                .map_err(|_| graph_full())?;
+            let count = crate::sql::exec::resolve_owned_roles(storage, txid, roles, owners)?;
+            let owners = &owners[..count];
+            let owned_by = |owner: i32| {
+                owners
+                    .iter()
+                    .any(|role| storage.role_oid(usize::from(*role)) == owner)
+            };
+            for (class, reference) in [
+                (
+                    AccessClass::Table,
+                    ObjectRef::Table as fn(usize) -> ObjectRef,
+                ),
+                (AccessClass::View, ObjectRef::View),
+                (AccessClass::MaterializedView, ObjectRef::MaterializedView),
+                (AccessClass::Sequence, ObjectRef::Sequence),
+                (AccessClass::Domain, ObjectRef::Domain),
+                (AccessClass::Enum, ObjectRef::Enum),
+                (AccessClass::Composite, ObjectRef::Composite),
+                (AccessClass::Routine, ObjectRef::Routine),
+                (AccessClass::Statistics, ObjectRef::Statistics),
+                (AccessClass::EventTrigger, ObjectRef::EventTrigger),
+                (AccessClass::Schema, ObjectRef::Schema),
+                (AccessClass::ForeignServer, ObjectRef::ForeignServer),
+                (
+                    AccessClass::ForeignDataWrapper,
+                    ObjectRef::ForeignDataWrapper,
+                ),
+            ] {
+                for slot in 0..storage.access_class_slots(class) {
+                    let object = AccessObject {
+                        class,
+                        slot: slot as u16,
+                    };
+                    if storage.access_object_visible_to(object, txid)
+                        && owners.contains(&(storage.object_owner(object, txid) as u16))
+                    {
+                        remember(Some(reference(slot)))?;
+                    }
+                }
+            }
+            for (slot, definition) in storage.operators_visible_to(txid) {
+                if owned_by(definition.owner) {
+                    remember(Some(ObjectRef::Operator(slot)))?;
+                }
+            }
+            for (slot, definition) in storage.collations_visible_to(txid) {
+                if owned_by(definition.owner) {
+                    remember(Some(ObjectRef::Collation(slot)))?;
+                }
+            }
+            for (slot, definition) in storage.conversions_visible_to(txid) {
+                if owned_by(definition.owner) {
+                    remember(Some(ObjectRef::Conversion(slot)))?;
+                }
+            }
+        }
         Stmt::DropSchema { names, .. } => {
             for name in *names {
                 remember(
@@ -4776,12 +4839,19 @@ pub(crate) fn collect<'a>(
             if original != original_pass {
                 continue;
             }
+            // A dropped column takes the indexes, owned sequences and
+            // statistics on it through automatic dependencies.
+            let automatic = matches!(statement, Stmt::AlterTable(_))
+                && matches!(
+                    reference,
+                    ObjectRef::Index(_) | ObjectRef::Sequence(_) | ObjectRef::Statistics(_)
+                );
             push_drop(
                 &mut drops,
                 &mut drop_count,
                 EventObjectRef::Primary(reference),
                 original,
-                !original,
+                !original && !automatic,
             )?;
             push_drop_dependents(
                 storage,

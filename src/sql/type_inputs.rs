@@ -889,6 +889,18 @@ impl<'a> BoundInputs<'a> {
         }
     }
 
+    /// Copies the map into the statement arena, ending its owner's borrow.
+    pub(crate) fn copy_into<'b>(self, arena: &'b Arena) -> Result<BoundInputs<'b>, SqlError> {
+        let (Self::Admitted(bytes) | Self::Prepared(bytes)) = self;
+        let bytes = arena
+            .alloc_slice_copy(bytes)
+            .map_err(|_| super::query::arena_full_pub())?;
+        Ok(match self {
+            Self::Admitted(_) => BoundInputs::Admitted(bytes),
+            Self::Prepared(_) => BoundInputs::Prepared(bytes),
+        })
+    }
+
     /// Checks that a parser restored from this map bound every input it must.
     pub(crate) fn validate(
         self,
@@ -966,14 +978,6 @@ pub(crate) fn visit<'a>(
 /// Payload bytes borrow the owner; only actual binding descriptors use arena.
 pub(crate) fn decode<'a>(bytes: &'a [u8], arena: &'a Arena) -> Result<&'a [Binding<'a>], SqlError> {
     decode_for(bytes, arena, Owner::Durable)
-}
-
-/// Decodes a prepared statement's session map.
-pub(crate) fn decode_session<'a>(
-    bytes: &'a [u8],
-    arena: &'a Arena,
-) -> Result<&'a [Binding<'a>], SqlError> {
-    decode_for(bytes, arena, Owner::Session)
 }
 
 fn decode_for<'a>(

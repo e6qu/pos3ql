@@ -28980,8 +28980,14 @@ fn pg_prepared_statements<'a>(
                     })
                 };
                 let (parameter_types, result_types) = match type_array(prepared.parameter_types)
-                    .and_then(|parameters| Ok((parameters, type_array(prepared.result_types)?)))
-                {
+                    .and_then(|parameters| {
+                        // A statement that returns no rows lists no result types.
+                        let results = match prepared.result_types {
+                            Some(types) => type_array(types)?,
+                            None => Datum::Null,
+                        };
+                        Ok((parameters, results))
+                    }) {
                     Ok(types) => types,
                     Err(error) => {
                         found_error = Some(error);
@@ -28997,7 +29003,7 @@ fn pg_prepared_statements<'a>(
                                 return;
                             }
                         },
-                        match text(prepared.statement, arena) {
+                        match text(prepared.source, arena) {
                             Ok(value) => value,
                             Err(error) => {
                                 found_error = Some(error);
@@ -29007,7 +29013,7 @@ fn pg_prepared_statements<'a>(
                         Datum::Timestamptz(prepared.prepared_at),
                         parameter_types,
                         result_types,
-                        Datum::Bool(true),
+                        Datum::Bool(prepared.origin == crate::sql::prep::PreparedOrigin::Sql),
                         Datum::Int8(prepared.generic_plans),
                         Datum::Int8(prepared.custom_plans),
                     ],

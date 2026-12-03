@@ -5066,6 +5066,7 @@ fn run_set_subquery<'a>(
             txid,
             arena,
             sorted,
+            (tree, outer),
             outer_select.order_by,
             &columns[..n_cols],
             None,

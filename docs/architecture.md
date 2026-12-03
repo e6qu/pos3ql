@@ -457,7 +457,10 @@ client reads them and yields when the client is behind (`Client`/`ClientWrite`
 in `pg_stat_activity`), when a row waits for an object download, and when a row
 waits for a lock. Delivered rows are final: a wait inside a row re-evaluates
 only that row, and an effect makes only the rest of that row read
-synchronously. A delivered row's receipts are released before the next row,
+synchronously. The stream's scans and builds resume at their read
+positions, so their downloads never count toward the restart bound; a list
+probe's run reads, which start over with the row, count across the row's
+attempts until it is delivered. A delivered row's receipts are released before the next row,
 so memory holds one row's receipts however long the stream runs.
 
 Every other large result spools, decided before any of its rows reach the
@@ -687,9 +690,14 @@ executor):
 when an expression first reads it, as PostgreSQL's initPlans and hashed
 subplans do, and keeps its value for the statement (in `result_stream_bytes`
 or the statement arena's persistent tail); a list keeps its members as encoded
-rows or, in object-store mode, an external run. A probe reads that run
-synchronously: it starts from the run's first block for every row, so a probe
-that yielded on each uncached block would never finish. So `SELECT (SELECT 1/x FROM
+rows or, in object-store mode, an external run. A probe reads that run from
+its first block for every row and yields on an uncached block like any other
+read; the row's next attempt finds it in the block cache. Without a cache each
+attempt can download the run's blocks again; those downloads count toward the
+restart bound (**Restarts always finish** under
+[Execution model](#execution-model)), also across a result stream row's
+attempts, so one that repeats them without progress reads the rest of the statement
+(in a stream, the row) synchronously. So `SELECT (SELECT 1/x FROM
 z) FROM empty_table` returns no rows (`DeferredSubquery` in
 `src/sql/eval/mod.rs`). A `WHERE` conjunct reading no column of its query runs
 once before the scan, as PostgreSQL's one-time filter. A data change's

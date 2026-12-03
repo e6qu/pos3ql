@@ -56,7 +56,7 @@ impl SubqueryListProbe for ExternalSubqueryList {
         catalog: Option<&dyn crate::sql::eval::CatalogAccess>,
         arena: &'a Arena,
     ) -> Result<(bool, bool), SqlError> {
-        let _reads = self.access.synchronous_reads();
+        let _rereads = self.access.rereads();
         let mut reader = self.access.reader()?;
         self.access
             .with_blocks(|blocks| reader.start(blocks, self.run))?;
@@ -104,7 +104,7 @@ impl SubqueryListProbe for ExternalSubqueryList {
         catalog: Option<&dyn crate::sql::eval::CatalogAccess>,
         arena: &'a Arena,
     ) -> Result<Datum<'a>, SqlError> {
-        let _reads = self.access.synchronous_reads();
+        let _rereads = self.access.rereads();
         let mut reader = self.access.reader()?;
         self.access
             .with_blocks(|blocks| reader.start(blocks, self.run))?;

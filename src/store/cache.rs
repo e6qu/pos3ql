@@ -148,6 +148,17 @@ impl<S: BlockStore> BlockCache<S> {
         self.index.get(id).is_some()
     }
 
+    /// Drops a resident block as an eviction would; whether it was resident.
+    #[cfg(test)]
+    pub(crate) fn evict(&mut self, id: &BlockId) -> bool {
+        let Some(frame) = self.index.remove(id) else {
+            return false;
+        };
+        self.frames[frame].id = None;
+        self.frames[frame].referenced = false;
+        true
+    }
+
     /// Probe RAM without consuming another owner's remote read.
     pub(crate) fn get_cached(
         &mut self,

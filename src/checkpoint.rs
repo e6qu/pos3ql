@@ -1371,6 +1371,19 @@ impl BlockReads {
             .map_err(|error| sst_to_sql(crate::store::SstError::Store(error)))
     }
 
+    pub(crate) fn begin_stream_row_reads(
+        &self,
+        owner: crate::store::ReadOwner,
+        resumed: bool,
+    ) -> Result<(), SqlError> {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .begin_stream_row_reads(owner, resumed)
+            .map_err(|error| sst_to_sql(crate::store::SstError::Store(error)))
+    }
+
     pub(crate) fn statement_progressed(&self, owner: crate::store::ReadOwner) {
         self.0
             .lock()

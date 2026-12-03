@@ -4501,6 +4501,17 @@ impl Engine {
         core::mem::replace(&mut self.read_owner, owner)
     }
 
+    /// A result stream's row attempt starts; `resumed` when the row is
+    /// evaluated again after a wait. Its re-reads count their downloads with
+    /// the row's earlier attempts, so a row that would repeat them without
+    /// progress reads the rest of the row synchronously.
+    pub(crate) fn begin_stream_row_reads(&mut self, resumed: bool) -> Result<(), SqlError> {
+        match (&self.shared.block_reads, self.read_owner) {
+            (Some(reads), Some(owner)) => reads.begin_stream_row_reads(owner, resumed),
+            _ => Ok(()),
+        }
+    }
+
     /// The running statement kept progress across waits (a delivered row).
     pub(crate) fn statement_progressed(&mut self) {
         if let (Some(reads), Some(owner)) = (&self.shared.block_reads, self.read_owner) {

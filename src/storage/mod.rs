@@ -19135,10 +19135,11 @@ impl ExternalRunAccess {
         ))
     }
 
-    /// Makes this thread's run reads synchronous until the scope drops. A
-    /// list probe reads its run from the first block on every evaluation, so
-    /// a probe that yielded on each uncached block would never finish.
-    pub(crate) fn synchronous_reads(&self) -> SynchronousRunReads<'_> {
+    /// Marks this thread's run reads as re-reads until the scope drops: a
+    /// list probe reads its run from the first block whenever its row is
+    /// evaluated again, so its downloads count toward the restart bound
+    /// across the row's attempts.
+    pub(crate) fn rereads(&self) -> RunRereads<'_> {
         // SAFETY: see `reader`.
         let blocks = unsafe { &*self.spill }
             .blocks
@@ -19148,8 +19149,8 @@ impl ExternalRunAccess {
             .lock()
             .expect("block store lock poisoned")
             .base_mut()
-            .enter_atomic_reads();
-        SynchronousRunReads { blocks }
+            .enter_rereads();
+        RunRereads { blocks }
     }
 
     pub(crate) fn with_blocks<R>(
@@ -19167,18 +19168,18 @@ impl ExternalRunAccess {
     }
 }
 
-#[must_use = "run reads yield again once the scope drops"]
-pub(crate) struct SynchronousRunReads<'a> {
+#[must_use = "run reads count as re-reads only while the scope lives"]
+pub(crate) struct RunRereads<'a> {
     blocks: &'a std::sync::Arc<Mutex<crate::store::TieredStore<crate::store::OwnedObjectStore>>>,
 }
 
-impl Drop for SynchronousRunReads<'_> {
+impl Drop for RunRereads<'_> {
     fn drop(&mut self) {
         self.blocks
             .lock()
             .expect("block store lock poisoned")
             .base_mut()
-            .leave_atomic_reads();
+            .leave_rereads();
     }
 }
 

@@ -1,7 +1,7 @@
 //! Result streams yield on cold object reads after delivering rows, while
 //! other sessions keep running.
 
-use super::object_reads::{HttpObjectServer, advance, replace_uncached_blocks};
+use super::object_reads::{HttpObjectServer, advance, replace_blocks, replace_uncached_blocks};
 use super::*;
 use crate::pg::conn::{After, AuthContext, Conn};
 use std::io::{Read, Write};
@@ -171,7 +171,9 @@ enum ColdRequest {
     NestLoopQuery,
     /// A paged portal filtered by `<> ALL` over a list subquery, which keeps
     /// its list as an external run in object storage. File cleanup runs to
-    /// completion between client reads, and every probe misses the cache.
+    /// completion between client reads. With no block cache a probe yields
+    /// on each download until the restart bound reads the rest of its row
+    /// synchronously.
     PagedListCleanup,
 }
 
@@ -347,6 +349,211 @@ fn file_cleanup_between_pages_keeps_a_portal_list_run() {
         "result-stream-cold-list-cleanup",
         ColdRequest::PagedListCleanup,
     );
+}
+
+/// Sends `request` on `client` and drives `conn` until the client has
+/// received a message of `kind`; returns what it received and whether a
+/// result stream yielded on an object read meanwhile.
+fn drive_until(
+    engine: &mut Engine,
+    conn: &mut Conn,
+    client: &mut TcpStream,
+    request: &[u8],
+    kind: u8,
+    objects: &HttpObjectServer,
+) -> (Vec<u8>, bool) {
+    let auth = AuthContext {
+        mode: crate::pg::auth::AuthMode::Trust,
+        password: String::new(),
+        scram: None,
+    };
+    client.write_all(request).unwrap();
+    let mut poll = libc::pollfd {
+        fd: std::os::fd::AsRawFd::as_raw_fd(conn.stream()),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    assert_eq!(unsafe { libc::poll(&mut poll, 1, 5000) }, 1);
+    engine.bind_query_connection(conn.id());
+    let pending = crate::mem::guard::forbid_alloc(|| conn.on_readable(engine, KEY, &auth, None));
+    assert_eq!(conn.finish_response(pending, None), After::Continue);
+    let mut received = Vec::new();
+    let mut yielded = false;
+    let mut gets = 0;
+    let mut deadline = crate::test_wait::deadline();
+    loop {
+        read_available(client, &mut received);
+        if messages(&received).iter().any(|message| message.0 == kind) {
+            return (received, yielded);
+        }
+        assert!(Instant::now() < deadline, "the request did not finish");
+        yielded |=
+            conn.parked_wait() == Some(StatementWait::ObjectIo) && conn.result_stream_active();
+        let served = objects.requests.load(std::sync::atomic::Ordering::Relaxed);
+        if served != gets {
+            gets = served;
+            deadline = crate::test_wait::deadline();
+        }
+        advance(engine);
+        assert_eq!(
+            crate::mem::guard::forbid_alloc(|| conn.on_writable()),
+            After::Continue
+        );
+        engine.bind_query_connection(conn.id());
+        let generation = engine.lock_generation();
+        if let Some(pending) =
+            crate::mem::guard::forbid_alloc(|| conn.retry_parked(engine, KEY, generation, true))
+        {
+            assert_eq!(conn.finish_response(pending, None), After::Continue);
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// With the block cache on, a list probe that finds its run's blocks
+/// evicted yields on their download like any other read, and the row's next
+/// attempt finds them in the cache: later rows probe the run without
+/// downloading it again.
+#[test]
+fn list_probes_yield_on_uncached_run_blocks_and_reuse_the_cache() {
+    let name = "result-stream-cached-list";
+    let mut config = test_config(name);
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("{name}-{}", std::process::id());
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.object_store_get_slots = 4;
+    config.object_store_hedge_after_ms = 0;
+    config.block_cache_bytes = 0;
+    config.disk_cache_bytes = 0;
+    config.memtable_bytes = 8 << 20;
+    config.result_stream_bytes = 256 << 10;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 229);
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE cold_orders(id integer, code text); \
+         INSERT INTO cold_orders SELECT g, repeat(md5(g::text), 32) \
+         FROM generate_series(1, 320) g",
+        false,
+    );
+    assert!(engine.checkpoint().unwrap());
+    drop((session, engine));
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut network = config.clone();
+    let objects = HttpObjectServer::start(&mut network);
+    replace_blocks(&mut engine, &network, 16 << 20);
+    let mut conn = Conn::new(&config, &mut budget).unwrap();
+    let (mut client, server) = socket_pair();
+    conn.open(server, 1).unwrap();
+    conn.enter_ready_for_tests(&engine);
+
+    // A stream of the whole table puts every block its scan reads in the
+    // cache.
+    let mut warm = parse_and_bind("SELECT id, code FROM cold_orders");
+    warm.extend_from_slice(&message(b'E', b"\0\0\0\0\0"));
+    warm.extend_from_slice(&message(b'S', b""));
+    let (warm, _) = drive_until(&mut engine, &mut conn, &mut client, &warm, b'Z', &objects);
+    assert_eq!(
+        messages(&warm)
+            .iter()
+            .filter(|message| message.0 == b'D')
+            .count(),
+        320
+    );
+    let blocks = format!("{}blocks/", config.object_store_prefix);
+    let saved = namespace.borrow().object_keys(&blocks);
+    let opened = engine.result_stream_metrics().opened;
+
+    // The first page writes the list's run, which the cache keeps.
+    let mut first = parse_and_bind(
+        "SELECT id, code FROM cold_orders \
+         WHERE id <> ALL (SELECT id + 1000 FROM cold_orders WHERE id <= 4)",
+    );
+    first.extend_from_slice(&message(b'E', b"\0\0\0\0\x32"));
+    first.extend_from_slice(&message(b'H', b""));
+    let (page, _) = drive_until(&mut engine, &mut conn, &mut client, &first, b's', &objects);
+    assert_eq!(
+        messages(&page)
+            .iter()
+            .filter(|message| message.0 == b'D')
+            .count(),
+        50
+    );
+    let run: Vec<String> = namespace
+        .borrow()
+        .object_keys(&blocks)
+        .into_iter()
+        .filter(|key| !saved.contains(key))
+        .collect();
+    assert!(!run.is_empty(), "the list is an external run");
+    {
+        let publisher = engine.test_publisher();
+        let stack = publisher.ckpt.as_ref().unwrap().block_stack();
+        let mut stack = stack.lock().unwrap();
+        for key in &run {
+            let hex = key.rsplit('/').next().unwrap();
+            let mut id = [0u8; 32];
+            for (index, byte) in id.iter_mut().enumerate() {
+                *byte = u8::from_str_radix(&hex[2 * index..2 * index + 2], 16).unwrap();
+            }
+            assert!(stack.evict_from_ram(&crate::store::BlockId(id)));
+        }
+    }
+    let before = objects.requests.load(std::sync::atomic::Ordering::Relaxed);
+    let fetched_before = objects.fetched.lock().unwrap().clone();
+
+    // The next row's probe misses and yields; its retry, and every later
+    // probe, reads the downloaded blocks from the cache.
+    let mut rest = message(b'E', b"\0\0\0\0\0");
+    rest.extend_from_slice(&message(b'S', b""));
+    let (rest, yielded) = drive_until(&mut engine, &mut conn, &mut client, &rest, b'Z', &objects);
+    assert!(yielded, "an uncached run block yields instead of blocking");
+    // Only the probe's run blocks were downloaded, each once.
+    let downloaded: Vec<String> = objects
+        .fetched
+        .lock()
+        .unwrap()
+        .difference(&fetched_before)
+        .cloned()
+        .collect();
+    assert!(!downloaded.is_empty());
+    assert!(
+        downloaded.iter().all(|key| run.contains(key)),
+        "{downloaded:?} of {run:?}"
+    );
+    assert_eq!(
+        objects.requests.load(std::sync::atomic::Ordering::Relaxed) - before,
+        downloaded.len(),
+        "each run block is downloaded once"
+    );
+    let response = messages(&rest);
+    let ids: Vec<i32> = response
+        .iter()
+        .filter(|message| message.0 == b'D')
+        .map(|message| {
+            core::str::from_utf8(fields(message.1)[0])
+                .unwrap()
+                .parse()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(ids, (51..=320).collect::<Vec<_>>());
+    assert!(
+        response
+            .iter()
+            .any(|message| message.0 == b'C' && message.1 == b"SELECT 270\0")
+    );
+    assert_eq!(engine.result_stream_metrics().opened, opened + 1);
+    drop(conn.close());
+    drop((engine, objects));
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
 }
 
 fn cold_result_stream(name: &str, request: ColdRequest) {

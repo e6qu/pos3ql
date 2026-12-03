@@ -52,7 +52,7 @@ impl Storage {
                 drop(lifecycle);
                 return Err(self.catalog_ddl_wait_error(transaction, owner, name.as_str()));
             }
-            let mut publication = match row_ownership::try_mutex(
+            let mut publication = match row_ownership::try_write(
                 &table.publication,
                 "table publication lock poisoned",
             ) {

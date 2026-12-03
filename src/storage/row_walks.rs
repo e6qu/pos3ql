@@ -173,7 +173,7 @@ impl Storage {
     ) -> Result<T, SqlError> {
         let table = &self.tables[table_slot];
         let definition = table.definition.read();
-        let publication = table.publication();
+        let publication = table.publication_read();
         let generations = table.spill_generations();
         let rows = table.rows.read();
         let image = super::spill_generations::SpillGenerationImage::capture(
@@ -323,7 +323,7 @@ impl RowScan<'_> {
     fn validate_identity(&self) -> Result<(), SqlError> {
         let table = &self.storage.tables[self.table_slot];
         let definition = table.definition.read();
-        let publication = table.publication();
+        let publication = table.publication_read();
         RowMetadataTarget::Captured {
             table: self.table_slot,
             created_at: self.created_at,
@@ -442,6 +442,7 @@ impl Storage {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn for_each_pending_row_change(
         &self,
         table: usize,

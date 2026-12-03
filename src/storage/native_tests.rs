@@ -5832,7 +5832,7 @@ fn operator_catalog_is_synchronized_and_startup_bounded() {
     assert_send_sync::<AccessMethodIter<'_>>();
     assert_send_sync::<OperatorIter<'_>>();
     assert_send_sync::<OperatorFamilyIter<'_>>();
-    assert_send_sync::<OperatorClassIter<'_>>();
+    assert_send_sync::<OperatorClassIter<'_, fn(&OperatorClassDef) -> bool>>();
 
     const WORKERS: usize = 4;
     let names = ["am_a", "am_b", "am_c", "am_d"];
@@ -6728,7 +6728,7 @@ fn extended_statistics_catalog_is_synchronized_and_startup_bounded() {
 fn publication_catalog_is_synchronized_and_startup_bounded() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Mutex<FixedVec<PublicationDef>>>();
-    assert_send_sync::<PublicationIter<'_>>();
+    assert_send_sync::<PublicationIter<'_, fn(&PublicationDef) -> bool>>();
 
     const WORKERS: usize = 4;
     let mut config = test_config();
@@ -7111,7 +7111,7 @@ fn text_catalog_is_synchronized_and_startup_bounded() {
     assert_send_sync::<Mutex<TextCatalog>>();
     assert_send_sync::<CollationIter<'_>>();
     assert_send_sync::<ConversionIter<'_>>();
-    assert_send_sync::<TextSearchIter<'_>>();
+    assert_send_sync::<TextSearchIter<'_, fn(&TextSearchDef) -> bool>>();
 
     const WORKERS: usize = 4;
     const BUILTINS: usize = BUILTIN_TEXT_SEARCH_SLOTS;

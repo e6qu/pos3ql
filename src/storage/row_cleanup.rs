@@ -1,7 +1,7 @@
 //! Cache cleanup uses current table ownership and preserves reader boundaries.
 
 use super::row_map::{RowCellPosition, RowOwnerCursor, RowOwnerStep};
-use super::row_ownership::{acquire, try_mutex};
+use super::row_ownership::{acquire, try_mutex, try_write};
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -323,7 +323,7 @@ impl Storage {
                 task,
                 RowCleanupTask::SavedMarkers { .. } | RowCleanupTask::SnapshotHistory
             )
-            .then(|| try_mutex(&table.publication, "table publication lock poisoned"))
+            .then(|| try_write(&table.publication, "table publication lock poisoned"))
             .transpose()?;
             let generations = table.spill_generations.try_read_for_batch()?;
             let versions = matches!(
@@ -813,7 +813,7 @@ mod tests {
                     );
                     assert!(storage.snapshots.try_lock().is_ok());
                     assert!(storage.row_versions.test_write().is_ok());
-                    assert!(storage.tables[first].publication.try_lock().is_ok());
+                    assert!(storage.tables[first].publication.try_write().is_ok());
                     if step == MaintenanceStep::WaitingForOwner {
                         waited = true;
                         break;

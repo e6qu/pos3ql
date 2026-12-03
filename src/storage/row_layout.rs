@@ -205,7 +205,7 @@ mod tests {
                     let image = storage.heap.append_row(&[Datum::Int4(22)]).unwrap();
                     let undo = storage.write_pending(other, 1, 10, 1, Some(image)).unwrap();
                     storage.restore_pending(other, 1, 10, undo);
-                    assert!(storage.tables[table].publication.try_lock().is_ok());
+                    assert!(storage.tables[table].publication.try_write().is_ok());
                     assert!(storage.row_versions.test_write().is_ok());
                 }
                 assert!(!storage.history_cleanup_pending());

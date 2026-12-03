@@ -452,7 +452,7 @@ impl Storage {
                     panic!("table definition lock poisoned")
                 }
             };
-            let publication = super::row_ownership::try_mutex(
+            let publication = super::row_ownership::try_write(
                 &self.tables[table].publication,
                 "table publication lock poisoned",
             )?;

@@ -600,7 +600,6 @@ pub(crate) struct TargetHashPlan {
     /// Equi-key column pairs (target column, FROM item column).
     keys: [(usize, usize); 8],
     key_count: usize,
-    collations: [crate::sql::ast::Collation; 8],
 }
 
 impl TargetHashPlan {
@@ -705,14 +704,11 @@ pub(crate) fn target_hash_plan<'a>(
         return Ok(None);
     }
     let mut keys = [(0, 0); 8];
-    let mut collations = [crate::sql::ast::Collation::None; 8];
     keys[..layout.keys.len()].copy_from_slice(layout.keys);
-    collations[..layout.keys.len()].copy_from_slice(layout.collations);
     Ok(Some(TargetHashPlan {
         slot,
         keys,
         key_count: layout.keys.len(),
-        collations,
     }))
 }
 
@@ -737,7 +733,6 @@ pub(crate) struct MergeJoinPlan<'a> {
     /// The hash join's keys: (target column, source column name).
     keys: [(usize, &'a str); 8],
     key_count: usize,
-    collations: [crate::sql::ast::Collation; 8],
     /// The `ON` conjuncts each part of the plan checks: the scan of the
     /// target and of the source (each relation's own conditions, unless the
     /// join keeps its unmatched rows), the hash join's key equalities, and
@@ -759,10 +754,6 @@ impl<'a> MergeJoinPlan<'a> {
     /// builds on; empty for a nested loop.
     pub(crate) fn keys(&self) -> &[(usize, &'a str)] {
         &self.keys[..self.key_count]
-    }
-
-    pub(crate) fn collations(&self) -> &[crate::sql::ast::Collation] {
-        &self.collations[..self.key_count]
     }
 
     /// Whether the join is a hash join.
@@ -825,7 +816,6 @@ pub(crate) fn merge_join_plan<'a>(
         preserves_target: preserves(MergeMatchKind::NotMatchedBySource),
         keys: [(0, ""); 8],
         key_count: 0,
-        collations: [crate::sql::ast::Collation::None; 8],
         conditions: MergeConditions {
             join: Some(statement.on),
             ..MergeConditions::default()
@@ -894,9 +884,6 @@ pub(crate) fn merge_join_plan<'a>(
                 .alloc_str(source.columns[source_column].name.as_str())
                 .map_err(|_| arena_full())?;
             plan.keys[index] = (target_column, name);
-            plan.collations[index] =
-                super::scan::join_key_collation(&scope, (0, target_column), (1, source_column))
-                    .expect("hash keys have a collation");
         }
         plan.key_count = count;
     }
@@ -1049,12 +1036,11 @@ impl TargetHashPlan {
                         return Ok(None);
                     }
                 }
-                crate::sql::eval::hash_key_collated_catalog(
+                crate::sql::eval::hash_key_catalog(
                     storage,
                     txid,
                     &keys[..self.key_count],
                     &hash_columns[..self.key_count],
-                    &self.collations[..self.key_count],
                 )
                 .map(Some)
             })();
@@ -1096,12 +1082,11 @@ impl<'a> TargetHash<'a> {
             }
         }
         let hash_columns: [u16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-        let hash = crate::sql::eval::hash_key_collated_catalog(
+        let hash = crate::sql::eval::hash_key_catalog(
             storage,
             txid,
             &keys[..plan.key_count],
             &hash_columns[..plan.key_count],
-            &plan.collations[..plan.key_count],
         )?;
         let head = self.buckets[hash as usize & (self.buckets.len() - 1)];
         let chain = || {
@@ -1141,7 +1126,6 @@ pub(crate) struct JoinedWriteJoin<'a> {
     /// The hash join's keys, each an equality between the relations.
     keys: [JoinedWriteKey<'a>; 8],
     key_count: usize,
-    collations: [crate::sql::ast::Collation; 8],
     /// Whether the FROM table is the outer relation, the target being
     /// hashed or rescanned.
     pub(crate) source_outer: bool,
@@ -1187,10 +1171,6 @@ impl<'a> JoinedWriteJoin<'a> {
     /// The hash join's keys; empty for a nested loop.
     pub(crate) fn keys(&self) -> &[JoinedWriteKey<'a>] {
         &self.keys[..self.key_count]
-    }
-
-    pub(crate) fn collations(&self) -> &[crate::sql::ast::Collation] {
-        &self.collations[..self.key_count]
     }
 
     pub(crate) fn hashed(&self) -> bool {
@@ -1389,7 +1369,6 @@ pub(crate) fn joined_write_join<'a>(
         source_name: arena.alloc_str(scope.names[1]).map_err(|_| arena_full())?,
         keys: [JoinedWriteKey::NONE; 8],
         key_count: 0,
-        collations: [crate::sql::ast::Collation::None; 8],
         source_outer: false,
         method: JoinedWriteMethod::Rescanned,
         inner_unique: false,
@@ -1440,20 +1419,16 @@ pub(crate) fn joined_write_join<'a>(
         }
         let target_column = column(target_side).map(|(_, column)| column);
         let source_column = column(source_side).map(|(_, column)| column);
-        let collation = match (target_column, source_column) {
+        let hashable = match (target_column, source_column) {
             (Some(target_column), Some(source_column)) => {
-                match super::scan::join_key_collation(
-                    &scope,
-                    (0, target_column),
-                    (1, source_column),
-                ) {
-                    Some(collation) => collation,
-                    None => return Ok(None),
-                }
+                super::scan::join_key_collation(&scope, (0, target_column), (1, source_column))
+                    .is_some()
             }
-            _ if target_type.is_collatable() || source_type.is_collatable() => return Ok(None),
-            _ => crate::sql::ast::Collation::None,
+            _ => !(target_type.is_collatable() || source_type.is_collatable()),
         };
+        if !hashable {
+            return Ok(None);
+        }
         // A key the conditions equate with a constant or another expression
         // makes the join's equality implied, as PostgreSQL's equivalence
         // classes do.
@@ -1493,7 +1468,6 @@ pub(crate) fn joined_write_join<'a>(
             target_column,
             source_column,
         };
-        plan.collations[plan.key_count] = collation;
         plan.key_count += 1;
         is_key[index] = true;
     }

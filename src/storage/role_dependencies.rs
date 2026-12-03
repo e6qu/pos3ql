@@ -174,6 +174,7 @@ impl Storage {
         for (_, publication) in (PublicationIter {
             catalog: &self.publications,
             next_slot: 0,
+            accepts: |_: &super::PublicationDef| true,
         }) {
             if let Some(pending) = publication.ownership.pending
                 && pending.txid != txid
@@ -239,7 +240,8 @@ impl Storage {
         });
         pending_catalog_owner!(OperatorClassIter {
             catalog: &self.operator_catalog,
-            next_slot: 0
+            next_slot: 0,
+            accepts: |_: &super::OperatorClassDef| true
         });
         pending_catalog_owner!(CollationIter {
             catalog: &self.text_catalog,
@@ -252,6 +254,7 @@ impl Storage {
         for (_, entry) in (TextSearchIter {
             catalog: &self.text_catalog,
             next_slot: 0,
+            accepts: |_: &super::TextSearchDef| true,
         }) {
             for owner in [
                 entry.pending.map(|pending| pending.txid),
@@ -341,8 +344,8 @@ impl Storage {
             || (OperatorClassIter {
                 catalog: &self.operator_catalog,
                 next_slot: 0,
+                accepts: |entry: &super::OperatorClassDef| entry.visible_to(txid),
             })
-            .filter(|(_, entry)| entry.visible_to(txid))
             .map(|(slot, entry)| (slot, entry.definition_for(txid)))
             .any(|(_, definition)| definition.owner == role_oid)
             || (CollationIter {
@@ -362,6 +365,7 @@ impl Storage {
             || (TextSearchIter {
                 catalog: &self.text_catalog,
                 next_slot: 0,
+                accepts: |_: &super::TextSearchDef| true,
             })
             .any(|(_, entry)| {
                 entry.visible_to(txid) && entry.definition_for(txid).owner() == Some(role_oid)

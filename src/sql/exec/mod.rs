@@ -49966,6 +49966,14 @@ pub fn create_collation(
                     "conflicting or redundant options"
                 ));
             }
+            // Only ICU collations can be nondeterministic, and ICU is
+            // unavailable here.
+            if deterministic == Some(false) {
+                return sql_fail(sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "nondeterministic collations not supported with this provider"
+                ));
+            }
             if rules.is_some() && provider != CollationProvider::Icu {
                 return sql_fail(sql_err!(
                     sqlstate::INVALID_OBJECT_DEFINITION,
@@ -87695,7 +87703,6 @@ fn merge_target<'a>(
             outer_len,
             inner_len,
             keys.len(),
-            join_plan.collations(),
             &read,
             arena,
         ) {
@@ -89468,7 +89475,6 @@ impl<'a> MergeHash<'a> {
         outer_rows: usize,
         inner_rows: usize,
         key_count: usize,
-        collations: &[crate::sql::ast::Collation],
         read: &dyn Fn(bool, usize, usize) -> Datum<'a>,
         arena: &'a Arena,
     ) -> Result<Self, SqlError> {
@@ -89481,12 +89487,11 @@ impl<'a> MergeHash<'a> {
                     return Ok(None);
                 }
             }
-            crate::sql::eval::hash_key_collated_catalog(
+            crate::sql::eval::hash_key_catalog(
                 storage,
                 txid,
                 &keys[..key_count],
                 &columns[..key_count],
-                collations,
             )
             .map(Some)
         };
@@ -110669,7 +110674,6 @@ fn collect_planned_join<'a, Definition0: crate::storage::DefinitionBacking>(
             targets,
             sources,
             key_count,
-            plan.collations(),
             &|outer, row, key| read(outer, row, key),
             arena,
         )?)
@@ -110684,7 +110688,6 @@ fn collect_planned_join<'a, Definition0: crate::storage::DefinitionBacking>(
             sources,
             targets,
             key_count,
-            plan.collations(),
             &|outer, row, key| read(!outer, row, key),
             arena,
         )?),

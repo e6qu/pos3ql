@@ -5,7 +5,7 @@ use {crate::mem::mutex::Mutex, crate::mem::mutex::MutexGuard};
 
 #[cfg(all(test, not(feature = "sql-fixture-suite")))]
 use super::DatabaseOid;
-use super::row_ownership::{LockWait, try_mutex};
+use super::row_ownership::{LockWait, try_mutex, try_write};
 use super::table_definitions::TableIdentity;
 use super::table_names::DefinitionWrite;
 use super::type_names::NamedTypeSlot;
@@ -281,7 +281,7 @@ pub(super) struct DefinitionPublication {
 
 pub(super) struct TableOwner<'storage> {
     pub(super) definition: DefinitionWrite<'storage>,
-    pub(super) publication: MutexGuard<'storage, TablePublication>,
+    pub(super) publication: std::sync::RwLockWriteGuard<'storage, TablePublication>,
     pub(super) _lifecycle: MutexGuard<'storage, ()>,
 }
 
@@ -396,7 +396,7 @@ impl DefinitionPublication {
             {
                 continue;
             }
-            let publication = try_mutex(&table.publication, "table publication lock poisoned")?;
+            let publication = try_write(&table.publication, "table publication lock poisoned")?;
             owners.slots[slot] = Some(TableOwner {
                 definition,
                 publication,
@@ -1456,7 +1456,7 @@ mod tests {
                         .is_named(movement.prior.schema, movement.prior.name)
                 );
                 assert!(storage.type_catalog.try_lock().is_ok());
-                assert!(storage.tables[related].publication.try_lock().is_ok());
+                assert!(storage.tables[related].publication.try_write().is_ok());
                 storage.tables[related].publication().generation = 0;
                 let (selected_table, selected_definition) =
                     storage.select_table_definition(related, 7);
@@ -2972,7 +2972,7 @@ mod tests {
                     let prefix_free = crate::mem::guard::forbid_alloc(|| {
                         storage.tables[related].definition.test_write().is_ok()
                             && storage.tables[related].lifecycle.try_lock().is_ok()
-                            && storage.tables[related].publication.try_lock().is_ok()
+                            && storage.tables[related].publication.try_write().is_ok()
                             && (blocked == 0 || storage.type_catalog.try_lock().is_ok())
                             && (blocked <= 1 || storage.enum_member_images.try_lock().is_ok())
                             && (blocked <= 2 || storage.comments.try_lock().is_ok())
@@ -3050,7 +3050,7 @@ mod tests {
                 let waiting = wait_until_contended(&storage);
                 let prefix_free = storage.tables[first].definition.test_write().is_ok()
                     && storage.tables[first].lifecycle.try_lock().is_ok()
-                    && storage.tables[first].publication.try_lock().is_ok()
+                    && storage.tables[first].publication.try_write().is_ok()
                     && storage.tables[last].lifecycle.try_lock().is_ok();
                 let source = source_identity(&storage.type_catalog.lock().unwrap(), movement);
                 drop(held);

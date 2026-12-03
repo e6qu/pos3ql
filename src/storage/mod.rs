@@ -187,7 +187,7 @@ pub(crate) use row_cleanup::{
 mod pending_keys;
 #[cfg(test)]
 pub(crate) use pending_keys::PENDING_KEY_ROWS_READ;
-pub(crate) use pending_keys::PendingKeySignature;
+pub(crate) use pending_keys::{EvaluatedKey, PendingKeySignature};
 mod row_cleanup;
 mod row_identities;
 mod row_images;
@@ -265,7 +265,7 @@ use crate::mem::lease_pool::{MutableSlice, SharedSlice};
 use crate::mem::value_index::{ValueIndexLease, ValueIndexPool};
 use crate::pg::replication_client::{ConnectionInfo, ConnectionInfoError};
 use crate::sql::ast::{Collation, TablespaceCost};
-use crate::sql::eval::{SqlError, SqlState, hash_key_catalog, hash_key_collated_catalog, sqlstate};
+use crate::sql::eval::{SqlError, SqlState, hash_key_catalog, sqlstate};
 use crate::sql::types::{ArrElem, ColType, Datum};
 use crate::store::BlockStore;
 use crate::util::StackStr;
@@ -756,6 +756,10 @@ fn spill_read_error(error: crate::store::SstError) -> SqlError {
 
 fn value_index_read_error(error: crate::store::ValueIndexError) -> SqlError {
     match error {
+        crate::store::ValueIndexError::UnsupportedFormat => sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "persistent value index was written in an unsupported format"
+        ),
         crate::store::ValueIndexError::Store(crate::store::StoreError::NotReady) => {
             sql_err!(
                 sqlstate::INTERNAL_IO_WAIT,
@@ -2169,6 +2173,32 @@ impl ExclusionConstraint {
     /// Each element's operator class and collation as written.
     pub(crate) fn options(&self) -> &[ExclusionKeyOptions] {
         &self.options[..self.n_cols]
+    }
+
+    /// The columns of its `=` elements, in element order, when each is a
+    /// plain column compared under that column's collation: every row that
+    /// conflicts with a row shares that row's key on these columns. `None`
+    /// without such elements.
+    pub(crate) fn equality_columns(
+        &self,
+        columns: &[ColumnMeta],
+    ) -> Option<([u16; MAX_INDEX_COLS], usize)> {
+        let mut equality = [0u16; MAX_INDEX_COLS];
+        let mut n = 0;
+        for (position, operator) in self.operators().iter().enumerate() {
+            if operator.binary() != Some(crate::sql::ast::BinaryOp::Eq) {
+                continue;
+            }
+            let ExclusionElement::Column(column) = self.element(position) else {
+                return None;
+            };
+            if self.options[position].collation != columns.get(usize::from(column))?.collation {
+                return None;
+            }
+            equality[n] = column;
+            n += 1;
+        }
+        (n != 0).then_some((equality, n))
     }
 
     /// The table columns that are elements themselves (`conkey` entries
@@ -4113,7 +4143,8 @@ pub struct Table {
     definition: TableDefinitionOwner,
     pub rows: RowMap,
     /// Changed since the last checkpoint (drives delta checkpoints).
-    publication: Mutex<TablePublication>,
+    /// Row readers share it; every change to it holds it exclusively.
+    publication: std::sync::RwLock<TablePublication>,
     /// Captured unpublished rows need deletion markers until their roots install.
     checkpoint_deletions: std::sync::Arc<()>,
     /// Planner estimates, transaction-private column versions, and save markers.
@@ -6106,9 +6137,16 @@ impl Table {
     /// The one place `dirty` is set: every committed change advances the
     /// generation with it, so the sliced checkpoint can tell "dirty since
     /// the last publish" from "dirty since my slice of this sweep".
-    fn publication(&self) -> MutexGuard<'_, TablePublication> {
+    fn publication(&self) -> std::sync::RwLockWriteGuard<'_, TablePublication> {
         self.publication
-            .lock()
+            .write()
+            .expect("table publication lock poisoned")
+    }
+
+    /// The publication as a reader sees it, shared with other readers.
+    fn publication_read(&self) -> std::sync::RwLockReadGuard<'_, TablePublication> {
+        self.publication
+            .read()
             .expect("table publication lock poisoned")
     }
 
@@ -6119,17 +6157,17 @@ impl Table {
     }
 
     pub(crate) fn generation(&self) -> u64 {
-        self.publication().generation
+        self.publication_read().generation
     }
     pub(crate) fn rewrite_generation(&self) -> u64 {
-        self.publication().rewrite_generation
+        self.publication_read().rewrite_generation
     }
 
     pub(crate) fn dirty(&self) -> bool {
-        self.publication().dirty
+        self.publication_read().dirty
     }
     pub(crate) fn enforcer_count(&self) -> usize {
-        self.publication().enforcers.len()
+        self.publication_read().enforcers.len()
     }
 
     /// Reads one published binding in place; [`Self::enforcer`] copies it.
@@ -6138,7 +6176,7 @@ impl Table {
         binding: usize,
         read: impl FnOnce(&Enforcer, EnforcerPublicationState, u32) -> R,
     ) -> Option<R> {
-        let publication = self.publication();
+        let publication = self.publication_read();
         let selected = publication.enforcers.get(binding)?.as_ref()?;
         Some(read(
             selected,
@@ -6148,7 +6186,7 @@ impl Table {
     }
 
     fn enforcer(&self, binding: usize) -> Option<EnforcerSnapshot> {
-        let publication = self.publication();
+        let publication = self.publication_read();
         let selected = publication.enforcers.get(binding)?.as_ref()?.clone();
         Some(EnforcerSnapshot {
             binding: selected,
@@ -6158,7 +6196,7 @@ impl Table {
     }
     #[cfg(test)]
     fn enforcers(&self) -> SharedSlice<Option<Enforcer>> {
-        self.publication().enforcers.clone()
+        self.publication_read().enforcers.clone()
     }
 
     pub fn mark_dirty(&self) -> Result<(), SqlError> {
@@ -10710,9 +10748,13 @@ impl Iterator for OperatorFamilyIter<'_> {
     }
 }
 
-struct OperatorClassIter<'a> {
+/// Entries `accepts`, copied only once accepted: catalog snapshots walk
+/// every entry. `accepts` runs under the catalog lock and must not take
+/// another catalog's.
+struct OperatorClassIter<'a, F> {
     catalog: &'a Mutex<OperatorCatalog>,
     next_slot: usize,
+    accepts: F,
 }
 
 #[derive(Debug)]
@@ -10774,9 +10816,13 @@ impl Iterator for ConversionIter<'_> {
     }
 }
 
-struct TextSearchIter<'a> {
+/// Entries `accepts`, copied only once accepted: catalog snapshots walk
+/// every entry. `accepts` runs under the catalog lock and must not take
+/// another catalog's.
+struct TextSearchIter<'a, F> {
     catalog: &'a Mutex<TextCatalog>,
     next_slot: usize,
+    accepts: F,
 }
 
 /// Overload checks need input types and default admission, not bodies,
@@ -10923,9 +10969,13 @@ struct ExtendedStatisticsIter<'a> {
     next_slot: usize,
 }
 
-struct PublicationIter<'a> {
+/// Entries `accepts`, copied only once accepted: catalog snapshots walk
+/// every entry. `accepts` runs under the catalog lock and must not take
+/// another catalog's.
+struct PublicationIter<'a, F> {
     catalog: &'a Mutex<FixedVec<PublicationDef>>,
     next_slot: usize,
+    accepts: F,
 }
 
 struct ReplicationSlotIter<'a> {
@@ -10998,7 +11048,7 @@ impl Iterator for ReplicationSlotIter<'_> {
     }
 }
 
-impl Iterator for PublicationIter<'_> {
+impl<F: FnMut(&PublicationDef) -> bool> Iterator for PublicationIter<'_, F> {
     type Item = (usize, PublicationDef);
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -11006,10 +11056,14 @@ impl Iterator for PublicationIter<'_> {
             .catalog
             .lock()
             .expect("publication catalog lock poisoned");
-        let slot = self.next_slot;
-        let definition = catalog.get(slot).copied()?;
-        self.next_slot += 1;
-        Some((slot, definition))
+        while let Some(definition) = catalog.get(self.next_slot) {
+            let slot = self.next_slot;
+            self.next_slot += 1;
+            if (self.accepts)(definition) {
+                return Some((slot, *definition));
+            }
+        }
+        None
     }
 }
 
@@ -11149,15 +11203,19 @@ impl Iterator for RoutineIter<'_> {
     }
 }
 
-impl Iterator for TextSearchIter<'_> {
+impl<F: FnMut(&TextSearchDef) -> bool> Iterator for TextSearchIter<'_, F> {
     type Item = (usize, TextSearchDef);
 
     fn next(&mut self) -> Option<Self::Item> {
         let catalog = self.catalog.lock().expect("text catalog lock poisoned");
-        let slot = self.next_slot;
-        let definition = catalog.text_search_objects.get(slot).copied()?;
-        self.next_slot += 1;
-        Some((slot, definition))
+        while let Some(definition) = catalog.text_search_objects.get(self.next_slot) {
+            let slot = self.next_slot;
+            self.next_slot += 1;
+            if (self.accepts)(definition) {
+                return Some((slot, *definition));
+            }
+        }
+        None
     }
 }
 
@@ -11219,15 +11277,19 @@ impl<F: FnMut(&CompositeDef) -> bool> Iterator for CompositeIter<'_, F> {
     }
 }
 
-impl Iterator for OperatorClassIter<'_> {
+impl<F: FnMut(&OperatorClassDef) -> bool> Iterator for OperatorClassIter<'_, F> {
     type Item = (usize, OperatorClassDef);
 
     fn next(&mut self) -> Option<Self::Item> {
         let catalog = self.catalog.lock().expect("operator catalog lock poisoned");
-        let slot = self.next_slot;
-        let definition = catalog.classes.get(slot).copied()?;
-        self.next_slot += 1;
-        Some((slot, definition))
+        while let Some(definition) = catalog.classes.get(self.next_slot) {
+            let slot = self.next_slot;
+            self.next_slot += 1;
+            if (self.accepts)(definition) {
+                return Some((slot, *definition));
+            }
+        }
+        None
     }
 }
 
@@ -18965,7 +19027,12 @@ impl CollationRuntime {
                 self.locale.0,
             )
         };
-        Ok(compared.cmp(&0))
+        // A deterministic collation, as every collation here is, breaks the
+        // locale's ties bytewise, as PostgreSQL's `varstr_cmp` does: equal
+        // text is equal bytes.
+        Ok(compared
+            .cmp(&0)
+            .then_with(|| left.as_bytes().cmp(right.as_bytes())))
     }
 
     fn validate(&self, value: &str) -> Result<(), SqlError> {
@@ -24525,7 +24592,7 @@ impl Storage {
                     key_claim: Mutex::new(()),
                     definition: TableDefinitionOwner::new(TableDef::empty()),
                     rows,
-                    publication: Mutex::new(TablePublication {
+                    publication: std::sync::RwLock::new(TablePublication {
                         dirty: false,
                         generation: 1,
                         reserved_generations: 0,
@@ -30552,8 +30619,8 @@ impl Storage {
         PublicationIter {
             catalog: &self.publications,
             next_slot: 0,
+            accepts: move |value: &PublicationDef| value.ddl_state.committed_exists(),
         }
-        .filter(|(_, value)| value.ddl_state.committed_exists())
     }
 
     pub(crate) fn checkpoint_replication_slots(
@@ -30621,8 +30688,8 @@ impl Storage {
         TextSearchIter {
             catalog: &self.text_catalog,
             next_slot: 0,
+            accepts: move |value: &TextSearchDef| value.ddl_state.committed_exists(),
         }
-        .filter(|(_, value)| value.ddl_state.committed_exists())
     }
 
     pub(crate) fn checkpoint_conversions(
@@ -30691,8 +30758,8 @@ impl Storage {
         OperatorClassIter {
             catalog: &self.operator_catalog,
             next_slot: 0,
+            accepts: move |value: &OperatorClassDef| value.ddl_state.committed_exists(),
         }
-        .filter(|(_, value)| value.ddl_state.committed_exists())
     }
 
     pub(crate) fn checkpoint_access_methods(
@@ -38717,7 +38784,7 @@ impl Storage {
     ) -> Result<(row_walks::RowMetadataTarget, row_walks::RetainedRowIds), SqlError> {
         let table = &self.tables[table_slot];
         let definition = table.definition.read();
-        let publication = table.publication();
+        let publication = table.publication_read();
         let target = row_walks::RowMetadataTarget::Captured {
             table: table_slot,
             created_at: definition.identity.created_at,
@@ -38731,7 +38798,7 @@ impl Storage {
     fn metadata_walk_target(&self, table_slot: usize) -> row_walks::RowMetadataTarget {
         let table = &self.tables[table_slot];
         let definition = table.definition.read();
-        let publication = table.publication();
+        let publication = table.publication_read();
         row_walks::RowMetadataTarget::Captured {
             table: table_slot,
             created_at: definition.identity.created_at,
@@ -39067,7 +39134,7 @@ impl Storage {
         let (definition, publication, generations, versions, rows) = row_ownership::acquire(|| {
             Ok((
                 table.definition.try_read_for_batch()?,
-                row_ownership::try_mutex(&table.publication, "table publication lock poisoned")?,
+                row_ownership::try_read(&table.publication, "table publication lock poisoned")?,
                 table.spill_generations.try_read_for_batch()?,
                 self.row_versions.try_read_for_batch()?,
                 table.rows.try_read_for_batch()?,
@@ -40679,7 +40746,7 @@ impl Storage {
             .with_table(self, |table| {
                 let persistence = table.definition().persistence;
                 let mut generations = table.spill_generations.write();
-                let publication = table.publication();
+                let publication = table.publication_read();
                 if persistence != RelationPersistence::Temporary
                     || publication.generation != generation
                 {
@@ -41501,7 +41568,7 @@ impl Storage {
                 let (definition, publication) = row_ownership::acquire(|| {
                     Ok((
                         self.tables[table].definition.try_read_for_batch()?,
-                        row_ownership::try_mutex(
+                        row_ownership::try_read(
                             &self.tables[table].publication,
                             "table publication lock poisoned",
                         )?,
@@ -41525,7 +41592,7 @@ impl Storage {
             let (definition, publication, mut versions, rows) = row_ownership::acquire(|| {
                 Ok((
                     self.tables[table].definition.try_read_for_batch()?,
-                    row_ownership::try_mutex(
+                    row_ownership::try_read(
                         &self.tables[table].publication,
                         "table publication lock poisoned",
                     )?,
@@ -41624,7 +41691,7 @@ impl Storage {
                 Ok((
                     row_ownership::try_mutex(&self.snapshots, "snapshot state lock poisoned")?,
                     table.definition.try_read_for_batch()?,
-                    row_ownership::try_mutex(
+                    row_ownership::try_write(
                         &table.publication,
                         "table publication lock poisoned",
                     )?,
@@ -41754,7 +41821,9 @@ impl Storage {
             &selection,
             EnforcerBindings {
                 entries: &bindings[..count],
-                evaluation_txid: self.tables[table_index].publication().enforcer_transaction,
+                evaluation_txid: self.tables[table_index]
+                    .publication_read()
+                    .enforcer_transaction,
             },
             out,
         )
@@ -41826,12 +41895,11 @@ impl Storage {
                         core::array::from_fn::<u16, MAX_INDEX_COLS, _>(|index| index as u16);
                     out[n_out] = (
                         binding,
-                        hash_key_collated_catalog(
+                        hash_key_catalog(
                             self,
                             bindings.evaluation_txid,
                             key,
                             &compact[..enforcer.n_cols],
-                            &enforcer.collations[..enforcer.n_cols],
                         )?,
                     );
                     n_out += 1;
@@ -41976,14 +42044,24 @@ impl Storage {
         hash: u64,
         visit: impl FnMut(u64, Option<&[u8]>) -> Result<(), SqlError>,
     ) -> Result<bool, SqlError> {
-        let table = &self.tables[table_index];
-        let Some(i) = (0..table.enforcer_count()).find(|index| {
-            let enforcer = table.enforcer(*index).expect("enforcer present");
-            enforcer.index_created_at.is_none() && enforcer.columns() == columns
-        }) else {
+        let Some(i) = self.value_binding_for_columns(table_index, columns) else {
             return Ok(false);
         };
         self.probe_value_binding(table_index, i, hash, visit)
+    }
+
+    /// The value binding of `table_index` on the plain key `columns`.
+    pub(crate) fn value_binding_for_columns(
+        &self,
+        table_index: usize,
+        columns: &[u16],
+    ) -> Option<usize> {
+        let publication = self.tables[table_index].publication_read();
+        publication.enforcers.iter().position(|enforcer| {
+            enforcer.as_ref().is_some_and(|enforcer| {
+                enforcer.index_created_at.is_none() && enforcer.columns() == columns
+            })
+        })
     }
 
     fn select_value_index(
@@ -41994,7 +42072,7 @@ impl Storage {
         if self.spill.is_none() {
             return Ok(None);
         }
-        let publication = self.tables[table_index].publication();
+        let publication = self.tables[table_index].publication_read();
         let binding = match selection {
             ValueIndexSelection::Binding(binding) => {
                 if binding >= publication.enforcers.len() {
@@ -42462,7 +42540,7 @@ impl Storage {
     /// A newer key, predicate, payload or saved generation still excludes it.
     pub(crate) fn value_indexes_match_snapshot(&self, table_index: usize) -> bool {
         let snapshot = self.commit_snapshot();
-        let publication = self.tables[table_index].publication();
+        let publication = self.tables[table_index].publication_read();
         publication.enforcer_state.iter().all(|state| {
             (!state.durable_dirty || state.durable_dirty_lsn <= snapshot)
                 && state
@@ -43474,12 +43552,11 @@ impl Storage {
         Ok(Some((
             key_len,
             payload_len,
-            hash_key_collated_catalog(
+            hash_key_catalog(
                 self,
                 enforcer.evaluation_txid,
                 key,
                 &compact[..enforcer.n_cols],
-                &enforcer.collations[..enforcer.n_cols],
             )?,
         )))
     }
@@ -44020,7 +44097,9 @@ impl Storage {
         // caller has private row updates; pending shapes retain their undo.
         let txid = match context {
             ValueCacheRebuild::Existing { transaction } => {
-                let owner = self.tables[table_index].publication().enforcer_transaction;
+                let owner = self.tables[table_index]
+                    .publication_read()
+                    .enforcer_transaction;
                 if owner != 0 && owner != transaction {
                     return Err(sql_err!(
                         sqlstate::SERIALIZATION_FAILURE,
@@ -44060,7 +44139,7 @@ impl Storage {
             let (definition, mut publication, indexes) = row_ownership::acquire(|| {
                 Ok((
                     table.definition.try_read_for_batch()?,
-                    row_ownership::try_mutex(
+                    row_ownership::try_write(
                         &table.publication,
                         "table publication lock poisoned",
                     )?,
@@ -44119,7 +44198,7 @@ impl Storage {
             let (definition, mut publication) = row_ownership::acquire(|| {
                 Ok((
                     self.tables[table_index].definition.try_read_for_batch()?,
-                    row_ownership::try_mutex(
+                    row_ownership::try_write(
                         &self.tables[table_index].publication,
                         "table publication lock poisoned",
                     )?,
@@ -44212,6 +44291,7 @@ impl Storage {
             .filter(|column| column.unique)
             .count()
             .saturating_add(table_definition.uniques().len())
+            .saturating_add(table_definition.exclusions().len())
             .saturating_add(
                 self.matching_indexes(|index| {
                     txid.map_or(index.ddl_state == CatalogDdlState::Present, |owner| {
@@ -44260,6 +44340,30 @@ impl Storage {
                 want[n_want].columns[..cols.len()].copy_from_slice(cols);
                 want[n_want].n_columns = cols.len();
                 for (position, column) in cols.iter().enumerate() {
+                    want[n_want].key_types[position] = def.columns[*column as usize].ctype;
+                    want[n_want].collations[position] = def.columns[*column as usize].collation;
+                    want[n_want].dependency_mask.insert(usize::from(*column));
+                }
+                n_want += 1;
+            }
+            // An exclusion constraint's index names the committed rows that
+            // share a written row's equality elements.
+            for exclusion in def.exclusions() {
+                let Some((columns, n)) = exclusion.equality_columns(def.columns()) else {
+                    continue;
+                };
+                if want[..n_want].iter().any(|cached| {
+                    cached.index_created_at.is_none()
+                        && cached.columns[..cached.n_columns] == columns[..n]
+                }) {
+                    continue;
+                }
+                if n_want == want.len() {
+                    return Err(too_many());
+                }
+                want[n_want].columns[..n].copy_from_slice(&columns[..n]);
+                want[n_want].n_columns = n;
+                for (position, column) in columns[..n].iter().enumerate() {
                     want[n_want].key_types[position] = def.columns[*column as usize].ctype;
                     want[n_want].collations[position] = def.columns[*column as usize].collation;
                     want[n_want].dependency_mask.insert(usize::from(*column));
@@ -44474,7 +44578,7 @@ impl Storage {
                 let (definition, mut publication) = row_ownership::acquire(|| {
                     Ok((
                         self.tables[table_index].definition.try_read_for_batch()?,
-                        row_ownership::try_mutex(
+                        row_ownership::try_write(
                             &self.tables[table_index].publication,
                             "table publication lock poisoned",
                         )?,
@@ -44576,7 +44680,7 @@ impl Storage {
         let (definition, mut publication) = row_ownership::acquire(|| {
             Ok((
                 self.tables[table_index].definition.try_read_for_batch()?,
-                row_ownership::try_mutex(
+                row_ownership::try_write(
                     &self.tables[table_index].publication,
                     "table publication lock poisoned",
                 )?,
@@ -45262,7 +45366,7 @@ impl Storage {
                 let publication = match generation {
                     publication_generations::RetirementGeneration::Preserve => None,
                     publication_generations::RetirementGeneration::Advance => {
-                        Some(row_ownership::try_mutex(
+                        Some(row_ownership::try_write(
                             &self.tables[index].publication,
                             "table publication lock poisoned",
                         )?)
@@ -45649,23 +45753,23 @@ impl Storage {
         PublicationIter {
             catalog: &self.publications,
             next_slot: 0,
+            accepts: |publication: &PublicationDef| {
+                publication.database == current_database()
+                    && publication.ddl_state == CatalogDdlState::Present
+            },
         }
         .map(|(_, publication)| publication)
-        .filter(|publication| {
-            publication.database == current_database()
-                && publication.ddl_state == CatalogDdlState::Present
-        })
     }
 
     pub fn publications_with_slots(&self) -> impl Iterator<Item = (usize, PublicationDef)> + '_ {
         PublicationIter {
             catalog: &self.publications,
             next_slot: 0,
+            accepts: move |publication: &PublicationDef| {
+                publication.database == current_database()
+                    && publication.ddl_state == CatalogDdlState::Present
+            },
         }
-        .filter(|(_, publication)| {
-            publication.database == current_database()
-                && publication.ddl_state == CatalogDdlState::Present
-        })
     }
 
     pub(crate) fn publication_at(&self, slot: usize) -> PublicationDef {
@@ -45681,10 +45785,10 @@ impl Storage {
         PublicationIter {
             catalog: &self.publications,
             next_slot: 0,
+            accepts: move |publication: &PublicationDef| {
+                publication.database == current_database() && publication.visible_to(txid)
+            },
         }
-        .filter(move |(_, publication)| {
-            publication.database == current_database() && publication.visible_to(txid)
-        })
     }
 
     /// Committed publication lookup for replication protocol setup.
@@ -59062,8 +59166,10 @@ impl Storage {
         TextSearchIter {
             catalog: &self.text_catalog,
             next_slot: 0,
+            accepts: move |object: &TextSearchDef| {
+                object.database == current_database() && object.visible_to(txid)
+            },
         }
-        .filter(move |(_, object)| object.database == current_database() && object.visible_to(txid))
         .map(move |(slot, object)| (slot, object.definition_for(txid)))
     }
 
@@ -62443,8 +62549,10 @@ impl Storage {
         OperatorClassIter {
             catalog: &self.operator_catalog,
             next_slot: 0,
+            accepts: move |class: &OperatorClassDef| {
+                class.database == current_database() && class.visible_to(txid)
+            },
         }
-        .filter(move |(_, class)| class.database == current_database() && class.visible_to(txid))
         .map(move |(slot, class)| (slot, class.definition_for(txid)))
     }
 
@@ -62463,6 +62571,7 @@ impl Storage {
         OperatorClassIter {
             catalog: &self.operator_catalog,
             next_slot: 0,
+            accepts: |_: &OperatorClassDef| true,
         }
         .find_map(|(slot, class)| {
             (class.database == current_database()

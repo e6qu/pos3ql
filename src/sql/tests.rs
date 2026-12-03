@@ -28256,7 +28256,20 @@ fn database_default_collation_is_bounded_and_never_substitutes_byte_ordering() {
         &mut budget,
         "CREATE TABLE u (value text UNIQUE)",
     );
-    run_with(&mut engine, &mut budget, "INSERT INTO u VALUES ('Z')");
+    // Unequal text keys hash apart, so only an equal key is compared.
+    run_with(
+        &mut engine,
+        &mut budget,
+        "INSERT INTO u VALUES ('Z'); INSERT INTO u VALUES ('ab')",
+    );
+    assert_eq!(
+        data_rows(&run_with(
+            &mut engine,
+            &mut budget,
+            "SELECT count(*) FROM u"
+        )),
+        ["2"]
+    );
     let default_unique = run_with(&mut engine, &mut budget, "INSERT INTO u VALUES ('ab')");
     assert_eq!(message_types(&default_unique).last(), Some(&b'E'));
     assert!(String::from_utf8_lossy(&default_unique).contains("54000"));
@@ -66983,11 +66996,7 @@ fn index_validation_uniqueness_reuses_own_changed_cached_keys_without_object_ree
             });
         });
         crate::mem::guard::forbid_alloc(|| {
-            let hash = crate::sql::eval::hash_key_collated(
-                &[Datum::Int4(1), Datum::Text("released")],
-                &[1],
-                &[storage.table_def(table, 0).columns[1].collation],
-            );
+            let hash = crate::sql::eval::hash_key(&[Datum::Int4(1), Datum::Text("released")], &[1]);
             let mut visits = 0;
             assert!(
                 storage

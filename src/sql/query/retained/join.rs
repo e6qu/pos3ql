@@ -217,12 +217,11 @@ impl HashTable {
             }
         }
         const COLUMNS: [u16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
-        crate::sql::eval::hash_key_collated_catalog(
+        crate::sql::eval::hash_key_catalog(
             storage,
             txid,
             &keys[..self.shape.count],
             &COLUMNS[..self.shape.count],
-            &self.shape.collations[..self.shape.count],
         )
         .map(Some)
     }

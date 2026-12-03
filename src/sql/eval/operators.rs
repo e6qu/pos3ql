@@ -913,58 +913,19 @@ pub fn hash_key(values: &[Datum], columns: &[u16]) -> u64 {
     hasher.finish()
 }
 
-/// Hashes a tuple without ever excluding values equal under its SQL collation.
-/// Locale equality has no portable fixed-width transform, so locale-capable
-/// collation identities deliberately share one hash bucket and are rechecked.
-pub fn hash_key_collated(values: &[Datum], columns: &[u16], collations: &[Collation]) -> u64 {
-    use core::hash::Hasher as _;
-    let mut hasher = crate::mem::fixed_map::Fnv1aHasher::default();
-    for (index, &column) in columns.iter().enumerate() {
-        let datum = &values[column as usize];
-        if matches!(
-            collations[index],
-            Collation::Default | Collation::Catalog(_)
-        ) && matches!(datum, Datum::Text(_) | Datum::Bpchar(_))
-        {
-            hasher.write(&[0x54]);
-        } else {
-            hash_datum(datum, &mut hasher);
-        }
-    }
-    hasher.finish()
-}
-
+/// Hashes a key tuple for an equality probe. Every collation is
+/// deterministic, so text equal under any collation is equal bytes: a text
+/// key hashes by its bytes whatever its collation. An enum hashes by its
+/// member's stable identity, which survives label and ordering edits.
 pub(crate) fn hash_key_catalog(
     storage: &crate::storage::Storage,
     txid: u32,
     values: &[Datum],
     columns: &[u16],
 ) -> Result<u64, SqlError> {
-    hash_catalog(storage, txid, values, columns, None)
-}
-
-pub(crate) fn hash_key_collated_catalog(
-    storage: &crate::storage::Storage,
-    txid: u32,
-    values: &[Datum],
-    columns: &[u16],
-    collations: &[Collation],
-) -> Result<u64, SqlError> {
-    hash_catalog(storage, txid, values, columns, Some(collations))
-}
-
-/// Stable identities retain selective hashes across label and ordering edits.
-/// Only legacy scalar keys need a catalog lookup; current keys need no copying.
-fn hash_catalog(
-    storage: &crate::storage::Storage,
-    txid: u32,
-    values: &[Datum],
-    columns: &[u16],
-    collations: Option<&[Collation]>,
-) -> Result<u64, SqlError> {
     use core::hash::Hasher;
     let mut hasher = crate::mem::fixed_map::Fnv1aHasher::default();
-    for (position, &column) in columns.iter().enumerate() {
+    for &column in columns {
         let datum = &values[usize::from(column)];
         if let Datum::Enum {
             slot,
@@ -979,14 +940,6 @@ fn hash_catalog(
             };
             hasher.write(&[31]);
             hasher.write(&member.to_le_bytes());
-        } else if collations.is_some_and(|collations| {
-            matches!(
-                collations[position],
-                Collation::Default | Collation::Catalog(_)
-            )
-        }) && matches!(datum, Datum::Text(_) | Datum::Bpchar(_))
-        {
-            hasher.write(&[0x54]);
         } else {
             hash_datum(datum, &mut hasher);
         }
@@ -3582,20 +3535,15 @@ mod hash_tests {
         );
     }
 
+    /// Every collation is deterministic, so equal text is equal bytes and a
+    /// text key hashes by its bytes: equal keys share a hash, blank-padded
+    /// char hashes as its trimmed text, and keys differing only in case do
+    /// not crowd one bucket.
     #[test]
-    fn locale_capable_collation_hash_never_excludes_an_equal_text_pair() {
-        let left = [Datum::Text("a")];
-        let right = [Datum::Text("A")];
-        for collation in [
-            Collation::Default,
-            Collation::Catalog(
-                crate::sql::ast::CatalogCollation::from_creation(1, false, false).unwrap(),
-            ),
-        ] {
-            assert_eq!(
-                hash_key_collated(&left, &[0], &[collation]),
-                hash_key_collated(&right, &[0], &[collation]),
-            );
-        }
+    fn text_keys_hash_by_their_bytes() {
+        let hash = |value| hash_key(&[value], &[0]);
+        assert_eq!(hash(Datum::Text("a")), hash(Datum::Text("a")));
+        assert_eq!(hash(Datum::Text("a")), hash(Datum::Bpchar("a  ")));
+        assert_ne!(hash(Datum::Text("a")), hash(Datum::Text("A")));
     }
 }

@@ -714,7 +714,7 @@ impl<'a> RowReadView<'a> {
         let table = &storage.tables[table];
         let (publication, versions, rows) = super::row_ownership::acquire(|| {
             Ok((
-                super::row_ownership::try_mutex(
+                super::row_ownership::try_read(
                     &table.publication,
                     "table publication lock poisoned",
                 )?,

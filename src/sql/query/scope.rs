@@ -674,6 +674,8 @@ pub struct QueryScope<'d> {
     deferred_joins: &'d mut [Option<&'d crate::sql::ast::Select<'d>>],
     /// Parenthesized joins added now wait rather than run.
     defer_joins: bool,
+    /// Comparison collations bound for this scope's rows.
+    pub(crate) comparison_collations: crate::sql::eval::ComparisonCollations,
     /// The statement reading the FROM items being added, which decides
     /// whether a derived table's row order can show.
     consumer: Option<&'d crate::sql::ast::Select<'d>>,
@@ -1682,6 +1684,7 @@ impl<'d> QueryScope<'d> {
             lazy_ctes,
             deferred_joins,
             defer_joins: false,
+            comparison_collations: crate::sql::eval::ComparisonCollations::new(),
             consumer: None,
             sole_source: false,
             lateral,

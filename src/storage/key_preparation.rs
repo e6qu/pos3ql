@@ -25,7 +25,7 @@ impl ValueKeyPreparation {
         let (definition, publication) = row_ownership::acquire(|| {
             Ok((
                 storage.tables[table].definition.try_read_for_batch()?,
-                row_ownership::try_mutex(
+                row_ownership::try_read(
                     &storage.tables[table].publication,
                     "table publication lock poisoned",
                 )?,
@@ -82,6 +82,21 @@ impl ValueKeyPreparation {
     }
 
     pub(super) fn index(&self, storage: &Storage, created_at: u64) -> Result<IndexDef, SqlError> {
+        self.find_index(storage, created_at)?.ok_or_else(|| {
+            sql_err!(
+                sqlstate::SERIALIZATION_FAILURE,
+                "index definition changed while its keys were being prepared"
+            )
+        })
+    }
+
+    /// The index created at `created_at` in this table shape, if the
+    /// transaction sees one.
+    pub(super) fn find_index(
+        &self,
+        storage: &Storage,
+        created_at: u64,
+    ) -> Result<Option<IndexDef>, SqlError> {
         let (definition, indexes) = row_ownership::acquire(|| {
             Ok((
                 storage.tables[self.target.table()]
@@ -91,7 +106,7 @@ impl ValueKeyPreparation {
             ))
         });
         self.validate_definition(storage, &definition)?;
-        indexes
+        Ok(indexes
             .iter()
             .find(|index| {
                 index.visible_to(self.target.transaction())
@@ -101,13 +116,7 @@ impl ValueKeyPreparation {
             })
             .and_then(|index| {
                 storage.project_index_binding_locked(*index, &definition, self.target.transaction())
-            })
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::SERIALIZATION_FAILURE,
-                    "index definition changed while its keys were being prepared"
-                )
-            })
+            }))
     }
 }
 
@@ -126,11 +135,13 @@ impl ValueBindingRead {
         table: usize,
         binding: usize,
     ) -> Result<Self, SqlError> {
-        let transaction = storage.tables[table].publication().enforcer_transaction;
+        let transaction = storage.tables[table]
+            .publication_read()
+            .enforcer_transaction;
         let definition = storage.table_def(table, transaction);
         let target = storage.table_definition_target(table, transaction, &definition);
         let (enforcer, layout) = {
-            let publication = storage.tables[table].publication();
+            let publication = storage.tables[table].publication_read();
             if publication.enforcer_transaction != transaction {
                 return Err(ValueKeyPreparation::changed());
             }
@@ -409,12 +420,11 @@ impl PreparedRowKeys {
                         }
                         result.hashes[result.count] = (
                             binding,
-                            hash_key_collated_catalog(
+                            hash_key_catalog(
                                 storage,
                                 result.evaluation_txid,
                                 &values[..n_columns],
                                 enforcer.columns(),
-                                &enforcer.collations[..enforcer.n_cols],
                             )?,
                         );
                         result.count += 1;

@@ -63,7 +63,7 @@ impl SnapshotReclamation {
 
 struct SnapshotRowOwners<'storage> {
     snapshots: crate::mem::mutex::MutexGuard<'storage, super::SnapshotState>,
-    publication: crate::mem::mutex::MutexGuard<'storage, super::TablePublication>,
+    publication: std::sync::RwLockWriteGuard<'storage, super::TablePublication>,
     generations:
         std::sync::RwLockReadGuard<'storage, super::spill_generations::SpillGenerationList>,
     versions: std::sync::RwLockWriteGuard<'storage, super::row_versions::RowVersionState>,
@@ -250,7 +250,7 @@ impl Storage {
                 &self.snapshots,
                 "snapshot state lock poisoned",
             )?,
-            publication: super::row_ownership::try_mutex(
+            publication: super::row_ownership::try_write(
                 &self.tables[table].publication,
                 "table publication lock poisoned",
             )?,

@@ -15,7 +15,7 @@ use crate::sql::ast::{
 };
 use crate::sql::eval::{
     CatalogAccess, ColumnLookup, EvalHooks, SqlError, cast_to, compare_datums_collated, eval_full,
-    hash_key_collated_catalog, sqlstate,
+    hash_key_catalog, sqlstate,
 };
 use crate::sql::types::{ColType, Datum};
 use crate::sql_err;
@@ -3931,10 +3931,34 @@ fn indexed_candidates<'a>(
     let definition = scope.defs.stored(0).expect("physical table has definition");
     match outer {
         Some(outer) => indexed_candidates_for_plan(
-            storage, 0, slot, definition, txid, plan, None, None, arena, params, &outer, hooks,
+            storage,
+            0,
+            slot,
+            definition,
+            txid,
+            plan,
+            None,
+            None,
+            arena,
+            params,
+            &outer,
+            hooks,
+            &core::cell::Cell::new(None),
         ),
         None => indexed_candidates_for_plan(
-            storage, 0, slot, definition, txid, plan, None, None, arena, params, &NoColumns, hooks,
+            storage,
+            0,
+            slot,
+            definition,
+            txid,
+            plan,
+            None,
+            None,
+            arena,
+            params,
+            &NoColumns,
+            hooks,
+            &core::cell::Cell::new(None),
         ),
     }
 }
@@ -3971,6 +3995,7 @@ pub(super) fn ordered_indexed_candidates<'a>(
         params,
         &NoColumns,
         hooks,
+        &core::cell::Cell::new(None),
     )
 }
 
@@ -3992,7 +4017,19 @@ pub(crate) fn dml_indexed_candidates<'a>(
         return Ok(None);
     };
     indexed_candidates_for_plan(
-        storage, 0, slot, definition, txid, plan, None, None, arena, params, &NoColumns, hooks,
+        storage,
+        0,
+        slot,
+        definition,
+        txid,
+        plan,
+        None,
+        None,
+        arena,
+        params,
+        &NoColumns,
+        hooks,
+        &core::cell::Cell::new(None),
     )
 }
 
@@ -4349,6 +4386,22 @@ fn ranked_knn_candidates<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// An index access's statistics counter and scan choice, made by its first
+/// probe and kept by a parameterized scan for the probes of later outer rows.
+#[derive(Clone, Copy)]
+struct IndexProbeChoice {
+    statistics: crate::storage::IndexStatisticsTicket,
+    chosen: bool,
+}
+
+/// A join level probed by each outer row, with the choice its first probe made.
+#[derive(Clone, Copy)]
+struct ParameterizedAccess<'a> {
+    plan: IndexAccessPlan<'a>,
+    choice: &'a core::cell::Cell<Option<IndexProbeChoice>>,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn indexed_candidates_for_plan<'a>(
     storage: &Storage,
     table: usize,
@@ -4362,12 +4415,36 @@ fn indexed_candidates_for_plan<'a>(
     params: &[Datum<'a>],
     columns: &impl ColumnLookup<'a>,
     hooks: &EvalHooks<'_, 'a>,
+    choice: &core::cell::Cell<Option<IndexProbeChoice>>,
 ) -> Result<Option<IndexedCandidates<'a>>, SqlError> {
-    let index_oid = ordered_plan.map_or(plan.index_oid, |ordered| ordered.index_oid);
-    let statistics = storage
-        .capture_index_statistics(txid, slot, index_oid)?
-        .ticket();
-    if !plan.chosen_for_scan(storage, slot, definition, txid, ordered_plan.is_some()) {
+    let made = match choice.get() {
+        // The counter is captured again, which fails if it went to another
+        // index since the first probe.
+        Some(made) => IndexProbeChoice {
+            statistics: storage
+                .recapture_index_statistics(made.statistics)?
+                .ticket(),
+            chosen: made.chosen,
+        },
+        None => {
+            let index_oid = ordered_plan.map_or(plan.index_oid, |ordered| ordered.index_oid);
+            IndexProbeChoice {
+                statistics: storage
+                    .capture_index_statistics(txid, slot, index_oid)?
+                    .ticket(),
+                chosen: plan.chosen_for_scan(
+                    storage,
+                    slot,
+                    definition,
+                    txid,
+                    ordered_plan.is_some(),
+                ),
+            }
+        }
+    };
+    choice.set(Some(made));
+    let statistics = made.statistics;
+    if !made.chosen {
         return Ok(None);
     }
 
@@ -4646,12 +4723,11 @@ fn indexed_candidates_for_plan<'a>(
     let compact_columns = core::array::from_fn::<u16, MAX_INDEX_COLS, _>(|index| index as u16);
     let hash = (plan.exact && plan.method != crate::sql::ast::IndexAccessMethod::Brin)
         .then(|| {
-            hash_key_collated_catalog(
+            hash_key_catalog(
                 storage,
                 txid,
                 &values[0][..plan.n_columns],
                 &compact_columns[..plan.n_columns],
-                &collations[..plan.n_columns],
             )
         })
         .transpose()?;
@@ -5212,6 +5288,22 @@ impl<'v> JoinRow<'_, 'v, '_> {
 }
 
 impl<'v> ColumnLookup<'v> for JoinRow<'_, 'v, '_> {
+    fn comparison_collations(
+        &self,
+    ) -> Option<(
+        &crate::sql::eval::ComparisonCollations,
+        crate::sql::eval::ScopeShape,
+    )> {
+        Some((
+            &self.scope.comparison_collations,
+            crate::sql::eval::ScopeShape {
+                visible: self.visible,
+                items: self.scope.n,
+                merged: self.scope.n_merged,
+            },
+        ))
+    }
+
     fn column_type_mod(&self, qualifier: Option<&str>, name: &str) -> i32 {
         if self.visible < self.scope.n {
             return match self.visible_column(qualifier, name) {
@@ -5512,6 +5604,17 @@ impl Chained<'_, '_> {
 }
 
 impl<'a> ColumnLookup<'a> for Chained<'_, 'a> {
+    /// The inner scope's bindings: a comparison reads the same enclosing
+    /// scopes for every row of it.
+    fn comparison_collations(
+        &self,
+    ) -> Option<(
+        &crate::sql::eval::ComparisonCollations,
+        crate::sql::eval::ScopeShape,
+    )> {
+        self.inner.comparison_collations()
+    }
+
     fn outer_aggregate(&self, call: *const Expr<'_>) -> Option<Datum<'a>> {
         self.inner
             .outer_aggregate(call)
@@ -7099,7 +7202,7 @@ impl<'a> DerivedKeyLookup<'a> {
             let mark = arena.mark();
             let hash =
                 crate::sql::exec::decode_projected_col_record(bytes, plan.build_column, arena)
-                    .and_then(|value| Self::hash(plan, value, storage, txid));
+                    .and_then(|value| Self::hash(value, storage, txid));
             // SAFETY: the decoded key is consumed by the hash above; nothing
             // allocated after `mark` is referenced afterwards.
             unsafe { arena.rewind_to(mark) };
@@ -7114,16 +7217,11 @@ impl<'a> DerivedKeyLookup<'a> {
         Ok(entries)
     }
 
-    fn hash(
-        plan: DerivedKeyPlan<'_>,
-        value: Datum<'_>,
-        storage: &Storage,
-        txid: u32,
-    ) -> Result<Option<u64>, SqlError> {
+    fn hash(value: Datum<'_>, storage: &Storage, txid: u32) -> Result<Option<u64>, SqlError> {
         if value.is_null() {
             return Ok(None);
         }
-        hash_key_collated_catalog(storage, txid, &[value], &[0], &[plan.collation]).map(Some)
+        hash_key_catalog(storage, txid, &[value], &[0]).map(Some)
     }
 
     /// Row positions whose key hashes like `probe`, in scan order.
@@ -9772,13 +9870,7 @@ fn scan_source_mode<'a>(
                         }
                     }
                     let hash = if keyed {
-                        hash_key_collated_catalog(
-                            storage,
-                            txid,
-                            &key_vals[..nkeys],
-                            &hash_cols[..nkeys],
-                            &key_collations[..nkeys],
-                        )?
+                        hash_key_catalog(storage, txid, &key_vals[..nkeys], &hash_cols[..nkeys])?
                     } else {
                         0
                     };
@@ -10088,13 +10180,8 @@ fn scan_source_mode<'a>(
             }
             let mut matched_any = false;
             if keyed {
-                let hash = hash_key_collated_catalog(
-                    storage,
-                    txid,
-                    &key_vals[..nkeys],
-                    &hash_cols[..nkeys],
-                    &key_collations[..nkeys],
-                )?;
+                let hash =
+                    hash_key_catalog(storage, txid, &key_vals[..nkeys], &hash_cols[..nkeys])?;
                 let mut index = buckets[(hash as usize) & (buckets_len - 1)];
                 while index != u32::MAX {
                     let candidate = index as usize;
@@ -10691,7 +10778,7 @@ fn scan_source_mode<'a>(
         // Execution order: `order[depth]` is the scope-table joined at this depth
         // (identity unless a cross join was cost-reordered).
         order: &[usize],
-        parameterized: &[Option<IndexAccessPlan<'a>>],
+        parameterized: &[Option<ParameterizedAccess<'a>>],
         keyed: &[Option<DerivedKeyLookup<'a>>],
         indexed: Option<&IndexedCandidates<'a>>,
         decode_buffers: &mut RowDecodeBuffers<'a>,
@@ -11195,7 +11282,7 @@ fn scan_source_mode<'a>(
                         crate::sql::eval::cast_to(value, ctype, arena)?
                     }
                 };
-                DerivedKeyLookup::hash(plan, value, storage, txid)
+                DerivedKeyLookup::hash(value, storage, txid)
             })?;
             for index in probe.into_iter().flat_map(|probe| lookup.candidates(probe)) {
                 check_timeout()?;
@@ -11240,7 +11327,8 @@ fn scan_source_mode<'a>(
                     return Ok(false);
                 }
             }
-        } else if let Some(plan) = parameterized[depth] {
+        } else if let Some(parameterized_access) = &parameterized[depth] {
+            let plan = parameterized_access.plan;
             let slot = scope.slots[order[depth]];
             let probed = recycled(arena, recycle_rows, retain_match, || {
                 let outer_row = assemble(
@@ -11274,6 +11362,7 @@ fn scan_source_mode<'a>(
                     params,
                     &lookup,
                     hooks,
+                    parameterized_access.choice,
                 )?
                 else {
                     return Ok::<Option<bool>, SqlError>(None);
@@ -12211,8 +12300,19 @@ fn scan_source_mode<'a>(
             )?;
         }
     }
+    let probe_choices = core::cell::Cell::from_mut(
+        arena
+            .alloc_slice_with(scope.n, |_| None::<IndexProbeChoice>)
+            .map_err(|_| arena_full())?,
+    )
+    .as_slice_of_cells();
     let parameterized = arena
-        .alloc_slice_with(scope.n, |depth| parameterized_plans[depth])
+        .alloc_slice_with(scope.n, |depth| {
+            parameterized_plans[depth].map(|plan| ParameterizedAccess {
+                plan,
+                choice: &probe_choices[depth],
+            })
+        })
         .map_err(|_| arena_full())?;
     let bound = arena
         .alloc_slice_with(scope.n, |_| None)

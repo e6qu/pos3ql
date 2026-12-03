@@ -5,8 +5,12 @@
 //! hold this key" by hash, so a check reads only those rows instead of every
 //! pending row: a bulk insert of N rows checks in O(N), not O(N²).
 //!
-//! A registration names one probed key: a table slot, its physical key
-//! columns and their collations. A pending row version with an image,
+//! A registration names one probed key: a table slot and either its physical
+//! key columns or an evaluated key. An evaluated key
+//! is a unique index's key, its expressions evaluated, or the equality
+//! elements of an exclusion constraint; a row outside the index's or the
+//! constraint's predicate, or whose key a NULL keeps distinct, has no entry.
+//! A pending row version with an image,
 //! published while a registration of its table is maintained, owns one entry
 //! for it holding the hash of that version's key. Releasing the version
 //! (commit, rollback, savepoint rollback, table removal) removes its entries,
@@ -30,7 +34,6 @@ use super::{ColType, MAX_COLUMNS, MAX_INDEX_COLS, RowHome, Storage, row_ownershi
 use crate::mem::budget::{Budget, BudgetError};
 use crate::mem::fixed_vec::{FixedVec, Zeroable};
 use crate::mem::lease_pool::MutableSlice;
-use crate::sql::ast::Collation;
 use crate::sql::eval::{SqlError, sqlstate};
 use crate::sql::types::Datum;
 use crate::sql_err;
@@ -47,38 +50,53 @@ fn count_row_read() {
     PENDING_KEY_ROWS_READ.with(|read| read.set(read.get() + 1));
 }
 
-/// One probed key of one table, in that table's physical column positions.
+/// One probed key of one table, in that table's physical column positions,
+/// or an evaluated key. Collations need no part: equal keys are equal bytes
+/// under every collation.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct PendingKeySignature {
     table: usize,
     len: usize,
     columns: [u16; MAX_INDEX_COLS],
-    collations: [Collation; MAX_INDEX_COLS],
+    evaluated: Option<EvaluatedKey>,
+}
+
+/// A key [`Storage::evaluated_key_hash`] evaluates from a row.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum EvaluatedKey {
+    /// The key of the unique index created at this time.
+    Index(u64),
+    /// The equality elements of the named exclusion constraint.
+    Exclusion(super::SqlName),
 }
 
 impl PendingKeySignature {
-    pub(crate) fn new(
-        table: usize,
-        columns: &[u16],
-        collations: &[Collation],
-    ) -> Result<Self, SqlError> {
-        if columns.len() != collations.len() || columns.len() > MAX_INDEX_COLS {
+    pub(crate) fn new(table: usize, columns: &[u16]) -> Result<Self, SqlError> {
+        if columns.len() > MAX_INDEX_COLS {
             return Err(sql_err!(
                 sqlstate::INTERNAL_ERROR,
-                "pending key signature has {} columns and {} collations",
-                columns.len(),
-                collations.len()
+                "pending key signature has {} columns",
+                columns.len()
             ));
         }
         let mut signature = Self {
             table,
             len: columns.len(),
             columns: [0; MAX_INDEX_COLS],
-            collations: [Collation::None; MAX_INDEX_COLS],
+            evaluated: None,
         };
         signature.columns[..columns.len()].copy_from_slice(columns);
-        signature.collations[..collations.len()].copy_from_slice(collations);
         Ok(signature)
+    }
+
+    /// The evaluated key `key` of `table`.
+    pub(crate) fn evaluated(table: usize, key: EvaluatedKey) -> Self {
+        Self {
+            table,
+            len: 0,
+            columns: [0; MAX_INDEX_COLS],
+            evaluated: Some(key),
+        }
     }
 
     pub(super) fn table(&self) -> usize {
@@ -87,10 +105,6 @@ impl PendingKeySignature {
 
     pub(super) fn columns(&self) -> &[u16] {
         &self.columns[..self.len]
-    }
-
-    pub(super) fn collations(&self) -> &[Collation] {
-        &self.collations[..self.len]
     }
 }
 
@@ -226,7 +240,7 @@ impl PendingKeyIndex {
                         table: 0,
                         len: 0,
                         columns: [0; MAX_INDEX_COLS],
-                        collations: [Collation::None; MAX_INDEX_COLS],
+                        evaluated: None,
                     },
                     entries: 0,
                     generation: 0,
@@ -500,12 +514,22 @@ impl PendingKeyIndex {
     }
 }
 
+/// A pending image's key for one registration.
+#[derive(Clone, Copy)]
+enum KeyHash {
+    /// The image's entry holds this hash.
+    Entry(u64),
+    /// The image is outside a partial index: it holds no key.
+    Absent,
+    /// The writer's table shape lacks the key: the registration retires.
+    Unrepresentable,
+}
+
 #[derive(Clone, Copy)]
 struct PreparedKey {
     registration: u32,
     signature: PendingKeySignature,
-    /// `None` when the writer's table shape lacks one of the key's columns.
-    hash: Option<u64>,
+    hash: KeyHash,
 }
 
 /// One pending image's key hashes for the registrations maintained when it
@@ -527,7 +551,11 @@ impl PreparedPendingKeys {
 
     /// Fails before publication when the entries cannot be stored.
     pub(super) fn admit(&self, versions: &RowVersionState) -> Result<(), SqlError> {
-        let needed = self.keys().iter().filter(|key| key.hash.is_some()).count();
+        let needed = self
+            .keys()
+            .iter()
+            .filter(|key| matches!(key.hash, KeyHash::Entry(_)))
+            .count();
         if versions.pending_keys.available() < needed {
             return Err(versions.pending_keys.full(needed));
         }
@@ -543,7 +571,7 @@ impl PreparedPendingKeys {
         } = versions;
         for key in self.keys() {
             match key.hash {
-                Some(hash) => pending_keys
+                KeyHash::Entry(hash) => pending_keys
                     .insert(
                         &mut pending_row_versions[slot].keys,
                         key.registration,
@@ -551,38 +579,107 @@ impl PreparedPendingKeys {
                         rowid,
                     )
                     .expect("pending key entries were admitted before publication"),
-                None => pending_keys.retire(key.registration),
+                KeyHash::Absent => {}
+                KeyHash::Unrepresentable => pending_keys.retire(key.registration),
             }
         }
     }
 }
 
-/// Hashes `signature`'s key in a decoded physical row, or `None` when the
-/// row's shape lacks one of its columns.
+/// Hashes `signature`'s key in a decoded physical row of the table's current
+/// shape.
 fn signature_hash(
     storage: &Storage,
     transaction: u32,
     signature: &PendingKeySignature,
     values: &[Datum],
-) -> Result<Option<u64>, SqlError> {
+) -> Result<KeyHash, SqlError> {
+    if let Some(key) = signature.evaluated {
+        return Ok(
+            match storage.evaluated_key_hash(signature.table, transaction, key, values)? {
+                Some(Some(hash)) => KeyHash::Entry(hash),
+                Some(None) => KeyHash::Absent,
+                None => KeyHash::Unrepresentable,
+            },
+        );
+    }
     if signature
         .columns()
         .iter()
         .any(|&column| usize::from(column) >= values.len())
     {
-        return Ok(None);
+        return Ok(KeyHash::Unrepresentable);
     }
-    crate::sql::eval::hash_key_collated_catalog(
-        storage,
-        transaction,
-        values,
-        signature.columns(),
-        signature.collations(),
-    )
-    .map(Some)
+    crate::sql::eval::hash_key_catalog(storage, transaction, values, signature.columns())
+        .map(KeyHash::Entry)
 }
 
 impl Storage {
+    /// `values`' entry under `key`, an evaluated key of `table`, as the
+    /// writer's `transaction` sees the table: `Some(None)` when the row holds
+    /// no entry, `None` when the table's shape no longer has that key.
+    fn evaluated_key_hash(
+        &self,
+        table: usize,
+        transaction: u32,
+        key: EvaluatedKey,
+        values: &[Datum],
+    ) -> Result<Option<Option<u64>>, SqlError> {
+        let selection =
+            super::key_preparation::ValueKeyPreparation::capture(self, table, transaction)?;
+        let definition = selection.definition();
+        if values.len() != definition.n_columns {
+            return Ok(None);
+        }
+        let arena = self
+            .index_arena
+            .local()
+            .lock()
+            .expect("index expression arena lock poisoned");
+        let mark = arena.mark();
+        let result = match key {
+            EvaluatedKey::Index(created_at) => match selection.find_index(self, created_at)? {
+                Some(index) => {
+                    let name = index.name_for(transaction);
+                    crate::sql::query::index_key_calls::with_key_index(name.as_str(), || {
+                        crate::sql::exec::constraints::unique_index_entry_hash(
+                            self,
+                            transaction,
+                            definition,
+                            &index,
+                            values,
+                            &arena,
+                        )
+                    })
+                    .map(Some)
+                }
+                None => Ok(None),
+            },
+            EvaluatedKey::Exclusion(name) => {
+                match definition
+                    .exclusions()
+                    .iter()
+                    .find(|exclusion| exclusion.name == name)
+                {
+                    Some(exclusion) => crate::sql::exec::constraints::exclusion_entry_hash(
+                        self,
+                        transaction,
+                        definition,
+                        exclusion,
+                        values,
+                        &arena,
+                    )
+                    .map(Some),
+                    None => Ok(None),
+                }
+            }
+        };
+        // SAFETY: only the hash leaves; every evaluated value was allocated
+        // above this mark.
+        unsafe { arena.rewind_to(mark) };
+        result
+    }
+
     /// Hashes a pending image for every key registration of its table. A
     /// deletion has no key and needs no entries.
     pub(super) fn prepare_pending_keys(
@@ -620,7 +717,7 @@ impl Storage {
                         keys.push_reserved(PreparedKey {
                             registration,
                             signature: *signature,
-                            hash: None,
+                            hash: KeyHash::Absent,
                         })
                         .expect("registration count was reserved under the same epoch");
                     });
@@ -738,11 +835,15 @@ impl Storage {
                 rowenc::decode(bytes, &schema[..columns], &mut values[..columns])?;
                 signature_hash(self, transaction, signature, &values[..columns])
             })?;
-            let Some(hash) = hash else {
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "probed key columns are outside the table's row shape"
-                ));
+            let hash = match hash {
+                KeyHash::Entry(hash) => hash,
+                KeyHash::Absent => continue,
+                KeyHash::Unrepresentable => {
+                    return Err(sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "probed key is outside the table's row shape"
+                    ));
+                }
             };
             let (mut versions, rows) = row_ownership::acquire(|| {
                 Ok((
@@ -788,7 +889,7 @@ mod tests {
     use super::*;
 
     fn signature(table: usize, column: u16) -> PendingKeySignature {
-        PendingKeySignature::new(table, &[column], &[Collation::None]).unwrap()
+        PendingKeySignature::new(table, &[column]).unwrap()
     }
 
     /// The probed rows, sorted, gathered without allocating.
@@ -875,14 +976,8 @@ mod tests {
     }
 
     fn storage_rows(storage: &Storage, key: &PendingKeySignature, value: i32) -> Vec<u64> {
-        let hash = crate::sql::eval::hash_key_collated_catalog(
-            storage,
-            7,
-            &[Datum::Int4(value)],
-            &[0],
-            &[Collation::None],
-        )
-        .unwrap();
+        let hash =
+            crate::sql::eval::hash_key_catalog(storage, 7, &[Datum::Int4(value)], &[0]).unwrap();
         let mut found = Vec::new();
         storage
             .for_each_pending_key_row(key, 7, hash, &mut |rowid| {
@@ -907,7 +1002,7 @@ mod tests {
         let image = |storage: &Storage, value: i32| {
             Some(storage.heap.append_row(&[Datum::Int4(value)]).unwrap())
         };
-        let key = PendingKeySignature::new(table, &[0], &[Collation::None]).unwrap();
+        let key = PendingKeySignature::new(table, &[0]).unwrap();
         // Published before the key is registered: only the newest image
         // (11) is built.
         let first = image(&storage, 10);

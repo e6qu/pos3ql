@@ -2287,7 +2287,7 @@ impl SpillGenerationSnapshot {
         self.clear();
         let table = storage.table(table_slot);
         let definition = table.definition.read();
-        let publication = table.publication();
+        let publication = table.publication_read();
         self.image = SpillGenerationImage::capture(
             &definition,
             publication.generation,
@@ -2836,7 +2836,7 @@ mod tests {
                     blocks.try_lock().is_ok(),
                     "callbacks must not hold the block store"
                 );
-                assert!(storage.tables[*table].publication.try_lock().is_ok());
+                assert!(storage.tables[*table].publication.try_write().is_ok());
                 let mut nested = 0;
                 assert!(storage.probe_value_binding(*table, 0, 11, |_, key| {
                     assert_eq!(key, Some(b"key".as_slice()));

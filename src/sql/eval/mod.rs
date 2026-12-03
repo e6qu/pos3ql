@@ -40,15 +40,14 @@ pub use pattern::{like_match, regex_split_count_pub, regex_split_piece_at_pub, r
 pub(crate) use pattern::{regex_substring, similar_to_posix, sql_regex_substring};
 
 pub(crate) use operators::arithmetic;
+pub(crate) use operators::hash_key_catalog;
 pub(crate) use operators::{
     binary, builtin_record_field_type_name, check_record_field_types, coerce_unknown, membership_eq,
 };
 pub use operators::{
     compare_datums, compare_datums_collated, compare_datums_with_catalog, hash_key,
-    hash_key_collated,
 };
 use operators::{compare_text_collated, logic, range_mismatch, unary};
-pub(crate) use operators::{hash_key_catalog, hash_key_collated_catalog};
 
 pub use crate::sql::error_text::{DiagnosticText, DiagnosticWriter};
 
@@ -1267,6 +1266,12 @@ impl<'b, 'a: 'b> ColumnLookup<'b> for RoutineVariables<'_, 'a> {
 
 pub trait ColumnLookup<'a> {
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError>;
+
+    /// The comparison collations bound for this row's scope, with the shape
+    /// of the scope they were bound in. `None` resolves them per call.
+    fn comparison_collations(&self) -> Option<(&ComparisonCollations, ScopeShape)> {
+        None
+    }
 
     /// [`Self::lookup`] for a caller that may still find the column in an
     /// enclosing scope: a missing column's spelling suggestion is left to the
@@ -10320,9 +10325,103 @@ pub(crate) fn resolve_comparison_collation<'a>(
     row: &impl ColumnLookup<'a>,
     catalog: Option<&dyn CatalogAccess>,
 ) -> Result<crate::sql::ast::Collation, SqlError> {
-    let left = expression_collation(left, row, catalog)?;
-    let right = expression_collation(right, row, catalog)?;
-    required_comparison_collation(merge_derived_collations(left, right)?)
+    let bound = row.comparison_collations();
+    if let Some((bound, shape)) = bound
+        && let Some(collation) = bound.get(left, right, shape)
+    {
+        return Ok(collation);
+    }
+    let derived_left = expression_collation(left, row, catalog)?;
+    let derived_right = expression_collation(right, row, catalog)?;
+    let collation =
+        required_comparison_collation(merge_derived_collations(derived_left, derived_right)?)?;
+    if let Some((bound, shape)) = bound {
+        bound.bind(left, right, shape, collation);
+    }
+    Ok(collation)
+}
+
+/// The visible FROM items, items and merged columns of the scope a
+/// comparison's collation was bound in: names resolve alike only in the same
+/// shape.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct ScopeShape {
+    pub(crate) visible: usize,
+    pub(crate) items: usize,
+    pub(crate) merged: usize,
+}
+
+#[derive(Clone, Copy)]
+struct BoundComparison {
+    left: *const (),
+    right: *const (),
+    shape: ScopeShape,
+    collation: crate::sql::ast::Collation,
+}
+
+/// Comparison collations bound once per query scope. PostgreSQL assigns a
+/// comparison's collation when it analyses the statement; here operand nodes
+/// are shared, so each scope binds the collation of a comparison (keyed by its
+/// operand nodes, which outlive the scope) the first time a row of it
+/// evaluates the comparison, and every later row reads it. Only a resolved
+/// collation is bound: an error or an indeterminate collation is derived again
+/// for each row, where it is reported.
+pub struct ComparisonCollations {
+    entries: [core::cell::Cell<Option<BoundComparison>>; COMPARISON_COLLATION_ENTRIES],
+}
+
+const COMPARISON_COLLATION_ENTRIES: usize = 32;
+
+impl ComparisonCollations {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: [const { core::cell::Cell::new(None) }; COMPARISON_COLLATION_ENTRIES],
+        }
+    }
+
+    fn entry(
+        &self,
+        left: *const (),
+        right: *const (),
+    ) -> &core::cell::Cell<Option<BoundComparison>> {
+        let hash = (left as usize >> 3) ^ (right as usize >> 3).rotate_left(17);
+        &self.entries[hash % COMPARISON_COLLATION_ENTRIES]
+    }
+
+    fn get(
+        &self,
+        left: &Expr<'_>,
+        right: &Expr<'_>,
+        shape: ScopeShape,
+    ) -> Option<crate::sql::ast::Collation> {
+        let (left, right) = (
+            core::ptr::from_ref(left).cast::<()>(),
+            core::ptr::from_ref(right).cast::<()>(),
+        );
+        self.entry(left, right)
+            .get()
+            .filter(|bound| bound.left == left && bound.right == right && bound.shape == shape)
+            .map(|bound| bound.collation)
+    }
+
+    fn bind(
+        &self,
+        left: &Expr<'_>,
+        right: &Expr<'_>,
+        shape: ScopeShape,
+        collation: crate::sql::ast::Collation,
+    ) {
+        let (left, right) = (
+            core::ptr::from_ref(left).cast::<()>(),
+            core::ptr::from_ref(right).cast::<()>(),
+        );
+        self.entry(left, right).set(Some(BoundComparison {
+            left,
+            right,
+            shape,
+            collation,
+        }));
+    }
 }
 
 fn required_comparison_collation(
@@ -10899,7 +10998,8 @@ pub(crate) fn resolved_expression_collation<'a>(
     row: &impl ColumnLookup<'a>,
     catalog: Option<&dyn CatalogAccess>,
 ) -> Result<crate::sql::ast::Collation, SqlError> {
-    required_comparison_collation(expression_collation(expression, row, catalog)?)
+    // A comparison of an expression with itself needs exactly its collation.
+    resolve_comparison_collation(expression, expression, row, catalog)
 }
 
 /// Returns result metadata without requiring a usable comparison collation.

@@ -168,6 +168,15 @@ impl Checkpointer {
         }
     }
 
+    /// Lifts the run file fence a reset pass left behind; a fence of the
+    /// deletion in progress lifts when that deletion completes.
+    pub(super) fn settle_run_file_fence(&mut self, storage: &Storage) {
+        if self.run_file_fence && !matches!(self.file_gc, FileGcProgress::Delete { .. }) {
+            storage.end_run_file_deletion();
+            self.run_file_fence = false;
+        }
+    }
+
     pub(super) fn reset_file_gc(&mut self) {
         self.file_io.cancel();
         self.file_gc = FileGcProgress::Unloaded;
@@ -233,6 +242,7 @@ impl Checkpointer {
         &mut self,
         storage: &Storage,
     ) -> Result<bool, SqlError> {
+        self.settle_run_file_fence(storage);
         let admission = self.admit_file_cleanup().map_err(|files| {
             sql_err!(
                 sqlstate::INTERNAL_ERROR,
@@ -386,6 +396,9 @@ impl Checkpointer {
     ) -> Result<bool, SqlError> {
         match self.file_gc {
             FileGcProgress::Unloaded => {
+                // Runs written from now on land in a new generation; ended
+                // owners' generations are forgotten.
+                storage.advance_run_file_generation();
                 BlockKeepSet::new(&mut self.roster_scratch, &mut self.garbage_seen);
                 self.file_index_walk = None;
                 self.file_gc = FileGcProgress::Readers {
@@ -675,9 +688,25 @@ impl Checkpointer {
                         return Ok(false);
                     }
                     let key = *self.doomed_blocks.last().expect("staged block deletion");
+                    // A run may have written the block since it was listed:
+                    // the fence holds until this deletion completes.
+                    if !self.file_io.busy() && !self.run_file_fence {
+                        let id = key
+                            .as_str()
+                            .strip_prefix("blocks/")
+                            .and_then(|hex| parse_block_id(hex).ok())
+                            .expect("listed block keys parse");
+                        if !storage.admit_run_file_deletion(&id) {
+                            self.doomed_blocks.pop();
+                            continue;
+                        }
+                        self.run_file_fence = true;
+                    }
                     if self.file_io.delete(key.as_str())?.is_pending() {
                         return Ok(false);
                     }
+                    storage.end_run_file_deletion();
+                    self.run_file_fence = false;
                     self.doomed_blocks.pop();
                 }
                 if self.doomed_blocks.is_empty() {

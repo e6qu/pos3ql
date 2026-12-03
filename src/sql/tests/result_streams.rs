@@ -169,6 +169,10 @@ enum ColdRequest {
     /// over a `Materialize` of the inner scan, run by its pull nodes, whose
     /// scans resume each wait where it stopped.
     NestLoopQuery,
+    /// A paged portal filtered by `<> ALL` over a list subquery, which keeps
+    /// its list as an external run in object storage. File cleanup runs to
+    /// completion between client reads, and every probe misses the cache.
+    PagedListCleanup,
 }
 
 #[test]
@@ -337,6 +341,14 @@ fn uncorrelated_subqueries_run_once_before_the_stream() {
     cold_result_stream("result-stream-cold-subquery", ColdRequest::Subquery);
 }
 
+#[test]
+fn file_cleanup_between_pages_keeps_a_portal_list_run() {
+    cold_result_stream(
+        "result-stream-cold-list-cleanup",
+        ColdRequest::PagedListCleanup,
+    );
+}
+
 fn cold_result_stream(name: &str, request: ColdRequest) {
     const HASHED_JOIN: &str = "SELECT a.id, count(*) FROM cold_orders a \
                                JOIN cold_orders b ON a.id = b.id GROUP BY a.id";
@@ -356,6 +368,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             | ColdRequest::GroupedJoin
             | ColdRequest::HashedJoin
             | ColdRequest::Subquery
+            | ColdRequest::PagedListCleanup
     );
     let mut config = test_config(name);
     config.object_store_on = true;
@@ -371,7 +384,7 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     config.memtable_bytes = 8 << 20;
     config.result_stream_bytes = 256 << 10;
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
-    let _namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 229);
+    let namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 229);
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
@@ -540,6 +553,11 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
                  WHERE id >= (SELECT min(id) FROM cold_orders) AND EXISTS (SELECT 1)",
                 50,
             ),
+            ColdRequest::PagedListCleanup => paged_request(
+                "SELECT id, code FROM cold_orders \
+                 WHERE id <> ALL (SELECT id + 1000 FROM cold_orders WHERE id <= 4)",
+                50,
+            ),
             ColdRequest::GroupedQuery => {
                 query("SELECT id, max(code), count(*) FROM cold_orders GROUP BY id ORDER BY id")
             }
@@ -584,6 +602,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     let mut yielded_after_rows = false;
     // The second query of a UNION ALL starts its own cold scan.
     let mut second_query_yielded = false;
+    // Garbage blocks cleanup must delete between pages, and what it left.
+    let mut cleanup: Option<(Vec<String>, usize, usize)> = None;
     let mut gets = 0usize;
     let mut deadline = crate::test_wait::deadline();
     loop {
@@ -631,6 +651,24 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
             && delivered >= 160
         {
             second_query_yielded = true;
+        }
+        if request == ColdRequest::PagedListCleanup && cleanup.is_none() && delivered >= 50 {
+            // The portal holds its list run between client reads, where
+            // cleanup runs: the run's files must survive it.
+            let blocks = format!("{}blocks/", config.object_store_prefix);
+            let lsn = engine.storage.lsn();
+            let mut publisher = engine.test_publisher();
+            let checkpointer = publisher.ckpt.as_mut().unwrap();
+            let orphans = checkpointer.put_orphan_blocks_for_test(8);
+            let before = namespace.borrow().object_keys(&blocks).len();
+            checkpointer.schedule_file_cleanup(lsn);
+            checkpointer.finish_maintenance(&engine.storage).unwrap();
+            drop(publisher);
+            cleanup = Some((
+                orphans,
+                before,
+                namespace.borrow().object_keys(&blocks).len(),
+            ));
         }
         let served = objects.requests.load(std::sync::atomic::Ordering::Relaxed);
         if served != gets {
@@ -681,7 +719,8 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         | ColdRequest::PagedLateral
         | ColdRequest::GroupedJoin
         | ColdRequest::HashedJoin
-        | ColdRequest::Subquery => {
+        | ColdRequest::Subquery
+        | ColdRequest::PagedListCleanup => {
             // Each full page suspends; the unlimited Execute returns the rest.
             assert_eq!(kinds.iter().filter(|kind| **kind == b's').count(), 3);
             assert_eq!(response[kinds.len() - 2].1, b"SELECT 170\0");
@@ -784,6 +823,19 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
         assert_eq!(
             metrics.spooled_shape + metrics.spooled_capacity + metrics.spooled_effects,
             0
+        );
+    }
+    if request == ColdRequest::PagedListCleanup {
+        let (orphans, before, after) = cleanup.expect("cleanup ran between pages");
+        // The pass deleted garbage, yet the portal's run stayed readable.
+        assert!(
+            orphans
+                .iter()
+                .all(|key| namespace.borrow().object_bytes(key).is_none())
+        );
+        assert!(
+            after <= before - orphans.len(),
+            "{after} blocks after {before}"
         );
     }
     if matches!(request, ColdRequest::Union | ColdRequest::UnionQuery) {

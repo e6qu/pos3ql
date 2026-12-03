@@ -687,7 +687,9 @@ executor):
 when an expression first reads it, as PostgreSQL's initPlans and hashed
 subplans do, and keeps its value for the statement (in `result_stream_bytes`
 or the statement arena's persistent tail); a list keeps its members as encoded
-rows or, in object-store mode, an external run. So `SELECT (SELECT 1/x FROM
+rows or, in object-store mode, an external run. A probe reads that run
+synchronously: it starts from the run's first block for every row, so a probe
+that yielded on each uncached block would never finish. So `SELECT (SELECT 1/x FROM
 z) FROM empty_table` returns no rows (`DeferredSubquery` in
 `src/sql/eval/mod.rs`). A `WHERE` conjunct reading no column of its query runs
 once before the scan, as PostgreSQL's one-time filter. A data change's
@@ -1097,6 +1099,19 @@ was fenced, keeps them. While a checkpoint or an upload owns files no saved
 root names, cleanup neither captures a keep-set nor deletes. While cleanup
 holds a keep-set, no producer writes, including the first write of a new
 checkpoint. An upload is cancelled only by the job that wrote it.
+
+External query runs (the sorted rows of a sort, grouping or `IN` list in
+object-store mode) have no saved root, so cleanup protects them differently
+(`src/storage/run_files.rs`). Every block a run writes is recorded in a fixed
+1 MiB startup log of eight generations, and a sorter is leased only while a file
+owner is selected: the running statement, or the result stream, paged portal
+or cursor whose query is reading. Each cleanup pass opens a new generation and
+forgets those no live owner started in; just before deleting a block, cleanup
+skips it if any kept generation may hold it. So a paged portal that keeps its
+`IN` list's run between client reads keeps those blocks until it closes. A
+false positive only keeps a garbage block until a later pass. While a deletion
+is in flight its block is fenced: a run writing that same content-addressed
+block waits (`ObjectIo`) and writes it again after the deletion completes.
 
 **Example:** while an index on saved `orders(customer_id)` waits for storage, a
 cached order lookup and another connection's commit can finish. The index

@@ -957,6 +957,9 @@ impl CursorCommitContext<'_> {
 
 pub(crate) struct CommandSnapshot {
     lease: Option<crate::storage::StatementSnapshotLease>,
+    /// Owns the files of a command that retains no snapshot, such as the
+    /// external runs it writes.
+    _owner: Option<crate::storage::StatementFileLease>,
     _files: Option<crate::storage::StatementFileScope>,
 }
 
@@ -7880,12 +7883,19 @@ impl Engine {
             self.shared.storage.statement_snapshot_lsn(txn.txid)?
         };
         self.shared.storage.set_commit_snapshot(snapshot);
-        let files = lease
-            .as_ref()
-            .map(|lease| lease.enter_files(&self.shared.storage))
-            .transpose()?;
+        let owner = if lease.is_none() {
+            self.shared.storage.command_file_owner()?
+        } else {
+            None
+        };
+        let files = match (&lease, &owner) {
+            (Some(lease), _) => Some(lease.enter_files(&self.shared.storage)?),
+            (None, Some(owner)) => Some(owner.enter()?),
+            (None, None) => None,
+        };
         Ok(CommandSnapshot {
             lease,
+            _owner: owner,
             _files: files,
         })
     }

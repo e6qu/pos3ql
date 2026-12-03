@@ -6,6 +6,10 @@
 //! level, so the amount of resident state is fixed while the durable tier
 //! supplies the capacity. RAM and local disk see exactly the same blocks as
 //! caches; no provider identity reaches this module.
+//!
+//! Every block a run writes is recorded in the storage's run file log, which
+//! keeps it from file cleanup while the statement, result stream or cursor
+//! that wrote it lives. A sorter is leased only under such an owner.
 
 use crate::sql::query::instrument::{SortMethod, SortSpace};
 use crate::sql::query::postgres_memory::{MAX_MERGE_ORDER, TuplesortSpace};
@@ -17,8 +21,28 @@ use crate::sql::exec::{encode_projected_by_into, projected_row_len_by};
 use crate::sql::types::Datum;
 use crate::sql_err;
 use crate::store::{
-    BlockStore, MAX_INLINE_ROW, MAX_PAYLOAD, SstCursor, SstError, SstHandle, SstWriter,
+    BlockId, BlockStore, BlockType, BlockWriter, MAX_INLINE_ROW, MAX_PAYLOAD, SstCursor, SstError,
+    SstHandle, SstWriter, StoreError,
 };
+
+/// Writes a run's blocks and records each in the run file log.
+struct RunBlocks<'a> {
+    store: &'a mut dyn BlockStore,
+    files: &'a crate::storage::ExternalRunFiles,
+}
+
+impl BlockWriter for RunBlocks<'_> {
+    fn write_block(
+        &mut self,
+        payload: &[u8],
+        block_type: BlockType,
+        lsn: u64,
+    ) -> Result<BlockId, StoreError> {
+        let id = self.store.put(payload, block_type, lsn)?;
+        self.files.record(&id)?;
+        Ok(id)
+    }
+}
 
 const MERGE_FAN_IN: usize = 8;
 const MERGE_LEVELS: usize = 16;
@@ -236,6 +260,8 @@ impl ExactScratch {
 }
 
 pub(crate) struct ExternalSorter {
+    /// Set by the storage that leases this sorter.
+    files: Option<crate::storage::ExternalRunFiles>,
     chunk: Box<[u8]>,
     chunk_len: usize,
     rows: Box<[BufferedRow]>,
@@ -293,6 +319,7 @@ impl ExternalSorter {
     pub(crate) fn new(budget: &mut Budget) -> Result<Self, BudgetError> {
         budget.draw(Self::budget_bytes(), "external query runs")?;
         Ok(Self {
+            files: None,
             chunk: vec![0u8; MAX_PAYLOAD].into_boxed_slice(),
             chunk_len: 0,
             rows: vec![EMPTY_BUFFERED_ROW; ROWS_PER_CHUNK].into_boxed_slice(),
@@ -316,6 +343,26 @@ impl ExternalSorter {
             heap_charge: None,
             heap: vec![0usize; ROWS_PER_CHUNK].into_boxed_slice(),
         })
+    }
+
+    /// Names the run file log of the storage this sorter writes to.
+    pub(crate) fn attach_files(&mut self, files: crate::storage::ExternalRunFiles) {
+        if self.files.is_none() {
+            self.files = Some(files);
+        }
+    }
+
+    fn run_blocks<'a>(
+        files: &'a Option<crate::storage::ExternalRunFiles>,
+        store: &'a mut dyn BlockStore,
+    ) -> Result<RunBlocks<'a>, SqlError> {
+        let files = files.as_ref().ok_or_else(|| {
+            sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "external sorter was not leased from storage"
+            )
+        })?;
+        Ok(RunBlocks { store, files })
     }
 
     pub(crate) fn reset(&mut self) {
@@ -645,16 +692,17 @@ impl ExternalSorter {
         self.writer.reset();
         self.spilled_bytes = self.spilled_bytes.saturating_add(self.chunk_len);
         let rows = self.row_count as u64;
+        let mut blocks = Self::run_blocks(&self.files, store)?;
         for (position, entry) in self.rows[..self.row_count].iter().enumerate() {
             let start = entry.offset as usize;
             let end = start + entry.length as usize;
             self.writer
-                .append(store, position as u64 + 1, &self.chunk[start..end])
+                .append(&mut blocks, position as u64 + 1, &self.chunk[start..end])
                 .map_err(run_error)?;
         }
         let handle = self
             .writer
-            .finish(store)
+            .finish(&mut blocks)
             .map_err(run_error)?
             .expect("non-empty run");
         self.chunk_len = 0;
@@ -827,6 +875,7 @@ impl ExternalSorter {
                 .map_err(run_error)?;
         }
         self.writer.reset();
+        let mut blocks = Self::run_blocks(&self.files, store)?;
         let mut output = 1u64;
         loop {
             let mut best: Option<usize> = None;
@@ -856,14 +905,16 @@ impl ExternalSorter {
             };
             let length = self.readers[best].current_len;
             self.writer
-                .append(store, output, &self.readers[best].current[..length])
+                .append(&mut blocks, output, &self.readers[best].current[..length])
                 .map_err(run_error)?;
             output += 1;
-            self.readers[best].advance(store).map_err(run_error)?;
+            self.readers[best]
+                .advance(&mut *blocks.store)
+                .map_err(run_error)?;
         }
         let handle = self
             .writer
-            .finish(store)
+            .finish(&mut blocks)
             .map_err(run_error)?
             .expect("merged run is non-empty");
         Ok(ExternalRun { handle, rows })
@@ -911,6 +962,7 @@ mod tests {
         let mut store =
             MemoryBlockStore::new(&mut budget, "external test blocks", 32 << 20, 4096).unwrap();
         let mut sorter = ExternalSorter::new(&mut budget).unwrap();
+        sorter.attach_files(storage.test_external_run_files());
         let mut compare = |left: &[u8], right: &[u8]| Ok(left.cmp(right));
         for row in [b"b".as_slice(), b"a", b"b", b"c"] {
             sorter
@@ -953,6 +1005,7 @@ mod tests {
         let mut store =
             MemoryBlockStore::new(&mut budget, "external test blocks", 32 << 20, 4096).unwrap();
         let mut sorter = ExternalSorter::new(&mut budget).unwrap();
+        sorter.attach_files(storage.test_external_run_files());
         let mut compare = |left: &[u8], right: &[u8]| {
             let left = crate::sql::exec::decode_projected_pub(left, 0);
             let right = crate::sql::exec::decode_projected_pub(right, 0);

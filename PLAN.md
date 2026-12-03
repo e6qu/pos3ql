@@ -206,16 +206,6 @@ CPU workers.
   private; an old listing and a current name lookup split as in PostgreSQL (an
   older report lists `orders` while `to_regclass('sales')` finds the renamed
   table).
-- [ ] Query external runs have no saved root: file cleanup deletes them like
-  any unnamed block. A declared cursor saves its rows before cleanup can run
-  (checked with an `<> ALL (subquery)` cursor and no block cache). A result
-  stream or paged portal keeps an `IN`, `ANY` or `ALL` list as an external run
-  in object-store mode for the whole statement
-  ([Subqueries](docs/architecture.md#retained-plan-tree)), and cleanup runs
-  between client reads. Show with the cold result-stream harness, with cleanup
-  sharing the object server, whether a probe that misses the block cache
-  then reads a deleted block. If it does, pin the run to the stream's file
-  owner. Not every statement has a file owner today, so a run pin needs one.
 - [ ] Read counters survive savepoint rollback and release; a table reusing a
   slot never inherits a retired table's counters. Physical sequential scans
   carry the selected table identity from the row and file snapshot through

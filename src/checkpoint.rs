@@ -1599,6 +1599,8 @@ pub(crate) struct Checkpointer {
     /// files, the table generation each slot's slice captured, and which
     /// slots were sliced this sweep.
     unpublished_sweep: Option<garbage::UnpublishedSweep>,
+    /// File cleanup fenced the block it is deleting from run writes.
+    run_file_fence: bool,
     /// A manifest is durable but its bounded garbage sweep still needs a
     /// retry. Its LSN is withheld until maintenance completes.
     published_lsn_pending_maintenance: Option<u64>,
@@ -2690,6 +2692,7 @@ impl Checkpointer {
             legacy_garbage_overflow: false,
             block_garbage_loaded: false,
             unpublished_sweep: None,
+            run_file_fence: false,
             published_lsn_pending_maintenance: None,
             commit_prune_through: None,
             commit_prune_next: None,
@@ -10372,6 +10375,7 @@ impl Checkpointer {
             ));
         }
         self.gc_yields_to_capture = false;
+        self.settle_run_file_fence(storage);
         self.observe_retained_root_release(storage);
         while self.published_lsn_pending_maintenance.is_some() || self.commit_cleanup_pending() {
             self.metadata_io.wait_ready()?;
@@ -10407,6 +10411,7 @@ impl Checkpointer {
         priority: CapturePriority,
     ) -> Result<CheckpointStep, SqlError> {
         self.gc_yields_to_capture = false;
+        self.settle_run_file_fence(storage);
         if self.manifest_publication_pending() {
             return self.advance_manifest_publication(storage);
         }

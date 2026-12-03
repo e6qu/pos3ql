@@ -2385,7 +2385,39 @@ pub(crate) fn select_correlated<'a>(
         scope: scope.as_ref(),
         parent: None,
     };
-    select_has_outer_ref(select, &chain, storage, txid, arena)
+    select_has_outer_ref(select, &chain, storage, txid, arena, &mut |_| true)
+}
+
+/// Visits each reference of subquery `node` to a column of the query level
+/// around it, its operand's included: a column, a schema-qualified column or
+/// an enclosing query's aggregate. `None` for a node that is not a subquery.
+pub(crate) fn subquery_outer_references<'a>(
+    node: &'a Expr<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    visit: &mut dyn FnMut(&'a Expr<'a>),
+) -> Result<Option<()>, SqlError> {
+    let mut outer = |reference: &'a Expr<'a>| {
+        visit(reference);
+        false
+    };
+    let chain = ScopeChain {
+        scope: None,
+        parent: None,
+    };
+    match node {
+        Expr::Subquery(_)
+        | Expr::RowSubquery { .. }
+        | Expr::Exists(_)
+        | Expr::ArraySubquery(_)
+        | Expr::InSubquery { .. }
+        | Expr::QuantifiedSubquery { .. } => {
+            expr_has_outer_ref(node, &chain, storage, txid, arena, &mut outer)?;
+            Ok(Some(()))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Whether `select`'s FROM items resolve on their own as written: a view,
@@ -2503,6 +2535,7 @@ fn select_has_outer_ref<'a>(
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
+    outer: &mut dyn FnMut(&'a Expr<'a>) -> bool,
 ) -> Result<bool, SqlError> {
     if let Some(tree) = select.set_body {
         // Each branch of a set operation has its own FROM scope.
@@ -2519,20 +2552,20 @@ fn select_has_outer_ref<'a>(
                 scope: scope.as_ref(),
                 parent: Some(chain),
             };
-            if select_has_outer_ref(leaf, &child, storage, txid, arena)? {
+            if select_has_outer_ref(leaf, &child, storage, txid, arena, outer)? {
                 return Ok(true);
             }
         }
     }
     if let Some(from) = select.from.as_ref() {
-        if table_ref_has_outer_ref(&from.base, chain, storage, txid, arena)? {
+        if table_ref_has_outer_ref(&from.base, chain, storage, txid, arena, outer)? {
             return Ok(true);
         }
         for join in from.joins {
-            if table_ref_has_outer_ref(&join.table, chain, storage, txid, arena)?
+            if table_ref_has_outer_ref(&join.table, chain, storage, txid, arena, outer)?
                 || join
                     .on
-                    .map(|on| expr_has_outer_ref(on, chain, storage, txid, arena))
+                    .map(|on| expr_has_outer_ref(on, chain, storage, txid, arena, outer))
                     .transpose()?
                     .unwrap_or(false)
             {
@@ -2541,29 +2574,29 @@ fn select_has_outer_ref<'a>(
         }
     }
     if let Some(predicate) = select.where_clause
-        && expr_has_outer_ref(predicate, chain, storage, txid, arena)?
+        && expr_has_outer_ref(predicate, chain, storage, txid, arena, outer)?
     {
         return Ok(true);
     }
     if let Some(predicate) = select.having
-        && expr_has_outer_ref(predicate, chain, storage, txid, arena)?
+        && expr_has_outer_ref(predicate, chain, storage, txid, arena, outer)?
     {
         return Ok(true);
     }
     for expression in select.group_by {
-        if expr_has_outer_ref(expression, chain, storage, txid, arena)? {
+        if expr_has_outer_ref(expression, chain, storage, txid, arena, outer)? {
             return Ok(true);
         }
     }
     for order in select.order_by {
-        if expr_has_outer_ref(order.expression, chain, storage, txid, arena)? {
+        if expr_has_outer_ref(order.expression, chain, storage, txid, arena, outer)? {
             return Ok(true);
         }
     }
     for item in select.items {
         if match item {
             SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
-                expr_has_outer_ref(expression, chain, storage, txid, arena)?
+                expr_has_outer_ref(expression, chain, storage, txid, arena, outer)?
             }
             _ => false,
         } {
@@ -2583,27 +2616,28 @@ fn table_ref_has_outer_ref<'a>(
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
+    outer: &mut dyn FnMut(&'a Expr<'a>) -> bool,
 ) -> Result<bool, SqlError> {
     if let Some(sample) = table.sample {
-        if expr_has_outer_ref(sample.percentage, chain, storage, txid, arena)? {
+        if expr_has_outer_ref(sample.percentage, chain, storage, txid, arena, outer)? {
             return Ok(true);
         }
         if let Some(repeatable) = sample.repeatable
-            && expr_has_outer_ref(repeatable, chain, storage, txid, arena)?
+            && expr_has_outer_ref(repeatable, chain, storage, txid, arena, outer)?
         {
             return Ok(true);
         }
     }
     if let Some(arguments) = table.func_args {
         for argument in arguments {
-            if expr_has_outer_ref(argument, chain, storage, txid, arena)? {
+            if expr_has_outer_ref(argument, chain, storage, txid, arena, outer)? {
                 return Ok(true);
             }
         }
     }
     if let Some(functions) = table.rows_from {
         for function in functions {
-            if table_ref_has_outer_ref(function, chain, storage, txid, arena)? {
+            if table_ref_has_outer_ref(function, chain, storage, txid, arena, outer)? {
                 return Ok(true);
             }
         }
@@ -2621,11 +2655,11 @@ fn table_ref_has_outer_ref<'a>(
         scope: scope.as_ref(),
         parent: Some(chain),
     };
-    select_has_outer_ref(select, &child, storage, txid, arena)
+    select_has_outer_ref(select, &child, storage, txid, arena, outer)
 }
 
 /// Whether any column reference in `expression` resolves only in an enclosing scope
-/// beyond `chain`. Nested subqueries push their own scope onto the chain, so a
+/// beyond `chain` and `outer` stops the search at it. Nested subqueries push their own scope onto the chain, so a
 /// column they provide themselves does not count as an outer reference.
 fn expr_has_outer_ref<'a>(
     expression: &'a Expr<'a>,
@@ -2633,18 +2667,21 @@ fn expr_has_outer_ref<'a>(
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
+    outer: &mut dyn FnMut(&'a Expr<'a>) -> bool,
 ) -> Result<bool, SqlError> {
     match expression {
-        Expr::Column { qualifier, name } => Ok(!chain.resolves(*qualifier, name)),
+        Expr::Column { qualifier, name } => {
+            Ok(!chain.resolves(*qualifier, name) && outer(expression))
+        }
         // Reads the enclosing query's current group.
-        Expr::OuterAggregate { .. } => Ok(true),
+        Expr::OuterAggregate { .. } => Ok(outer(expression)),
         Expr::SchemaColumn {
             schema,
             table,
             name,
         } => {
             let qualifier = crate::stack_format!(130, "{}.{}", schema, table);
-            Ok(!chain.resolves(Some(qualifier.as_str()), name))
+            Ok(!chain.resolves(Some(qualifier.as_str()), name) && outer(expression))
         }
         Expr::Subquery(s)
         | Expr::RowSubquery { select: s, .. }
@@ -2660,7 +2697,7 @@ fn expr_has_outer_ref<'a>(
                 scope: sscope.as_ref(),
                 parent: Some(chain),
             };
-            select_has_outer_ref(s, &child, storage, txid, arena)
+            select_has_outer_ref(s, &child, storage, txid, arena, outer)
         }
         Expr::InSubquery {
             operand, select, ..
@@ -2678,13 +2715,15 @@ fn expr_has_outer_ref<'a>(
                 scope: sscope.as_ref(),
                 parent: Some(chain),
             };
-            Ok(select_has_outer_ref(select, &child, storage, txid, arena)?
-                || expr_has_outer_ref(operand, chain, storage, txid, arena)?)
+            Ok(
+                select_has_outer_ref(select, &child, storage, txid, arena, outer)?
+                    || expr_has_outer_ref(operand, chain, storage, txid, arena, outer)?,
+            )
         }
         _ => {
             let mut found = false;
             walk_children(expression, &mut |child| {
-                if expr_has_outer_ref(child, chain, storage, txid, arena)? {
+                if expr_has_outer_ref(child, chain, storage, txid, arena, outer)? {
                     found = true;
                 }
                 Ok(())

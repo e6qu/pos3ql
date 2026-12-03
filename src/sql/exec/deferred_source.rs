@@ -33,6 +33,15 @@ struct DerivedColumn<'a> {
     collation: Option<crate::sql::ast::Collation>,
 }
 
+/// A column of a leaf's row that a correlated subquery in one of its call
+/// skeletons reads, kept in the leaf's hidden column `hidden`.
+#[derive(Clone, Copy)]
+struct OuterColumn<'a> {
+    qualifier: Option<&'a str>,
+    name: &'a str,
+    hidden: usize,
+}
+
 /// Where one output column of a materialized `SELECT` comes from.
 #[derive(Clone, Copy)]
 enum Output<'a> {
@@ -56,6 +65,8 @@ struct Leaf<'a> {
     /// its outputs: a row one of them does not accept is not written.
     filters: &'a [&'a Expr<'a>],
     hidden: &'a [&'a Expr<'a>],
+    /// The row columns its call skeletons' correlated subqueries read.
+    outer: &'a [OuterColumn<'a>],
     /// The reader of the derived table the leaf belongs to.
     parent: Option<usize>,
     /// Conversions of its outputs to that derived table's column types.
@@ -74,6 +85,34 @@ struct Reader<'a> {
     casts: &'a [Option<ColType>],
 }
 
+/// The `LIMIT` and `OFFSET` of a written source whose rows PostgreSQL reads
+/// one at a time: its limit node stops pulling rows once it has its rows,
+/// and an `OFFSET` row runs its conditions and output list unwritten.
+#[derive(Clone, Copy)]
+struct Window<'a> {
+    limit: Option<&'a Expr<'a>>,
+    offset: Option<&'a Expr<'a>>,
+    /// Every materialized row is a source row, so the source need not
+    /// materialize past the window's last row.
+    bounded: bool,
+}
+
+/// A [`Window`]'s evaluated bounds; `limit` is `u64::MAX` without one.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowBounds {
+    pub(crate) offset: u64,
+    pub(crate) limit: u64,
+}
+
+impl WindowBounds {
+    /// Whether the source has its rows after `counted` source rows. A zero
+    /// limit reads none, not even the `OFFSET` rows.
+    pub(crate) fn ends_at(self, counted: u64) -> bool {
+        self.limit == 0
+            || (self.limit != u64::MAX && counted >= self.offset.saturating_add(self.limit))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct DeferredSource<'a> {
     /// The materialized source: each leaf's written columns, its leaf
@@ -86,6 +125,9 @@ pub(crate) struct DeferredSource<'a> {
     /// Where each leaf's hidden columns start among all hidden columns.
     offsets: &'a [usize],
     hidden: &'a [HiddenColumn<'a>],
+    window: Option<Window<'a>>,
+    /// The window's bounds, once [`Self::bind_window`] evaluated them.
+    bounds: Option<WindowBounds>,
 }
 
 fn volatile_user_call(
@@ -103,6 +145,23 @@ fn volatile_user_call(
         if storage.has_volatile_routine_named(name, txid) {
             return Ok(true);
         }
+    }
+    match expression {
+        Expr::Subquery(select)
+        | Expr::RowSubquery { select, .. }
+        | Expr::Exists(select)
+        | Expr::ArraySubquery(select) => return select_calls(select, storage, txid),
+        Expr::InSubquery {
+            operand, select, ..
+        }
+        | Expr::QuantifiedSubquery {
+            operand, select, ..
+        } => {
+            return Ok(
+                volatile_user_call(operand, storage, txid)? || select_calls(select, storage, txid)?
+            );
+        }
+        _ => {}
     }
     let mut found = false;
     crate::sql::query::walk_children(expression, &mut |child| {
@@ -152,6 +211,7 @@ fn skeleton<'a>(
     expression: &'a Expr<'a>,
     conditional: bool,
     hidden: &mut ArenaList<'a, &'a Expr<'a>>,
+    outer: &mut ArenaList<'a, OuterColumn<'a>>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
@@ -191,8 +251,19 @@ fn skeleton<'a>(
         )
         .map(Some);
     }
+    if matches!(
+        expression,
+        Expr::Subquery(_)
+            | Expr::RowSubquery { .. }
+            | Expr::Exists(_)
+            | Expr::ArraySubquery(_)
+            | Expr::InSubquery { .. }
+            | Expr::QuantifiedSubquery { .. }
+    ) {
+        return subquery_skeleton(expression, conditional, hidden, outer, storage, txid, arena);
+    }
     let mut part =
-        |operand, conditional| skeleton(operand, conditional, hidden, storage, txid, arena);
+        |operand, conditional| skeleton(operand, conditional, hidden, outer, storage, txid, arena);
     let rebuilt = match *expression {
         Expr::Call {
             kind,
@@ -357,6 +428,77 @@ fn skeleton<'a>(
     alloc(arena, rebuilt).map(Some)
 }
 
+/// The skeleton of a subquery node. A correlated one runs as the row is
+/// written, as PostgreSQL's subplan runs for each row it reaches, reading the
+/// row's columns it names from hidden columns. An uncorrelated one runs once
+/// with the source, as PostgreSQL's initPlan does, unless the row may skip
+/// it: its calls cannot then run ahead.
+fn subquery_skeleton<'a>(
+    expression: &'a Expr<'a>,
+    conditional: bool,
+    hidden: &mut ArenaList<'a, &'a Expr<'a>>,
+    outer: &mut ArenaList<'a, OuterColumn<'a>>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<Option<&'a Expr<'a>>, SqlError> {
+    let mut references = ArenaList::new(arena);
+    let mut stored = Ok(());
+    crate::sql::query::subquery_outer_references(
+        expression,
+        storage,
+        txid,
+        arena,
+        &mut |reference| {
+            if stored.is_ok() {
+                stored = references.push(reference).map_err(|_| full());
+            }
+        },
+    )?;
+    stored?;
+    if references.is_empty() {
+        if conditional {
+            return Ok(None);
+        }
+        let index = hidden.len();
+        hidden.push(expression).map_err(|_| full())?;
+        let name = arena
+            .alloc_str(stack_format!(16, "{}", index).as_str())
+            .map_err(|_| full())?;
+        return alloc(
+            arena,
+            Expr::Column {
+                qualifier: Some(HIDDEN),
+                name,
+            },
+        )
+        .map(Some);
+    }
+    for reference in references.as_slice() {
+        // An enclosing query's aggregate or a schema-qualified column has
+        // no hidden column here.
+        let Expr::Column { qualifier, name } = **reference else {
+            return Ok(None);
+        };
+        if outer
+            .as_slice()
+            .iter()
+            .any(|column| column.qualifier == qualifier && column.name == name)
+        {
+            continue;
+        }
+        outer
+            .push(OuterColumn {
+                qualifier,
+                name,
+                hidden: hidden.len(),
+            })
+            .map_err(|_| full())?;
+        hidden.push(*reference).map_err(|_| full())?;
+    }
+    Ok(Some(expression))
+}
+
 /// Whether the source orders, groups or deduplicates by output `index`,
 /// which PostgreSQL then computes before the rows are inserted.
 fn output_used_by_source(select: &Select<'_>, index: usize, item: &SelectItem<'_>) -> bool {
@@ -454,6 +596,17 @@ fn select_calls(select: &Select<'_>, storage: &Storage, txid: u32) -> Result<boo
 }
 
 /// Whether `expression` calls a window function.
+fn items_call_window(items: &[SelectItem<'_>]) -> Result<bool, SqlError> {
+    for item in items {
+        if let SelectItem::Expr { expression, .. } = item
+            && calls_window(expression)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn calls_window(expression: &Expr<'_>) -> Result<bool, SqlError> {
     if matches!(expression, Expr::Call { over: Some(_), .. }) {
         return Ok(true);
@@ -550,6 +703,7 @@ fn split_condition<'a>(
     condition: &'a Expr<'a>,
     filters: &mut ArenaList<'a, &'a Expr<'a>>,
     hidden: &mut ArenaList<'a, &'a Expr<'a>>,
+    outer: &mut ArenaList<'a, OuterColumn<'a>>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
@@ -561,8 +715,8 @@ fn split_condition<'a>(
     for part in parts.as_slice() {
         // Only column values are read ahead: a later condition or output
         // runs nothing for a row an earlier condition rejected.
-        let deferred = if volatile_user_call(part, storage, txid)? && !part.contains_subquery() {
-            skeleton(part, true, hidden, storage, txid, arena)?
+        let deferred = if volatile_user_call(part, storage, txid)? {
+            skeleton(part, true, hidden, outer, storage, txid, arena)?
         } else {
             None
         };
@@ -892,12 +1046,20 @@ impl<'a> Split<'_, 'a> {
         let (storage, txid, arena) = (self.storage, self.txid, self.arena);
         let mut filters = ArenaList::new(arena);
         let mut hidden = ArenaList::new(arena);
+        let mut outer = ArenaList::new(arena);
         let mut rewritten = *select;
         if conditions {
             let mut split = false;
             if let Some(condition) = select.where_clause
-                && let Some(kept) =
-                    split_condition(condition, &mut filters, &mut hidden, storage, txid, arena)?
+                && let Some(kept) = split_condition(
+                    condition,
+                    &mut filters,
+                    &mut hidden,
+                    &mut outer,
+                    storage,
+                    txid,
+                    arena,
+                )?
             {
                 rewritten.where_clause = kept;
                 split = true;
@@ -921,6 +1083,7 @@ impl<'a> Split<'_, 'a> {
                             condition,
                             &mut filters,
                             &mut hidden,
+                            &mut outer,
                             storage,
                             txid,
                             arena,
@@ -948,11 +1111,18 @@ impl<'a> Split<'_, 'a> {
             let (output, written) = if volatile_user_call(expression, storage, txid)?
                 || (conditions && !matches!(expression, Expr::Column { .. }))
             {
-                if expression.contains_subquery() || output_used_by_source(select, index, item) {
+                if output_used_by_source(select, index, item) {
                     return Ok(None);
                 }
-                let Some(calls) =
-                    skeleton(expression, conditions, &mut hidden, storage, txid, arena)?
+                let Some(calls) = skeleton(
+                    expression,
+                    conditions,
+                    &mut hidden,
+                    &mut outer,
+                    storage,
+                    txid,
+                    arena,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -980,6 +1150,7 @@ impl<'a> Split<'_, 'a> {
             outputs: outputs.as_slice(),
             filters: filters.as_slice(),
             hidden: hidden.as_slice(),
+            outer: outer.as_slice(),
             parent: parent.map(|(parent, _)| parent),
             casts,
         }))
@@ -995,6 +1166,26 @@ pub(super) fn defer_source_calls<'a>(
     arena: &'a Arena,
     outer: Option<&dyn ColumnLookup<'a>>,
 ) -> Result<Option<DeferredSource<'a>>, SqlError> {
+    // A limit over rows read one at a time applies as they are written; over
+    // sorted, windowed or locked rows it limits rows computed first.
+    let windowed = (select.limit.is_some() || select.offset.is_some())
+        && select.order_by.is_empty()
+        && !select.with_ties
+        && select.locking.is_empty()
+        && select.windows.is_empty()
+        && !items_call_window(select.items)?;
+    let window = windowed.then_some((select.limit, select.offset));
+    let select: &'a Select<'a> = if windowed {
+        arena
+            .alloc(Select {
+                limit: None,
+                offset: None,
+                ..*select
+            })
+            .map_err(|_| full())?
+    } else {
+        select
+    };
     let mut sources = ArenaList::new(arena);
     match select.set_body {
         // A sorted set computes every row first.
@@ -1180,6 +1371,15 @@ pub(super) fn defer_source_calls<'a>(
         readers,
         offsets: offsets.as_slice(),
         hidden: hidden_columns,
+        window: window.map(|(limit, offset)| Window {
+            limit,
+            offset,
+            bounded: leaves.iter().all(|leaf| leaf.filters.is_empty())
+                && readers
+                    .iter()
+                    .all(|reader| reader.select.where_clause.is_none()),
+        }),
+        bounds: None,
     }))
 }
 
@@ -1260,6 +1460,41 @@ impl<'a> DeferredSource<'a> {
     /// Runs one materialized source row's per-row work: its leaf's filters
     /// and output calls, then each reader of its derived tables. `None` when
     /// a condition rejects the row.
+    /// Evaluates the window's bounds, as PostgreSQL's limit node does before
+    /// it reads a row, and returns the query that materializes the source:
+    /// one that stops at the window's last row when every row it reads is a
+    /// source row.
+    pub(super) fn bind_window(
+        &mut self,
+        arena: &'a Arena,
+        params: &[Datum<'a>],
+        hooks: &EvalHooks<'_, 'a>,
+        outer: Option<&dyn ColumnLookup<'a>>,
+    ) -> Result<&'a Select<'a>, SqlError> {
+        let Some(window) = self.window else {
+            return Ok(self.select);
+        };
+        let offset = eval_offset_pub(window.offset, arena, params, hooks, outer)?;
+        let limit = eval_limit_pub(window.limit, arena, params, hooks, outer)?;
+        self.bounds = Some(WindowBounds { offset, limit });
+        if !window.bounded || limit == u64::MAX {
+            return Ok(self.select);
+        }
+        let rows = i64::try_from(offset.saturating_add(limit)).unwrap_or(i64::MAX);
+        arena
+            .alloc(Select {
+                limit: Some(alloc(arena, Expr::Int(rows))?),
+                ..*self.select
+            })
+            .map(|select| &*select)
+            .map_err(|_| full())
+    }
+
+    /// The window's bounds, once evaluated.
+    pub(super) fn bounds(&self) -> Option<WindowBounds> {
+        self.bounds
+    }
+
     pub(super) fn evaluate(
         &self,
         row: &'a mut [Datum<'a>],
@@ -1282,9 +1517,14 @@ impl<'a> DeferredSource<'a> {
         else {
             return Err(invalid());
         };
+        let row = OuterRow {
+            columns: leaf.outer,
+            types: &self.hidden[offset..],
+            values: &hidden[offset..],
+        };
         let run = |expression: &'a Expr<'a>| -> Result<Datum<'a>, SqlError> {
             let bound = self.bind(expression, offset, hidden, arena)?;
-            eval_full(bound, arena, params, &NO_TRIGGER_DML_COLUMNS, hooks)
+            eval_full(bound, arena, params, &row, hooks)
         };
         for filter in leaf.filters {
             if !accepts(run(filter)?) {
@@ -1485,6 +1725,56 @@ impl<'a> DeferredSource<'a> {
             _ => return Ok(expression),
         };
         alloc(arena, rebuilt)
+    }
+}
+
+/// The columns of a leaf's row that its correlated subqueries read.
+struct OuterRow<'r, 'a> {
+    columns: &'r [OuterColumn<'a>],
+    types: &'r [HiddenColumn<'a>],
+    values: &'r [Datum<'a>],
+}
+
+impl OuterRow<'_, '_> {
+    fn find(&self, qualifier: Option<&str>, name: &str) -> Option<usize> {
+        self.columns
+            .iter()
+            .find(|column| column.qualifier == qualifier && column.name == name)
+            .map(|column| column.hidden)
+    }
+}
+
+impl<'a> ColumnLookup<'a> for OuterRow<'_, 'a> {
+    fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
+        match self.find(qualifier, name) {
+            Some(index) => Ok(self.values[index]),
+            None => NO_TRIGGER_DML_COLUMNS.lookup(qualifier, name),
+        }
+    }
+
+    fn is_empty_scope(&self) -> bool {
+        self.columns.is_empty()
+    }
+
+    fn col_type(&self, qualifier: Option<&str>, name: &str) -> Option<ColType> {
+        self.find(qualifier, name)
+            .and_then(|index| ColType::from_oid(self.types[index].type_oid))
+    }
+
+    fn column_type_oid(&self, qualifier: Option<&str>, name: &str) -> Option<i32> {
+        self.find(qualifier, name)
+            .map(|index| self.types[index].type_oid)
+    }
+
+    fn column_type_mod(&self, qualifier: Option<&str>, name: &str) -> i32 {
+        self.find(qualifier, name)
+            .map_or(-1, |index| self.types[index].type_mod)
+    }
+
+    fn collation(&self, qualifier: Option<&str>, name: &str) -> crate::sql::ast::Collation {
+        self.find(qualifier, name)
+            .and_then(|index| self.types[index].collation)
+            .unwrap_or(crate::sql::ast::Collation::None)
     }
 }
 

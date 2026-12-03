@@ -35074,7 +35074,7 @@ fn execute_nested_write<'a>(
                 )?),
                 None => None,
             };
-            let deferred = match statement.select {
+            let mut deferred = match statement.select {
                 Some(select) => deferred_source::defer_source_calls(
                     select,
                     context.storage(),
@@ -35084,11 +35084,24 @@ fn execute_nested_write<'a>(
                 )?,
                 None => None,
             };
-            let prepared_select = match statement.select {
+            let materialized = match (statement.select, deferred.as_mut()) {
+                (Some(_), Some(split)) => Some(bind_deferred_window(
+                    split,
+                    context.storage(),
+                    context.txn.txid,
+                    context.txn.command_id(),
+                    context.seq_session(),
+                    context.arena,
+                    arguments,
+                    None,
+                )?),
+                (select, _) => select,
+            };
+            let prepared_select = match materialized {
                 Some(select) => Some(materialize_trigger_insert_source(
                     context.storage(),
                     statement,
-                    deferred.as_ref().map_or(select, |deferred| deferred.select),
+                    select,
                     source_casts.expect("prepared SELECT has a cast plan"),
                     context.arena,
                     context.arena,
@@ -43359,10 +43372,23 @@ fn execute_trigger_step_in<'a>(
                             context.arena,
                             Some(&scope),
                         )?;
+                        let select = match deferred.as_mut() {
+                            Some(split) => bind_deferred_window(
+                                split,
+                                context.storage(),
+                                context.txn.txid,
+                                context.txn.command_id(),
+                                context.seq_session(),
+                                context.arena,
+                                context.params,
+                                Some(&scope),
+                            )?,
+                            None => select,
+                        };
                         Some(materialize_trigger_insert_source(
                             context.storage(),
                             &statement,
-                            deferred.as_ref().map_or(select, |deferred| deferred.select),
+                            select,
                             casts,
                             context.arena,
                             context.arena,
@@ -93474,13 +93500,29 @@ where
                 },
                 None => sel,
             };
-            deferred = match deferred_source::defer_source_calls(
+            let mut split = match deferred_source::defer_source_calls(
                 sel, storage, txn.txid, arena, transition,
             ) {
                 Ok(deferred) => deferred,
                 Err(error) => return sql_fail(error),
             };
-            let sel = deferred.as_ref().map_or(sel, |deferred| deferred.select);
+            let sel = match split.as_mut() {
+                Some(split) => match bind_deferred_window(
+                    split,
+                    storage,
+                    txn.txid,
+                    txn.command_id(),
+                    seq_session,
+                    arena,
+                    params,
+                    transition,
+                ) {
+                    Ok(select) => select,
+                    Err(error) => return sql_fail(error),
+                },
+                None => sel,
+            };
+            deferred = split;
             let keep_raw = deferred.is_some();
             let mut rows = crate::mem::arena::ArenaList::new_persistent(arena);
             let mut fill = |vals: &[Datum]| -> Result<(), SqlError> {
@@ -93619,6 +93661,15 @@ where
             return sql_fail(error);
         }
         let first_row = resumed.first;
+        // A deferred source's `LIMIT` and `OFFSET` count the source rows its
+        // conditions accept, the rows before this attempt's first included.
+        let window = deferred.as_ref().and_then(|deferred| deferred.bounds());
+        let counted = core::cell::Cell::new(
+            progress
+                .as_deref()
+                .map_or(0, row_progress::RowProgress::resumed_window),
+        );
+        let row_counted = core::cell::Cell::new(false);
         // A streamed source's row is read inside its row, after the row's
         // start: a call or a data-modifying `WITH` query's step there runs
         // the row again, and its end leaves the started row empty.
@@ -93769,7 +93820,7 @@ where
                                 deferred.as_ref().expect("a deferred source"),
                                 bytes,
                                 storage,
-                                txn.txid,
+                                txn,
                                 seq_session,
                                 arena,
                                 params,
@@ -93783,6 +93834,15 @@ where
                         let Some(row) = row else {
                             return sql_ok();
                         };
+                        if streamed.is_none()
+                            && let Some(window) = window
+                        {
+                            row_counted.set(true);
+                            // An `OFFSET` row ran its calls and is not written.
+                            if counted.get() < window.offset {
+                                return sql_ok();
+                            }
+                        }
                         let source = match coerce_insert_projection(
                             row,
                             !statement.values_defaults.is_empty(),
@@ -93970,9 +94030,12 @@ where
             })(),
             None => (|| -> Outcome {
                 for (index, bytes) in rows_bytes.iter().enumerate().skip(first_row) {
-                    if returning_satisfied(&capture, inserted) {
+                    if returning_satisfied(&capture, inserted)
+                        || window.is_some_and(|window| window.ends_at(counted.get()))
+                    {
                         break;
                     }
+                    row_counted.set(false);
                     match write_row(
                         storage,
                         txn,
@@ -93987,6 +94050,9 @@ where
                     )? {
                         Ok(()) => {}
                         Err(error) => return sql_fail(error),
+                    }
+                    if row_counted.get() {
+                        counted.set(counted.get() + 1);
                     }
                 }
                 sql_ok()
@@ -94055,6 +94121,12 @@ where
                 sql_ok()
             })(),
         };
+        if window.is_some()
+            && let Some(progress) = progress.as_deref_mut()
+            && matches!(&rows_outcome, Ok(Err(error)) if progress.stops_for(error))
+        {
+            progress.keep_window(counted.get());
+        }
         let rows_outcome = finish_foreign_batches(
             rows_outcome,
             &mut batches,
@@ -111855,6 +111927,31 @@ fn insert_more_targets(columns: &[&str], at: usize) -> SqlError {
     }
 }
 
+/// Evaluates a deferred source's `LIMIT` and `OFFSET` and returns the query
+/// that materializes it.
+#[expect(clippy::too_many_arguments, reason = "row pipeline plumbing")]
+fn bind_deferred_window<'a>(
+    deferred: &mut deferred_source::DeferredSource<'a>,
+    storage: &Storage,
+    txid: u32,
+    command: u32,
+    seq_session: &crate::sql::guc::SeqSession,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    outer: Option<&dyn ColumnLookup<'a>>,
+) -> Result<&'a Select<'a>, SqlError> {
+    let sequences = crate::sql::sequence::SeqEval::new(storage, seq_session, txid);
+    let catalog = super::query::storage_catalog(storage, arena, txid);
+    let subqueries = super::query::DmlSubqueries::new(storage, txid, command);
+    let hooks = super::eval::EvalHooks {
+        catalog: Some(&catalog),
+        sequences: Some(&sequences),
+        subquery_executor: Some(&subqueries),
+        ..super::eval::NO_HOOKS
+    };
+    deferred.bind_window(arena, params, &hooks, outer)
+}
+
 /// One materialized source row with its deferred calls evaluated, in the
 /// written source's shape and types; `None` when a condition run with the
 /// row rejected it.
@@ -111862,11 +111959,12 @@ fn deferred_source_row<'a>(
     deferred: &deferred_source::DeferredSource<'a>,
     bytes: &'a [u8],
     storage: &Storage,
-    txid: u32,
+    txn: &TxnState,
     seq_session: &crate::sql::guc::SeqSession,
     arena: &'a Arena,
     params: &[Datum<'a>],
 ) -> Result<Option<&'a [Datum<'a>]>, SqlError> {
+    let (txid, command) = (txn.txid, txn.command_id());
     let width = projected_row_width(bytes);
     let row = arena
         .alloc_slice_with(width, |_| Datum::Null)
@@ -111874,9 +111972,13 @@ fn deferred_source_row<'a>(
     decode_projected_row_into(bytes, arena, row)?;
     let sequences = crate::sql::sequence::SeqEval::new(storage, seq_session, txid);
     let catalog = super::query::storage_catalog(storage, arena, txid);
+    // A correlated subquery reads as of the write's command, as the
+    // materialized source did.
+    let subqueries = super::query::DmlSubqueries::new(storage, txid, command);
     let hooks = super::eval::EvalHooks {
         catalog: Some(&catalog),
         sequences: Some(&sequences),
+        subquery_executor: Some(&subqueries),
         ..super::eval::NO_HOOKS
     };
     deferred.evaluate(row, arena, params, &hooks)

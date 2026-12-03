@@ -88,6 +88,8 @@ struct RowResume {
     returning: Option<transition_rows::SavedTransitionRows>,
     /// Statement-wide row state the write keeps besides its counters.
     state: Option<transition_rows::SavedTransitionRows>,
+    /// The source rows a `LIMIT` or `OFFSET` counted before this row.
+    window: u64,
     /// A PL/pgSQL `INTO` destination's count of returned rows and its first
     /// row, from the attempts before this one.
     into_rows: Option<transition_rows::SavedTransitionRows>,
@@ -244,6 +246,7 @@ pub(crate) struct RowProgress {
     command: Option<SuspendedTriggerSql>,
     returning: Option<transition_rows::SavedTransitionRows>,
     state: Option<transition_rows::SavedTransitionRows>,
+    window: u64,
     started: bool,
     unrestartable: bool,
     /// One record per level at which multi-step statements nest inside one
@@ -304,6 +307,7 @@ impl RowProgress {
             command: None,
             returning: None,
             state: None,
+            window: 0,
             started: false,
             unrestartable: false,
             implicit_level: 0,
@@ -692,6 +696,7 @@ impl RowProgress {
         self.resume = None;
         self.returning = None;
         self.state = None;
+        self.window = 0;
         Ok(())
     }
 
@@ -1015,6 +1020,19 @@ impl RowProgress {
         Ok(())
     }
 
+    /// Keeps the count of source rows a `LIMIT` or `OFFSET` counted before
+    /// the unfinished row, so the next attempt's window continues there.
+    pub(super) fn keep_window(&mut self, counted: u64) {
+        if self.running.is_some() {
+            self.window = counted;
+        }
+    }
+
+    /// The count [`Self::keep_window`] kept.
+    pub(super) fn resumed_window(&self) -> u64 {
+        self.resume.as_ref().map_or(0, |resume| resume.window)
+    }
+
     /// Keeps the foreign rows a batched INSERT queued, one encoded row per
     /// target table, as its row state with the unfinished row, so the next
     /// attempt queues them again: postgres_fdw sends them when a batch
@@ -1257,6 +1275,7 @@ impl RowProgress {
         self.resume = None;
         self.returning = None;
         self.state = None;
+        self.window = 0;
         self.started = true;
         // A call in this stage rolls back no further than its start.
         query::with_active_routine_invocations(|log| {
@@ -1422,6 +1441,7 @@ impl RowProgress {
             transitions,
             returning,
             state: self.state.take(),
+            window: core::mem::take(&mut self.window),
             into_rows: None,
             selection: kept_selection,
         });

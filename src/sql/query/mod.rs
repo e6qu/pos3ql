@@ -1039,7 +1039,8 @@ pub(crate) use subquery::{
     subquery_hooks_outer, subquery_hooks_with_outer, uncorrelated_subquery_hooks,
 };
 pub(crate) use subquery::{
-    enter_sublink_of, select_correlated, subquery_node_correlated, type_witness, walk_children,
+    enter_sublink_of, select_correlated, subquery_node_correlated, subquery_outer_references,
+    type_witness, walk_children,
 };
 pub use subquery::{prepare_subqueries, subquery_hooks};
 

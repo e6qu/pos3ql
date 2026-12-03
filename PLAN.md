@@ -407,12 +407,12 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [ ] A scrollable cursor ordered by a non-column expression evaluates
   volatile output once per row (it re-evaluates it today); a row-locking
   cursor over a join locks as PostgreSQL does (per fetch today).
-- [ ] Calls inside a correlated subquery of a materialized `INSERT ...
-  SELECT` source, in a `WITH` query the source reads more than once, and in
-  the `WHERE` of a source under `LIMIT` run per row, so they see rows the
-  statement inserts (today they run as the source materializes):
-  `INSERT INTO t SELECT (SELECT f() + s.g * 0) FROM s` with `f` counting
-  `t`'s rows gives every row the same count.
+- [ ] Calls in a `WITH` query that a materialized `INSERT ... SELECT` source
+  reads more than once run per row as its first reader pulls the rows, and
+  later readers reuse them, so the calls see rows the statement inserts
+  (today the query runs whole as the source materializes): with `f` counting
+  `t`'s rows, `WITH c AS (SELECT f() AS n FROM s) INSERT INTO t SELECT n FROM
+  c UNION ALL SELECT n FROM c` gives every row the same count.
 - [ ] Constant folding of aggregate arguments, window specifications, `FROM`
   subqueries, `MERGE` into a view, join conditions inside a parenthesized join
   and custom plan parameters, where folding decides whether PostgreSQL raises

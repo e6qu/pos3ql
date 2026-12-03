@@ -114,7 +114,10 @@ events of the reactor turn that saw the close, so a query another session
 sends after a driver's close does not see the closed session's temporary
 tables. An engine wait never reaches a client as an error: it parks the
 statement, and an engine wait reaching the wire's error writer ends the
-process. A panic on any server thread aborts the process.
+process. The extended protocol's messages report an engine error through one
+connection method that parks a wait instead (a Parse whose command snapshot
+meets a commit another worker is installing parks until it is installed);
+the plain protocol-error writer takes only error codes the handler spells. A panic on any server thread aborts the process.
 
 Writers beside each other stay correct at their own choke points:
 
@@ -306,12 +309,21 @@ out (`src/sql/exec/deferred_source.rs`): as each row is inserted, the row's
 inserted before it, as when PostgreSQL pulls the source. A row a condition
 rejects is not written. The parts without such calls stay in the materialized
 rows, and only column values are read ahead for a row whose condition runs
-later. A condition stays in the materialized source where a sort, limit,
-window or row lock needs the filtered rows first; aggregates, grouping and
-`DISTINCT` compute their input first, as in PostgreSQL. Not split: calls
-inside a correlated subquery, and a `WITH` query the source reads more than
-once (they run as the source materializes). A data-modifying `WITH` query run
-whole in a routine body keeps its own invocation log the same way.
+later. A correlated subquery holding such a call stays whole in the row's
+call skeleton, and the outer columns it reads are materialized as hidden
+columns; an uncorrelated one runs once as the source materializes, as
+PostgreSQL's InitPlan does. A source's own `LIMIT` and `OFFSET` (without a
+sort, window or row lock) are evaluated before the first row and applied as
+rows are written: an `OFFSET` row runs its calls unwritten, the source stops
+reading once it has its rows, and the count of rows taken so far survives a
+resumed attempt in the write's row progress. The materialized query then
+stops at the window's last row when no per-row condition can reject a row. A
+condition stays in the materialized source where a sort, window or row lock
+needs the filtered rows first; aggregates, grouping and `DISTINCT` compute
+their input first, as in PostgreSQL. Not split: a `WITH` query the source
+reads more than once (it runs as the source materializes). A data-modifying
+`WITH` query run whole in a routine body keeps its own invocation log the
+same way.
 
 #### AFTER events
 

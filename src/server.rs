@@ -8894,6 +8894,99 @@ mod tests {
         }
     }
 
+    /// Correlated subqueries, `LIMIT` and `OFFSET` in an `INSERT ... SELECT`
+    /// source run their calls as PostgreSQL 18.7 pulls the source's rows:
+    /// the expected logs are PostgreSQL's for the same statements.
+    #[test]
+    fn insert_source_subqueries_and_limits_call_row_by_row() {
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let setup = [
+            "CREATE TABLE rw_log (tag text, a int)",
+            "CREATE TABLE rw_seen (tag text, a int)",
+            "CREATE FUNCTION rw_n() RETURNS bigint LANGUAGE plpgsql VOLATILE AS $$BEGIN RETURN (SELECT count(*) FROM rw_log); END$$",
+            "CREATE FUNCTION rw_obs(tag text) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$BEGIN INSERT INTO rw_seen VALUES (tag, (SELECT count(*) FROM rw_log)); RETURN true; END$$",
+            "CREATE FUNCTION rw_odd(x int) RETURNS boolean LANGUAGE plpgsql VOLATILE AS $$BEGIN INSERT INTO rw_seen VALUES ('odd', (SELECT count(*) FROM rw_log)); RETURN x % 2 = 1; END$$",
+            "CREATE TABLE rw_s (g int, h int)",
+            "INSERT INTO rw_s VALUES (1, 10), (2, 20), (3, 30)",
+        ];
+        let steps = [
+            "INSERT INTO rw_log SELECT 'corr', (SELECT rw_n() + s.g * 0) FROM rw_s s",
+            "INSERT INTO rw_log SELECT 'corrwhere', g FROM rw_s s WHERE (SELECT rw_obs('corrwhere') AND s.g > 0)",
+            "INSERT INTO rw_log SELECT 'exists', g FROM rw_s s WHERE EXISTS (SELECT 1 WHERE rw_obs('exists') AND s.g > 0)",
+            "INSERT INTO rw_log SELECT 'notexists', g FROM rw_s s WHERE NOT EXISTS (SELECT 1 WHERE rw_odd(s.g))",
+            "INSERT INTO rw_log SELECT 'corrscan', (SELECT count(*) FROM rw_log WHERE rw_odd(s.g) IS NOT NULL) FROM rw_s s",
+            "INSERT INTO rw_log SELECT 'uncorr', (SELECT rw_n()) FROM rw_s",
+            "INSERT INTO rw_log SELECT 'dcorr', n FROM (SELECT (SELECT rw_n() + s.g * 0) AS n FROM rw_s s) d",
+            "INSERT INTO rw_log SELECT 'corrcase', CASE WHEN s.g = 2 THEN -1 ELSE (SELECT rw_n() + s.g * 0) END FROM rw_s s",
+            "INSERT INTO rw_log SELECT 'limit', g FROM rw_s WHERE rw_obs('limit') LIMIT 2",
+            "INSERT INTO rw_log SELECT 'limitodd', g FROM rw_s WHERE rw_odd(g) LIMIT 1",
+            "INSERT INTO rw_log SELECT 'offset', g FROM rw_s WHERE rw_obs('offset') OFFSET 1 LIMIT 1",
+            "INSERT INTO rw_log SELECT 'limit0', g FROM rw_s WHERE rw_obs('limit0') LIMIT 0",
+            "INSERT INTO rw_log SELECT 'limitout', rw_n() FROM rw_s WHERE rw_obs('limitout') LIMIT 2",
+            "INSERT INTO rw_log SELECT 'ulimit', g FROM rw_s WHERE rw_obs('ulimit1') UNION ALL SELECT 'ulimit', g FROM rw_s WHERE rw_obs('ulimit2') LIMIT 4",
+            "INSERT INTO rw_log SELECT 'rlimit', n FROM (SELECT rw_n() AS n FROM rw_s) s LIMIT 2",
+            "INSERT INTO rw_log SELECT 'rwlimit', n FROM (SELECT rw_n() AS n FROM rw_s) s WHERE n % 2 = 0 LIMIT 1",
+            "INSERT INTO rw_log SELECT 'gs', rw_n() FROM generate_series(1, 5) g LIMIT 2",
+            "INSERT INTO rw_log SELECT 'tbl', rw_n() FROM rw_s LIMIT 2",
+            "INSERT INTO rw_log SELECT 'gsoff', rw_n() FROM generate_series(1, 5) g OFFSET 1 LIMIT 2",
+            "INSERT INTO rw_log SELECT 'gswhere', g FROM generate_series(1, 5) g WHERE rw_obs('gswhere') LIMIT 2",
+            "INSERT INTO rw_log SELECT 'gsboth', rw_n() FROM generate_series(1, 5) g WHERE rw_obs('gsboth') OFFSET 1 LIMIT 2",
+            "INSERT INTO rw_log SELECT 'lnull', rw_n() FROM rw_s WHERE rw_obs('lnull') LIMIT NULL",
+            "INSERT INTO rw_log SELECT 'lall', rw_n() FROM rw_s WHERE rw_obs('lall') LIMIT ALL",
+            "INSERT INTO rw_log SELECT 'lexpr', g FROM rw_s WHERE rw_obs('lexpr') LIMIT (SELECT 1 + 1)",
+            "INSERT INTO rw_log SELECT 'ordlim', g FROM rw_s WHERE rw_obs('ordlim') ORDER BY g DESC LIMIT 2",
+            "INSERT INTO rw_log SELECT 'joinlim', s.g FROM rw_s s JOIN rw_s t ON s.g = t.g AND rw_obs('joinlim') LIMIT 2",
+        ];
+        let finals = [
+            (
+                "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM rw_log",
+                "corrcase -1, corr 0, corr 1, corrwhere 1, exists 1, gswhere 1, joinlim 1, lexpr 1, limit 1, limitodd 1, ulimit 1, ulimit 1, corr 2, corrwhere 2, exists 2, gswhere 2, joinlim 2, lexpr 2, limit 2, notexists 2, offset 2, ordlim 2, ulimit 2, corrwhere 3, exists 3, ordlim 3, ulimit 3, corrscan 10, corrscan 10, corrscan 10, uncorr 13, uncorr 13, uncorr 13, dcorr 16, dcorr 17, dcorr 18, corrcase 19, corrcase 21, limitout 26, limitout 27, rlimit 32, rlimit 33, rwlimit 34, gs 35, gs 36, tbl 37, tbl 38, gsoff 39, gsoff 40, gsboth 43, gsboth 44, lnull 45, lnull 46, lnull 47, lall 48, lall 49, lall 50",
+            ),
+            (
+                "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM rw_seen",
+                "corrwhere 3, corrwhere 4, corrwhere 5, exists 6, exists 7, exists 8, odd 9, odd 9, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, limit 22, limit 23, odd 24, offset 25, offset 25, limitout 26, limitout 27, ulimit1 28, ulimit1 29, ulimit1 30, ulimit2 31, gswhere 41, gswhere 42, gsboth 43, gsboth 43, gsboth 44, lnull 45, lnull 46, lnull 47, lall 48, lall 49, lall 50, lexpr 51, lexpr 52, ordlim 53, ordlim 53, ordlim 53, joinlim 55, joinlim 56",
+            ),
+        ];
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("row-windows", |_| {}), ("row-windows-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            for extended in [false, true] {
+                let mut control = TestClient::connect(address);
+                for statement in setup {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for step in steps {
+                    let result = if extended {
+                        session.extended(step)
+                    } else {
+                        session.query(step)
+                    };
+                    if let Err(error) = result {
+                        panic!("{name} extended={extended} {step}: {error:?}");
+                    }
+                }
+                for (sql, expected) in finals {
+                    assert_eq!(
+                        session.value(sql),
+                        expected,
+                        "{name} extended={extended} {sql}"
+                    );
+                }
+                drop(session);
+                control.query("DROP TABLE rw_log, rw_seen, rw_s").unwrap();
+                control.query("DROP FUNCTION rw_n, rw_obs, rw_odd").unwrap();
+            }
+            super::on_signal(libc::SIGTERM);
+            server.join().unwrap();
+        }
+    }
+
     /// A session's temporary relations end with its connection: a query
     /// another session sends after a client sent Terminate and closed its
     /// socket finds none of them, even when both reach the server in one

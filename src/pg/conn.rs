@@ -4138,7 +4138,10 @@ impl Conn {
         // Planning may run statements that use the pool, so it reads the
         // statement from the arena.
         let prepared = self.sqlprep.statement(stmt_slot);
-        let copied = self.arena.alloc_str(prepared.text).map_err(|_| crate::sql::eval::arena_full())
+        let copied = self
+            .arena
+            .alloc_str(prepared.text)
+            .map_err(|_| crate::sql::eval::arena_full())
             .and_then(|text| Ok((text, prepared.inputs.copy_into(&self.arena)?)));
         let (text, inputs) = match copied {
             Ok(copied) => copied,
@@ -4365,7 +4368,7 @@ impl Conn {
                 .arena
                 .alloc_str(prepared.text)
                 .map_err(|_| crate::sql::eval::arena_full())
-                .and_then(|text| Ok((&*text, prepared.inputs.copy_into(&self.arena)?)));
+                .and_then(|text| Ok((text, prepared.inputs.copy_into(&self.arena)?)));
             let (text, inputs) = match copied {
                 Ok(copied) => copied,
                 Err(error) => return self.extended_engine_error(engine, error),
@@ -8114,7 +8117,9 @@ mod tests {
             config.max_tables = 8;
             config.row_overlay_slots = 128;
             config.max_connections = 1;
-            config.max_prepared = 2;
+            // `bound` and `runtime` from Parse and `sql_bound` from PREPARE
+            // share one namespace.
+            config.max_prepared = 3;
             config.max_portals = 2;
             config.prepared_bytes = 16 << 10;
             let mut budget = crate::sql::test_engine_budget(&config, 1 << 29);
@@ -9690,7 +9695,10 @@ mod tests {
         config.conn_recv_buffer_bytes = 2 << 20;
         config.conn_send_buffer_bytes = 1 << 20;
         config.sql_arena_bytes = 32 << 20;
-        config.prepared_bytes = 512 << 10;
+        // `pg_prepared_statements` keeps the whole simple-query string, which
+        // spells out every parameter type and argument.
+        config.max_prepared = 4;
+        config.prepared_bytes = 2 << 20;
         config.portal_bytes = 512 << 10;
         let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
         let mut engine = Engine::new(&config, &mut budget).expect("engine");

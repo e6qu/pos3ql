@@ -1539,8 +1539,9 @@ pub(crate) enum Described<'d> {
     NoData,
     /// The first `n` described columns.
     Columns(usize),
-    /// An open cursor's captured RowDescription and its result formats.
-    Cursor(&'d [u8], crate::pg::respond::ResultFmt),
+    /// An open cursor's captured RowDescription, and whether the cursor is
+    /// `BINARY`.
+    Cursor(&'d [u8], bool),
     /// `FETCH` from a cursor that is not open.
     MissingCursor,
 }
@@ -5942,12 +5943,30 @@ impl Engine {
         // local journal (possibly empty after disk loss) already covered.
         let mut segment_tip = replay_floor;
         if let Some(c) = ckpt.as_mut() {
+            // A journaled record that differs from the published one at its
+            // LSN belongs to another history (a stale disk after another
+            // writer published); startup refuses rather than choose either.
+            let mut diverged = None;
             c.replay_commit_batches(replay_floor, |lsn, record| {
                 segment_tip = segment_tip.max(lsn);
-                recovered.entry(lsn).or_insert_with(|| record.to_vec());
+                match recovered.entry(lsn) {
+                    std::collections::btree_map::Entry::Vacant(vacant) => {
+                        vacant.insert(record.to_vec());
+                    }
+                    std::collections::btree_map::Entry::Occupied(journaled) => {
+                        if journaled.get().as_slice() != record && diverged.is_none() {
+                            diverged = Some(lsn);
+                        }
+                    }
+                }
                 Ok(())
             })
             .map_err(EngineSetupError::Checkpoint)?;
+            if let Some(lsn) = diverged {
+                return Err(EngineSetupError::Checkpoint(
+                    crate::checkpoint::CheckpointSetupError::StaleJournal(lsn),
+                ));
+            }
         }
         validate_checkpoint_prepared_batches(&expected_prepared, &recovered)?;
         let workspace_pool = QueryWorkspacePool::new(config, budget, &storage.row_work)?;
@@ -17016,15 +17035,7 @@ impl Engine {
             // has no descriptor.
             let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
             let described = exec::with_bound_parameter_types(parameter_oids, || {
-                self.describe_statement(
-                    statement,
-                    arena,
-                    txn,
-                    Some(cursors),
-                    guc,
-                    crate::pg::respond::ResultFmt::ALL_TEXT,
-                    &mut columns,
-                )
+                self.describe_statement(statement, arena, txn, Some(cursors), guc, &mut columns)
             })?;
             let count = match described {
                 Described::NoData | Described::MissingCursor => None,
@@ -17194,18 +17205,11 @@ impl Engine {
             }
         };
         let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
-        match self.describe_statement(
-            statement,
-            arena,
-            txn,
-            cursors,
-            guc,
-            responder.result_formats(),
-            &mut columns,
-        ) {
+        match self.describe_statement(statement, arena, txn, cursors, guc, &mut columns) {
             Ok(Described::NoData) => responder.no_data()?,
             Ok(Described::Columns(count)) => responder.row_description(&columns[..count])?,
-            Ok(Described::Cursor(description, formats)) => {
+            Ok(Described::Cursor(description, binary)) => {
+                let formats = cursor::fetch_formats(responder.result_formats(), binary);
                 responder.cursor_row_description(description, formats)?;
             }
             Ok(Described::MissingCursor) => {
@@ -17228,7 +17232,6 @@ impl Engine {
 
     /// The rows a statement returns, as Describe reports them and
     /// `pg_prepared_statements.result_types` lists them.
-    #[allow(clippy::too_many_arguments)]
     fn describe_statement<'d>(
         &'d self,
         statement: &'d Stmt<'d>,
@@ -17236,7 +17239,6 @@ impl Engine {
         txn: &TxnState,
         cursors: Option<&'d cursor::CursorPool>,
         guc: &GucState,
-        formats: crate::pg::respond::ResultFmt,
         columns: &mut [ColDesc<'d>; MAX_PROJ],
     ) -> Result<Described<'d>, SqlError> {
         match statement {
@@ -17348,9 +17350,9 @@ impl Engine {
                     return Ok(Described::NoData);
                 }
                 Ok(cursors
-                    .and_then(|cursors| cursors.fetch_description(name, formats))
-                    .map_or(Described::MissingCursor, |(description, formats)| {
-                        Described::Cursor(description, formats)
+                    .and_then(|cursors| cursors.described(name))
+                    .map_or(Described::MissingCursor, |(description, binary)| {
+                        Described::Cursor(description, binary)
                     }))
             }
             _ => Ok(Described::NoData),
@@ -26791,6 +26793,7 @@ impl Engine {
                 names,
                 *if_exists,
                 *cascade,
+                arena,
                 responder,
             ),
             Stmt::CreateOperatorClass(class) => exec::create_operator_class(
@@ -28788,8 +28791,10 @@ impl Engine {
                 if let Some(sql) = c.query {
                     let seq =
                         sequence::SeqEval::new(&self.shared.storage, guc.seq_session(), txn.txid);
-                    return Ok(
-                        match exec::copy_out_query(
+                    // The written query is analysed in place, so its errors
+                    // point into the statement.
+                    let copied = error_position::with_analysis_in(sql, || {
+                        exec::copy_out_query(
                             &self.shared.storage,
                             txn.txid,
                             sql,
@@ -28798,16 +28803,17 @@ impl Engine {
                             arena,
                             params,
                             responder,
-                        )? {
-                            Ok(count) => {
-                                responder.command_complete(
-                                    crate::stack_format!(32, "COPY {count}").as_str(),
-                                )?;
-                                Ok(())
-                            }
-                            Err(e) => Err(e),
-                        },
-                    );
+                        )
+                    });
+                    return Ok(match copied? {
+                        Ok(count) => {
+                            responder.command_complete(
+                                crate::stack_format!(32, "COPY {count}").as_str(),
+                            )?;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    });
                 }
                 // PostgreSQL enters copy-in before it refuses these targets.
                 let refused = match exec::copy_from_refusal(&self.shared.storage, c, txn.txid) {
@@ -29011,11 +29017,9 @@ impl Engine {
                         source_bindings,
                         || match inner.next_stmt() {
                             Ok(Some(statement)) => {
-                                if let Err(error) = bound_inputs.validate(
-                                    &inner,
-                                    &self.shared.storage,
-                                    txn.txid,
-                                ) {
+                                if let Err(error) =
+                                    bound_inputs.validate(&inner, &self.shared.storage, txn.txid)
+                                {
                                     return Ok(Err(error));
                                 }
                                 let choice = sqlprep.choose_plan(name, guc.plan_cache_mode());

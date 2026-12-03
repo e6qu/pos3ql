@@ -45,6 +45,10 @@ trait EnclosingColumns {
         name: &str,
         dependencies: &mut StoredQueryDependencies,
     ) -> Result<bool, SqlError>;
+
+    /// Offers the levels' FROM items, innermost first, to a missing column's
+    /// spelling suggestion, as PostgreSQL searches the enclosing queries.
+    fn suggest(&self, suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>);
 }
 
 /// A query level around a subquery. A level without a schema (one reading a
@@ -93,6 +97,15 @@ impl EnclosingColumns for EnclosingLevel<'_, '_, '_> {
         match self.parent {
             Some(parent) => parent.mark(qualifier, name, dependencies),
             None => Ok(false),
+        }
+    }
+
+    fn suggest(&self, suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>) {
+        if let Some(scope) = self.scope {
+            scope.suggest_columns(suggestion);
+        }
+        if let Some(parent) = self.parent {
+            parent.suggest(suggestion);
         }
     }
 }
@@ -1038,14 +1051,23 @@ fn collect_statement(
                     }
                 }
                 if let Some(select) = insert.select {
-                    collect_select(
-                        select,
-                        storage,
-                        txid,
-                        CteNames::EMPTY,
-                        dependencies,
-                        arena,
-                        context,
+                    // The target is in the enclosing range table, out of the
+                    // source's reach.
+                    let target = scope.defs.get(0).expect("target resolved");
+                    crate::sql::column_suggestion::with_insert_target(
+                        insert.alias.unwrap_or(insert.table.name),
+                        target.columns(),
+                        || {
+                            collect_select(
+                                select,
+                                storage,
+                                txid,
+                                CteNames::EMPTY,
+                                dependencies,
+                                arena,
+                                context,
+                            )
+                        },
                     )?;
                 }
                 if let Some(conflict) = insert.on_conflict {
@@ -1591,7 +1613,9 @@ pub(crate) fn validate_dml_assignment_casts(
             hidden: None,
             merge_condition: false,
             scope: Some(&scope),
-            excluded: Some(target),
+            // Only `ON CONFLICT DO UPDATE` reads the proposed row.
+            excluded: matches!(statement, Stmt::Insert(insert) if insert.on_conflict.is_some())
+                .then_some(target),
             transition: transition
                 .as_ref()
                 .map(|columns| columns as &dyn ColTypeResolver),
@@ -1686,24 +1710,34 @@ pub(crate) fn validate_dml_assignment_casts(
                         };
                         &assigned
                     };
-                    check_insert_counts(
-                        select,
-                        insert.columns,
-                        target.n_columns,
-                        storage,
-                        txid,
-                        arena,
-                        transition.as_ref().map(|columns| columns.row),
-                    )?;
-                    super::subquery::check_select_literals(select, None, storage, txid, arena)?;
-                    validate_insert_projection(
-                        select,
-                        insert.columns,
-                        target,
-                        storage,
-                        txid,
-                        arena,
-                        transition.as_ref().map(|columns| columns.row),
+                    // PostgreSQL analyses the source with the target in the
+                    // enclosing range table, out of the source's reach.
+                    crate::sql::column_suggestion::with_insert_target(
+                        insert.alias.unwrap_or(target_name),
+                        target.columns(),
+                        || {
+                            check_insert_counts(
+                                select,
+                                insert.columns,
+                                target.n_columns,
+                                storage,
+                                txid,
+                                arena,
+                                transition.as_ref().map(|columns| columns.row),
+                            )?;
+                            super::subquery::check_select_literals(
+                                select, None, storage, txid, arena,
+                            )?;
+                            validate_insert_projection(
+                                select,
+                                insert.columns,
+                                target,
+                                storage,
+                                txid,
+                                arena,
+                                transition.as_ref().map(|columns| columns.row),
+                            )
+                        },
                     )?;
                 }
                 for (name, expression) in insert
@@ -2526,7 +2560,9 @@ pub(super) fn visit_resolved_dml_assignment_inputs(
             hidden: None,
             merge_condition: false,
             scope: Some(scope),
-            excluded: Some(target),
+            // Only `ON CONFLICT DO UPDATE` reads the proposed row.
+            excluded: matches!(statement, Stmt::Insert(insert) if insert.on_conflict.is_some())
+                .then_some(target),
             transition: transition
                 .as_ref()
                 .map(|columns| columns as &dyn ColTypeResolver),
@@ -3781,6 +3817,27 @@ impl ColTypeResolver for DependencyTypes<'_, '_, '_> {
             .and_then(|columns| columns.column_meta(qualifier, name))
         {
             return Ok(metadata.ctype);
+        }
+        // `excluded` follows the target in PostgreSQL's range table, so a
+        // missing column's suggestion searches it too.
+        if let Some(definition) = self.excluded
+            && matches!(&resolved, Err(error) if error.sqlstate == sqlstate::UNDEFINED_COLUMN)
+        {
+            let mut suggestion =
+                crate::sql::column_suggestion::ColumnSuggestion::new(qualifier, name);
+            if let Some(scope) = self.scope {
+                scope.suggest_columns(&mut suggestion);
+            }
+            suggestion.relation(
+                "excluded",
+                definition
+                    .columns()
+                    .iter()
+                    .map(|column| column.name.as_str()),
+            );
+            return resolved.map_err(|error| {
+                crate::sql::error_position::with_column_suggestion(error, &suggestion)
+            });
         }
         resolved
     }
@@ -5491,6 +5548,16 @@ fn record_column_references(
             {
                 match context.enclosing {
                     Some(enclosing) if enclosing.mark(qualifier, name, dependencies)? => Ok(()),
+                    Some(enclosing) if error.sqlstate == sqlstate::UNDEFINED_COLUMN => {
+                        let mut suggestion =
+                            crate::sql::column_suggestion::ColumnSuggestion::new(qualifier, name);
+                        scope.suggest_columns(&mut suggestion);
+                        enclosing.suggest(&mut suggestion);
+                        Err(crate::sql::error_position::with_column_suggestion(
+                            error,
+                            &suggestion,
+                        ))
+                    }
                     _ => Err(error),
                 }
             }
@@ -5550,9 +5617,26 @@ fn collect_set_tree<'a>(
         SetTree::Select(select) => {
             collect_select(select, storage, txid, ctes, dependencies, arena, context)
         }
-        SetTree::Op { left, right, .. } => {
-            collect_set_tree(left, storage, txid, ctes, dependencies, arena, context)?;
-            collect_set_tree(right, storage, txid, ctes, dependencies, arena, context)
+        SetTree::Op { .. } => {
+            let mut leaves = crate::mem::arena::ArenaList::new(arena);
+            super::setops::collect_set_leaves(tree, &mut leaves)?;
+            for (index, leaf) in leaves.as_slice().iter().enumerate() {
+                let mut collect =
+                    || collect_select(leaf, storage, txid, ctes, dependencies, arena, context);
+                match collect() {
+                    // A later branch's missing column is suggested from the
+                    // earlier branches too, which PostgreSQL's range table
+                    // holds.
+                    Err(error) if index > 0 && error.sqlstate == sqlstate::UNDEFINED_COLUMN => {
+                        super::setops::reanalyse_with_earlier_branches(
+                            tree, index, storage, txid, arena, collect,
+                        )?;
+                        return Err(error);
+                    }
+                    collected => collected?,
+                }
+            }
+            Ok(())
         }
     }
 }

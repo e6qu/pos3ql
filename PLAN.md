@@ -225,8 +225,12 @@ CPU workers.
   slot never inherits a retired table's counters. Physical sequential scans
   carry the selected table identity from the row and file snapshot through
   scan accounting.
-- [ ] Corrupt or stale restored state is rejected before writes are accepted;
-  a lost commit reply resolves to all changes or none.
+- [x] Corrupt or stale restored state is rejected before writes are accepted:
+  cold recovery checks each commit batch whole against its digest, first
+  LSN and record order, and refuses a local journal whose record differs
+  from the published one at the same LSN. A lost commit reply resolves to
+  all changes (a staged commit finishes detached) or none (a transaction
+  not yet committed rolls back).
 
 **Done when:** overlapping reads, schema edits, publication and maintenance
 keep readers on their selected objects and values, new reads see whole
@@ -448,7 +452,10 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   PostgreSQL makes in parse analysis (type modifiers, `COPY` options, storage
   parameters, sequence, database and large-object values, SQL/JSON result
   types) are reported there, in PostgreSQL's order.
-- [ ] Column-not-found errors carry the `Perhaps you meant` hint.
+- [x] Column-not-found errors carry PostgreSQL's `Perhaps you meant` hint,
+  or its out-of-reach DETAIL, searching set-operation branches, `excluded`
+  and an `INSERT` source's target as PostgreSQL's range tables do; PL/pgSQL
+  handlers read them through `GET STACKED DIAGNOSTICS`.
 - [ ] Wrong error codes: a whole-row reference (`SELECT t FROM t`) has the
   table's row type (`record` today, so `WHERE t = '(1,a)'` gives `42883`); a
   subquery's `t.*` naming an enclosing query's item (`42601`/`42P01`); `INSERT
@@ -467,16 +474,17 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `OLD.` column as PostgreSQL does; a SQL function whose earlier statements
   are not queries or data changes type-checks its final statement as
   PostgreSQL does.
-- [ ] `DROP` messages: casts, operator classes and families, extensions,
+- [x] `DROP` messages: casts, operator classes and families, extensions,
   policies, triggers, rules, indexes and `DROP OWNED` describe dependents
   through the `pg_depend` walk, and `pg_event_trigger_dropped_objects` lists
   every statement's objects; `DROP COLUMN` with inheritance children reports
-  `cannot drop desired object(s)`; exclusion constraints join the shared
-  `2BP01` report.
+  `cannot drop desired object(s)` after checking every descendant's partition
+  key; exclusion constraints join the shared `2BP01` report.
 
 **Catalog contents:**
 
-- [ ] `pg_prepared_statements` lists protocol statements.
+- [x] `pg_prepared_statements` lists protocol statements: SQL `PREPARE` and
+  protocol Parse share one namespace, as in PostgreSQL.
 - [ ] `pg_type` lists `information_schema`'s view row types (needs the pinned
   reference image).
 - [ ] Shipped `pg_description` text of built-in conversions and collations;

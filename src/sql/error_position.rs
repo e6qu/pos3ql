@@ -98,6 +98,8 @@ struct Pending {
     position: Option<usize>,
     hint: Option<&'static str>,
     note: Option<AnalysisNote>,
+    /// A spelling suggestion was searched for, even if none was found.
+    suggested: bool,
 }
 
 /// What PostgreSQL adds to an analysis error: its cursor and hint.
@@ -172,29 +174,53 @@ pub(crate) fn with_column_suggestion(
         }) {
             return;
         }
+        let mut suggestion = *suggestion;
+        crate::sql::column_suggestion::offer_set_branches(&mut suggestion);
+        let (hint, note) = match suggestion.out_of_reach() {
+            Some(crate::sql::column_suggestion::OutOfReach::In(relation)) => (
+                None,
+                Some(
+                    crate::sql::error_text::ErrorText::format(format_args!(
+                        "There is a column named \"{}\" in table \"{}\", but it cannot be referenced from this part of the query.",
+                        suggestion.name(),
+                        relation
+                    ))
+                    .map_or_else(AnalysisNote::Exhausted, AnalysisNote::Detail),
+                ),
+            ),
+            Some(crate::sql::column_suggestion::OutOfReach::Several) => (
+                Some("Try using a table-qualified name."),
+                Some(
+                    crate::sql::error_text::ErrorText::format(format_args!(
+                        "There are columns named \"{}\", but they are in tables that cannot be referenced from this part of the query.",
+                        suggestion.name()
+                    ))
+                    .map_or_else(AnalysisNote::Exhausted, AnalysisNote::Detail),
+                ),
+            ),
+            None => (None, suggestion.hint().map(AnalysisNote::Suggestion)),
+        };
         *pending.borrow_mut() = Some(Pending {
             sqlstate: error.sqlstate,
             message_hash,
             position: known.and_then(|known| known.position),
-            hint: None,
-            note: {
-                let mut suggestion = *suggestion;
-                crate::sql::column_suggestion::offer_set_branches(&mut suggestion);
-                suggestion.hint().map(AnalysisNote::Suggestion)
-            },
+            hint,
+            note,
+            suggested: true,
         })
     });
     error
 }
 
-/// Whether `error` already carries a detail, hint or suggestion.
+/// Whether `error` already carries a detail or hint, or a search for a
+/// suggestion already covered the earlier branches in reach.
 fn has_pending_note(error: &SqlError) -> bool {
     let message_hash = message_hash(&error.message);
     PENDING.with(|pending| {
         pending.borrow().as_ref().is_some_and(|known| {
             known.sqlstate == error.sqlstate
                 && known.message_hash == message_hash
-                && (known.note.is_some() || known.hint.is_some())
+                && (known.note.is_some() || known.hint.is_some() || known.suggested)
         })
     })
 }
@@ -214,6 +240,7 @@ fn note(error: SqlError, note: AnalysisNote) -> SqlError {
             message_hash,
             position: known.as_ref().and_then(|known| known.position),
             hint: known.as_ref().and_then(|known| known.hint),
+            suggested: known.as_ref().is_some_and(|known| known.suggested),
             note: Some(note),
         })
     });
@@ -1096,6 +1123,7 @@ fn record(error: &SqlError, position: Option<usize>, hint: Option<&'static str>)
             message_hash,
             position: known.as_ref().and_then(|known| known.position).or(position),
             hint: known.as_ref().and_then(|known| known.hint).or(hint),
+            suggested: known.as_ref().is_some_and(|known| known.suggested),
             note: known.and_then(|known| known.note),
         })
     });
@@ -1112,6 +1140,21 @@ pub(crate) fn take_position(error: &SqlError) -> Option<usize> {
         })?;
         known.position.take()
     })
+}
+
+/// `error` as PostgreSQL raises it outside parse analysis: without the
+/// position or notes an earlier analysis of the same name recorded.
+pub(crate) fn unannotated(error: SqlError) -> SqlError {
+    let message_hash = message_hash(&error.message);
+    PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if pending.as_ref().is_some_and(|known| {
+            known.sqlstate == error.sqlstate && known.message_hash == message_hash
+        }) {
+            *pending = None;
+        }
+    });
+    error
 }
 
 /// Positions a syntax error at byte `cursor` of a query a routine runs, the
@@ -1356,6 +1399,59 @@ pub(crate) fn take_annotation(sqlstate: &str, message: &dyn core::fmt::Display) 
     }
 }
 
+/// The DETAIL and HINT analysis recorded for an error that a PL/pgSQL
+/// handler may catch, held apart while cleanup runs other SQL. A caught
+/// error shows them to `GET STACKED DIAGNOSTICS`; [`HeldAnnotation::restore`]
+/// returns them for the client when the error propagates.
+pub(crate) struct HeldAnnotation(Option<Pending>);
+
+pub(crate) fn hold_annotation(error: &SqlError) -> HeldAnnotation {
+    let message_hash = message_hash(&error.message);
+    PENDING.with(|pending| {
+        let mut pending = pending.borrow_mut();
+        if pending.as_ref().is_some_and(|known| {
+            known.sqlstate == error.sqlstate && known.message_hash == message_hash
+        }) {
+            HeldAnnotation(pending.take())
+        } else {
+            HeldAnnotation(None)
+        }
+    })
+}
+
+impl HeldAnnotation {
+    /// The `54000` reported instead of a note that did not fit.
+    pub(crate) fn exhaustion(&self) -> Option<SqlError> {
+        match self.0.as_ref()?.note {
+            Some(AnalysisNote::Exhausted(exhausted)) => Some(exhausted.error()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn detail(&self) -> Option<&str> {
+        match &self.0.as_ref()?.note {
+            Some(AnalysisNote::Detail(detail)) => Some(detail.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The hint the client would see: a fixed hint before a computed one.
+    pub(crate) fn hint(&self) -> Option<&str> {
+        let pending = self.0.as_ref()?;
+        pending.hint.or(match &pending.note {
+            Some(AnalysisNote::Hint(hint)) => Some(hint.as_str()),
+            Some(AnalysisNote::Suggestion(hint)) => Some(hint.as_str()),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn restore(self) {
+        if let Some(held) = self.0 {
+            PENDING.with(|pending| *pending.borrow_mut() = Some(held));
+        }
+    }
+}
+
 /// Positions a failed column reference `qualifier.name` at its start, for
 /// the errors PostgreSQL positions there: an unknown, ambiguous or ungrouped
 /// column and a missing or invalid FROM-clause entry.
@@ -1371,10 +1467,27 @@ pub(crate) fn column_reference(error: SqlError, qualifier: Option<&str>, name: &
             | sqlstate::AMBIGUOUS_COLUMN
             | sqlstate::GROUPING_ERROR
     ) {
+        // An INSERT source naming its target, which is in the range table
+        // but out of the query's reach.
+        let error = match qualifier {
+            Some(qualifier)
+                if error.sqlstate.as_str() == sqlstate::UNDEFINED_TABLE
+                    && error
+                        .message
+                        .as_str()
+                        .starts_with("missing FROM-clause entry")
+                    && crate::sql::column_suggestion::hidden_target_named(qualifier) =>
+            {
+                crate::sql::query::unreachable_entry(qualifier)
+            }
+            _ => error,
+        };
         let error = at_reference(error, qualifier.unwrap_or(name));
         // A reference no FROM item answers still searches the earlier
-        // branches of an enclosing set operation for a suggestion.
-        if crate::sql::column_suggestion::set_branches_in_reach() && !has_pending_note(&error) {
+        // branches of an enclosing set operation and an INSERT's hidden
+        // target for a suggestion.
+        if crate::sql::column_suggestion::enclosing_entries_in_reach() && !has_pending_note(&error)
+        {
             with_column_suggestion(
                 error,
                 &crate::sql::column_suggestion::ColumnSuggestion::new(qualifier, name),

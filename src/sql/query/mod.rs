@@ -16805,6 +16805,7 @@ fn select_into_rows_mode<'a>(
                 txid,
                 arena,
                 rows_mut,
+                (tree, outer),
                 statement.order_by,
                 &cols[..n],
                 setops::set_sort_bound(

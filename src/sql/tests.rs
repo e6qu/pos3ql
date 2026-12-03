@@ -61,6 +61,7 @@ mod joined_dml_returning;
 mod key_index_marks;
 mod key_preparation;
 mod lateral_spilled_rows;
+mod missing_column_hints;
 mod nested_planner_inputs;
 mod notice_parity;
 pub(super) mod object_reads;
@@ -20362,7 +20363,8 @@ fn run_as(engine: &mut Engine, budget: &mut Budget, conn_id: i32, sql_text: &str
 fn test_pool(budget: &mut Budget) -> SqlPreparedPool {
     let mut c = Config::default_dev();
     c.max_prepared = 4;
-    c.prepared_bytes = 1024;
+    // A statement keeps the whole query string it was prepared from.
+    c.prepared_bytes = 8 << 10;
     SqlPreparedPool::new(&c, budget).unwrap()
 }
 
@@ -104447,4 +104449,242 @@ fn a_statement_rerun_after_the_memtable_wait_repeats_no_sequence_value_or_notice
     drop(session);
     drop(engine);
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
+/// An object-store configuration whose every commit publishes its own batch.
+fn published_commit_config(name: &str) -> Config {
+    let mut config = test_config(name);
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("{name}-{}", std::process::id());
+    config.object_store_response_bytes = 1 << 20;
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.wal_upload_buffer_bytes = 1 << 20;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    config
+}
+
+/// The newest published commit batch's full key.
+fn newest_commit_batch(namespace: &crate::object_store::sim::SimNamespaceHandle) -> String {
+    namespace
+        .borrow()
+        .keys()
+        .filter(|key| key.contains("commits/") && key.ends_with(".batch"))
+        .max()
+        .expect("a commit batch is published")
+        .to_string()
+}
+
+#[test]
+fn cold_recovery_refuses_damaged_commit_batches_before_accepting_writes() {
+    let config = published_commit_config("damaged-commit-batch");
+    let namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 41);
+    let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 28));
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    for statement in [
+        "CREATE TABLE damaged (id int, note text)",
+        "INSERT INTO damaged VALUES (1, 'kept')",
+    ] {
+        let output = run_with(&mut engine, &mut budget, statement);
+        assert!(!message_types(&output).contains(&b'E'), "{statement}");
+    }
+    drop(engine);
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+
+    let key = newest_commit_batch(&namespace);
+    let original = namespace.borrow().object_bytes(&key).unwrap().to_vec();
+    let total = 24 + u32::from_le_bytes(original[4..8].try_into().unwrap()) as usize;
+    assert!(total > 24 && total <= original.len());
+    let reframed = |mut bytes: Vec<u8>| {
+        let crc = crate::wal::crc32c::crc32c(&bytes[4..total]);
+        bytes[..4].copy_from_slice(&crc.to_le_bytes());
+        bytes
+    };
+    let mut flipped = original.clone();
+    flipped[total - 1] ^= 0x5a;
+    let mut moved = original.clone();
+    let first_lsn = u64::from_le_bytes(moved[8..16].try_into().unwrap());
+    moved[8..16].copy_from_slice(&(first_lsn + 1).to_le_bytes());
+    let mut repeated = original.clone();
+    repeated.extend_from_slice(&original[..total]);
+    let damages: [(Vec<u8>, &str); 5] = [
+        (flipped.clone(), "commit batch record fails its checksum"),
+        (
+            original[..original.len() - 3].to_vec(),
+            "commit batch ends inside a WAL record",
+        ),
+        (
+            reframed(moved),
+            "commit batch does not start at its first LSN",
+        ),
+        (repeated, "commit batch records are out of LSN order"),
+        (reframed(flipped), "commit batch does not match its digest"),
+    ];
+    for (damaged, expected) in damages {
+        namespace.borrow_mut().overwrite_bytes(&key, &damaged);
+        let before = namespace
+            .borrow()
+            .keys()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 28));
+        let error = Engine::new(&config, &mut budget)
+            .err()
+            .expect("a damaged commit batch must refuse startup");
+        assert!(
+            matches!(
+                error,
+                EngineSetupError::Checkpoint(crate::checkpoint::CheckpointSetupError::Corrupt(
+                    message
+                )) if message == expected
+            ),
+            "{expected}: {error:?}"
+        );
+        let saved = namespace.borrow();
+        assert_eq!(
+            saved.keys().map(str::to_string).collect::<Vec<_>>(),
+            before,
+            "{expected}: a refused startup publishes nothing"
+        );
+        assert_eq!(saved.object_bytes(&key), Some(damaged.as_slice()));
+        drop(saved);
+        std::fs::remove_dir_all(&config.data_dir).unwrap();
+    }
+
+    namespace.borrow_mut().overwrite_bytes(&key, &original);
+    let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 28));
+    let mut recovered = Engine::new(&config, &mut budget).unwrap();
+    assert_eq!(
+        data_rows(&run_with(
+            &mut recovered,
+            &mut budget,
+            "SELECT id, note FROM damaged"
+        )),
+        ["1|kept"]
+    );
+    drop(recovered);
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+}
+
+#[test]
+fn cold_recovery_refuses_a_local_journal_from_another_history() {
+    let published = published_commit_config("stale-journal-published");
+    let other = published_commit_config("stale-journal-other");
+    for (config, value) in [(&published, 1), (&other, 2)] {
+        let mut budget = test_engine_budget(config, test_engine_budget_bytes(1 << 28));
+        let mut engine = Engine::new(config, &mut budget).unwrap();
+        for statement in [
+            "CREATE TABLE timeline (id int)".to_string(),
+            format!("INSERT INTO timeline VALUES ({value})"),
+        ] {
+            let output = run_with(&mut engine, &mut budget, &statement);
+            assert!(!message_types(&output).contains(&b'E'), "{statement}");
+        }
+        drop(engine);
+    }
+    let namespace = crate::object_store::sim::open_namespace(&published.object_store_bucket, 43);
+    let before = namespace
+        .borrow()
+        .keys()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    // The published bucket's own disk is replaced by the other history's.
+    std::fs::copy(
+        format!("{}/journal.wal", other.data_dir),
+        format!("{}/journal.wal", published.data_dir),
+    )
+    .unwrap();
+    let mut budget = test_engine_budget(&published, test_engine_budget_bytes(1 << 28));
+    let error = Engine::new(&published, &mut budget)
+        .err()
+        .expect("a journal from another history must refuse startup");
+    assert!(
+        matches!(
+            error,
+            EngineSetupError::Checkpoint(crate::checkpoint::CheckpointSetupError::StaleJournal(_))
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("stale local journal"), "{error}");
+    assert_eq!(
+        namespace
+            .borrow()
+            .keys()
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+        before,
+        "a refused startup publishes nothing"
+    );
+
+    // Without the stale disk, the bucket's history recovers whole.
+    std::fs::remove_dir_all(&published.data_dir).unwrap();
+    let mut budget = test_engine_budget(&published, test_engine_budget_bytes(1 << 28));
+    let mut recovered = Engine::new(&published, &mut budget).unwrap();
+    assert_eq!(
+        data_rows(&run_with(
+            &mut recovered,
+            &mut budget,
+            "SELECT id FROM timeline"
+        )),
+        ["1"]
+    );
+    drop(recovered);
+    for config in [&published, &other] {
+        crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+        let _ = std::fs::remove_dir_all(&config.data_dir);
+    }
+}
+
+#[test]
+fn lost_commit_replies_resolve_to_all_changes_or_none() {
+    let config = published_commit_config("lost-commit-reply");
+    let mut budget = test_engine_budget(&config, (1 << 29) + (96 << 20));
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut setup = ConfiguredTransactionSession::new(&config, &mut budget);
+    setup.success(
+        &mut engine,
+        "CREATE TABLE replies (id int, note text)",
+        false,
+    );
+
+    // The client vanished before COMMIT: its connection rolls back, so
+    // neither row exists anywhere.
+    let mut abandoned =
+        ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(2);
+    abandoned.success(&mut engine, "BEGIN", false);
+    abandoned.success(&mut engine, "INSERT INTO replies VALUES (1, 'none')", false);
+    abandoned.success(&mut engine, "INSERT INTO replies VALUES (2, 'none')", false);
+    engine.rollback_txn(&mut abandoned.transaction, &abandoned.guc);
+
+    // The client vanished after COMMIT was staged: the server finishes the
+    // detached commit, so both rows survive the loss of the local disk.
+    engine.enable_async_durability();
+    let mut detached =
+        ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(3);
+    detached.success(&mut engine, "BEGIN", false);
+    detached.success(&mut engine, "INSERT INTO replies VALUES (3, 'all')", false);
+    detached.success(&mut engine, "INSERT INTO replies VALUES (4, 'all')", false);
+    stage_without_publication(&mut engine, &mut detached, "COMMIT");
+    engine.commit_wal().unwrap();
+    engine
+        .finish_pending_transaction(&mut detached.transaction, &detached.guc)
+        .unwrap();
+    drop(engine);
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+
+    let mut budget = test_engine_budget(&config, (1 << 29) + (96 << 20));
+    let mut recovered = Engine::new(&config, &mut budget).unwrap();
+    assert_eq!(
+        data_rows(&run_with(
+            &mut recovered,
+            &mut budget,
+            "SELECT id, note FROM replies ORDER BY id"
+        )),
+        ["3|all", "4|all"]
+    );
+    drop(recovered);
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
 }

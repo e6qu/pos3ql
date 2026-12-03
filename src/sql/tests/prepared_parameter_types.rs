@@ -132,7 +132,7 @@ fn sql_prepare_records_user_defined_types_and_assigns_arguments() {
             "c|{pair}|{pair}",
             "d|{positive}|{positive}",
             "e|{mood,pair}|{mood,pair}",
-            "f|{positive,mood}|{}",
+            "f|{positive,mood}|NULL",
             "g|{mood}|{boolean}",
             "h|{integer}|{positive,mood}",
             "i|{positive[]}|{positive[]}",

@@ -445,8 +445,14 @@ impl SqlPreparedPool {
         let plan = self.reserve_plan_ids(1)?;
         let slot = &mut self.slots[index];
         slot.data.clear();
-        assert!(slot.data.append(source.as_bytes()), "capacity checked above");
-        assert!(slot.data.append(new.text.as_bytes()), "capacity checked above");
+        assert!(
+            slot.data.append(source.as_bytes()),
+            "capacity checked above"
+        );
+        assert!(
+            slot.data.append(new.text.as_bytes()),
+            "capacity checked above"
+        );
         for type_oid in new.parameter_types.iter().chain(results) {
             assert!(
                 slot.data.append(&type_oid.to_be_bytes()),
@@ -1001,4 +1007,115 @@ pub(crate) fn coerce_argument<'a>(
         arena,
         sequences,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool(max_prepared: usize, max_portals: usize) -> SqlPreparedPool {
+        let mut config = Config::default_dev();
+        config.max_prepared = max_prepared;
+        config.max_portals = max_portals;
+        let mut budget = Budget::new(SqlPreparedPool::budget_bytes(&config));
+        SqlPreparedPool::new(&config, &mut budget).unwrap()
+    }
+
+    fn statement<'a>(name: &'a str, origin: PreparedOrigin, text: &'a str) -> NewPrepared<'a> {
+        NewPrepared {
+            name,
+            origin,
+            source: text,
+            text,
+            parameter_types: &[23],
+            result_types: Some(&[23]),
+            inputs: BoundInputs::Prepared(&[]),
+            kind: super::super::ProtocolStatement::Query,
+        }
+    }
+
+    #[test]
+    fn sql_and_protocol_statements_share_one_namespace() {
+        let mut pool = pool(2, 1);
+        pool.store(statement("a", PreparedOrigin::Sql, "SELECT $1"))
+            .unwrap();
+        let duplicate = pool
+            .store(statement("a", PreparedOrigin::Protocol, "SELECT 2"))
+            .unwrap_err();
+        assert_eq!(duplicate.sqlstate, sqlstate::DUPLICATE_PREPARED_STATEMENT);
+        assert_eq!(
+            duplicate.message.as_str(),
+            "prepared statement \"a\" already exists"
+        );
+        pool.store(statement("b", PreparedOrigin::Protocol, "SELECT $1 + 1"))
+            .unwrap();
+        let full = pool
+            .store(statement("c", PreparedOrigin::Sql, "SELECT 3"))
+            .unwrap_err();
+        assert_eq!(full.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
+        // The unnamed statement does not count against `max_prepared`.
+        pool.store(statement("", PreparedOrigin::Protocol, "SELECT 4"))
+            .unwrap();
+        let mut listed = Vec::new();
+        pool.visit(|prepared| listed.push((prepared.name.to_string(), prepared.origin)));
+        listed.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            listed,
+            [
+                ("a".to_string(), PreparedOrigin::Sql),
+                ("b".to_string(), PreparedOrigin::Protocol)
+            ]
+        );
+        assert_eq!(pool.named("b").unwrap().text, "SELECT $1 + 1");
+        assert!(pool.remove("a"));
+        assert!(!pool.remove("a"));
+        assert_eq!(missing("a").sqlstate, sqlstate::INVALID_SQL_STATEMENT_NAME);
+        assert_eq!(
+            missing("").message.as_str(),
+            "unnamed prepared statement does not exist"
+        );
+    }
+
+    #[test]
+    fn unnamed_statement_is_replaced_even_when_its_successor_fails() {
+        let mut pool = pool(1, 1);
+        let first = pool
+            .store(statement("", PreparedOrigin::Protocol, "SELECT 1"))
+            .unwrap();
+        let second = pool
+            .store(statement("", PreparedOrigin::Protocol, "SELECT 2"))
+            .unwrap();
+        assert_eq!(pool.statement(second).text, "SELECT 2");
+        assert!(first == second || pool.find("") == Some(second));
+        let oversized = "x".repeat(Config::default_dev().prepared_bytes + 1);
+        let failed = pool
+            .store(statement("", PreparedOrigin::Protocol, &oversized))
+            .unwrap_err();
+        assert_eq!(failed.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
+        assert!(
+            pool.find("").is_none(),
+            "PostgreSQL drops it before parsing"
+        );
+    }
+
+    #[test]
+    fn a_portal_keeps_its_closed_statement_until_it_goes() {
+        let mut pool = pool(1, 1);
+        let slot = pool
+            .store(statement("kept", PreparedOrigin::Protocol, "SELECT $1"))
+            .unwrap();
+        pool.set_portal_references(|index| index == slot);
+        assert!(pool.remove("kept"));
+        assert!(pool.find("kept").is_none());
+        // The name is free again, but the running statement's bytes are not
+        // reused while its portal is open.
+        let other = pool
+            .store(statement("kept", PreparedOrigin::Sql, "SELECT 9"))
+            .unwrap();
+        assert_ne!(other, slot);
+        assert_eq!(pool.statement(slot).text, "SELECT $1");
+        pool.set_portal_references(|_| false);
+        assert!(pool.remove("kept"));
+        assert_eq!(pool.len(), 0);
+    }
 }

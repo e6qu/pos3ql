@@ -1800,14 +1800,14 @@ impl CursorPool {
         name: &str,
         requested: ResultFmt,
     ) -> Option<(&[u8], ResultFmt)> {
-        let at = self.find(name)?;
-        let slot = &self.slots[at];
-        let formats = if requested.count() == 0 && slot.binary {
-            ResultFmt::ALL_BINARY
-        } else {
-            requested
-        };
-        Some((slot.description.readable(), formats))
+        let (description, binary) = self.described(name)?;
+        Some((description, fetch_formats(requested, binary)))
+    }
+
+    /// A cursor's captured RowDescription and whether it is `BINARY`.
+    pub(crate) fn described(&self, name: &str) -> Option<(&[u8], bool)> {
+        let slot = &self.slots[self.find(name)?];
+        Some((slot.description.readable(), slot.binary))
     }
 
     /// Applies one FETCH/MOVE motion: returns the spans of the rows to emit
@@ -2457,5 +2457,15 @@ mod tests {
                 }
             }
         }
+    }
+}
+
+/// A FETCH's result formats: a `BINARY` cursor sends binary columns unless
+/// the client requested formats.
+pub(crate) fn fetch_formats(requested: ResultFmt, binary: bool) -> ResultFmt {
+    if requested.count() == 0 && binary {
+        ResultFmt::ALL_BINARY
+    } else {
+        requested
     }
 }

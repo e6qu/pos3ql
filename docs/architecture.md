@@ -1152,7 +1152,7 @@ row-work memory.
 
 | Setting | Reservation |
 |---|---|
-| `prepared_bytes`, `max_prepared` | One `prepared_bytes` buffer per prepared-statement slot plus one for active input preparation: `max_prepared=8` reserves `17 * prepared_bytes`. Text, parameter declarations and checked literals share each buffer |
+| `prepared_bytes`, `max_prepared` | One prepared-statement pool per session serves SQL `PREPARE` and protocol Parse, as PostgreSQL's single namespace does. It holds one `prepared_bytes` buffer for each of the `max_prepared` named statements, the unnamed statement, each of the `max_portals` statements an open portal may keep after Close, and active input preparation: the defaults (`max_prepared=64`, `max_portals=4`) reserve `70 * prepared_bytes`. Text, parameter declarations and checked literals share each buffer |
 | `routine_input_slots` | Plan-control records per backend (starter: 128), also bounding watched plans. Values lease actual bytes from `table_metadata_bytes` |
 | `max_ddl_per_transaction` | DDL event controls per transaction; actual-length records use `table_metadata_bytes` |
 | `cursor_query_bytes` | Per-cursor query state, including the declared type IDs a `WITH HOLD` cursor keeps after commit |

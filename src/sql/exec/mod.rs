@@ -4744,7 +4744,7 @@ fn alter_foreign_table_as(
             }
             AlterAction::SetColumnForeignOptions { column, options } => {
                 let Some(column) = definition.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, definition.name.as_str()));
                 };
                 binding.column_options = match binding.column_options.alter(column as u16, options)
                 {
@@ -14827,7 +14827,7 @@ fn apply_default_privileges_to_new_object(
     Ok(())
 }
 
-fn resolve_owned_roles(
+pub(crate) fn resolve_owned_roles(
     storage: &Storage,
     txid: u32,
     names: &[&str],
@@ -36041,6 +36041,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     names,
                     *if_exists,
                     *cascade,
+                    context.arena,
                     responder,
                 ),
                 Stmt::CreateOperatorClass(class) => super::exec::create_operator_class(
@@ -53141,6 +53142,10 @@ pub(crate) fn alter_operator_family(
     sql_ok()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the dependency report reads the statement arena"
+)]
 pub(crate) fn drop_operator_families(
     storage: &Storage,
     wal: &Wal,
@@ -53148,6 +53153,61 @@ pub(crate) fn drop_operator_families(
     names: &[crate::sql::ast::QualName<'_>],
     if_exists: bool,
     cascade: bool,
+    arena: &Arena,
+    responder: &mut Responder,
+) -> Outcome {
+    let report = (|| {
+        let originals = arena
+            .alloc_slice_with(names.len(), |_| DROPPED_NOTHING)
+            .map_err(|_| arena_full())?;
+        let mut count = 0;
+        for name in names {
+            // The executor below reports a missing family or a non-owner.
+            let Some(slot) = storage.operator_family_slot_on_path(name.schema, name.name, txn.txid)
+            else {
+                return Ok(None);
+            };
+            let definition = storage.operator_family_for(slot, txn.txid);
+            if storage
+                .require_catalog_owner(
+                    definition.owner,
+                    txn.txid,
+                    "operator family",
+                    definition.name.as_str(),
+                )
+                .is_err()
+            {
+                return Ok(None);
+            }
+            originals[count] = ObjectAddress::new(
+                super::catalog::PG_OPFAMILY_OID,
+                storage.operator_family(slot).oid(),
+                0,
+            );
+            count += 1;
+        }
+        dependency_report::report_drop(
+            storage,
+            txn.txid,
+            &originals[..count],
+            cascade,
+            arena,
+            responder,
+        )
+    })();
+    run_reported_drop(report, responder, |responder| {
+        drop_operator_families_reported(storage, wal, txn, names, if_exists, responder)
+    })
+}
+
+/// Drops operator families whose dependents the report has cleared: their
+/// operator classes go with them, and those classes' indexes with those.
+fn drop_operator_families_reported(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    names: &[crate::sql::ast::QualName<'_>],
+    if_exists: bool,
     responder: &mut Responder,
 ) -> Outcome {
     for name in names {
@@ -53181,25 +53241,14 @@ pub(crate) fn drop_operator_families(
             return sql_fail(error);
         }
         let family_oid = storage.operator_family(slot).oid();
-        let has_dependents = storage
-            .operator_classes_visible_to(txn.txid)
-            .any(|(_, class)| class.family == family_oid);
-        if has_dependents && !cascade {
-            return sql_fail(sql_err!(
-                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
-                "cannot drop operator family {} because operator classes depend on it",
-                definition.name.as_str()
-            ));
-        }
-        if cascade {
-            loop {
-                let dependent = storage
-                    .operator_classes_visible_to(txn.txid)
-                    .find_map(|(slot, class)| (class.family == family_oid).then_some(slot));
-                let Some(class_slot) = dependent else { break };
-                if let Err(error) = stage_operator_class_drop(storage, wal, txn, class_slot, true) {
-                    return sql_fail(error);
-                }
+        // The family's classes depend on it automatically.
+        loop {
+            let dependent = storage
+                .operator_classes_visible_to(txn.txid)
+                .find_map(|(slot, class)| (class.family == family_oid).then_some(slot));
+            let Some(class_slot) = dependent else { break };
+            if let Err(error) = stage_operator_class_drop(storage, wal, txn, class_slot, true) {
+                return sql_fail(error);
             }
         }
         if let Err(error) = stage_operator_family_drop(storage, wal, txn, slot) {
@@ -74769,7 +74818,7 @@ pub fn create_index(
                     return sql_fail(if index_column.expression_text.starts_with('(') {
                         crate::sql::error_position::at_subject(error, column_name)
                     } else {
-                        error
+                        crate::sql::error_position::unannotated(error)
                     });
                 }
             },
@@ -75315,11 +75364,11 @@ pub fn create_index(
     }
     for (i, name) in command.include_columns.iter().enumerate() {
         let Some(column_index) = tdef.column_index(name) else {
-            return sql_fail(sql_err!(
+            return sql_fail(crate::sql::error_position::unannotated(sql_err!(
                 sqlstate::UNDEFINED_COLUMN,
                 "column \"{}\" does not exist",
                 name
-            ));
+            )));
         };
         if columns[..command.columns.len()]
             .iter()
@@ -101062,6 +101111,66 @@ fn mark_child_columns_local(
     Ok(())
 }
 
+/// The copies of `parent`'s column `name` that its children, and theirs,
+/// lose with it: inherited ones that no other parent supplies and that the
+/// child does not declare itself (PostgreSQL's `ATExecDropColumn` recursion),
+/// deepest first. A copy in a partition key refuses the drop, as each level
+/// of that recursion checks before deleting anything.
+fn inherited_column_drops(
+    storage: &Storage,
+    txid: u32,
+    parent: usize,
+    name: &str,
+    output: &mut ArenaList<'_, ObjectAddress>,
+) -> Result<(), SqlError> {
+    for child in 0..storage.table_count() {
+        if child == parent || !storage.relation_visible_to_current_session(child, txid) {
+            continue;
+        }
+        let definition = storage.table_def(child, txid);
+        let inherits = definition.inheritance.contains(parent)
+            || definition
+                .partition
+                .attachment
+                .is_some_and(|attachment| usize::from(attachment.parent) == parent);
+        if !inherits {
+            continue;
+        }
+        let Some(index) = definition.column_index(name) else {
+            continue;
+        };
+        let other_supplier = definition
+            .inheritance
+            .parents_ref()
+            .iter()
+            .map(|other| usize::from(*other))
+            .filter(|other| *other != parent)
+            .any(|other| storage.table_def(other, txid).column_index(name).is_some());
+        if definition.columns()[index].local || other_supplier {
+            continue;
+        }
+        if definition.partition.scheme.is_some_and(|scheme| {
+            scheme.keys[..usize::from(scheme.n_keys)].contains(&(index as u16))
+        }) {
+            return Err(sql_err!(
+                sqlstate::INVALID_TABLE_DEFINITION,
+                "cannot drop column \"{}\" because it is part of the partition key of relation \"{}\"",
+                name,
+                definition.name.as_str()
+            ));
+        }
+        inherited_column_drops(storage, txid, child, name, output)?;
+        output
+            .push(ObjectAddress::new(
+                super::catalog::PG_CLASS_OID,
+                super::catalog::user_table_oid(storage, child),
+                i32::from(definition.attribute_number(index)),
+            ))
+            .map_err(|_| arena_full())?;
+    }
+    Ok(())
+}
+
 /// Whether a direct parent, ordinary or partitioned, supplies the column
 /// `name` (PostgreSQL's `attinhcount > 0`): only an ALTER recursing from
 /// that parent may drop, rename or retype it.
@@ -104576,13 +104685,13 @@ fn alter_table_relation(
                 }
                 AlterAction::SetStatistics { column, target } => {
                     let Some(column) = new_def.column_index(column) else {
-                        return sql_fail(undefined_column(column));
+                        return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                     };
                     new_def.columns[column].statistics_target = *target;
                 }
                 AlterAction::SetStatisticsOptions { column, options } => {
                     let Some(column) = new_def.column_index(column) else {
-                        return sql_fail(undefined_column(column));
+                        return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                     };
                     if let Some(value) = options.n_distinct() {
                         new_def.columns[column]
@@ -104597,7 +104706,7 @@ fn alter_table_relation(
                 }
                 AlterAction::ResetStatisticsOptions { column, options } => {
                     let Some(column) = new_def.column_index(column) else {
-                        return sql_fail(undefined_column(column));
+                        return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                     };
                     if options.n_distinct {
                         new_def.columns[column]
@@ -104615,7 +104724,7 @@ fn alter_table_relation(
                     storage: policy,
                 } => {
                     let Some(column) = new_def.column_index(column) else {
-                        return sql_fail(undefined_column(column));
+                        return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                     };
                     if let Err(error) = ddl::validate_column_storage(
                         new_def.columns[column].ctype,
@@ -104628,7 +104737,7 @@ fn alter_table_relation(
                 }
                 AlterAction::ResetStorage { column } => {
                     let Some(column) = new_def.column_index(column) else {
-                        return sql_fail(undefined_column(column));
+                        return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                     };
                     new_def.columns[column].storage =
                         ddl::default_column_storage(new_def.columns[column].ctype);
@@ -104638,7 +104747,7 @@ fn alter_table_relation(
                     compression,
                 } => {
                     let Some(column) = new_def.column_index(column) else {
-                        return sql_fail(undefined_column(column));
+                        return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                     };
                     if let Err(error) = ddl::validate_column_storage(
                         new_def.columns[column].ctype,
@@ -104651,7 +104760,7 @@ fn alter_table_relation(
                 }
                 AlterAction::SetIdentityMode { column, always } => {
                     let Some(column) = new_def.column_index(column) else {
-                        return sql_fail(undefined_column(column));
+                        return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                     };
                     if let Some(message) = identity_mode_restriction {
                         return sql_fail(sql_err!(
@@ -104678,7 +104787,7 @@ fn alter_table_relation(
                 }
                 AlterAction::AlterIdentitySequence { column, options } => {
                     let Some(column) = new_def.column_index(column) else {
-                        return sql_fail(undefined_column(column));
+                        return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                     };
                     if !new_def.columns[column].is_identity {
                         return sql_fail(sql_err!(
@@ -104979,7 +105088,7 @@ fn alter_table_relation(
                 storage: policy,
             } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if let Err(error) = ddl::validate_column_storage(
                     new_def.columns[i].ctype,
@@ -104992,7 +105101,7 @@ fn alter_table_relation(
             }
             AlterAction::ResetStorage { column } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 new_def.columns[i].storage = ddl::default_column_storage(new_def.columns[i].ctype);
             }
@@ -105001,7 +105110,7 @@ fn alter_table_relation(
                 compression,
             } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if let Err(error) = ddl::validate_column_storage(
                     new_def.columns[i].ctype,
@@ -105368,18 +105477,39 @@ fn alter_table_relation(
                 // PostgreSQL reports every object the column's drop reaches
                 // in one notice, before the executors below drop them.
                 let report = match original_index {
-                    Some(original_index) => dependency_report::report_drop(
-                        storage,
-                        txn.txid,
-                        &[ObjectAddress::new(
-                            super::catalog::PG_CLASS_OID,
-                            super::catalog::user_table_oid(storage, table_index),
-                            i32::from(def.attribute_number(original_index)),
-                        )],
-                        *cascade,
-                        arena,
-                        responder,
-                    ),
+                    Some(original_index) => (|| {
+                        let mut originals = ArenaList::new(arena);
+                        // PostgreSQL deletes the inheriting children's
+                        // copies with the column, so a restricted drop
+                        // refuses them together.
+                        if !*cascade
+                            && !statement.only
+                            && inheritance_scope == AlterInheritanceScope::Direct
+                        {
+                            inherited_column_drops(
+                                storage,
+                                txn.txid,
+                                table_index,
+                                original_column.as_str(),
+                                &mut originals,
+                            )?;
+                        }
+                        originals
+                            .push(ObjectAddress::new(
+                                super::catalog::PG_CLASS_OID,
+                                super::catalog::user_table_oid(storage, table_index),
+                                i32::from(def.attribute_number(original_index)),
+                            ))
+                            .map_err(|_| arena_full())?;
+                        dependency_report::report_drop(
+                            storage,
+                            txn.txid,
+                            originals.as_slice(),
+                            *cascade,
+                            arena,
+                            responder,
+                        )
+                    })(),
                     None => Ok(None),
                 };
                 match run_reported_drop(report, responder, |responder| {
@@ -105488,7 +105618,7 @@ fn alter_table_relation(
                 value_text,
             } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if new_def.columns[i].is_identity {
                     return sql_fail(sql_err!(
@@ -105543,7 +105673,7 @@ fn alter_table_relation(
             }
             AlterAction::DropDefault { column } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if new_def.columns[i].is_identity {
                     return sql_fail(sql_err!(
@@ -105574,7 +105704,7 @@ fn alter_table_relation(
             }
             AlterAction::AddIdentity { column, spec } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 let col = &new_def.columns[i];
                 if col.is_identity {
@@ -105633,7 +105763,7 @@ fn alter_table_relation(
             }
             AlterAction::DropIdentity { column, if_exists } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if !new_def.columns[i].is_identity {
                     if *if_exists {
@@ -105685,7 +105815,7 @@ fn alter_table_relation(
             }
             AlterAction::SetIdentityMode { column, always } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if let Some(message) = identity_mode_restriction {
                     return sql_fail(sql_err!(sqlstate::INVALID_TABLE_DEFINITION, "{}", message));
@@ -105702,7 +105832,7 @@ fn alter_table_relation(
             }
             AlterAction::AlterIdentitySequence { column, options } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if !new_def.columns[i].is_identity {
                     return sql_fail(sql_err!(
@@ -105751,7 +105881,7 @@ fn alter_table_relation(
                 expression_text,
             } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if !new_def.columns[i].default.is_generated() {
                     return sql_fail(sql_err!(
@@ -105801,7 +105931,7 @@ fn alter_table_relation(
             }
             AlterAction::DropGeneratedExpression { column, if_exists } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if !new_def.columns[i].default.is_generated() {
                     if *if_exists {
@@ -105843,7 +105973,7 @@ fn alter_table_relation(
             }
             AlterAction::SetNotNull { column } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 // A NULL is caught by the content validation below, against the
                 // rewritten image so it composes with a type change in the same
@@ -105866,7 +105996,7 @@ fn alter_table_relation(
             }
             AlterAction::DropNotNull { column } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 // A primary key implies NOT NULL, whether it rides a column flag
                 // or an explicitly named single-/multi-column key.
@@ -105901,13 +106031,13 @@ fn alter_table_relation(
             }
             AlterAction::SetStatistics { column, target } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 new_def.columns[i].statistics_target = *target;
             }
             AlterAction::SetStatisticsOptions { column, options } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if let Some(value) = options.n_distinct() {
                     new_def.columns[i].statistics_options.set_n_distinct(value);
@@ -105920,7 +106050,7 @@ fn alter_table_relation(
             }
             AlterAction::ResetStatisticsOptions { column, options } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if options.n_distinct {
                     new_def.columns[i].statistics_options.reset_n_distinct();
@@ -105940,7 +106070,7 @@ fn alter_table_relation(
                 using,
             } => {
                 let Some(i) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if inheritance_scope == AlterInheritanceScope::Direct
                     && column_supplied_by_parent(storage, &def, column, txn.txid)
@@ -106501,7 +106631,7 @@ fn alter_table_relation(
             }
             AlterAction::SetNotNullInheritance { column, inherit } => {
                 let Some(column) = new_def.column_index(column) else {
-                    return sql_fail(undefined_column(column));
+                    return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
                 if !new_def.columns[column].not_null.is_required() {
                     return sql_fail(sql_err!(
@@ -108514,6 +108644,17 @@ fn undefined_column(name: &str) -> SqlError {
         sqlstate::UNDEFINED_COLUMN,
         "column \"{}\" does not exist",
         name
+    )
+}
+
+/// PostgreSQL's error for an `ALTER TABLE ... ALTER COLUMN` subcommand that
+/// names a column the relation does not have.
+fn undefined_relation_column(name: &str, relation: &str) -> SqlError {
+    sql_err!(
+        sqlstate::UNDEFINED_COLUMN,
+        "column \"{}\" of relation \"{}\" does not exist",
+        name,
+        relation
     )
 }
 
@@ -111932,6 +112073,8 @@ fn prepare_assignment_cast(
     )
 }
 
+/// The source query's first analysis: PostgreSQL analyses it with the
+/// target in the enclosing range table, out of the query's reach.
 fn prepare_insert_select_casts<'a>(
     statement: &Insert<'_>,
     select: &Select<'_>,
@@ -111943,6 +112086,30 @@ fn prepare_insert_select_casts<'a>(
     let relation = storage
         .resolve_relation(statement.table.schema, statement.table.name, txid)
         .ok_or_else(|| sql_err!(sqlstate::UNDEFINED_TABLE, "relation does not exist"))?;
+    let table = match relation {
+        crate::storage::ResolvedRelation::Table(table) => Some(storage.table_def(table, txid)),
+        _ => None,
+    };
+    crate::sql::column_suggestion::with_insert_target(
+        statement.alias.unwrap_or(statement.table.name),
+        table.as_ref().map_or(&[][..], |table| table.columns()),
+        || {
+            prepare_insert_select_casts_for(
+                statement, select, storage, txid, arena, outer, relation,
+            )
+        },
+    )
+}
+
+fn prepare_insert_select_casts_for<'a>(
+    statement: &Insert<'_>,
+    select: &Select<'_>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'_>>,
+    relation: crate::storage::ResolvedRelation,
+) -> Result<&'a [PlannedAssignmentCast<'a>], SqlError> {
     let (table_definition, view_definition) = match relation {
         crate::storage::ResolvedRelation::Table(table) => {
             (Some(storage.table_def(table, txid)), None)

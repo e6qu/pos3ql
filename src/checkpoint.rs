@@ -1582,7 +1582,7 @@ pub(crate) struct Checkpointer {
     /// fallible row and value-index write succeeds.
     slice_scratch: SlotList,
     /// Pre-reserved scratch for cold commit replay and object deletion batches.
-    commit_scratch: Vec<StackStr<64>>,
+    commit_scratch: Vec<(CommitBatchId, StackStr<64>)>,
     backup_scratch: Vec<StackStr<BACKUP_NAME_BYTES>>,
     file_backup_scratch: Vec<StackStr<BACKUP_NAME_BYTES>>,
     file_backup_roster_loaded: bool,
@@ -1785,7 +1785,8 @@ impl Checkpointer {
             + config.checkpoint_live_blocks * core::mem::size_of::<(BlockId, Option<BlockType>)>()
             + config.checkpoint_garbage_batch_objects
                 * (core::mem::size_of::<StackStr<80>>() + 2 * core::mem::size_of::<StackStr<64>>())
-            + config.checkpoint_commit_batches * core::mem::size_of::<StackStr<64>>()
+            + config.checkpoint_commit_batches
+                * core::mem::size_of::<(CommitBatchId, StackStr<64>)>()
             + 3 * config.max_backups * core::mem::size_of::<StackStr<BACKUP_NAME_BYTES>>()
             + core::mem::size_of::<bool>()
             + config.checkpoint_merge_entries * core::mem::size_of::<(SstKey, u8)>()
@@ -3749,11 +3750,14 @@ impl Checkpointer {
                     "commit descriptor does not match its head",
                 ));
             }
-            self.commit_scratch.push(crate::stack_format!(
-                64,
-                "commits/{:020}-{:08x}.batch",
-                current.first_lsn,
-                current.digest
+            self.commit_scratch.push((
+                current,
+                crate::stack_format!(
+                    64,
+                    "commits/{:020}-{:08x}.batch",
+                    current.first_lsn,
+                    current.digest
+                ),
             ));
             batch = previous;
             // A batch is identified by its first record, not its last. The
@@ -3764,8 +3768,13 @@ impl Checkpointer {
                 break;
             }
         }
+        // Every batch is checked whole against its identity before startup
+        // admits writes: the caller applies nothing until replay returns.
+        let mut previous_lsn = 0u64;
         for index in (0..self.commit_scratch.len()).rev() {
-            let key = self.commit_scratch[index];
+            let (identity, key) = self.commit_scratch[index];
+            let mut digest = crate::wal::crc32c::Crc32c::new();
+            let mut first_record = true;
             // Ranged, buffer-sized windows: a segment is one committed WAL
             // batch, whose size is bounded by wal_buffer_bytes — which may
             // exceed the response buffer. An unranged GET would upload fine
@@ -3793,24 +3802,43 @@ impl Checkpointer {
                     break;
                 }
                 // Records are the same framed format as the local journal.
-                let consumed = replay_segment_bytes(body, floor, &mut apply)
-                    .map_err(CheckpointSetupError::Replay)?;
+                let consumed = replay_segment_bytes(
+                    body,
+                    floor,
+                    SegmentOrder {
+                        first_lsn: identity.first_lsn,
+                        first_record: &mut first_record,
+                        previous_lsn: &mut previous_lsn,
+                    },
+                    &mut apply,
+                )?;
+                digest.update(&body[..consumed]);
+                let whole = body.len() < self.client.response_capacity();
+                if whole && consumed < body.len() {
+                    // An uploaded batch is immutable and whole, so bytes that
+                    // do not frame a record are damage, not a torn tail.
+                    return Err(CheckpointSetupError::Corrupt(
+                        "commit batch ends inside a WAL record",
+                    ));
+                }
                 if consumed == 0 {
-                    if body.len() < self.client.response_capacity() {
-                        // A trailing partial record (torn upload tail): the
-                        // local-journal replay rule — stop at the first
-                        // invalid record — applies here too.
-                        break;
-                    }
                     return Err(CheckpointSetupError::ObjectStore(format!(
                         "commit record in {} exceeds object_store_response_bytes; raise it past wal_buffer_bytes",
                         key.as_str()
                     )));
                 }
                 offset += consumed as u64;
-                if body.len() < self.client.response_capacity() {
+                if whole {
                     break;
                 }
+            }
+            if first_record {
+                return Err(CheckpointSetupError::Corrupt("commit batch is empty"));
+            }
+            if digest.finish() != identity.digest {
+                return Err(CheckpointSetupError::Corrupt(
+                    "commit batch does not match its digest",
+                ));
             }
         }
         Ok(())
@@ -16845,17 +16873,25 @@ fn object_store_to_sql(e: ObjectError) -> SqlError {
     sql_err!(SQLSTATE_IO, "{}", e)
 }
 
-/// Parses framed WAL records from an uploaded segment (same layout as the
-/// local journal: crc u32 | len u32 | lsn u64 | payload) and applies each
-/// with lsn > floor. Returns the highest LSN seen.
-/// Replays the complete records in `bytes`, returning (highest applied LSN,
-/// bytes consumed) — a trailing partial record is left for the caller's next
-/// window to re-fetch whole.
+/// Where a commit batch's records must fall: the first at the batch's own
+/// LSN, and each after every record of the batches before it.
+struct SegmentOrder<'a> {
+    first_lsn: u64,
+    first_record: &'a mut bool,
+    previous_lsn: &'a mut u64,
+}
+
+/// Replays the complete records in `bytes` (the local journal's framing:
+/// crc u32 | len u32 | lsn u64 | payload), applying each past `floor`, and
+/// returns the bytes consumed. A trailing partial record is left for the
+/// caller's next window to re-fetch whole; a record whose checksum fails or
+/// whose LSN is out of order is corrupt.
 fn replay_segment_bytes(
     bytes: &[u8],
     floor: u64,
+    order: SegmentOrder<'_>,
     apply: &mut impl FnMut(u64, &[u8]) -> Result<(), SqlError>,
-) -> Result<usize, SqlError> {
+) -> Result<usize, CheckpointSetupError> {
     const HEADER_LEN: usize = 24;
     let mut at = 0usize;
     while at + HEADER_LEN <= bytes.len() {
@@ -16867,12 +16903,25 @@ fn replay_segment_bytes(
             break;
         }
         if crate::wal::crc32c::crc32c(&bytes[at + 4..at + total]) != stored_crc {
-            break;
+            return Err(CheckpointSetupError::Corrupt(
+                "commit batch record fails its checksum",
+            ));
         }
+        if core::mem::take(order.first_record) && lsn != order.first_lsn {
+            return Err(CheckpointSetupError::Corrupt(
+                "commit batch does not start at its first LSN",
+            ));
+        }
+        if lsn <= *order.previous_lsn {
+            return Err(CheckpointSetupError::Corrupt(
+                "commit batch records are out of LSN order",
+            ));
+        }
+        *order.previous_lsn = lsn;
         if lsn > floor {
             // Hand over from the kind byte (offset 16) to end of record;
             // decode_record skips the kind + 7 pad bytes.
-            apply(lsn, &bytes[at + 16..at + total])?;
+            apply(lsn, &bytes[at + 16..at + total]).map_err(CheckpointSetupError::Replay)?;
         }
         at += total;
     }
@@ -16884,6 +16933,8 @@ pub enum CheckpointSetupError {
     Budget(BudgetError),
     ObjectStore(String),
     Corrupt(&'static str),
+    /// The local journal's record at this LSN differs from the published one.
+    StaleJournal(u64),
     Replay(SqlError),
 }
 
@@ -16893,6 +16944,10 @@ impl std::fmt::Display for CheckpointSetupError {
             Self::Budget(e) => write!(f, "checkpoint: {e}"),
             Self::ObjectStore(what) => write!(f, "checkpoint: {what}"),
             Self::Corrupt(what) => write!(f, "checkpoint: corrupt bucket state: {what}"),
+            Self::StaleJournal(lsn) => write!(
+                f,
+                "checkpoint: stale local journal: its record at LSN {lsn} differs from the published commit history"
+            ),
             Self::Replay(e) => write!(f, "checkpoint: wal replay failed: {}", e.message.as_str()),
         }
     }
@@ -23575,7 +23630,7 @@ mod stored_dependency_tests {
         commit.checkpoint_commit_batches += 1;
         assert_eq!(
             Checkpointer::budget_bytes(&commit) - base_bytes,
-            core::mem::size_of::<StackStr<64>>()
+            core::mem::size_of::<(CommitBatchId, StackStr<64>)>()
         );
 
         let mut backups = base.clone();

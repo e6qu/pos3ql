@@ -17,6 +17,7 @@ pub(crate) enum StorageSetupError {
     Configuration(crate::config::ConfigError),
     LeasePool(crate::mem::lease_pool::LeaseSetupError),
     ValueIndex(crate::mem::value_index::ValueIndexSetupError),
+    PendingKeys(super::pending_keys::PendingKeySetupError),
     Metadata(SqlError),
     CatalogIdentitySpaceExhausted,
 }
@@ -51,6 +52,15 @@ impl From<crate::mem::value_index::ValueIndexSetupError> for StorageSetupError {
     }
 }
 
+impl From<super::pending_keys::PendingKeySetupError> for StorageSetupError {
+    fn from(error: super::pending_keys::PendingKeySetupError) -> Self {
+        match error {
+            super::pending_keys::PendingKeySetupError::Budget(error) => Self::Budget(error),
+            error => Self::PendingKeys(error),
+        }
+    }
+}
+
 impl std::fmt::Display for StorageSetupError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -58,6 +68,7 @@ impl std::fmt::Display for StorageSetupError {
             Self::Configuration(error) => write!(formatter, "{error}"),
             Self::LeasePool(error) => write!(formatter, "{error}"),
             Self::ValueIndex(error) => write!(formatter, "{error}"),
+            Self::PendingKeys(error) => write!(formatter, "{error}"),
             Self::Metadata(error) => write!(formatter, "{}", error.message.as_str()),
             Self::CatalogIdentitySpaceExhausted => {
                 formatter.write_str("catalog reference identity space exhausted")
@@ -73,6 +84,7 @@ impl std::error::Error for StorageSetupError {
             Self::Configuration(error) => Some(error),
             Self::LeasePool(error) => Some(error),
             Self::ValueIndex(error) => Some(error),
+            Self::PendingKeys(error) => Some(error),
             Self::Metadata(_) => None,
             Self::CatalogIdentitySpaceExhausted => None,
         }

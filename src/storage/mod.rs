@@ -184,6 +184,10 @@ pub(crate) use row_cleanup::{
     EntryCleanup, HeapCleanup, MaintenanceMode, MaintenanceStep, RowCleanup, RowCleanupTarget,
     RowCleanupTask,
 };
+mod pending_keys;
+#[cfg(test)]
+pub(crate) use pending_keys::PENDING_KEY_ROWS_READ;
+pub(crate) use pending_keys::PendingKeySignature;
 mod row_cleanup;
 mod row_identities;
 mod row_images;
@@ -4042,6 +4046,8 @@ struct PendingVersionSlot {
     previous: Option<usize>,
     change: PendingChange,
     prepared_keys: Option<key_preparation::PreparedRowKeyImage>,
+    /// This version's entries in the pending key index.
+    keys: u32,
 }
 
 /// An append that rollback may remove only while it remains the row's head.
@@ -5989,6 +5995,18 @@ pub(crate) fn policy_role_budget_bytes(config: &Config) -> usize {
 
 pub(crate) fn pending_row_version_capacity(config: &Config) -> usize {
     catalog_transaction_capacity(config).saturating_mul(config.txn_rows)
+}
+
+/// One entry per pending row version: a version holds one for each probed
+/// key of its table, and transactions rarely fill `txn_rows` together.
+pub(crate) fn pending_key_entry_capacity(config: &Config) -> usize {
+    pending_row_version_capacity(config)
+}
+
+/// Each value-index binding's key, and one superseded key per binding whose
+/// table shape changed while rows were pending.
+pub(crate) fn pending_key_registration_capacity(config: &Config) -> usize {
+    config.max_value_indexes.saturating_mul(2)
 }
 
 pub(crate) fn committed_row_version_capacity(config: &Config) -> usize {
@@ -10768,7 +10786,6 @@ struct RoutineInputSignature {
     argument_count: usize,
     parameters: [RoutineParameterDef; MAX_ROUTINE_ARGUMENTS],
     parameter_count: usize,
-    is_procedure: bool,
 }
 
 impl RoutineInputSignature {
@@ -10776,7 +10793,6 @@ impl RoutineInputSignature {
         let arguments = routine.arguments_for(txid);
         let parameters = routine.parameters_for(txid);
         let mut signature = Self {
-            is_procedure: matches!(routine.kind_for(txid), RoutineKind::Procedure),
             arguments: [RoutineArgumentDef::EMPTY; MAX_ROUTINE_ARGUMENTS],
             argument_count: arguments.len(),
             parameters: [RoutineParameterDef::EMPTY; MAX_ROUTINE_ARGUMENTS],
@@ -11053,20 +11069,28 @@ impl Iterator for SequenceIter<'_> {
     }
 }
 
-struct TriggerIter<'a> {
+/// Trigger definitions `accepts`, copied only once accepted: callers scan
+/// every trigger for each statement and row they fire. `accepts` runs under
+/// the trigger catalog lock and must not take another catalog's.
+struct TriggerIter<'a, F> {
     catalog: &'a Mutex<TriggerCatalog>,
     next_slot: usize,
+    accepts: F,
 }
 
-impl Iterator for TriggerIter<'_> {
+impl<F: FnMut(&TriggerDef) -> bool> Iterator for TriggerIter<'_, F> {
     type Item = (usize, TriggerDef);
 
     fn next(&mut self) -> Option<Self::Item> {
         let catalog = self.catalog.lock().expect("trigger catalog lock poisoned");
-        let slot = self.next_slot;
-        let definition = catalog.definitions.get(slot).copied()?;
-        self.next_slot += 1;
-        Some((slot, definition))
+        while let Some(definition) = catalog.definitions.get(self.next_slot) {
+            let slot = self.next_slot;
+            self.next_slot += 1;
+            if (self.accepts)(definition) {
+                return Some((slot, *definition));
+            }
+        }
+        None
     }
 }
 
@@ -13054,6 +13078,20 @@ impl DomainDef {
 
     pub fn checks(&self) -> &[CheckConstraint] {
         &self.checks[..self.n_checks]
+    }
+
+    /// The schema and name `txid` resolves this domain by, read in place:
+    /// a name lookup copies no definition.
+    pub(crate) fn identity_for(&self, txid: u32) -> (SqlName, SqlName) {
+        match self
+            .pending_definition
+            .as_ref()
+            .filter(|pending| pending.txid == txid)
+            .and_then(|pending| pending.identity)
+        {
+            Some(identity) => (identity.schema, identity.name),
+            None => (self.schema, self.name),
+        }
     }
 
     pub(crate) fn definition_for(&self, txid: u32) -> Self {
@@ -24148,6 +24186,10 @@ impl Storage {
             SpillRootRegistry::budget_bytes(config),
             QueryRootPool::budget_bytes(config),
             pending_row_version_capacity(config).saturating_mul(size_of::<PendingVersionSlot>()),
+            pending_keys::PendingKeyIndex::budget_bytes(
+                pending_key_entry_capacity(config),
+                pending_key_registration_capacity(config),
+            ),
             Self::table_definition_image_budget_bytes(config),
             committed_row_version_capacity(config)
                 .saturating_mul(size_of::<CommittedVersionSlot>()),
@@ -30163,19 +30205,41 @@ impl Storage {
         let slot = object.slot as usize;
         match object.class {
             AccessClass::Table => self.tables[slot].visible_to(txid),
-            AccessClass::View => self.view(slot).visible_to(txid),
-            AccessClass::MaterializedView => self.matview(slot).visible_to(txid),
-            AccessClass::Sequence => self.sequence(slot).visible_to(txid),
+            // Definitions are read in place: catalog snapshots ask for every
+            // object's visibility.
+            AccessClass::View => self.view_rule_catalog().views[slot].visible_to(txid),
+            AccessClass::MaterializedView => self.matview_catalog()[slot].visible_to(txid),
+            AccessClass::Sequence => self.sequence_catalog().definitions[slot].visible_to(txid),
             AccessClass::Schema => self.schema_def(slot).visible_to(txid),
-            AccessClass::Domain => self.domain(slot).visible_to(txid),
+            AccessClass::Domain => self
+                .type_catalog
+                .lock()
+                .expect("type catalog lock poisoned")
+                .domains[slot]
+                .visible_to(txid),
             AccessClass::Enum => self.enum_for(slot, txid).visible_to(txid),
-            AccessClass::Index => self.index(slot).visible_to(txid),
+            AccessClass::Index => self.index_catalog()[slot].visible_to(txid),
             AccessClass::Routine => self.routine_visible_to(slot, txid),
-            AccessClass::Composite => self.composite(slot).visible_to(txid),
+            AccessClass::Composite => self
+                .type_catalog
+                .lock()
+                .expect("type catalog lock poisoned")
+                .composites[slot]
+                .visible_to(txid),
             AccessClass::Tablespace => self.tablespace(slot).visible_to(txid),
-            AccessClass::Statistics => self.extended_statistics(slot).visible_to(txid),
-            AccessClass::Extension => self.extension(slot).visible_to(txid),
-            AccessClass::Trigger => self.trigger(slot).visible_to(txid),
+            AccessClass::Statistics => self
+                .extended_statistics_catalog
+                .lock()
+                .expect("extended-statistics catalog lock poisoned")
+                .definitions[slot]
+                .visible_to(txid),
+            AccessClass::Extension => self.extension_catalog().definitions[slot].visible_to(txid),
+            AccessClass::Trigger => self
+                .trigger_catalog
+                .lock()
+                .expect("trigger catalog lock poisoned")
+                .definitions[slot]
+                .visible_to(txid),
             AccessClass::EventTrigger => self.event_trigger(slot).visible_to(txid),
             AccessClass::Database => self.database(slot).visible_to(txid),
             AccessClass::LargeObject => self.large_object(slot).visible_to(txid),
@@ -30213,18 +30277,44 @@ impl Storage {
         let slot = usize::from(object.slot);
         match object.class {
             AccessClass::Table => Some(self.tables[slot].database()),
-            AccessClass::View => Some(self.view(slot).database),
-            AccessClass::MaterializedView => Some(self.matview(slot).database),
-            AccessClass::Sequence => Some(self.sequence(slot).database),
+            // Definitions are read in place: catalog snapshots ask for every
+            // object's database.
+            AccessClass::View => Some(self.view_rule_catalog().views[slot].database),
+            AccessClass::MaterializedView => Some(self.matview_catalog()[slot].database),
+            AccessClass::Sequence => Some(self.sequence_catalog().definitions[slot].database),
             AccessClass::Schema => Some(self.schema_def(slot).database),
-            AccessClass::Domain => Some(self.domain(slot).database),
+            AccessClass::Domain => Some(
+                self.type_catalog
+                    .lock()
+                    .expect("type catalog lock poisoned")
+                    .domains[slot]
+                    .database,
+            ),
             AccessClass::Enum => Some(self.enum_for(slot, 0).database),
-            AccessClass::Index => Some(self.index(slot).database),
+            AccessClass::Index => Some(self.index_catalog()[slot].database),
             AccessClass::Routine => Some(self.routine_database(slot)),
-            AccessClass::Composite => Some(self.composite(slot).database),
-            AccessClass::Statistics => Some(self.extended_statistics(slot).database),
-            AccessClass::Extension => Some(self.extension(slot).database),
-            AccessClass::Trigger => Some(self.trigger(slot).database),
+            AccessClass::Composite => Some(
+                self.type_catalog
+                    .lock()
+                    .expect("type catalog lock poisoned")
+                    .composites[slot]
+                    .database,
+            ),
+            AccessClass::Statistics => Some(
+                self.extended_statistics_catalog
+                    .lock()
+                    .expect("extended-statistics catalog lock poisoned")
+                    .definitions[slot]
+                    .database,
+            ),
+            AccessClass::Extension => Some(self.extension_catalog().definitions[slot].database),
+            AccessClass::Trigger => Some(
+                self.trigger_catalog
+                    .lock()
+                    .expect("trigger catalog lock poisoned")
+                    .definitions[slot]
+                    .database,
+            ),
             AccessClass::EventTrigger => Some(self.event_trigger(slot).database),
             AccessClass::LargeObject => Some(self.large_object(slot).database),
             AccessClass::ForeignDataWrapper => {
@@ -30286,13 +30376,8 @@ impl Storage {
             }
             AccessClass::Domain => {
                 let created_at = self.domain(source_slot).created_at;
-                DomainIter {
-                    catalog: &self.type_catalog,
-                    next_slot: 0,
-                }
-                .find_map(|(slot, candidate)| {
-                    (candidate.database == target_database && candidate.created_at == created_at)
-                        .then_some(slot)
+                self.domain_position(|candidate| {
+                    candidate.database == target_database && candidate.created_at == created_at
                 })?
             }
             AccessClass::Enum => {
@@ -30360,11 +30445,12 @@ impl Storage {
                 TriggerIter {
                     catalog: &self.trigger_catalog,
                     next_slot: 0,
+                    accepts: |candidate: &TriggerDef| {
+                        candidate.database == target_database && candidate.created_at == created_at
+                    },
                 }
-                .find_map(|(slot, candidate)| {
-                    (candidate.database == target_database && candidate.created_at == created_at)
-                        .then_some(slot)
-                })?
+                .next()?
+                .0
             }
             AccessClass::EventTrigger => {
                 let created_at = self.event_trigger(source_slot).created_at;
@@ -30623,21 +30709,21 @@ impl Storage {
         TriggerIter {
             catalog: &self.trigger_catalog,
             next_slot: 0,
+            accepts: |trigger: &TriggerDef| trigger.ddl_state.committed_exists(),
         }
+        // Temporary relations are read outside the trigger catalog lock.
         .filter(|(_, value)| {
-            value.ddl_state.committed_exists()
-                && !matches!(
-                    value.target,
-                    TriggerTarget::Table(table)
-                        if self.table_def(usize::from(table), 0).persistence
-                            == RelationPersistence::Temporary
-                )
-                && !matches!(
-                    value.target,
-                    TriggerTarget::View(view)
-                        if self.view(usize::from(view)).persistence
-                            == RelationPersistence::Temporary
-                )
+            !matches!(
+                value.target,
+                TriggerTarget::Table(table)
+                    if self.table_def(usize::from(table), 0).persistence
+                        == RelationPersistence::Temporary
+            ) && !matches!(
+                value.target,
+                TriggerTarget::View(view)
+                    if self.view(usize::from(view)).persistence
+                        == RelationPersistence::Temporary
+            )
         })
     }
 
@@ -38638,6 +38724,19 @@ impl Storage {
             generation: publication.generation,
         };
         Ok((target, self.row_walks.retain(&table.rows)?))
+    }
+
+    /// The table incarnation and row layout a metadata walk's point reads
+    /// validate.
+    fn metadata_walk_target(&self, table_slot: usize) -> row_walks::RowMetadataTarget {
+        let table = &self.tables[table_slot];
+        let definition = table.definition.read();
+        let publication = table.publication();
+        row_walks::RowMetadataTarget::Captured {
+            table: table_slot,
+            created_at: definition.identity.created_at,
+            generation: publication.generation,
+        }
     }
 
     fn retain_checkpoint_rowids(
@@ -48562,37 +48661,25 @@ impl Storage {
             .map(|slot| self.domain_for(slot, txid))
     }
 
+    /// The first domain slot `accepts`, read in place under one hold of the
+    /// type catalog. `accepts` must not reach the type catalog.
+    fn domain_position(&self, accepts: impl FnMut(&DomainDef) -> bool) -> Option<usize> {
+        let catalog = self
+            .type_catalog
+            .lock()
+            .expect("type catalog lock poisoned");
+        catalog.domains.iter().position(accepts)
+    }
+
     fn find_domain_slot(&self, qualifier: Option<&str>, name: &str, txid: u32) -> Option<usize> {
         if let Some(schema) = qualifier {
-            return DomainIter {
-                catalog: &self.type_catalog,
-                next_slot: 0,
-            }
-            .find_map(|(slot, d)| {
-                let definition = d.definition_for(txid);
-                (d.database == current_database()
-                    && d.visible_to(txid)
-                    && definition.schema.as_str() == schema
-                    && definition.name.as_str() == name)
-                    .then_some(slot)
-            });
+            return self.domain_slot(schema, name, txid);
         }
         for entry in self.path().entries() {
             if let PathEntry::Schema(slot) = entry {
                 let schema = self.schema_def_for(*slot as usize, txid).name;
-                if let Some(i) = (DomainIter {
-                    catalog: &self.type_catalog,
-                    next_slot: 0,
-                })
-                .find_map(|(slot, d)| {
-                    let definition = d.definition_for(txid);
-                    (d.database == current_database()
-                        && d.visible_to(txid)
-                        && definition.schema.as_str() == schema.as_str()
-                        && definition.name.as_str() == name)
-                        .then_some(slot)
-                }) {
-                    return Some(i);
+                if let Some(slot) = self.domain_slot(schema.as_str(), name, txid) {
+                    return Some(slot);
                 }
             }
         }
@@ -48610,31 +48697,31 @@ impl Storage {
     /// for enforcing a column's domain constraints, where the column stores
     /// only the domain's name.
     pub fn domain_by_name(&self, name: &str, txid: u32) -> Option<DomainDef> {
-        DomainIter {
-            catalog: &self.type_catalog,
-            next_slot: 0,
-        }
-        .find_map(|(_, domain)| {
-            (domain.database == current_database()
-                && domain.visible_to(txid)
-                && domain.definition_for(txid).name.as_str() == name)
-                .then(|| domain.definition_for(txid))
-        })
+        let database = current_database();
+        let catalog = self
+            .type_catalog
+            .lock()
+            .expect("type catalog lock poisoned");
+        catalog
+            .domains
+            .iter()
+            .find(|domain| {
+                domain.database == database
+                    && domain.visible_to(txid)
+                    && domain.identity_for(txid).1.as_str() == name
+            })
+            .map(|domain| domain.definition_for(txid))
     }
 
     /// The domain named `(schema, name)` visible to `txid`, by slot.
     pub fn domain_slot(&self, schema: &str, name: &str, txid: u32) -> Option<usize> {
-        DomainIter {
-            catalog: &self.type_catalog,
-            next_slot: 0,
-        }
-        .find_map(|(slot, d)| {
-            let definition = d.definition_for(txid);
-            (d.database == current_database()
-                && d.visible_to(txid)
-                && definition.schema.as_str() == schema
-                && definition.name.as_str() == name)
-                .then_some(slot)
+        let database = current_database();
+        self.domain_position(|domain| {
+            let (domain_schema, domain_name) = domain.identity_for(txid);
+            domain.database == database
+                && domain.visible_to(txid)
+                && domain_schema.as_str() == schema
+                && domain_name.as_str() == name
         })
     }
 
@@ -48648,19 +48735,16 @@ impl Storage {
         txid: u32,
     ) -> Option<usize> {
         self.domain_slot(schema, name, txid).or_else(|| {
-            DomainIter {
-                catalog: &self.type_catalog,
-                next_slot: 0,
-            }
-            .find_map(|(slot, domain)| {
-                (domain.database == current_database()
+            let database = current_database();
+            self.domain_position(|domain| {
+                domain.database == database
                     && domain.visible_to(txid)
                     && domain.schema.as_str() == schema
                     && domain.name.as_str() == name
                     && domain
                         .pending_definition
-                        .is_some_and(|pending| pending.txid == txid && pending.identity.is_some()))
-                .then_some(slot)
+                        .as_ref()
+                        .is_some_and(|pending| pending.txid == txid && pending.identity.is_some())
             })
         })
     }
@@ -48757,7 +48841,11 @@ impl Storage {
     }
 
     pub(crate) fn domain_slot_visible_to(&self, slot: usize, txid: u32) -> bool {
-        let domain = self.domain(slot);
+        let catalog = self
+            .type_catalog
+            .lock()
+            .expect("type catalog lock poisoned");
+        let domain = &catalog.domains[slot];
         domain.database == current_database() && domain.visible_to(txid)
     }
 
@@ -50914,6 +51002,23 @@ impl Storage {
         }
     }
 
+    /// The first routine slot from `start` that `accepts`, read in place
+    /// under one hold of the routine catalog. A definition holds a hundred
+    /// parameters, its result columns and its body, so a lookup copies none.
+    /// `accepts` must not reach the routine catalog.
+    fn routine_position_from(
+        &self,
+        start: usize,
+        accepts: impl FnMut(&RoutineDef) -> bool,
+    ) -> Option<usize> {
+        let catalog = self.routines.lock().expect("routine catalog lock poisoned");
+        catalog
+            .iter()
+            .skip(start)
+            .position(accepts)
+            .map(|position| start + position)
+    }
+
     pub(crate) fn routine_identity_for(
         &self,
         slot: usize,
@@ -50948,6 +51053,20 @@ impl Storage {
             && defined.iter().zip(arguments).all(|(defined, argument)| {
                 defined.ctype == argument.ctype && defined.user_type == argument.user_type
             })
+    }
+
+    /// Argument `index` of a visible routine as `txid` sees it, read in place.
+    pub(crate) fn routine_argument_for(
+        &self,
+        slot: usize,
+        txid: u32,
+        index: usize,
+    ) -> Option<RoutineArgumentDef> {
+        let catalog = self.routines.lock().expect("routine catalog lock poisoned");
+        let routine = catalog.get(slot)?;
+        (routine.database == current_database() && routine.visible_to(txid))
+            .then(|| routine.arguments_for(txid).get(index).copied())
+            .flatten()
     }
 
     pub(crate) fn routine_slot_visible_to(&self, slot: usize, txid: u32) -> bool {
@@ -52221,19 +52340,18 @@ impl Storage {
         argument_types: &[ColType],
         txid: u32,
     ) -> Option<usize> {
-        self.routine_entries().find_map(|(slot, routine)| {
-            let definition = routine.definition_for(txid);
-            (routine.database == current_database()
+        let database = current_database();
+        self.routine_position_from(0, |routine| {
+            let arguments = routine.arguments_for(txid);
+            routine.database == database
                 && routine.visible_to(txid)
-                && definition.schema_for(txid).as_str() == schema
-                && definition.name_for(txid).as_str() == name
-                && definition.argument_count == argument_types.len()
-                && definition
-                    .arguments()
+                && routine.schema_for(txid).as_str() == schema
+                && routine.name_for(txid).as_str() == name
+                && arguments.len() == argument_types.len()
+                && arguments
                     .iter()
                     .zip(argument_types)
-                    .all(|(argument, ctype)| argument.ctype == *ctype))
-            .then_some(slot)
+                    .all(|(argument, ctype)| argument.ctype == *ctype)
         })
     }
 
@@ -52279,51 +52397,59 @@ impl Storage {
         name: &str,
         txid: u32,
     ) -> Result<Option<usize>, ()> {
-        let mut found = None;
-        for (slot, routine) in self.routine_entries() {
-            if routine.database != current_database()
-                || !routine.visible_to(txid)
-                || routine.schema_for(txid).as_str() != schema
-                || routine.name_for(txid).as_str() != name
-            {
-                continue;
-            }
-            if found.replace(slot).is_some() {
-                return Err(());
-            }
+        let database = current_database();
+        let named = |routine: &RoutineDef| {
+            routine.database == database
+                && routine.visible_to(txid)
+                && routine.schema_for(txid).as_str() == schema
+                && routine.name_for(txid).as_str() == name
+        };
+        let Some(found) = self.routine_position_from(0, named) else {
+            return Ok(None);
+        };
+        if self.routine_position_from(found + 1, named).is_some() {
+            return Err(());
         }
-        Ok(found)
+        Ok(Some(found))
     }
 
     /// The schema of the first visible user routine named `name` in the
     /// current database, in catalog order.
     pub(crate) fn visible_routine_schema(&self, name: &str, txid: u32) -> Option<SqlName> {
-        self.routine_entries().find_map(|(_, routine)| {
-            (routine.database == current_database()
-                && routine.visible_to(txid)
-                && routine.name_for(txid).as_str() == name)
-                .then(|| routine.schema_for(txid))
-        })
+        let database = current_database();
+        let catalog = self.routines.lock().expect("routine catalog lock poisoned");
+        catalog
+            .iter()
+            .find(|routine| {
+                routine.database == database
+                    && routine.visible_to(txid)
+                    && routine.name_for(txid).as_str() == name
+            })
+            .map(|routine| routine.schema_for(txid))
     }
 
     /// Whether a visible user routine of any schema with this name is volatile.
     pub(crate) fn has_volatile_routine_named(&self, name: &str, txid: u32) -> bool {
-        self.routine_entries().any(|(slot, routine)| {
-            routine.database == current_database()
+        let database = current_database();
+        self.routine_position_from(0, |routine| {
+            routine.database == database
                 && routine.visible_to(txid)
                 && routine.name_for(txid).as_str() == name
-                && self.routine_for(slot, txid).attributes.volatility == RoutineVolatility::Volatile
+                && routine.attributes_for(txid).volatility == RoutineVolatility::Volatile
         })
+        .is_some()
     }
 
     /// Whether a visible routine with this name returns a set.
     pub(crate) fn has_set_returning_routine_named(&self, name: &str, txid: u32) -> bool {
-        self.routine_entries().any(|(slot, routine)| {
-            routine.database == current_database()
+        let database = current_database();
+        self.routine_position_from(0, |routine| {
+            routine.database == database
                 && routine.visible_to(txid)
                 && routine.name_for(txid).as_str() == name
-                && self.routine_for(slot, txid).kind.is_set_returning()
+                && routine.kind_for(txid).is_set_returning()
         })
+        .is_some()
     }
 
     /// Visible routines with this schema and name, in catalog order.
@@ -52333,12 +52459,17 @@ impl Storage {
         name: &'s str,
         txid: u32,
     ) -> impl Iterator<Item = usize> + 's {
-        self.routine_entries().filter_map(move |(slot, routine)| {
-            (routine.database == current_database()
-                && routine.visible_to(txid)
-                && routine.schema_for(txid).as_str() == schema
-                && routine.name_for(txid).as_str() == name)
-                .then_some(slot)
+        let database = current_database();
+        let mut next = 0;
+        core::iter::from_fn(move || {
+            let slot = self.routine_position_from(next, |routine| {
+                routine.database == database
+                    && routine.visible_to(txid)
+                    && routine.schema_for(txid).as_str() == schema
+                    && routine.name_for(txid).as_str() == name
+            })?;
+            next = slot + 1;
+            Some(slot)
         })
     }
 
@@ -52991,15 +53122,16 @@ impl Storage {
         table: usize,
         txid: u32,
     ) -> impl Iterator<Item = (usize, TriggerDef)> + '_ {
+        let database = current_database();
         TriggerIter {
             catalog: &self.trigger_catalog,
             next_slot: 0,
+            accepts: move |trigger: &TriggerDef| {
+                trigger.database == database
+                    && trigger.visible_to(txid)
+                    && trigger.target == TriggerTarget::Table(table as u16)
+            },
         }
-        .filter(move |(_, trigger)| {
-            trigger.database == current_database()
-                && trigger.visible_to(txid)
-                && trigger.target == TriggerTarget::Table(table as u16)
-        })
         .map(move |(slot, trigger)| (slot, trigger.effective_to(txid)))
     }
 
@@ -53008,15 +53140,16 @@ impl Storage {
         view: usize,
         txid: u32,
     ) -> impl Iterator<Item = (usize, TriggerDef)> + '_ {
+        let database = current_database();
         TriggerIter {
             catalog: &self.trigger_catalog,
             next_slot: 0,
+            accepts: move |trigger: &TriggerDef| {
+                trigger.database == database
+                    && trigger.visible_to(txid)
+                    && trigger.target == TriggerTarget::View(view as u16)
+            },
         }
-        .filter(move |(_, trigger)| {
-            trigger.database == current_database()
-                && trigger.visible_to(txid)
-                && trigger.target == TriggerTarget::View(view as u16)
-        })
         .map(move |(slot, trigger)| (slot, trigger.effective_to(txid)))
     }
 
@@ -53025,8 +53158,8 @@ impl Storage {
         target: TriggerTarget,
         txid: u32,
     ) -> impl Iterator<Item = (usize, TriggerDef)> + '_ {
-        self.triggers_with_slots_visible_to(txid)
-            .filter(move |(_, trigger)| trigger.target == target)
+        self.trigger_metadata_for_target(target, txid)
+            .map(move |(slot, trigger)| (slot, trigger.effective_to(txid)))
     }
 
     pub(crate) fn trigger_metadata_for_target(
@@ -53034,15 +53167,14 @@ impl Storage {
         target: TriggerTarget,
         txid: u32,
     ) -> impl Iterator<Item = (usize, TriggerDef)> + '_ {
+        let database = current_database();
         TriggerIter {
             catalog: &self.trigger_catalog,
             next_slot: 0,
+            accepts: move |trigger: &TriggerDef| {
+                trigger.database == database && trigger.visible_to(txid) && trigger.target == target
+            },
         }
-        .filter(move |(_, trigger)| {
-            trigger.database == current_database()
-                && trigger.visible_to(txid)
-                && trigger.target == target
-        })
     }
 
     pub(crate) fn trigger_for_target(
@@ -53068,13 +53200,14 @@ impl Storage {
         &self,
         txid: u32,
     ) -> impl Iterator<Item = (usize, TriggerDef)> + '_ {
+        let database = current_database();
         TriggerIter {
             catalog: &self.trigger_catalog,
             next_slot: 0,
+            accepts: move |trigger: &TriggerDef| {
+                trigger.database == database && trigger.visible_to(txid)
+            },
         }
-        .filter(move |(_, trigger)| {
-            trigger.database == current_database() && trigger.visible_to(txid)
-        })
         .map(move |(slot, trigger)| (slot, trigger.effective_to(txid)))
     }
 

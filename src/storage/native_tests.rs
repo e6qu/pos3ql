@@ -6457,7 +6457,7 @@ fn event_trigger_catalog_is_synchronized_and_startup_bounded() {
 fn trigger_catalog_is_synchronized_and_startup_bounded() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<Mutex<TriggerCatalog>>();
-    assert_send_sync::<TriggerIter<'_>>();
+    assert_send_sync::<TriggerIter<'_, fn(&TriggerDef) -> bool>>();
     assert_send_sync::<PartitionTriggerStateIter<'_>>();
 
     const WORKERS: usize = 4;

@@ -760,6 +760,32 @@ server under load and checks recovery.
   resumes from its staged journal, as one that finds the WAL upload buffer
   full waits for the pending publication; neither is an error, as in
   PostgreSQL. A server test commits six sessions through one slot.
+- [x] Unique and foreign-key checks read only the uncommitted rows that may
+  hold their key. Each checked row used to read every uncommitted row of its
+  table, so a bulk insert into a keyed table took quadratic time. A pending
+  key index reserved at startup (`src/storage/pending_keys.rs`) now holds,
+  for each key a check probes, the key hash of every uncommitted row
+  version. The entries are owned by their versions and released with them
+  at commit, rollback and savepoint rollback. A rollback that exposes an
+  image older than the key's first probe rebuilds the key, and every
+  candidate row is compared by its bytes. Unit tests count the rows a
+  check reads: inserting 800 rows after 400 reads at most twice as many,
+  in both transaction modes. The insert of 400 keyed rows used to read
+  79,800 rows.
+- [x] Per-row catalog reads no longer copy whole definitions. Domain,
+  routine, trigger and other catalog lookups read the matching entry in
+  place under one lock hold instead of copying each definition (a domain
+  holds 40 checks, a routine 100 parameters) once per candidate. A scan's
+  index probe finds its statistics among its own table's indexes, not the
+  whole catalog's, and a scanned row decodes against its definition's
+  column types without first filling a 1,664-entry type array. Server tests
+  that waited a fixed 300 ms for a writer to block now wait until
+  `pg_stat_activity` shows the lock wait. Debug-build times on one host
+  (2026-12-03), before and after: `shared_steps_read_beside_each_other_and_writers_stay_exact`
+  29.8 s and 11.5 s, `referential_action_triggers_call_routines` 22.4 s and
+  8.0 s, `writes_keep_progress_across_routine_calls_and_waits` 19.3 s and
+  7.7 s, `copy_from_triggers_call_routines` 16.6 s and 7.3 s,
+  `insert_source_subqueries_and_limits_call_row_by_row` 11.3 s and 6.2 s.
 - [ ] Run `COPY FROM`, `SET`, savepoints, serializable writing commits and
   two-phase commit beside other steps. They run exclusively today (and a
   transaction block runs exclusively after its first such statement):
@@ -1112,6 +1138,21 @@ statistics as machinery. Figures come from the
 - [ ] Planning work: `\dfS+` over 3,400 routines takes 0.5 s against
   PostgreSQL's 0.24 s (release builds, one host, 2026-11-13): resolve each
   call once while planning, and fold a routine's statement once per session.
+- [ ] Expression and partial unique indexes and exclusion constraints
+  compare each written row with every committed row of its table, and an
+  expression unique index also with every uncommitted row, so a bulk write
+  into such a table takes quadratic time. Plain unique keys whose table has
+  a value index for them, and foreign keys, probe that index and the pending
+  key index.
+- [ ] Per-row evaluation costs that are linear but large. A comparison
+  resolves its collation for every row by looking its columns up by name,
+  even for integer operands; it should be resolved once when the statement
+  is bound. A table walk takes the table's definition, publication, spill
+  generation, row-version and row locks once per row, and the publication
+  lock is exclusive, so concurrent readers of one table queue on it; the
+  walk should capture a batch of rows per lock hold. Together these are
+  about half of the reader time in
+  `shared_steps_read_beside_each_other_and_writers_stay_exact`.
 - [ ] Benchmarks show the chosen plans beat the PostgreSQL-cost choices on
   cold and warm caches at equal resources.
 

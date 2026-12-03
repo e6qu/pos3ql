@@ -7881,8 +7881,7 @@ mod tests {
                         control.query("SELECT v FROM ct_lock FOR UPDATE").unwrap();
                         std::thread::scope(|scope| {
                             let waiter = scope.spawn(|| run(&mut session, expected.sql));
-                            std::thread::sleep(std::time::Duration::from_millis(300));
-                            assert!(!waiter.is_finished(), "{context} did not wait");
+                            await_lock_waiters(&mut TestClient::connect(address), 1);
                             control.query("COMMIT").unwrap();
                             waiter.join().unwrap()
                         })
@@ -8368,8 +8367,7 @@ mod tests {
                             control.query("SELECT v FROM cp_lock FOR UPDATE").unwrap();
                             std::thread::scope(|scope| {
                                 let waiter = scope.spawn(|| run(&mut session));
-                                std::thread::sleep(std::time::Duration::from_millis(300));
-                                assert!(!waiter.is_finished(), "{context} did not wait");
+                                await_lock_waiters(&mut TestClient::connect(address), 1);
                                 control.query("COMMIT").unwrap();
                                 waiter.join().unwrap()
                             })
@@ -8428,7 +8426,7 @@ mod tests {
             sql: &'static str,
             data: Option<&'static str>,
             /// Another session holds this uncommitted insert and rolls it back
-            /// after 300 ms, so the step waits on its second row.
+            /// once the step waits on its second row.
             hold: Option<&'static str>,
             notices: &'static [&'static str],
             error: Option<(&'static str, &'static str)>,
@@ -8716,8 +8714,7 @@ mod tests {
                             control.query(hold).unwrap();
                             std::thread::scope(|scope| {
                                 let waiter = scope.spawn(|| run(&mut session));
-                                std::thread::sleep(std::time::Duration::from_millis(300));
-                                assert!(!waiter.is_finished(), "{context} did not wait");
+                                await_lock_waiters(&mut TestClient::connect(address), 1);
                                 control.query("ROLLBACK").unwrap();
                                 waiter.join().unwrap()
                             })

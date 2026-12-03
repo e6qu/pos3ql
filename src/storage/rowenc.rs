@@ -505,12 +505,24 @@ pub(crate) fn decode<'a>(
     schema: &[ColType],
     out: &mut [Datum<'a>],
 ) -> Result<(), SqlError> {
+    decode_typed(bytes, schema.len(), |column| schema[column], out)
+}
+
+/// [`decode`] for a row of `columns` columns whose types `column_type`
+/// names, so a caller holding a definition decodes without first copying
+/// its types into a schema array.
+pub(crate) fn decode_typed<'a>(
+    bytes: &'a [u8],
+    columns: usize,
+    column_type: impl Fn(usize) -> ColType,
+    out: &mut [Datum<'a>],
+) -> Result<(), SqlError> {
     let corrupt = || sql_err!(sqlstate::PROTOCOL_VIOLATION, "corrupt row encoding");
     if bytes.len() < 2 {
         return Err(corrupt());
     }
     let n = u16::from_le_bytes([bytes[0], bytes[1]]) as usize;
-    if n != schema.len() || out.len() < n {
+    if n != columns || out.len() < n {
         return Err(corrupt());
     }
     let bitmap_len = n.div_ceil(8);
@@ -524,9 +536,10 @@ pub(crate) fn decode<'a>(
             out[i] = Datum::Null;
             continue;
         }
+        let ctype = column_type(i);
         // int2/float4/varchar/bpchar share the byte layout of their storage
         // type (int4/float8/text), so they decode through the same arm.
-        match schema[i] {
+        match ctype {
             // `cstring` decodes as text below: it occurs only inside transient
             // `cstring[]` values, never as a stored column.
             ColType::Void | ColType::Internal | ColType::PgDdlCommand => return Err(corrupt()),
@@ -554,7 +567,7 @@ pub(crate) fn decode<'a>(
                 at += 8;
                 let raw = bytes.get(at..at + len).ok_or_else(corrupt)?;
                 at += len;
-                out[i] = if matches!(schema[i], ColType::Int2Vector) {
+                out[i] = if matches!(ctype, ColType::Int2Vector) {
                     if !raw.len().is_multiple_of(2)
                         || lower_bound.checked_add((raw.len() / 2) as i32).is_none()
                     {
@@ -591,7 +604,7 @@ pub(crate) fn decode<'a>(
                 let x = i32::from_le_bytes(b.try_into().unwrap());
                 // The 4-byte layout is historical; the schema narrows. A
                 // stored int2 is range-checked at write, so the cast holds.
-                out[i] = match schema[i] {
+                out[i] = match ctype {
                     ColType::Int2 => Datum::Int2(x as i16),
                     ColType::Oid | ColType::Xid => {
                         Datum::Oid(u32::from_le_bytes(b.try_into().unwrap()))
@@ -741,7 +754,7 @@ pub(crate) fn decode<'a>(
                 let x = f64::from_le_bytes(b.try_into().unwrap());
                 // The 8-byte layout is historical; the schema narrows. A stored
                 // float4 was rounded to f32 at write, so this cast is lossless.
-                out[i] = if matches!(schema[i], ColType::Float4) {
+                out[i] = if matches!(ctype, ColType::Float4) {
                     Datum::Float4(x as f32)
                 } else {
                     Datum::Float8(x)
@@ -783,7 +796,7 @@ pub(crate) fn decode<'a>(
                 // padding is part of the value — `max(c)` returns it padded
                 // even under typmod -1 — so it decodes into the variant that
                 // knows it: comparisons and text casts strip, output does not.
-                out[i] = if matches!(schema[i], ColType::Bpchar) {
+                out[i] = if matches!(ctype, ColType::Bpchar) {
                     Datum::Bpchar(s)
                 } else {
                     Datum::Text(s)
@@ -837,7 +850,7 @@ pub(crate) fn decode<'a>(
                 let s = core::str::from_utf8(raw).map_err(|_| corrupt())?;
                 out[i] = Datum::Json {
                     text: s,
-                    jsonb: matches!(schema[i], ColType::Jsonb),
+                    jsonb: matches!(ctype, ColType::Jsonb),
                 };
             }
             ColType::Xml => {
@@ -866,7 +879,7 @@ pub(crate) fn decode<'a>(
                 let raw = bytes.get(at..at + len).ok_or_else(corrupt)?;
                 at += len;
                 let text = core::str::from_utf8(raw).map_err(|_| corrupt())?;
-                out[i] = if matches!(schema[i], ColType::TsVector) {
+                out[i] = if matches!(ctype, ColType::TsVector) {
                     Datum::TsVector(crate::sql::full_text::restore_vector(text))
                 } else {
                     Datum::TsQuery(crate::sql::full_text::restore_query(text))
@@ -938,7 +951,7 @@ pub(crate) fn decode<'a>(
             }
             ColType::Inet | ColType::Cidr => {
                 let b = bytes.get(at..at + 18).ok_or_else(corrupt)?;
-                out[i] = if matches!(schema[i], ColType::Cidr) {
+                out[i] = if matches!(ctype, ColType::Cidr) {
                     Datum::Cidr(
                         crate::sql::net::NetAddr::new_cidr(
                             b[0],

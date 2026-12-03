@@ -418,6 +418,30 @@ struct PendingRowRead {
 }
 
 impl Storage {
+    /// Visits the newest pending change of each row whose pending versions
+    /// may hold `signature`'s key with `hash` (see
+    /// [`Storage::for_each_pending_key_row`]): every row whose newest image
+    /// holds that key is visited. A unique check compares only these rows.
+    pub(crate) fn for_each_pending_key_change(
+        &self,
+        signature: &super::PendingKeySignature,
+        transaction: u32,
+        hash: u64,
+        each: &mut PendingRowVisitor<'_>,
+    ) -> Result<(), SqlError> {
+        let table = signature.table();
+        let target = self.metadata_walk_target(table);
+        self.for_each_pending_key_row(signature, transaction, hash, &mut |rowid| {
+            let Some(state) = self.capture_resident_row_metadata(target, rowid)? else {
+                return Ok(core::ops::ControlFlow::Continue(()));
+            };
+            let Some(pending) = pending_row_image(table, rowid, state)? else {
+                return Ok(core::ops::ControlFlow::Continue(()));
+            };
+            each(rowid, pending.change, pending.image)
+        })
+    }
+
     pub(crate) fn for_each_pending_row_change(
         &self,
         table: usize,
@@ -529,6 +553,35 @@ impl RowWalkPool {
             }
             Ok(())
         })
+    }
+
+    /// The rows of a pending key probe, sorted so a row named by several of
+    /// its versions is adjacent. Like a value probe, the caller holds the
+    /// index's owner through both passes.
+    pub(super) fn retain_pending_key_probe(
+        &self,
+        index: &super::pending_keys::PendingKeyIndex,
+        registration: u32,
+        hash: u64,
+    ) -> Result<RetainedRowIds, SqlError> {
+        let mut count = 0;
+        index.probe(registration, hash, |_| count += 1);
+        let mut retained = self.capture(count, |rowids| {
+            let mut error = None;
+            index.probe(registration, hash, |rowid| {
+                if error.is_none()
+                    && let Err(full) = rowids.push(rowid)
+                {
+                    error = Some(full);
+                }
+            });
+            if let Some(error) = error {
+                return Err(sql_err!(sqlstate::PROGRAM_LIMIT_EXCEEDED, "{}", error));
+            }
+            Ok(())
+        })?;
+        retained.sort();
+        Ok(retained)
     }
 
     pub(super) fn retain(&self, rows: &RowMap) -> Result<RetainedRowIds, SqlError> {

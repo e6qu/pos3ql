@@ -459,6 +459,11 @@ impl From<crate::storage::StorageSetupError> for EngineSetupError {
                 "{}",
                 error
             )),
+            crate::storage::StorageSetupError::PendingKeys(error) => Self::Storage(sql_err!(
+                crate::sql::eval::sqlstate::INVALID_PARAMETER_VALUE,
+                "{}",
+                error
+            )),
             crate::storage::StorageSetupError::Metadata(error) => Self::Storage(error),
             crate::storage::StorageSetupError::CatalogIdentitySpaceExhausted => {
                 Self::Storage(sql_err!(
@@ -8316,6 +8321,7 @@ impl Engine {
                 &self.shared.storage,
                 txn.txid,
                 image.oid,
+                None,
             ) else {
                 continue;
             };

@@ -1678,9 +1678,9 @@ fn enforce_expression_index_uniqueness<'a>(
 /// collision against another transaction's pending image waits for it. The
 /// committed side is served by the value index when the table carries an
 /// enforcer for these columns (an O(1) probe); keys without that accelerator
-/// use the authoritative row scan. The pending side is always a bounded scan of the resident overlay
-/// (pending rows are never evicted). The index definition controls whether a
-/// NULL key is distinct.
+/// use the authoritative row scan. The pending side probes the pending key
+/// index, which names every row whose newest pending image may hold the key.
+/// The index definition controls whether a NULL key is distinct.
 #[allow(clippy::too_many_arguments)]
 fn enforce_key_uniqueness(
     storage: &Storage,
@@ -1695,12 +1695,26 @@ fn enforce_key_uniqueness(
     name: SqlName,
     duplicate: DuplicateKey,
 ) -> Result<(), SqlError> {
-    if !nulls_not_distinct && columns.iter().any(|&c| values[c as usize].is_null()) {
+    let has_null = columns.iter().any(|&c| values[c as usize].is_null());
+    if !nulls_not_distinct && has_null {
         return Ok(());
     }
     // The check and the publication of the checked row are one step for
     // other writers of this table.
     storage.claim_table_keys(table_index)?;
+    let mut collations = [crate::sql::ast::Collation::None; crate::storage::MAX_INDEX_COLS];
+    for (index, column) in columns.iter().enumerate() {
+        collations[index] = def.columns()[*column as usize].collation;
+    }
+    let collations = &collations[..columns.len()];
+    let hash = hash_key_collated_catalog(storage, txid, values, columns, collations)?;
+    let physical_columns =
+        super::remap_columns(&storage.table_def(table_index, txid), def, columns)?;
+    let pending = crate::storage::PendingKeySignature::new(
+        table_index,
+        &physical_columns[..columns.len()],
+        collations,
+    )?;
     if storage.has_pending_table_def(table_index, txid) {
         if !storage.pending_table_rows_rewritten(table_index, txid) {
             committed_scan_uniqueness(
@@ -1717,10 +1731,11 @@ fn enforce_key_uniqueness(
                 duplicate,
             )?;
         }
-        return pending_scan_uniqueness(
+        return pending_key_uniqueness(
             storage,
             table_index,
-            schema,
+            &pending,
+            hash,
             columns,
             nulls_not_distinct,
             values,
@@ -1736,22 +1751,9 @@ fn enforce_key_uniqueness(
     // Value caches omit NULL keys because normal UNIQUE indexes never need to
     // compare them. NULLS NOT DISTINCT makes those keys authoritative, so scan
     // their bounded durable row set instead of treating a cache miss as proof.
-    let served = if nulls_not_distinct && columns.iter().any(|&c| values[c as usize].is_null()) {
+    let served = if nulls_not_distinct && has_null {
         false
     } else {
-        let mut collations = [crate::sql::ast::Collation::None; crate::storage::MAX_INDEX_COLS];
-        for (index, column) in columns.iter().enumerate() {
-            collations[index] = def.columns()[*column as usize].collation;
-        }
-        let hash = hash_key_collated_catalog(
-            storage,
-            txid,
-            values,
-            columns,
-            &collations[..columns.len()],
-        )?;
-        let physical_columns =
-            super::remap_columns(&storage.table_def(table_index, txid), def, columns)?;
         storage.probe_value(
             table_index,
             &physical_columns[..columns.len()],
@@ -1824,10 +1826,11 @@ fn enforce_key_uniqueness(
             duplicate,
         )?;
     }
-    pending_scan_uniqueness(
+    pending_key_uniqueness(
         storage,
         table_index,
-        schema,
+        &pending,
+        hash,
         columns,
         nulls_not_distinct,
         values,
@@ -1897,16 +1900,16 @@ fn committed_scan_uniqueness(
     Ok(())
 }
 
-/// Checks a candidate against every resident pending image — the writes not yet
-/// committed. All pending rows stay in the overlay map (eviction only drops
-/// committed-spilled, pending-free entries), so this scan is bounded by the
-/// overlay, never the spilled dataset. A pending collision from another
-/// transaction parks behind its owner; from this one, it is 23505.
+/// Checks a candidate against the pending images — the writes not yet
+/// committed — that the pending key index names for its key's hash. A pending
+/// collision from another transaction parks behind its owner; from this one,
+/// it is 23505.
 #[allow(clippy::too_many_arguments)]
-fn pending_scan_uniqueness(
+fn pending_key_uniqueness(
     storage: &Storage,
     table_index: usize,
-    _schema: &[ColType],
+    key: &crate::storage::PendingKeySignature,
+    hash: u64,
     columns: &[u16],
     nulls_not_distinct: bool,
     values: &[Datum],
@@ -1918,7 +1921,7 @@ fn pending_scan_uniqueness(
 ) -> Result<(), SqlError> {
     let decoder =
         crate::storage::RelationRowDecoder::new(def, &storage.table_def(table_index, txid))?;
-    storage.for_each_pending_row_change(table_index, &mut |rowid, pending, image| {
+    storage.for_each_pending_key_change(key, txid, hash, &mut |rowid, pending, image| {
         use core::ops::ControlFlow;
         if Some(rowid) == self_rowid {
             return Ok(ControlFlow::Continue(()));
@@ -2037,7 +2040,22 @@ pub(crate) fn enforce_partial_index_uniqueness(
             }
             Ok(ControlFlow::Continue(()))
         })?;
-    storage.for_each_pending_row_change(table_index, &mut |rowid, pending, image| {
+    // Pending images holding the key's hash include every competing member;
+    // the predicate and key are verified on each.
+    let mut collations = [crate::sql::ast::Collation::None; crate::storage::MAX_INDEX_COLS];
+    for (index, column) in columns.iter().enumerate() {
+        collations[index] = def.columns()[*column as usize].collation;
+    }
+    let collations = &collations[..columns.len()];
+    let hash = hash_key_collated_catalog(storage, txid, values, columns, collations)?;
+    let physical_columns =
+        super::remap_columns(&storage.table_def(table_index, txid), def, columns)?;
+    let key = crate::storage::PendingKeySignature::new(
+        table_index,
+        &physical_columns[..columns.len()],
+        collations,
+    )?;
+    storage.for_each_pending_key_change(&key, txid, hash, &mut |rowid, pending, image| {
         use core::ops::ControlFlow;
         if Some(rowid) == self_rowid {
             return Ok(ControlFlow::Continue(()));
@@ -4727,8 +4745,13 @@ fn parent_key_candidates(
         }
     }
     // The cache holds committed keys; the transaction's own changes and
-    // other in-progress ones are visited as changed rows.
-    storage.for_each_pending_row_change(row_table, &mut |rowid, _, _| match storage
+    // other in-progress ones are the rows whose pending images may hold it.
+    let pending = crate::storage::PendingKeySignature::new(
+        row_table,
+        mapped,
+        &collations[..parent_cols.len()],
+    )?;
+    storage.for_each_pending_key_row(&pending, txid, hash, &mut |rowid| match storage
         .row_state(row_table, rowid)?
     {
         Some(state) => visit(rowid, state),

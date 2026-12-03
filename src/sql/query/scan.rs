@@ -9501,9 +9501,13 @@ fn scan_source_mode<'a>(
                             *slot = crate::sql::exec::decode_projected_col_record(bytes, c, arena)?;
                         }
                     } else {
-                        let mut schema = [ColType::Bool; MAX_COLUMNS];
-                        def.schema(&mut schema);
-                        rowenc::decode(bytes, &schema[..def.n_columns], buffer)?;
+                        let columns = def.columns();
+                        rowenc::decode_typed(
+                            bytes,
+                            columns.len(),
+                            |column| columns[column].ctype,
+                            buffer,
+                        )?;
                         refresh_catalog_object_names(storage, txid, buffer, arena)?;
                     }
                 }

@@ -233,9 +233,13 @@ impl PendingRow<'_> {
                 .defs
                 .stored(table)
                 .expect("physical source definition");
-            let mut schema = [ColType::Bool; MAX_COLUMNS];
-            definition.schema(&mut schema);
-            return rowenc::decode(bytes, &schema[..definition.n_columns], values);
+            let columns = definition.columns();
+            return rowenc::decode_typed(
+                bytes,
+                columns.len(),
+                |column| columns[column].ctype,
+                values,
+            );
         }
         let RetainedRow::Physical(row) = &self.row else {
             return Ok(());
@@ -246,9 +250,8 @@ impl PendingRow<'_> {
             .expect("physical source definition");
         match row.representation() {
             SpilledRowRepresentation::Encoded(bytes) => {
-                let mut schema = [ColType::Bool; MAX_COLUMNS];
-                definition.schema(&mut schema);
-                rowenc::decode(bytes, &schema[..definition.n_columns], values)
+                let columns = definition.columns();
+                rowenc::decode_typed(bytes, columns.len(), |column| columns[column].ctype, values)
             }
             SpilledRowRepresentation::Values(&crate::storage::SpilledValues {
                 values: decoded,

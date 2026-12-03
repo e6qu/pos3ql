@@ -15,6 +15,7 @@ struct PreparedPendingWrite {
     change: PendingChange,
     existed: bool,
     track_statistics: bool,
+    keys: super::pending_keys::PreparedPendingKeys,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -330,6 +331,7 @@ impl Storage {
             }
             definition.schema(&mut schema)
         };
+        let keys = self.prepare_pending_keys(table, txid, image, &schema[..columns])?;
         let resident = self.resident_row_state(table, rowid)?;
         if let Some(owner) = resident
             .as_ref()
@@ -411,6 +413,7 @@ impl Storage {
             },
             existed: existed || (expected.is_none() && committed.is_some()),
             track_statistics,
+            keys,
         })
     }
 
@@ -430,6 +433,7 @@ impl Storage {
             change,
             existed,
             track_statistics,
+            keys,
         } = prepared;
         let table = target.table();
         if table >= self.tables.len() {
@@ -483,6 +487,9 @@ impl Storage {
             .as_ref()
             .is_some_and(|image| !self.heap.accepts_publication(image))
         {
+            return Ok(PendingPublication::Retry);
+        }
+        if keys.stale(&versions) {
             return Ok(PendingPublication::Retry);
         }
         let current = rows.get(&rowid).copied();
@@ -539,12 +546,18 @@ impl Storage {
                 self.max_row_versions_per_row
             ));
         }
+        keys.admit(&versions)?;
         let identity = push_pending_version(
             &mut versions.pending_row_versions,
             &mut state.pending,
             self.max_row_versions_per_row,
             change,
         )?;
+        keys.publish(
+            &mut versions,
+            state.pending.tail.expect("pushed pending version"),
+            rowid,
+        );
         if self.transaction_mode == crate::config::TransactionMode::Mvcc
             && state.pending.len() == 1
             && state.has_committed_version()
@@ -569,7 +582,7 @@ impl Storage {
             && let Err(error) =
                 self.record_relation_write(change.txid, table, existed, change.loc.is_some())
         {
-            Self::restore_pending_locked(&mut versions, &mut rows, rowid, change.txid, undo);
+            Self::restore_pending_locked(&mut versions, &mut rows, table, rowid, change.txid, undo);
             return Err(error);
         }
         Ok(PendingPublication::Written(undo))
@@ -590,12 +603,13 @@ impl Storage {
         if !undo.source.matches(self, table, definition.identity) {
             return;
         }
-        Self::restore_pending_locked(&mut versions, &mut rows, rowid, txid, undo);
+        Self::restore_pending_locked(&mut versions, &mut rows, table, rowid, txid, undo);
     }
 
     fn restore_pending_locked(
         versions: &mut RowVersionState,
         rows: &mut RowEntries,
+        table: usize,
         rowid: u64,
         txid: u32,
         undo: PendingWriteUndo,
@@ -611,6 +625,14 @@ impl Storage {
             return;
         }
         pop_pending_version(versions, &mut state.pending);
+        // The older image is the row's newest again; a key registered after
+        // it was published has no entry for it yet.
+        if let Some(slot) = state.pending.tail
+            && versions.pending_row_versions[slot].change.loc.is_some()
+        {
+            let head = versions.pending_row_versions[slot].keys;
+            versions.pending_keys.expose(table, head);
+        }
         // A committed deletion still shadows older immutable SST images.
         if (!state.has_committed_version() && state.history.is_empty() && state.pending.is_none())
             || Self::redundant_spilled_row_state(state)

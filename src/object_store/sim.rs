@@ -130,6 +130,15 @@ impl SimNamespace {
     }
 
     #[cfg(test)]
+    pub(crate) fn object_keys(&self, prefix: &str) -> Vec<String> {
+        self.objects
+            .iter()
+            .filter(|object| object.key.as_str().starts_with(prefix))
+            .map(|object| object.key.as_str().to_owned())
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn object_bytes(&self, key: &str) -> Option<&[u8]> {
         self.find(key)
             .ok()

@@ -1086,8 +1086,17 @@ waits. Saved-file cleanup visits published inventories and installed row
 generations over multiple turns. It rechecks readers that acquired a file
 during discovery and validates the complete keep-set before deleting;
 durable file writers pause while that decision drains, while foreground RAM
-edits continue. A cleanup pass has a fixed cutoff; newer checkpoints queue the
-next cutoff instead of restarting it.
+edits continue. A database clone that shares saved files restarts the table
+inventory of a pass in progress. A cleanup pass has a fixed cutoff; newer
+checkpoints queue the next cutoff instead of restarting it.
+
+Cleanup and checkpoint output admit each other at one boundary on each side
+(`src/checkpoint/garbage.rs`). Files a checkpoint writes stay owned until its
+manifest publication resolves; a publication that is retrying, or whose writer
+was fenced, keeps them. While a checkpoint or an upload owns files no saved
+root names, cleanup neither captures a keep-set nor deletes. While cleanup
+holds a keep-set, no producer writes, including the first write of a new
+checkpoint. An upload is cancelled only by the job that wrote it.
 
 **Example:** while an index on saved `orders(customer_id)` waits for storage, a
 cached order lookup and another connection's commit can finish. The index

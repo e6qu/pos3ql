@@ -83583,6 +83583,140 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
 }
 
 #[test]
+fn unfinished_checkpoint_owns_its_files_through_backup_deletion_and_cold_recovery() {
+    let mut config = test_config("unfinished-checkpoint-files");
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("unfinished-checkpoint-files-{}", std::process::id());
+    config.object_store_response_bytes = 1 << 20;
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.block_cache_bytes = 0;
+    config.disk_cache_bytes = 0;
+    config.checkpoint_delete_objects_per_beat = 1;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 0);
+    let mut budget = test_engine_budget(&config, 1 << 30);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut writer = ConfiguredTransactionSession::new(&config, &mut budget);
+    writer.success(
+        &mut engine,
+        "CREATE TABLE pinned_rows(original integer); INSERT INTO pinned_rows VALUES (1), (2)",
+        false,
+    );
+    engine.create_backup("pinned").unwrap();
+    let roster_key = |engine: &Engine| {
+        let table = engine.storage.find_table("public", "pinned_rows").unwrap();
+        let handle = engine
+            .storage
+            .table(table)
+            .spill_generations()
+            .handle(0)
+            .unwrap();
+        let mut hex = [0; 64];
+        handle.roster.write_key(&mut hex);
+        format!("blocks/{}", std::str::from_utf8(&hex).unwrap())
+    };
+    let old_key = roster_key(&engine);
+    // After the replacement only the backup still owns the original files.
+    writer.success(
+        &mut engine,
+        "DROP TABLE pinned_rows; CREATE TABLE pinned_rows(replacement text); \
+         INSERT INTO pinned_rows VALUES ('new')",
+        false,
+    );
+    let before: std::collections::BTreeSet<String> = namespace
+        .borrow()
+        .object_keys("blocks/")
+        .into_iter()
+        .collect();
+    // Upload the replacement and queue its manifest without publishing it.
+    {
+        let mut publisher = engine.test_publisher();
+        let checkpointer = publisher.ckpt.as_mut().unwrap();
+        for _ in 0..256 {
+            if checkpointer.manifest_publication_pending() {
+                break;
+            }
+            checkpointer
+                .checkpoint_step(
+                    &engine.storage,
+                    crate::checkpoint::CapturePriority::Ordinary,
+                )
+                .unwrap();
+        }
+        assert!(checkpointer.manifest_publication_pending());
+    }
+    let unnamed: Vec<String> = namespace
+        .borrow()
+        .object_keys("blocks/")
+        .into_iter()
+        .filter(|key| !before.contains(key))
+        .collect();
+    assert!(!unnamed.is_empty(), "the sweep uploaded unnamed files");
+
+    // Deleting the backup schedules cleanup, which waits for the publication.
+    assert!(engine.test_maintenance().delete_backup("pinned").unwrap());
+    let error = engine
+        .test_publisher()
+        .ckpt
+        .as_mut()
+        .unwrap()
+        .finish_maintenance(&engine.storage)
+        .unwrap_err();
+    assert!(
+        error.message.as_str().contains("unpublished checkpoint"),
+        "{}",
+        error.message.as_str()
+    );
+    for key in unnamed.iter().chain([&old_key]) {
+        assert!(namespace.borrow().object_bytes(key).is_some(), "{key}");
+    }
+
+    // Paced beats publish the manifest and only then delete unowned files.
+    let pending = |engine: &Engine| {
+        let publisher = engine.test_publisher();
+        let checkpointer = publisher.ckpt.as_ref().unwrap();
+        checkpointer.manifest_publication_pending()
+            || checkpointer.maintenance_pending(&engine.storage)
+    };
+    for _ in 0..512 {
+        if !pending(&engine) {
+            break;
+        }
+        // The reactor advances request completions between beats.
+        engine
+            .test_publisher()
+            .ckpt
+            .as_mut()
+            .unwrap()
+            .advance_background_io(std::time::Instant::now());
+        assert!(!engine.checkpoint_beat().failed());
+    }
+    assert!(!pending(&engine));
+    let new_key = roster_key(&engine);
+    assert!(unnamed.contains(&new_key));
+    assert!(namespace.borrow().object_bytes(&new_key).is_some());
+    assert!(namespace.borrow().object_bytes(&old_key).is_none());
+
+    drop((writer, engine));
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+    let mut budget = test_engine_budget(&config, 1 << 30);
+    let mut recovered = Engine::new(&config, &mut budget).unwrap();
+    assert_eq!(
+        data_rows(&run_with(
+            &mut recovered,
+            &mut budget,
+            "SELECT replacement FROM pinned_rows"
+        )),
+        ["new"],
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
+#[test]
 fn retained_sst_temporary_reader_survives_retirement_and_releases_blocks() {
     let mut config = test_config("retained-sst-temporary");
     config.temporary_spill_bytes = 64 * crate::store::BLOCK_SIZE;

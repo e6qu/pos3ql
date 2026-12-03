@@ -27069,10 +27069,7 @@ impl Storage {
         allocation: DatabaseCloneAllocation<'_>,
         txid: u32,
     ) -> Result<(), SqlError> {
-        // An installed root can gain an owner in a slot traversed already by
-        // a paused garbage collection pass.
-        self.file_alias_revision
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        self.note_file_aliases();
         let prior_database = current_database();
         crate::sql::set_execution_database_oid(target);
         let result = (|| {
@@ -29985,6 +29982,14 @@ impl Storage {
     pub(crate) fn file_alias_revision(&self) -> u64 {
         self.file_alias_revision
             .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// An installed root gains an owner in another slot, possibly one a
+    /// paused file cleanup pass already traversed; that pass restarts its
+    /// table inventory.
+    pub(crate) fn note_file_aliases(&self) {
+        self.file_alias_revision
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     }
 
     pub(crate) fn restore_large_object(

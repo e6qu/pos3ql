@@ -1,9 +1,50 @@
 //! Resumable file retention and deletion. Durable writers stay paused while
 //! the captured keep-set is used; foreground row edits remain in memory.
+//!
+//! Cleanup deletes every listed block its keep-set misses, so it and physical
+//! output admit each other at one pair of boundaries: cleanup starts or
+//! continues only through [`Checkpointer::admit_file_cleanup`], and a producer
+//! writes only through [`Checkpointer::admit_physical_output`].
 
 use super::*;
 
 const ROOTS_PER_TURN: usize = 64;
+
+/// Files a producer wrote that no saved root names yet. Cleanup would see
+/// them as orphans, so while any exist it neither captures nor deletes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UnnamedFiles {
+    /// A sweep's slices, index output and sort runs, until its manifest
+    /// publication resolves.
+    Checkpoint,
+    /// An immutable emission whose uploads have not all completed.
+    Emission,
+}
+
+impl UnnamedFiles {
+    fn describe(self) -> &'static str {
+        match self {
+            Self::Checkpoint => "an unpublished checkpoint",
+            Self::Emission => "uploading checkpoint output",
+        }
+    }
+}
+
+/// Proof that no producer owns unnamed files for one cleanup turn. Only
+/// [`Checkpointer::admit_file_cleanup`] constructs it, and the turn that
+/// captures roots or deletes blocks consumes it.
+pub(super) struct FileCleanupAdmission(());
+
+/// Owns the files a sweep writes until its manifest publication resolves.
+/// Only a completed publication ends it: a retrying or fenced publication
+/// keeps it, so cleanup never deletes files an uncertain manifest may name.
+pub(super) struct UnpublishedSweep(());
+
+impl UnpublishedSweep {
+    pub(super) fn begin() -> Self {
+        Self(())
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum FileRootProgress {
@@ -149,18 +190,56 @@ impl Checkpointer {
         self.file_io.ready()
     }
 
+    pub(super) fn unnamed_files(&self) -> Option<UnnamedFiles> {
+        if self.unpublished_sweep.is_some() || self.manifest_publication_pending() {
+            Some(UnnamedFiles::Checkpoint)
+        } else if !self.block_output.is_empty() {
+            Some(UnnamedFiles::Emission)
+        } else {
+            None
+        }
+    }
+
+    /// The single admission for cleanup turns: refused while any producer
+    /// owns files no saved root names.
+    pub(super) fn admit_file_cleanup(&self) -> Result<FileCleanupAdmission, UnnamedFiles> {
+        match self.unnamed_files() {
+            Some(files) => Err(files),
+            None => Ok(FileCleanupAdmission(())),
+        }
+    }
+
+    /// The single admission for producer writes: refused while cleanup holds
+    /// a keep-set or another emission is still uploading.
+    pub(super) fn admit_physical_output(&self) -> Result<(), SqlError> {
+        if self.file_gc_holds_keep_set() {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "physical output cannot start while file cleanup owns a keep-set"
+            ));
+        }
+        if !self.block_output.is_empty() {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "physical output must finish before another producer can write"
+            ));
+        }
+        Ok(())
+    }
+
     /// Errors before marking completes discard the incomplete decision. Once
     /// deletion starts, a failed request retains its exact key and cursor.
     pub(super) fn collect_block_garbage_batch(
         &mut self,
         storage: &Storage,
     ) -> Result<bool, SqlError> {
-        if self.sweeping || self.manifest_publication_pending() || !self.block_output.is_empty() {
-            return Err(sql_err!(
+        let admission = self.admit_file_cleanup().map_err(|files| {
+            sql_err!(
                 sqlstate::INTERNAL_ERROR,
-                "file cleanup waits for checkpoint output and manifest publication"
-            ));
-        }
+                "file cleanup waits for {}",
+                files.describe()
+            )
+        })?;
         #[cfg(feature = "checkpoint-profile")]
         let profile = (
             checkpoint_profile_start(),
@@ -172,7 +251,7 @@ impl Checkpointer {
                 _ => "gc_keep",
             },
         );
-        let result = self.advance_file_gc(storage);
+        let result = self.advance_file_gc(admission, storage);
         #[cfg(feature = "checkpoint-profile")]
         profile_checkpoint_phase(
             profile.3,
@@ -300,7 +379,11 @@ impl Checkpointer {
         Ok(Some(progress))
     }
 
-    fn advance_file_gc(&mut self, storage: &Storage) -> Result<bool, SqlError> {
+    fn advance_file_gc(
+        &mut self,
+        _admission: FileCleanupAdmission,
+        storage: &Storage,
+    ) -> Result<bool, SqlError> {
         match self.file_gc {
             FileGcProgress::Unloaded => {
                 BlockKeepSet::new(&mut self.roster_scratch, &mut self.garbage_seen);

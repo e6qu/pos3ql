@@ -11972,7 +11972,7 @@ impl Engine {
                         txn.record_statistics_plan_change(&self.shared.storage, slot as u32);
                     }
                     self.shared.storage.record_relation_analyze(
-                        slot,
+                        self.shared.storage.select_relation(slot),
                         statistics.rows,
                         datetime::now_micros().saturating_sub(started).max(0) as u64,
                     );
@@ -12064,7 +12064,7 @@ impl Engine {
                     txn.record_statistics_plan_change(&self.shared.storage, slot as u32);
                 }
                 self.shared.storage.record_relation_analyze(
-                    slot,
+                    self.shared.storage.select_relation(slot),
                     statistics.rows,
                     datetime::now_micros().saturating_sub(started).max(0) as u64,
                 );
@@ -12106,7 +12106,7 @@ impl Engine {
         let dead = self
             .shared
             .storage
-            .relation_cumulative_statistics(slot)
+            .relation_cumulative_statistics(self.shared.storage.select_relation(slot))
             .n_dead_tup;
         let previous_pages = self.shared.storage.table_statistics(slot, txid).pages;
         self.shared
@@ -12201,7 +12201,7 @@ impl Engine {
         if !options.full {
             self.shared
                 .storage
-                .record_relation_vacuum(slot, elapsed_micros);
+                .record_relation_vacuum(self.shared.storage.select_relation(slot), elapsed_micros);
         }
         Ok(())
     }

@@ -201,6 +201,11 @@ impl Storage {
 }
 
 impl<'source_arena> CapturedRowScan<'source_arena> {
+    /// The table whose rows and files this scan captured.
+    pub(crate) fn selected_relation(&self) -> crate::storage::SelectedRelation {
+        self.source.selected_relation()
+    }
+
     pub(crate) fn read_snapshot(
         &self,
         rowid: u64,

@@ -195,23 +195,23 @@ impl IndexStatisticsCapture<'_> {
         }
     }
 
-    pub(super) fn table_identity(&self) -> (DatabaseOid, u64) {
-        (self.source.database, self.source.table.created_at())
-    }
-
-    pub(super) fn matches_table(&self, storage: &Storage, table: usize) -> Result<bool, SqlError> {
+    /// Whether this index belongs to the table `relation` selected.
+    pub(super) fn matches_relation(
+        &self,
+        storage: &Storage,
+        relation: super::SelectedRelation,
+    ) -> Result<bool, SqlError> {
         if !core::ptr::eq(self.statistics, &storage.cumulative_statistics) {
             return Err(sql_err!(
                 sqlstate::SERIALIZATION_FAILURE,
                 "index statistics belongs to another storage instance"
             ));
         }
-        let identity = storage.tables[table].identity();
         Ok(self.source.table
             == storage.catalog_object_identity(
-                catalog_sources::CatalogObjectSlot::Table(table),
-                identity.database,
-                identity.created_at,
+                catalog_sources::CatalogObjectSlot::Table(relation.table()),
+                relation.database(),
+                relation.created_at(),
             ))
     }
 
@@ -624,8 +624,9 @@ impl Storage {
     /// deleted in the table in slot `table`: an index layout measured at one
     /// count describes the index until it moves.
     pub(crate) fn relation_row_changes(&self, table: usize, txid: u32) -> u64 {
-        let committed = self.relation_cumulative_statistics(table);
-        let pending = self.relation_transaction_statistics(txid, table);
+        let relation = self.select_relation(table);
+        let committed = self.relation_cumulative_statistics(relation);
+        let pending = self.relation_transaction_statistics(txid, relation);
         committed
             .n_tup_ins
             .saturating_add(committed.n_tup_upd)

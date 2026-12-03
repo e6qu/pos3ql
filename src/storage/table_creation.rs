@@ -1,9 +1,8 @@
 //! Table-name reservation and initialization of an unused table slot.
 
 use super::{
-    AccessClass, AccessObject, CatalogDdlState, DependencyClass, Ownership,
-    RelationCumulativeStatistics, SqlError, Storage, TableDef, TableDefBuilder, TableStatistics,
-    current_database, table_definitions,
+    AccessClass, AccessObject, CatalogDdlState, DependencyClass, Ownership, SqlError, Storage,
+    TableDef, TableDefBuilder, TableStatistics, current_database, table_definitions,
 };
 use crate::sql::eval::sqlstate;
 use crate::sql_err;
@@ -285,7 +284,7 @@ pub(super) fn allocate(
             class: AccessClass::Table,
             slot: slot as u16,
         });
-        storage.cumulative_statistics().relations[slot] = RelationCumulativeStatistics::EMPTY;
+        storage.clear_relation_statistics(slot);
         storage.reset_implicit_index_statistics(slot);
         storage.clear_table_rows(slot);
         let mut state = table.definition.write();

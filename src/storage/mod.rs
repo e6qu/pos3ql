@@ -18287,7 +18287,7 @@ impl SharedStatisticsResetTimes {
 }
 
 impl RelationCumulativeStatistics {
-    const EMPTY: Self = Self {
+    pub(crate) const EMPTY: Self = Self {
         seq_scan: 0,
         last_seq_scan: None,
         seq_tup_read: 0,
@@ -18313,9 +18313,7 @@ impl RelationCumulativeStatistics {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RelationTransactionStatistics {
     txid: u32,
-    table: u32,
-    database: DatabaseOid,
-    created_at: u64,
+    relation: SelectedRelation,
     nest_level: usize,
     pub(crate) seq_scan: u64,
     last_seq_scan: Option<i64>,
@@ -18337,18 +18335,10 @@ pub(crate) struct RelationTransactionStatistics {
 }
 
 impl RelationTransactionStatistics {
-    const fn new(
-        txid: u32,
-        table: usize,
-        nest_level: usize,
-        database: DatabaseOid,
-        created_at: u64,
-    ) -> Self {
+    const fn new(txid: u32, relation: SelectedRelation, nest_level: usize) -> Self {
         Self {
             txid,
-            table: table as u32,
-            database,
-            created_at,
+            relation,
             nest_level,
             seq_scan: 0,
             last_seq_scan: None,
@@ -18447,15 +18437,38 @@ impl DatabaseCumulativeStatistics {
     }
 }
 
-/// A scan charges the relation it selected, even after its slot is reused.
-#[derive(Clone, Copy)]
-pub(crate) struct RelationRead {
+/// The table a read or write selected: its slot and creation identity.
+/// Every relation counter is keyed by it, so a scan charges the table whose
+/// rows and files it selected even after the slot is reused, and a table
+/// reusing a slot never reads or extends a retired table's counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectedRelation {
     table: usize,
     database: DatabaseOid,
     created_at: u64,
 }
 
-impl RelationRead {
+impl SelectedRelation {
+    pub(crate) const fn table(self) -> usize {
+        self.table
+    }
+
+    pub(crate) const fn database(self) -> DatabaseOid {
+        self.database
+    }
+
+    pub(crate) const fn created_at(self) -> u64 {
+        self.created_at
+    }
+
+    /// Whether the slot still holds the selected table.
+    fn is_current(self, storage: &Storage) -> bool {
+        let current = storage.tables[self.table].identity();
+        current.database == self.database
+            && current.created_at == self.created_at
+            && current.existence != CatalogDdlState::Absent
+    }
+
     pub(crate) fn record_scan(
         self,
         storage: &Storage,
@@ -18466,26 +18479,49 @@ impl RelationRead {
         if current.database == self.database && current.created_at == self.created_at {
             storage.record_serializable_read(txid, self.table);
         }
-        storage.with_relation_transaction_statistics(
-            txid,
-            self.table,
-            (self.database, self.created_at),
-            |statistics| {
-                statistics.seq_scan = statistics.seq_scan.saturating_add(1);
-                statistics.last_seq_scan = Some(observed_at);
-            },
-        )
+        storage.with_relation_transaction_statistics(txid, self, |statistics| {
+            statistics.seq_scan = statistics.seq_scan.saturating_add(1);
+            statistics.last_seq_scan = Some(observed_at);
+        })
     }
 
     pub(crate) fn record_tuple(self, storage: &Storage, txid: u32) -> Result<(), SqlError> {
-        storage.with_relation_transaction_statistics(
-            txid,
-            self.table,
-            (self.database, self.created_at),
-            |statistics| {
-                statistics.seq_tup_read = statistics.seq_tup_read.saturating_add(1);
-            },
-        )
+        storage.with_relation_transaction_statistics(txid, self, |statistics| {
+            statistics.seq_tup_read = statistics.seq_tup_read.saturating_add(1);
+        })
+    }
+}
+
+/// One slot's server-lifetime counters and the table that owns them.
+#[derive(Clone, Copy)]
+struct RelationCounters {
+    owner: Option<SelectedRelation>,
+    statistics: RelationCumulativeStatistics,
+}
+
+impl RelationCounters {
+    const EMPTY: Self = Self {
+        owner: None,
+        statistics: RelationCumulativeStatistics::EMPTY,
+    };
+
+    /// `relation`'s counters; a slot another table owned starts empty.
+    fn owned(&mut self, relation: SelectedRelation) -> &mut RelationCumulativeStatistics {
+        if self.owner != Some(relation) {
+            *self = Self {
+                owner: Some(relation),
+                statistics: RelationCumulativeStatistics::EMPTY,
+            };
+        }
+        &mut self.statistics
+    }
+
+    fn read(&self, relation: SelectedRelation) -> RelationCumulativeStatistics {
+        if self.owner == Some(relation) {
+            self.statistics
+        } else {
+            RelationCumulativeStatistics::EMPTY
+        }
     }
 }
 
@@ -18493,7 +18529,7 @@ impl RelationRead {
 /// Query workers update these counters concurrently. Transaction finalization
 /// publishes relation and database totals as one atomic state transition.
 struct CumulativeStatistics {
-    relations: FixedVec<RelationCumulativeStatistics>,
+    relations: FixedVec<RelationCounters>,
     relation_transactions: FixedVec<RelationTransactionStatistics>,
     transaction_nesting: FixedVec<(u32, usize)>,
     indexes: FixedVec<IndexCounterSlot>,
@@ -20929,11 +20965,10 @@ impl Storage {
     fn with_relation_transaction_statistics(
         &self,
         txid: u32,
-        table: usize,
-        (database, created_at): (DatabaseOid, u64),
+        relation: SelectedRelation,
         update: impl FnOnce(&mut RelationTransactionStatistics),
     ) -> Result<(), SqlError> {
-        if txid == 0 || table == self.large_object_page_table as usize {
+        if txid == 0 || relation.table == self.large_object_page_table as usize {
             return Ok(());
         }
         let mut cumulative = self.cumulative_statistics();
@@ -20944,17 +20979,13 @@ impl Storage {
             .map_or(1, |(_, nest_level)| *nest_level);
         let statistics = &mut cumulative.relation_transactions;
         let position = if let Some(position) = statistics.iter().position(|entry| {
-            entry.txid == txid
-                && entry.table as usize == table
-                && entry.database == database
-                && entry.created_at == created_at
-                && entry.nest_level == nest_level
+            entry.txid == txid && entry.relation == relation && entry.nest_level == nest_level
         }) {
             position
         } else {
             statistics
                 .push(RelationTransactionStatistics::new(
-                    txid, table, nest_level, database, created_at,
+                    txid, relation, nest_level,
                 ))
                 .map_err(|_| {
                     sql_err!(
@@ -20968,9 +20999,11 @@ impl Storage {
         Ok(())
     }
 
-    pub(crate) fn relation_read(&self, table: usize) -> RelationRead {
+    /// The table slot `table` holds now, selected by a read or write that
+    /// starts now; the selection keys every counter the statement charges.
+    pub(crate) fn select_relation(&self, table: usize) -> SelectedRelation {
         let identity = self.tables[table].identity();
-        RelationRead {
+        SelectedRelation {
             table,
             database: identity.database,
             created_at: identity.created_at,
@@ -20980,29 +21013,24 @@ impl Storage {
     pub(crate) fn record_relation_scan(
         &self,
         txid: u32,
-        table: usize,
+        relation: SelectedRelation,
         index: Option<&IndexStatisticsCapture<'_>>,
         index_entries: usize,
         observed_at: i64,
     ) -> Result<(), SqlError> {
         let Some(index) = index else {
-            return self
-                .relation_read(table)
-                .record_scan(self, txid, observed_at);
+            return relation.record_scan(self, txid, observed_at);
         };
-        if index.matches_table(self, table)? {
-            self.record_serializable_read(txid, table);
-            self.with_relation_transaction_statistics(
-                txid,
-                table,
-                index.table_identity(),
-                |statistics| {
-                    statistics.idx_scan = statistics.idx_scan.saturating_add(1);
-                    statistics.last_idx_scan = Some(observed_at);
-                    statistics.idx_tup_read =
-                        statistics.idx_tup_read.saturating_add(index_entries as u64);
-                },
-            )?;
+        if index.matches_relation(self, relation)? {
+            if relation.is_current(self) {
+                self.record_serializable_read(txid, relation.table);
+            }
+            self.with_relation_transaction_statistics(txid, relation, |statistics| {
+                statistics.idx_scan = statistics.idx_scan.saturating_add(1);
+                statistics.last_idx_scan = Some(observed_at);
+                statistics.idx_tup_read =
+                    statistics.idx_tup_read.saturating_add(index_entries as u64);
+            })?;
         }
         index.record_scan(index_entries, observed_at);
         Ok(())
@@ -21011,21 +21039,16 @@ impl Storage {
     pub(crate) fn record_relation_tuple_read(
         &self,
         txid: u32,
-        table: usize,
+        relation: SelectedRelation,
         index: Option<&IndexStatisticsCapture<'_>>,
     ) -> Result<(), SqlError> {
         let Some(index) = index else {
-            return self.relation_read(table).record_tuple(self, txid);
+            return relation.record_tuple(self, txid);
         };
-        if index.matches_table(self, table)? {
-            self.with_relation_transaction_statistics(
-                txid,
-                table,
-                index.table_identity(),
-                |statistics| {
-                    statistics.idx_tup_fetch = statistics.idx_tup_fetch.saturating_add(1);
-                },
-            )?;
+        if index.matches_relation(self, relation)? {
+            self.with_relation_transaction_statistics(txid, relation, |statistics| {
+                statistics.idx_tup_fetch = statistics.idx_tup_fetch.saturating_add(1);
+            })?;
         }
         index.record_tuple();
         Ok(())
@@ -21041,18 +21064,14 @@ impl Storage {
         if existed == exists && !exists {
             return Ok(());
         }
-        let identity = self.tables[table].identity();
-        self.with_relation_transaction_statistics(
-            txid,
-            table,
-            (identity.database, identity.created_at),
-            |statistics| match (existed, exists) {
+        self.with_relation_transaction_statistics(txid, self.select_relation(table), |statistics| {
+            match (existed, exists) {
                 (false, true) => statistics.n_tup_ins = statistics.n_tup_ins.saturating_add(1),
                 (true, true) => statistics.n_tup_upd = statistics.n_tup_upd.saturating_add(1),
                 (true, false) => statistics.n_tup_del = statistics.n_tup_del.saturating_add(1),
                 (false, false) => {}
-            },
-        )
+            }
+        })
     }
 
     /// Records a TRUNCATE of `table`; `counts_stamp` orders the counts of
@@ -21063,41 +21082,30 @@ impl Storage {
         table: usize,
         counts_stamp: Option<u64>,
     ) -> Result<(), SqlError> {
-        let identity = self.tables[table].identity();
-        self.with_relation_transaction_statistics(
-            txid,
-            table,
-            (identity.database, identity.created_at),
-            |statistics| {
-                if !statistics.truncated {
-                    statistics.pre_truncate_n_tup_ins = statistics.n_tup_ins;
-                    statistics.pre_truncate_n_tup_upd = statistics.n_tup_upd;
-                    statistics.pre_truncate_n_tup_del = statistics.n_tup_del;
-                    statistics.truncated = true;
-                }
-                statistics.n_tup_ins = 0;
-                statistics.n_tup_upd = 0;
-                statistics.n_tup_del = 0;
-                if let Some(stamp) = counts_stamp {
-                    statistics.truncated_counts = stamp;
-                }
-            },
-        )
+        self.with_relation_transaction_statistics(txid, self.select_relation(table), |statistics| {
+            if !statistics.truncated {
+                statistics.pre_truncate_n_tup_ins = statistics.n_tup_ins;
+                statistics.pre_truncate_n_tup_upd = statistics.n_tup_upd;
+                statistics.pre_truncate_n_tup_del = statistics.n_tup_del;
+                statistics.truncated = true;
+            }
+            statistics.n_tup_ins = 0;
+            statistics.n_tup_upd = 0;
+            statistics.n_tup_del = 0;
+            if let Some(stamp) = counts_stamp {
+                statistics.truncated_counts = stamp;
+            }
+        })
     }
 
     /// The counts stamp of the last TRUNCATE in transaction `txid` that gave
     /// table `table` new files, or 0.
     pub(crate) fn transaction_truncate_stamp(&self, txid: u32, table: usize) -> u64 {
-        let identity = self.tables[table].identity();
+        let relation = self.select_relation(table);
         self.cumulative_statistics()
             .relation_transactions
             .iter()
-            .filter(|entry| {
-                entry.txid == txid
-                    && entry.table as usize == table
-                    && entry.database == identity.database
-                    && entry.created_at == identity.created_at
-            })
+            .filter(|entry| entry.txid == txid && entry.relation == relation)
             .map(|entry| entry.truncated_counts)
             .max()
             .unwrap_or(0)
@@ -21146,17 +21154,15 @@ impl Storage {
                 statistics.txid == txid && statistics.nest_level == nest_level
             }) {
                 let transaction = transactions.swap_remove(position);
-                let table = transaction.table as usize;
-                if table >= relations.len() || table >= self.tables.len() {
+                let selected = transaction.relation;
+                if selected.table >= relations.len() || selected.table >= self.tables.len() {
                     continue;
                 }
                 let parent_nest_level = nest_level - 1;
                 let parent_position = if let Some(position) =
                     transactions.iter().position(|parent| {
                         parent.txid == txid
-                            && parent.table == transaction.table
-                            && parent.database == transaction.database
-                            && parent.created_at == transaction.created_at
+                            && parent.relation == selected
                             && parent.nest_level == parent_nest_level
                     }) {
                     position
@@ -21164,10 +21170,8 @@ impl Storage {
                     transactions
                         .push(RelationTransactionStatistics::new(
                             txid,
-                            table,
+                            selected,
                             parent_nest_level,
-                            transaction.database,
-                            transaction.created_at,
                         ))
                         .expect("removing a subtransaction leaves room for its parent");
                     transactions.len() - 1
@@ -21228,21 +21232,17 @@ impl Storage {
                         .database_catalog()
                         .definitions
                         .iter()
-                        .position(|database| database.oid == transaction.database)
+                        .position(|database| database.oid == selected.database)
                     {
                         let database = &mut databases[database_slot];
                         database.tup_inserted = database.tup_inserted.saturating_add(n_tup_ins);
                         database.tup_updated = database.tup_updated.saturating_add(n_tup_upd);
                         database.tup_deleted = database.tup_deleted.saturating_add(n_tup_del);
                     }
-                    let identity = self.tables[table].identity();
-                    if identity.database != transaction.database
-                        || identity.created_at != transaction.created_at
-                        || identity.existence == CatalogDdlState::Absent
-                    {
+                    if !selected.is_current(self) {
                         continue;
                     }
-                    let relation = &mut relations[table];
+                    let relation = relations[selected.table].owned(selected);
                     relation.n_tup_ins = relation.n_tup_ins.saturating_add(n_tup_ins);
                     relation.n_tup_upd = relation.n_tup_upd.saturating_add(n_tup_upd);
                     relation.n_tup_del = relation.n_tup_del.saturating_add(n_tup_del);
@@ -21278,8 +21278,8 @@ impl Storage {
                 continue;
             }
             let transaction = transactions.swap_remove(position);
-            let table = transaction.table as usize;
-            if table >= relations.len() || table >= self.tables.len() {
+            let selected = transaction.relation;
+            if selected.table >= relations.len() || selected.table >= self.tables.len() {
                 continue;
             }
             let (n_tup_ins, n_tup_upd, n_tup_del) = if !committed && transaction.truncated {
@@ -21299,7 +21299,7 @@ impl Storage {
                 .database_catalog()
                 .definitions
                 .iter()
-                .position(|database| database.oid == transaction.database)
+                .position(|database| database.oid == selected.database)
             {
                 let database = &mut databases[database_slot];
                 database.tup_returned = database
@@ -21313,14 +21313,10 @@ impl Storage {
                 database.tup_updated = database.tup_updated.saturating_add(n_tup_upd);
                 database.tup_deleted = database.tup_deleted.saturating_add(n_tup_del);
             }
-            let identity = self.tables[table].identity();
-            if identity.database != transaction.database
-                || identity.created_at != transaction.created_at
-                || identity.existence == CatalogDdlState::Absent
-            {
+            if !selected.is_current(self) {
                 continue;
             }
-            let relation = &mut relations[table];
+            let relation = relations[selected.table].owned(selected);
             relation.seq_scan = relation.seq_scan.saturating_add(transaction.seq_scan);
             relation.last_seq_scan = match (relation.last_seq_scan, transaction.last_seq_scan) {
                 (Some(left), Some(right)) => Some(left.max(right)),
@@ -21573,34 +21569,22 @@ impl Storage {
 
     pub(crate) fn relation_cumulative_statistics(
         &self,
-        table: usize,
+        relation: SelectedRelation,
     ) -> RelationCumulativeStatistics {
-        self.cumulative_statistics().relations[table]
+        self.cumulative_statistics().relations[relation.table].read(relation)
     }
 
     pub(crate) fn relation_transaction_statistics(
         &self,
         txid: u32,
-        table: usize,
+        relation: SelectedRelation,
     ) -> RelationTransactionStatistics {
-        let identity = self.tables[table].identity();
-        let mut total = RelationTransactionStatistics::new(
-            txid,
-            table,
-            1,
-            identity.database,
-            identity.created_at,
-        );
+        let mut total = RelationTransactionStatistics::new(txid, relation, 1);
         for statistics in self
             .cumulative_statistics()
             .relation_transactions
             .iter()
-            .filter(|entry| {
-                entry.txid == txid
-                    && entry.table as usize == table
-                    && entry.database == identity.database
-                    && entry.created_at == identity.created_at
-            })
+            .filter(|entry| entry.txid == txid && entry.relation == relation)
         {
             total.seq_scan = total.seq_scan.saturating_add(statistics.seq_scan);
             total.last_seq_scan = match (total.last_seq_scan, statistics.last_seq_scan) {
@@ -21669,7 +21653,7 @@ impl Storage {
         }
         for (slot, table) in self.tables.iter().enumerate() {
             if table.database() == database {
-                cumulative.relations[slot] = RelationCumulativeStatistics::EMPTY;
+                cumulative.relations[slot] = RelationCounters::EMPTY;
             }
         }
         for entry in cumulative.indexes.iter_mut() {
@@ -21693,10 +21677,20 @@ impl Storage {
         }
     }
 
-    pub(crate) fn reset_relation_statistics(&self, table: usize) {
+    /// `pg_stat_reset_single_table_counters`: the selected table's counters.
+    pub(crate) fn reset_relation_statistics(&self, relation: SelectedRelation) {
+        if !relation.is_current(self) {
+            return;
+        }
+        *self.cumulative_statistics().relations[relation.table].owned(relation) =
+            RelationCumulativeStatistics::EMPTY;
+    }
+
+    /// A slot whose table is created or retired keeps no counters.
+    pub(super) fn clear_relation_statistics(&self, table: usize) {
         let mut cumulative = self.cumulative_statistics();
         if table < cumulative.relations.len() {
-            cumulative.relations[table] = RelationCumulativeStatistics::EMPTY;
+            cumulative.relations[table] = RelationCounters::EMPTY;
         }
     }
 
@@ -21789,9 +21783,17 @@ impl Storage {
         }
     }
 
-    pub(crate) fn record_relation_analyze(&self, table: usize, rows: u64, elapsed_micros: u64) {
+    pub(crate) fn record_relation_analyze(
+        &self,
+        selected: SelectedRelation,
+        rows: u64,
+        elapsed_micros: u64,
+    ) {
+        if !selected.is_current(self) {
+            return;
+        }
         let mut cumulative = self.cumulative_statistics();
-        let relation = &mut cumulative.relations[table];
+        let relation = cumulative.relations[selected.table].owned(selected);
         relation.n_live_tup = rows;
         relation.n_mod_since_analyze = 0;
         relation.last_analyze = Some(crate::sql::datetime::now_micros());
@@ -21801,9 +21803,12 @@ impl Storage {
             .saturating_add(elapsed_micros);
     }
 
-    pub(crate) fn record_relation_vacuum(&self, table: usize, elapsed_micros: u64) {
+    pub(crate) fn record_relation_vacuum(&self, selected: SelectedRelation, elapsed_micros: u64) {
+        if !selected.is_current(self) {
+            return;
+        }
         let mut cumulative = self.cumulative_statistics();
-        let relation = &mut cumulative.relations[table];
+        let relation = cumulative.relations[selected.table].owned(selected);
         relation.n_dead_tup = 0;
         relation.n_ins_since_vacuum = 0;
         relation.last_vacuum = Some(crate::sql::datetime::now_micros());
@@ -24405,7 +24410,7 @@ impl Storage {
             size_of::<core::num::NonZeroU64>(),
             (config.max_connections as usize).saturating_mul(size_of::<BackendActivity>()),
             (config.max_connections as usize).saturating_mul(size_of::<BackendSignal>()),
-            table_slot_capacity(config).saturating_mul(size_of::<RelationCumulativeStatistics>()),
+            table_slot_capacity(config).saturating_mul(size_of::<RelationCounters>()),
             (config.max_connections as usize)
                 .saturating_add(config.max_prepared_transactions)
                 .saturating_mul(table_slot_capacity(config))
@@ -25293,7 +25298,7 @@ impl Storage {
             FixedVec::new(budget, "relation_cumulative_statistics", table_capacity)?;
         for _ in 0..table_capacity {
             relation_cumulative_statistics
-                .push(RelationCumulativeStatistics::EMPTY)
+                .push(RelationCounters::EMPTY)
                 .expect("sized to the table catalog");
         }
         let relation_transaction_statistics = FixedVec::new(
@@ -39899,8 +39904,7 @@ impl Storage {
         let mut packing = heap_layout::HeapPacking::new();
         let mut first_new_page = None;
         let (inserted, dead) = {
-            let cumulative = self.cumulative_statistics();
-            let relation = &cumulative.relations[table_slot];
+            let relation = self.relation_cumulative_statistics(self.select_relation(table_slot));
             (relation.n_ins_since_vacuum, relation.n_dead_tup)
         };
         let first_new_row = rows.saturating_sub(inserted);
@@ -45504,7 +45508,7 @@ impl Storage {
 
     fn retire_table_data(&self, index: usize) {
         self.release_enforcers(index);
-        self.reset_relation_statistics(index);
+        self.clear_relation_statistics(index);
         self.reset_implicit_index_statistics(index);
         self.clear_pending_table_defs(index);
         self.clear_pending_table_statistics(index);

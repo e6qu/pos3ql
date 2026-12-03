@@ -8307,6 +8307,8 @@ fn bitmap_tree_reaches<'a>(
 #[derive(Clone, Copy)]
 struct TreeMember<'a> {
     leaf: usize,
+    /// The table the member's scan selected; its reads are counted there.
+    relation: crate::storage::SelectedRelation,
     /// Its rows in the order its scan returns them; once a sort over it
     /// ran, the rows that passed the conditions in the sort's order.
     rows: &'a [u64],
@@ -8451,9 +8453,11 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
         } else {
             None
         };
-        let (rows, seek) = self.member_rows(chosen)?;
+        let relation = storage.select_relation(chosen.leaf);
+        let (rows, seek) = self.member_rows(chosen, relation)?;
         let mut member = TreeMember {
             leaf: chosen.leaf,
+            relation,
             rows,
             keys: &[],
             schema,
@@ -8486,6 +8490,7 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
     fn member_rows(
         &self,
         chosen: &super::index_paths::MemberPath<'a>,
+        selected: crate::storage::SelectedRelation,
     ) -> Result<
         (
             &'a [u64],
@@ -8513,7 +8518,7 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
                 if access.scan_executed {
                     storage.record_relation_scan(
                         txid,
-                        leaf,
+                        selected,
                         Some(&access.statistics(storage)?),
                         access.index_entries,
                         observed_at,
@@ -8533,7 +8538,7 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
             let rows = member_rows_in_order(storage, txid, leaf, path, None, &member_scope, arena)?;
             return Ok((rows, None));
         }
-        storage.record_relation_scan(txid, leaf, None, 0, observed_at)?;
+        storage.record_relation_scan(txid, selected, None, 0, observed_at)?;
         let member_scope =
             super::index_paths::member_scope(storage, txid, leaf, self.scope.names[0], arena)?;
         let rows = member_rows_in_order(storage, txid, leaf, path, None, &member_scope, arena)?;
@@ -9932,16 +9937,17 @@ fn scan_source_mode<'a>(
                 } else if let Some(demand) = pax_demand.selected_mask(build_t)
                     && let Some(scan) = storage.immutable_row_scan_in(build_slot, arena)?
                 {
+                    let selected = scan.selected_relation();
                     storage.record_relation_scan(
                         txid,
-                        build_slot,
+                        selected,
                         None,
                         0,
                         crate::sql::datetime::now_micros(),
                     )?;
                     scan.for_each_spilled_row_batch(arena, false, Some(demand), &mut |rows| {
                         for spilled in rows {
-                            storage.record_relation_tuple_read(txid, build_slot, None)?;
+                            storage.record_relation_tuple_read(txid, selected, None)?;
                             // Rows not yet in column blocks arrive encoded.
                             match spilled.representation {
                                 crate::storage::SpilledRowRepresentation::Values(
@@ -9967,9 +9973,10 @@ fn scan_source_mode<'a>(
                         Ok(ControlFlow::Continue(()))
                     })?;
                 } else {
+                    let selected = storage.select_relation(build_slot);
                     storage.record_relation_scan(
                         txid,
-                        build_slot,
+                        selected,
                         None,
                         0,
                         crate::sql::datetime::now_micros(),
@@ -9980,7 +9987,7 @@ fn scan_source_mode<'a>(
                         else {
                             return Ok(ControlFlow::Continue(()));
                         };
-                        storage.record_relation_tuple_read(txid, build_slot, None)?;
+                        storage.record_relation_tuple_read(txid, selected, None)?;
                         let bytes = storage.row_bytes(build_slot, rowid, home, arena)?;
                         let mut buffer = [Datum::Null; MAX_COLUMNS];
                         rowenc::decode(bytes, build_schema, &mut buffer)?;
@@ -10324,9 +10331,10 @@ fn scan_source_mode<'a>(
             && let Some(demand) = pax_demand.selected_mask(probe_t)
             && let Some(scan) = storage.immutable_row_scan_in(probe_slot, arena)?
         {
+            let selected = scan.selected_relation();
             storage.record_relation_scan(
                 txid,
-                probe_slot,
+                selected,
                 None,
                 0,
                 crate::sql::datetime::now_micros(),
@@ -10334,7 +10342,7 @@ fn scan_source_mode<'a>(
             let mut stopped = false;
             scan.for_each_spilled_row_batch(arena, recycle_rows, Some(demand), &mut |rows| {
                 for spilled in rows {
-                    storage.record_relation_tuple_read(txid, probe_slot, None)?;
+                    storage.record_relation_tuple_read(txid, selected, None)?;
                     // Rows not yet in column blocks arrive encoded.
                     let probe = match spilled.representation {
                         crate::storage::SpilledRowRepresentation::Values(
@@ -10393,9 +10401,10 @@ fn scan_source_mode<'a>(
         } else {
             // Collect and sort the probe table's visible rows to match the
             // nested loop's output order.
+            let selected = storage.select_relation(probe_slot);
             storage.record_relation_scan(
                 txid,
-                probe_slot,
+                selected,
                 None,
                 0,
                 crate::sql::datetime::now_micros(),
@@ -10421,7 +10430,7 @@ fn scan_source_mode<'a>(
             for row in probe_ordered[..probe_fill].iter().copied().flatten() {
                 let rowid = row.rowid();
                 let home = row.read()?;
-                storage.record_relation_tuple_read(txid, probe_slot, None)?;
+                storage.record_relation_tuple_read(txid, selected, None)?;
                 keep = recycled(arena, recycle_rows, None, || {
                     let bytes = storage.row_bytes(probe_slot, rowid, home, arena)?;
                     visit_probe(Some(rowid), BoundRow::Encoded(bytes))
@@ -10989,7 +10998,7 @@ fn scan_source_mode<'a>(
             }};
         }
         macro_rules! visit_spilled_rows {
-            ($slot:expr, $scan:ident, $index:ident, $aborted:ident) => {{
+            ($selected:expr, $scan:ident, $index:ident, $aborted:ident) => {{
                 $scan.for_each_spilled_row_batch(
                     arena,
                     recycle_rows,
@@ -10997,7 +11006,7 @@ fn scan_source_mode<'a>(
                     &mut |rows| {
                         for spilled in rows {
                             check_timeout()?;
-                            storage.record_relation_tuple_read(txid, $slot, None)?;
+                            storage.record_relation_tuple_read(txid, $selected, None)?;
                             let this = $index;
                             $index += 1;
                             let keep_scanning =
@@ -11027,24 +11036,25 @@ fn scan_source_mode<'a>(
         }
         macro_rules! visit_sequential_physical_rows {
             ($slot:expr) => {{
+                let scan = storage.captured_row_scan_in($slot, txid, arena)?;
+                let selected = scan.selected_relation();
                 storage.record_relation_scan(
                     txid,
-                    $slot,
+                    selected,
                     None,
                     0,
                     crate::sql::datetime::now_micros(),
                 )?;
-                let scan = storage.captured_row_scan_in($slot, txid, arena)?;
                 let mut index = 0usize;
                 let mut aborted = false;
                 // A sequential scan's order: the saved rows no resident
                 // version shadows, then the resident rows by heap position.
-                visit_spilled_rows!($slot, scan, index, aborted);
+                visit_spilled_rows!(selected, scan, index, aborted);
                 if !aborted {
                     let _ = scan.for_each_resident_physically(arena, &mut |rowid, home| {
                         use core::ops::ControlFlow;
                         check_timeout()?;
-                        storage.record_relation_tuple_read(txid, $slot, None)?;
+                        storage.record_relation_tuple_read(txid, selected, None)?;
                         let this = index;
                         index += 1;
                         let keep_scanning = recycled(arena, recycle_rows, retain_match, || {
@@ -11368,10 +11378,11 @@ fn scan_source_mode<'a>(
                     return Ok::<Option<bool>, SqlError>(None);
                 };
                 let statistics = access.statistics(storage)?;
+                let selected = storage.select_relation(slot);
                 if access.scan_executed {
                     storage.record_relation_scan(
                         txid,
-                        slot,
+                        selected,
                         Some(&statistics),
                         access.index_entries,
                         crate::sql::datetime::now_micros(),
@@ -11385,7 +11396,7 @@ fn scan_source_mode<'a>(
                     let Some(home) = storage.visible_row_home(slot, rowid, state, txid)? else {
                         continue;
                     };
-                    storage.record_relation_tuple_read(txid, slot, Some(&statistics))?;
+                    storage.record_relation_tuple_read(txid, selected, Some(&statistics))?;
                     let keep_scanning = recycled(arena, recycle_rows, retain_match, || {
                         let bytes = storage.row_bytes(slot, rowid, home, arena)?;
                         visit_candidate!(index, BoundRow::Encoded(bytes), Some(rowid))
@@ -11522,7 +11533,7 @@ fn scan_source_mode<'a>(
                                 check_timeout()?;
                                 storage.record_relation_tuple_read(
                                     txid,
-                                    member.leaf,
+                                    member.relation,
                                     seeks[$at].as_ref(),
                                 )?;
                                 let sorted = member.sort;
@@ -11645,10 +11656,11 @@ fn scan_source_mode<'a>(
                         let physical = definitions.definition(storage, leaf, txid)?;
                         let foreign = physical.kind == crate::storage::TableKind::Foreign;
                         // PostgreSQL keeps no scan statistics for foreign tables.
+                        let selected = storage.select_relation(leaf);
                         if !foreign {
                             storage.record_relation_scan(
                                 txid,
-                                leaf,
+                                selected,
                                 None,
                                 0,
                                 crate::sql::datetime::now_micros(),
@@ -11663,7 +11675,7 @@ fn scan_source_mode<'a>(
                          -> Result<bool, SqlError> {
                             check_timeout()?;
                             if !foreign {
-                                storage.record_relation_tuple_read(txid, leaf, None)?;
+                                storage.record_relation_tuple_read(txid, selected, None)?;
                             }
                             let this = index;
                             index += 1;
@@ -11825,10 +11837,11 @@ fn scan_source_mode<'a>(
                 let statistics = access
                     .map(|access| access.statistics(storage))
                     .transpose()?;
+                let selected = storage.select_relation(slot);
                 if hashed.is_none() && access.is_none_or(|access| access.scan_executed) {
                     storage.record_relation_scan(
                         txid,
-                        slot,
+                        selected,
                         statistics.as_ref(),
                         access.map_or(0, |access| access.index_entries),
                         crate::sql::datetime::now_micros(),
@@ -11925,7 +11938,7 @@ fn scan_source_mode<'a>(
                         let Some(row) = cursor.next(storage, arena, candidates)? else {
                             break;
                         };
-                        storage.record_relation_tuple_read(txid, slot, statistics.as_ref())?;
+                        storage.record_relation_tuple_read(txid, selected, statistics.as_ref())?;
                         let keep_scanning =
                             recycled_from(arena, mark, recycle_rows, retain_match, || {
                                 visit_candidate!(
@@ -12005,7 +12018,7 @@ fn scan_source_mode<'a>(
                         break;
                     };
                     if hashed.is_none() {
-                        storage.record_relation_tuple_read(txid, slot, statistics.as_ref())?;
+                        storage.record_relation_tuple_read(txid, selected, statistics.as_ref())?;
                     }
                     let keep_scanning =
                         recycled_from(arena, mark, recycle_rows, retain_match, || {

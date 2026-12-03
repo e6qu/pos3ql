@@ -10477,7 +10477,7 @@ pub(crate) fn reset_relation_statistics_by_oid(storage: &Storage, txid: u32, oid
     if let Some(table) = (0..storage.table_count()).find(|slot| {
         storage.table_slot_visible_to(*slot, txid) && user_table_oid(storage, *slot) == oid
     }) {
-        storage.reset_relation_statistics(table);
+        storage.reset_relation_statistics(storage.select_relation(table));
         return;
     }
     let mut is_index = false;
@@ -28155,6 +28155,146 @@ fn statistics_count(value: u64) -> Datum<'static> {
     Datum::Int8(value.min(i64::MAX as u64) as i64)
 }
 
+/// The relations a statistics view lists, read as PostgreSQL's views join
+/// `pg_class`, `pg_index` and `pg_namespace`: from the statement's catalog
+/// rows. A relation those rows still list after it was dropped reads zero
+/// counts, as PostgreSQL drops a relation's counts with it; counts belong
+/// to the table a row's OID names, never to a later table in its slot.
+struct StatisticsCatalog<'a> {
+    classes: view_rows::Index<'a>,
+    namespaces: view_rows::Index<'a>,
+    table_indexes: view_rows::Index<'a>,
+    /// The OIDs of the tables this transaction sees, each with its slot.
+    tables: &'a [(i32, usize)],
+    class: [usize; 5],
+    nspname: usize,
+    indexrelid: usize,
+}
+
+#[derive(Clone, Copy)]
+struct StatisticsRelation<'a> {
+    oid: i32,
+    schema: Datum<'a>,
+    name: Datum<'a>,
+    toast: bool,
+}
+
+/// `pg_stat_*_tables` lists tables, TOAST tables, materialized views and
+/// partitioned tables; the I/O and index views omit partitioned tables.
+const STAT_TABLE_KINDS: &[u8] = b"rtmp";
+const STAT_STORAGE_KINDS: &[u8] = b"rtm";
+
+impl<'a> StatisticsCatalog<'a> {
+    fn read(storage: &Storage, txid: u32, arena: &'a Arena) -> Result<Self, SqlError> {
+        let read = views::Read::Statement;
+        let classes =
+            view_rows::Index::oid(read.base(storage, views::Base::Class, txid, arena)?, arena)?;
+        let namespaces = view_rows::Index::oid(
+            read.base(storage, views::Base::Namespace, txid, arena)?,
+            arena,
+        )?;
+        let indexes = read.base(storage, views::Base::Index, txid, arena)?;
+        let [indexrelid, indrelid] = views::columns(&indexes, ["indexrelid", "indrelid"]);
+        let table_indexes = view_rows::Index::new(indexes, arena, move |values| {
+            Ok(Some((view_rows::integer(values[indrelid])? as u32, 0)))
+        })?;
+        let visible = (0..storage.table_count())
+            .filter(|slot| storage.table_slot_visible_to(*slot, txid))
+            .count();
+        let mut slots =
+            (0..storage.table_count()).filter(|slot| storage.table_slot_visible_to(*slot, txid));
+        let tables = arena
+            .alloc_slice_with(visible, |_| {
+                let slot = slots.next().expect("counted visible table");
+                (user_table_oid(storage, slot), slot)
+            })
+            .map_err(|_| arena_full())?;
+        tables.sort_unstable();
+        let class = views::columns(
+            &classes.table,
+            ["oid", "relname", "relnamespace", "relkind", "reltoastrelid"],
+        );
+        let [nspname] = views::columns(&namespaces.table, ["nspname"]);
+        Ok(Self {
+            classes,
+            namespaces,
+            table_indexes,
+            tables,
+            class,
+            nspname,
+            indexrelid,
+        })
+    }
+
+    /// The listed relations of `kinds` whose schema is in `scope`.
+    fn relations(
+        &self,
+        kinds: &'static [u8],
+        scope: StatisticsScope,
+        each: &mut dyn FnMut(StatisticsRelation<'a>) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        let [oid, relname, relnamespace, relkind, reltoastrelid] = self.class;
+        for class in self.classes.table.rows {
+            if !matches!(class[relkind], Datum::Char(kind) if kinds.contains(&kind)) {
+                continue;
+            }
+            let schema = self
+                .namespaces
+                .matching((view_rows::integer(class[relnamespace])? as u32, 0))
+                .next()
+                .map(|namespace| namespace[self.nspname]);
+            // A schema-less row fails both of PostgreSQL's name tests.
+            let in_scope = match schema {
+                Some(schema) => statistics_schema_in_scope(view_rows::string(schema)?, scope),
+                None => matches!(scope, StatisticsScope::All),
+            };
+            if in_scope {
+                each(StatisticsRelation {
+                    oid: view_rows::integer(class[oid])?,
+                    schema: schema.unwrap_or(Datum::Null),
+                    name: class[relname],
+                    toast: view_rows::integer(class[reltoastrelid])? != 0,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The table `oid` names, if this transaction still sees it.
+    fn selected(&self, storage: &Storage, oid: i32) -> Option<crate::storage::SelectedRelation> {
+        let at = self
+            .tables
+            .binary_search_by_key(&oid, |(oid, _)| *oid)
+            .ok()?;
+        Some(storage.select_relation(self.tables[at].1))
+    }
+
+    /// The OIDs of the indexes `pg_index` lists on table `oid`.
+    fn index_oids(&self, oid: i32) -> impl Iterator<Item = Result<i32, SqlError>> + '_ {
+        self.table_indexes
+            .matching((oid as u32, 0))
+            .map(|index| view_rows::integer(index[self.indexrelid]))
+    }
+
+    /// The listed indexes of a table of `kinds` in `scope`, with the table.
+    fn indexes(
+        &self,
+        kinds: &'static [u8],
+        scope: StatisticsScope,
+        each: &mut dyn FnMut(StatisticsRelation<'a>, i32, Datum<'a>) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        self.relations(kinds, scope, &mut |table| {
+            for index in self.index_oids(table.oid) {
+                let index = index?;
+                if let Some(class) = self.classes.matching((index as u32, 0)).next() {
+                    each(table, index, class[self.class[1]])?;
+                }
+            }
+            Ok(())
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn pg_stat_tables<'a>(
     storage: &Storage,
@@ -28164,25 +28304,12 @@ fn pg_stat_tables<'a>(
     scope: StatisticsScope,
     transaction_local: bool,
 ) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require(name, false);
-    let indexes = collect_indexes(storage, txid, TableSelection::All, arena)?;
-    let rows = arena
-        .alloc_slice_with(storage.table_count(), |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let mut count = 0usize;
-    for table_slot in 0..storage.table_count() {
-        if !storage.table_slot_visible_to(table_slot, txid) {
-            continue;
-        }
-        let table = storage.table_def(table_slot, txid);
-        // The views list partitioned tables too (`relkind` `p`).
-        if table.kind != crate::storage::TableKind::Local
-            || !statistics_schema_in_scope(table.schema.as_str(), scope)
-        {
-            continue;
-        }
+    let catalog = StatisticsCatalog::read(storage, txid, arena)?;
+    let database = storage.current_database_oid();
+    let mut output = view_rows::Output::new(arena);
+    catalog.relations(STAT_TABLE_KINDS, scope, &mut |relation| {
         // The index columns sum over the table's indexes: NULL without one.
-        let indexed = indexes.iter().any(|index| index.table_slot == table_slot);
+        let indexed = catalog.index_oids(relation.oid).next().is_some();
         let index_count = |value: u64| {
             if indexed {
                 statistics_count(value)
@@ -28190,94 +28317,94 @@ fn pg_stat_tables<'a>(
                 Datum::Null
             }
         };
-        let identity = [
-            Datum::Oid(user_table_oid(storage, table_slot) as u32),
-            text(table.schema.as_str(), arena)?,
-            text(table.name.as_str(), arena)?,
-        ];
-        rows[count] = if transaction_local {
-            let statistics = storage.relation_transaction_statistics(txid, table_slot);
-            row(
-                &[
-                    identity[0],
-                    identity[1],
-                    identity[2],
-                    statistics_count(statistics.seq_scan),
-                    statistics_count(statistics.seq_tup_read),
-                    index_count(statistics.idx_scan),
-                    index_count(statistics.idx_tup_fetch),
-                    statistics_count(statistics.n_tup_ins),
-                    statistics_count(statistics.n_tup_upd),
-                    statistics_count(statistics.n_tup_del),
-                    Datum::Int8(0),
-                    Datum::Int8(0),
-                ],
-                arena,
-            )?
-        } else {
-            let statistics = storage.relation_cumulative_statistics(table_slot);
-            let mut idx_scan = 0u64;
-            let mut idx_tup_fetch = 0u64;
-            let mut last_idx_scan: Option<i64> = None;
-            for index in indexes
-                .iter()
-                .filter(|index| index.table_slot == table_slot)
-            {
-                let index_statistics =
-                    storage.index_cumulative_statistics(storage.current_database_oid(), index.oid);
-                idx_scan = idx_scan.saturating_add(index_statistics.idx_scan);
-                idx_tup_fetch = idx_tup_fetch.saturating_add(index_statistics.idx_tup_fetch);
-                last_idx_scan = match (last_idx_scan, index_statistics.last_idx_scan) {
-                    (Some(left), Some(right)) => Some(left.max(right)),
-                    (None, right) => right,
-                    (left, None) => left,
-                };
-            }
-            row(
-                &[
-                    identity[0],
-                    identity[1],
-                    identity[2],
-                    statistics_count(statistics.seq_scan),
+        let relid = Datum::Oid(relation.oid as u32);
+        let selected = catalog.selected(storage, relation.oid);
+        if transaction_local {
+            let statistics =
+                selected.map(|selected| storage.relation_transaction_statistics(txid, selected));
+            let count = |field: fn(&crate::storage::RelationTransactionStatistics) -> u64| {
+                statistics_count(statistics.as_ref().map_or(0, field))
+            };
+            return output.push(&[
+                relid,
+                relation.schema,
+                relation.name,
+                count(|statistics| statistics.seq_scan),
+                count(|statistics| statistics.seq_tup_read),
+                index_count(
                     statistics
-                        .last_seq_scan
-                        .map_or(Datum::Null, Datum::Timestamptz),
-                    statistics_count(statistics.seq_tup_read),
-                    index_count(idx_scan),
-                    last_idx_scan.map_or(Datum::Null, Datum::Timestamptz),
-                    index_count(idx_tup_fetch),
-                    statistics_count(statistics.n_tup_ins),
-                    statistics_count(statistics.n_tup_upd),
-                    statistics_count(statistics.n_tup_del),
-                    Datum::Int8(0),
-                    Datum::Int8(0),
-                    statistics_count(statistics.n_live_tup),
-                    statistics_count(statistics.n_dead_tup),
-                    statistics_count(statistics.n_mod_since_analyze),
-                    statistics_count(statistics.n_ins_since_vacuum),
+                        .as_ref()
+                        .map_or(0, |statistics| statistics.idx_scan),
+                ),
+                index_count(
                     statistics
-                        .last_vacuum
-                        .map_or(Datum::Null, Datum::Timestamptz),
-                    Datum::Null,
-                    statistics
-                        .last_analyze
-                        .map_or(Datum::Null, Datum::Timestamptz),
-                    Datum::Null,
-                    statistics_count(statistics.vacuum_count),
-                    Datum::Int8(0),
-                    statistics_count(statistics.analyze_count),
-                    Datum::Int8(0),
-                    Datum::Float8(statistics.total_vacuum_time_micros as f64 / 1_000.0),
-                    Datum::Float8(0.0),
-                    Datum::Float8(statistics.total_analyze_time_micros as f64 / 1_000.0),
-                    Datum::Float8(0.0),
-                ],
-                arena,
-            )?
-        };
-        count += 1;
-    }
-    finish(definition, &rows[..count], arena)
+                        .as_ref()
+                        .map_or(0, |statistics| statistics.idx_tup_fetch),
+                ),
+                count(|statistics| statistics.n_tup_ins),
+                count(|statistics| statistics.n_tup_upd),
+                count(|statistics| statistics.n_tup_del),
+                Datum::Int8(0),
+                Datum::Int8(0),
+            ]);
+        }
+        let statistics = selected.map_or(
+            crate::storage::RelationCumulativeStatistics::EMPTY,
+            |selected| storage.relation_cumulative_statistics(selected),
+        );
+        let mut idx_scan = 0u64;
+        let mut idx_tup_fetch = 0u64;
+        let mut last_idx_scan: Option<i64> = None;
+        for index in catalog.index_oids(relation.oid) {
+            let index_statistics = storage.index_cumulative_statistics(database, index?);
+            idx_scan = idx_scan.saturating_add(index_statistics.idx_scan);
+            idx_tup_fetch = idx_tup_fetch.saturating_add(index_statistics.idx_tup_fetch);
+            last_idx_scan = match (last_idx_scan, index_statistics.last_idx_scan) {
+                (Some(left), Some(right)) => Some(left.max(right)),
+                (None, right) => right,
+                (left, None) => left,
+            };
+        }
+        output.push(&[
+            relid,
+            relation.schema,
+            relation.name,
+            statistics_count(statistics.seq_scan),
+            statistics
+                .last_seq_scan
+                .map_or(Datum::Null, Datum::Timestamptz),
+            statistics_count(statistics.seq_tup_read),
+            index_count(idx_scan),
+            last_idx_scan.map_or(Datum::Null, Datum::Timestamptz),
+            index_count(idx_tup_fetch),
+            statistics_count(statistics.n_tup_ins),
+            statistics_count(statistics.n_tup_upd),
+            statistics_count(statistics.n_tup_del),
+            Datum::Int8(0),
+            Datum::Int8(0),
+            statistics_count(statistics.n_live_tup),
+            statistics_count(statistics.n_dead_tup),
+            statistics_count(statistics.n_mod_since_analyze),
+            statistics_count(statistics.n_ins_since_vacuum),
+            statistics
+                .last_vacuum
+                .map_or(Datum::Null, Datum::Timestamptz),
+            Datum::Null,
+            statistics
+                .last_analyze
+                .map_or(Datum::Null, Datum::Timestamptz),
+            Datum::Null,
+            statistics_count(statistics.vacuum_count),
+            Datum::Int8(0),
+            statistics_count(statistics.analyze_count),
+            Datum::Int8(0),
+            Datum::Float8(statistics.total_vacuum_time_micros as f64 / 1_000.0),
+            Datum::Float8(0.0),
+            Datum::Float8(statistics.total_analyze_time_micros as f64 / 1_000.0),
+            Datum::Float8(0.0),
+        ])
+    })?;
+    output.finish(name, false)
 }
 
 fn pg_stat_indexes<'a>(
@@ -28287,41 +28414,30 @@ fn pg_stat_indexes<'a>(
     name: &'static str,
     scope: StatisticsScope,
 ) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require(name, false);
-    let indexes = collect_indexes(storage, txid, TableSelection::All, arena)?;
-    let rows = arena
-        .alloc_slice_with(indexes.len(), |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let mut count = 0usize;
-    for index in indexes {
-        let table = storage.table_def(index.table_slot, txid);
-        if table.kind != crate::storage::TableKind::Local
-            || table.partition.is_partitioned()
-            || !statistics_schema_in_scope(table.schema.as_str(), scope)
-        {
-            continue;
-        }
-        let statistics =
-            storage.index_cumulative_statistics(storage.current_database_oid(), index.oid);
-        rows[count] = row(
-            &[
-                Datum::Oid(index.table_oid as u32),
-                Datum::Oid(index.oid as u32),
-                text(table.schema.as_str(), arena)?,
-                text(table.name.as_str(), arena)?,
-                text(index.name.as_str(), arena)?,
+    let catalog = StatisticsCatalog::read(storage, txid, arena)?;
+    let database = storage.current_database_oid();
+    let mut output = view_rows::Output::new(arena);
+    catalog.indexes(
+        STAT_STORAGE_KINDS,
+        scope,
+        &mut |table, index, index_name| {
+            let statistics = storage.index_cumulative_statistics(database, index);
+            output.push(&[
+                Datum::Oid(table.oid as u32),
+                Datum::Oid(index as u32),
+                table.schema,
+                table.name,
+                index_name,
                 statistics_count(statistics.idx_scan),
                 statistics
                     .last_idx_scan
                     .map_or(Datum::Null, Datum::Timestamptz),
                 statistics_count(statistics.idx_tup_read),
                 statistics_count(statistics.idx_tup_fetch),
-            ],
-            arena,
-        )?;
-        count += 1;
-    }
-    finish(definition, &rows[..count], arena)
+            ])
+        },
+    )?;
+    output.finish(name, false)
 }
 
 fn empty_monitoring_view<'a>(
@@ -28338,67 +28454,28 @@ fn pg_statio_tables<'a>(
     name: &'static str,
     scope: StatisticsScope,
 ) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require(name, false);
-    let indexes = collect_indexes(storage, txid, TableSelection::All, arena)?;
-    let rows = arena
-        .alloc_slice_with(storage.table_count(), |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let mut count = 0usize;
-    for slot in 0..storage.table_count() {
-        if !storage.table_slot_visible_to(slot, txid) {
-            continue;
-        }
-        let table = storage.table_def(slot, txid);
-        if table.kind != crate::storage::TableKind::Local
-            || table.partition.is_partitioned()
-            || !statistics_schema_in_scope(table.schema.as_str(), scope)
-        {
-            continue;
-        }
-        let has_indexes = indexes.iter().any(|index| index.table_slot == slot);
-        rows[count] = row(
-            &[
-                Datum::Oid(user_table_oid(storage, slot) as u32),
-                text(table.schema.as_str(), arena)?,
-                text(table.name.as_str(), arena)?,
-                Datum::Int8(0),
-                Datum::Int8(0),
-                if has_indexes {
-                    Datum::Int8(0)
-                } else {
-                    Datum::Null
-                },
-                if has_indexes {
-                    Datum::Int8(0)
-                } else {
-                    Datum::Null
-                },
-                if table.has_toast {
-                    Datum::Int8(0)
-                } else {
-                    Datum::Null
-                },
-                if table.has_toast {
-                    Datum::Int8(0)
-                } else {
-                    Datum::Null
-                },
-                if table.has_toast {
-                    Datum::Int8(0)
-                } else {
-                    Datum::Null
-                },
-                if table.has_toast {
-                    Datum::Int8(0)
-                } else {
-                    Datum::Null
-                },
-            ],
-            arena,
-        )?;
-        count += 1;
-    }
-    finish(definition, &rows[..count], arena)
+    let catalog = StatisticsCatalog::read(storage, txid, arena)?;
+    let mut output = view_rows::Output::new(arena);
+    let counted = |present: bool| {
+        if present { Datum::Int8(0) } else { Datum::Null }
+    };
+    catalog.relations(STAT_STORAGE_KINDS, scope, &mut |relation| {
+        let indexed = catalog.index_oids(relation.oid).next().is_some();
+        output.push(&[
+            Datum::Oid(relation.oid as u32),
+            relation.schema,
+            relation.name,
+            Datum::Int8(0),
+            Datum::Int8(0),
+            counted(indexed),
+            counted(indexed),
+            counted(relation.toast),
+            counted(relation.toast),
+            counted(relation.toast),
+            counted(relation.toast),
+        ])
+    })?;
+    output.finish(name, false)
 }
 
 fn pg_statio_indexes<'a>(
@@ -28408,35 +28485,24 @@ fn pg_statio_indexes<'a>(
     name: &'static str,
     scope: StatisticsScope,
 ) -> Result<SynthTable<'a>, SqlError> {
-    let definition = schema::require(name, false);
-    let indexes = collect_indexes(storage, txid, TableSelection::All, arena)?;
-    let rows = arena
-        .alloc_slice_with(indexes.len(), |_| &[] as &[Datum])
-        .map_err(|_| arena_full())?;
-    let mut count = 0usize;
-    for index in indexes {
-        let table = storage.table_def(index.table_slot, txid);
-        if table.kind != crate::storage::TableKind::Local
-            || table.partition.is_partitioned()
-            || !statistics_schema_in_scope(table.schema.as_str(), scope)
-        {
-            continue;
-        }
-        rows[count] = row(
-            &[
-                Datum::Oid(index.table_oid as u32),
-                Datum::Oid(index.oid as u32),
-                text(table.schema.as_str(), arena)?,
-                text(table.name.as_str(), arena)?,
-                text(index.name.as_str(), arena)?,
+    let catalog = StatisticsCatalog::read(storage, txid, arena)?;
+    let mut output = view_rows::Output::new(arena);
+    catalog.indexes(
+        STAT_STORAGE_KINDS,
+        scope,
+        &mut |table, index, index_name| {
+            output.push(&[
+                Datum::Oid(table.oid as u32),
+                Datum::Oid(index as u32),
+                table.schema,
+                table.name,
+                index_name,
                 Datum::Int8(0),
                 Datum::Int8(0),
-            ],
-            arena,
-        )?;
-        count += 1;
-    }
-    finish(definition, &rows[..count], arena)
+            ])
+        },
+    )?;
+    output.finish(name, false)
 }
 
 fn pg_statio_sequences<'a>(

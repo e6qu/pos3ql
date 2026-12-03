@@ -4708,12 +4708,15 @@ pub struct SeqOptions<'a> {
 }
 
 /// One `ALTER SEQUENCE` action after its target has been parsed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AlterSequenceAction<'a> {
     Options(SeqOptions<'a>),
     RenameTo(&'a str),
     SetSchema(&'a str),
     SetPersistence(RelationPersistence),
+    /// `ALTER TABLE` subcommands; a sequence takes only `SET LOGGED` and
+    /// `SET UNLOGGED`, which parse as [`Self::SetPersistence`] alone.
+    TableActions(&'a [AlterAction<'a>]),
 }
 
 impl<'a> SeqOptions<'a> {

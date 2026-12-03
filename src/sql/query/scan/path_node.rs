@@ -25,6 +25,8 @@ use crate::storage::{CandidateCursor, Candidates, CursorScratch, RowCursor};
 /// rescans hold at most twice the most candidates any one execution found.
 struct CandidateRows<'a> {
     cursor: CandidateCursor,
+    /// The table the candidates were selected from.
+    relation: crate::storage::SelectedRelation,
     rowids: &'a mut [u64],
     len: usize,
     /// The index whose statistics each row read counts in, captured
@@ -478,7 +480,7 @@ impl<'a> PathScan<'a> {
             self.sequential
                 .as_ref()
                 .expect("opened sequential scan")
-                .relation_read()
+                .selected_relation()
                 .record_scan(storage, txid, crate::sql::datetime::now_micros())?;
             return Ok(Rows::Sequential);
         }
@@ -549,6 +551,7 @@ impl<'a> PathScan<'a> {
             } else {
                 None
             };
+        let selected = storage.select_relation(slot);
         if access.as_ref().is_none_or(|access| access.scan_executed) {
             let statistics = access
                 .as_ref()
@@ -556,7 +559,7 @@ impl<'a> PathScan<'a> {
                 .transpose()?;
             storage.record_relation_scan(
                 txid,
-                slot,
+                selected,
                 statistics.as_ref(),
                 access.as_ref().map_or(0, |access| access.index_entries),
                 crate::sql::datetime::now_micros(),
@@ -564,6 +567,7 @@ impl<'a> PathScan<'a> {
         }
         let rows = self.candidates.get_or_insert_with(|| CandidateRows {
             cursor: CandidateCursor::open(storage, slot, txid),
+            relation: selected,
             rowids: &mut [],
             len: 0,
             index: None,
@@ -579,6 +583,7 @@ impl<'a> PathScan<'a> {
         rows.len = fill;
         rows.index = access.map(|access| access.statistics_ticket());
         rows.cursor = CandidateCursor::open(storage, slot, txid);
+        rows.relation = selected;
         Ok(Rows::Candidates)
     }
 
@@ -590,7 +595,7 @@ impl<'a> PathScan<'a> {
         scratch: &mut CursorScratch<'_>,
         arena: &'a Arena,
     ) -> Result<bool, SqlError> {
-        let (txid, slot) = (self.txid, self.slot);
+        let txid = self.txid;
         let (rowid, representation) = match self.rows {
             Rows::Sequential => {
                 let cursor = self
@@ -600,7 +605,7 @@ impl<'a> PathScan<'a> {
                 let Some(row) = cursor.next(scratch.reborrow(), arena, arena, None)? else {
                     return Ok(false);
                 };
-                cursor.relation_read().record_tuple(storage, txid)?;
+                cursor.selected_relation().record_tuple(storage, txid)?;
                 (row.rowid, row.into_representation(arena)?)
             }
             Rows::Candidates => {
@@ -620,7 +625,7 @@ impl<'a> PathScan<'a> {
                     .index
                     .map(|ticket| storage.recapture_index_statistics(ticket))
                     .transpose()?;
-                storage.record_relation_tuple_read(txid, slot, statistics.as_ref())?;
+                storage.record_relation_tuple_read(txid, rows.relation, statistics.as_ref())?;
                 (
                     row.rowid,
                     crate::storage::SpilledRowRepresentation::Encoded(row.bytes),

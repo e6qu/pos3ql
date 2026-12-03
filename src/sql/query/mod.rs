@@ -10417,6 +10417,9 @@ pub(crate) fn check_literal_operands_typed<'a>(
             let (Some(ctype), Some(symbol)) = (infer(other), operator.operator_name()) else {
                 return Ok(());
             };
+            if record_comparison(operator, ctype) {
+                return Err(anonymous_record_input(literal));
+            }
             // Object-identifier types compare with the `oid` operators, so the
             // literal converts to `oid`, not to the other operand's type.
             let ctype = if ctype == ColType::Regtype || ctype.is_reg_object() {
@@ -10606,6 +10609,16 @@ pub(crate) fn check_literal_operands_typed<'a>(
                 None => Ok(()),
             }
         }
+        // `row = ANY('{...}')` reads the literal as `record[]`.
+        Expr::AnyAll {
+            operand,
+            operator,
+            array: Expr::Str(literal),
+            ..
+        } if infer(operand).is_some_and(|ctype| record_comparison(operator, ctype)) => {
+            check_literal_operands_typed(operand, infer, storage, txid, arena)?;
+            Err(anonymous_record_input(literal))
+        }
         Expr::Subquery(_)
         | Expr::Exists(_)
         | Expr::ArraySubquery(_)
@@ -10616,6 +10629,26 @@ pub(crate) fn check_literal_operands_typed<'a>(
             check_literal_operands_typed(child, infer, storage, txid, arena)
         }),
     }
+}
+
+/// Whether `operator` compares a row value of type `ctype` through
+/// PostgreSQL's `record` operators, which read an unknown literal as an
+/// anonymous `record`.
+fn record_comparison(operator: &crate::sql::ast::BinaryOp, ctype: ColType) -> bool {
+    use crate::sql::ast::BinaryOp::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
+    matches!(ctype, ColType::Record | ColType::Composite(_))
+        && matches!(operator, Eq | NotEq | Lt | LtEq | Gt | GtEq)
+}
+
+/// `record_in`'s refusal of an untyped row literal, at the literal.
+fn anonymous_record_input(literal: &str) -> SqlError {
+    crate::sql::error_position::at_subject(
+        sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "input of anonymous composite types is not implemented"
+        ),
+        literal,
+    )
 }
 
 /// Converts the unknown literals of a (nested) array constructor to its

@@ -5410,25 +5410,33 @@ impl<'a> Parser<'a> {
                 ),
             });
         }
+        // `ALTER TABLE` subcommands: PostgreSQL's grammar takes them after
+        // `ALTER SEQUENCE` and refuses every one but `SET LOGGED` and
+        // `SET UNLOGGED` when it runs.
+        let table_command = match self.peeked {
+            Tok::Ident(
+                "add" | "drop" | "alter" | "enable" | "disable" | "reset" | "cluster" | "replica"
+                | "inherit" | "of" | "not" | "validate" | "force" | "attach" | "detach" | "options",
+            ) => true,
+            Tok::Ident("no") => matches!(self.lookahead(1)?, Tok::Ident("inherit" | "force")),
+            Tok::Ident("set") => !matches!(self.lookahead(1)?, Tok::Ident("schema")),
+            _ => false,
+        };
+        if table_command {
+            let actions = self.alter_view_table_actions(name, if_exists)?;
+            let action = match actions {
+                [crate::sql::ast::AlterAction::SetPersistence(persistence)] => {
+                    crate::sql::ast::AlterSequenceAction::SetPersistence(*persistence)
+                }
+                _ => crate::sql::ast::AlterSequenceAction::TableActions(actions),
+            };
+            return Ok(Stmt::AlterSequence {
+                name,
+                if_exists,
+                action,
+            });
+        }
         if self.eat_ident("set")? {
-            if self.eat_ident("logged")? {
-                return Ok(Stmt::AlterSequence {
-                    name,
-                    if_exists,
-                    action: crate::sql::ast::AlterSequenceAction::SetPersistence(
-                        RelationPersistence::Permanent,
-                    ),
-                });
-            }
-            if self.eat_ident("unlogged")? {
-                return Ok(Stmt::AlterSequence {
-                    name,
-                    if_exists,
-                    action: crate::sql::ast::AlterSequenceAction::SetPersistence(
-                        RelationPersistence::Unlogged,
-                    ),
-                });
-            }
             self.expect_ident("schema")?;
             return Ok(Stmt::AlterSequence {
                 name,

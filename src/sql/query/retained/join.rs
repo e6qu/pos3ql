@@ -946,7 +946,7 @@ impl<'a> JoinState<'a> {
                     }
                     if let RetainedSource::Physical(cursor) = &level.scan.source {
                         cursor
-                            .relation_read()
+                            .selected_relation()
                             .record_scan(storage, txid, observed_at)?;
                     }
                 }
@@ -1013,7 +1013,7 @@ impl<'a> JoinState<'a> {
                         if matches!(&row, RetainedRow::Physical(_))
                             && let RetainedSource::Physical(cursor) = &level.scan.source
                         {
-                            cursor.relation_read().record_tuple(storage, txid)?;
+                            cursor.selected_relation().record_tuple(storage, txid)?;
                         }
                         level.scan.pending = Some(PendingRow {
                             row,
@@ -1191,7 +1191,7 @@ impl<'a> JoinState<'a> {
         if !table.started {
             if let RetainedSource::Physical(cursor) = &level.scan.source {
                 cursor
-                    .relation_read()
+                    .selected_relation()
                     .record_scan(storage, txid, observed_at)?;
             }
             table.started = true;
@@ -1220,7 +1220,7 @@ impl<'a> JoinState<'a> {
             };
             let inserted = (|| {
                 if let RetainedSource::Physical(cursor) = &level.scan.source {
-                    cursor.relation_read().record_tuple(storage, txid)?;
+                    cursor.selected_relation().record_tuple(storage, txid)?;
                 }
                 let pending = PendingRow {
                     row,

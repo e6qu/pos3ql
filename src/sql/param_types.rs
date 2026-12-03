@@ -216,6 +216,30 @@ impl ParameterInference<'_> {
             }
         }
 
+        // The derived tables are described with the parameter types their
+        // analysis just chose (`SELECT x FROM (SELECT $1 + $2 AS x) s WHERE
+        // x > $3`), as PostgreSQL's parse analysis sees them. A routine
+        // body's `$n` are its arguments, already typed by its declaration.
+        if !exec::bound_parameter_context_active() {
+            self.infer_resolved_select_scope(select, outer, txid, arena, oids);
+            return;
+        }
+        let Ok(described) = arena.alloc_slice_copy(oids) else {
+            return;
+        };
+        exec::with_bound_parameter_types(described, || {
+            self.infer_resolved_select_scope(select, outer, txid, arena, oids)
+        });
+    }
+
+    fn infer_resolved_select_scope<'a>(
+        &'a self,
+        select: &'a ast::Select<'a>,
+        outer: Option<&query::QueryScope<'a>>,
+        txid: u32,
+        arena: &'a Arena,
+        oids: &mut [i32],
+    ) {
         let scope = match select.from.as_ref() {
             Some(from) => {
                 match query::QueryScope::resolve_schema(self.storage, from, txid, arena, None) {
@@ -329,6 +353,16 @@ impl ParameterInference<'_> {
                 }
             }
         };
+        // A parameter typed by its declaration or an earlier use reads as
+        // that type, as PostgreSQL's analysis sees a resolved `Param`
+        // (`PREPARE p(int) AS SELECT $1 + $2` types `$2` as integer).
+        let known = |expression: &Expr<'a>, oids: &[i32]| match expression {
+            Expr::Param(index) if *index >= 1 && (*index as usize) <= oids.len() => {
+                let oid = oids[*index as usize - 1];
+                (oid != types::oid::UNKNOWN && !accepts_any_type(oid)).then_some(oid)
+            }
+            _ => infer(expression),
+        };
         match expression {
             Expr::Call {
                 name,
@@ -340,7 +374,7 @@ impl ParameterInference<'_> {
                 let mut actual = [types::oid::UNKNOWN; crate::storage::MAX_ROUTINE_ARGUMENTS];
                 if args.len() <= actual.len() {
                     for (index, argument) in args.iter().copied().enumerate() {
-                        actual[index] = infer(argument).unwrap_or(types::oid::UNKNOWN);
+                        actual[index] = known(argument, oids).unwrap_or(types::oid::UNKNOWN);
                     }
                     if let Some((schema, operator)) = crate::sql::ast::catalog_operator_call(name) {
                         if args.len() == 1 {
@@ -402,7 +436,7 @@ impl ParameterInference<'_> {
                 right,
                 ..
             } => {
-                let (left_oid, right_oid) = (infer(left), infer(right));
+                let (left_oid, right_oid) = (known(left, oids), known(right, oids));
                 // One untyped side takes the type the selected operator
                 // declares (`$1 + now()` reads an interval), as PostgreSQL's
                 // operator resolution chooses it.
@@ -459,11 +493,11 @@ impl ParameterInference<'_> {
                 }
             }
             Expr::InList { operand, list, .. } => {
-                if let Some(type_oid) = infer(operand) {
+                if let Some(type_oid) = known(operand, oids) {
                     for item in *list {
                         assign(item, type_oid, oids);
                     }
-                } else if let Some(type_oid) = list.iter().find_map(|item| infer(item)) {
+                } else if let Some(type_oid) = list.iter().find_map(|item| known(item, oids)) {
                     assign(operand, type_oid, oids);
                 }
             }

@@ -163,12 +163,12 @@ impl RowCursor {
         self.source = None;
     }
 
-    pub(crate) fn relation_read(&self) -> crate::storage::RelationRead {
+    pub(crate) fn selected_relation(&self) -> crate::storage::SelectedRelation {
         self.source
             .as_ref()
             .expect("a physical scan owns its selected relation")
             .snapshot
-            .relation_read()
+            .selected_relation()
     }
 
     /// Capturing row identities and owners performs no object-store reads.

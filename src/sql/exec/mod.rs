@@ -59288,6 +59288,7 @@ pub(crate) fn require_alter_actions_supported(
     kind: AlterRelationKind,
     relation: &str,
 ) -> Result<(), SqlError> {
+    let mut persistence_changes = 0usize;
     for action in actions {
         let (name, view, materialized_view, foreign_table) = alter_action_support(action);
         let supported = match kind {
@@ -59324,8 +59325,22 @@ pub(crate) fn require_alter_actions_supported(
                 relation
             ));
         }
+        if matches!(action, AlterAction::SetPersistence(_)) {
+            persistence_changes += 1;
+            if persistence_changes > 1 {
+                return Err(persistence_set_twice());
+            }
+        }
     }
     Ok(())
+}
+
+/// `ATPrepCmd`: one statement changes a relation's persistence at most once.
+fn persistence_set_twice() -> SqlError {
+    sql_err!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "cannot change persistence setting twice"
+    )
 }
 
 /// Runs `ALTER TABLE` subcommands PostgreSQL permits on a view, after
@@ -64713,17 +64728,18 @@ pub fn alter_sequence(
         if_exists,
         action,
     } = command;
-    let slot = match resolve_sequence(storage, name, txn.txid) {
+    let options = matches!(action, crate::sql::ast::AlterSequenceAction::Options(_));
+    let slot = match alter_sequence_target(storage, name, options, txn.txid) {
         Ok(Some(slot)) => slot,
         Ok(None) if if_exists => {
             responder.notice(
                 crate::sql::eval::sqlstate::SUCCESSFUL_COMPLETION,
-                stack_format!(128, "sequence \"{}\" does not exist, skipping", name.name).as_str(),
+                stack_format!(128, "relation \"{}\" does not exist, skipping", name.name).as_str(),
             )?;
             responder.command_complete("ALTER SEQUENCE")?;
             return sql_ok();
         }
-        Ok(None) => return sql_fail(undefined_kind("sequence", name.name)),
+        Ok(None) => return sql_fail(undefined_kind("relation", name.name)),
         Err(e) => return sql_fail(e),
     };
     if let Err(error) = storage.require_owner(
@@ -64736,6 +64752,35 @@ pub fn alter_sequence(
     ) {
         return sql_fail(error);
     }
+    // `ATSimplePermissions`: a sequence takes only a persistence action.
+    let action = match action {
+        crate::sql::ast::AlterSequenceAction::TableActions(actions) => {
+            let mut persistence = None;
+            for table_action in actions {
+                match table_action {
+                    AlterAction::SetPersistence(_) if persistence.is_some() => {
+                        return sql_fail(persistence_set_twice());
+                    }
+                    AlterAction::SetPersistence(chosen) => persistence = Some(*chosen),
+                    _ => {
+                        return sql_fail(crate::sql::eval::with_detail(
+                            sql_err!(
+                                sqlstate::WRONG_OBJECT_TYPE,
+                                "ALTER action {} cannot be performed on relation \"{}\"",
+                                alter_action_support(table_action).0,
+                                name.name
+                            ),
+                            format_args!("This operation is not supported for sequences."),
+                        ));
+                    }
+                }
+            }
+            crate::sql::ast::AlterSequenceAction::SetPersistence(
+                persistence.expect("the parser keeps at least one subcommand"),
+            )
+        }
+        action => action,
+    };
     let prior = storage.sequence_for(slot, txn.txid);
     let base = SeqSpec {
         data_type: prior.data_type,
@@ -64811,6 +64856,9 @@ pub fn alter_sequence(
         }
         crate::sql::ast::AlterSequenceAction::SetPersistence(_) => {
             (prior.schema, prior.name, None, false, false)
+        }
+        crate::sql::ast::AlterSequenceAction::TableActions(_) => {
+            unreachable!("table subcommands were checked above")
         }
     };
     let (spec, restart) = match options {
@@ -73094,6 +73142,56 @@ fn compute_add_value_sort(
 /// Resolves a name to a live sequence slot. A relation that exists but is not a
 /// sequence is a type error (42809); a missing relation is `Ok(None)` so the
 /// caller can apply IF EXISTS.
+/// `ALTER SEQUENCE`'s target, `None` when no relation has the name. An
+/// option change opens another kind of relation as a sequence and fails
+/// there; every other action finds it is not a sequence.
+fn alter_sequence_target(
+    storage: &Storage,
+    name: &QualName,
+    options: bool,
+    txid: u32,
+) -> Result<Option<usize>, SqlError> {
+    use crate::storage::StoredRelKind;
+    if let Some(slot) = storage.sequence_on_path(name.schema, name.name, txid) {
+        return Ok(Some(slot));
+    }
+    let Some((schema, kind)) = storage.classify_relation(name.schema, name.name, txid) else {
+        return Ok(None);
+    };
+    if !options {
+        return Err(sql_err!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"{}\" is not a sequence",
+            name.name
+        ));
+    }
+    let kinds = match kind {
+        StoredRelKind::Table => {
+            let partitioned = storage
+                .find_visible(schema.as_str(), name.name, txid)
+                .is_some_and(|slot| storage.table_def(slot, txid).partition.is_partitioned());
+            if partitioned {
+                "partitioned tables"
+            } else {
+                "tables"
+            }
+        }
+        StoredRelKind::View => "views",
+        StoredRelKind::Matview => "materialized views",
+        StoredRelKind::Index => "indexes",
+        StoredRelKind::ForeignTable => "foreign tables",
+        StoredRelKind::Sequence => "sequences",
+    };
+    Err(crate::sql::eval::with_detail(
+        sql_err!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot open relation \"{}\"",
+            name.name
+        ),
+        format_args!("This operation is not supported for {kinds}."),
+    ))
+}
+
 fn resolve_sequence(
     storage: &Storage,
     name: &QualName,
@@ -76288,8 +76386,9 @@ fn for_each_index_build_row(
 /// updated, deleted or rolled-back row's tuple in place until a vacuum, and
 /// a vacuum lets later rows reuse its line pointers).
 fn heap_layout_known(storage: &Storage, table_index: usize, txid: u32, rows: Option<u64>) -> bool {
-    let committed = storage.relation_cumulative_statistics(table_index);
-    let pending = storage.relation_transaction_statistics(txid, table_index);
+    let relation = storage.select_relation(table_index);
+    let committed = storage.relation_cumulative_statistics(relation);
+    let pending = storage.relation_transaction_statistics(txid, relation);
     committed.n_tup_upd == 0
         && committed.n_tup_del == 0
         && committed.n_dead_tup == 0
@@ -87632,9 +87731,10 @@ fn merge_target<'a>(
     };
     let mut k = 0usize;
     for &leaf in leaves {
+        let selected = storage.select_relation(leaf);
         if let Err(error) = storage.record_relation_scan(
             txn.txid,
-            leaf,
+            selected,
             None,
             0,
             crate::sql::datetime::now_micros(),
@@ -87645,7 +87745,7 @@ fn merge_target<'a>(
             if let Some(home) = storage.visible_row_home(leaf, rowid, state, txn.txid)?
                 && k < ids.len()
             {
-                storage.record_relation_tuple_read(txn.txid, leaf, None)?;
+                storage.record_relation_tuple_read(txn.txid, selected, None)?;
                 ids[k] = rowid;
                 tables[k] = leaf;
                 selected_rows[k] = Some(PhysicalRow::local(leaf, rowid, home.snapshot()));
@@ -91780,11 +91880,11 @@ pub(crate) fn instead_of_view_dml<'a>(
                 crate::sql::exec::DescriptionTarget::Wire,
             )
         } else {
-            super::query::describe_catalog_items_as(
-                returning.items,
-                Some(crate::storage::RelationDefinition::from_definition(&def)),
+            describe_returning_items(
+                returning,
+                Some(&def),
                 alias,
-                storage,
+                Some(storage),
                 txn.txid,
                 arena,
                 &mut description,
@@ -109178,7 +109278,14 @@ fn collect_join_candidates<'a, Definition0: crate::storage::DefinitionBacking>(
     for &leaf in leaves {
         let physical = (*storage.table_def(leaf, txid)).clone();
         storage.record_serializable_read(txid, leaf);
-        storage.record_relation_scan(txid, leaf, None, 0, crate::sql::datetime::now_micros())?;
+        let selected = storage.select_relation(leaf);
+        storage.record_relation_scan(
+            txid,
+            selected,
+            None,
+            0,
+            crate::sql::datetime::now_micros(),
+        )?;
         images.capture_layout(leaf, def, &physical, capture, arena, storage, txid)?;
         let capture_bytes = capture.needs_bytes(storage, table_index, leaf, txid);
         storage.for_each_row_state(
@@ -109187,7 +109294,7 @@ fn collect_join_candidates<'a, Definition0: crate::storage::DefinitionBacking>(
                 let Some(home) = storage.visible_row_home(leaf, rowid, state, txid)? else {
                     return Ok(core::ops::ControlFlow::Continue(()));
                 };
-                storage.record_relation_tuple_read(txid, leaf, None)?;
+                storage.record_relation_tuple_read(txid, selected, None)?;
                 let snapshot = home.snapshot();
                 if capture_bytes {
                     let bytes = storage.row_bytes(leaf, rowid, home, arena)?;
@@ -109665,10 +109772,11 @@ pub(super) fn collect_matches<'a>(
         let statistics = access
             .map(|access| access.statistics(storage))
             .transpose()?;
+        let selected = storage.select_relation(leaf);
         if access.is_none_or(|access| access.scan_executed()) {
             storage.record_relation_scan(
                 txid,
-                leaf,
+                selected,
                 statistics.as_ref(),
                 access.map_or(0, |access| access.index_entries()),
                 crate::sql::datetime::now_micros(),
@@ -109699,7 +109807,7 @@ pub(super) fn collect_matches<'a>(
             if reached_all && let Some(pages) = pages {
                 pages.reach(rowid);
             }
-            storage.record_relation_tuple_read(txid, leaf, statistics.as_ref())?;
+            storage.record_relation_tuple_read(txid, selected, statistics.as_ref())?;
             let snapshot = loc.snapshot();
             if let Some(image) = row_matches(
                 storage,
@@ -110355,7 +110463,14 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
             continue;
         }
         storage.record_serializable_read(txid, leaf);
-        storage.record_relation_scan(txid, leaf, None, 0, crate::sql::datetime::now_micros())?;
+        let selected = storage.select_relation(leaf);
+        storage.record_relation_scan(
+            txid,
+            selected,
+            None,
+            0,
+            crate::sql::datetime::now_micros(),
+        )?;
         let layout = images.capture_layout(leaf, def, &physical, capture, arena, storage, txid)?;
         let capture_bytes = capture.needs_bytes(storage, table_index, leaf, txid);
         storage.for_each_row_state(
@@ -110365,7 +110480,7 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
                 let Some(loc) = storage.visible_row_home(leaf, rowid, state, txid)? else {
                     return Ok(ControlFlow::Continue(()));
                 };
-                storage.record_relation_tuple_read(txid, leaf, None)?;
+                storage.record_relation_tuple_read(txid, selected, None)?;
                 // Consume-in-place, as in row_matches: the joined-row probe reads
                 // this row's values only while it runs.
                 let snapshot = loc.snapshot();
@@ -110743,12 +110858,19 @@ fn collect_planned_join<'a, Definition0: crate::storage::DefinitionBacking>(
     for (member, &leaf) in leaves.iter().enumerate() {
         let physical = (*storage.table_def(leaf, txid)).clone();
         storage.record_serializable_read(txid, leaf);
-        storage.record_relation_scan(txid, leaf, None, 0, crate::sql::datetime::now_micros())?;
+        let selected = storage.select_relation(leaf);
+        storage.record_relation_scan(
+            txid,
+            selected,
+            None,
+            0,
+            crate::sql::datetime::now_micros(),
+        )?;
         let layout = images.capture_layout(leaf, def, &physical, capture, arena, storage, txid)?;
         let capture_bytes = capture.needs_bytes(storage, table_index, leaf, txid);
         let counts = &mut target_scan[member];
         for_each_physical_row(storage, leaf, txid, arena, &mut |rowid, home| {
-            storage.record_relation_tuple_read(txid, leaf, None)?;
+            storage.record_relation_tuple_read(txid, selected, None)?;
             let snapshot = home.snapshot();
             let row_mark = arena.mark();
             let bytes = storage.row_bytes(leaf, rowid, home, arena)?;
@@ -110821,15 +110943,10 @@ fn collect_planned_join<'a, Definition0: crate::storage::DefinitionBacking>(
     let mut source_scan = MergeScanCounts::default();
     let mut sources = 0usize;
     storage.record_serializable_read(txid, source_slot);
-    storage.record_relation_scan(
-        txid,
-        source_slot,
-        None,
-        0,
-        crate::sql::datetime::now_micros(),
-    )?;
+    let selected = storage.select_relation(source_slot);
+    storage.record_relation_scan(txid, selected, None, 0, crate::sql::datetime::now_micros())?;
     for_each_physical_row(storage, source_slot, txid, arena, &mut |rowid, home| {
-        storage.record_relation_tuple_read(txid, source_slot, None)?;
+        storage.record_relation_tuple_read(txid, selected, None)?;
         let mark = arena.mark();
         let bytes = storage.row_bytes(source_slot, rowid, home, arena)?;
         let mut values = [Datum::Null; MAX_COLUMNS];
@@ -111281,7 +111398,14 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
             continue;
         }
         storage.record_serializable_read(txid, leaf);
-        storage.record_relation_scan(txid, leaf, None, 0, crate::sql::datetime::now_micros())?;
+        let selected = storage.select_relation(leaf);
+        storage.record_relation_scan(
+            txid,
+            selected,
+            None,
+            0,
+            crate::sql::datetime::now_micros(),
+        )?;
         let layout = images.capture_layout(leaf, def, &physical, capture, arena, storage, txid)?;
         let capture_bytes = capture.needs_bytes(storage, table_index, leaf, txid);
         storage.for_each_row_state(
@@ -111291,7 +111415,7 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
                 let Some(loc) = storage.visible_row_home(leaf, rowid, state, txid)? else {
                     return Ok(ControlFlow::Continue(()));
                 };
-                storage.record_relation_tuple_read(txid, leaf, None)?;
+                storage.record_relation_tuple_read(txid, selected, None)?;
                 let snapshot = loc.snapshot();
                 let mut joined = None;
                 let found = storage.with_row_bytes(leaf, rowid, loc, |bytes| {

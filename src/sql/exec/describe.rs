@@ -444,9 +444,9 @@ pub(crate) fn describe_data_modification_columns<'a>(
     clippy::too_many_arguments,
     reason = "description explicitly selects SQL identities or protocol types"
 )]
-pub(crate) fn describe_returning_items<'q, 'storage: 'q>(
+pub(crate) fn describe_returning_items<'q, 'storage: 'q, B: crate::storage::DefinitionBacking>(
     returning: crate::sql::ast::Returning<'q>,
-    definition: Option<&TableDef>,
+    definition: Option<&crate::storage::TableDefinition<B>>,
     target_alias: Option<&'q str>,
     storage: Option<&'storage crate::storage::Storage>,
     txid: u32,

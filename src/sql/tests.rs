@@ -83450,7 +83450,7 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
     cursor
         .open(&engine.storage, table, reader_txid, &arena)
         .unwrap();
-    let selected = cursor.relation_read();
+    let selected = cursor.selected_relation();
     let read = |cursor: &mut RowCursor, engine: &Engine| {
         let row = cursor
             .next(CursorScratch::Statement, &arena, &arena, None)
@@ -83477,7 +83477,7 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
     reader.success(&mut engine, "ROLLBACK TO SAVEPOINT count_reads", false);
     let statistics = engine
         .storage
-        .relation_transaction_statistics(reader_txid, table);
+        .relation_transaction_statistics(reader_txid, selected);
     assert_eq!((statistics.seq_scan, statistics.seq_tup_read), (1, 1));
 
     writer.success(&mut engine, "DROP TABLE owned_rows", false);
@@ -83507,7 +83507,9 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
     assert_eq!(read(&mut cursor, &engine), 2);
     cursor.close();
     reader.success(&mut engine, "RELEASE SAVEPOINT count_reads; COMMIT", false);
-    let statistics = engine.storage.relation_cumulative_statistics(table);
+    let statistics = engine
+        .storage
+        .relation_cumulative_statistics(engine.storage.select_relation(table));
     assert_eq!((statistics.seq_scan, statistics.seq_tup_read), (0, 0));
 
     // Complete the reader-triggered pass first. The backup still owns the files.

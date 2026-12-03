@@ -3472,6 +3472,23 @@ fn write_targets(
                     target(output, &column, None)?;
                 }
             }
+            // `name.*` expands to the item's columns, each qualified.
+            crate::sql::ast::SelectItem::TableWildcard(qualifier) => {
+                let Some(item) = context
+                    .joined
+                    .iter()
+                    .find(|item| item.level == 0 && item.addressable && item.name == *qualifier)
+                else {
+                    return Ok(false);
+                };
+                for index in 0..item.columns.len() {
+                    let column = Expr::Column {
+                        qualifier: Some(item.name),
+                        name: item.columns.name(index),
+                    };
+                    target(output, &column, None)?;
+                }
+            }
             _ => return Ok(false),
         }
     }

@@ -1819,7 +1819,11 @@ pub(crate) fn held_heap<R>(
 /// all-visible: the pages VACUUM set that no later change touched. Only
 /// VACUUM sets the map, so where the rows live never changes it.
 pub(crate) fn all_visible_pages(storage: &crate::storage::Storage, slot: usize, txid: u32) -> u64 {
-    if storage.relation_cumulative_statistics(slot).n_dead_tup != 0 {
+    if storage
+        .relation_cumulative_statistics(storage.select_relation(slot))
+        .n_dead_tup
+        != 0
+    {
         return 0;
     }
     storage

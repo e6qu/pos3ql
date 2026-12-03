@@ -201,11 +201,6 @@ CPU workers.
 
 **Remaining:**
 
-- [ ] Catalog reads after listing an object refer to that same object
-  (columns, indexes, comments, repeated dependency rows); unfinished edits stay
-  private; an old listing and a current name lookup split as in PostgreSQL (an
-  older report lists `orders` while `to_regclass('sales')` finds the renamed
-  table).
 - [ ] Old rows, indexes and saved files stay until readers and backups finish
   and are removed in bounded batches. Deleting a backup schedules fresh
   saved-file and journal cleanup, including when the database has no newer
@@ -221,10 +216,6 @@ CPU workers.
   resolves; durable manifests never name unfinished uploads; switching output
   producers never cancels another job's files. File cleanup and physical
   output enforce exclusive admission at their shared boundaries.
-- [ ] Read counters survive savepoint rollback and release; a table reusing a
-  slot never inherits a retired table's counters. Physical sequential scans
-  carry the selected table identity from the row and file snapshot through
-  scan accounting.
 - [ ] Corrupt or stale restored state is rejected before writes are accepted;
   a lost commit reply resolves to all changes or none.
 
@@ -449,18 +440,22 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   parameters, sequence, database and large-object values, SQL/JSON result
   types) are reported there, in PostgreSQL's order.
 - [ ] Column-not-found errors carry the `Perhaps you meant` hint.
-- [ ] Wrong error codes: a whole-row reference (`SELECT t FROM t`) has the
-  table's row type (`record` today, so `WHERE t = '(1,a)'` gives `42883`); a
-  subquery's `t.*` naming an enclosing query's item (`42601`/`42P01`); `INSERT
-  INTO t VALUES (1) UNION SELECT ...` (`42601`); a subquery reading `old` or
-  `new` in `RETURNING` of a view write through an `INSTEAD OF` trigger or rule
-  (`42P01`); a missing field of an anonymous row passed to a `record`
-  parameter reports `record "r" has no field "a"` (`42P01`); renaming an enum
-  value spelled in a SQL-standard body (`RETURN 'a'::e`) keeps the call
-  working (`22P02`); `ALTER VIEW v DISABLE RULE r` (`42809`, `42601` today);
-  heap storage parameters beyond `fillfactor` and `autovacuum_enabled`
-  (`22023`); a parameter inside a `FROM` subquery of `PREPARE` is typed before
-  the subquery is described (`42883`).
+- [ ] Wrong error codes: a subquery reading `old` or `new` in `RETURNING` of
+  a view write rewritten by a `DO INSTEAD` rule (`UPDATE v ... RETURNING
+  (SELECT old.v)` reports `42P01`; the `INSTEAD OF` trigger form works); a
+  subquery's `t.*` naming an enclosing query's item
+  (`SELECT (SELECT t.*) FROM t` reports `42P01`; PostgreSQL expands it, so a
+  two-column `t` gives `42601`): query scopes have no link to the enclosing
+  scope, so the star expansion cannot list an outer item's columns; renaming
+  an enum value spelled in a SQL-standard body (`RETURN 'a'::e`, `BEGIN
+  ATOMIC`) keeps the call working and `pg_get_functiondef` shows the new label
+  (`22P02` today): the body needs the bound-label form stored view queries
+  use; heap storage parameters beyond `fillfactor` and `autovacuum_enabled`
+  (`toast_tuple_target`, `parallel_workers`, the `autovacuum_*` and `vacuum_*`
+  families, `log_autovacuum_min_duration`, `user_catalog_table` and the
+  `toast.` namespace) are accepted, bound-checked and listed in `reloptions`
+  in the order written (`22023` `unrecognized parameter` today): the table
+  definition, its journal and checkpoint images keep only those two options.
 - [ ] PL/pgSQL: a `$n` beyond a routine's parameters in a statement that reads
   no rows is rejected at analysis; block label versus row variable resolution
   compares block by block; a rule created inside a routine words a missing

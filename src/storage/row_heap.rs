@@ -81,7 +81,10 @@ pub(super) struct RowHeapState {
 // One append owner initializes the disjoint tail before releasing that frontier.
 // Retained Arc owners prohibit mutation and reuse of their ranges. Appends
 // hold a read guard through initialization; relocation destinations require
-// unique allocation ownership.
+// unique allocation ownership, observed while or before taking the write guard.
+// A row read's byte accesses outlive its read guard, so dropping the read
+// takes and releases that guard once more: a writer that sees the allocation
+// unretained and holds the write guard then happens after every such access.
 unsafe impl Sync for RowHeapState {}
 
 #[derive(Clone)]
@@ -95,6 +98,13 @@ impl Deref for HeapRowRead {
 
     fn deref(&self) -> &[u8] {
         self.bytes(self.location)
+    }
+}
+
+impl Drop for HeapRowRead {
+    fn drop(&mut self) {
+        // A poisoned guard still orders this read's accesses before the writer.
+        drop(self.state.read());
     }
 }
 

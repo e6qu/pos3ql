@@ -386,7 +386,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [workers, storage-rows, storage-tables, storage-types, storage, runtime,
+        shard: [workers-0-of-8, workers-1-of-8, workers-2-of-8, workers-3-of-8,
+                workers-4-of-8, workers-5-of-8, workers-6-of-8, workers-7-of-8, storage-rows, storage-tables, storage-types, storage, runtime,
                 connection-0-of-8, connection-1-of-8, connection-2-of-8, connection-3-of-8,
                 connection-4-of-8, connection-5-of-8, connection-6-of-8, connection-7-of-8]
     env:
@@ -426,10 +427,26 @@ jobs:
         run: |
           binary=$(python3 tools/native-test-artifact.py verify \
             "$RUNNER_TEMP/tsan-test-artifact" "$GITHUB_SHA" "$NATIVE_TARGET")
-          # Server tests share process signals, so they run one at a time.
           shard='${{ matrix.shard }}'
+          # Each test that starts a server takes one to five minutes
+          # instrumented, so a shard runs every eighth of the tests named by
+          # the pattern; NR counts from 1, so shard i takes lines i, i+8, ...
+          eighth() {
+            local tests
+            mapfile -t tests < <("$binary" --list | sed -n 's/: test$//p' \
+              | grep -E "$1" | awk -v i="$2" 'NR % 8 == i')
+            if (( ${#tests[@]} == 0 )); then
+              echo "shard $shard selected no tests" >&2
+              exit 1
+            fi
+            filters=(--exact "${tests[@]}")
+          }
           case "$shard" in
-            workers) filters=(server:: sql::thread_carry --test-threads=1) ;;
+            # Server tests share process signals, so they run one at a time.
+            workers-*-of-8)
+              part=${shard#workers-}
+              eighth '^(server::|sql::thread_carry)' "${part%-of-*}"
+              filters+=(--test-threads=1) ;;
             storage-rows) filters=(storage::row_ storage::heap_ storage::snapshot_
                                    --test-threads=2) ;;
             # The storage tests take over 15 minutes instrumented; each
@@ -453,13 +470,8 @@ jobs:
             # some several minutes, so each shard runs every eighth of them.
             connection-*-of-8)
               part=${shard#connection-}
-              mapfile -t filters < <("$binary" --list | sed -n 's/: test$//p' \
-                | grep '^pg::conn::' | awk -v i="${part%-of-*}" 'NR % 8 == i')
-              if (( ${#filters[@]} == 0 )); then
-                echo "connection shard $part selected no tests" >&2
-                exit 1
-              fi
-              filters=(--exact "${filters[@]}" --test-threads=2) ;;
+              eighth '^pg::conn::' "${part%-of-*}"
+              filters+=(--test-threads=2) ;;
           esac
           python3 tools/test_command.py "$binary" "${filters[@]}"
 

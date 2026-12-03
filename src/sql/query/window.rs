@@ -21,33 +21,20 @@ use crate::sql::types::Datum;
 use crate::storage::Storage;
 use crate::{sql_err, stack_format};
 
-use super::group::row_passes_correlated_where;
-use super::subquery::{correlated_in_expression, correlated_scan_conjuncts};
+use super::group::InputFilter;
+use super::subquery::correlated_scan_conjuncts;
 use super::{
     AggState, GroupedRewrite, Outcome, QueryScope, arena_full, collect_grouped_aggs,
     collect_grouped_sublinks, instrument, pax_column_demand, project_row, record_star_width,
     rewrite_grouped_expr, scan_source_recycling_with_pax_columns, sql_fail, sql_ok, window_row,
 };
 
-/// The WHERE conjuncts the scan applies, and the correlated subqueries the
-/// rest of WHERE reads per row.
-fn window_scan_where<'a>(
-    statement: &'a Select<'a>,
-    correlated: &[&'a Expr<'a>],
-    arena: &'a Arena,
-) -> Result<(Option<&'a Expr<'a>>, &'a [&'a Expr<'a>]), SqlError> {
-    let where_correlated = correlated_in_expression(statement.where_clause, correlated, arena)?;
-    Ok((
-        correlated_scan_conjuncts(statement.where_clause, where_correlated, arena)?,
-        where_correlated,
-    ))
-}
-
 fn window_pax_columns<'a>(
     statement: &'a Select<'a>,
     scope: &QueryScope<'a>,
     from: &'a FromClause<'a>,
     win_nodes: &[&'a Expr<'a>],
+    filter: &InputFilter<'a>,
     arena: &'a Arena,
 ) -> Result<super::PaxReadDemand, SqlError> {
     if statement
@@ -63,7 +50,7 @@ fn window_pax_columns<'a>(
         + win_nodes.len()
         + statement.order_by.len()
         + statement.distinct_on.len()
-        + 4;
+        + 5;
     let expressions: &mut [&Expr] = arena
         .alloc_slice_with(n_expressions, |_| &Expr::Null)
         .map_err(|_| arena_full())?;
@@ -79,7 +66,10 @@ fn window_pax_columns<'a>(
         expressions[count] = expression;
         count += 1;
     }
-    if let Some(expression) = statement.where_clause {
+    for expression in [statement.where_clause, filter.calls()]
+        .into_iter()
+        .flatten()
+    {
         expressions[count] = expression;
         count += 1;
     }
@@ -2298,7 +2288,7 @@ pub(crate) fn project_window_rows<'a>(
     scope: &QueryScope<'a>,
     win_nodes: &[&'a Expr<'a>],
     hooks: &EvalHooks<'_, 'a>,
-    correlated: &'a [&'a Expr<'a>],
+    filter: &InputFilter<'a>,
     base: &SubqueryValues<'_, 'a>,
     arena: &'a Arena,
     params: &[Datum<'a>],
@@ -2307,8 +2297,8 @@ pub(crate) fn project_window_rows<'a>(
     outer: Option<&dyn ColumnLookup<'a>>,
 ) -> Result<Option<WindowRows<'a>>, SqlError> {
     let start = arena.mark();
-    let (scan_where, where_correlated) = window_scan_where(statement, correlated, arena)?;
-    let pax_columns = window_pax_columns(statement, scope, from, win_nodes, arena)?;
+    let scan_where = correlated_scan_conjuncts(statement.where_clause, filter.correlated(), arena)?;
+    let pax_columns = window_pax_columns(statement, scope, from, win_nodes, filter, arena)?;
     // Flat-row column offsets per table.
     let offs = arena
         .alloc_slice_with(scope.n, |_| 0usize)
@@ -2330,6 +2320,7 @@ pub(crate) fn project_window_rows<'a>(
     // one relation's scan is the windows' own.
     let scan =
         |visit: &mut dyn FnMut(&super::scan::JoinRow<'_, 'a, '_>) -> Result<bool, SqlError>| {
+            filter.start_pass();
             if scope.n > 1 {
                 super::join_exec::scan_statement_source(
                     statement,
@@ -2374,15 +2365,7 @@ pub(crate) fn project_window_rows<'a>(
     };
     let mut spills = false;
     scan(&mut |row| {
-        if !row_passes_correlated_where(
-            where_correlated,
-            statement.where_clause,
-            arena,
-            params,
-            hooks,
-            row,
-            outer,
-        )? {
+        if !filter.passes(arena, params, hooks, row, outer)? {
             return Ok(true);
         }
         count += 1;
@@ -2433,15 +2416,7 @@ pub(crate) fn project_window_rows<'a>(
         .map_err(|_| arena_full())?;
     let mut at = 0usize;
     scan(&mut |row| {
-        if !row_passes_correlated_where(
-            where_correlated,
-            statement.where_clause,
-            arena,
-            params,
-            hooks,
-            row,
-            outer,
-        )? {
+        if !filter.passes(arena, params, hooks, row, outer)? {
             return Ok(true);
         }
         let flat = arena
@@ -3186,7 +3161,7 @@ pub(crate) fn external_window_into<'a>(
     scope: &QueryScope<'a>,
     win_nodes: &[&'a Expr<'a>],
     hooks: &EvalHooks<'_, 'a>,
-    correlated: &'a [&'a Expr<'a>],
+    filter: &InputFilter<'a>,
     base: &SubqueryValues<'_, 'a>,
     arena: &'a Arena,
     params: &[Datum<'a>],
@@ -3197,8 +3172,8 @@ pub(crate) fn external_window_into<'a>(
 ) -> Result<u64, SqlError> {
     let stages = super::materialize::materialized_stages(limit != u64::MAX);
     let _stages = stages.start();
-    let (scan_where, where_correlated) = window_scan_where(statement, correlated, arena)?;
-    let pax_columns = window_pax_columns(statement, scope, from, win_nodes, arena)?;
+    let scan_where = correlated_scan_conjuncts(statement.where_clause, filter.correlated(), arena)?;
+    let pax_columns = window_pax_columns(statement, scope, from, win_nodes, filter, arena)?;
     // Flat-row column offsets per table.
     let offs = arena
         .alloc_slice_with(scope.n, |_| 0usize)
@@ -3297,6 +3272,7 @@ pub(crate) fn external_window_into<'a>(
         // PostgreSQL reads the source once: the first window's scan is the
         // plan's, the others' and the projection's rescans are not.
         let _rescan = (wi > 0).then(instrument::suspend);
+        filter.start_pass();
         external_window_source(
             statement,
             storage,
@@ -3310,15 +3286,7 @@ pub(crate) fn external_window_into<'a>(
             outer,
             pax_columns,
             &mut |row| {
-                if !row_passes_correlated_where(
-                    where_correlated,
-                    statement.where_clause,
-                    arena,
-                    params,
-                    hooks,
-                    row,
-                    outer,
-                )? {
+                if !filter.passes(arena, params, hooks, row, outer)? {
                     return Ok(true);
                 }
                 // The full flat source row rides along so `compute_window`
@@ -3618,6 +3586,7 @@ pub(crate) fn external_window_into<'a>(
         .map_err(|_| arena_full())?;
     let mut position = 0i64;
     let rescan = instrument::suspend();
+    filter.start_pass();
     external_window_source(
         statement,
         storage,
@@ -3631,15 +3600,7 @@ pub(crate) fn external_window_into<'a>(
         outer,
         pax_columns,
         &mut |row| {
-            if !row_passes_correlated_where(
-                where_correlated,
-                statement.where_clause,
-                arena,
-                params,
-                hooks,
-                row,
-                outer,
-            )? {
+            if !filter.passes(arena, params, hooks, row, outer)? {
                 return Ok(true);
             }
             // Each window value is detached into the arena so the reader can
@@ -3867,10 +3828,14 @@ pub(crate) fn window_select<'a>(
     }
     let stages = super::materialize::materialized_stages(limit != u64::MAX);
     let _stages = stages.start();
+    let (statement, filter) = match InputFilter::split(statement, storage, txid, correlated, arena)
+    {
+        Ok(split) => split,
+        Err(e) => return sql_fail(e),
+    };
     let projected = project_window_rows(
         // The top-level query has no enclosing row to resolve against.
-        storage, txid, statement, from, scope, win_nodes, hooks, correlated, base, arena, params,
-        None,
+        storage, txid, statement, from, scope, win_nodes, hooks, &filter, base, arena, params, None,
     );
     let rows = match projected {
         // The first window clause's sort outgrew `work_mem`: the windows
@@ -3885,7 +3850,7 @@ pub(crate) fn window_select<'a>(
                 scope,
                 win_nodes,
                 hooks,
-                correlated,
+                &filter,
                 base,
                 arena,
                 params,

@@ -6396,6 +6396,18 @@ pub(crate) fn select_calls_user_routines(
     })
 }
 
+/// Whether a set operation tree calls a volatile built-in function.
+pub(crate) fn set_tree_calls_volatile_builtin(tree: &SetTree<'_>) -> bool {
+    match tree {
+        SetTree::Select(select) => select_contains_function(select, &|name, _| {
+            super::super::ast::is_volatile_function(name)
+        }),
+        SetTree::Op { left, right, .. } => {
+            set_tree_calls_volatile_builtin(left) || set_tree_calls_volatile_builtin(right)
+        }
+    }
+}
+
 pub(super) fn select_contains_volatile(select: &Select<'_>, storage: &Storage, txid: u32) -> bool {
     select_contains_function(select, &|name, arguments| {
         super::super::ast::is_volatile_function(name)

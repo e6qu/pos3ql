@@ -336,6 +336,17 @@ pub(crate) fn describe_data_modification_columns<'a>(
     description_target: crate::sql::exec::DescriptionTarget,
 ) -> Result<usize, SqlError> {
     use crate::sql::ast::Stmt;
+    // A write after `WITH` returns its main statement's rows.
+    if let Stmt::With { statement, .. } = statement {
+        return describe_data_modification_columns(
+            storage,
+            statement,
+            arena,
+            txid,
+            columns,
+            description_target,
+        );
+    }
     if let Stmt::Merge(merge) = statement {
         if merge.returning.is_empty() {
             return Ok(0);

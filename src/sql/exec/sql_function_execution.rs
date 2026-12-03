@@ -988,10 +988,20 @@ impl SqlExecution {
                                 Ok(())
                             }
                         };
-                    if matches!(
-                        statement,
-                        Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
-                    ) {
+                    // An insert reading a data-modifying `WITH` query runs
+                    // row by row with the query's steps, as a top-level one.
+                    let driven = match statement {
+                        Stmt::With { ctes, statement } => {
+                            crate::sql::insert_reads_write_query(ctes, statement)
+                        }
+                        _ => false,
+                    };
+                    if driven
+                        || matches!(
+                            statement,
+                            Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
+                        )
+                    {
                         execute_nested_data_modification(
                             context,
                             statement,

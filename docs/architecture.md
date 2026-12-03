@@ -321,10 +321,25 @@ stops at the window's last row when no per-row condition can reject a row. A
 condition stays in the materialized source where a sort, window or row lock
 needs the filtered rows first; aggregates, grouping and `DISTINCT` compute
 their input first, as in PostgreSQL, and a grouped query's output calls
-outside aggregates run as each group is inserted. Not split: a `WITH` query the source
-reads more than once (it runs as the source materializes). A data-modifying
-`WITH` query run whole in a routine body keeps its own invocation log the
-same way.
+outside aggregates run as each group is inserted. A `WITH` query the source
+reads more than once, through readers that all read it row by row, is split
+for each reader: the first reader to reach one of its rows runs the row's
+calls and keeps the row as its later readers read it (or that its conditions
+rejected it) in the arena's persistent tail, saved with the write's row
+progress when an attempt stops, and the later readers read the kept row, as
+PostgreSQL's CTE scan shares the rows its first reader computed. A query
+some reader reads whole (an aggregate, a sort or a join over it) runs as the
+source materializes. A correlated `IN` or `= ANY` subquery that PostgreSQL's
+planner flattens into a semi-join (no grouping, ordering, limit or volatile
+output) stays in the materialized source, as the join reads the subquery's
+rows before returning one. A data-modifying `WITH` query run whole in a
+routine body keeps its own invocation log the same way. A routine body's
+`INSERT ... SELECT` that reads a data-modifying `WITH` query directly runs
+on the engine's driven write, as a top-level one does, under the routine
+write's invocation log and row progress: the PL/pgSQL variables are bound as
+parameters (the statement is parsed again, as for a write through rules), and
+a `RETURNING` capture keeps each returned row in the persistent tail until
+the drive has reclaimed the row's scratch.
 
 #### AFTER events
 
@@ -601,7 +616,13 @@ an aggregate's input is reported before the first row; one in a result,
 `HAVING` or the output list follows the groups already returned, as
 PostgreSQL's executor returns them. A top-level `SELECT` runs in place only
 when its output list, `WHERE` or `HAVING` may hand a call off to a routine;
-`SELECT count(*) FROM t` stays in the general executor.
+`SELECT count(*) FROM t` stays in the general executor. The general executor
+groups, and computes windows, in several scans of the same input
+(`src/sql/query/group.rs`): the `WHERE` conditions that call a volatile
+function or a user routine, or read a correlated subquery, run once per input
+row in its first scan, which keeps each row's verdict in a bit of the
+statement arena's persistent tail for the later scans, so `SELECT max(h) FROM
+s WHERE f() GROUP BY g` calls `f` once per row of `s`, as PostgreSQL does.
 
 **Sorts (local mode).** At its first row a sort reads and filters its whole
 input and saves each row's sort keys, the output items that run before the

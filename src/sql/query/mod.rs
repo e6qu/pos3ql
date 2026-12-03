@@ -121,6 +121,7 @@ pub(crate) use scope::prebuild_statement_catalog_images;
 mod collation_check;
 mod cte;
 mod view_write;
+pub(crate) use cte::set_tree_calls_volatile_builtin;
 pub(crate) use cte::{CteReader, dml_cte_runs_after, select_relations, set_query_relations};
 pub(crate) use cte::{bind_stored_level_expression, captured_type_oid};
 pub(crate) use cte::{
@@ -17412,6 +17413,8 @@ fn select_into_rows_mode<'a>(
         }
         // The first window clause's sort outgrowing `work_mem` streams the
         // windows through external runs.
+        let (statement, filter) =
+            group::InputFilter::split(statement, storage, txid, correlated, arena)?;
         let Some(mut rows) = project_window_rows(
             storage,
             txid,
@@ -17420,7 +17423,7 @@ fn select_into_rows_mode<'a>(
             &scope,
             win_nodes.as_slice(),
             &hooks,
-            correlated,
+            &filter,
             &outer_subs.base,
             arena,
             params,
@@ -17435,7 +17438,7 @@ fn select_into_rows_mode<'a>(
                 &scope,
                 win_nodes.as_slice(),
                 &hooks,
-                correlated,
+                &filter,
                 &outer_subs.base,
                 arena,
                 params,

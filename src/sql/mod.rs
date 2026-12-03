@@ -293,6 +293,58 @@ type StatementWith<'a> = (
     &'a [(&'a str, &'a ast::MaterializedCte<'a>)],
 );
 
+/// A capture that also keeps each row it takes, encoded in the statement
+/// arena's persistent tail, so that an attempt that keeps the write's step
+/// can pass the rows to the capture again.
+struct RecordingSink<'r, 'a> {
+    inner: &'r mut (dyn ReturningSink + 'r),
+    rows: &'r mut ArenaList<'a, &'a [u8]>,
+    arena: &'a Arena,
+}
+
+impl ReturningSink for RecordingSink<'_, '_> {
+    fn row(
+        &mut self,
+        storage: &Storage,
+        txid: u32,
+        sequences: &dyn SequenceAccess,
+        values: &[Datum<'_>],
+    ) -> Result<(), SqlError> {
+        let encoded = exec::encode_projected_pub(values, self.arena)?;
+        let kept = self
+            .arena
+            .alloc_persistent_slice_with(encoded.len(), |index| encoded[index])
+            .map_err(|_| query::arena_full_pub())?;
+        self.rows.push(kept).map_err(|_| query::arena_full_pub())?;
+        self.inner.row(storage, txid, sequences, values)
+    }
+
+    fn row_limit(&self) -> Option<u64> {
+        self.inner.row_limit()
+    }
+}
+
+/// Whether `statement` is an `INSERT ... SELECT` whose source reads one of
+/// `ctes`' data-modifying queries as its only relation: the engine drives
+/// it row by row, each row's step of the query running before the row is
+/// written, as PostgreSQL's ModifyTable pulls its source.
+pub(crate) fn insert_reads_write_query(ctes: &[ast::Cte<'_>], statement: &Stmt<'_>) -> bool {
+    let Stmt::Insert(ast::Insert {
+        select: Some(select),
+        ..
+    }) = statement
+    else {
+        return false;
+    };
+    select.from.as_ref().is_some_and(|from| {
+        from.joins.is_empty()
+            && from.base.subquery.is_none()
+            && ctes
+                .iter()
+                .any(|cte| cte.dml.is_some() && cte.name.eq_ignore_ascii_case(from.base.table))
+    })
+}
+
 /// Where a nested data change's RETURNING rows go instead of the client.
 pub(crate) trait ReturningSink {
     fn row(
@@ -17588,9 +17640,10 @@ impl Engine {
         let mut wire = None;
         // What a step keeps (its calls' results, its rows) lives in the
         // statement arena's retained tail; what it read or analysed for an
-        // attempt is reclaimed, so a query's memory does not grow with its
-        // rows.
-        let step_mark = arena.mark();
+        // attempt is reclaimed from the front it ran in (`work`, a routine
+        // body's scoped region of the statement arena, or that arena), so a
+        // query's memory does not grow with its rows.
+        let step_mark = work.mark();
         let outcome = match invocations.take_producer_driven(key) {
             Ok((kept, read)) => {
                 let outcome = self.run_driven_write_step(
@@ -17637,7 +17690,7 @@ impl Engine {
         };
         self.shared.storage.set_read_snapshot(snapshot);
         // SAFETY: the step's rows were copied to the retained tail.
-        unsafe { arena.rewind_to(step_mark) };
+        unsafe { work.rewind_to(step_mark) };
         let returned = invocations.return_producer_progress(key, progress);
         if let Some(full) = wire {
             return Err(full);
@@ -17724,6 +17777,7 @@ impl Engine {
             Some(&mut returned),
             write.row.is_some(),
             true,
+            work,
             arena,
             params,
             txn,
@@ -17848,7 +17902,7 @@ impl Engine {
         let key = write.key();
         let snapshot = self.shared.storage.read_snapshot();
         let calls = invocations.write_query_child(arena);
-        let attempt_mark = arena.mark();
+        let attempt_mark = work.mark();
         // An `INSERT ... VALUES`, `UPDATE`, `DELETE` or `MERGE` writes its
         // rows in turn and resumes at the unfinished one: a read of one row
         // runs it until it returns a row, as PostgreSQL's ModifyTable
@@ -17866,7 +17920,7 @@ impl Engine {
         let (region, finished) = loop {
             // SAFETY: nothing an earlier attempt left below the retained tail
             // is read again.
-            unsafe { arena.rewind_to(attempt_mark) };
+            unsafe { work.rewind_to(attempt_mark) };
             sequence::rewind_replay_cursor(start)?;
             calls.begin_attempt();
             let (wal, lock) = (
@@ -17878,9 +17932,11 @@ impl Engine {
             progress.begin_attempt(wal, lock);
             progress.restart_fresh_row(mark, responder.mark());
             progress.produce_until(produce);
-            // The run's syntax and rows use the statement arena, whose tail
-            // also takes the step's retained calls; its executor uses the
-            // query workspace, which the next attempt resets.
+            // The run's syntax and rows use the front it runs in (`work`, a
+            // routine body's scoped region of the statement arena, or that
+            // arena); the statement arena's tail takes the step's retained
+            // calls and rows. Its executor uses the query workspace, which
+            // the next attempt resets.
             let _cte = query::instrument::enter_block(write.block);
             // The query's `ModifyTable` node returns its RETURNING rows,
             // one step of its execution per run.
@@ -17893,7 +17949,7 @@ impl Engine {
                         with,
                         write.index,
                         txn,
-                        arena,
+                        work,
                         params,
                         guc,
                         cursors,
@@ -20802,6 +20858,7 @@ impl Engine {
                                     &invocations,
                                     &mut progress,
                                     responder,
+                                    None,
                                 )? =>
                             {
                                 outcome
@@ -23148,9 +23205,29 @@ impl Engine {
             },
             None => true,
         };
+        // A captured main statement's returned rows are kept with its step:
+        // an attempt that kept the main statement passes them to the
+        // capture again, which starts each attempt with none.
+        let mut capture = capture;
+        let mut returned = ArenaList::new_persistent(arena);
         if run_main {
+            let mut recording = match (capture.as_mut(), progress.is_some()) {
+                (Some(inner), true) => Some(RecordingSink {
+                    inner: &mut **inner,
+                    rows: &mut returned,
+                    arena,
+                }),
+                _ => None,
+            };
+            let capture: Option<&mut ReturningCapture<'_>> = match recording.as_mut() {
+                Some(recording) => Some(recording),
+                None => match capture {
+                    Some(ref mut capture) => Some(&mut **capture),
+                    None => None,
+                },
+            };
             let outcome = match (writes, capture, progress.as_deref_mut()) {
-                (Some(writes), None, Some(progress)) => match self.drive_main_insert(
+                (Some(writes), mut capture, Some(progress)) => match self.drive_main_insert(
                     statement,
                     Some((ctes, dml_mats)),
                     arena,
@@ -23162,6 +23239,10 @@ impl Engine {
                     writes,
                     progress,
                     responder,
+                    match capture {
+                        Some(ref mut capture) => Some(&mut **capture),
+                        None => None,
+                    },
                 )? {
                     Some(outcome) => outcome,
                     None => self.execute_with_main_statement(
@@ -23173,7 +23254,7 @@ impl Engine {
                         guc,
                         cursors,
                         responder,
-                        None,
+                        capture,
                         Some(progress),
                     )?,
                 },
@@ -23191,6 +23272,42 @@ impl Engine {
                 return Ok(Err(error));
             }
         }
+        // The statement's row count is its main statement's, which the
+        // queries run after it must not replace; an attempt that kept the
+        // main statement reads the count it kept.
+        let (main_rows, main_returned) = if run_main {
+            (responder.take_affected_rows(), returned.as_slice())
+        } else {
+            let kept = match progress
+                .as_deref()
+                .map(|progress| progress.resumed_steps(arena))
+            {
+                Some(Ok(steps)) => steps.and_then(|steps| steps.finished.first().copied()),
+                Some(Err(error)) => return Ok(Err(error)),
+                None => None,
+            };
+            let rows = kept.map_or(&[][..], |step| step.rows);
+            if let Some(capture) = capture.as_mut() {
+                let sequences =
+                    sequence::SeqEval::new(&self.shared.storage, guc.seq_session(), txn.txid);
+                for row in rows {
+                    let mut values = [Datum::Null; crate::storage::MAX_COLUMNS];
+                    let replayed = exec::decode_projected_row_into(row, arena, &mut values)
+                        .and_then(|width| {
+                            capture.row(
+                                &self.shared.storage,
+                                txn.txid,
+                                &sequences,
+                                &values[..width],
+                            )
+                        });
+                    if let Err(error) = replayed {
+                        return Ok(Err(error));
+                    }
+                }
+            }
+            (kept.map(|step| step.affected), rows)
+        };
         if let Some(progress) = progress.as_deref_mut()
             && let Err(error) = progress.begin_step(1, false, txn, responder)
         {
@@ -23213,14 +23330,19 @@ impl Engine {
             && let Some(progress) = progress
             && let Err(kept) = progress.keep_steps(
                 &[exec::StepRecord {
-                    rows: &[],
-                    affected: 0,
+                    rows: main_returned,
+                    affected: main_rows.unwrap_or(0),
                 }],
                 arena,
                 &self.shared.storage.row_work,
             )
         {
             return Ok(Err(kept));
+        }
+        if finished.is_ok()
+            && let Some(rows) = main_rows
+        {
+            responder.set_affected_rows(rows);
         }
         Ok(finished)
     }
@@ -23291,7 +23413,9 @@ impl Engine {
     /// whose steps then interleave with the insert's rows, or a source whose
     /// output list calls volatile built-in functions, which then stream
     /// instead of materializing. `None` when the statement is not such an insert or
-    /// its source is not driven.
+    /// its source is not driven. `capture` takes the `RETURNING` rows of a
+    /// write in a routine body, which stops once the rows it asks for have
+    /// returned.
     #[allow(clippy::too_many_arguments)]
     fn drive_main_insert<'a>(
         &mut self,
@@ -23306,6 +23430,7 @@ impl Engine {
         writes: &query::RoutineInvocationState,
         progress: &mut exec::RowProgress,
         responder: &mut Responder,
+        capture: Option<&mut ReturningCapture<'_>>,
     ) -> Result<Option<Result<(), SqlError>>, WireFull> {
         let Stmt::Insert(insert) = statement else {
             return Ok(None);
@@ -23314,13 +23439,7 @@ impl Engine {
             return Ok(None);
         };
         let driven = match with {
-            Some((ctes, _)) => select.from.as_ref().is_some_and(|from| {
-                from.joins.is_empty()
-                    && from.base.subquery.is_none()
-                    && ctes.iter().any(|cte| {
-                        cte.dml.is_some() && cte.name.eq_ignore_ascii_case(from.base.table)
-                    })
-            }),
+            Some((ctes, _)) => insert_reads_write_query(ctes, statement),
             // A user routine's results stay in the statement arena's
             // retained tail for the statement, so a source of any length
             // that calls one materializes, its output calls still running
@@ -23379,22 +23498,90 @@ impl Engine {
             }
             Err(error) => return Ok(Some(Err(error))),
         };
-        let outcome = self.drive_insert(
-            &mut driven,
-            progress,
-            writes,
-            None,
-            false,
-            false,
-            arena,
-            params,
-            txn,
-            sqlprep,
-            cursors,
-            guc,
-            responder,
-        )?;
-        Ok(Some(outcome.map(|_| ())))
+        // A routine body's write runs in a scoped region of its statement's
+        // arena, whose owner holds the invocation logs.
+        let owner = arena.retention_owner();
+        let Some(capture) = capture else {
+            let outcome = self.drive_insert(
+                &mut driven,
+                progress,
+                writes,
+                None,
+                false,
+                false,
+                arena,
+                owner,
+                params,
+                txn,
+                sqlprep,
+                cursors,
+                guc,
+                responder,
+            )?;
+            return Ok(Some(outcome.map(|_| ())));
+        };
+        // Each row's returned row outlives the row's scratch, which the
+        // drive reclaims before the capture keeps it.
+        let limit = capture.row_limit();
+        let mut captured = 0u64;
+        let kept: core::cell::Cell<Option<&'a [u8]>> = core::cell::Cell::new(None);
+        let mut returned = |row: &[u8]| -> Result<(), SqlError> {
+            if kept.get().is_some() {
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "a driven row returned more than one row"
+                ));
+            }
+            let row = arena
+                .alloc_persistent_slice_with(row.len(), |index| row[index])
+                .map_err(|_| query::arena_full_pub())?;
+            kept.set(Some(row));
+            Ok(())
+        };
+        loop {
+            let outcome = self.drive_insert(
+                &mut driven,
+                progress,
+                writes,
+                Some(&mut returned),
+                true,
+                false,
+                arena,
+                owner,
+                params,
+                txn,
+                sqlprep,
+                cursors,
+                guc,
+                responder,
+            )?;
+            if let Some(row) = kept.take() {
+                let mut values = [Datum::Null; crate::storage::MAX_COLUMNS];
+                let captured_row = exec::decode_projected_row_into(row, arena, &mut values)
+                    .and_then(|width| {
+                        let sequences = sequence::SeqEval::new(
+                            &self.shared.storage,
+                            guc.seq_session(),
+                            txn.txid,
+                        );
+                        capture.row(&self.shared.storage, txn.txid, &sequences, &values[..width])
+                    });
+                if let Err(error) = captured_row {
+                    return Ok(Some(Err(error)));
+                }
+                captured += 1;
+            }
+            match outcome {
+                // As an executor run with a row count, the write reads no
+                // further source rows once they have returned.
+                Ok(driven::DrivenEnd::Returned) => {
+                    if limit.is_some_and(|limit| captured >= limit) {
+                        driven.end_source();
+                    }
+                }
+                outcome => return Ok(Some(outcome.map(|_| ()))),
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

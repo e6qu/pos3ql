@@ -401,10 +401,17 @@ those workflows, not every library feature.
   `DISTINCT` compute their input first, as in PostgreSQL; a grouped query's
   output calls outside aggregates run as each group is inserted. The same holds for
   a data-modifying `WITH` query in a routine body, trigger or `DO` block,
-  whose PL/pgSQL calls run as at top level. Calls in a `WITH` query the
-  source reads more than once still run before the first row is inserted; so
-  does a routine body's data-modifying `WITH` query that the body's `INSERT
-  ... SELECT` reads.
+  whose PL/pgSQL calls run as at top level. A `WITH` query the source reads
+  more than once runs its calls as its first reader reads each row, and the
+  other readers read the same rows: `WITH c AS (SELECT f() AS n FROM s)
+  INSERT INTO t SELECT n FROM c UNION ALL SELECT n FROM c` inserts 0, 1, 2,
+  then 0, 1, 2 again. When a later reader needs the query whole (`SELECT
+  count(*) FROM c`), its calls still run before the first row is inserted.
+  A routine body's `INSERT ... SELECT` that reads a data-modifying `WITH`
+  query writes each row after the query's step that returned it, as at top
+  level: `WITH w AS (INSERT INTO t SELECT f() FROM s RETURNING a) INSERT
+  INTO t SELECT a FROM w` in a PL/pgSQL or SQL function, with `f` counting
+  `t`'s rows, gives 0, 2, 4.
 - `FOR target IN INSERT | UPDATE | DELETE | MERGE ... RETURNING ... LOOP`
   and the same through `FOR ... IN EXECUTE` run the statement to completion
   before the first iteration, as PostgreSQL does, so the loop body sees

@@ -90,6 +90,9 @@ struct RowResume {
     state: Option<transition_rows::SavedTransitionRows>,
     /// The source rows a `LIMIT` or `OFFSET` counted before this row.
     window: u64,
+    /// The rows of the `WITH` queries the source reads more than once that
+    /// their first readers computed before this row.
+    shared: Option<transition_rows::SavedTransitionRows>,
     /// A PL/pgSQL `INTO` destination's count of returned rows and its first
     /// row, from the attempts before this one.
     into_rows: Option<transition_rows::SavedTransitionRows>,
@@ -247,6 +250,7 @@ pub(crate) struct RowProgress {
     returning: Option<transition_rows::SavedTransitionRows>,
     state: Option<transition_rows::SavedTransitionRows>,
     window: u64,
+    shared: Option<transition_rows::SavedTransitionRows>,
     started: bool,
     unrestartable: bool,
     /// One record per level at which multi-step statements nest inside one
@@ -308,6 +312,7 @@ impl RowProgress {
             returning: None,
             state: None,
             window: 0,
+            shared: None,
             started: false,
             unrestartable: false,
             implicit_level: 0,
@@ -697,6 +702,7 @@ impl RowProgress {
         self.returning = None;
         self.state = None;
         self.window = 0;
+        self.shared = None;
         Ok(())
     }
 
@@ -791,6 +797,14 @@ impl RowProgress {
         unsafe { arena.rewind_to(mark) };
         self.steps[level].saved = Some(saved?);
         Ok(())
+    }
+
+    /// [`Self::resumed_steps_at`] at the claimed statement's level.
+    pub(crate) fn resumed_steps<'a>(
+        &self,
+        arena: &'a Arena,
+    ) -> Result<Option<ResumedSteps<'a>>, SqlError> {
+        self.resumed_steps_at(self.implicit_level, arena)
     }
 
     /// The steps an interrupted attempt kept at a claimed `level`, copied
@@ -1031,6 +1045,39 @@ impl RowProgress {
     /// The count [`Self::keep_window`] kept.
     pub(super) fn resumed_window(&self) -> u64 {
         self.resume.as_ref().map_or(0, |resume| resume.window)
+    }
+
+    /// Keeps the shared `WITH` query rows the source's first readers
+    /// computed with the unfinished row, so the next attempt's later
+    /// readers read them instead of running the query's calls again.
+    pub(super) fn keep_shared(
+        &mut self,
+        rows: &[&[u8]],
+        pool: &std::sync::Arc<LeasePool>,
+    ) -> Result<(), SqlError> {
+        if self.running.is_none() {
+            return Ok(());
+        }
+        self.shared = Some(transition_rows::SavedTransitionRows::capture(
+            TransitionRows {
+                old: rows,
+                new: &[],
+            },
+            pool,
+        )?);
+        Ok(())
+    }
+
+    /// The rows [`Self::keep_shared`] kept.
+    pub(super) fn resumed_shared<'out>(
+        &'out self,
+        arena: &'out Arena,
+    ) -> Result<Option<&'out [&'out [u8]]>, SqlError> {
+        self.resume
+            .as_ref()
+            .and_then(|resume| resume.shared.as_ref())
+            .map(|saved| saved.restore(arena).map(|rows| rows.old))
+            .transpose()
     }
 
     /// Keeps the foreign rows a batched INSERT queued, one encoded row per
@@ -1276,6 +1323,7 @@ impl RowProgress {
         self.returning = None;
         self.state = None;
         self.window = 0;
+        self.shared = None;
         self.started = true;
         // A call in this stage rolls back no further than its start.
         query::with_active_routine_invocations(|log| {
@@ -1442,6 +1490,7 @@ impl RowProgress {
             returning,
             state: self.state.take(),
             window: core::mem::take(&mut self.window),
+            shared: self.shared.take(),
             into_rows: None,
             selection: kept_selection,
         });

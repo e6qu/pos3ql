@@ -407,20 +407,14 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [ ] A scrollable cursor ordered by a non-column expression evaluates
   volatile output once per row (it re-evaluates it today); a row-locking
   cursor over a join locks as PostgreSQL does (per fetch today).
-- [ ] A `WHERE` evaluates its cheap conditions before its routine calls, as
-  PostgreSQL orders conditions by cost: in `x IN (SELECT t.g FROM t WHERE
-  t.g = s.g AND f())`, `f` runs once per outer row, not once per row of `t`.
-- [ ] A grouped query reads its input once: today `GROUP BY` sizes, keys and
-  aggregates its groups in separate scans of the input, each evaluating the
-  `WHERE` and join conditions again, so a volatile call there runs two or
-  three times per row (`SELECT max(g) FROM s WHERE f() GROUP BY g` calls `f`
-  three times per row of `s`; PostgreSQL once).
-- [ ] Calls in a `WITH` query that a materialized `INSERT ... SELECT` source
-  reads more than once run per row as its first reader pulls the rows, and
-  later readers reuse them, so the calls see rows the statement inserts
-  (today the query runs whole as the source materializes): with `f` counting
-  `t`'s rows, `WITH c AS (SELECT f() AS n FROM s) INSERT INTO t SELECT n FROM
-  c UNION ALL SELECT n FROM c` gives every row the same count.
+- [ ] A `WITH` query that one reader of a materialized `INSERT ... SELECT`
+  source reads row by row and a later reader reads whole (an aggregate, a
+  sort or a join over it) runs its calls as the source materializes; in
+  PostgreSQL the first reader's rows see the rows inserted before them:
+  with `f` counting `t`'s rows, `WITH c AS (SELECT f() AS n FROM s) INSERT
+  INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c` gives every `n`
+  the same count. The later reader needs the source's rows to stream rather
+  than materialize.
 - [ ] Constant folding of aggregate arguments, window specifications, `FROM`
   subqueries, `MERGE` into a view, join conditions inside a parenthesized join
   and custom plan parameters, where folding decides whether PostgreSQL raises
@@ -745,8 +739,18 @@ server under load and checks recovery.
   trigger, a cursor or `CREATE TABLE AS`) keeps its own invocation log and
   row progress, so its PL/pgSQL calls run on the engine (they failed with
   `0A000`, `PL/pgSQL functions require a resumable query executor`,
-  before). A server test runs both, with aggregates, sorts and outer joins
-  computing their input first, on four workers, in memory and with a forced
+  before). In a PL/pgSQL body (static or `EXECUTE`), a SQL function, a
+  procedure, a trigger or a `DO` block, an `INSERT ... SELECT` reading a
+  data-modifying `WITH` query directly runs on the engine's driven write as
+  at top level, each row written after the query's step that returned it,
+  `RETURNING ... INTO` stopping after its second row (fixture 1017). A
+  SQL function whose final statement is `WITH ... INSERT ... RETURNING` is
+  accepted (`CREATE FUNCTION` failed with `42P13`), and the statement's row
+  count is its main statement's after the queries that run after it; an
+  attempt that kept the main statement passes its kept `RETURNING` rows to
+  the capture again. A server test runs both, with aggregates, sorts and
+  outer joins computing their input first, on four workers, in memory and
+  with a forced
   spill, on both protocols, matching PostgreSQL 18.7. A lock waiter
   whose blocker released between the waiter's check and its wait
   registration is retried: it reports the lock generation its step began
@@ -938,12 +942,6 @@ worker instead of the server.
   reading it whole at its first read.
 - [ ] `INSTEAD OF` view rows, DDL, `COPY`, replication apply and deferred
   triggers pause on storage reads.
-- [ ] In a routine body, a data-modifying `WITH` query that the body's
-  `INSERT ... SELECT` reads runs as that insert pulls its rows, as at top
-  level. Today it runs whole first, so a call in it does not see the rows
-  the insert wrote: `WITH w AS (INSERT INTO t SELECT 'w', f() FROM s
-  RETURNING a) INSERT INTO t SELECT 'main', a FROM w` in a PL/pgSQL body,
-  with `f` counting `t`'s rows.
 - [ ] `INSERT ... SELECT` from a source calling user routines streams with
   per-row result storage released once the row is written (today it
   materializes, and a source larger than the work arena fails with `54000`).

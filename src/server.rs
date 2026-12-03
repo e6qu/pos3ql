@@ -8935,15 +8935,25 @@ mod tests {
             "INSERT INTO rw_log SELECT 'joinlim', s.g FROM rw_s s JOIN rw_s t ON s.g = t.g AND rw_obs('joinlim') LIMIT 2",
             "INSERT INTO rw_log SELECT 'grouped', rw_n() FROM rw_s GROUP BY g % 2 ORDER BY g % 2",
             "INSERT INTO rw_log SELECT 'grouplim', rw_n() FROM rw_s GROUP BY g ORDER BY g OFFSET 1 LIMIT 1",
+            "INSERT INTO rw_log SELECT 'groupwhere', rw_n() FROM rw_s WHERE rw_obs('groupwhere') GROUP BY g LIMIT 1",
+            "INSERT INTO rw_log SELECT 'groupmax', max(g) FROM rw_s WHERE rw_obs('groupmax') GROUP BY g",
+            "SELECT max(g) FROM rw_s WHERE rw_obs('groupsel') GROUP BY g",
+            "SELECT g, count(*) OVER () FROM rw_s WHERE rw_obs('window')",
+            "INSERT INTO rw_log SELECT 'corrin', g FROM rw_s s WHERE s.g IN (SELECT t.g FROM rw_s t WHERE t.g = s.g AND rw_obs('corrin'))",
+            "SELECT g FROM rw_s t WHERE rw_obs('cheap') AND t.g = 2",
+            "WITH c AS (SELECT rw_n() AS n FROM rw_s) INSERT INTO rw_log SELECT 'c2a', n FROM c UNION ALL SELECT 'c2b', n FROM c",
+            "WITH c AS (SELECT rw_n() AS n FROM rw_s) INSERT INTO rw_log SELECT 'c3a', n FROM c UNION ALL SELECT 'c3b', n + 1000 FROM c WHERE n % 2 = 0",
+            "WITH c AS (SELECT g FROM rw_s WHERE rw_obs('c4')) INSERT INTO rw_log SELECT 'c4a', g FROM c UNION ALL SELECT 'c4b', g FROM c",
+            "WITH c AS (SELECT g, rw_n() AS n FROM rw_s WHERE rw_odd(g)) INSERT INTO rw_log SELECT 'c5a', n FROM c UNION ALL SELECT 'c5b', g FROM c UNION ALL SELECT 'c5c', n FROM c",
         ];
         let finals = [
             (
                 "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM rw_log",
-                "corrcase -1, corr 0, corr 1, corrwhere 1, exists 1, gswhere 1, joinlim 1, lexpr 1, limit 1, limitodd 1, ulimit 1, ulimit 1, corr 2, corrwhere 2, exists 2, gswhere 2, joinlim 2, lexpr 2, limit 2, notexists 2, offset 2, ordlim 2, ulimit 2, corrwhere 3, exists 3, ordlim 3, ulimit 3, corrscan 10, corrscan 10, corrscan 10, uncorr 13, uncorr 13, uncorr 13, dcorr 16, dcorr 17, dcorr 18, corrcase 19, corrcase 21, limitout 26, limitout 27, rlimit 32, rlimit 33, rwlimit 34, gs 35, gs 36, tbl 37, tbl 38, gsoff 39, gsoff 40, gsboth 43, gsboth 44, lnull 45, lnull 46, lnull 47, lall 48, lall 49, lall 50, grouped 57, grouped 58, grouplim 59",
+                "corrcase -1, corr 0, c4a 1, c4b 1, c5b 1, corr 1, corrin 1, corrwhere 1, exists 1, groupmax 1, gswhere 1, joinlim 1, lexpr 1, limit 1, limitodd 1, ulimit 1, ulimit 1, c4a 2, c4b 2, corr 2, corrin 2, corrwhere 2, exists 2, groupmax 2, gswhere 2, joinlim 2, lexpr 2, limit 2, notexists 2, offset 2, ordlim 2, ulimit 2, c4a 3, c4b 3, c5b 3, corrin 3, corrwhere 3, exists 3, groupmax 3, ordlim 3, ulimit 3, corrscan 10, corrscan 10, corrscan 10, uncorr 13, uncorr 13, uncorr 13, dcorr 16, dcorr 17, dcorr 18, corrcase 19, corrcase 21, limitout 26, limitout 27, rlimit 32, rlimit 33, rwlimit 34, gs 35, gs 36, tbl 37, tbl 38, gsoff 39, gsoff 40, gsboth 43, gsboth 44, lnull 45, lnull 46, lnull 47, lall 48, lall 49, lall 50, grouped 57, grouped 58, grouplim 59, groupwhere 60, c2a 67, c2b 67, c2a 68, c2b 68, c2a 69, c2b 69, c3a 73, c3a 74, c3a 75, c5a 83, c5c 83, c5a 84, c5c 84, c3b 1074",
             ),
             (
                 "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM rw_seen",
-                "corrwhere 3, corrwhere 4, corrwhere 5, exists 6, exists 7, exists 8, odd 9, odd 9, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, limit 22, limit 23, odd 24, offset 25, offset 25, limitout 26, limitout 27, ulimit1 28, ulimit1 29, ulimit1 30, ulimit2 31, gswhere 41, gswhere 42, gsboth 43, gsboth 43, gsboth 44, lnull 45, lnull 46, lnull 47, lall 48, lall 49, lall 50, lexpr 51, lexpr 52, ordlim 53, ordlim 53, ordlim 53, joinlim 55, joinlim 56",
+                "corrwhere 3, corrwhere 4, corrwhere 5, exists 6, exists 7, exists 8, odd 9, odd 9, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 10, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 11, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, odd 12, limit 22, limit 23, odd 24, offset 25, offset 25, limitout 26, limitout 27, ulimit1 28, ulimit1 29, ulimit1 30, ulimit2 31, gswhere 41, gswhere 42, gsboth 43, gsboth 43, gsboth 44, lnull 45, lnull 46, lnull 47, lall 48, lall 49, lall 50, lexpr 51, lexpr 52, ordlim 53, ordlim 53, ordlim 53, joinlim 55, joinlim 56, groupwhere 60, groupwhere 60, groupwhere 60, groupmax 61, groupmax 61, groupmax 61, corrin 64, corrin 64, corrin 64, groupsel 64, groupsel 64, groupsel 64, window 64, window 64, window 64, cheap 67, c4 77, c4 78, c4 79, odd 83, odd 84, odd 84",
             ),
         ];
         type Configure = fn(&mut crate::config::Config);

@@ -34938,6 +34938,15 @@ fn execute_nested_data_modification<'a>(
             "a dynamic PL/pgSQL write after WITH must be INSERT, UPDATE or DELETE"
         )
     })?;
+    if transition_relations.is_none()
+        && super::insert_reads_write_query(ctes, statement)
+        && matches!(context.host, PlpgsqlExecHost::Routine { .. })
+        && let Some(progress) = progress
+    {
+        return in_new_plpgsql_command(context, |context| {
+            execute_driven_with_insert(context, ctes, statement, arguments, capture, progress)
+        });
+    }
     // `WITH` queries see the `USING` values as parameters, and they share a
     // new command with the write.
     in_new_plpgsql_command(context, |context| {
@@ -34978,6 +34987,67 @@ fn execute_nested_data_modification<'a>(
             true,
         )?;
         Ok(rows)
+    })
+}
+
+/// A routine's `WITH ... INSERT ... SELECT` whose source reads a
+/// data-modifying `WITH` query directly. It runs on the engine's driven
+/// write under the routine write's invocation log, as a top-level statement
+/// does: each row's step of the query runs before the row is written, as
+/// PostgreSQL's ModifyTable pulls its source, and the steps nothing read run
+/// after the write. Returns the rows the write inserted.
+fn execute_driven_with_insert<'a>(
+    context: &mut TriggerExecContext<'_, 'a, '_>,
+    ctes: &'a [crate::sql::ast::Cte<'a>],
+    statement: &'a Stmt<'a>,
+    arguments: &'a [Datum<'a>],
+    capture: Option<&mut super::ReturningCapture<'_>>,
+    progress: &mut RowProgress,
+) -> Result<u64, SqlError> {
+    let arena = context.arena;
+    let PlpgsqlExecHost::Routine {
+        engine,
+        guc,
+        sqlprep,
+        cursors,
+        ..
+    } = &mut context.host
+    else {
+        return Err(sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "a driven routine write lost its statement executor"
+        ));
+    };
+    let txn = &mut *context.txn;
+    let responder = &mut *context.responder;
+    super::query::with_active_routine_invocations(|active| {
+        let Some((writes, _)) = active else {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a driven routine write ran without its invocation log"
+            ));
+        };
+        responder.clear_affected_rows();
+        let outcome = responder.without_query_output(|responder| {
+            engine.execute_with_data_modification(
+                ctes,
+                statement,
+                arena,
+                arguments,
+                txn,
+                (&mut **sqlprep, &mut **cursors),
+                guc,
+                responder,
+                // The capture lives for this call only.
+                match capture {
+                    Some(capture) => Some(capture as &mut super::ReturningCapture<'_>),
+                    None => None,
+                },
+                Some(progress),
+                Some(writes),
+            )
+        });
+        dynamic_dml_outcome(responder, outcome, "INSERT")
     })
 }
 
@@ -37503,10 +37573,40 @@ fn static_write_arena_full() -> SqlError {
     super::query::arena_full_pub()
 }
 
+/// A static PL/pgSQL write parsed again with the routine's variables bound
+/// as parameters, as PostgreSQL's PL/pgSQL parser hook binds them: the
+/// engine reads only SQL parameters.
+#[derive(Clone, Copy)]
+struct BoundStaticWrite<'a> {
+    statement: &'a Stmt<'a>,
+    parameters: &'a [Datum<'a>],
+    parameter_types: &'a [i32],
+}
+
+fn bind_static_write<'a>(
+    context: &TriggerExecContext<'_, 'a, '_>,
+    source: &'a str,
+    captured: &'a [super::cursor::CursorLocal<'a>],
+) -> Result<BoundStaticWrite<'a>, SqlError> {
+    let arena = context.arena;
+    let txid = context.txn.txid;
+    let bound =
+        super::cursor::bind_locals(arena, context.params, captured, static_write_arena_full)?;
+    let inputs = super::type_inputs::bindings_for_active_source(source, arena)?.unwrap_or(&[]);
+    // The captured variables include `$n`, which the query reads as such.
+    let statement =
+        super::parser::parse_cursor_command(source, arena, bound.bindings, inputs, |parser| {
+            super::type_inputs::validate_restored(parser, context.storage(), txid)
+        })?;
+    Ok(BoundStaticWrite {
+        statement,
+        parameters: bound.parameters,
+        parameter_types: bound.parameter_types,
+    })
+}
+
 /// A static PL/pgSQL `INSERT`, `UPDATE` or `DELETE` on a view or a table with
-/// rules. The engine's rewriting reads only SQL parameters, so the statement
-/// is parsed again with the routine's variables bound as parameters, as
-/// PostgreSQL's PL/pgSQL parser hook binds them, and runs like `EXECUTE`.
+/// rules, bound as [`bind_static_write`] binds it, runs like `EXECUTE`.
 #[expect(
     clippy::too_many_arguments,
     reason = "INTO assignment needs the statement's variables and diagnostics"
@@ -37521,19 +37621,52 @@ fn execute_static_rewritten_write<'a>(
     local_values: &mut [Datum<'a>],
     into: Option<PlpgsqlInto<'a>>,
     status: &mut TriggerExecutionStatus<'a>,
+    progress: Option<&mut RowProgress>,
+) -> Result<(), SqlError> {
+    let bound = bind_static_write(context, source, captured)?;
+    execute_bound_static_write(
+        context,
+        targets,
+        bound,
+        transition_relations,
+        locals,
+        local_values,
+        into,
+        status,
+        progress,
+    )
+}
+
+/// Runs a static PL/pgSQL write [`bind_static_write`] bound: a write
+/// through rules, or an `INSERT` the engine drives from a data-modifying
+/// `WITH` query. The driven insert is bound once, before its attempts, so
+/// that its query steps keep reading the same syntax.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "INTO assignment needs the statement's variables and diagnostics"
+)]
+fn execute_bound_static_write<'a>(
+    context: &mut TriggerExecContext<'_, 'a, '_>,
+    targets: NewRowTarget<'_, '_, '_, 'a>,
+    BoundStaticWrite {
+        statement,
+        parameters,
+        parameter_types,
+    }: BoundStaticWrite<'a>,
+    transition_relations: Option<&'a [(&'a str, &'a crate::sql::ast::MaterializedCte<'a>)]>,
+    locals: &[TriggerLocalDecl],
+    local_values: &mut [Datum<'a>],
+    into: Option<PlpgsqlInto<'a>>,
+    status: &mut TriggerExecutionStatus<'a>,
     mut progress: Option<&mut RowProgress>,
 ) -> Result<(), SqlError> {
     let arena = context.arena;
-    let txid = context.txn.txid;
-    let bound =
-        super::cursor::bind_locals(arena, context.params, captured, static_write_arena_full)?;
-    let inputs = super::type_inputs::bindings_for_active_source(source, arena)?.unwrap_or(&[]);
-    // The captured variables include `$n`, which the query reads as such.
-    let statement =
-        super::parser::parse_cursor_command(source, arena, bound.bindings, inputs, |parser| {
-            super::type_inputs::validate_restored(parser, context.storage(), txid)
-        })?;
-    let returns = match statement {
+    // A write after `WITH` returns the rows of its main statement.
+    let main = match statement {
+        Stmt::With { statement, .. } => *statement,
+        statement => statement,
+    };
+    let returns = match main {
         Stmt::Insert(statement) => !statement.returning.is_empty(),
         Stmt::Update(statement) => !statement.returning.is_empty(),
         Stmt::Delete(statement) => !statement.returning.is_empty(),
@@ -37544,9 +37677,8 @@ fn execute_static_rewritten_write<'a>(
             ));
         }
     };
-    with_bound_parameter_types(bound.parameter_types, || {
-        let mut returning =
-            StaticReturning::new(context, locals, targets.definition, into, *statement)?;
+    with_bound_parameter_types(parameter_types, || {
+        let mut returning = StaticReturning::new(context, locals, targets.definition, into, *main)?;
         returning.resume(progress.as_deref(), arena)?;
         let mut capture = StaticReturningSink {
             returning: &mut returning,
@@ -37555,7 +37687,7 @@ fn execute_static_rewritten_write<'a>(
         let result = execute_nested_data_modification(
             context,
             statement,
-            bound.parameters,
+            parameters,
             transition_relations,
             returns.then_some(&mut capture as &mut super::ReturningCapture<'_>),
             &mut status.pending_write,
@@ -40890,6 +41022,46 @@ fn execute_trigger_step_in<'a>(
         )?;
         (bound, prepared.1)
     };
+    // An insert reading a data-modifying `WITH` query directly runs on the
+    // engine's driven write with the variables bound as parameters. It is
+    // parsed once, before its attempts: the query's steps are kept by its
+    // syntax, which every attempt reads again.
+    let driven_write = match statement {
+        TriggerStatement::Dml {
+            source,
+            statement: TriggerDml::With(with),
+            ..
+        } if transition_relations.is_none()
+            && matches!(context.host, PlpgsqlExecHost::Routine { .. })
+            && super::insert_reads_write_query(with.ctes, with.statement) =>
+        {
+            let transition = records.transition(definition);
+            let scope = TriggerLocalScope {
+                locals,
+                values: &local_values[..locals.len()],
+                found: status.found,
+                invocation,
+                transition: &transition,
+            };
+            let captured =
+                static_write_locals(&scope, context.storage(), context.txn.txid, context.arena)?;
+            let bind = || bind_static_write(context, source, captured);
+            Some(match &input_plan {
+                Some((site, prepared)) => {
+                    super::type_input_plans::with_owner(prepared.owner, || {
+                        super::type_inputs::with_source(
+                            prepared.source,
+                            site.text,
+                            prepared.bindings,
+                            bind,
+                        )
+                    })?
+                }
+                None => bind()?,
+            })
+        }
+        _ => None,
+    };
     // A write that waits before handing off its completion runs again from
     // its own start, so its partial rows and output are withdrawn first.
     let write_start = (retained_parent
@@ -43262,6 +43434,35 @@ fn execute_trigger_step_in<'a>(
                 let boundary = begin_trigger_subtransaction(context)?;
                 Ok(control_flow::Step::protected(exception_block, boundary))
             }
+            // An insert reading a data-modifying `WITH` query directly runs
+            // on the engine's driven write, bound before its attempts.
+            TriggerStatement::Dml {
+                statement: TriggerDml::With(_),
+                into,
+                ..
+            } if driven_write.is_some() => execute_trigger_statement(|| {
+                let bound = driven_write.ok_or_else(|| {
+                    sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "a driven PL/pgSQL write lost its binding"
+                    )
+                })?;
+                execute_bound_static_write(
+                    context,
+                    NewRowTarget {
+                        definition,
+                        records: &mut *records,
+                    },
+                    bound,
+                    None,
+                    locals,
+                    local_values,
+                    into,
+                    status,
+                    progress.as_deref_mut(),
+                )?;
+                Ok(None)
+            }),
             TriggerStatement::Dml {
                 statement: TriggerDml::With(_),
                 ..
@@ -44691,7 +44892,16 @@ fn execute_trigger_step_in<'a>(
         }) if query_writes(query) => Some(None),
         _ => None,
     };
+    let driven = driven_write.is_some();
     let result = match writing_with {
+        // The driven write runs its `WITH` queries' steps itself, in its own
+        // command.
+        Some(Some(_)) if driven => execute_procedural_write(
+            context,
+            status,
+            retained_parent,
+            &mut |context, status, progress| attempt(context, status, progress, statement, false),
+        ),
         None if matches!(statement, TriggerStatement::Dml { .. }) => execute_procedural_write(
             context,
             status,
@@ -93666,6 +93876,20 @@ where
             return sql_fail(error);
         }
         let first_row = resumed.first;
+        // The rows of `WITH` queries the source reads more than once, as
+        // their first readers computed them, those of earlier attempts
+        // included.
+        let shared = match deferred.as_ref().map(|deferred| {
+            progress
+                .as_deref()
+                .map(|progress| progress.resumed_shared(arena))
+                .transpose()
+                .and_then(|kept| deferred.shared_reads(rows_bytes, kept.flatten(), arena))
+        }) {
+            Some(Ok(shared)) => shared.map(core::cell::RefCell::new),
+            Some(Err(error)) => return sql_fail(error),
+            None => None,
+        };
         // A deferred source's `LIMIT` and `OFFSET` count the source rows its
         // conditions accept, the rows before this attempt's first included.
         let window = deferred.as_ref().and_then(|deferred| deferred.bounds());
@@ -93824,6 +94048,7 @@ where
                             None => match deferred_source_row(
                                 deferred.as_ref().expect("a deferred source"),
                                 bytes,
+                                shared.as_ref().map(|shared| (shared, index)),
                                 storage,
                                 txn,
                                 seq_session,
@@ -94126,11 +94351,18 @@ where
                 sql_ok()
             })(),
         };
-        if window.is_some()
-            && let Some(progress) = progress.as_deref_mut()
+        let mut rows_outcome = rows_outcome;
+        if let Some(progress) = progress.as_deref_mut()
             && matches!(&rows_outcome, Ok(Err(error)) if progress.stops_for(error))
         {
-            progress.keep_window(counted.get());
+            if window.is_some() {
+                progress.keep_window(counted.get());
+            }
+            if let Some(shared) = shared.as_ref()
+                && let Err(error) = progress.keep_shared(shared.borrow().rows(), &storage.row_work)
+            {
+                rows_outcome = sql_fail(error);
+            }
         }
         let rows_outcome = finish_foreign_batches(
             rows_outcome,
@@ -111958,9 +112190,14 @@ fn bind_deferred_window<'a>(
 /// One materialized source row with its deferred calls evaluated, in the
 /// written source's shape and types; `None` when a condition run with the
 /// row rejected it.
+#[expect(clippy::too_many_arguments, reason = "row pipeline plumbing")]
 fn deferred_source_row<'a>(
     deferred: &deferred_source::DeferredSource<'a>,
     bytes: &'a [u8],
+    shared: Option<(
+        &core::cell::RefCell<deferred_source::SharedReads<'a>>,
+        usize,
+    )>,
     storage: &Storage,
     txn: &TxnState,
     seq_session: &crate::sql::guc::SeqSession,
@@ -111984,7 +112221,7 @@ fn deferred_source_row<'a>(
         subquery_executor: Some(&subqueries),
         ..super::eval::NO_HOOKS
     };
-    deferred.evaluate(row, arena, params, &hooks)
+    deferred.evaluate(row, shared, arena, params, &hooks)
 }
 
 /// The assigned width of one selected `INSERT` row and the target positions

@@ -1391,8 +1391,14 @@ fn expression_cost(
 ) -> f64 {
     use Expr::*;
     // PostgreSQL costs the *plan-time-folded* expression: a fully-constant
-    // subtree has become a Const by then and costs nothing.
-    if e.is_constant(false) {
+    // subtree has become a Const by then and costs nothing. A user routine
+    // that is not immutable is not folded.
+    if e.is_constant(false)
+        && e.find_function(&|name, arity| {
+            storage.has_nonimmutable_function_routine_candidate(name, arity, txid)
+        })
+        .is_none()
+    {
         return 0.0;
     }
     let oid_of = |x: &Expr| -> Option<i32> {

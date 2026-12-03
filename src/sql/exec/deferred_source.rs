@@ -9,6 +9,12 @@
 //! without such calls as hidden columns, and the row phase runs each row's
 //! filters, then its output calls, then the `WHERE` and output list of each
 //! query reading it through a derived table, as each row is inserted.
+//!
+//! A `WITH` query the source reads more than once is split for each reader.
+//! PostgreSQL's CTE scan computes a row when its first reader reaches it and
+//! keeps it for the others: here the first reader's row runs the query's
+//! calls, its result is kept in [`SharedReads`], and the other readers read
+//! the kept result for the same row.
 
 use super::*;
 use crate::sql::ast::SetTree;
@@ -83,6 +89,99 @@ struct Reader<'a> {
     columns: &'a [DerivedColumn<'a>],
     parent: Option<usize>,
     casts: &'a [Option<ColType>],
+    /// The `WITH` query read more than once that this reader reads, by its
+    /// index among the source's shared queries.
+    share: Option<usize>,
+}
+
+/// A `WITH` query the source reads more than once.
+#[derive(Clone, Copy)]
+struct Share<'a> {
+    cte: &'a crate::sql::ast::MaterializedCte<'a>,
+    /// Its references in the source.
+    readers: usize,
+    /// Its references split as row-by-row readers.
+    split: usize,
+}
+
+/// The rows of the `WITH` queries a deferred source reads more than once, as
+/// their first readers computed them: each kept row is the query's row as
+/// its readers read it, or a row its own conditions rejected. Kept rows live
+/// in the arena's persistent tail and survive a resumed attempt through the
+/// write's row progress.
+pub(crate) struct SharedReads<'a> {
+    /// Each materialized row's position among its shared query's rows.
+    positions: &'a [u32],
+    /// Kept rows, each encoded as its query's index, whether its conditions
+    /// accepted it, then its values. One query's rows are contiguous.
+    rows: ArenaList<'a, &'a [u8]>,
+    /// Where each query's kept rows start, and how many there are.
+    starts: ArenaList<'a, (usize, usize)>,
+}
+
+impl<'a> SharedReads<'a> {
+    /// The kept rows, to save with an interrupted attempt.
+    pub(crate) fn rows(&self) -> &[&'a [u8]] {
+        self.rows.as_slice()
+    }
+
+    fn kept(&self, share: usize, position: usize) -> Option<&'a [u8]> {
+        let (start, count) = self.starts.borrowed_slice()[share];
+        (position < count).then(|| self.rows.borrowed_slice()[start + position])
+    }
+
+    fn keep(
+        &mut self,
+        share: usize,
+        position: usize,
+        values: Option<&[Datum<'a>]>,
+        arena: &'a Arena,
+    ) -> Result<(), SqlError> {
+        let (start, count) = self.starts.borrowed_slice()[share];
+        let contiguous = if count == 0 {
+            true
+        } else {
+            start + count == self.rows.len()
+        };
+        if position != count || !contiguous {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a shared WITH query's rows were read out of order"
+            ));
+        }
+        let mut row = ArenaList::new(arena);
+        let share_number = i32::try_from(share).map_err(|_| full())?;
+        row.push(Datum::Int4(share_number)).map_err(|_| full())?;
+        row.push(Datum::Bool(values.is_some()))
+            .map_err(|_| full())?;
+        for value in values.unwrap_or(&[]) {
+            row.push(*value).map_err(|_| full())?;
+        }
+        let encoded = encode_projected_persistent_pub(row.as_slice(), arena)?;
+        let start = if count == 0 { self.rows.len() } else { start };
+        self.rows.push(encoded).map_err(|_| full())?;
+        self.starts.as_mut_slice().map_err(|_| full())?[share] = (start, count + 1);
+        Ok(())
+    }
+
+    /// A kept row's values, or `None` for a row its conditions rejected.
+    fn decode(bytes: &'a [u8], arena: &'a Arena) -> Result<Option<&'a [Datum<'a>]>, SqlError> {
+        let width = projected_row_width(bytes);
+        let row = arena
+            .alloc_slice_with(width, |_| Datum::Null)
+            .map_err(|_| full())?;
+        decode_projected_row_into(bytes, arena, row)?;
+        Ok(match row.get(1) {
+            Some(Datum::Bool(true)) => Some(&row[2..]),
+            Some(Datum::Bool(false)) => None,
+            _ => {
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "a kept shared WITH query row is invalid"
+                ));
+            }
+        })
+    }
 }
 
 /// The `LIMIT` and `OFFSET` of a written source whose rows PostgreSQL reads
@@ -128,6 +227,8 @@ pub(crate) struct DeferredSource<'a> {
     window: Option<Window<'a>>,
     /// The window's bounds, once [`Self::bind_window`] evaluated them.
     bounds: Option<WindowBounds>,
+    /// How many `WITH` queries the source reads more than once.
+    shares: usize,
 }
 
 fn volatile_user_call(
@@ -695,6 +796,66 @@ fn conjunction<'a>(
     Ok(joined)
 }
 
+/// Whether PostgreSQL's planner turns `condition`, a `WHERE` conjunct, into
+/// a semi-join with the subquery's rows flattened into the query: an `IN`
+/// or `= ANY` subquery (correlated ones too) without grouping, ordering,
+/// limits, set operations or volatile output, compared by an operand
+/// without volatile calls. Its join reads the subquery's rows, running their
+/// calls, before it returns a row, so the condition stays in the
+/// materialized source.
+fn semi_join_condition(
+    condition: &Expr<'_>,
+    storage: &Storage,
+    txid: u32,
+) -> Result<bool, SqlError> {
+    let (operand, select) = match *condition {
+        Expr::InSubquery {
+            operand,
+            select,
+            negated: false,
+        }
+        | Expr::QuantifiedSubquery {
+            operand,
+            select,
+            operator: crate::sql::ast::BinaryOp::Eq,
+            all: false,
+        } => (operand, select),
+        _ => return Ok(false),
+    };
+    if operand.contains_volatile_function().is_some()
+        || volatile_user_call(operand, storage, txid)?
+        || select.set_body.is_some()
+        || !select.with.is_empty()
+        || select.distinct
+        || !select.distinct_on.is_empty()
+        || !select.group_by.is_empty()
+        || !select.grouping_sets.is_empty()
+        || select.having.is_some()
+        || !select.windows.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+        || select.offset.is_some()
+        || !select.locking.is_empty()
+    {
+        return Ok(false);
+    }
+    for item in select.items {
+        let SelectItem::Expr { expression, .. } = item else {
+            return Ok(false);
+        };
+        if crate::sql::query::expression_has_aggregate_use(expression, storage, txid)
+            || calls_window(expression)?
+            || set_returning_user_call(expression, storage, txid)?
+            || crate::sql::query::expression_has_project_set(expression, storage, txid)
+            || expression.contains_volatile_function().is_some()
+            || volatile_user_call(expression, storage, txid)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Splits a condition into the conjuncts that stay in the materialized
 /// source and the call skeletons run per row. `None` when it has no
 /// conjunct that can run per row.
@@ -715,7 +876,9 @@ fn split_condition<'a>(
     for part in parts.as_slice() {
         // Only column values are read ahead: a later condition or output
         // runs nothing for a row an earlier condition rejected.
-        let deferred = if volatile_user_call(part, storage, txid)? {
+        let deferred = if volatile_user_call(part, storage, txid)?
+            && !semi_join_condition(part, storage, txid)?
+        {
             skeleton(part, true, hidden, outer, storage, txid, arena)?
         } else {
             None
@@ -748,6 +911,11 @@ struct Split<'s, 'a> {
     /// The written source limits its rows, so no condition can run after
     /// the rows are materialized.
     limited: bool,
+    /// The `WITH` queries read more than once that reader splits read.
+    shares: ArenaList<'a, Share<'a>>,
+    /// Queries read more than once whose readers are not all split: they
+    /// run as the source materializes.
+    unshared: &'s [&'a crate::sql::ast::MaterializedCte<'a>],
 }
 
 impl<'a> Split<'_, 'a> {
@@ -837,15 +1005,26 @@ impl<'a> Split<'_, 'a> {
     }
 
     /// The query, name and column names of a derived table, or of a `WITH`
-    /// query the source reads once: PostgreSQL's CTE scan pulls such a
-    /// query's rows as its reader reads them.
+    /// query: PostgreSQL's CTE scan pulls such a query's rows as its first
+    /// reader reads them. A query read more than once comes with its
+    /// [`Share`].
     #[allow(clippy::type_complexity)]
     fn derived_table(
         &self,
         table: &crate::sql::ast::TableRef<'a>,
-    ) -> Result<Option<(&'a Select<'a>, &'a str, Option<&'a [&'a str]>)>, SqlError> {
+    ) -> Result<
+        Option<(
+            &'a Select<'a>,
+            &'a str,
+            Option<&'a [&'a str]>,
+            Option<Share<'a>>,
+        )>,
+        SqlError,
+    > {
         if let Some(derived) = table.subquery {
-            return Ok(table.alias.map(|alias| (derived, alias, table.col_alias)));
+            return Ok(table
+                .alias
+                .map(|alias| (derived, alias, table.col_alias, None)));
         }
         let Some(cte) = table.cte else {
             return Ok(None);
@@ -853,13 +1032,27 @@ impl<'a> Split<'_, 'a> {
         let crate::sql::ast::MaterializedCteSource::Deferred(query) = cte.source else {
             return Ok(None);
         };
-        // A second reader would share the query's rows.
         let readers = crate::sql::query::select_relations(self.root, &mut |reference| {
             usize::from(reference.cte.is_some_and(|other| core::ptr::eq(other, cte)))
         });
-        if readers != 1 {
+        // Every reader materializes the query's rows apart, so they must
+        // come out alike: a volatile built-in could differ between them.
+        let share = if readers == 1 {
+            None
+        } else if self
+            .unshared
+            .iter()
+            .any(|unshared| core::ptr::eq(*unshared, cte))
+            || crate::sql::query::set_tree_calls_volatile_builtin(query.tree)
+        {
             return Ok(None);
-        }
+        } else {
+            Some(Share {
+                cte,
+                readers,
+                split: 0,
+            })
+        };
         let derived = match query.tree {
             SetTree::Select(select) => *select,
             tree => crate::sql::query::wrap_set_tree_with(&[], tree, self.arena)?,
@@ -880,7 +1073,20 @@ impl<'a> Split<'_, 'a> {
             derived,
             table.alias.unwrap_or(table.table),
             Some(names),
+            share,
         )))
+    }
+
+    /// Whether reader `reader` or one it is read by reads a shared query.
+    fn reads_shared(&self, mut reader: Option<usize>) -> bool {
+        while let Some(index) = reader {
+            let level = &self.readers.borrowed_slice()[index];
+            if level.share.is_some() {
+                return true;
+            }
+            reader = level.parent;
+        }
+        false
     }
 
     /// Splits a `SELECT` over one derived table whose calls run row by row:
@@ -894,9 +1100,14 @@ impl<'a> Split<'_, 'a> {
             return Ok(false);
         };
         let base = from.base;
-        let Some((derived, alias, renamed)) = self.derived_table(&base)? else {
+        let Some((derived, alias, renamed, share)) = self.derived_table(&base)? else {
             return Ok(false);
         };
+        // A shared query's row is kept where its reader reads it; one read
+        // inside another's rows would be kept twice.
+        if share.is_some() && self.reads_shared(parent.map(|(parent, _)| parent)) {
+            return Ok(false);
+        }
         if select.set_body.is_some()
             || !from.joins.is_empty()
             || base.lateral
@@ -950,7 +1161,29 @@ impl<'a> Split<'_, 'a> {
         let Some(casts) = self.casts(select, parent)? else {
             return Ok(false);
         };
-        let marks = (self.leaves.len(), self.readers.len(), self.per_row);
+        let marks = (
+            self.leaves.len(),
+            self.readers.len(),
+            self.per_row,
+            self.shares.len(),
+        );
+        let share = match share {
+            Some(share) => Some(
+                match self
+                    .shares
+                    .borrowed_slice()
+                    .iter()
+                    .position(|known| core::ptr::eq(known.cte, share.cte))
+                {
+                    Some(known) => known,
+                    None => {
+                        self.shares.push(share).map_err(|_| full())?;
+                        self.shares.len() - 1
+                    }
+                },
+            ),
+            None => None,
+        };
         let index = self.readers.len();
         self.readers
             .push(Reader {
@@ -959,6 +1192,7 @@ impl<'a> Split<'_, 'a> {
                 columns,
                 parent: parent.map(|(parent, _)| parent),
                 casts,
+                share,
             })
             .map_err(|_| full())?;
         self.per_row = true;
@@ -967,8 +1201,12 @@ impl<'a> Split<'_, 'a> {
                 self.leaves.truncate(marks.0);
                 self.readers.truncate(marks.1);
                 self.per_row = marks.2;
+                self.shares.truncate(marks.3);
                 return Ok(false);
             }
+        }
+        if let Some(share) = share {
+            self.shares.as_mut_slice().map_err(|_| full())?[share].split += 1;
         }
         Ok(true)
     }
@@ -1209,29 +1447,53 @@ pub(super) fn defer_source_calls<'a>(
         Some(_) => return Ok(None),
         None => sources.push(select).map_err(|_| full())?,
     }
-    let mut split = Split {
-        root: select,
-        storage,
-        txid,
-        arena,
-        leaves: ArenaList::new(arena),
-        readers: ArenaList::new(arena),
-        per_row: false,
-        limited: select.set_body.is_some() && (select.limit.is_some() || select.offset.is_some()),
-    };
     let alone = select.set_body.is_none();
-    for source in sources.as_slice() {
-        if !split.query(source, None, alone)? {
-            return Ok(None);
+    // A query read more than once shares its rows only when every reader
+    // reads them row by row; otherwise it runs as the source materializes.
+    let mut unshared = ArenaList::new(arena);
+    let split = loop {
+        let mut split = Split {
+            root: select,
+            storage,
+            txid,
+            arena,
+            leaves: ArenaList::new(arena),
+            readers: ArenaList::new(arena),
+            per_row: false,
+            limited: select.set_body.is_some()
+                && (select.limit.is_some() || select.offset.is_some()),
+            shares: ArenaList::new(arena),
+            unshared: unshared.as_slice(),
+        };
+        for source in sources.as_slice() {
+            if !split.query(source, None, alone)? {
+                return Ok(None);
+            }
         }
-    }
-    if !split.per_row {
+        let partial = split
+            .shares
+            .borrowed_slice()
+            .iter()
+            .find(|share| share.split != share.readers)
+            .map(|share| share.cte);
+        let (leaves, readers, per_row, shares) = (
+            split.leaves.as_slice(),
+            split.readers.as_slice(),
+            split.per_row,
+            split.shares.len(),
+        );
+        match partial {
+            Some(cte) => unshared.push(cte).map_err(|_| full())?,
+            None => break (leaves, readers, per_row, shares),
+        }
+    };
+    let (leaves, readers, per_row, shares) = split;
+    if !per_row {
         return Ok(None);
     }
     for source in sources.as_slice() {
         crate::sql::query::require_source_routine_execute(source, storage, txid, arena, outer)?;
     }
-    let (leaves, readers) = (split.leaves.as_slice(), split.readers.as_slice());
     let width = sources.as_slice()[0].items.len();
     // Every leaf has the written columns, its leaf number, then each leaf's
     // hidden columns: its own values and NULL in the other leaves' slots.
@@ -1392,6 +1654,7 @@ pub(super) fn defer_source_calls<'a>(
                     .all(|reader| reader.select.where_clause.is_none()),
         }),
         bounds: None,
+        shares,
     }))
 }
 
@@ -1469,9 +1732,6 @@ fn accepts(value: Datum<'_>) -> bool {
 }
 
 impl<'a> DeferredSource<'a> {
-    /// Runs one materialized source row's per-row work: its leaf's filters
-    /// and output calls, then each reader of its derived tables. `None` when
-    /// a condition rejects the row.
     /// Evaluates the window's bounds, as PostgreSQL's limit node does before
     /// it reads a row, and returns the query that materializes the source:
     /// one that stops at the window's last row when every row it reads is a
@@ -1507,62 +1767,193 @@ impl<'a> DeferredSource<'a> {
         self.bounds
     }
 
+    /// The reader of a shared query that `leaf`'s rows reach, and the
+    /// query's index.
+    fn shared_reader(&self, leaf: &Leaf<'a>) -> Option<(usize, usize)> {
+        let mut reader = leaf.parent;
+        while let Some(index) = reader {
+            let level = &self.readers[index];
+            if let Some(share) = level.share {
+                return Some((index, share));
+            }
+            reader = level.parent;
+        }
+        None
+    }
+
+    /// The shared query rows for the materialized `rows`, with the rows an
+    /// earlier attempt kept; `None` when the source reads no query more
+    /// than once.
+    pub(super) fn shared_reads(
+        &self,
+        rows: &[&[u8]],
+        kept: Option<&[&[u8]]>,
+        arena: &'a Arena,
+    ) -> Result<Option<SharedReads<'a>>, SqlError> {
+        if self.shares == 0 {
+            return Ok(None);
+        }
+        let positions = arena
+            .alloc_slice_with(rows.len(), |_| 0u32)
+            .map_err(|_| full())?;
+        let counts = arena
+            .alloc_slice_with(self.readers.len(), |_| 0u32)
+            .map_err(|_| full())?;
+        for (row, position) in rows.iter().zip(positions.iter_mut()) {
+            let mark = arena.mark();
+            let number = decode_projected_col_record(row, self.width, arena)
+                .and_then(|leaf| self.leaf_number_of(leaf));
+            // SAFETY: only the leaf number escapes the decoded column.
+            unsafe { arena.rewind_to(mark) };
+            let leaf = self.leaves.get(number?).ok_or_else(|| {
+                sql_err!(sqlstate::INTERNAL_ERROR, "deferred source leaf is invalid")
+            })?;
+            if let Some((reader, _)) = self.shared_reader(leaf) {
+                *position = counts[reader];
+                counts[reader] += 1;
+            }
+        }
+        let mut reads = SharedReads {
+            positions,
+            rows: ArenaList::new_persistent(arena),
+            starts: ArenaList::new_persistent(arena),
+        };
+        for _ in 0..self.shares {
+            reads.starts.push((0, 0)).map_err(|_| full())?;
+        }
+        for row in kept.unwrap_or(&[]) {
+            let share = match decode_projected_col_record(row, 0, arena)? {
+                Datum::Int4(share) => usize::try_from(share).ok(),
+                _ => None,
+            }
+            .filter(|share| *share < self.shares)
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "a kept shared WITH query row is invalid"
+                )
+            })?;
+            let copy = arena
+                .alloc_persistent_slice_with(row.len(), |index| row[index])
+                .map_err(|_| full())?;
+            let (start, count) = reads.starts.borrowed_slice()[share];
+            let start = if count == 0 { reads.rows.len() } else { start };
+            reads.rows.push(&*copy).map_err(|_| full())?;
+            reads.starts.as_mut_slice().map_err(|_| full())?[share] = (start, count + 1);
+        }
+        Ok(Some(reads))
+    }
+
+    /// The leaf number a materialized row holds after its written columns.
+    fn leaf_number_of(&self, leaf: Datum<'_>) -> Result<usize, SqlError> {
+        let invalid = || sql_err!(sqlstate::INTERNAL_ERROR, "deferred source leaf is invalid");
+        let leaf = match leaf {
+            Datum::Int4(leaf) => i64::from(leaf),
+            Datum::Int8(leaf) => leaf,
+            _ => return Err(invalid()),
+        };
+        usize::try_from(leaf).map_err(|_| invalid())
+    }
+
+    /// Runs one materialized source row's per-row work: its leaf's filters
+    /// and output calls, then each reader of its derived tables. `None` when
+    /// a condition rejects the row. `shared` holds the shared query rows and
+    /// this row's index among the materialized rows: a row of a query read
+    /// more than once that an earlier reader computed reads its kept result.
     pub(super) fn evaluate(
         &self,
         row: &'a mut [Datum<'a>],
+        shared: Option<(&core::cell::RefCell<SharedReads<'a>>, usize)>,
         arena: &'a Arena,
         params: &[Datum<'a>],
         hooks: &EvalHooks<'_, 'a>,
     ) -> Result<Option<&'a [Datum<'a>]>, SqlError> {
         let invalid = || sql_err!(sqlstate::INTERNAL_ERROR, "deferred source leaf is invalid");
+        let number = self.leaf_number_of(row.get(self.width).copied().unwrap_or(Datum::Null))?;
         let (written, rest) = row.split_at_mut(self.width);
-        let Some((leaf, hidden)) = rest.split_first() else {
+        let Some((_, hidden)) = rest.split_first() else {
             return Err(invalid());
         };
-        let leaf = match *leaf {
-            Datum::Int4(leaf) => i64::from(leaf),
-            Datum::Int8(leaf) => leaf,
-            _ => return Err(invalid()),
-        };
-        let number = usize::try_from(leaf).map_err(|_| invalid())?;
         let (Some(leaf), Some(&offset)) = (self.leaves.get(number), self.offsets.get(number))
         else {
             return Err(invalid());
         };
-        let row = OuterRow {
-            columns: leaf.outer,
-            types: &self.hidden[offset..],
-            values: &hidden[offset..],
-        };
-        let run = |expression: &'a Expr<'a>| -> Result<Datum<'a>, SqlError> {
-            let bound = self.bind(expression, offset, hidden, arena)?;
-            eval_full(bound, arena, params, &row, hooks)
-        };
-        for filter in leaf.filters {
-            if !accepts(run(filter)?) {
-                return Ok(None);
+        // The shared query this row belongs to, its reader and its position.
+        let share = match (self.shared_reader(leaf), shared) {
+            (Some((reader, share)), Some((reads, index))) => {
+                let position = *reads.borrow().positions.get(index).ok_or_else(invalid)?;
+                Some((reader, share, position as usize, reads))
             }
-        }
-        let Some(mut reader) = leaf.parent else {
-            for (index, output) in leaf.outputs.iter().enumerate() {
-                if let Output::Calls(calls) = output {
-                    written[index] = run(calls)?;
+            (Some(_), None) => {
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "a shared WITH query row has no kept rows"
+                ));
+            }
+            (None, _) => None,
+        };
+        let keep = |values: Option<&[Datum<'a>]>| -> Result<(), SqlError> {
+            match share {
+                Some((_, share, position, reads)) => {
+                    reads.borrow_mut().keep(share, position, values, arena)
                 }
+                None => Ok(()),
             }
-            return Ok(Some(&*written));
         };
-        let mut values = arena
-            .alloc_slice_with(leaf.outputs.len(), |_| Datum::Null)
-            .map_err(|_| full())?;
-        for (index, output) in leaf.outputs.iter().enumerate() {
-            values[index] = match *output {
-                Output::Hidden(column) => hidden[offset + column],
-                Output::Calls(calls) => run(calls)?,
-                Output::Written => written[index],
+        let (mut reader, mut values, mut reached) =
+            match share.and_then(|(reader, share, position, reads)| {
+                reads
+                    .borrow()
+                    .kept(share, position)
+                    .map(|kept| (reader, kept))
+            }) {
+                Some((reader, kept)) => match SharedReads::decode(kept, arena)? {
+                    Some(values) => (reader, values, true),
+                    None => return Ok(None),
+                },
+                None => {
+                    let row = OuterRow {
+                        columns: leaf.outer,
+                        types: &self.hidden[offset..],
+                        values: &hidden[offset..],
+                    };
+                    let run = |expression: &'a Expr<'a>| -> Result<Datum<'a>, SqlError> {
+                        let bound = self.bind(expression, offset, hidden, arena)?;
+                        eval_full(bound, arena, params, &row, hooks)
+                    };
+                    for filter in leaf.filters {
+                        if !accepts(run(filter)?) {
+                            keep(None)?;
+                            return Ok(None);
+                        }
+                    }
+                    let Some(reader) = leaf.parent else {
+                        for (index, output) in leaf.outputs.iter().enumerate() {
+                            if let Output::Calls(calls) = output {
+                                written[index] = run(calls)?;
+                            }
+                        }
+                        return Ok(Some(&*written));
+                    };
+                    let values = arena
+                        .alloc_slice_with(leaf.outputs.len(), |_| Datum::Null)
+                        .map_err(|_| full())?;
+                    for (index, output) in leaf.outputs.iter().enumerate() {
+                        values[index] = match *output {
+                            Output::Hidden(column) => hidden[offset + column],
+                            Output::Calls(calls) => run(calls)?,
+                            Output::Written => written[index],
+                        };
+                    }
+                    convert(values, leaf.casts, arena)?;
+                    (reader, &*values, share.is_none())
+                }
             };
-        }
-        convert(values, leaf.casts, arena)?;
         loop {
+            if !reached && share.is_some_and(|(at, ..)| at == reader) {
+                keep(Some(values))?;
+                reached = true;
+            }
             let level = &self.readers[reader];
             let read = |expression: &'a Expr<'a>, values: &[Datum<'a>]| {
                 let bound = read_columns(expression, level, values, arena)?;
@@ -1571,6 +1962,9 @@ impl<'a> DeferredSource<'a> {
             if let Some(condition) = level.select.where_clause
                 && !accepts(read(condition, values)?)
             {
+                if !reached {
+                    keep(None)?;
+                }
                 return Ok(None);
             }
             let next = arena
@@ -1586,7 +1980,7 @@ impl<'a> DeferredSource<'a> {
             values = next;
             match level.parent {
                 Some(parent) => reader = parent,
-                None => return Ok(Some(&*values)),
+                None => return Ok(Some(values)),
             }
         }
     }

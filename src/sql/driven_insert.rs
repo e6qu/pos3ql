@@ -179,6 +179,12 @@ impl<'a> DrivenInsert<'a> {
         self.next
     }
 
+    /// Reads no further source rows: the write completes with the rows it
+    /// has written.
+    pub(crate) fn end_source(&mut self) {
+        self.ended = true;
+    }
+
     /// Detaches the reader's lifetime for a data-modifying `WITH` query that
     /// keeps it between steps.
     ///
@@ -221,7 +227,9 @@ impl Engine {
     /// `WITH` queries the source reads run their steps under it, and each
     /// row's write takes a log of its own. Returned rows are passed to
     /// `returned` when `returning` captures them; otherwise they go to the
-    /// client.
+    /// client. Each row's scratch lives in `arena`'s front; the logs and the
+    /// results they keep belong to `owner`, the statement arena (`arena`
+    /// itself, or the arena a routine body's scoped region borrows from).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn drive_insert<'a>(
         &mut self,
@@ -232,6 +240,7 @@ impl Engine {
         stop_at_returned: bool,
         sub_statement: bool,
         arena: &'a Arena,
+        owner: &Arena,
         params: &[Datum<'a>],
         txn: &mut TxnState,
         sqlprep: &mut SqlPreparedPool,
@@ -248,7 +257,7 @@ impl Engine {
                 match progress.kept_source_row(index, arena) {
                     Ok(Some(values)) => Some(values),
                     Ok(None) => match self.read_driven_row_keeping_calls(
-                        driven, progress, writes, arena, params, txn, sqlprep, cursors, guc,
+                        driven, progress, writes, arena, owner, params, txn, sqlprep, cursors, guc,
                         responder,
                     )? {
                         Ok(Some(values)) => Some(values),
@@ -286,6 +295,7 @@ impl Engine {
                 capture,
                 sub_statement,
                 arena,
+                owner,
                 params,
                 txn,
                 sqlprep,
@@ -329,6 +339,7 @@ impl Engine {
         progress: &mut exec::RowProgress,
         writes: &query::RoutineInvocationState,
         arena: &'a Arena,
+        owner: &Arena,
         params: &[Datum<'a>],
         txn: &mut TxnState,
         sqlprep: &mut SqlPreparedPool,
@@ -338,7 +349,7 @@ impl Engine {
     ) -> Result<Result<Option<&'a [Datum<'a>]>, SqlError>, WireFull> {
         let mut calls = progress.take_source_calls();
         let read = self.read_driven_row(
-            driven, writes, &mut calls, arena, params, txn, sqlprep, cursors, guc, responder,
+            driven, writes, &mut calls, arena, owner, params, txn, sqlprep, cursors, guc, responder,
         );
         if let Some(calls) = calls
             && let Err(error) = progress.keep_source_calls(calls)
@@ -358,6 +369,7 @@ impl Engine {
         writes: &query::RoutineInvocationState,
         calls: &mut Option<query::RoutineInvocationState>,
         arena: &'a Arena,
+        owner: &Arena,
         params: &[Datum<'a>],
         txn: &mut TxnState,
         sqlprep: &mut SqlPreparedPool,
@@ -367,7 +379,7 @@ impl Engine {
     ) -> Result<Result<Option<&'a [Datum<'a>]>, SqlError>, WireFull> {
         let prior = self.shared.storage.read_snapshot();
         let read = self.read_driven_row_at(
-            driven, writes, calls, arena, params, txn, sqlprep, cursors, guc, responder,
+            driven, writes, calls, arena, owner, params, txn, sqlprep, cursors, guc, responder,
         );
         self.shared.storage.set_read_snapshot(prior);
         read
@@ -380,6 +392,7 @@ impl Engine {
         writes: &query::RoutineInvocationState,
         calls: &mut Option<query::RoutineInvocationState>,
         arena: &'a Arena,
+        owner: &Arena,
         params: &[Datum<'a>],
         txn: &mut TxnState,
         sqlprep: &mut SqlPreparedPool,
@@ -394,7 +407,7 @@ impl Engine {
             let next = {
                 let (work, buffers) = self.work.cursor_parts();
                 query::with_routine_invocation_scope(
-                    Some(query::RoutineInvocationContext::new(writes, arena)),
+                    Some(query::RoutineInvocationContext::new(writes, owner)),
                     || {
                         driven.reader.prepare_statement_row(
                             &self.shared.storage,
@@ -421,7 +434,7 @@ impl Engine {
                         )));
                     };
                     if let Err(error) = self.complete_pending_routine(
-                        pending, writes, arena, arena, txn, sqlprep, cursors, guc, responder,
+                        pending, writes, owner, arena, txn, sqlprep, cursors, guc, responder,
                     )? {
                         return Ok(Err(error));
                     }
@@ -507,6 +520,7 @@ impl Engine {
         capture: bool,
         sub_statement: bool,
         arena: &'a Arena,
+        owner: &Arena,
         params: &[Datum<'a>],
         txn: &mut TxnState,
         sqlprep: &mut SqlPreparedPool,
@@ -518,7 +532,7 @@ impl Engine {
             Ok(start) => start,
             Err(error) => return Ok(Err(error)),
         };
-        let calls = writes.write_query_child(arena);
+        let calls = writes.write_query_child(owner);
         let snapshot = self.shared.storage.read_snapshot();
         let attempt_mark = arena.mark();
         loop {
@@ -538,7 +552,7 @@ impl Engine {
             progress.begin_row_attempt(wal, lock);
             progress.restart_fresh_row(mark, responder.mark());
             let (rows, outcome) = query::with_routine_invocation_scope(
-                Some(query::RoutineInvocationContext::new(&calls, arena)),
+                Some(query::RoutineInvocationContext::new(&calls, owner)),
                 || {
                     self.insert_driven_row(
                         insert,
@@ -618,7 +632,7 @@ impl Engine {
                 )));
             };
             if let Err(error) = self.complete_pending_routine(
-                pending, &calls, arena, arena, txn, sqlprep, cursors, guc, responder,
+                pending, &calls, owner, arena, txn, sqlprep, cursors, guc, responder,
             )? {
                 return Ok(Err(error));
             }

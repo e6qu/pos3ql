@@ -557,6 +557,9 @@ struct StatementFileOwner {
     definition_parent: Option<StatementFileIdentity>,
     definition_transaction: Option<u32>,
     definition_database: Option<super::DatabaseOid>,
+    /// The run file generation this owner started in, when it keeps the
+    /// external runs written while it lives.
+    run_generation: Option<u64>,
 }
 
 struct RetainedRootPool<Root> {
@@ -817,6 +820,7 @@ struct SelectedStatementFiles {
 
 thread_local! {
     static SELECTED_STATEMENT_FILES: Cell<Option<SelectedStatementFiles>> = const { Cell::new(None) };
+    static SELECTED_RUN_OWNER: Cell<Option<(usize, StatementFileIdentity)>> = const { Cell::new(None) };
     static STATEMENT_FILE_SCOPE_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -870,7 +874,42 @@ pub(crate) struct StatementFileScope {
     thread: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
+/// Names the owner whose life keeps the external runs written while this
+/// scope is entered: a result stream's or cursor's, for the reads after the
+/// statement that opened it.
+#[must_use = "runs written outside the scope are kept by another owner"]
+pub(crate) struct RunOwnerScope {
+    previous: Option<(usize, StatementFileIdentity)>,
+    thread: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for RunOwnerScope {
+    fn drop(&mut self) {
+        SELECTED_RUN_OWNER.with(|selected| selected.set(self.previous));
+    }
+}
+
+/// The run file log of one storage, which an external sorter records its
+/// written blocks in.
+pub(crate) struct ExternalRunFiles(Arc<SpillRootRegistry>);
+
+impl ExternalRunFiles {
+    pub(crate) fn record(&self, id: &BlockId) -> Result<(), crate::store::StoreError> {
+        self.0.runs.record(id)
+    }
+}
+
 impl StatementFileLease {
+    pub(crate) fn enter_runs(&self) -> RunOwnerScope {
+        let registry = Arc::as_ptr(&self.registry) as usize;
+        let previous =
+            SELECTED_RUN_OWNER.with(|selected| selected.replace(Some((registry, self.identity))));
+        RunOwnerScope {
+            previous,
+            thread: core::marker::PhantomData,
+        }
+    }
+
     pub(super) fn type_definition<Definition: 'static>(
         &self,
         storage: &Storage,
@@ -1150,6 +1189,7 @@ pub(super) struct SpillRootRegistry {
     roots: Mutex<RetainedRootState>,
     reclamation_pending: AtomicBool,
     type_offsets: [usize; 4],
+    runs: super::run_files::RunFileLog,
 }
 
 impl SpillRootRegistry {
@@ -1174,9 +1214,20 @@ impl SpillRootRegistry {
         config.max_value_indexes.saturating_mul(2)
     }
 
+    /// Statement snapshots, plus a command without one and each cursor's
+    /// and result stream's run owner on every connection.
+    fn statement_capacity(config: &Config) -> usize {
+        let per_connection = 1usize
+            .saturating_add(config.max_cursors)
+            .saturating_add(config.result_stream_slots);
+        super::statement_snapshot_capacity(config)
+            .saturating_add((config.max_connections as usize).saturating_mul(per_connection))
+    }
+
     pub(super) fn budget_bytes(config: &Config) -> usize {
-        let statements = super::statement_snapshot_capacity(config);
+        let statements = Self::statement_capacity(config);
         (size_of::<Self>() + 2 * size_of::<std::sync::atomic::AtomicUsize>())
+            .saturating_add(super::run_files::RunFileLog::budget_bytes())
             .saturating_add(statements.saturating_mul(size_of::<Option<StatementFileOwner>>()))
             .saturating_add(
                 statements
@@ -1198,7 +1249,7 @@ impl SpillRootRegistry {
             size_of::<Self>() + 2 * size_of::<std::sync::atomic::AtomicUsize>(),
             "retained file root owner",
         )?;
-        let statement_capacity = super::statement_snapshot_capacity(config);
+        let statement_capacity = Self::statement_capacity(config);
         let type_offsets = Self::type_offsets(config);
         let type_selection_count = statement_capacity.saturating_mul(type_offsets[3]);
         budget.draw_array(
@@ -1210,6 +1261,7 @@ impl SpillRootRegistry {
         let roots = RetainedRootPool::new(budget, Self::capacity(config), statement_capacity)?;
         let index_roots =
             RetainedRootPool::new(budget, Self::index_capacity(config), statement_capacity)?;
+        let runs = super::run_files::RunFileLog::new(budget)?;
         let mut statements = FixedVec::new(budget, "statement file owners", statement_capacity)?;
         for _ in 0..statement_capacity {
             statements
@@ -1226,10 +1278,24 @@ impl SpillRootRegistry {
             }),
             reclamation_pending: AtomicBool::new(false),
             type_offsets,
+            runs,
         }))
     }
 
+    /// An owner that keeps the external runs written while it lives.
     pub(super) fn retain_statement(self: &Arc<Self>) -> Result<StatementFileLease, SqlError> {
+        self.retain_owner(true)
+    }
+
+    /// An owner of selected files only, such as a declared cursor's
+    /// snapshot, which may outlive its transaction.
+    pub(super) fn retain_statement_without_runs(
+        self: &Arc<Self>,
+    ) -> Result<StatementFileLease, SqlError> {
+        self.retain_owner(false)
+    }
+
+    fn retain_owner(self: &Arc<Self>, runs: bool) -> Result<StatementFileLease, SqlError> {
         let mut state = self.roots.lock().expect("retained SST root lock poisoned");
         let serial = state
             .next_statement
@@ -1260,6 +1326,7 @@ impl SpillRootRegistry {
             definition_parent: None,
             definition_transaction: None,
             definition_database: None,
+            run_generation: runs.then(|| self.runs.generation()),
         });
         state.next_statement = serial.get();
         Ok(StatementFileLease {
@@ -1300,7 +1367,7 @@ impl SpillRootRegistry {
             .map(|selected| selected.selection_identity);
         let Some(identity) = selected else {
             drop(state);
-            return self.retain_statement();
+            return self.retain_statement_without_runs();
         };
         let owner = state.statement_mut(identity);
         owner.references = owner
@@ -1397,6 +1464,73 @@ impl SpillRootRegistry {
         {
             self.reclamation_pending.store(true, Ordering::Release);
         }
+    }
+
+    /// Whether no statement file owner is selected on this thread, so a
+    /// command must own its files itself.
+    pub(super) fn owner_selected(&self) -> bool {
+        SELECTED_STATEMENT_FILES
+            .with(Cell::get)
+            .is_some_and(|selected| selected.registry == self as *const Self as usize)
+    }
+
+    /// The run file log, once a statement, stream or cursor that keeps runs
+    /// is selected to own what the caller writes.
+    pub(super) fn external_run_files(self: &Arc<Self>) -> Result<ExternalRunFiles, SqlError> {
+        let registry = Arc::as_ptr(self) as usize;
+        let selected = SELECTED_RUN_OWNER
+            .with(Cell::get)
+            .filter(|(owner, _)| *owner == registry)
+            .map(|(_, identity)| identity)
+            .or_else(|| {
+                SELECTED_STATEMENT_FILES
+                    .with(Cell::get)
+                    .filter(|selected| selected.registry == registry)
+                    .map(|selected| selected.identity)
+            });
+        let state = self.roots.lock().expect("retained file root lock poisoned");
+        let keeps_runs = selected.is_some_and(|identity| {
+            state.statements[identity.slot]
+                .as_ref()
+                .is_some_and(|owner| {
+                    owner.serial == identity.serial && owner.run_generation.is_some()
+                })
+        });
+        drop(state);
+        if !keeps_runs {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "an external query run needs a statement, result stream or cursor to own its files"
+            ));
+        }
+        Ok(ExternalRunFiles(Arc::clone(self)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_external_run_files(self: &Arc<Self>) -> ExternalRunFiles {
+        ExternalRunFiles(Arc::clone(self))
+    }
+
+    /// Starts a cleanup pass's run file generation, forgetting generations
+    /// no live owner started in.
+    pub(super) fn advance_run_generation(&self) {
+        let state = self.roots.lock().expect("retained file root lock poisoned");
+        let floor = state
+            .statements
+            .iter()
+            .flatten()
+            .filter_map(|owner| owner.run_generation)
+            .min()
+            .unwrap_or_else(|| self.runs.generation());
+        self.runs.advance(floor);
+    }
+
+    pub(super) fn admit_run_file_deletion(&self, id: &BlockId) -> bool {
+        self.runs.admit_deletion(id)
+    }
+
+    pub(super) fn end_run_file_deletion(&self) {
+        self.runs.end_deletion();
     }
 
     pub(super) fn copy_roots(
@@ -3191,7 +3325,15 @@ mod tests {
     fn statement_files_owner_capacity_and_identity_reuse_are_exact() {
         let mut config = test_config();
         config.max_connections = 1;
-        let capacity = super::super::statement_snapshot_capacity(&config);
+        let capacity = SpillRootRegistry::statement_capacity(&config);
+        // Snapshots, plus one command, cursor and stream run owner each.
+        assert_eq!(
+            capacity,
+            super::super::statement_snapshot_capacity(&config)
+                + 1
+                + config.max_cursors
+                + config.result_stream_slots
+        );
         let mut budget = Budget::new(SpillRootRegistry::budget_bytes(&config));
         let registry = SpillRootRegistry::new(&config, &mut budget).unwrap();
         assert_eq!(budget.remaining(), 0);

@@ -628,9 +628,6 @@ impl Engine {
         conn_id: i32,
         lock_timeout_expired: bool,
     ) -> Result<StreamStep, WireFull> {
-        // A stream resumes at its read position and never restarts, so the
-        // downloads before this wait are progress, not repeated work.
-        self.statement_progressed();
         let Some(mut state) = stream.state.filter(|state| !state.suspended) else {
             return self.fail_result_stream(
                 Some(stream),
@@ -656,6 +653,11 @@ impl Engine {
                 guc,
                 responder,
             );
+        }
+        // The stream resumes at its read positions, so earlier downloads were
+        // progress, except a resumed row's re-reads, which start over.
+        if let Err(error) = self.begin_stream_row_reads(state.resumed) {
+            return self.fail_result_stream(Some(stream), error, txn, cursors, guc, responder);
         }
         txn.begin_statement_clock();
         txn.restore_statement_deadline(state.deadline);

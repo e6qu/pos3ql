@@ -216,6 +216,7 @@ pub(crate) use statistics::{
 };
 use statistics::{StatisticsVersions, TableStatisticsOwner};
 pub(crate) use statistics::{btree_layout, heap_layout};
+mod run_files;
 mod spill_generations;
 use snapshot_leases::{
     ExportedSnapshot, StatementSnapshot, snapshot_owner_bytes, statement_snapshot_capacity,
@@ -223,9 +224,11 @@ use snapshot_leases::{
 pub(crate) use snapshot_leases::{SnapshotIdentifier, StatementSnapshotLease};
 pub(crate) use spill_generations::SpillGenerationId;
 pub(crate) use spill_generations::{
+    ExternalRunFiles, RunOwnerScope, StatementFileLease, StatementFileScope,
+};
+pub(crate) use spill_generations::{
     SpillGenerationReservation, SpillInstallation, SpillPublication,
 };
-pub(crate) use spill_generations::{StatementFileLease, StatementFileScope};
 
 pub(crate) use definition_images::TableDefinitionImages;
 pub(crate) use row_heap::{HeapRowRead, RowHeap, is_memtable_full};
@@ -19132,6 +19135,24 @@ impl ExternalRunAccess {
         ))
     }
 
+    /// Marks this thread's run reads as re-reads until the scope drops: a
+    /// list probe reads its run from the first block whenever its row is
+    /// evaluated again, so its downloads count toward the restart bound
+    /// across the row's attempts.
+    pub(crate) fn rereads(&self) -> RunRereads<'_> {
+        // SAFETY: see `reader`.
+        let blocks = unsafe { &*self.spill }
+            .blocks
+            .as_ref()
+            .expect("external run access requires durable blocks");
+        blocks
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .enter_rereads();
+        RunRereads { blocks }
+    }
+
     pub(crate) fn with_blocks<R>(
         &self,
         operation: impl FnOnce(&mut dyn crate::store::BlockStore) -> R,
@@ -19144,6 +19165,21 @@ impl ExternalRunAccess {
             .lock()
             .expect("block store lock poisoned");
         operation(&mut *blocks)
+    }
+}
+
+#[must_use = "run reads count as re-reads only while the scope lives"]
+pub(crate) struct RunRereads<'a> {
+    blocks: &'a std::sync::Arc<Mutex<crate::store::TieredStore<crate::store::OwnedObjectStore>>>,
+}
+
+impl Drop for RunRereads<'_> {
+    fn drop(&mut self) {
+        self.blocks
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .leave_rereads();
     }
 }
 
@@ -24161,6 +24197,44 @@ impl Storage {
         self.spill_roots.copy_roots(durable, output)
     }
 
+    /// A file owner for a command that has no statement snapshot, unless an
+    /// enclosing statement's owner is selected already.
+    pub(crate) fn command_file_owner(&self) -> Result<Option<StatementFileLease>, SqlError> {
+        if !self.spill_attached() || self.spill_roots.owner_selected() {
+            return Ok(None);
+        }
+        self.spill_roots.retain_statement().map(Some)
+    }
+
+    /// The owner a result stream's or cursor's query keeps its external runs
+    /// with; `None` without durable object storage, where no run is written.
+    pub(crate) fn retain_run_owner(&self) -> Result<Option<StatementFileLease>, SqlError> {
+        if !self.spill_attached() {
+            return Ok(None);
+        }
+        self.spill_roots.retain_statement().map(Some)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_external_run_files(&self) -> ExternalRunFiles {
+        self.spill_roots.test_external_run_files()
+    }
+
+    /// Starts a cleanup pass: blocks runs write from now on land in a new
+    /// generation, and generations no live owner started in are forgotten.
+    pub(crate) fn advance_run_file_generation(&self) {
+        self.spill_roots.advance_run_generation();
+    }
+
+    /// Fences `id` for deletion unless a live owner's run may have written it.
+    pub(crate) fn admit_run_file_deletion(&self, id: &crate::store::BlockId) -> bool {
+        self.spill_roots.admit_run_file_deletion(id)
+    }
+
+    pub(crate) fn end_run_file_deletion(&self) {
+        self.spill_roots.end_run_file_deletion();
+    }
+
     pub(crate) fn retained_file_reclamation_pending(&self) -> bool {
         self.spill_roots.reclamation_pending()
     }
@@ -27069,10 +27143,7 @@ impl Storage {
         allocation: DatabaseCloneAllocation<'_>,
         txid: u32,
     ) -> Result<(), SqlError> {
-        // An installed root can gain an owner in a slot traversed already by
-        // a paused garbage collection pass.
-        self.file_alias_revision
-            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        self.note_file_aliases();
         let prior_database = current_database();
         crate::sql::set_execution_database_oid(target);
         let result = (|| {
@@ -29985,6 +30056,14 @@ impl Storage {
     pub(crate) fn file_alias_revision(&self) -> u64 {
         self.file_alias_revision
             .load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    /// An installed root gains an owner in another slot, possibly one a
+    /// paused file cleanup pass already traversed; that pass restarts its
+    /// table inventory.
+    pub(crate) fn note_file_aliases(&self) {
+        self.file_alias_revision
+            .fetch_add(1, core::sync::atomic::Ordering::AcqRel);
     }
 
     pub(crate) fn restore_large_object(
@@ -37502,7 +37581,10 @@ impl Storage {
                 "external query runs require durable object storage"
             ));
         };
-        if let Some(lease) = try_mutex_pool(&spill.local().external_sorters, "external sorter") {
+        let files = self.spill_roots.external_run_files()?;
+        if let Some(mut lease) = try_mutex_pool(&spill.local().external_sorters, "external sorter")
+        {
+            lease.attach_files(files);
             return Ok(lease);
         }
         Err(crate::sql_err!(

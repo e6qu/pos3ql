@@ -1371,6 +1371,19 @@ impl BlockReads {
             .map_err(|error| sst_to_sql(crate::store::SstError::Store(error)))
     }
 
+    pub(crate) fn begin_stream_row_reads(
+        &self,
+        owner: crate::store::ReadOwner,
+        resumed: bool,
+    ) -> Result<(), SqlError> {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .begin_stream_row_reads(owner, resumed)
+            .map_err(|error| sst_to_sql(crate::store::SstError::Store(error)))
+    }
+
     pub(crate) fn statement_progressed(&self, owner: crate::store::ReadOwner) {
         self.0
             .lock()
@@ -1595,10 +1608,12 @@ pub(crate) struct Checkpointer {
     legacy_garbage_loaded: bool,
     legacy_garbage_overflow: bool,
     block_garbage_loaded: bool,
-    /// Sliced-checkpoint sweep state: whether a sweep is mid-flight, the
-    /// table generation each slot's slice captured, and which slots were
-    /// sliced this sweep.
-    sweeping: bool,
+    /// Sliced-checkpoint sweep state: the owner of a mid-flight sweep's
+    /// files, the table generation each slot's slice captured, and which
+    /// slots were sliced this sweep.
+    unpublished_sweep: Option<garbage::UnpublishedSweep>,
+    /// File cleanup fenced the block it is deleting from run writes.
+    run_file_fence: bool,
     /// A manifest is durable but its bounded garbage sweep still needs a
     /// retry. Its LSN is withheld until maintenance completes.
     published_lsn_pending_maintenance: Option<u64>,
@@ -1928,9 +1943,7 @@ impl Checkpointer {
         if !valid {
             self.maintenance_read_wait = None;
             self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
-            self.block_output
-                .discard(&mut self.block_uploads)
-                .map_err(upload_to_sql)?;
+            self.discard_physical_output(PhysicalOutputOwner::Merge)?;
             self.merge_writer.reset();
             return Ok(());
         }
@@ -1980,9 +1993,7 @@ impl Checkpointer {
                 self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
                 // A read can fail after cursors, checksum or writer state changed.
                 // Retry the same immutable pair with one coherent empty output.
-                self.block_output
-                    .discard(&mut self.block_uploads)
-                    .map_err(upload_to_sql)?;
+                self.discard_physical_output(PhysicalOutputOwner::Merge)?;
                 let reset = self.reset_merge_writer(storage, job.slot);
                 self.merge_scratch.clear();
                 self.merge_source_cursors = [
@@ -2693,7 +2704,8 @@ impl Checkpointer {
             legacy_garbage_loaded: false,
             legacy_garbage_overflow: false,
             block_garbage_loaded: false,
-            sweeping: false,
+            unpublished_sweep: None,
+            run_file_fence: false,
             published_lsn_pending_maintenance: None,
             commit_prune_through: None,
             commit_prune_next: None,
@@ -3398,22 +3410,25 @@ impl Checkpointer {
     }
 
     fn claim_physical_output(&mut self, owner: PhysicalOutputOwner) -> Result<(), SqlError> {
-        if self.file_gc_holds_keep_set() {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "physical output cannot start while file cleanup owns a keep-set"
-            ));
-        }
-        if !self.block_output.is_empty() {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "physical output must finish before another producer can write"
-            ));
-        }
+        self.admit_physical_output()?;
         // A producer can finish a turn without emitting bytes. Its old tag
         // must never classify a later table or merge emission as stale index work.
         self.physical_output_owner = Some(owner);
         Ok(())
+    }
+
+    /// Cancels an emission only on behalf of the producer that claimed it, so
+    /// switching producers never cancels another job's files.
+    fn discard_physical_output(&mut self, producer: PhysicalOutputOwner) -> Result<(), SqlError> {
+        if !self.block_output.is_empty() && self.physical_output_owner != Some(producer) {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "physical output belongs to another producer"
+            ));
+        }
+        self.block_output
+            .discard(&mut self.block_uploads)
+            .map_err(upload_to_sql)
     }
 
     pub(crate) fn physical_output_stale(&self, storage: &Storage) -> bool {
@@ -3440,9 +3455,8 @@ impl Checkpointer {
             ));
         }
         if self.physical_output_stale(storage) {
-            self.block_output
-                .discard(&mut self.block_uploads)
-                .map_err(upload_to_sql)?;
+            let producer = self.physical_output_owner.expect("checked producer");
+            self.discard_physical_output(producer)?;
             self.physical_output_owner = None;
             return Ok(true);
         }
@@ -10342,7 +10356,8 @@ impl Checkpointer {
     /// Whether a sweep is mid-flight — once true, every beat advances it
     /// until the manifest publishes, trigger conditions or not.
     pub(crate) fn sweep_active(&self) -> bool {
-        self.sweeping || self.requested_checkpoint_epoch > self.published_checkpoint_epoch
+        self.unpublished_sweep.is_some()
+            || self.requested_checkpoint_epoch > self.published_checkpoint_epoch
     }
 
     pub(crate) fn schedule_file_cleanup(&mut self, lsn: u64) {
@@ -10354,7 +10369,7 @@ impl Checkpointer {
         // A sweep owns newly written files that its manifest has not named yet.
         // Starting reader-release garbage collection here would delete those
         // files as orphans. Publication schedules collection at the safe boundary.
-        if self.sweeping {
+        if self.unnamed_files() == Some(garbage::UnnamedFiles::Checkpoint) {
             return;
         }
         if !self.block_garbage_pending && storage.take_retained_file_reclamation() {
@@ -10373,6 +10388,7 @@ impl Checkpointer {
             ));
         }
         self.gc_yields_to_capture = false;
+        self.settle_run_file_fence(storage);
         self.observe_retained_root_release(storage);
         while self.published_lsn_pending_maintenance.is_some() || self.commit_cleanup_pending() {
             self.metadata_io.wait_ready()?;
@@ -10408,6 +10424,7 @@ impl Checkpointer {
         priority: CapturePriority,
     ) -> Result<CheckpointStep, SqlError> {
         self.gc_yields_to_capture = false;
+        self.settle_run_file_fence(storage);
         if self.manifest_publication_pending() {
             return self.advance_manifest_publication(storage);
         }
@@ -10436,7 +10453,7 @@ impl Checkpointer {
         self.gc_yields_to_capture = (priority == CapturePriority::CacheWaiters
             || self.requested_checkpoint_epoch > self.published_checkpoint_epoch)
             && self.sweep_due(storage);
-        if self.published_lsn_pending_maintenance.is_some() && !self.sweeping {
+        if self.published_lsn_pending_maintenance.is_some() && self.admit_file_cleanup().is_ok() {
             if self.gc_yields_to_capture && !self.file_io.busy() {
                 self.reset_file_gc();
             } else {
@@ -10490,8 +10507,10 @@ impl Checkpointer {
         if !sweep_due {
             return Ok(CheckpointStep::Idle);
         }
-        if !self.sweeping {
-            self.sweeping = true;
+        if self.unpublished_sweep.is_none() {
+            // The sweep's first write must not land beside a captured keep-set.
+            self.admit_physical_output()?;
+            self.unpublished_sweep = Some(garbage::UnpublishedSweep::begin());
             self.sliced_generation.iter_mut().for_each(|g| *g = 0);
             self.sliced_lsn.iter_mut().for_each(|lsn| *lsn = 0);
             self.sliced_layout
@@ -14482,7 +14501,8 @@ impl Checkpointer {
                     self.pending_installs.clear();
                     self.pending_value_installs.clear();
                     self.merge_done.fill(None);
-                    self.sweeping = false;
+                    // The manifest now names every file the sweep kept.
+                    self.unpublished_sweep = None;
                     self.published_checkpoint_epoch = self.captured_checkpoint_epoch;
                     self.manifest_publication = None;
                     self.published_lsn_pending_maintenance = Some(lsn);
@@ -14690,9 +14710,7 @@ impl Checkpointer {
         if !Self::table_slice_matches(storage, &job) {
             self.maintenance_read_wait = None;
             self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
-            self.block_output
-                .discard(&mut self.block_uploads)
-                .map_err(upload_to_sql)?;
+            self.discard_physical_output(PhysicalOutputOwner::Table)?;
             self.table_output.clear();
             self.slice_writer.reset();
             self.source_cursor.reset();
@@ -14869,9 +14887,7 @@ impl Checkpointer {
             self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
         }
         if writer_failed {
-            self.block_output
-                .discard(&mut self.block_uploads)
-                .map_err(upload_to_sql)?;
+            self.discard_physical_output(PhysicalOutputOwner::Table)?;
             self.table_output.clear();
             self.slice_writer.reset();
             self.source_cursor.reset();
@@ -15949,9 +15965,7 @@ impl Checkpointer {
             }
             Ok(None) => self.value_schedule_job = Some(job),
             Err(error) => {
-                self.block_output
-                    .discard(&mut self.block_uploads)
-                    .map_err(upload_to_sql)?;
+                self.discard_physical_output(PhysicalOutputOwner::IndexSchedule)?;
                 self.slice_writer.reset();
                 self.source_cursor.reset();
                 self.value_changed_rowids.clear();
@@ -16106,9 +16120,7 @@ impl Checkpointer {
                 Ok(())
             }
             Err(error) => {
-                self.block_output
-                    .discard(&mut self.block_uploads)
-                    .map_err(upload_to_sql)?;
+                self.discard_physical_output(PhysicalOutputOwner::Index)?;
                 self.reset_value_index_output(&mut job);
                 self.value_job = Some(job);
                 Err(error)
@@ -21918,6 +21930,182 @@ mod stored_dependency_tests {
     }
 
     #[test]
+    fn file_cleanup_restarts_table_inventory_when_a_clone_adds_aliases() {
+        use garbage::{FileRootProgress, TableRootSource};
+        for clone in [true, false] {
+            let (mut checkpoint, storage, table, config) =
+                index_gc_fixture(&format!("clone-alias-inventory-{clone}"), 32);
+            let mut row = [0u8; 7];
+            crate::storage::rowenc::encode(&[crate::sql::types::Datum::Int4(1)], &mut row);
+            checkpoint.slice_writer.reset();
+            let mut blocks = checkpoint.blocks.lock().unwrap();
+            checkpoint
+                .slice_writer
+                .append(&mut *blocks, 1, &row)
+                .unwrap();
+            let handle = checkpoint
+                .slice_writer
+                .finish(&mut *blocks)
+                .unwrap()
+                .unwrap();
+            drop(blocks);
+            let key = format!("blocks/{}", index_gc_hex(handle.roster));
+            for _ in 0..16 {
+                if matches!(
+                    checkpoint.file_gc,
+                    FileGcProgress::Readers {
+                        after_tables: Some(_),
+                        ..
+                    }
+                ) {
+                    break;
+                }
+                assert!(
+                    !crate::mem::guard::forbid_alloc(
+                        || checkpoint.collect_block_garbage_batch(&storage)
+                    )
+                    .unwrap()
+                );
+            }
+            assert!(matches!(
+                checkpoint.file_gc,
+                FileGcProgress::Readers {
+                    after_tables: Some(_),
+                    ..
+                }
+            ));
+            // Only a clone gains a file owner mid-pass, in a slot the table
+            // inventory may already have passed.
+            let reservation = storage
+                .reserve_spill_generation(
+                    table,
+                    storage.table(table).created_at(),
+                    storage.table(table).rewrite_generation(),
+                )
+                .unwrap();
+            storage
+                .append_spill_through(&reservation, handle, 0)
+                .unwrap();
+            if clone {
+                storage.note_file_aliases();
+            }
+            assert!(
+                !crate::mem::guard::forbid_alloc(
+                    || checkpoint.collect_block_garbage_batch(&storage)
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                matches!(
+                    checkpoint.file_gc,
+                    FileGcProgress::Roots {
+                        progress: FileRootProgress::Table {
+                            slot: 0,
+                            source: TableRootSource::Published(0),
+                        },
+                        ..
+                    }
+                ),
+                clone
+            );
+            assert!(
+                crate::mem::guard::forbid_alloc(|| drain_block_gc(&mut checkpoint, &storage))
+                    .unwrap()
+            );
+            // The restarted inventory keeps the alias; a pass that missed it
+            // would delete a file the table still owns.
+            assert_eq!(checkpoint.client.get(&key, None).is_ok(), clone);
+            drop((checkpoint, storage));
+            crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+        }
+    }
+
+    #[test]
+    fn file_cleanup_and_physical_output_admit_each_other_at_one_boundary() {
+        let (mut checkpoint, storage, _, config) = index_gc_fixture("cleanup-admission", 32);
+        let orphan = write_gc_index(&checkpoint, b"orphan");
+        let orphan_key = format!("blocks/{}", index_gc_hex(orphan.roster));
+        checkpoint.schedule_file_cleanup(storage.lsn());
+
+        // An unfinished checkpoint owns its files until publication resolves.
+        checkpoint.unpublished_sweep = Some(garbage::UnpublishedSweep::begin());
+        crate::mem::guard::forbid_alloc(|| {
+            assert!(matches!(
+                checkpoint.admit_file_cleanup(),
+                Err(garbage::UnnamedFiles::Checkpoint)
+            ));
+            let error = checkpoint
+                .collect_block_garbage_batch(&storage)
+                .unwrap_err();
+            assert_eq!(error.sqlstate, sqlstate::INTERNAL_ERROR);
+            assert!(error.message.as_str().contains("unpublished checkpoint"));
+            assert!(!checkpoint.file_gc_holds_keep_set());
+        });
+        assert!(
+            checkpoint.finish_maintenance(&storage).is_err(),
+            "explicit maintenance shares the admission"
+        );
+        assert!(checkpoint.client.get(&orphan_key, None).is_ok());
+        checkpoint.unpublished_sweep = None;
+
+        // An uploading emission belongs to its producer alone.
+        checkpoint
+            .claim_physical_output(PhysicalOutputOwner::Table)
+            .unwrap();
+        crate::mem::guard::forbid_alloc(|| {
+            checkpoint
+                .block_output
+                .write_block(b"unnamed", BlockType::SstData, 0)
+                .unwrap();
+            assert!(matches!(
+                checkpoint.admit_file_cleanup(),
+                Err(garbage::UnnamedFiles::Emission)
+            ));
+            assert!(checkpoint.collect_block_garbage_batch(&storage).is_err());
+            for producer in [
+                PhysicalOutputOwner::Merge,
+                PhysicalOutputOwner::IndexSchedule,
+                PhysicalOutputOwner::Index,
+            ] {
+                assert_eq!(
+                    checkpoint
+                        .discard_physical_output(producer)
+                        .unwrap_err()
+                        .sqlstate,
+                    sqlstate::INTERNAL_ERROR
+                );
+                assert!(checkpoint.physical_output_pending());
+                assert!(checkpoint.claim_physical_output(producer).is_err());
+            }
+            checkpoint
+                .discard_physical_output(PhysicalOutputOwner::Table)
+                .unwrap();
+            assert!(!checkpoint.physical_output_pending());
+        });
+
+        // Once cleanup captures a keep-set, no producer may write until it
+        // finishes, including the first write of a new sweep.
+        assert!(
+            !crate::mem::guard::forbid_alloc(|| checkpoint.collect_block_garbage_batch(&storage))
+                .unwrap()
+        );
+        assert!(checkpoint.file_gc_holds_keep_set());
+        assert!(checkpoint.admit_physical_output().is_err());
+        assert!(
+            checkpoint
+                .claim_physical_output(PhysicalOutputOwner::Merge)
+                .is_err()
+        );
+        assert!(
+            crate::mem::guard::forbid_alloc(|| drain_block_gc(&mut checkpoint, &storage)).unwrap()
+        );
+        assert!(checkpoint.client.get(&orphan_key, None).is_err());
+        checkpoint.admit_physical_output().unwrap();
+        drop((checkpoint, storage));
+        crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    }
+
+    #[test]
     fn index_file_owners_garbage_collection_errors_precede_any_deletion() {
         let (mut checkpoint, storage, table, config) = index_gc_fixture("index-gc-errors", 1);
         let live = write_gc_index(&checkpoint, b"live");
@@ -22545,7 +22733,7 @@ mod stored_dependency_tests {
             .append_spill_through(&reservation, old.handle, 0)
             .unwrap();
         assert!(checkpoint.prev_ssts[table].push(old));
-        checkpoint.sweeping = true;
+        checkpoint.unpublished_sweep = Some(garbage::UnpublishedSweep::begin());
         checkpoint.sliced_this_sweep[table] = true;
         checkpoint.sliced_generation[table] = storage.table(table).generation();
         checkpoint.sliced_layout[table] = SliceLayout::from_storage(&storage, table);

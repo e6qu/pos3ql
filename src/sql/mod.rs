@@ -957,6 +957,9 @@ impl CursorCommitContext<'_> {
 
 pub(crate) struct CommandSnapshot {
     lease: Option<crate::storage::StatementSnapshotLease>,
+    /// Owns the files of a command that retains no snapshot, such as the
+    /// external runs it writes.
+    _owner: Option<crate::storage::StatementFileLease>,
     _files: Option<crate::storage::StatementFileScope>,
 }
 
@@ -4498,6 +4501,17 @@ impl Engine {
         core::mem::replace(&mut self.read_owner, owner)
     }
 
+    /// A result stream's row attempt starts; `resumed` when the row is
+    /// evaluated again after a wait. Its re-reads count their downloads with
+    /// the row's earlier attempts, so a row that would repeat them without
+    /// progress reads the rest of the row synchronously.
+    pub(crate) fn begin_stream_row_reads(&mut self, resumed: bool) -> Result<(), SqlError> {
+        match (&self.shared.block_reads, self.read_owner) {
+            (Some(reads), Some(owner)) => reads.begin_stream_row_reads(owner, resumed),
+            _ => Ok(()),
+        }
+    }
+
     /// The running statement kept progress across waits (a delivered row).
     pub(crate) fn statement_progressed(&mut self) {
         if let (Some(reads), Some(owner)) = (&self.shared.block_reads, self.read_owner) {
@@ -7880,12 +7894,19 @@ impl Engine {
             self.shared.storage.statement_snapshot_lsn(txn.txid)?
         };
         self.shared.storage.set_commit_snapshot(snapshot);
-        let files = lease
-            .as_ref()
-            .map(|lease| lease.enter_files(&self.shared.storage))
-            .transpose()?;
+        let owner = if lease.is_none() {
+            self.shared.storage.command_file_owner()?
+        } else {
+            None
+        };
+        let files = match (&lease, &owner) {
+            (Some(lease), _) => Some(lease.enter_files(&self.shared.storage)?),
+            (None, Some(owner)) => Some(owner.enter()?),
+            (None, None) => None,
+        };
         Ok(CommandSnapshot {
             lease,
+            _owner: owner,
             _files: files,
         })
     }

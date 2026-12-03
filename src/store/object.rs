@@ -161,13 +161,15 @@ enum ObjectReadMode {
 }
 
 /// The calling thread's read context: the owner of the statement whose
-/// reads it starts, and how many atomic read scopes it is inside. Each SQL
-/// thread runs one step at a time and sets both for that step, so steps on
-/// different threads read the shared store with their own contexts.
+/// reads it starts, how many atomic read scopes it is inside, and how many
+/// re-read scopes (reads a row repeats from their start on every attempt).
+/// Each SQL thread runs one step at a time and sets them for that step, so
+/// steps on different threads read the shared store with their own contexts.
 #[derive(Clone, Copy)]
 struct ReadContext {
     owner: Option<ReadOwner>,
     atomic_scopes: usize,
+    reread_scopes: usize,
 }
 
 std::thread_local! {
@@ -175,6 +177,7 @@ std::thread_local! {
         core::cell::Cell::new(ReadContext {
             owner: None,
             atomic_scopes: 0,
+            reread_scopes: 0,
         })
     };
 }
@@ -217,6 +220,10 @@ pub(crate) struct OwnedObjectStore {
 /// ones, reads the rest of its statement synchronously. Each block is thus
 /// downloaded at most twice with waits between progress, which bounds the
 /// restarts that make none.
+///
+/// A result stream instead resumes its scans and builds at their read
+/// positions, so only a row's re-reads (reads it repeats from their start,
+/// such as a list probe's run) carry over to the row's next attempt.
 struct RestartReads {
     /// `None` while the entry is free.
     owner: Option<ReadOwner>,
@@ -226,8 +233,17 @@ struct RestartReads {
     synchronous: bool,
     /// The statement's progress position when its current attempt started.
     progress: usize,
-    /// Each downloaded block and how often it was downloaded.
-    downloads: FixedVec<(BlockId, u8)>,
+    downloads: FixedVec<StatementDownload>,
+}
+
+/// A block a statement downloaded since its last progress.
+#[derive(Clone, Copy)]
+struct StatementDownload {
+    id: BlockId,
+    /// How often it was downloaded.
+    count: u8,
+    /// A re-read downloaded it.
+    reread: bool,
 }
 
 struct ObjectReadSlot {
@@ -268,7 +284,7 @@ impl OwnedObjectStore {
             ))
             .saturating_add(Self::owner_capacity(config).saturating_mul(
                 core::mem::size_of::<RestartReads>()
-                    + config.statement_restart_waits * core::mem::size_of::<(BlockId, u8)>(),
+                    + config.statement_restart_waits * core::mem::size_of::<StatementDownload>(),
             ))
             .saturating_add(super::BLOCK_SIZE)
     }
@@ -437,6 +453,35 @@ impl OwnedObjectStore {
         Ok(())
     }
 
+    /// A result stream's row attempt starts for `owner`. The stream resumes
+    /// its scans and builds at their read positions, so what they downloaded
+    /// before was progress; a row evaluated again after a wait (`resumed`)
+    /// keeps the downloads of its re-reads, which start over with the row.
+    /// A new row forgets them as well.
+    pub(crate) fn begin_stream_row_reads(
+        &mut self,
+        owner: ReadOwner,
+        resumed: bool,
+    ) -> Result<(), StoreError> {
+        let index = self.restart_entry(owner)?;
+        let entry = &mut self.restart_reads[index];
+        if resumed {
+            let mut at = 0;
+            while at < entry.downloads.len() {
+                if entry.downloads[at].reread {
+                    at += 1;
+                } else {
+                    entry.downloads.swap_remove(at);
+                }
+            }
+        } else {
+            entry.downloads.clear();
+            entry.synchronous = false;
+        }
+        entry.restarted = resumed;
+        Ok(())
+    }
+
     /// The owner's statement made progress it keeps across waits (a
     /// delivered result row): blocks it downloads again are new work.
     pub(crate) fn statement_progressed(&mut self, owner: ReadOwner) {
@@ -508,8 +553,8 @@ impl OwnedObjectStore {
         let repeats = entry
             .downloads
             .iter()
-            .find(|(block, _)| block == id)
-            .map(|(_, count)| *count);
+            .find(|download| download.id == *id)
+            .map(|download| download.count);
         if entry.restarted
             && (repeats.is_some_and(|count| count >= 2)
                 || (repeats.is_none() && entry.downloads.len() == entry.downloads.capacity()))
@@ -528,15 +573,21 @@ impl OwnedObjectStore {
         let Some(owner) = owner else {
             return Ok(());
         };
+        let reread = read_context().reread_scopes > 0;
         let index = self.restart_entry(owner)?;
         let downloads = &mut self.restart_reads[index].downloads;
-        if let Some((_, count)) = downloads.iter_mut().find(|(block, _)| block == id) {
-            *count = count.saturating_add(1);
+        if let Some(download) = downloads.iter_mut().find(|download| download.id == *id) {
+            download.count = download.count.saturating_add(1);
+            download.reread |= reread;
         } else if downloads.len() < downloads.capacity() {
             // A full history is not extended: after a restart the next new
             // download reads synchronously instead.
             downloads
-                .push((*id, 1))
+                .push(StatementDownload {
+                    id: *id,
+                    count: 1,
+                    reread,
+                })
                 .expect("the statement download history has room");
         }
         Ok(())
@@ -569,6 +620,26 @@ impl OwnedObjectStore {
                 .atomic_scopes
                 .checked_add(1)
                 .expect("atomic read scopes are bounded by the execution stack");
+        });
+    }
+
+    /// The calling thread's reads until [`Self::leave_rereads`] repeat from
+    /// their start whenever the row reading them is evaluated again.
+    pub(crate) fn enter_rereads(&mut self) {
+        update_read_context(|context| {
+            context.reread_scopes = context
+                .reread_scopes
+                .checked_add(1)
+                .expect("re-read scopes are bounded by the execution stack");
+        });
+    }
+
+    pub(crate) fn leave_rereads(&mut self) {
+        update_read_context(|context| {
+            context.reread_scopes = context
+                .reread_scopes
+                .checked_sub(1)
+                .expect("re-read scope underflow");
         });
     }
 
@@ -1660,6 +1731,38 @@ mod tests {
                 .iter()
                 .all(|entry| entry.owner.is_none())
         );
+    }
+
+    /// A result stream's resumed row keeps only its re-reads' downloads: a
+    /// scan that resumes on a new block each attempt never reads
+    /// synchronously, while a run block a probe downloads a third time
+    /// reads the rest of the row synchronously. A new row forgets both.
+    #[test]
+    fn resumed_stream_rows_count_only_their_rereads() {
+        let mut config = network_config(9, "stream-rereads");
+        config.statement_restart_waits = 2;
+        let mut budget = Budget::new(OwnedObjectStore::budget_bytes(&config));
+        let mut store = OwnedObjectStore::new(&config, &mut budget, "blocks/").unwrap();
+        let owner = Some(ReadOwner(1));
+        let run = BlockId([9; 32]);
+        store.begin_stream_row_reads(ReadOwner(1), false).unwrap();
+        for scan in 1..=3 {
+            let scan = BlockId([scan; 32]);
+            assert!(!store.statement_repeats_download(owner, &scan));
+            store.record_statement_download(owner, &scan).unwrap();
+            store.begin_stream_row_reads(ReadOwner(1), true).unwrap();
+        }
+        store.enter_rereads();
+        for _ in 0..2 {
+            assert!(!store.statement_repeats_download(owner, &run));
+            store.record_statement_download(owner, &run).unwrap();
+            store.begin_stream_row_reads(ReadOwner(1), true).unwrap();
+        }
+        assert!(store.statement_repeats_download(owner, &run));
+        store.leave_rereads();
+        store.begin_stream_row_reads(ReadOwner(1), false).unwrap();
+        assert!(!store.statement_reads_synchronously(owner));
+        assert!(!store.statement_repeats_download(owner, &run));
     }
 
     #[test]

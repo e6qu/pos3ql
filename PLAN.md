@@ -206,21 +206,6 @@ CPU workers.
   private; an old listing and a current name lookup split as in PostgreSQL (an
   older report lists `orders` while `to_regclass('sales')` finds the renamed
   table).
-- [ ] Old rows, indexes and saved files stay until readers and backups finish
-  and are removed in bounded batches. Deleting a backup schedules fresh
-  saved-file and journal cleanup, including when the database has no newer
-  writes. Root discovery deduplicates through the fixed keep-set. A retained
-  scan, a table replacement, a backup, and cold recovery share an end-to-end
-  regression. Publication and installed row inventories keep their position
-  across turns. Reader root walks run in batches before and after the table
-  scan and revisit positions changed by removal. The walks use the registry
-  directly, freeing the startup reservation for copied roots. A database clone
-  that adds aliases restarts the inventory. Saved manifests and row rosters
-  are marked in batches before deletion begins.
-- [ ] Files of an unfinished checkpoint stay owned until its publication
-  resolves; durable manifests never name unfinished uploads; switching output
-  producers never cancels another job's files. File cleanup and physical
-  output enforce exclusive admission at their shared boundaries.
 - [ ] Read counters survive savepoint rollback and release; a table reusing a
   slot never inherits a retired table's counters. Physical sequential scans
   carry the selected table identity from the row and file snapshot through

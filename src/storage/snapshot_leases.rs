@@ -266,7 +266,7 @@ impl Storage {
         let owner = self.transaction_wait_owner(transaction);
         let snapshots = self.snapshot_state();
         let visible = snapshots.admission.select(owner, &self.locks)?;
-        self.retain_selected_snapshot(snapshots, transaction, owner, || select(visible))
+        self.retain_selected_snapshot(snapshots, transaction, owner, true, || select(visible))
     }
 
     /// Retains the running statement's commit snapshot for a cursor that
@@ -279,7 +279,9 @@ impl Storage {
     ) -> Result<StatementSnapshotLease, SqlError> {
         let owner = self.transaction_wait_owner(transaction);
         let snapshots = self.snapshot_state();
-        self.retain_selected_snapshot(snapshots, transaction, owner, || lsn)
+        // The cursor's query keeps its own runs; a held cursor's snapshot
+        // can outlive its transaction.
+        self.retain_selected_snapshot(snapshots, transaction, owner, false, || lsn)
     }
 
     fn retain_selected_snapshot(
@@ -287,6 +289,7 @@ impl Storage {
         mut snapshots: MutexGuard<'_, SnapshotState>,
         transaction: u32,
         owner: WaitOwner,
+        runs: bool,
         select: impl FnOnce() -> u64,
     ) -> Result<StatementSnapshotLease, SqlError> {
         let next = snapshots
@@ -306,7 +309,11 @@ impl Storage {
                 snapshots.statements.capacity()
             ));
         }
-        let files = self.spill_roots.retain_statement()?;
+        let files = if runs {
+            self.spill_roots.retain_statement()?
+        } else {
+            self.spill_roots.retain_statement_without_runs()?
+        };
         let lsn = select();
         snapshots
             .statements

@@ -279,6 +279,30 @@ pub(crate) fn with_client_query<R>(run: impl FnOnce(Option<&str>) -> R) -> R {
     run(core::str::from_utf8(bytes).ok())
 }
 
+/// Runs `run` with the query string `slice` was parsed from: the running
+/// statement's source (a routine's or dynamic command's text) or the
+/// client's whole query string, whichever holds it.
+pub(crate) fn with_source_containing<R>(slice: &str, run: impl FnOnce(Option<&str>) -> R) -> R {
+    let contains = |text: *const u8, len: usize| {
+        let start = text as usize;
+        let at = slice.as_ptr() as usize;
+        !text.is_null() && at >= start && at + slice.len() <= start + len
+    };
+    let source = SOURCE.with(Cell::get);
+    if contains(source.text, source.len) {
+        // SAFETY: the statement source scope keeps its text alive while installed.
+        let bytes = unsafe { core::slice::from_raw_parts(source.text, source.len) };
+        return run(core::str::from_utf8(bytes).ok());
+    }
+    let (text, len) = CLIENT_QUERY.with(Cell::get);
+    if contains(text, len) {
+        // SAFETY: with_statement_source keeps the client's text alive while it is installed.
+        let bytes = unsafe { core::slice::from_raw_parts(text, len) };
+        return run(core::str::from_utf8(bytes).ok());
+    }
+    run(None)
+}
+
 struct SourceScope(Source, bool);
 
 impl Drop for SourceScope {

@@ -197,43 +197,6 @@ fn set_startup_parameter(
     guc.set_startup_config(name, value)
 }
 
-struct Prepared {
-    active: bool,
-    name: SqlName,
-    /// Query text followed by the big-endian OIDs supplied in Parse. Both
-    /// share the slot's configured `prepared_bytes` reservation.
-    data: FixedBuf,
-    query_len: usize,
-    oid_bytes: usize,
-    n_params: u16,
-    plan: u64,
-    planner_ready: bool,
-    kind: crate::sql::ProtocolStatement,
-    /// Whether Parse analyzed the statement, so its input map also holds the
-    /// built-in literals that analysis converted.
-    analyzed: bool,
-}
-
-impl Prepared {
-    fn query(&self) -> &str {
-        core::str::from_utf8(&self.data.readable()[..self.query_len])
-            .expect("stored from valid UTF-8")
-    }
-
-    fn parameter_oid_bytes(&self) -> &[u8] {
-        &self.data.readable()[self.query_len..self.query_len + self.oid_bytes]
-    }
-
-    fn type_inputs(&self) -> crate::sql::type_inputs::BoundInputs<'_> {
-        let bytes = &self.data.readable()[self.query_len + self.oid_bytes..];
-        if self.analyzed {
-            crate::sql::type_inputs::BoundInputs::Prepared(bytes)
-        } else {
-            crate::sql::type_inputs::BoundInputs::Admitted(bytes)
-        }
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PortalExecution {
     Fresh,
@@ -514,7 +477,6 @@ pub struct Conn {
     /// Rows inserted by this connection's active COPY statement. Statement
     /// transition tables retain this state across interleaved reactor turns.
     copy_transition_scratch: crate::sql::exec::CopyTransitionRows,
-    prepared: Vec<Prepared>,
     portals: Vec<Portal>,
     /// Unpublished portal whose decoded parameters survive a planning wait.
     pending_bind: Option<usize>,
@@ -563,7 +525,7 @@ impl Conn {
         if matches!(
             portal.plan,
             crate::sql::type_input_plans::Owner::ProtocolPortal(_)
-        ) || !self.prepared[portal.statement].planner_ready
+        ) || !self.sqlprep.statement(portal.statement).planner_ready
         {
             self.sqlprep.routine_inputs.retire(portal.plan);
         }
@@ -573,11 +535,25 @@ impl Conn {
     }
 
     fn release_closed_statement_plans(&mut self) {
-        self.sqlprep.routine_inputs.retire_invalid_protocol_owners(|owner| {
-            (matches!(owner, crate::sql::type_input_plans::Owner::ProtocolPrepared(plan)
-                if self.prepared.iter().any(|statement| statement.active && statement.plan == plan)))
-                || self.portals.iter().enumerate().any(|(slot, portal)|
-                    (portal.active || self.pending_bind == Some(slot)) && portal.plan == owner)
+        self.sync_portal_statements();
+        let portals = &self.portals;
+        let pending_bind = self.pending_bind;
+        self.sqlprep.retire_unreferenced_plans(|owner| {
+            portals.iter().enumerate().any(|(slot, portal)| {
+                (portal.active || pending_bind == Some(slot)) && portal.plan == owner
+            })
+        });
+    }
+
+    /// Tells the prepared-statement pool which statements bound portals run,
+    /// so closing their names keeps their bytes until the portals go.
+    fn sync_portal_statements(&mut self) {
+        let portals = &self.portals;
+        let pending_bind = self.pending_bind;
+        self.sqlprep.set_portal_references(|statement| {
+            portals.iter().enumerate().any(|(slot, portal)| {
+                (portal.active || pending_bind == Some(slot)) && portal.statement == statement
+            })
         });
     }
 
@@ -585,9 +561,7 @@ impl Conn {
         self.pending_bind = None;
         self.sqlprep.clear_request_type_inputs();
         self.sqlprep.routine_inputs.clear();
-        for prepared in &mut self.prepared {
-            prepared.active = false;
-        }
+        self.sqlprep.reset();
         for portal in &mut self.portals {
             portal.active = false;
             portal.result.clear();
@@ -598,27 +572,7 @@ impl Conn {
     fn apply_protocol_reset(&mut self, engine: &mut Engine) {
         match engine.take_protocol_reset() {
             crate::sql::ProtocolReset::None => {}
-            crate::sql::ProtocolReset::Plans { first, count } => {
-                assert_eq!(
-                    count,
-                    self.prepared.len(),
-                    "protocol and SQL prepared namespaces share startup capacity"
-                );
-                for (index, prepared) in self.prepared.iter_mut().enumerate() {
-                    if prepared.active {
-                        prepared.plan = first + index as u64;
-                        prepared.planner_ready = false;
-                    }
-                }
-                self.release_closed_statement_plans();
-            }
-            crate::sql::ProtocolReset::Statements => {
-                // Bound portals retain their original statement bytes until closed.
-                for statement in &mut self.prepared {
-                    statement.active = false;
-                }
-                self.release_closed_statement_plans();
-            }
+            crate::sql::ProtocolReset::Statements => self.release_closed_statement_plans(),
             crate::sql::ProtocolReset::All => self.clear_protocol_state(),
         }
     }
@@ -634,21 +588,6 @@ impl Conn {
 
     pub fn new(config: &Config, budget: &mut Budget) -> Result<Self, BudgetError> {
         let empty = SqlName::parse("").expect("empty name fits");
-        let mut prepared = Vec::with_capacity(config.max_prepared);
-        for _ in 0..config.max_prepared {
-            prepared.push(Prepared {
-                active: false,
-                name: empty,
-                data: FixedBuf::new(budget, "prepared_data", config.prepared_bytes)?,
-                query_len: 0,
-                oid_bytes: 0,
-                n_params: 0,
-                plan: 0,
-                planner_ready: false,
-                kind: crate::sql::ProtocolStatement::Utility,
-                analyzed: false,
-            });
-        }
         let mut portals = Vec::with_capacity(config.max_portals);
         for _ in 0..config.max_portals {
             portals.push(Portal {
@@ -721,7 +660,6 @@ impl Conn {
                 config.copy_transition_bytes,
                 config.foreign_send_bytes,
             )?,
-            prepared,
             portals,
             pending_bind: None,
             command_deadline: None,
@@ -790,9 +728,7 @@ impl Conn {
         // compiles each function again under its own settings.
         self.sqlprep.routine_inputs.clear();
         self.cursors.clear();
-        for p in &mut self.prepared {
-            p.active = false;
-        }
+        self.sqlprep.reset();
         for p in &mut self.portals {
             p.active = false;
         }
@@ -2411,6 +2347,9 @@ impl Conn {
             return Step::Parked;
         }
 
+        // Statements closed while portals run them keep their bytes.
+        self.sync_portal_statements();
+
         if self.replication_stream.is_some() {
             let step = self.process_replication_stream_message(engine, msg_type, total);
 
@@ -3700,6 +3639,10 @@ impl Conn {
             );
         };
 
+        // PostgreSQL drops the unnamed statement before parsing its successor.
+        if name.is_empty() {
+            self.sqlprep.remove("");
+        }
         // Validate now so Parse errors surface at Parse, like PostgreSQL.
         if self.sqlprep.request_input_waiting()
             || self.guc.seq_session().retains_statement_effects()
@@ -3770,61 +3713,14 @@ impl Conn {
             return self.extended_engine_error(engine, error);
         }
 
-        // A closed name may still have bound portals. Its bytes are reusable
-        // only after the last portal releases that slot.
-        let retained = |slot| {
-            self.portals
-                .iter()
-                .any(|portal| portal.active && portal.statement == slot)
-        };
-        let unnamed = self
-            .prepared
-            .iter()
-            .position(|statement| statement.active && statement.name.as_str().is_empty());
-        let free = || {
-            self.prepared
-                .iter()
-                .enumerate()
-                .position(|(slot, statement)| !statement.active && !retained(slot))
-        };
-        let slot = if name.is_empty() {
-            unnamed.filter(|&slot| !retained(slot)).or_else(free)
-        } else if self
-            .prepared
-            .iter()
-            .any(|statement| statement.active && statement.name.as_str() == name)
-        {
-            return ext_err(
-                &mut self.send,
-                &mut self.phase,
-                crate::sql::eval::sqlstate::DUPLICATE_PREPARED_STATEMENT,
-                "prepared statement already exists",
-            );
-        } else {
-            free()
-        };
-        let Some(slot) = slot else {
-            return ext_err(
-                &mut self.send,
-                &mut self.phase,
-                "54000",
-                "too many prepared statements",
-            );
-        };
-        let Ok(sql_name) = SqlName::parse(name) else {
+        if SqlName::parse(name).is_err() {
             return ext_err(
                 &mut self.send,
                 &mut self.phase,
                 "42622",
                 "statement name too long",
             );
-        };
-        let plan = match self.sqlprep.reserve_plan_ids(1) {
-            Ok(plan) => plan,
-            Err(error) => {
-                return self.extended_engine_error(engine, error);
-            }
-        };
+        }
         let lock_timeout_expired = self.lock_timeout_expired();
         let bound_inputs = {
             let mut responder = output(&mut self.send, &mut self.overflow);
@@ -3862,7 +3758,8 @@ impl Conn {
         // PostgreSQL fixes every parameter type at Parse and reports one it
         // cannot determine (`42P18`) there; Bind and Describe reuse the types.
         // Its parse analysis then converts the statement's literals.
-        let analyzed = engine
+        let mut result_types = [0i32; crate::sql::exec::MAX_PROJ];
+        let stored = engine
             .infer_param_types(
                 query,
                 &self.arena,
@@ -3872,56 +3769,31 @@ impl Conn {
                 crate::sql::type_inputs::BoundInputs::Admitted(bound_inputs),
             )
             .and_then(|oids| {
-                let inputs = engine.analyze_protocol_statement(
+                let (inputs, results) = engine.analyze_protocol_statement(
                     query,
                     &self.arena,
                     &self.txn,
+                    &self.cursors,
+                    &self.guc,
                     oids,
                     bound_inputs,
+                    &mut result_types,
                 )?;
-                let bytes = self
-                    .arena
-                    .alloc_slice_with(oids.len() * 4, |_| 0u8)
-                    .map_err(|_| crate::sql::eval::arena_full())?;
-                for (target, oid) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(oids.iter()) {
-                    *target = oid.to_be_bytes();
-                }
-                Ok((&*bytes, inputs))
+                self.sqlprep.store(crate::sql::prep::NewPrepared {
+                    name,
+                    origin: crate::sql::prep::PreparedOrigin::Protocol,
+                    source: query,
+                    text: query,
+                    parameter_types: oids,
+                    result_types: results.map(|count| &result_types[..count]),
+                    inputs,
+                    kind: statement_kind,
+                })
             });
-        let (param_oid_bytes, bound_inputs) = match analyzed {
-            Ok(analyzed) => analyzed,
-            Err(error) => {
-                if let Some(parked) = self.park_engine_wait(engine, &error) {
-                    return parked;
-                }
-                self.sqlprep.clear_request_type_inputs();
-                if self.txn.is_explicit() {
-                    self.txn.failed = true;
-                } else {
-                    engine.rollback_txn(&mut self.txn, &self.guc);
-                    self.cursors.on_rollback();
-                }
-                return self.extended_engine_error(engine, error);
+        if let Err(error) = stored {
+            if let Some(parked) = self.park_engine_wait(engine, &error) {
+                return parked;
             }
-        };
-        let entry = &mut self.prepared[slot];
-        self.sqlprep
-            .routine_inputs
-            .retire(crate::sql::type_input_plans::Owner::ProtocolPrepared(
-                entry.plan,
-            ));
-        entry.data.clear();
-        let (analyzed, bound_inputs) = match bound_inputs {
-            crate::sql::type_inputs::BoundInputs::Admitted(bytes) => (false, bytes),
-            crate::sql::type_inputs::BoundInputs::Prepared(bytes) => (true, bytes),
-        };
-        if query
-            .len()
-            .saturating_add(param_oid_bytes.len())
-            .saturating_add(bound_inputs.len())
-            > entry.data.capacity()
-        {
-            entry.active = false;
             self.sqlprep.clear_request_type_inputs();
             if self.txn.is_explicit() {
                 self.txn.failed = true;
@@ -3929,35 +3801,9 @@ impl Conn {
                 engine.rollback_txn(&mut self.txn, &self.guc);
                 self.cursors.on_rollback();
             }
-            return ext_err(
-                &mut self.send,
-                &mut self.phase,
-                "54000",
-                "statement text and parameter types exceed prepared_bytes",
-            );
+            return self.extended_engine_error(engine, error);
         }
-        assert!(
-            entry.data.append(query.as_bytes()),
-            "capacity checked above"
-        );
-        assert!(entry.data.append(param_oid_bytes), "capacity checked above");
-        assert!(entry.data.append(bound_inputs), "capacity checked above");
-        entry.active = true;
-        entry.name = sql_name;
-        entry.query_len = query.len();
-        entry.oid_bytes = param_oid_bytes.len();
-        entry.n_params = n_params as u16;
-        entry.plan = plan;
-        entry.planner_ready = false;
-        entry.kind = statement_kind;
-        entry.analyzed = analyzed;
         self.sqlprep.clear_request_type_inputs();
-        if name.is_empty()
-            && let Some(prior) = unnamed
-            && prior != slot
-        {
-            self.prepared[prior].active = false;
-        }
         self.release_closed_statement_plans();
         self.finish_lock_wait();
 
@@ -4090,24 +3936,24 @@ impl Conn {
             }
         };
 
-        let Some(stmt_slot) = self
-            .prepared
-            .iter()
-            .position(|p| p.active && p.name.as_str() == stmt_name)
-        else {
-            return ext_err(
+        let Some(stmt_slot) = self.sqlprep.find(stmt_name) else {
+            return ext_sql_err(
                 &mut self.send,
                 &mut self.phase,
-                "26000",
-                "prepared statement does not exist",
+                &crate::sql::prep::missing(stmt_name),
             );
         };
-        if n_params != self.prepared[stmt_slot].n_params as usize {
+        let required = self.sqlprep.statement(stmt_slot).parameter_count();
+        if n_params != required {
             return ext_err(
                 &mut self.send,
                 &mut self.phase,
                 sqlstate::PROTOCOL_VIOLATION,
-                "bind parameter count differs from the statement",
+                crate::stack_format!(
+                    160,
+                    "bind message supplies {n_params} parameters, but prepared statement \"{stmt_name}\" requires {required}"
+                )
+                .as_str(),
             );
         }
         if self.pending_bind.is_some() || self.guc.seq_session().retains_statement_effects() {
@@ -4122,7 +3968,7 @@ impl Conn {
             &self.guc,
             self.id,
             timeout,
-            self.prepared[stmt_slot].kind,
+            self.sqlprep.statement(stmt_slot).kind,
             n_params != 0,
         ) {
             Ok(snapshot) => snapshot,
@@ -4133,14 +3979,15 @@ impl Conn {
             // shape. Probe that same typed boundary before a portal exists,
             // discard its provisional response, and retain only a valid
             // format state for execution.
-            let text = self.prepared[stmt_slot].query();
+            let prepared = self.sqlprep.statement(stmt_slot);
+            let text = prepared.text;
             let param_oids = match engine.infer_param_types(
                 text,
                 &self.arena,
                 &self.txn,
                 n_params,
-                self.prepared[stmt_slot].parameter_oid_bytes(),
-                self.prepared[stmt_slot].type_inputs(),
+                prepared.parameter_oid_bytes(),
+                prepared.inputs,
             ) {
                 Ok(oids) => oids,
                 Err(error) => return self.extended_engine_error(engine, error),
@@ -4156,7 +4003,7 @@ impl Conn {
                         Some(&self.cursors),
                         &self.guc,
                         &mut responder,
-                        self.prepared[stmt_slot].type_inputs(),
+                        prepared.inputs,
                     )
                 })
             };
@@ -4234,7 +4081,7 @@ impl Conn {
         if self.pending_bind.is_none() {
             let encoded = match decode_bind_parameters(
                 engine,
-                &self.prepared[stmt_slot],
+                self.sqlprep.statement(stmt_slot),
                 parameter_data,
                 &self.arena,
                 &self.txn,
@@ -4243,9 +4090,12 @@ impl Conn {
                 Ok(encoded) => encoded,
                 Err(error) => return self.extended_engine_error(engine, error),
             };
+            // `GetCachedPlan` counts the plan Bind chooses.
+            self.sqlprep
+                .choose_plan_at(stmt_slot, self.guc.plan_cache_mode());
             let portal = &mut self.portals[slot];
             let plan = if n_params == 0 {
-                crate::sql::type_input_plans::Owner::ProtocolPrepared(self.prepared[stmt_slot].plan)
+                self.sqlprep.statement(stmt_slot).owner
             } else {
                 match self.sqlprep.reserve_plan_ids(1) {
                     Ok(plan) => crate::sql::type_input_plans::Owner::ProtocolPortal(plan),
@@ -4285,14 +4135,22 @@ impl Conn {
                 return self.extended_engine_error(engine, error);
             }
         };
-        let prepared = &self.prepared[stmt_slot];
+        // Planning may run statements that use the pool, so it reads the
+        // statement from the arena.
+        let prepared = self.sqlprep.statement(stmt_slot);
+        let copied = self.arena.alloc_str(prepared.text).map_err(|_| crate::sql::eval::arena_full())
+            .and_then(|text| Ok((text, prepared.inputs.copy_into(&self.arena)?)));
+        let (text, inputs) = match copied {
+            Ok(copied) => copied,
+            Err(error) => return self.extended_engine_error(engine, error),
+        };
         let planned = crate::sql::type_input_plans::with_owner(self.portals[slot].plan, || {
             let mut responder = output(&mut self.send, &mut self.overflow);
             engine.admit_extended_plan(
-                prepared.query(),
+                text,
                 params,
                 param_oids,
-                prepared.type_inputs(),
+                inputs,
                 &self.arena,
                 &mut self.txn,
                 &mut self.sqlprep,
@@ -4310,7 +4168,7 @@ impl Conn {
         }
         self.pending_bind = None;
         if n_params == 0 {
-            self.prepared[stmt_slot].planner_ready = true;
+            self.sqlprep.set_planner_ready(stmt_slot);
         }
         let portal = &mut self.portals[slot];
         portal.active = true;
@@ -4343,10 +4201,7 @@ impl Conn {
         };
         let mut portal_formats = ResultFmt::ALL_TEXT;
         let stmt_slot = match kind {
-            b'S' => self
-                .prepared
-                .iter()
-                .position(|p| p.active && p.name.as_str() == name),
+            b'S' => self.sqlprep.find(name),
             b'P' => {
                 let protocol_portal = self
                     .portals
@@ -4381,12 +4236,12 @@ impl Conn {
             }
         };
         let Some(slot) = stmt_slot else {
-            let (code, what) = if kind == b'S' {
-                ("26000", "prepared statement does not exist")
+            let error = if kind == b'S' {
+                crate::sql::prep::missing(name)
             } else {
-                ("34000", "portal does not exist")
+                missing_portal(name)
             };
-            return ext_err(&mut self.send, &mut self.phase, code, what);
+            return ext_sql_err(&mut self.send, &mut self.phase, &error);
         };
 
         engine.bind_query_connection(self.id);
@@ -4394,15 +4249,15 @@ impl Conn {
             return self.extended_engine_error(engine, error);
         }
         self.arena.reset();
-        let n_params = self.prepared[slot].n_params;
-        let text = self.prepared[slot].query();
+        let prepared = self.sqlprep.statement(slot);
+        let text = prepared.text;
         let param_oids = match engine.infer_param_types(
             text,
             &self.arena,
             &self.txn,
-            usize::from(n_params),
-            self.prepared[slot].parameter_oid_bytes(),
-            self.prepared[slot].type_inputs(),
+            prepared.parameter_count(),
+            prepared.parameter_oid_bytes(),
+            prepared.inputs,
         ) {
             Ok(oids) => oids,
             Err(error) => {
@@ -4421,7 +4276,7 @@ impl Conn {
                 Some(&self.cursors),
                 &self.guc,
                 &mut responder,
-                self.prepared[slot].type_inputs(),
+                prepared.inputs,
             ) {
                 Ok(true) => Step::Continue,
                 Ok(false) => {
@@ -4449,12 +4304,7 @@ impl Conn {
             .iter()
             .position(|p| p.active && p.name.as_str() == name)
         else {
-            return ext_err(
-                &mut self.send,
-                &mut self.phase,
-                "34000",
-                "portal does not exist",
-            );
+            return ext_sql_err(&mut self.send, &mut self.phase, &missing_portal(name));
         };
 
         if max_rows < 0 {
@@ -4500,16 +4350,27 @@ impl Conn {
             }
             let lock_timeout_expired = self.lock_timeout_expired();
             let send_mark = self.output_mark();
-            let portal = &mut self.portals[portal_slot];
-            let prepared = &self.prepared[portal.statement];
             // Bind owns this slot even after its prepared name is closed.
-            let text = prepared.query();
-            if engine.is_copy_statement(text, &self.arena) {
+            let statement = self.portals[portal_slot].statement;
+            if engine.is_copy_statement(self.sqlprep.statement(statement).text, &self.arena) {
                 // COPY uses CopyData framing, not DataRow/PortalSuspended.
                 // Stream it even when Execute carries a nonzero max_rows.
                 paged = false;
                 self.arena.reset();
             }
+            // The statement may prepare or close statements, so it runs from
+            // an arena copy.
+            let prepared = self.sqlprep.statement(statement);
+            let copied = self
+                .arena
+                .alloc_str(prepared.text)
+                .map_err(|_| crate::sql::eval::arena_full())
+                .and_then(|text| Ok((&*text, prepared.inputs.copy_into(&self.arena)?)));
+            let (text, inputs) = match copied {
+                Ok(copied) => copied,
+                Err(error) => return self.extended_engine_error(engine, error),
+            };
+            let portal = &mut self.portals[portal_slot];
             let (params, param_oids) = match restore_portal_parameters(
                 portal.params.readable(),
                 usize::from(portal.n_params),
@@ -4546,7 +4407,7 @@ impl Conn {
                         &mut responder,
                         self.id,
                         lock_timeout_expired,
-                        prepared.type_inputs(),
+                        inputs,
                         crate::sql::StatementTimeoutEntry::Nested,
                     )
                 } else {
@@ -4580,7 +4441,7 @@ impl Conn {
                         &mut responder,
                         self.id,
                         lock_timeout_expired,
-                        prepared.type_inputs(),
+                        inputs,
                         crate::sql::StatementTimeoutEntry::Nested,
                     );
                     completion = responder.completion_tag();
@@ -4637,7 +4498,7 @@ impl Conn {
                                 text,
                                 params,
                                 param_oids,
-                                prepared.type_inputs(),
+                                inputs,
                                 pending.owner,
                                 pending.deadline,
                                 &mut self.txn,
@@ -4909,13 +4770,7 @@ impl Conn {
         };
         match kind {
             b'S' => {
-                if let Some(i) = self
-                    .prepared
-                    .iter()
-                    .position(|p| p.active && p.name.as_str() == name)
-                {
-                    self.prepared[i].active = false;
-                }
+                self.sqlprep.remove(name);
             }
             b'P' => {
                 if let Some(i) = self
@@ -5171,7 +5026,7 @@ impl Conn {
         max_rows: i32,
     ) -> Step {
         let formats = self.portals[slot].result_formats;
-        let text = self.prepared[self.portals[slot].statement].query();
+        let text = self.sqlprep.statement(self.portals[slot].statement).text;
         let Some(index) = self.result_streams.portal(slot) else {
             return ext_err(
                 &mut self.send,
@@ -6673,20 +6528,20 @@ fn parse_publication_names_impl(
 
 fn decode_bind_parameters<'a>(
     engine: &Engine,
-    prepared: &Prepared,
+    prepared: crate::sql::prep::PreparedStatement<'_>,
     raw: &'a [u8],
     arena: &'a Arena,
     txn: &TxnState,
     sequence_session: &crate::sql::guc::SeqSession,
 ) -> Result<&'a [u8], SqlError> {
-    let count = usize::from(prepared.n_params);
+    let count = prepared.parameter_count();
     let oids = engine.infer_param_types(
-        prepared.query(),
+        prepared.text,
         arena,
         txn,
         count,
         prepared.parameter_oid_bytes(),
-        prepared.type_inputs(),
+        prepared.inputs,
     )?;
     let values = arena
         .alloc_slice_with(count, |_| Datum::Null)
@@ -7291,6 +7146,27 @@ fn ext_err(send: &mut FixedBuf, phase: &mut Phase, code: &str, message: &str) ->
     }
     *phase = Phase::SkipToSync;
     Step::Continue
+}
+
+fn ext_sql_err(send: &mut FixedBuf, phase: &mut Phase, error: &SqlError) -> Step {
+    let mut responder = Responder::new(send);
+    if responder
+        .error(error.sqlstate, error.message.as_str())
+        .is_err()
+    {
+        return Step::Close;
+    }
+    *phase = Phase::SkipToSync;
+    Step::Continue
+}
+
+/// PostgreSQL's error for a portal name that is not defined.
+fn missing_portal(name: &str) -> SqlError {
+    crate::sql_err!(
+        crate::sql::eval::sqlstate::UNDEFINED_CURSOR,
+        "portal \"{}\" does not exist",
+        name
+    )
 }
 
 #[cfg(all(

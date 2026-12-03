@@ -814,7 +814,7 @@ impl RoutineInputPlans {
         }
     }
 
-    pub(crate) fn retire_invalid_protocol_owners(
+    pub(crate) fn retire_unreferenced_statement_owners(
         &mut self,
         mut retained: impl FnMut(Owner) -> bool,
     ) {
@@ -828,7 +828,7 @@ impl RoutineInputPlans {
                 };
                 (matches!(
                     key.owner,
-                    Owner::ProtocolPrepared(_) | Owner::ProtocolPortal(_)
+                    Owner::ProtocolPrepared(_) | Owner::ProtocolPortal(_) | Owner::SqlPrepared(_)
                 ) && !retained(key.owner))
                 .then_some(key.owner)
             });
@@ -1516,7 +1516,7 @@ mod tests {
             for key in &keys[3..] {
                 assert!(plans.find(*key).unwrap().is_none());
             }
-            plans.retire_invalid_protocol_owners(|owner| owner == Owner::ProtocolPortal(2));
+            plans.retire_unreferenced_statement_owners(|owner| owner == Owner::ProtocolPortal(2));
             assert!(plans.find(keys[0]).unwrap().is_none());
             assert!(plans.find(child).is_err());
             assert!(matches!(
@@ -1530,7 +1530,7 @@ mod tests {
             assert!(pool.lease::<u8>(1).is_err());
             drop(pinned);
             assert!(pool.lease::<u8>(64).is_ok());
-            plans.retire_invalid_protocol_owners(|_| false);
+            plans.retire_unreferenced_statement_owners(|_| false);
             plans.retire_invalid_cursors(|_| false);
             for key in keys {
                 assert!(plans.find(key).unwrap().is_none());

@@ -34753,17 +34753,11 @@ fn resolve_plpgsql_dynamic_prepared<'a>(
         .arena
         .alloc_str(text)
         .map_err(|_| super::query::arena_full_pub())?;
-    let input_bytes = context
-        .arena
-        .alloc_slice_copy(sqlprep.type_inputs(name).ok_or_else(|| {
-            sql_err!(
-                sqlstate::INVALID_SQL_STATEMENT_NAME,
-                "prepared statement \"{}\" does not exist",
-                name
-            )
-        })?)
-        .map_err(|_| super::query::arena_full_pub())?;
-    let inputs = super::type_inputs::decode(input_bytes, context.arena)?;
+    let inputs = sqlprep
+        .type_inputs(name)
+        .ok_or_else(|| super::prep::missing(name))?
+        .copy_into(context.arena)?
+        .decode(context.arena)?;
     Ok(BoundPlpgsqlCommand {
         owner,
         source: text,

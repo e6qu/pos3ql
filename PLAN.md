@@ -824,6 +824,18 @@ server under load and checks recovery.
   choice and statistics instead of capturing both for every outer row.
   Debug-build times on one host (2026-12-03) for the five server tests
   above, in the same order: 6.8 s, 7.2 s, 6.7 s, 6.6 s and 6.1 s.
+- [x] A grouped or windowed query runs its `WHERE` calls once per input row.
+  Grouping and windows scan their input several times, and each scan used to
+  evaluate the conditions again, so `SELECT max(g) FROM s WHERE f() GROUP BY
+  g` called `f` three times per row. Conditions that call a volatile function
+  or a user routine, or read a correlated subquery, now run in the first scan
+  to reach each row, which keeps the verdict in one bit of the statement
+  arena for the later scans (fixture 1016).
+- [x] A `WHERE` evaluates its cheap conditions before its routine calls, as
+  PostgreSQL orders conditions by cost. A user routine called with constant
+  arguments used to cost nothing, so in `x IN (SELECT t.g FROM t WHERE t.g =
+  s.g AND f())` it ran once per row of `t`; it now costs as any routine call
+  and runs once per outer row (fixture 1016).
 - [ ] Run `COPY FROM`, `SET`, savepoints, serializable writing commits and
   two-phase commit beside other steps. They run exclusively today (and a
   transaction block runs exclusively after its first such statement):

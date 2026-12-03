@@ -386,7 +386,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [workers, storage-rows, storage-tables, storage-types, storage, runtime]
+        shard: [workers, storage-rows, storage-tables, storage-types, storage, runtime,
+                connection-0-of-6, connection-1-of-6, connection-2-of-6, connection-3-of-6,
+                connection-4-of-6, connection-5-of-6]
     env:
       NATIVE_TARGET: aarch64-unknown-linux-gnu
       TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
@@ -422,7 +424,8 @@ jobs:
           binary=$(python3 tools/native-test-artifact.py verify \
             "$RUNNER_TEMP/tsan-test-artifact" "$GITHUB_SHA" "$NATIVE_TARGET")
           # Server tests share process signals, so they run one at a time.
-          case "${{ matrix.shard }}" in
+          shard='${{ matrix.shard }}'
+          case "$shard" in
             workers) filters=(server:: sql::thread_carry --test-threads=1) ;;
             storage-rows) filters=(storage::row_ storage::heap_ storage::snapshot_
                                    --test-threads=2) ;;
@@ -441,7 +444,19 @@ jobs:
                               --skip storage::schema_names --skip storage::sequence_lifecycles
                               --skip storage::type_ --skip storage::transaction_admission
                               --test-threads=2) ;;
-            runtime) filters=(mem:: store:: checkpoint:: object_store:: pg:: --test-threads=2) ;;
+            runtime) filters=(mem:: store:: checkpoint:: object_store:: pg:: --skip pg::conn::
+                              --test-threads=2) ;;
+            # Connection tests take about 50 seconds each instrumented, so
+            # each shard runs every sixth of them.
+            connection-*-of-6)
+              part=${shard#connection-}
+              mapfile -t filters < <("$binary" --list | sed -n 's/: test$//p' \
+                | grep '^pg::conn::' | awk -v i="${part%-of-*}" 'NR % 6 == i')
+              if (( ${#filters[@]} == 0 )); then
+                echo "connection shard $part selected no tests" >&2
+                exit 1
+              fi
+              filters=(--exact "${filters[@]}" --test-threads=2) ;;
           esac
           python3 tools/test_command.py "$binary" "${filters[@]}"
 

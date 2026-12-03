@@ -7506,6 +7506,332 @@ mod tests {
         }
     }
 
+    /// Deferred constraint triggers, `INITIALLY DEFERRED` and `DEFERRABLE`,
+    /// fire at `COMMIT`, `PREPARE TRANSACTION` and `SET CONSTRAINTS ...
+    /// IMMEDIATE`, by name and for all, and a failing one rolls back at
+    /// `COMMIT` with its error. Each body writes a row, raises a notice and
+    /// calls a volatile PL/pgSQL function that does the same; three bodies
+    /// wait for a row lock at `COMMIT`, `PREPARE TRANSACTION` and `SET
+    /// CONSTRAINTS` and run once after it is released. On four SQL workers,
+    /// in memory and with a forced spill, on both protocols, notices, errors
+    /// and rows match PostgreSQL 18.7.
+    #[test]
+    fn deferred_constraint_triggers_call_routines() {
+        struct ExpectedStatement {
+            sql: &'static str,
+            blocked: bool,
+            notices: &'static [&'static str],
+            error: Option<(&'static str, &'static str)>,
+        }
+        fn plain(config: &mut crate::config::Config) {
+            config.max_prepared_transactions = 2;
+        }
+        fn spill(config: &mut crate::config::Config) {
+            config.max_prepared_transactions = 2;
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let functions = [
+            "CREATE FUNCTION ri_note(note text) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ \
+             BEGIN \
+               RAISE NOTICE 'note %', note; \
+               INSERT INTO ri_log(note) VALUES (note); \
+               RETURN 1; \
+             END $$",
+            "CREATE FUNCTION ct_trace() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               INSERT INTO ri_log(note) VALUES ('pre ' || tg_name || ' ' || new.id); \
+               RAISE NOTICE 'pre % %', tg_name, new.id; \
+               IF tg_name = 'ct_deferred' AND new.id >= 8 THEN \
+                 UPDATE ct_lock SET v = v + 1; \
+               END IF; \
+               PERFORM ri_note(tg_name || ' ' || tg_op || ' ' || new.id); \
+               IF new.id < 0 AND tg_name = 'ct_deferred' THEN \
+                 RAISE EXCEPTION 'negative id %', new.id USING ERRCODE = '23514'; \
+               END IF; \
+               RETURN NULL; \
+             END $$",
+        ];
+        let tables = [
+            "DROP TABLE IF EXISTS ct, ct_lock, ri_log",
+            "CREATE TABLE ri_log(n serial, note text)",
+            "CREATE TABLE ct_lock(v int)",
+            "INSERT INTO ct_lock VALUES (0)",
+            "CREATE TABLE ct(id int)",
+            "CREATE CONSTRAINT TRIGGER ct_deferred AFTER INSERT ON ct \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION ct_trace()",
+            "CREATE CONSTRAINT TRIGGER ct_deferrable AFTER INSERT ON ct \
+             DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION ct_trace()",
+        ];
+        // The notices and errors PostgreSQL 18.7 sends for each statement.
+        let statements = [
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (1)",
+                blocked: false,
+                notices: &[
+                    "pre ct_deferrable 1",
+                    "note ct_deferrable INSERT 1",
+                    "pre ct_deferred 1",
+                    "note ct_deferred INSERT 1",
+                ],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (2)",
+                blocked: false,
+                notices: &["pre ct_deferrable 2", "note ct_deferrable INSERT 2"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT",
+                blocked: false,
+                notices: &["pre ct_deferred 2", "note ct_deferred INSERT 2"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "SET CONSTRAINTS ALL DEFERRED",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (3)",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "SET CONSTRAINTS ct_deferrable IMMEDIATE",
+                blocked: false,
+                notices: &["pre ct_deferrable 3", "note ct_deferrable INSERT 3"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (4)",
+                blocked: false,
+                notices: &["pre ct_deferrable 4", "note ct_deferrable INSERT 4"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "SET CONSTRAINTS ALL IMMEDIATE",
+                blocked: false,
+                notices: &[
+                    "pre ct_deferred 3",
+                    "note ct_deferred INSERT 3",
+                    "pre ct_deferred 4",
+                    "note ct_deferred INSERT 4",
+                ],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (5)",
+                blocked: false,
+                notices: &["pre ct_deferrable 5", "note ct_deferrable INSERT 5"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "PREPARE TRANSACTION 'ct_p'",
+                blocked: false,
+                notices: &["pre ct_deferred 5", "note ct_deferred INSERT 5"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT PREPARED 'ct_p'",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (6)",
+                blocked: false,
+                notices: &["pre ct_deferrable 6", "note ct_deferrable INSERT 6"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (-7)",
+                blocked: false,
+                notices: &["pre ct_deferrable -7", "note ct_deferrable INSERT -7"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT",
+                blocked: false,
+                notices: &[
+                    "pre ct_deferred 6",
+                    "note ct_deferred INSERT 6",
+                    "pre ct_deferred -7",
+                    "note ct_deferred INSERT -7",
+                ],
+                error: Some(("23514", "negative id -7")),
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (8)",
+                blocked: false,
+                notices: &["pre ct_deferrable 8", "note ct_deferrable INSERT 8"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT",
+                blocked: true,
+                notices: &["pre ct_deferred 8", "note ct_deferred INSERT 8"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (9)",
+                blocked: false,
+                notices: &["pre ct_deferrable 9", "note ct_deferrable INSERT 9"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "SET CONSTRAINTS ct_deferred IMMEDIATE",
+                blocked: true,
+                notices: &["pre ct_deferred 9", "note ct_deferred INSERT 9"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "BEGIN",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "INSERT INTO ct VALUES (10)",
+                blocked: false,
+                notices: &["pre ct_deferrable 10", "note ct_deferrable INSERT 10"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "PREPARE TRANSACTION 'ct_q'",
+                blocked: true,
+                notices: &["pre ct_deferred 10", "note ct_deferred INSERT 10"],
+                error: None,
+            },
+            ExpectedStatement {
+                sql: "COMMIT PREPARED 'ct_q'",
+                blocked: false,
+                notices: &[],
+                error: None,
+            },
+        ];
+        let logged = "1 pre ct_deferrable 1 | 2 ct_deferrable INSERT 1 | 3 pre ct_deferred 1 | 4 ct_deferred INSERT 1 | 5 pre ct_deferrable 2 | 6 ct_deferrable INSERT 2 | 7 pre ct_deferred 2 | 8 ct_deferred INSERT 2 | 9 pre ct_deferrable 3 | 10 ct_deferrable INSERT 3 | 11 pre ct_deferrable 4 | 12 ct_deferrable INSERT 4 | 13 pre ct_deferred 3 | 14 ct_deferred INSERT 3 | 15 pre ct_deferred 4 | 16 ct_deferred INSERT 4 | 17 pre ct_deferrable 5 | 18 ct_deferrable INSERT 5 | 19 pre ct_deferred 5 | 20 ct_deferred INSERT 5 | 29 pre ct_deferrable 8 | 30 ct_deferrable INSERT 8 | 31 pre ct_deferred 8 | 32 ct_deferred INSERT 8 | 33 pre ct_deferrable 9 | 34 ct_deferrable INSERT 9 | 35 pre ct_deferred 9 | 36 ct_deferred INSERT 9 | 37 pre ct_deferrable 10 | 38 ct_deferrable INSERT 10 | 39 pre ct_deferred 10 | 40 ct_deferred INSERT 10";
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] = [
+            ("deferred-routines", plain),
+            ("deferred-routines-spill", spill),
+        ];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            let mut control = TestClient::connect(address);
+            for statement in functions {
+                control.query(statement).unwrap();
+            }
+            let runs: [(&str, Run); 2] = [
+                ("simple", TestClient::query),
+                ("extended", TestClient::extended),
+            ];
+            for (protocol, run) in runs {
+                for statement in tables {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for expected in &statements {
+                    let context = format!("{name} {protocol} {}", expected.sql);
+                    session.notices.clear();
+                    let result = if expected.blocked {
+                        control.query("BEGIN").unwrap();
+                        control.query("SELECT v FROM ct_lock FOR UPDATE").unwrap();
+                        std::thread::scope(|scope| {
+                            let waiter = scope.spawn(|| run(&mut session, expected.sql));
+                            std::thread::sleep(std::time::Duration::from_millis(300));
+                            assert!(!waiter.is_finished(), "{context} did not wait");
+                            control.query("COMMIT").unwrap();
+                            waiter.join().unwrap()
+                        })
+                    } else {
+                        run(&mut session, expected.sql)
+                    };
+                    match (result, expected.error) {
+                        (Ok(_), None) => {}
+                        (Err((code, message)), Some((expected_code, expected_message))) => {
+                            assert_eq!(
+                                (code.as_str(), message.as_str()),
+                                (expected_code, expected_message),
+                                "{context}"
+                            );
+                        }
+                        (result, _) => panic!("{context}: {result:?}"),
+                    }
+                    assert_eq!(session.notices, expected.notices, "{context}");
+                }
+                for (sql, expected) in [
+                    (
+                        "SELECT string_agg(n || ' ' || note, ' | ' ORDER BY n) FROM ri_log",
+                        logged,
+                    ),
+                    (
+                        "SELECT string_agg(id::text, ',' ORDER BY id) FROM ct",
+                        "1,2,3,4,5,8,9,10",
+                    ),
+                    ("SELECT v FROM ct_lock", "3"),
+                ] {
+                    assert_eq!(session.value(sql), expected, "{name} {protocol}");
+                }
+            }
+            drop(control);
+            super::on_signal(libc::SIGTERM);
+            server.join().unwrap();
+        }
+    }
+
     /// A session's temporary relations end with its connection: a query
     /// another session sends after a client sent Terminate and closed its
     /// socket finds none of them, even when both reach the server in one

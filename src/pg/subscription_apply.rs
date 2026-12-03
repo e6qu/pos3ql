@@ -408,7 +408,7 @@ impl SubscriptionApply {
             crate::sql::txn::CommitTarget::Ordinary,
             crate::sql::CursorCommitContext {
                 cursors: &mut self.cursors,
-                plans: None,
+                plans: crate::sql::CommitPlans::ApplyWorker,
                 arena: &self.arena,
             },
             &self.arena,

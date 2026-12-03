@@ -2523,7 +2523,7 @@ impl Conn {
                                     &self.guc,
                                     crate::sql::CursorCommitContext {
                                         cursors: &mut self.cursors,
-                                        plans: Some(&mut self.sqlprep),
+                                        plans: crate::sql::CommitPlans::Session(&mut self.sqlprep),
                                         arena: &self.arena,
                                     },
                                     &self.arena,
@@ -3483,7 +3483,7 @@ impl Conn {
                         &self.guc,
                         crate::sql::CursorCommitContext {
                             cursors: &mut self.cursors,
-                            plans: Some(&mut self.sqlprep),
+                            plans: crate::sql::CommitPlans::Session(&mut self.sqlprep),
                             arena: &self.arena,
                         },
                         &mut responder,

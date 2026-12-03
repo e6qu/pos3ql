@@ -600,7 +600,7 @@ fn catalog_publication_schema_cascade_waits_for_affected_readers_only() {
                     crate::sql::txn::CommitTarget::Ordinary,
                     CursorCommitContext {
                         cursors: &mut editor.cursors,
-                        plans: Some(&mut editor.pool),
+                        plans: crate::sql::CommitPlans::Session(&mut editor.pool),
                         arena: &editor.arena,
                     },
                     &editor.arena,
@@ -18681,13 +18681,14 @@ fn finish_copy(
 ) -> Result<(), SqlError> {
     let mut send = crate::mem::FixedBuf::new(budget, "copy finish response", 1 << 16).unwrap();
     let arena = Arena::new(budget, "copy finish arena", 1 << 12).unwrap();
+    let mut plans = test_pool(budget);
     let result = engine.copy_finish(
         setup,
         txn,
         guc,
         CursorCommitContext {
             cursors: &mut super::cursor::CursorPool::for_tests(),
-            plans: None,
+            plans: crate::sql::CommitPlans::Session(&mut plans),
             arena: &arena,
         },
         &mut Responder::new(&mut send),
@@ -99496,7 +99497,7 @@ fn statement_files_streamed_copy_keeps_trigger_sources_between_data_messages() {
                         &reader.guc,
                         CursorCommitContext {
                             cursors: &mut reader.cursors,
-                            plans: Some(&mut reader.pool),
+                            plans: crate::sql::CommitPlans::Session(&mut reader.pool),
                             arena: &reader.arena,
                         },
                         &mut Responder::new(&mut send),
@@ -100480,6 +100481,7 @@ fn parallel_commit_prepared_receipts_survive_slot_release_and_reuse() {
                 &mut preparing.transaction,
                 &preparing.guc,
                 &mut preparing.cursors,
+                &mut preparing.pool,
                 &preparing.arena,
                 &mut Responder::new(&mut preparing.send),
             )
@@ -100517,6 +100519,7 @@ fn parallel_commit_prepared_receipts_survive_slot_release_and_reuse() {
                 &mut replacement.transaction,
                 &replacement.guc,
                 &mut replacement.cursors,
+                &mut replacement.pool,
                 &replacement.arena,
                 &mut Responder::new(&mut replacement.send),
             )
@@ -100533,6 +100536,7 @@ fn parallel_commit_prepared_receipts_survive_slot_release_and_reuse() {
                 &mut preparing.transaction,
                 &preparing.guc,
                 &mut preparing.cursors,
+                &mut preparing.pool,
                 &preparing.arena,
                 &mut Responder::new(&mut preparing.send),
             )
@@ -100559,6 +100563,7 @@ fn parallel_commit_prepared_receipts_survive_slot_release_and_reuse() {
                 &mut replacement.transaction,
                 &replacement.guc,
                 &mut replacement.cursors,
+                &mut replacement.pool,
                 &replacement.arena,
                 &mut Responder::new(&mut replacement.send),
             )

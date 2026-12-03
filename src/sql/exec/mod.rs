@@ -33409,7 +33409,7 @@ impl PlpgsqlExecHost<'_> {
                     crate::sql::txn::CommitTarget::Ordinary,
                     super::CursorCommitContext {
                         cursors,
-                        plans: Some(sqlprep),
+                        plans: crate::sql::CommitPlans::Session(sqlprep),
                         arena,
                     },
                     arena,
@@ -37200,6 +37200,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     txn,
                     guc,
                     cursors,
+                    sqlprep,
                     context.arena,
                     responder,
                 ),
@@ -46352,9 +46353,48 @@ pub(super) fn fire_next_commit_foreign_key_check(
     Ok(false)
 }
 
-/// Fires deferred constraint triggers at their typed boundary. Row images were
-/// captured at the event, so later updates cannot change OLD or NEW.
+/// Fires deferred constraint triggers at their typed boundary on the
+/// statement executor, so a body calls routines as it would in its
+/// statement. Row images were captured at the event, so later updates cannot
+/// change OLD or NEW.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the engine host carries every per-connection execution service"
+)]
 pub(crate) fn fire_constraint_triggers(
+    engine: &mut super::Engine,
+    guc: &crate::sql::guc::GucState,
+    sqlprep: &mut super::prep::SqlPreparedPool,
+    cursors: &mut super::cursor::CursorPool,
+    txn: &mut TxnState,
+    arena: &Arena,
+    responder: &mut Responder,
+    boundary: TriggerQueueBoundary,
+) -> Result<(), SqlError> {
+    txn.queue_all_pending_row_events()?;
+    fire_constraint_events(
+        &mut TriggerExecContext {
+            host: PlpgsqlExecHost::Routine {
+                engine,
+                guc,
+                sqlprep,
+                cursors,
+                transaction_context: PlpgsqlTransactionContext::Atomic,
+            },
+            txn,
+            arena,
+            params: crate::sql::eval::NO_PARAMS,
+            responder,
+        },
+        boundary,
+    )
+}
+
+/// Fires deferred constraint triggers without the statement executor, for
+/// `COPY`'s statement end and a replication apply worker's commit, which
+/// run their rows' triggers that way too: a body's routine call that needs
+/// the executor fails with `0A000`.
+pub(crate) fn fire_constraint_triggers_without_engine(
     storage: &Storage,
     txn: &mut TxnState,
     arena: &Arena,
@@ -46363,16 +46403,25 @@ pub(crate) fn fire_constraint_triggers(
     boundary: TriggerQueueBoundary,
 ) -> Result<(), SqlError> {
     txn.queue_all_pending_row_events()?;
-    let mut context = TriggerExecContext {
-        host: PlpgsqlExecHost::Atomic {
-            storage,
-            services: services.reborrow(),
+    fire_constraint_events(
+        &mut TriggerExecContext {
+            host: PlpgsqlExecHost::Atomic {
+                storage,
+                services: services.reborrow(),
+            },
+            txn,
+            arena,
+            params: crate::sql::eval::NO_PARAMS,
+            responder,
         },
-        txn,
-        arena,
-        params: crate::sql::eval::NO_PARAMS,
-        responder,
-    };
+        boundary,
+    )
+}
+
+fn fire_constraint_events(
+    context: &mut TriggerExecContext<'_, '_, '_>,
+    boundary: TriggerQueueBoundary,
+) -> Result<(), SqlError> {
     let mut next = 0u64;
     while next < context.txn.trigger_events_end() {
         let index = next;
@@ -46397,7 +46446,7 @@ pub(crate) fn fire_constraint_triggers(
                 // A referential action this boundary ran queued them.
                 TriggerQueueBoundary::Statement => {
                     execute_queued_firing(
-                        &mut context,
+                        context,
                         write_completion::QueuedFiring {
                             index,
                             trigger_slot: Some(trigger_slot),
@@ -46445,7 +46494,7 @@ pub(crate) fn fire_constraint_triggers(
                 };
                 if fires {
                     constraints::fire_queued_key_check_event(
-                        &mut context,
+                        context,
                         index,
                         &mut constraints::ReferentialActionProgress::restarting(),
                     )?;
@@ -46482,7 +46531,7 @@ pub(crate) fn fire_constraint_triggers(
                 (slot, effective_table)
             }
         };
-        execute_deferred_trigger_event(&mut context, index, trigger_slot, table, None)?;
+        execute_deferred_trigger_event(context, index, trigger_slot, table, None)?;
     }
     Ok(())
 }

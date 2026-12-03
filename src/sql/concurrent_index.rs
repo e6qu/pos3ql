@@ -740,7 +740,7 @@ impl super::Engine {
             target,
             super::CursorCommitContext {
                 cursors,
-                plans: Some(sqlprep),
+                plans: crate::sql::CommitPlans::Session(sqlprep),
                 arena,
             },
             arena,

@@ -870,17 +870,45 @@ pub(crate) enum CopyFinishMode {
     ImplicitTransaction,
 }
 
-/// The cursors a transaction end closes or saves. Subscription apply has no
-/// prepared statements, so it has no plans to retire.
+/// The prepared statements of the session a transaction end belongs to.
+pub(crate) enum CommitPlans<'a> {
+    /// A client session's: its deferred trigger bodies run on the statement
+    /// executor, so they call routines and park on waits.
+    Session(&'a mut SqlPreparedPool),
+    /// A replication apply worker keeps no prepared statements, so its
+    /// commit runs deferred trigger bodies without the statement executor,
+    /// as it runs its rows' triggers: a routine call there that needs the
+    /// executor fails with `0A000`.
+    ApplyWorker,
+}
+
+impl CommitPlans<'_> {
+    pub(crate) fn reborrow(&mut self) -> CommitPlans<'_> {
+        match self {
+            Self::Session(plans) => CommitPlans::Session(plans),
+            Self::ApplyWorker => CommitPlans::ApplyWorker,
+        }
+    }
+
+    fn session(&mut self) -> Option<&mut SqlPreparedPool> {
+        match self {
+            Self::Session(plans) => Some(plans),
+            Self::ApplyWorker => None,
+        }
+    }
+}
+
+/// The cursors a transaction end closes or saves, and the session plans its
+/// deferred triggers run with.
 pub(crate) struct CursorCommitContext<'a> {
     pub(crate) cursors: &'a mut cursor::CursorPool,
-    pub(crate) plans: Option<&'a mut SqlPreparedPool>,
+    pub(crate) plans: CommitPlans<'a>,
     pub(crate) arena: &'a Arena,
 }
 
 impl CursorCommitContext<'_> {
     fn retire_closed(&mut self) {
-        if let Some(plans) = self.plans.as_deref_mut()
+        if let Some(plans) = self.plans.session()
             && !type_input_plans::has_active_plan()
         {
             plans
@@ -10422,6 +10450,7 @@ impl Engine {
                         txn,
                         guc,
                         cursors.cursors,
+                        cursors.plans.reborrow(),
                         arena,
                         responder,
                         exec::TriggerQueueBoundary::Transaction,
@@ -10445,15 +10474,22 @@ impl Engine {
             }
 
             if txn.commit_preparation_step() == Some(Deferred) {
-                self.commit_constraint_checks(txn, guc, cursors.cursors, arena, responder)
-                    .map_err(|error| (is_commit_wait(&error), error))?;
+                self.commit_constraint_checks(
+                    txn,
+                    guc,
+                    cursors.cursors,
+                    cursors.plans.reborrow(),
+                    arena,
+                    responder,
+                )
+                .map_err(|error| (is_commit_wait(&error), error))?;
                 txn.set_commit_preparation_step(HoldCursors, None);
             }
             if txn.commit_preparation_step() != Some(DeferredAfterCursors) {
                 self.save_hold_cursors(
                     txn,
                     cursors.cursors,
-                    cursors.plans.as_deref_mut(),
+                    cursors.plans.session(),
                     guc,
                     cursors.arena,
                     responder,
@@ -10477,19 +10513,26 @@ impl Engine {
                 }
             }
             // Saving held rows can run functions that queue more constraints.
-            self.commit_constraint_checks(txn, guc, cursors.cursors, arena, responder)
-                .map_err(|error| {
-                    let retry = is_commit_wait(&error)
-                        && (!txn.commit_preparing() || txn.has_commit_constraint_progress());
-                    (
-                        retry,
-                        if retry {
-                            error
-                        } else {
-                            blocked_commit_work(error)
-                        },
-                    )
-                })
+            self.commit_constraint_checks(
+                txn,
+                guc,
+                cursors.cursors,
+                cursors.plans.reborrow(),
+                arena,
+                responder,
+            )
+            .map_err(|error| {
+                let retry = is_commit_wait(&error)
+                    && (!txn.commit_preparing() || txn.has_commit_constraint_progress());
+                (
+                    retry,
+                    if retry {
+                        error
+                    } else {
+                        blocked_commit_work(error)
+                    },
+                )
+            })
         })();
         if let Err((retry, error)) = result {
             if !retry {
@@ -10531,7 +10574,7 @@ impl Engine {
                 crate::sql::txn::CommitTarget::Ordinary,
                 CursorCommitContext {
                     cursors,
-                    plans: Some(sqlprep),
+                    plans: crate::sql::CommitPlans::Session(sqlprep),
                     arena,
                 },
                 arena,
@@ -10568,12 +10611,17 @@ impl Engine {
             ))
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "preparing fires deferred triggers with the session's services"
+    )]
     fn prepare_transaction(
         &mut self,
         gid: ast::PreparedTransactionId,
         txn: &mut TxnState,
         guc: &GucState,
         cursors: &mut cursor::CursorPool,
+        sqlprep: &mut SqlPreparedPool,
         arena: &Arena,
         responder: &mut Responder,
     ) -> Result<(), SqlError> {
@@ -10751,6 +10799,7 @@ impl Engine {
             txn,
             guc,
             cursors,
+            CommitPlans::Session(sqlprep),
             arena,
             responder,
             exec::TriggerQueueBoundary::Transaction,
@@ -11020,11 +11069,21 @@ impl Engine {
         result
     }
 
+    /// Fires the events `boundary` selects. A session's trigger bodies run
+    /// on the statement executor; a wait in one rolls the boundary's work
+    /// back to its start, events re-armed, output withdrawn and sequence
+    /// values kept for replay, so the statement that runs it again fires
+    /// every event once, from the first.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the boundary carries every per-connection execution service"
+    )]
     fn fire_constraint_trigger_boundary(
         &mut self,
         txn: &mut TxnState,
         guc: &GucState,
         cursors: &mut cursor::CursorPool,
+        plans: CommitPlans<'_>,
         arena: &Arena,
         responder: &mut Responder,
         boundary: exec::TriggerQueueBoundary,
@@ -11040,18 +11099,37 @@ impl Engine {
         let _writer = step_gate::in_shared_step().then(step_gate::WriterStatement::enter);
         let _atomic_reads = self.atomic_block_read_scope();
         let _settings = guc::enter_settings_scope(guc);
-        exec::fire_constraint_triggers(
-            &self.shared.storage,
-            txn,
-            arena,
-            &mut exec::TriggerServices::new(
-                guc.seq_session(),
-                cursors,
-                self.work.row_cursor_buffers(),
+        let start = txn.statement_mark(
+            self.shared.wal.stage_mark(txn.txid),
+            self.shared.storage.lock_mark(),
+        );
+        let output = responder.mark();
+        let replay = sequence::begin_replay_cursor()?;
+        let result = match plans {
+            CommitPlans::Session(sqlprep) => exec::fire_constraint_triggers(
+                self, guc, sqlprep, cursors, txn, arena, responder, boundary,
             ),
-            responder,
-            boundary,
-        )
+            CommitPlans::ApplyWorker => exec::fire_constraint_triggers_without_engine(
+                &self.shared.storage,
+                txn,
+                arena,
+                &mut exec::TriggerServices::new(
+                    guc.seq_session(),
+                    cursors,
+                    self.work.row_cursor_buffers(),
+                ),
+                responder,
+                boundary,
+            ),
+        };
+        if let Err(error) = &result
+            && is_commit_wait(error)
+        {
+            self.rollback_waiting_statement(txn, start);
+            responder.truncate_to(output)?;
+            sequence::rewind_replay_cursor(replay)?;
+        }
+        result
     }
 
     fn commit_constraint_checks(
@@ -11059,6 +11137,7 @@ impl Engine {
         txn: &mut TxnState,
         guc: &GucState,
         cursors: &mut cursor::CursorPool,
+        plans: CommitPlans<'_>,
         arena: &Arena,
         responder: &mut Responder,
     ) -> Result<(), SqlError> {
@@ -11067,6 +11146,7 @@ impl Engine {
                 txn,
                 guc,
                 cursors,
+                plans,
                 arena,
                 responder,
                 exec::TriggerQueueBoundary::Transaction,
@@ -12582,6 +12662,7 @@ impl Engine {
         txn: &mut TxnState,
         guc: &GucState,
         cursors: &mut cursor::CursorPool,
+        sqlprep: &mut SqlPreparedPool,
         arena: &Arena,
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
@@ -12666,6 +12747,7 @@ impl Engine {
                     txn,
                     guc,
                     cursors,
+                    CommitPlans::Session(sqlprep),
                     arena,
                     responder,
                     exec::TriggerQueueBoundary::Constraints(None),
@@ -12678,6 +12760,7 @@ impl Engine {
                         txn,
                         guc,
                         cursors,
+                        CommitPlans::Session(&mut *sqlprep),
                         arena,
                         responder,
                         exec::TriggerQueueBoundary::Constraints(Some(identity)),
@@ -13982,7 +14065,7 @@ impl Engine {
             responder,
             inserted,
         )?;
-        exec::fire_constraint_triggers(
+        exec::fire_constraint_triggers_without_engine(
             storage,
             txn,
             arena,
@@ -14581,6 +14664,7 @@ impl Engine {
                             txn,
                             guc,
                             cursors,
+                            CommitPlans::Session(&mut *sqlprep),
                             arena,
                             responder,
                             exec::TriggerQueueBoundary::Statement,
@@ -14812,7 +14896,7 @@ impl Engine {
                     guc,
                     CursorCommitContext {
                         cursors,
-                        plans: Some(sqlprep),
+                        plans: crate::sql::CommitPlans::Session(sqlprep),
                         arena,
                     },
                     arena,
@@ -15179,7 +15263,7 @@ impl Engine {
                                 ),
                                 CursorCommitContext {
                                     cursors,
-                                    plans: Some(sqlprep),
+                                    plans: crate::sql::CommitPlans::Session(sqlprep),
                                     arena,
                                 },
                                 arena,
@@ -15307,6 +15391,7 @@ impl Engine {
                                     txn,
                                     guc,
                                     cursors,
+                                    CommitPlans::Session(&mut *sqlprep),
                                     arena,
                                     responder,
                                     exec::TriggerQueueBoundary::Statement,
@@ -15325,7 +15410,7 @@ impl Engine {
                                         txn::CommitTarget::Utility(command),
                                         CursorCommitContext {
                                             cursors,
-                                            plans: Some(sqlprep),
+                                            plans: crate::sql::CommitPlans::Session(sqlprep),
                                             arena,
                                         },
                                         arena,
@@ -15654,7 +15739,7 @@ impl Engine {
                     crate::sql::txn::CommitTarget::Ordinary,
                     CursorCommitContext {
                         cursors,
-                        plans: Some(sqlprep),
+                        plans: crate::sql::CommitPlans::Session(sqlprep),
                         arena,
                     },
                     arena,
@@ -23837,7 +23922,7 @@ impl Engine {
                 crate::sql::txn::CommitTarget::Ordinary,
                 CursorCommitContext {
                     cursors,
-                    plans: Some(sqlprep),
+                    plans: crate::sql::CommitPlans::Session(sqlprep),
                     arena,
                 },
                 arena,
@@ -24807,7 +24892,7 @@ impl Engine {
             guc,
             CursorCommitContext {
                 cursors,
-                plans: Some(sqlprep),
+                plans: crate::sql::CommitPlans::Session(sqlprep),
                 arena,
             },
             arena,
@@ -27799,7 +27884,7 @@ impl Engine {
                         .commit_statement(txn, guc, cursors, sqlprep, arena, responder, true);
                 }
                 if let Err(error) =
-                    self.prepare_transaction(*gid, txn, guc, cursors, arena, responder)
+                    self.prepare_transaction(*gid, txn, guc, cursors, sqlprep, arena, responder)
                 {
                     return Ok(Err(error));
                 }
@@ -27936,6 +28021,7 @@ impl Engine {
                 txn,
                 guc,
                 cursors,
+                sqlprep,
                 arena,
                 responder,
             ),

@@ -327,6 +327,15 @@ STATEMENT` trigger fires once after the last change with all transition rows
 (PostgreSQL's `AfterTriggersTableData`). So `WITH d AS (DELETE FROM p ...)
 INSERT INTO p SELECT ...` passes as in PostgreSQL.
 
+A client session fires deferred events at `SET CONSTRAINTS ... IMMEDIATE`,
+`PREPARE TRANSACTION` and `COMMIT` on the statement executor, so their bodies
+call PL/pgSQL functions. When one waits, the boundary rolls back to its start:
+its events are re-armed, its notices withdrawn and its sequence values kept
+for replay, so the statement that runs again fires each event once, from the
+first. `COPY FROM` and a subscription's apply worker still fire triggers
+without the executor (`CommitPlans::ApplyWorker` names the latter), so a
+routine call there that needs it fails with `0A000`.
+
 The log is cut into 64 KiB pages: `deferred_trigger_bytes` of them stay in
 memory per connection and older pages move to the `trigger_event_spill_bytes`
 file shared by all connections, recreated empty at startup. Only when both are

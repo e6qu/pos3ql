@@ -418,7 +418,7 @@ fn immediate_utility_resumes_durable_commit_without_repeating_ddl() {
             crate::sql::txn::CommitTarget::Ordinary,
             crate::sql::CursorCommitContext {
                 cursors: &mut conn.cursors,
-                plans: Some(&mut conn.sqlprep),
+                plans: crate::sql::CommitPlans::Session(&mut conn.sqlprep),
                 arena: &conn.arena,
             },
             &conn.arena,

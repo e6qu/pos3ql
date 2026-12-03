@@ -463,15 +463,15 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `OLD.` column as PostgreSQL does; a SQL function whose earlier statements
   are not queries or data changes type-checks its final statement as
   PostgreSQL does.
-- [ ] A deferred constraint trigger fired at `COMMIT`, `PREPARE TRANSACTION`
-  or `SET CONSTRAINTS ... IMMEDIATE` calls PL/pgSQL functions as PostgreSQL
-  18.7 does. Those boundaries run trigger bodies without the engine, so the
-  call fails with `0A000` (`PL/pgSQL functions require a resumable query
-  executor`): `CREATE CONSTRAINT TRIGGER t AFTER INSERT ON ct DEFERRABLE
-  INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f()`, where `f` performs
-  a PL/pgSQL function, then `INSERT INTO ct VALUES (1)`. The commit path
-  needs the statement executor and must take the exclusive step before the
-  first such body runs, since a fired event is not refired after a wait.
+- [ ] A trigger fired by `COPY FROM`, or by a subscription's apply worker,
+  calls PL/pgSQL functions as PostgreSQL 18.7 does. Their row, statement and
+  constraint triggers, including deferred ones at an implicit `COPY`'s
+  commit, run without the statement executor, so a body's call fails with
+  `0A000` (`PL/pgSQL functions require a resumable query executor`):
+  `CREATE TRIGGER t AFTER INSERT ON c FOR EACH ROW EXECUTE FUNCTION f()`,
+  where `f` performs a PL/pgSQL function, then `COPY c FROM STDIN`. `COPY`
+  needs to park and resume between its data messages, and the apply worker
+  needs prepared-statement space for the executor.
 - [ ] `DROP` messages: casts, operator classes and families, extensions,
   policies, triggers, rules, indexes and `DROP OWNED` describe dependents
   through the `pg_depend` walk, and `pg_event_trigger_dropped_objects` lists
@@ -716,7 +716,18 @@ server under load and checks recovery.
   notices, logged rows and child rows. A trigger body's write running
   without the engine runs its actions inside the body's firing, which moves
   to the engine at a routine call; a server test deletes parents from BEFORE
-  and AFTER row trigger bodies whose cascades fire such triggers. Server tests also run
+  and AFTER row trigger bodies whose cascades fire such triggers. A session's
+  deferred constraint triggers fire on the engine at `SET CONSTRAINTS ...
+  IMMEDIATE`, `PREPARE TRANSACTION` and `COMMIT`, so their bodies call
+  PL/pgSQL functions (they failed with `0A000` before); a wait rolls the
+  boundary back to its start with its events re-armed, notices withdrawn and
+  sequence values replayed, and the statement fires them again. A server
+  test runs `INITIALLY DEFERRED` and `DEFERRABLE` triggers through `SET
+  CONSTRAINTS` by name and `ALL`, `COMMIT`, `PREPARE TRANSACTION` with
+  `COMMIT PREPARED` and a failing check's `23514` at `COMMIT`, with bodies
+  that write, raise notices, call a volatile PL/pgSQL function and wait for
+  a row lock, on four workers, in memory and with a forced spill, on both
+  protocols, matching PostgreSQL 18.7. Server tests also run
   `265_trigger_input_visibility.sql`'s trigger on four workers, in memory
   and with a forced spill, and a check taking a sequence value before its
   call waits, matching PostgreSQL 18.7. A lock waiter

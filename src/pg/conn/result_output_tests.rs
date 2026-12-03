@@ -624,7 +624,7 @@ fn drained_client_output_waits_report_no_remaining_time() {
         Some(crate::sql::StatementWait::ClientOutput)
     );
     assert_eq!(conn.parked_wait_remaining(), None, "output is still queued");
-    let deadline = Instant::now() + crate::test_wait::HANG;
+    let deadline = Instant::now() + crate::test_wait::hang();
     let mut received = Vec::new();
     while !(conn.send.is_empty() && conn.overflow_bytes() == 0) {
         assert!(Instant::now() < deadline, "queued output never left");

@@ -586,7 +586,7 @@ pub(crate) mod tests {
 
     pub(crate) fn request(stream: &mut TcpStream, condition: Precondition<'_>) -> Vec<u8> {
         stream
-            .set_read_timeout(Some(crate::test_wait::HANG))
+            .set_read_timeout(Some(crate::test_wait::hang()))
             .unwrap();
         let mut bytes = Vec::new();
         let mut part = [0; 8192];
@@ -649,7 +649,7 @@ pub(crate) mod tests {
                 vec![b'b'; 192 * 1024]
             );
             reply(&mut second, "second");
-            held.recv_timeout(crate::test_wait::HANG).unwrap();
+            held.recv_timeout(crate::test_wait::hang()).unwrap();
             reply(&mut first, "first");
         });
         let mut budget = Budget::new(Uploads::budget_bytes(

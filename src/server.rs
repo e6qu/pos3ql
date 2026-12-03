@@ -5135,7 +5135,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
             client
-                .set_read_timeout(Some(crate::test_wait::HANG))
+                .set_read_timeout(Some(crate::test_wait::hang()))
                 .unwrap();
             let (stream, _) = listener.accept().unwrap();
             stream.set_nonblocking(true).unwrap();

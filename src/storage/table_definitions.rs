@@ -1305,7 +1305,7 @@ mod tests {
                 });
                 sender.send(result.is_ok()).unwrap();
             });
-            let completed_before_release = receiver.recv_timeout(crate::test_wait::HANG);
+            let completed_before_release = receiver.recv_timeout(crate::test_wait::hang());
             assert_eq!(retained.def.n_columns, 2);
             assert_eq!(retained.txid, 7);
             drop(retained);

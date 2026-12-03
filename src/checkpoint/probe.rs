@@ -438,7 +438,7 @@ mod tests {
             let server = std::thread::spawn(move || {
                 let (mut stream, _) = listener.accept().unwrap();
                 stream
-                    .set_read_timeout(Some(crate::test_wait::HANG))
+                    .set_read_timeout(Some(crate::test_wait::hang()))
                     .unwrap();
                 let mut head = Vec::new();
                 let mut part = [0u8; 4096];
@@ -452,7 +452,7 @@ mod tests {
                 assert!(head.contains("/writer-fence HTTP/1.1\r\n"));
                 assert!(head.contains("authorization: AWS4-HMAC-SHA256 "));
                 ready.send(()).unwrap();
-                held.recv_timeout(crate::test_wait::HANG).unwrap();
+                held.recv_timeout(crate::test_wait::hang()).unwrap();
                 let record = writer_fence_record("active", WriterToken(1));
                 let _ = write!(
                     stream,

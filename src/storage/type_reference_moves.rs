@@ -1000,7 +1000,7 @@ mod tests {
                         result
                     });
                     // Release the artificial pause before joining a blocked submitter.
-                    let progress = received.recv_timeout(crate::test_wait::HANG);
+                    let progress = received.recv_timeout(crate::test_wait::hang());
                     drop(resume);
                     let result = writer.join().unwrap();
                     let dependent = submitter.join().unwrap().unwrap();
@@ -1092,7 +1092,7 @@ mod tests {
                     };
                     let unrelated_metadata = storage.stored_query_dependencies.lock().unwrap();
                     drop(selected);
-                    let completed = received.recv_timeout(crate::test_wait::HANG);
+                    let completed = received.recv_timeout(crate::test_wait::hang());
                     drop(unrelated_metadata);
                     writer.join().unwrap().unwrap();
                     assert!(
@@ -1185,12 +1185,12 @@ mod tests {
                 // Owned worker threads let a timeout report the stalled
                 // operation instead of blocking again in a scoped join.
                 let (result, installed) = received
-                    .recv_timeout(crate::test_wait::HANG)
+                    .recv_timeout(crate::test_wait::hang())
                     .expect("stale type publication did not complete after reader release");
                 writer.join().unwrap();
                 if let Some((worker, received)) = changed {
                     received
-                        .recv_timeout(crate::test_wait::HANG)
+                        .recv_timeout(crate::test_wait::hang())
                         .expect("competing type commit did not complete after reader release")
                         .unwrap();
                     worker.join().unwrap();
@@ -1995,7 +1995,7 @@ mod tests {
                         });
                         finished.send(()).unwrap();
                     });
-                    let unrelated_progress = received.recv_timeout(crate::test_wait::HANG);
+                    let unrelated_progress = received.recv_timeout(crate::test_wait::hang());
                     match movement.identity.slot() {
                         NamedTypeSlot::Domain(slot) => {
                             source.domains[slot].name = movement.current.name
@@ -3190,7 +3190,7 @@ mod tests {
                     });
                     send.send(()).unwrap();
                 });
-                let progress = receive.recv_timeout(crate::test_wait::HANG);
+                let progress = receive.recv_timeout(crate::test_wait::hang());
                 drop(held);
                 writer.join().unwrap();
                 assert!(
@@ -3315,7 +3315,7 @@ mod tests {
                         });
                         other_send.send(progress).unwrap();
                     });
-                    let progress = other_receive.recv_timeout(crate::test_wait::HANG);
+                    let progress = other_receive.recv_timeout(crate::test_wait::hang());
                     let completed_early = done_receive.try_recv().is_ok();
                     let retained_identity = held.columns()[0].user_type;
                     drop(held);
@@ -3452,7 +3452,7 @@ mod tests {
                     });
                     send.send(()).unwrap();
                 });
-                let progress = receive.recv_timeout(crate::test_wait::HANG);
+                let progress = receive.recv_timeout(crate::test_wait::hang());
                 let retired_identity = retired_view.columns()[0].user_type;
                 let foreign_identity = foreign_view.columns()[0].user_type;
                 drop(retired_view);

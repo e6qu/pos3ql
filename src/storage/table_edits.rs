@@ -748,7 +748,7 @@ mod tests {
                     other_send.send(()).unwrap();
                 });
             }
-            let progress = other_receive.recv_timeout(crate::test_wait::HANG);
+            let progress = other_receive.recv_timeout(crate::test_wait::hang());
             // Release before assertions and joins so a blocked regression can
             // finish without leaving either worker stranded.
             drop(held);
@@ -761,7 +761,7 @@ mod tests {
                 "the selected edit reserved unrelated metadata"
             );
             receive
-                .recv_timeout(crate::test_wait::HANG)
+                .recv_timeout(crate::test_wait::hang())
                 .unwrap()
                 .unwrap()
         });

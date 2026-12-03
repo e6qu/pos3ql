@@ -379,7 +379,7 @@ pub(super) mod tests {
         stream.set_nonblocking(false).unwrap();
         io.advance(Instant::now());
         stream
-            .set_read_timeout(Some(crate::test_wait::HANG))
+            .set_read_timeout(Some(crate::test_wait::hang()))
             .unwrap();
         let mut bytes = Vec::new();
         while !bytes.ends_with(b"\r\n\r\n") {

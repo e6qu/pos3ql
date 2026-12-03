@@ -11377,7 +11377,7 @@ mod tests {
             0
         );
         client
-            .set_read_timeout(Some(crate::test_wait::HANG))
+            .set_read_timeout(Some(crate::test_wait::hang()))
             .unwrap();
         let config = Config::default_dev();
         let mut budget = Budget::new(256 << 20);

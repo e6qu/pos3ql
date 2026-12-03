@@ -2675,7 +2675,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             stream
-                .set_read_timeout(Some(crate::test_wait::HANG))
+                .set_read_timeout(Some(crate::test_wait::hang()))
                 .unwrap();
             let mut request = Vec::new();
             while !request.ends_with(b"\r\n\r\n") {
@@ -2686,7 +2686,7 @@ mod tests {
             for (index, segment) in segments.iter().enumerate() {
                 stream.write_all(segment).unwrap();
                 sent.send(index).unwrap();
-                held.recv_timeout(crate::test_wait::HANG).unwrap();
+                held.recv_timeout(crate::test_wait::hang()).unwrap();
             }
         });
         let config = test_config(port);
@@ -2710,7 +2710,7 @@ mod tests {
         assert!(client.watch_pending(reactor.queue(), 1).unwrap());
         for index in 0..8 {
             assert_eq!(
-                received.recv_timeout(crate::test_wait::HANG).unwrap(),
+                received.recv_timeout(crate::test_wait::hang()).unwrap(),
                 index
             );
             let mut result = crate::mem::guard::forbid_alloc(|| client.advance_pending());

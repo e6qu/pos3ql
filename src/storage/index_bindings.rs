@@ -1101,7 +1101,7 @@ mod tests {
                     });
                     send.send(result).unwrap();
                 });
-                let progress = receive.recv_timeout(crate::test_wait::HANG);
+                let progress = receive.recv_timeout(crate::test_wait::hang());
                 if replace {
                     storage.tables[table].definition.write().identity.created_at += 1;
                 } else {

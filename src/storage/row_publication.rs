@@ -1811,7 +1811,7 @@ mod tests {
                     crate::mem::guard::forbid_alloc(|| storage.publish_pending_write(prepared));
                 send.send(result).unwrap();
             });
-            let result = receive.recv_timeout(crate::test_wait::HANG);
+            let result = receive.recv_timeout(crate::test_wait::hang());
             // Release before assertions so even the blocking regression can
             // finish its scope without stranding a worker.
             if matches!(result, Ok(Ok(PendingPublication::DefinitionBusy))) {

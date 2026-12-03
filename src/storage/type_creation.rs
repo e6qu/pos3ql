@@ -151,7 +151,7 @@ mod tests {
                     finished.send(()).unwrap();
                     created
                 });
-                let progress = received.recv_timeout(crate::test_wait::HANG);
+                let progress = received.recv_timeout(crate::test_wait::hang());
                 drop(held);
                 let created = writer.join().unwrap().unwrap();
                 assert!(progress.is_ok());
@@ -194,7 +194,7 @@ mod tests {
                     finished.send(()).unwrap();
                     result
                 });
-                let progress = received.recv_timeout(crate::test_wait::HANG);
+                let progress = received.recv_timeout(crate::test_wait::hang());
                 drop(comments);
                 dropper.join().unwrap();
                 let (independent, conflicting) = writer.join().unwrap();

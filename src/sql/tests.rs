@@ -97588,7 +97588,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_log_deletion() {
             };
             accepted.set_nonblocking(false).unwrap();
             accepted
-                .set_read_timeout(Some(crate::test_wait::HANG))
+                .set_read_timeout(Some(crate::test_wait::hang()))
                 .unwrap();
             stream = Some(accepted);
         }
@@ -97726,7 +97726,7 @@ fn maintenance_metadata_waits_leave_cached_sql_runnable_through_file_deletion() 
             };
             accepted.set_nonblocking(false).unwrap();
             accepted
-                .set_read_timeout(Some(crate::test_wait::HANG))
+                .set_read_timeout(Some(crate::test_wait::hang()))
                 .unwrap();
             stream = Some(accepted);
         }
@@ -98601,7 +98601,7 @@ fn check_cleanup_during_download(
         .advance_pending_block_read(0)
         .unwrap();
     stream
-        .set_read_timeout(Some(crate::test_wait::HANG))
+        .set_read_timeout(Some(crate::test_wait::hang()))
         .unwrap();
     let mut request = [0u8; 4096];
     let mut received = 0;
@@ -98677,7 +98677,7 @@ fn check_cleanup_during_download(
     crate::storage::rowenc::decode(&current, &[ColType::Int4, ColType::Text], &mut values).unwrap();
     assert!(matches!(values[1], Datum::Text(value) if value.len() == 8192));
     stream
-        .set_write_timeout(Some(crate::test_wait::HANG))
+        .set_write_timeout(Some(crate::test_wait::hang()))
         .unwrap();
     if fail_read {
         stream

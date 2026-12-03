@@ -1706,10 +1706,10 @@ mod tests {
         // BSD sockets inherit the listener's non-blocking mode.
         stream.set_nonblocking(false).unwrap();
         stream
-            .set_read_timeout(Some(crate::test_wait::HANG))
+            .set_read_timeout(Some(crate::test_wait::hang()))
             .unwrap();
         stream
-            .set_write_timeout(Some(crate::test_wait::HANG))
+            .set_write_timeout(Some(crate::test_wait::hang()))
             .unwrap();
         let mut request = Vec::new();
         let mut bytes = [0u8; 2048];
@@ -1808,7 +1808,7 @@ mod tests {
             }
             drop(packed);
             response_released
-                .recv_timeout(crate::test_wait::HANG)
+                .recv_timeout(crate::test_wait::hang())
                 .unwrap();
             atomic_read_response(
                 &mut pending,
@@ -1846,7 +1846,7 @@ mod tests {
         assert_eq!(initial, Err(StoreError::NotReady));
         finish_request_sends(&mut store);
         request_started
-            .recv_timeout(crate::test_wait::HANG)
+            .recv_timeout(crate::test_wait::hang())
             .unwrap();
         let fd = store.pending_read_fd(0).unwrap();
         crate::mem::guard::forbid_alloc(|| {

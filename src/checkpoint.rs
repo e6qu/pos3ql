@@ -21281,7 +21281,7 @@ mod stored_dependency_tests {
 
         fn request(stream: &mut TcpStream) -> (String, Vec<u8>) {
             stream
-                .set_read_timeout(Some(crate::test_wait::HANG))
+                .set_read_timeout(Some(crate::test_wait::hang()))
                 .unwrap();
             let mut bytes = Vec::new();
             let mut part = [0u8; 4096];

@@ -177,7 +177,7 @@ pub(super) fn read_request(engine: &mut Engine, stream: &mut TcpStream) -> Strin
     }
     stream.set_nonblocking(false).unwrap();
     stream
-        .set_write_timeout(Some(crate::test_wait::HANG))
+        .set_write_timeout(Some(crate::test_wait::hang()))
         .unwrap();
     core::str::from_utf8(&request[..used]).unwrap().to_owned()
 }

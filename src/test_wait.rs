@@ -9,12 +9,29 @@ use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-/// Longest a fixture waits for a peer or thread before reporting a hang.
-pub(crate) const HANG: Duration = Duration::from_secs(60);
+/// Longest a fixture waits for a peer or thread before reporting a hang:
+/// 60 seconds, or `POS3QL_TEST_HANG_SECONDS` where instrumentation slows
+/// every thread down (ThreadSanitizer runs about twenty times slower).
+pub(crate) fn hang() -> Duration {
+    static HANG: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *HANG.get_or_init(|| match std::env::var("POS3QL_TEST_HANG_SECONDS") {
+        Ok(seconds) => Duration::from_secs(
+            seconds
+                .parse::<u64>()
+                .ok()
+                .filter(|seconds| *seconds > 0)
+                .unwrap_or_else(|| {
+                    panic!("POS3QL_TEST_HANG_SECONDS must be a positive number, got {seconds:?}")
+                }),
+        ),
+        Err(std::env::VarError::NotPresent) => Duration::from_secs(60),
+        Err(error) => panic!("POS3QL_TEST_HANG_SECONDS is not valid: {error}"),
+    })
+}
 
 /// Deadline for one fixture wait that starts now.
 pub(crate) fn deadline() -> Instant {
-    Instant::now() + HANG
+    Instant::now() + hang()
 }
 
 /// Reads an HTTP request head (and any bytes after it) into `buffer` for a
@@ -58,7 +75,7 @@ pub(crate) fn read_request_head(
             Err(error) => panic!("read request headers: {error}"),
         }
     };
-    stream.set_read_timeout(Some(HANG)).unwrap();
-    stream.set_write_timeout(Some(HANG)).unwrap();
+    stream.set_read_timeout(Some(hang())).unwrap();
+    stream.set_write_timeout(Some(hang())).unwrap();
     Some((received, head))
 }

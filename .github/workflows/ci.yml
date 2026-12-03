@@ -386,7 +386,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [workers, storage-rows, storage, runtime]
+        shard: [workers, storage-rows, storage-tables, storage-types, storage, runtime]
     env:
       NATIVE_TARGET: aarch64-unknown-linux-gnu
       TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
@@ -426,8 +426,21 @@ jobs:
             workers) filters=(server:: sql::thread_carry --test-threads=1) ;;
             storage-rows) filters=(storage::row_ storage::heap_ storage::snapshot_
                                    --test-threads=2) ;;
+            # The storage tests take over 15 minutes instrumented; each
+            # group below takes under 7.
+            storage-tables) filters=(storage::tests:: storage::table storage::spill_generations
+                                     storage::statistics storage::startup_budget
+                                     storage::schema_names storage::sequence_lifecycles
+                                     --test-threads=2) ;;
+            storage-types) filters=(storage::type_ storage::transaction_admission
+                                    --test-threads=2) ;;
             storage) filters=(storage:: --skip storage::row_ --skip storage::heap_
-                              --skip storage::snapshot_ --test-threads=2) ;;
+                              --skip storage::snapshot_ --skip storage::tests::
+                              --skip storage::table --skip storage::spill_generations
+                              --skip storage::statistics --skip storage::startup_budget
+                              --skip storage::schema_names --skip storage::sequence_lifecycles
+                              --skip storage::type_ --skip storage::transaction_admission
+                              --test-threads=2) ;;
             runtime) filters=(mem:: store:: checkpoint:: object_store:: pg:: --test-threads=2) ;;
           esac
           python3 tools/test_command.py "$binary" "${filters[@]}"

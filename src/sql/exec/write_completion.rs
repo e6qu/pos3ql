@@ -393,6 +393,9 @@ struct WriteCompletionState {
     cursor: CompletionCursor,
     selected: Option<AfterFiring>,
     firing: Option<trigger_firing::SuspendedTriggerFiring>,
+    /// The selected referential action's progress across a wait, leased
+    /// only while such an action waits.
+    action: Option<MutableSlice<constraints::ReferentialActionProgress>>,
     target: crate::storage::TriggerTarget,
     definitions: crate::storage::TableDefinitionImages,
     transitions: transition_rows::SavedTransitionRowSets,
@@ -442,6 +445,7 @@ impl SuspendedWriteCompletion {
                 cursor,
                 selected: Some(selected),
                 firing: None,
+                action: None,
                 target,
                 definitions,
                 transitions,
@@ -556,10 +560,39 @@ impl WriteCompletionState {
                 query::reopen_reads_after_kept_work();
             }
             let mark = arena.mark();
-            let result =
-                run_selected_firing(context, &self.definitions, self.target, rows, selected);
+            let mut action = self
+                .action
+                .take()
+                .and_then(|mut kept| kept.pop())
+                .unwrap_or_else(constraints::ReferentialActionProgress::resumable);
+            let result = run_selected_firing(
+                context,
+                &self.definitions,
+                self.target,
+                rows,
+                selected,
+                &mut action,
+            );
+            if action.waiting() {
+                let kept = context
+                    .storage()
+                    .execution_control
+                    .lease(1)
+                    .map_err(control_flow::execution_full)
+                    .and_then(|mut kept| {
+                        kept.push_reserved(action)
+                            .map_err(control_flow::execution_full)?;
+                        Ok(kept)
+                    });
+                match kept {
+                    Ok(kept) => self.action = Some(kept),
+                    Err(error) => return sql_fail(error),
+                }
+            }
             // Every firing has completed or transferred its values and lexical
-            // execution into the returned owner before temporary syntax leaves.
+            // execution into the returned owner before temporary syntax leaves;
+            // a waiting referential action keeps its calls in the arena's
+            // retained tail.
             unsafe { arena.rewind_to(mark) };
             match result {
                 Ok(None) => self.selected = None,
@@ -631,6 +664,7 @@ fn run_selected_firing<'run>(
     target: crate::storage::TriggerTarget,
     transitions: TransitionRowSets<'run>,
     selected: AfterFiring,
+    action: &mut constraints::ReferentialActionProgress,
 ) -> Result<Option<(trigger_firing::SuspendedTriggerFiring, SqlError)>, SqlError> {
     let mut context = context.for_trigger();
     let selected = match selected {
@@ -639,7 +673,7 @@ fn run_selected_firing<'run>(
             trigger_slot: None,
             ..
         }) => {
-            constraints::fire_queued_key_check_event(&mut context, index)?;
+            constraints::fire_queued_key_check_event(&mut context, index, action)?;
             return Ok(None);
         }
         AfterFiring::Row(selected) => selected,

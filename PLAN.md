@@ -463,6 +463,15 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `OLD.` column as PostgreSQL does; a SQL function whose earlier statements
   are not queries or data changes type-checks its final statement as
   PostgreSQL does.
+- [ ] A deferred constraint trigger fired at `COMMIT`, `PREPARE TRANSACTION`
+  or `SET CONSTRAINTS ... IMMEDIATE` calls PL/pgSQL functions as PostgreSQL
+  18.7 does. Those boundaries run trigger bodies without the engine, so the
+  call fails with `0A000` (`PL/pgSQL functions require a resumable query
+  executor`): `CREATE CONSTRAINT TRIGGER t AFTER INSERT ON ct DEFERRABLE
+  INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION f()`, where `f` performs
+  a PL/pgSQL function, then `INSERT INTO ct VALUES (1)`. The commit path
+  needs the statement executor and must take the exclusive step before the
+  first such body runs, since a fired event is not refired after a wait.
 - [ ] `DROP` messages: casts, operator classes and families, extensions,
   policies, triggers, rules, indexes and `DROP OWNED` describe dependents
   through the `pg_depend` walk, and `pg_event_trigger_dropped_objects` lists
@@ -690,11 +699,24 @@ server under load and checks recovery.
   it finished. A BEFORE STATEMENT trigger, a referential action's
   included, counts as fired once per table and operation only after its
   body ran: a firing that waits releases that claim, and the attempt that
-  runs again fires it from the start. Server tests run
+  runs again fires it from the start. A referential action's query has its
+  own invocation log, so a trigger it fires can call PL/pgSQL functions:
+  the call runs on the engine and a wait resumes the action with its
+  finished calls and rows (it failed with `0A000`, `PL/pgSQL functions
+  require a resumable query executor`, before). Server tests run
   `274_referential_action_queries.sql`'s cascades, in memory and with a
   forced spill, and cascades whose
   statement and row trigger bodies wait, on both protocols and four
-  workers, matching PostgreSQL 18.7's notices. Server tests also run
+  workers, matching PostgreSQL 18.7's notices. Another runs the child's
+  BEFORE and AFTER, statement and row triggers of ON DELETE and ON UPDATE
+  CASCADE, SET NULL and SET DEFAULT, each calling a volatile PL/pgSQL
+  function that raises a notice and inserts a row, for parent changes from
+  plain statements, PL/pgSQL and SQL functions, a data-modifying `WITH`
+  query, `MERGE` and an explicit transaction, matching PostgreSQL 18.7's
+  notices, logged rows and child rows. A trigger body's write running
+  without the engine runs its actions inside the body's firing, which moves
+  to the engine at a routine call; a server test deletes parents from BEFORE
+  and AFTER row trigger bodies whose cascades fire such triggers. Server tests also run
   `265_trigger_input_visibility.sql`'s trigger on four workers, in memory
   and with a forced spill, and a check taking a sequence value before its
   call waits, matching PostgreSQL 18.7. A lock waiter

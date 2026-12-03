@@ -7130,6 +7130,382 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// The child's BEFORE and AFTER, statement and row triggers of ON
+    /// DELETE and ON UPDATE CASCADE, SET NULL and SET DEFAULT each call a
+    /// volatile PL/pgSQL function that raises a notice and writes a row. The
+    /// parent changes come from plain statements, PL/pgSQL and SQL functions,
+    /// a data-modifying `WITH` query, `MERGE` and an explicit transaction: on
+    /// SQL workers, with the memtable in memory and forced to spill, every
+    /// notice, logged row and child change matches PostgreSQL 18.7.
+    #[test]
+    fn referential_action_triggers_call_routines() {
+        fn plain(_: &mut crate::config::Config) {}
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let functions = [
+            "CREATE FUNCTION ri_note(note text) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ \
+             BEGIN \
+               RAISE NOTICE 'note %', note; \
+               INSERT INTO ri_log(note) VALUES (note); \
+               RETURN 1; \
+             END $$",
+            "CREATE FUNCTION ri_trace() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+               PERFORM ri_note(tg_table_name || ' ' || tg_when || ' ' || tg_level || ' ' \
+                 || tg_op || CASE WHEN tg_level = 'ROW' \
+                   THEN ' ' || coalesce(old::text, '-') || ' -> ' || coalesce(new::text, '-') \
+                   ELSE '' END); \
+               IF tg_level = 'STATEMENT' THEN RETURN NULL; END IF; \
+               IF tg_op = 'DELETE' THEN RETURN old; END IF; \
+               RETURN new; \
+             END $$",
+            "CREATE FUNCTION ri_delete(k int) RETURNS int LANGUAGE plpgsql AS $$ \
+             BEGIN DELETE FROM rp WHERE id = k; RETURN k; END $$",
+        ];
+        let tables = [
+            "DROP TABLE IF EXISTS rc_cascade, rc_null, rc_default, rp, ri_log",
+            "CREATE TABLE ri_log(n serial, note text)",
+            "CREATE TABLE rp(id int PRIMARY KEY)",
+            "CREATE TABLE rc_cascade(id int, \
+             pid int REFERENCES rp ON DELETE CASCADE ON UPDATE CASCADE)",
+            "CREATE TABLE rc_null(id int, \
+             pid int REFERENCES rp ON DELETE SET NULL ON UPDATE SET NULL)",
+            "CREATE TABLE rc_default(id int, \
+             pid int DEFAULT 0 REFERENCES rp ON DELETE SET DEFAULT ON UPDATE SET DEFAULT)",
+            "CREATE OR REPLACE FUNCTION ri_delete_sql(k int) RETURNS int LANGUAGE sql AS $$ \
+             DELETE FROM rp WHERE id = k RETURNING id $$",
+            "CREATE TRIGGER t1_bs BEFORE DELETE OR UPDATE ON rc_cascade \
+             FOR EACH STATEMENT EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t2_br BEFORE DELETE OR UPDATE ON rc_cascade \
+             FOR EACH ROW EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t3_ar AFTER DELETE OR UPDATE ON rc_cascade \
+             FOR EACH ROW EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t4_as AFTER DELETE OR UPDATE ON rc_cascade \
+             FOR EACH STATEMENT EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t1_bs BEFORE DELETE OR UPDATE ON rc_null \
+             FOR EACH STATEMENT EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t2_br BEFORE DELETE OR UPDATE ON rc_null \
+             FOR EACH ROW EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t3_ar AFTER DELETE OR UPDATE ON rc_null \
+             FOR EACH ROW EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t4_as AFTER DELETE OR UPDATE ON rc_null \
+             FOR EACH STATEMENT EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t1_bs BEFORE DELETE OR UPDATE ON rc_default \
+             FOR EACH STATEMENT EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t2_br BEFORE DELETE OR UPDATE ON rc_default \
+             FOR EACH ROW EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t3_ar AFTER DELETE OR UPDATE ON rc_default \
+             FOR EACH ROW EXECUTE FUNCTION ri_trace()",
+            "CREATE TRIGGER t4_as AFTER DELETE OR UPDATE ON rc_default \
+             FOR EACH STATEMENT EXECUTE FUNCTION ri_trace()",
+            "INSERT INTO rp VALUES (0), (1), (2), (3), (4), (6), (7), (8)",
+            "INSERT INTO rc_cascade VALUES (10, 1), (20, 2), (30, 3), (40, 4), (60, 6), (70, 7), \
+             (80, 8)",
+            "INSERT INTO rc_null VALUES (11, 1), (21, 2)",
+            "INSERT INTO rc_default VALUES (12, 1), (22, 2)",
+        ];
+        // The notices PostgreSQL 18.7 sends for each statement.
+        let statements: [(&str, &[&str]); 9] = [
+            (
+                "UPDATE rp SET id = 5 WHERE id = 1",
+                &[
+                    "note rc_cascade BEFORE STATEMENT UPDATE",
+                    "note rc_cascade BEFORE ROW UPDATE (10,1) -> (10,5)",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_null BEFORE ROW UPDATE (11,1) -> (11,)",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE ROW UPDATE (12,1) -> (12,0)",
+                    "note rc_cascade AFTER ROW UPDATE (10,1) -> (10,5)",
+                    "note rc_cascade AFTER STATEMENT UPDATE",
+                    "note rc_null AFTER ROW UPDATE (11,1) -> (11,)",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER ROW UPDATE (12,1) -> (12,0)",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            (
+                "DELETE FROM rp WHERE id = 2",
+                &[
+                    "note rc_cascade BEFORE STATEMENT DELETE",
+                    "note rc_cascade BEFORE ROW DELETE (20,2) -> -",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_null BEFORE ROW UPDATE (21,2) -> (21,)",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE ROW UPDATE (22,2) -> (22,0)",
+                    "note rc_cascade AFTER ROW DELETE (20,2) -> -",
+                    "note rc_cascade AFTER STATEMENT DELETE",
+                    "note rc_null AFTER ROW UPDATE (21,2) -> (21,)",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER ROW UPDATE (22,2) -> (22,0)",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            (
+                "SELECT ri_delete(3)",
+                &[
+                    "note rc_cascade BEFORE STATEMENT DELETE",
+                    "note rc_cascade BEFORE ROW DELETE (30,3) -> -",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_cascade AFTER ROW DELETE (30,3) -> -",
+                    "note rc_cascade AFTER STATEMENT DELETE",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            (
+                "SELECT ri_delete_sql(4)",
+                &[
+                    "note rc_cascade BEFORE STATEMENT DELETE",
+                    "note rc_cascade BEFORE ROW DELETE (40,4) -> -",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_cascade AFTER ROW DELETE (40,4) -> -",
+                    "note rc_cascade AFTER STATEMENT DELETE",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            (
+                "WITH d AS (DELETE FROM rp WHERE id = 6 RETURNING id) SELECT count(*) FROM d",
+                &[
+                    "note rc_cascade BEFORE STATEMENT DELETE",
+                    "note rc_cascade BEFORE ROW DELETE (60,6) -> -",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_cascade AFTER ROW DELETE (60,6) -> -",
+                    "note rc_cascade AFTER STATEMENT DELETE",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            (
+                "MERGE INTO rp USING (VALUES (7)) v(id) ON rp.id = v.id WHEN MATCHED THEN DELETE",
+                &[
+                    "note rc_cascade BEFORE STATEMENT DELETE",
+                    "note rc_cascade BEFORE ROW DELETE (70,7) -> -",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_cascade AFTER ROW DELETE (70,7) -> -",
+                    "note rc_cascade AFTER STATEMENT DELETE",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            ("BEGIN", &[]),
+            (
+                "DELETE FROM rp WHERE id = 8",
+                &[
+                    "note rc_cascade BEFORE STATEMENT DELETE",
+                    "note rc_cascade BEFORE ROW DELETE (80,8) -> -",
+                    "note rc_null BEFORE STATEMENT UPDATE",
+                    "note rc_default BEFORE STATEMENT UPDATE",
+                    "note rc_cascade AFTER ROW DELETE (80,8) -> -",
+                    "note rc_cascade AFTER STATEMENT DELETE",
+                    "note rc_null AFTER STATEMENT UPDATE",
+                    "note rc_default AFTER STATEMENT UPDATE",
+                ],
+            ),
+            ("COMMIT", &[]),
+        ];
+        let logged: Vec<String> = statements
+            .iter()
+            .flat_map(|(_, notices)| notices.iter())
+            .enumerate()
+            .map(|(index, notice)| format!("{} {}", index + 1, &notice["note ".len()..]))
+            .collect();
+        let expected_rows = [
+            vec![Some(logged.join(" | "))],
+            vec![
+                Some("10:5".to_owned()),
+                Some("11:-,21:-".to_owned()),
+                Some("12:0,22:0".to_owned()),
+            ],
+        ];
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("ri-routines", plain), ("ri-routines-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            let mut control = TestClient::connect(address);
+            for statement in functions {
+                control.query(statement).unwrap();
+            }
+            let runs: [(&str, Run); 2] = [
+                ("simple", TestClient::query),
+                ("extended", TestClient::extended),
+            ];
+            for (protocol, run) in runs {
+                for statement in tables {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for (statement, expected) in statements {
+                    session.notices.clear();
+                    run(&mut session, statement)
+                        .unwrap_or_else(|error| panic!("{name} {protocol} {statement}: {error:?}"));
+                    assert_eq!(session.notices, expected, "{name} {protocol} {statement}");
+                }
+                let rows = [
+                    session
+                        .query("SELECT string_agg(n || ' ' || note, ' | ' ORDER BY n) FROM ri_log")
+                        .unwrap(),
+                    session
+                        .query(
+                            "SELECT (SELECT string_agg(id || ':' || coalesce(pid::text, '-'), ',' \
+                             ORDER BY id) FROM rc_cascade), \
+                             (SELECT string_agg(id || ':' || coalesce(pid::text, '-'), ',' \
+                             ORDER BY id) FROM rc_null), \
+                             (SELECT string_agg(id || ':' || coalesce(pid::text, '-'), ',' \
+                             ORDER BY id) FROM rc_default)",
+                        )
+                        .unwrap(),
+                ];
+                for (rows, expected) in rows.iter().zip(&expected_rows) {
+                    assert_eq!(rows, std::slice::from_ref(expected), "{name} {protocol}");
+                }
+            }
+            drop(control);
+            super::on_signal(libc::SIGTERM);
+            server.join().unwrap();
+        }
+    }
+
+    /// A trigger body's `DELETE` of parent rows, in a BEFORE and an AFTER
+    /// row trigger, runs the cascades as part of the body: the child's
+    /// triggers raise notices directly or through a volatile PL/pgSQL
+    /// function that writes a row, on SQL workers, in memory and with a
+    /// forced spill, matching PostgreSQL 18.7.
+    #[test]
+    fn trigger_body_referential_actions_call_routines() {
+        fn plain(_: &mut crate::config::Config) {}
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let functions = [
+            "CREATE FUNCTION ri_note(note text) returns int language plpgsql \
+             volatile as $$ begin raise notice 'note %', note; insert into \
+             ri_log(note) values (note); return 1; end $$",
+            "CREATE FUNCTION ri_trace() returns trigger language plpgsql as $$ \
+             begin perform ri_note(tg_table_name || ' ' || tg_when || ' ' || \
+             tg_level || ' ' || tg_op); if tg_level = 'STATEMENT' then return \
+             null; end if; if tg_op = 'DELETE' then return old; end if; return \
+             new; end $$",
+            "CREATE FUNCTION plain_trace() returns trigger language plpgsql as \
+             $$ begin raise notice 'plain % % % %', tg_table_name, tg_when, \
+             tg_level, tg_op; if tg_level = 'STATEMENT' then return null; end \
+             if; if tg_op = 'DELETE' then return old; end if; return new; end \
+             $$",
+            "CREATE FUNCTION x_before() returns trigger language plpgsql as $$ \
+             begin delete from pp where id = new.id; delete from rp where id = \
+             new.id; return new; end $$",
+            "CREATE FUNCTION x_after() returns trigger language plpgsql as $$ \
+             begin delete from pp where id = new.id + 10; delete from rp where \
+             id = new.id + 10; return null; end $$",
+        ];
+        let tables = [
+            "DROP TABLE IF EXISTS x, pc, pp, rc, rp, ri_log",
+            "CREATE TABLE ri_log(n serial, note text)",
+            "create table pp(id int primary key)",
+            "create table pc(id int, pid int references pp on delete cascade)",
+            "create trigger p1 before delete on pc for each statement execute \
+             function plain_trace()",
+            "create trigger p2 before delete on pc for each row execute \
+             function plain_trace()",
+            "create trigger p3 after delete on pc for each row execute function \
+             plain_trace()",
+            "create table rp(id int primary key)",
+            "create table rc(id int, pid int references rp on delete cascade)",
+            "create trigger r1 before delete on rc for each statement execute \
+             function ri_trace()",
+            "create trigger r2 before delete on rc for each row execute \
+             function ri_trace()",
+            "create trigger r3 after delete on rc for each row execute function \
+             ri_trace()",
+            "create table x(id int)",
+            "create trigger x_b before insert on x for each row execute \
+             function x_before()",
+            "create trigger x_a after insert on x for each row execute function \
+             x_after()",
+            "insert into pp values (1), (2), (11), (12)",
+            "insert into pc values (10, 1), (20, 2), (110, 11), (120, 12)",
+            "insert into rp values (1), (2), (11), (12)",
+            "insert into rc values (10, 1), (20, 2), (110, 11), (120, 12)",
+        ];
+        // The notices PostgreSQL 18.7 sends for each insert into `x`.
+        let notices = [
+            "plain pc BEFORE STATEMENT DELETE",
+            "plain pc BEFORE ROW DELETE",
+            "plain pc AFTER ROW DELETE",
+            "note rc BEFORE STATEMENT DELETE",
+            "note rc BEFORE ROW DELETE",
+            "note rc AFTER ROW DELETE",
+            "plain pc BEFORE STATEMENT DELETE",
+            "plain pc BEFORE ROW DELETE",
+            "plain pc AFTER ROW DELETE",
+            "note rc BEFORE STATEMENT DELETE",
+            "note rc BEFORE ROW DELETE",
+            "note rc AFTER ROW DELETE",
+        ];
+        let logged = (1..=12)
+            .zip(
+                ["BEFORE STATEMENT", "BEFORE ROW", "AFTER ROW"]
+                    .iter()
+                    .cycle(),
+            )
+            .map(|(n, event)| format!("{n} rc {event} DELETE"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        type Run = fn(&mut TestClient, &str) -> Result<QueryRows, (String, String)>;
+        type Configure = fn(&mut crate::config::Config);
+        let configurations: [(&str, Configure); 2] =
+            [("ri-bodies", plain), ("ri-bodies-spill", spill)];
+        for (name, configure) in configurations {
+            let (server, address, _operations) = start_four_worker_server(name, configure);
+            let mut control = TestClient::connect(address);
+            for statement in functions {
+                control.query(statement).unwrap();
+            }
+            let runs: [(&str, Run); 2] = [
+                ("simple", TestClient::query),
+                ("extended", TestClient::extended),
+            ];
+            for (protocol, run) in runs {
+                for statement in tables {
+                    control.query(statement).unwrap();
+                }
+                let mut session = TestClient::connect(address);
+                for statement in ["INSERT INTO x VALUES (1)", "INSERT INTO x VALUES (2)"] {
+                    session.notices.clear();
+                    run(&mut session, statement)
+                        .unwrap_or_else(|error| panic!("{name} {protocol} {statement}: {error:?}"));
+                    assert_eq!(session.notices, notices, "{name} {protocol} {statement}");
+                }
+                assert_eq!(
+                    session
+                        .query("SELECT string_agg(n || ' ' || note, ' | ' ORDER BY n) FROM ri_log")
+                        .unwrap(),
+                    [[Some(logged.clone())]],
+                    "{name} {protocol}"
+                );
+                assert_eq!(
+                    session
+                        .query("SELECT (SELECT count(*) FROM pc), (SELECT count(*) FROM rc)")
+                        .unwrap(),
+                    [[Some("0".to_owned()), Some("0".to_owned())]],
+                    "{name} {protocol}"
+                );
+            }
+            drop(control);
+            super::on_signal(libc::SIGTERM);
+            server.join().unwrap();
+        }
+    }
+
     /// A session's temporary relations end with its connection: a query
     /// another session sends after a client sent Terminate and closed its
     /// socket finds none of them, even when both reach the server in one

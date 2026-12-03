@@ -58,6 +58,11 @@ pub(crate) fn engine_required(unsupported: SqlError) -> SqlError {
     }
 }
 
+/// Whether a trigger body without the engine is running.
+pub(super) fn in_firing() -> bool {
+    FIRING.with(Cell::get) != FiringHost::Outside
+}
+
 /// The identity of a trigger firing that may move to the engine.
 #[derive(Clone, Copy)]
 pub(super) struct MovableFiring {

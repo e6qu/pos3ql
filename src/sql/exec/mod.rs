@@ -46126,7 +46126,11 @@ fn execute_queued_firing<'a>(
     own: Option<TransitionRows<'a>>,
 ) -> Result<(), SqlError> {
     let Some(trigger_slot) = firing.trigger_slot else {
-        return constraints::fire_queued_key_check_event(context, firing.index);
+        return constraints::fire_queued_key_check_event(
+            context,
+            firing.index,
+            &mut constraints::ReferentialActionProgress::restarting(),
+        );
     };
     let trigger = context.storage().trigger(usize::from(trigger_slot));
     let rows = write_completion::queued_transition_rows(context, &trigger, firing, own)?;
@@ -46440,7 +46444,11 @@ pub(crate) fn fire_constraint_triggers(
                     }
                 };
                 if fires {
-                    constraints::fire_queued_key_check_event(&mut context, index)?;
+                    constraints::fire_queued_key_check_event(
+                        &mut context,
+                        index,
+                        &mut constraints::ReferentialActionProgress::restarting(),
+                    )?;
                 }
                 continue;
             }

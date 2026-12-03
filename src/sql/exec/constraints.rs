@@ -4055,17 +4055,19 @@ pub(crate) fn key_check_event_mode(
 }
 
 /// Runs the queued foreign key event `index`: a referential action or a
-/// check (see [`fire_key_check_event`]).
+/// check (see [`fire_key_check_event`]). `action` keeps a referential
+/// action's progress across a wait.
 pub(super) fn fire_queued_key_check_event(
     context: &mut super::TriggerExecContext<'_, '_, '_>,
     index: u64,
+    action: &mut ReferentialActionProgress,
 ) -> Result<(), SqlError> {
     let (event, _, _) = context.txn.trigger_event(index)?;
     match event.kind {
         crate::sql::txn::DeferredTriggerKind::KeyCheck {
             check: crate::sql::txn::KeyCheck::Action(_),
             ..
-        } => fire_foreign_key_action(context, index),
+        } => fire_foreign_key_action(context, index, action),
         _ => fire_key_check_event(
             context.host.storage(),
             context.txn,
@@ -5071,6 +5073,142 @@ pub(crate) fn apply_fk_parent_actions(
     Ok(())
 }
 
+/// A referential action's write kept across a wait: the invocation log of
+/// the routine calls it and the triggers it fired completed, the rows it
+/// changed, and where it started.
+pub(super) struct ReferentialActionProgress {
+    /// Whether the caller keeps this progress across a wait and runs the
+    /// action again with it; otherwise a wait rolls the action back.
+    resumable: bool,
+    calls: Option<crate::sql::query::RoutineInvocationState>,
+    rows: Option<super::RowProgress>,
+    pending: Option<super::write_completion::PendingNestedWrite>,
+    start: Option<(
+        crate::sql::txn::StatementMark,
+        crate::pg::overflow::OutputMark,
+    )>,
+}
+
+impl ReferentialActionProgress {
+    /// For a caller that keeps this progress until the action completes.
+    pub(super) fn resumable() -> Self {
+        Self {
+            resumable: true,
+            calls: None,
+            rows: None,
+            pending: None,
+            start: None,
+        }
+    }
+
+    /// For a caller that runs the action again from its start after a wait.
+    pub(super) fn restarting() -> Self {
+        Self {
+            resumable: false,
+            ..Self::resumable()
+        }
+    }
+
+    /// Whether the action waits with progress it resumes from.
+    pub(super) fn waiting(&self) -> bool {
+        self.start.is_some()
+    }
+
+    fn clear(&mut self) {
+        *self = Self {
+            resumable: self.resumable,
+            ..Self::restarting()
+        };
+    }
+}
+
+impl super::write_attempts::WriteRetention for ReferentialActionProgress {
+    fn kept_calls(&mut self) -> &mut Option<crate::sql::query::RoutineInvocationState> {
+        &mut self.calls
+    }
+
+    fn kept_progress(&mut self) -> &mut Option<super::RowProgress> {
+        &mut self.rows
+    }
+
+    fn handed_off(&self) -> bool {
+        self.pending.is_some()
+    }
+}
+
+/// Runs a referential action's query with its own invocation log, as a
+/// routine's write runs: a routine call in it or in a trigger it fires runs
+/// on the engine and the query continues with its result. A wait keeps the
+/// calls and rows a resumable `action` can continue with; otherwise the
+/// action rolls back to its start and runs again from there.
+///
+/// A trigger body writing without the engine runs its write's actions as
+/// part of its own firing: a routine call there moves the whole body to the
+/// engine, which runs its write, and the actions, again with the log.
+fn run_referential_write<'a>(
+    context: &mut super::TriggerExecContext<'_, 'a, '_>,
+    statement: &'a crate::sql::ast::Stmt<'a>,
+    parameters: &'a [Datum<'a>],
+    action: &mut ReferentialActionProgress,
+) -> Result<(), SqlError> {
+    let engine = match &context.host {
+        super::PlpgsqlExecHost::Routine { engine, .. } => engine,
+        super::PlpgsqlExecHost::Atomic { .. } => {
+            return run_referential_write_in_firing(context, statement, parameters);
+        }
+    };
+    let start = *action.start.get_or_insert_with(|| {
+        (
+            context.txn.statement_mark(
+                engine.shared.wal.stage_mark(context.txn.txid),
+                engine.shared.storage.lock_mark(),
+            ),
+            context.responder.mark(),
+        )
+    });
+    let result = super::write_attempts::execute_procedural_write(
+        context,
+        action,
+        true,
+        &mut |context, action: &mut ReferentialActionProgress, progress| {
+            super::execute_nested_data_modification(
+                context,
+                statement,
+                parameters,
+                None,
+                None,
+                &mut action.pending,
+                progress,
+            )
+        },
+    );
+    // Its AFTER events belong to the statement that fired it.
+    if action.pending.take().is_some() {
+        action.clear();
+        return Err(sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "a referential action left its write unfinished"
+        ));
+    }
+    match result {
+        Err(error) if super::control_flow::is_execution_wait(&error) => {
+            if !action.resumable || action.rows.is_none() {
+                let super::PlpgsqlExecHost::Routine { engine, .. } = &mut context.host else {
+                    unreachable!("the action's host is the statement executor");
+                };
+                engine.rollback_waiting_statement(context.txn, start.0);
+                context.responder.truncate_to(start.1)?;
+                action.clear();
+            }
+            Err(error)
+        }
+        result => {
+            action.clear();
+            result.map(|_| ())
+        }
+    }
+}
+
 /// Runs the queued referential action `index` (CASCADE, SET NULL or SET
 /// DEFAULT) at the end of the statement that deleted or re-keyed the parent
 /// row, as PostgreSQL's action trigger does: it runs the query
@@ -5079,9 +5217,43 @@ pub(crate) fn apply_fk_parent_actions(
 /// child's BEFORE triggers fire, and its AFTER events join the queue of the
 /// statement running this event. An error inside it names the query as
 /// context.
+/// A referential action of a trigger body's write that runs without the
+/// engine. Only a trigger firing writes there, and its firing decides where
+/// a routine call in the action runs.
+fn run_referential_write_in_firing<'a>(
+    context: &mut super::TriggerExecContext<'_, 'a, '_>,
+    statement: &'a crate::sql::ast::Stmt<'a>,
+    parameters: &'a [Datum<'a>],
+) -> Result<(), SqlError> {
+    if !super::engine_triggers::in_firing() {
+        return Err(sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "a referential action runs outside the statement executor and every trigger firing"
+        ));
+    }
+    let mut pending = None;
+    let result = super::execute_nested_data_modification(
+        context,
+        statement,
+        parameters,
+        None,
+        None,
+        &mut pending,
+        None,
+    );
+    if pending.is_some() {
+        return Err(sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "a referential action left its write unfinished"
+        ));
+    }
+    result.map(|_| ())
+}
+
 fn fire_foreign_key_action(
     context: &mut super::TriggerExecContext<'_, '_, '_>,
     index: u64,
+    progress: &mut ReferentialActionProgress,
 ) -> Result<(), SqlError> {
     use crate::storage::FkAction as StorageFkAction;
     let arena = context.arena;
@@ -5200,7 +5372,6 @@ fn fire_foreign_key_action(
         latest_snapshot: true,
     };
     let previous = context.txn.replace_after_event_owner(Some(after_events));
-    let mut pending = None;
     let frame = crate::sql::error_context::QueryFrame::new(
         query.display,
         crate::sql::error_context::QueryMode::Statement,
@@ -5211,26 +5382,12 @@ fn fire_foreign_key_action(
             super::with_bound_parameter_types(query.types, || {
                 let _user = crate::sql::eval::funcs::system::enter_current_user(owner);
                 let _security = crate::storage::enter_no_force_row_security();
-                super::execute_nested_data_modification(
-                    context,
-                    statement,
-                    query.parameters,
-                    None,
-                    None,
-                    &mut pending,
-                    None,
-                )
+                run_referential_write(context, statement, query.parameters, progress)
             })
         })
     });
     context.txn.replace_after_event_owner(previous);
     result?;
-    if pending.is_some() {
-        return Err(sql_err!(
-            sqlstate::INTERNAL_ERROR,
-            "a referential action left its write unfinished"
-        ));
-    }
     if untagged {
         return Err(crate::sql::error_position::with_hint(
             sql_err!(

@@ -312,7 +312,15 @@ provides that key again.
 
 A `CASCADE`, `SET NULL` or `SET DEFAULT` action runs PostgreSQL's
 `ri_triggers.c` query through the nested write path as the child's owner, so
-rules rewrite it and the child's `BEFORE` triggers fire. Its events, like a
+rules rewrite it and the child's `BEFORE` triggers fire. The query has its own
+invocation log, as a routine's write does: a routine call in it or in a
+trigger it fires (a `BEFORE` trigger calling a PL/pgSQL function) moves to the
+engine, and the query continues with the call's result. When the action
+waits, the statement's unfinished `AFTER` work keeps its finished calls and
+rows and resumes it at its unfinished row; when it cannot resume, the action
+rolls back to its start and runs again. A trigger body's write that runs
+without the engine runs its actions inside the body's firing instead: a
+routine call there moves the whole body to the engine. Its events, like a
 data-modifying `WITH` sub-statement's, join the end of the statement's queue
 (`AfterEventOwner`), and per statement, table and operation each `AFTER
 STATEMENT` trigger fires once after the last change with all transition rows

@@ -73,23 +73,48 @@ fn response_full(_: WireFull) -> SqlError {
     )
 }
 
+/// What a procedural write keeps across a wait.
+pub(super) trait WriteRetention {
+    /// The invocation log of the calls the write completed before its wait.
+    fn kept_calls(&mut self) -> &mut Option<query::RoutineInvocationState>;
+    /// The rows the write changed before its wait; it continues at its
+    /// unfinished row.
+    fn kept_progress(&mut self) -> &mut Option<RowProgress>;
+    /// Whether the write handed its AFTER events to its caller to complete.
+    fn handed_off(&self) -> bool;
+}
+
+impl WriteRetention for TriggerExecutionStatus<'_> {
+    fn kept_calls(&mut self) -> &mut Option<query::RoutineInvocationState> {
+        &mut self.write_calls
+    }
+
+    fn kept_progress(&mut self) -> &mut Option<RowProgress> {
+        &mut self.write_progress
+    }
+
+    fn handed_off(&self) -> bool {
+        self.pending_write.is_some()
+    }
+}
+
 /// One attempt of a procedural write, given the progress it may keep.
-pub(super) type WriteAttempt<'f, 'a, T> = dyn FnMut(
+pub(super) type WriteAttempt<'f, 'a, S, T> = dyn FnMut(
         &mut TriggerExecContext<'_, 'a, '_>,
-        &mut TriggerExecutionStatus<'a>,
+        &mut S,
         Option<&mut RowProgress>,
     ) -> Result<T, SqlError>
     + 'f;
 
 /// Runs a PL/pgSQL `INSERT`, `UPDATE` or `DELETE`, static or dynamic, whose
 /// expressions can call routines. A `retained` frame keeps the invocation log
-/// in `status.write_calls` across a wait, and the rows the write changed in
-/// `status.write_progress`: the next run continues at the unfinished row.
-pub(super) fn execute_procedural_write<'a, T>(
+/// and the rows the write changed in `status` across a wait: the next run
+/// continues at the unfinished row.
+pub(super) fn execute_procedural_write<'a, S: WriteRetention, T>(
     context: &mut TriggerExecContext<'_, 'a, '_>,
-    status: &mut TriggerExecutionStatus<'a>,
+    status: &mut S,
     retained: bool,
-    attempt: &mut WriteAttempt<'_, 'a, T>,
+    attempt: &mut WriteAttempt<'_, 'a, S, T>,
 ) -> Result<T, SqlError> {
     if matches!(context.host, PlpgsqlExecHost::Atomic { .. }) {
         // Without the engine, a routine call reports its own limitation.
@@ -103,12 +128,12 @@ pub(super) fn execute_procedural_write<'a, T>(
         query::RoutineExecution::StatementReplay
     };
     let mut calls = status
-        .write_calls
+        .kept_calls()
         .take()
         .unwrap_or_else(|| query::RoutineInvocationState::new(owner, policy));
     calls.require_arena(owner)?;
     let replay = sequence::begin_replay_cursor()?;
-    let mut progress = match status.write_progress.take() {
+    let mut progress = match status.kept_progress().take() {
         Some(progress) => progress,
         None if retained => RowProgress::retained(context.storage())?,
         None => RowProgress::new(context.storage())?,
@@ -159,7 +184,7 @@ pub(super) fn execute_procedural_write<'a, T>(
         );
         // Whatever ended the attempt, no resumable row runs past it.
         query::set_resumable_row(false);
-        let handed_off = status.pending_write.is_some();
+        let handed_off = status.handed_off();
         match outcome {
             Err(error)
                 if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION && !handed_off =>
@@ -238,12 +263,12 @@ pub(super) fn execute_procedural_write<'a, T>(
         }
     };
     if retained
-        && status.pending_write.is_none()
+        && !status.handed_off()
         && result.as_ref().is_err_and(control_flow::is_execution_wait)
     {
-        status.write_calls = Some(calls);
+        *status.kept_calls() = Some(calls);
         if kept {
-            status.write_progress = Some(progress);
+            *status.kept_progress() = Some(progress);
         }
     }
     result

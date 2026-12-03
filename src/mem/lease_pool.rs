@@ -864,7 +864,9 @@ impl<T> Drop for SharedSlice<T> {
         if pool.references[reservation.slot].fetch_sub(1, Ordering::Release) != 1 {
             return;
         }
-        std::sync::atomic::fence(Ordering::Acquire);
+        // An acquire load, not a fence: it orders every holder's reads before
+        // reuse, as a fence does, and ThreadSanitizer sees it.
+        pool.references[reservation.slot].load(Ordering::Acquire);
         let _reclaim = Reclaim { pool, reservation };
         unsafe {
             core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(

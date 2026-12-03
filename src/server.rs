@@ -5041,6 +5041,25 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// A test's server thread. Dropping it shuts the server down and joins
+    /// it, so a failed test still releases the one-server lock instead of
+    /// leaving every later test waiting for it.
+    struct TestServer(Option<std::thread::JoinHandle<()>>);
+
+    impl Drop for TestServer {
+        fn drop(&mut self) {
+            let Some(thread) = self.0.take() else {
+                return;
+            };
+            super::on_signal(libc::SIGTERM);
+            if let Err(panic) = thread.join()
+                && !std::thread::panicking()
+            {
+                std::panic::resume_unwind(panic);
+            }
+        }
+    }
+
     use super::{
         HttpRequestError, OPERATIONS_REQUEST_BYTES, OPERATIONS_RESPONSE_BYTES, OperationsEndpoint,
         OperationsSlot, QueryDispatch, QueryDispatchKind, QueryDispatchQueue, QueryWorkspaceLeases,
@@ -5611,7 +5630,7 @@ mod tests {
             use std::io::Write;
             let mut stream = TcpStream::connect(address).unwrap();
             stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+                .set_read_timeout(Some(crate::test_wait::hang()))
                 .unwrap();
             let mut body = Vec::new();
             body.extend_from_slice(&196_608u32.to_be_bytes());
@@ -5871,6 +5890,7 @@ mod tests {
                 server.run().unwrap();
             })
             .unwrap();
+        let server = TestServer(Some(server));
         let (address, operations) = receiver.recv().unwrap();
         let mut control = TestClient::connect(address);
         control.query("CREATE SEQUENCE ids").unwrap();
@@ -6003,8 +6023,7 @@ mod tests {
             "every client step ran on a worker: {metrics}"
         );
         drop(control);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
         let _ = std::fs::remove_file(&config_path);
     }
 
@@ -6015,11 +6034,7 @@ mod tests {
     fn start_four_worker_server(
         test: &str,
         configure: fn(&mut crate::config::Config),
-    ) -> (
-        std::thread::JoinHandle<()>,
-        std::net::SocketAddr,
-        std::net::SocketAddr,
-    ) {
+    ) -> (TestServer, std::net::SocketAddr, std::net::SocketAddr) {
         let name = format!("pos3ql-{test}-{}", std::process::id());
         let (sender, receiver) = std::sync::mpsc::channel();
         let server = std::thread::Builder::new()
@@ -6069,7 +6084,7 @@ mod tests {
             })
             .unwrap();
         let (address, operations) = receiver.recv().unwrap();
-        (server, address, operations)
+        (TestServer(Some(server)), address, operations)
     }
 
     /// Waits until `count` sessions wait on a lock, as `pg_stat_activity`
@@ -6421,8 +6436,7 @@ mod tests {
             "23503"
         );
         drop(control);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// Readers share the SQL workers while a writer commits beside them: each
@@ -6520,8 +6534,7 @@ mod tests {
             "readers ran in shared steps: {metrics}"
         );
         drop(control);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// Commits wait for a free `commit_queue_slots` slot instead of
@@ -6568,8 +6581,7 @@ mod tests {
             (CLIENTS * COMMITS).to_string()
         );
         drop(control);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// A statement that resets protocol state (`DISCARD PLANS` from
@@ -6609,8 +6621,7 @@ mod tests {
         drop(waiter);
         drop(observer);
         drop(control);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// Logical replication output runs on the reactor between batches, on a
@@ -6655,8 +6666,7 @@ mod tests {
         assert_eq!(decoded, b"BRIC");
         drop(walsender);
         drop(control);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// CREATE SUBSCRIPTION connects to its publisher from the reactor; the
@@ -6681,8 +6691,7 @@ mod tests {
             assert_eq!(session.value("SELECT 1"), "1");
         }
         drop(session);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// Statements start beside commits that install: a reader or block that
@@ -6764,8 +6773,7 @@ mod tests {
             "t"
         );
         drop(control);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// A row trigger fired by a writing statement on a SQL worker runs, in
@@ -6877,8 +6885,7 @@ mod tests {
                 );
             }
             drop(control);
-            super::on_signal(libc::SIGTERM);
-            server.join().unwrap();
+            drop(server);
         }
     }
 
@@ -6952,8 +6959,7 @@ mod tests {
             }
         }
         drop(control);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// Referential actions fire the child's statement and row triggers on
@@ -7075,8 +7081,7 @@ mod tests {
                 );
             }
             drop(control);
-            super::on_signal(libc::SIGTERM);
-            server.join().unwrap();
+            drop(server);
         }
     }
 
@@ -7171,8 +7176,7 @@ mod tests {
             );
         }
         drop(control);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// A parent change through an updatable view, or on a table with rules
@@ -7215,8 +7219,7 @@ mod tests {
                 "{protocol}"
             );
         }
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// The child's BEFORE and AFTER, statement and row triggers of ON
@@ -7458,8 +7461,7 @@ mod tests {
                 }
             }
             drop(control);
-            super::on_signal(libc::SIGTERM);
-            server.join().unwrap();
+            drop(server);
         }
     }
 
@@ -7590,8 +7592,7 @@ mod tests {
                 );
             }
             drop(control);
-            super::on_signal(libc::SIGTERM);
-            server.join().unwrap();
+            drop(server);
         }
     }
 
@@ -7916,8 +7917,7 @@ mod tests {
                 }
             }
             drop(control);
-            super::on_signal(libc::SIGTERM);
-            server.join().unwrap();
+            drop(server);
         }
     }
 
@@ -8410,8 +8410,7 @@ mod tests {
                 }
             }
             drop(control);
-            super::on_signal(libc::SIGTERM);
-            server.join().unwrap();
+            drop(server);
         }
     }
 
@@ -8753,8 +8752,7 @@ mod tests {
                     control.query(statement).unwrap();
                 }
             }
-            super::on_signal(libc::SIGTERM);
-            server.join().unwrap();
+            drop(server);
         }
     }
 
@@ -8889,8 +8887,7 @@ mod tests {
                     control.query(statement).unwrap();
                 }
             }
-            super::on_signal(libc::SIGTERM);
-            server.join().unwrap();
+            drop(server);
         }
     }
 
@@ -8982,8 +8979,7 @@ mod tests {
                 control.query("DROP TABLE rw_log, rw_seen, rw_s").unwrap();
                 control.query("DROP FUNCTION rw_n, rw_obs, rw_odd").unwrap();
             }
-            super::on_signal(libc::SIGTERM);
-            server.join().unwrap();
+            drop(server);
         }
     }
 
@@ -9014,8 +9010,7 @@ mod tests {
             assert_eq!(rows, [[Some("0".to_owned())]], "round {round}");
         }
         drop(observer);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// A request whose first statement starts in a shared step and stops
@@ -9040,8 +9035,7 @@ mod tests {
                 .unwrap();
             assert_eq!(session.notices, [global, global], "round {round}");
         }
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// Loading PL/pgSQL is a session effect a statement retry does not
@@ -9123,8 +9117,7 @@ mod tests {
             reader.join().unwrap();
         }
         drop(control);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     /// Statements that prepare routine inputs (domain-typed SQL function
@@ -9202,8 +9195,7 @@ mod tests {
         }
         drop(session);
         drop(control);
-        super::on_signal(libc::SIGTERM);
-        server.join().unwrap();
+        drop(server);
     }
 
     #[test]

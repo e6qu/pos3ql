@@ -218,7 +218,9 @@ impl TableDefinitionImagePool {
         // SAFETY: each chain entry and independent pin owns one reference.
         let image = unsafe { (*cell.image.get()).assume_init_ref() };
         if image.references.fetch_sub(1, Ordering::Release) == 1 {
-            std::sync::atomic::fence(Ordering::Acquire);
+            // An acquire load, not a fence: it orders every holder's reads
+            // before the drop, as a fence does, and ThreadSanitizer sees it.
+            image.references.load(Ordering::Acquire);
             // The last reference releases metadata before publishing a free cell.
             unsafe { (*cell.image.get()).assume_init_drop() };
             self.occupied[index].store(false, Ordering::Release);

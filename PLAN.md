@@ -407,6 +407,14 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [ ] A scrollable cursor ordered by a non-column expression evaluates
   volatile output once per row (it re-evaluates it today); a row-locking
   cursor over a join locks as PostgreSQL does (per fetch today).
+- [ ] A `WHERE` evaluates its cheap conditions before its routine calls, as
+  PostgreSQL orders conditions by cost: in `x IN (SELECT t.g FROM t WHERE
+  t.g = s.g AND f())`, `f` runs once per outer row, not once per row of `t`.
+- [ ] A grouped query reads its input once: today `GROUP BY` sizes, keys and
+  aggregates its groups in separate scans of the input, each evaluating the
+  `WHERE` and join conditions again, so a volatile call there runs two or
+  three times per row (`SELECT max(g) FROM s WHERE f() GROUP BY g` calls `f`
+  three times per row of `s`; PostgreSQL once).
 - [ ] Calls in a `WITH` query that a materialized `INSERT ... SELECT` source
   reads more than once run per row as its first reader pulls the rows, and
   later readers reuse them, so the calls see rows the statement inserts

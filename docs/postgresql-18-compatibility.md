@@ -398,7 +398,8 @@ those workflows, not every library feature.
   generate_series(1, 5) g WHERE g(g) LIMIT 2` calls `g` and `f` twice each,
   and an `OFFSET` row runs its calls without being inserted. An uncorrelated
   subquery runs once before the first row. Sorts, windows, aggregates and
-  `DISTINCT` compute their input first, as in PostgreSQL. The same holds for
+  `DISTINCT` compute their input first, as in PostgreSQL; a grouped query's
+  output calls outside aggregates run as each group is inserted. The same holds for
   a data-modifying `WITH` query in a routine body, trigger or `DO` block,
   whose PL/pgSQL calls run as at top level. Calls in a `WITH` query the
   source reads more than once still run before the first row is inserted; so

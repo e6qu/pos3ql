@@ -320,7 +320,8 @@ resumed attempt in the write's row progress. The materialized query then
 stops at the window's last row when no per-row condition can reject a row. A
 condition stays in the materialized source where a sort, window or row lock
 needs the filtered rows first; aggregates, grouping and `DISTINCT` compute
-their input first, as in PostgreSQL. Not split: a `WITH` query the source
+their input first, as in PostgreSQL, and a grouped query's output calls
+outside aggregates run as each group is inserted. Not split: a `WITH` query the source
 reads more than once (it runs as the source materializes). A data-modifying
 `WITH` query run whole in a routine body keeps its own invocation log the
 same way.

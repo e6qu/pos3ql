@@ -8936,11 +8936,13 @@ mod tests {
             "INSERT INTO rw_log SELECT 'lexpr', g FROM rw_s WHERE rw_obs('lexpr') LIMIT (SELECT 1 + 1)",
             "INSERT INTO rw_log SELECT 'ordlim', g FROM rw_s WHERE rw_obs('ordlim') ORDER BY g DESC LIMIT 2",
             "INSERT INTO rw_log SELECT 'joinlim', s.g FROM rw_s s JOIN rw_s t ON s.g = t.g AND rw_obs('joinlim') LIMIT 2",
+            "INSERT INTO rw_log SELECT 'grouped', rw_n() FROM rw_s GROUP BY g % 2 ORDER BY g % 2",
+            "INSERT INTO rw_log SELECT 'grouplim', rw_n() FROM rw_s GROUP BY g ORDER BY g OFFSET 1 LIMIT 1",
         ];
         let finals = [
             (
                 "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM rw_log",
-                "corrcase -1, corr 0, corr 1, corrwhere 1, exists 1, gswhere 1, joinlim 1, lexpr 1, limit 1, limitodd 1, ulimit 1, ulimit 1, corr 2, corrwhere 2, exists 2, gswhere 2, joinlim 2, lexpr 2, limit 2, notexists 2, offset 2, ordlim 2, ulimit 2, corrwhere 3, exists 3, ordlim 3, ulimit 3, corrscan 10, corrscan 10, corrscan 10, uncorr 13, uncorr 13, uncorr 13, dcorr 16, dcorr 17, dcorr 18, corrcase 19, corrcase 21, limitout 26, limitout 27, rlimit 32, rlimit 33, rwlimit 34, gs 35, gs 36, tbl 37, tbl 38, gsoff 39, gsoff 40, gsboth 43, gsboth 44, lnull 45, lnull 46, lnull 47, lall 48, lall 49, lall 50",
+                "corrcase -1, corr 0, corr 1, corrwhere 1, exists 1, gswhere 1, joinlim 1, lexpr 1, limit 1, limitodd 1, ulimit 1, ulimit 1, corr 2, corrwhere 2, exists 2, gswhere 2, joinlim 2, lexpr 2, limit 2, notexists 2, offset 2, ordlim 2, ulimit 2, corrwhere 3, exists 3, ordlim 3, ulimit 3, corrscan 10, corrscan 10, corrscan 10, uncorr 13, uncorr 13, uncorr 13, dcorr 16, dcorr 17, dcorr 18, corrcase 19, corrcase 21, limitout 26, limitout 27, rlimit 32, rlimit 33, rwlimit 34, gs 35, gs 36, tbl 37, tbl 38, gsoff 39, gsoff 40, gsboth 43, gsboth 44, lnull 45, lnull 46, lnull 47, lall 48, lall 49, lall 50, grouped 57, grouped 58, grouplim 59",
             ),
             (
                 "SELECT string_agg(tag || ' ' || a, ', ' ORDER BY a, tag) FROM rw_seen",

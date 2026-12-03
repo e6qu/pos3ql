@@ -33,9 +33,9 @@ INSERT INTO t (a, s) SELECT g(g), f('5') FROM generate_series(1, 2) g RETURNING 
 INSERT INTO t (a, c) SELECT max(g), cnt() FROM generate_series(1, 4) g GROUP BY g % 2 ORDER BY 1 RETURNING a, c;
 INSERT INTO t (a, c) SELECT g, cnt() FROM generate_series(1, 3) g ORDER BY 2 RETURNING a, c;
 INSERT INTO t (a, c) SELECT g, cnt() FROM generate_series(1, 5) g LIMIT 2 RETURNING a, c;
-INSERT INTO t (a, c) SELECT g, cnt() FROM generate_series(1, 5) g OFFSET 2 LIMIT 2 RETURNING a, c;
-INSERT INTO t (a, c) SELECT g, 0 FROM generate_series(1, 5) g WHERE cnt() >= 0 LIMIT 2 RETURNING a, c;
-INSERT INTO t (a, c) SELECT g, (SELECT cnt() + g * 0) FROM generate_series(1, 2) g RETURNING a, c;
+INSERT INTO t (a, c) SELECT g + 40, cnt() FROM generate_series(1, 5) g OFFSET 2 LIMIT 2 RETURNING a, c;
+INSERT INTO t (a, c) SELECT g + 50, 0 FROM generate_series(1, 5) g WHERE cnt() >= 0 LIMIT 2 RETURNING a, c;
+INSERT INTO t (a, c) SELECT g + 60, (SELECT cnt() + g * 0) FROM generate_series(1, 2) g RETURNING a, c;
 INSERT INTO t (a, c) SELECT g, CASE WHEN g > 1 THEN cnt() ELSE 0 END FROM generate_series(1, 2) g RETURNING a, c;
 INSERT INTO t (a, s) SELECT g, f(g)::int FROM generate_series(1, 2) g;
 INSERT INTO t (a, s) SELECT g, cnt() FROM generate_series(1, 2) g RETURNING a, s;

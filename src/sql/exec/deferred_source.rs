@@ -975,7 +975,8 @@ impl<'a> Split<'_, 'a> {
 
     /// Splits a `SELECT` whose rows the source materializes. Its output
     /// calls run per row; so do its conditions' calls when nothing computes
-    /// the rows as a whole first (ordering, limits, windows, row locks).
+    /// the rows as a whole first (ordering, grouping, limits, windows, row
+    /// locks).
     fn leaf(
         &mut self,
         select: &'a Select<'a>,
@@ -986,9 +987,6 @@ impl<'a> Split<'_, 'a> {
         if select.set_body.is_some()
             || select.distinct
             || !select.distinct_on.is_empty()
-            || !select.grouping_sets.is_empty()
-            || !select.group_by.is_empty()
-            || select.having.is_some()
             || (!alone
                 && (!select.order_by.is_empty()
                     || select.limit.is_some()
@@ -996,23 +994,37 @@ impl<'a> Split<'_, 'a> {
         {
             return Ok(false);
         }
+        // A grouped query's `WHERE`, `HAVING` and aggregate inputs run before
+        // its first group; its output list runs as each group is read.
+        if let Some(having) = select.having
+            && volatile_user_call(having, storage, txid)?
+        {
+            return Ok(false);
+        }
+        let mut grouped = !select.group_by.is_empty()
+            || !select.grouping_sets.is_empty()
+            || select.having.is_some();
         let mut windows = !select.windows.is_empty();
         for item in select.items {
             let SelectItem::Expr { expression, .. } = item else {
                 return Ok(false);
             };
-            // An aggregate's input runs for every row before the first
-            // group; a set-returning call expands the output list into
+            // A call in an aggregate's input runs for every row before the
+            // first group; a set-returning call expands the output list into
             // several rows.
-            if crate::sql::query::expression_has_aggregate_use(expression, storage, txid)
+            let aggregate =
+                crate::sql::query::expression_has_aggregate_use(expression, storage, txid);
+            if (aggregate && volatile_user_call(expression, storage, txid)?)
                 || set_returning_user_call(expression, storage, txid)?
                 || crate::sql::query::expression_has_project_set(expression, storage, txid)
             {
                 return Ok(false);
             }
+            grouped |= aggregate;
             windows |= calls_window(expression)?;
         }
         let ordered = windows
+            || grouped
             || self.limited
             || !select.order_by.is_empty()
             || select.limit.is_some()

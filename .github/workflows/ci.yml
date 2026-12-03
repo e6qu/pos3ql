@@ -387,11 +387,14 @@ jobs:
       fail-fast: false
       matrix:
         shard: [workers, storage-rows, storage-tables, storage-types, storage, runtime,
-                connection-0-of-6, connection-1-of-6, connection-2-of-6, connection-3-of-6,
-                connection-4-of-6, connection-5-of-6]
+                connection-0-of-8, connection-1-of-8, connection-2-of-8, connection-3-of-8,
+                connection-4-of-8, connection-5-of-8, connection-6-of-8, connection-7-of-8]
     env:
       NATIVE_TARGET: aarch64-unknown-linux-gnu
-      TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1
+      # The allocator returns null for an impossible size, as the system
+      # allocator does; pos3ql reports that as a named error.
+      TSAN_OPTIONS: halt_on_error=1 second_deadlock_stack=1 allocator_may_return_null=1
+      POS3QL_TEST_HANG_SECONDS: 300
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -446,12 +449,12 @@ jobs:
                               --test-threads=2) ;;
             runtime) filters=(mem:: store:: checkpoint:: object_store:: pg:: --skip pg::conn::
                               --test-threads=2) ;;
-            # Connection tests take about 50 seconds each instrumented, so
-            # each shard runs every sixth of them.
-            connection-*-of-6)
+            # Connection tests take about 40 seconds each instrumented, and
+            # some several minutes, so each shard runs every eighth of them.
+            connection-*-of-8)
               part=${shard#connection-}
               mapfile -t filters < <("$binary" --list | sed -n 's/: test$//p' \
-                | grep '^pg::conn::' | awk -v i="${part%-of-*}" 'NR % 6 == i')
+                | grep '^pg::conn::' | awk -v i="${part%-of-*}" 'NR % 8 == i')
               if (( ${#filters[@]} == 0 )); then
                 echo "connection shard $part selected no tests" >&2
                 exit 1

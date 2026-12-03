@@ -251,17 +251,26 @@ impl Drop for SqlWorkers {
     }
 }
 
-/// Aborts the process when a step unwinds: the reactor waiting for the
-/// batch could otherwise never learn that the step ended. Release builds
-/// abort on panic already; this gives test builds the same outcome.
-struct AbortOnUnwind;
-
-impl Drop for AbortOnUnwind {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            std::process::abort();
-        }
+/// Aborts the process when a step panics: the reactor waiting for the batch
+/// could otherwise never learn that the step ended. Release builds abort on
+/// panic already; this gives test builds the same outcome. The message goes
+/// straight to standard error, because a test harness captures the panic
+/// hook's output and loses it when the process aborts.
+fn abort_after_step_panic(payload: &(dyn core::any::Any + Send)) -> ! {
+    let message = payload
+        .downcast_ref::<&'static str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("non-text panic payload");
+    for part in [
+        "pos3ql: SQL worker step panicked: ".as_bytes(),
+        message.as_bytes(),
+        b"; aborting\n",
+    ] {
+        // SAFETY: writes initialized bytes to the process's standard error.
+        unsafe { libc::write(2, part.as_ptr().cast(), part.len()) };
     }
+    std::process::abort();
 }
 
 fn work(shared: &'static Shared, index: usize) {
@@ -302,8 +311,7 @@ fn work(shared: &'static Shared, index: usize) {
         };
         worker.state.store(RUNNING, Ordering::Release);
         let started = Instant::now();
-        {
-            let abort = AbortOnUnwind;
+        let outcome = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
             // The reactor waits in `run_batch` until `remaining` reaches zero,
             // so the step outlives every use here.
             let exclusive =
@@ -319,7 +327,9 @@ fn work(shared: &'static Shared, index: usize) {
                 crate::storage::key_claims::release_all();
                 worker.shared_steps.fetch_add(1, Ordering::Relaxed);
             }
-            core::mem::forget(abort);
+        }));
+        if let Err(payload) = outcome {
+            abort_after_step_panic(&*payload);
         }
 
         let elapsed = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);

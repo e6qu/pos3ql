@@ -822,6 +822,13 @@ impl<T> Clone for SharedSlice<T> {
         let prior = pool.references[reservation.slot].fetch_add(1, Ordering::Relaxed);
         // Match Arc's infallible retain boundary; never wrap into a reusable cell.
         if prior == 0 || prior >= isize::MAX as usize {
+            let message: &[u8] = if prior == 0 {
+                b"pos3ql: shared allocation retained after its release; aborting\n"
+            } else {
+                b"pos3ql: shared allocation reference count overflow; aborting\n"
+            };
+            // SAFETY: writes initialized bytes to the process's standard error.
+            unsafe { libc::write(2, message.as_ptr().cast(), message.len()) };
             std::process::abort();
         }
         Self {

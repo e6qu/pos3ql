@@ -96,12 +96,18 @@ struct Slot {
     origin: PreparedOrigin,
     kind: super::ProtocolStatement,
     image: InputImage,
-    /// Source text when it differs from the statement, statement text,
-    /// parameter type OIDs, result type OIDs, then bound type inputs. All
-    /// share the slot's configured `prepared_bytes` reservation.
+    /// Source text when it differs from the statement, statement text unless
+    /// the source holds it, parameter type OIDs, result type OIDs, then bound
+    /// type inputs. All share the slot's configured `prepared_bytes`
+    /// reservation.
     data: FixedBuf,
     source_len: usize,
+    /// Where the statement text starts: inside the source when the source
+    /// holds it, else just after the source.
+    text_start: usize,
     text_len: usize,
+    /// Where the parameter type OIDs start, after the stored texts.
+    parameters_start: usize,
     n_params: usize,
     n_results: Option<usize>,
     input_bytes: usize,
@@ -115,11 +121,11 @@ struct Slot {
 
 impl Slot {
     fn text_start(&self) -> usize {
-        self.source_len
+        self.text_start
     }
 
     fn parameters_start(&self) -> usize {
-        self.source_len + self.text_len
+        self.parameters_start
     }
 
     fn results_start(&self) -> usize {
@@ -330,7 +336,9 @@ impl SqlPreparedPool {
                 image: InputImage::Prepared,
                 data: FixedBuf::new(budget, "prepared_data", config.prepared_bytes)?,
                 source_len: 0,
+                text_start: 0,
                 text_len: 0,
+                parameters_start: 0,
                 n_params: 0,
                 n_results: None,
                 input_bytes: 0,
@@ -429,9 +437,22 @@ impl SqlPreparedPool {
                 "too many prepared statements (max_prepared)"
             ));
         };
+        // PostgreSQL keeps the whole query string a SQL PREPARE came from;
+        // the statement's own text is a slice of it, stored once.
+        let text_in_source = (!source.is_empty())
+            .then(|| {
+                let start = (new.text.as_ptr() as usize).checked_sub(source.as_ptr() as usize)?;
+                (start + new.text.len() <= source.len()).then_some(start)
+            })
+            .flatten();
+        let stored_text = if text_in_source.is_some() {
+            ""
+        } else {
+            new.text
+        };
         if source
             .len()
-            .saturating_add(new.text.len())
+            .saturating_add(stored_text.len())
             .saturating_add(new.parameter_types.len().saturating_mul(4))
             .saturating_add(results.len().saturating_mul(4))
             .saturating_add(inputs.len())
@@ -450,7 +471,7 @@ impl SqlPreparedPool {
             "capacity checked above"
         );
         assert!(
-            slot.data.append(new.text.as_bytes()),
+            slot.data.append(stored_text.as_bytes()),
             "capacity checked above"
         );
         for type_oid in new.parameter_types.iter().chain(results) {
@@ -467,7 +488,9 @@ impl SqlPreparedPool {
         slot.kind = new.kind;
         slot.image = image;
         slot.source_len = source.len();
+        slot.text_start = text_in_source.unwrap_or(source.len());
         slot.text_len = new.text.len();
+        slot.parameters_start = source.len() + stored_text.len();
         slot.n_params = new.parameter_types.len();
         slot.n_results = new.result_types.map(<[i32]>::len);
         slot.input_bytes = inputs.len();
@@ -1117,5 +1140,36 @@ mod tests {
         pool.set_portal_references(|_| false);
         assert!(pool.remove("kept"));
         assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn a_statement_inside_its_query_string_is_stored_once() {
+        let mut pool = pool(1, 1);
+        let capacity = pool.slots[0].data.capacity();
+        // The query string fills the slot but for the type OIDs; its
+        // statement, a slice of it, takes no further room.
+        let mut source = "SELECT $1; ".to_string();
+        source.push_str(&"-".repeat(capacity - source.len() - 8));
+        let text = &source[..9];
+        let stored = pool
+            .store(NewPrepared {
+                source: &source,
+                ..statement("whole", PreparedOrigin::Sql, text)
+            })
+            .unwrap();
+        let prepared = pool.statement(stored);
+        assert_eq!(prepared.source, source);
+        assert_eq!(prepared.text, "SELECT $1");
+        assert_eq!(prepared.parameter_types.iter().collect::<Vec<_>>(), [23]);
+        assert!(pool.remove("whole"));
+        // A query string one byte longer exceeds `prepared_bytes`, loudly.
+        source.push('-');
+        let refused = pool
+            .store(NewPrepared {
+                source: &source,
+                ..statement("whole", PreparedOrigin::Sql, &source[..9])
+            })
+            .unwrap_err();
+        assert_eq!(refused.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
     }
 }

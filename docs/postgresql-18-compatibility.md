@@ -347,7 +347,10 @@ those workflows, not every library feature.
   emits) also stops the foreign keys' `RI_ConstraintTrigger_*` checks on a
   referencing table or actions on a referenced one; other roles get `42501`
   (`permission denied: "RI_ConstraintTrigger_c_..." is a system trigger`),
-  and `USER` leaves them alone. A view's
+  and `USER` leaves them alone. The internal `PK_ConstraintTrigger_*` and
+  `Unique_ConstraintTrigger_*` triggers of deferrable keys always run their
+  recheck: switching them off (or to `REPLICA` or `ALWAYS`) is refused with
+  `0A000`. A view's
   `INSTEAD OF` trigger that does not fire leaves the row unwritten without an
   error.
 - Writing through an automatically updatable view into a view below it that
@@ -629,7 +632,9 @@ those workflows, not every library feature.
   naming a table read again in a nested query `t_1` and printing the current
   names of renamed tables, functions, types and enum values; a shape the
   deparser does not cover fails with `0A000` (`deparsing the query of view
-  "v" is not supported`). In a
+  "v" is not supported`). A system view prints PostgreSQL 18.6's own plain
+  and pretty text; its pretty text with a wrap column other than 0 or 1
+  fails with `0A000`. In a
   `BEGIN ATOMIC` body only a `SELECT` of expressions without `FROM` is
   deparsed; other statements print as written. A `FROM` function returning
   `record` with a column definition list is accepted only for the

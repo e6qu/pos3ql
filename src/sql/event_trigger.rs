@@ -543,11 +543,11 @@ enum EventObjectRef {
     ViewArrayType(u16),
     ViewRule(u16),
     MatviewRule(u16),
-    /// A foreign key's internal RI trigger on `table`.
-    ForeignKeyTrigger {
+    /// A constraint's internal trigger on `table`.
+    InternalTrigger {
         table: u16,
         oid: i32,
-        action: bool,
+        kind: InternalTriggerKind,
     },
     /// A row trigger's clone on a partition of its table.
     PartitionTrigger {
@@ -743,11 +743,16 @@ impl EventObjectRef {
                 rule.address_name_count = 3;
                 rule
             }
-            Self::ForeignKeyTrigger { table, oid, action } => {
+            Self::InternalTrigger { table, oid, kind } => {
                 let name = crate::stack_format!(
                     64,
-                    "RI_ConstraintTrigger_{}_{}",
-                    if action { "a" } else { "c" },
+                    "{}_{}",
+                    match kind {
+                        InternalTriggerKind::ForeignKeyAction => "RI_ConstraintTrigger_a",
+                        InternalTriggerKind::ForeignKeyCheck => "RI_ConstraintTrigger_c",
+                        InternalTriggerKind::PrimaryKey => "PK_ConstraintTrigger",
+                        InternalTriggerKind::Unique => "Unique_ConstraintTrigger",
+                    },
                     oid
                 );
                 let table = storage.table_def(usize::from(table), txid);
@@ -2501,7 +2506,20 @@ fn address_candidate(
     names: &[&str],
     arguments: &[&str],
 ) -> Result<Option<(i32, i32, i32)>, SqlError> {
-    let object = reference.materialize(storage, txid)?;
+    Ok(address_matches(
+        reference.materialize(storage, txid)?,
+        object_type,
+        names,
+        arguments,
+    ))
+}
+
+fn address_matches(
+    object: EventObject,
+    object_type: &str,
+    names: &[&str],
+    arguments: &[&str],
+) -> Option<(i32, i32, i32)> {
     let matches = object.object_type.as_str() == object_type
         && object.address_name_count == names.len()
         && object.address_arg_count == arguments.len()
@@ -2513,7 +2531,7 @@ fn address_candidate(
             .iter()
             .zip(arguments)
             .all(|(stored, requested)| stored.as_str() == *requested);
-    Ok(matches.then_some((object.class_id, object.object_id, object.sub_id)))
+    matches.then_some((object.class_id, object.object_id, object.sub_id))
 }
 
 /// Resolve the unquoted address components emitted by
@@ -2662,6 +2680,25 @@ pub(crate) fn catalog_object_address(
         );
         if object.object_type.as_str() == object_type && names == [name] && arguments.is_empty() {
             return Ok((object.class_id, object.object_id, object.sub_id));
+        }
+    }
+    // The rules and not-null constraints of `pg_catalog`'s relations.
+    if names.len() == 3 && names[0] == "pg_catalog" {
+        if object_type == "rule" {
+            for rule in catalog::builtin_rules() {
+                if let Some(address) =
+                    address_matches(builtin_rule_object(rule)?, object_type, names, arguments)
+                {
+                    return Ok(address);
+                }
+            }
+        }
+        if object_type == "table constraint"
+            && let Some(relation) = catalog::catalog_relation_oid(names[1])
+            && let Some(oid) = catalog::system_not_null_constraint_oid(relation, names[2])
+            && arguments.is_empty()
+        {
+            return Ok((catalog::PG_CONSTRAINT_OID, oid, 0));
         }
     }
 
@@ -3046,6 +3083,34 @@ fn type_object_ref(storage: &Storage, txid: u32, object_id: i32) -> Option<Event
 }
 
 /// A system catalog or system view of `pg_catalog`, or one of its columns.
+/// A rule PostgreSQL creates on a `pg_catalog` relation.
+fn builtin_rule_object(rule: &catalog::BuiltinRule) -> Result<EventObject, SqlError> {
+    let relation = catalog::catalog_relation_name(rule.relation)
+        .ok_or_else(|| catalog_lookup_failed(catalog::PG_CLASS_OID, rule.relation))?;
+    let mut identity = EventIdentity::new();
+    write!(
+        identity,
+        "{} on {}",
+        identifier(rule.name).as_str(),
+        qualified("pg_catalog", relation)?.as_str()
+    )
+    .map_err(|_| graph_full())?;
+    let mut object = base_object(
+        catalog::PG_REWRITE_OID,
+        rule.oid,
+        "rule",
+        None,
+        None,
+        identity,
+        false,
+    );
+    object.address_names[0] = StackStr::from_str("pg_catalog");
+    object.address_names[1] = StackStr::from_str(relation);
+    object.address_names[2] = StackStr::from_str(rule.name);
+    object.address_name_count = 3;
+    Ok(object)
+}
+
 fn catalog_relation_object(object_id: i32, sub_id: i32) -> Option<Result<EventObject, SqlError>> {
     let relation = catalog::catalog_relation_by_oid(object_id)?;
     let kind = match relation.kind {
@@ -3447,6 +3512,9 @@ fn existing_catalog_object(
             }
         }
         catalog::PG_REWRITE_OID => {
+            if let Some(rule) = catalog::builtin_rule(object_id).filter(|_| sub_id == 0) {
+                return builtin_rule_object(rule);
+            }
             if let Some(slot) = storage.matview_slot_by_rule_oid(object_id, txid) {
                 EventObjectRef::MatviewRule(u16::try_from(slot).map_err(|_| graph_full())?)
             } else {
@@ -5169,10 +5237,14 @@ fn foreign_key_trigger_object(
                 if key.trigger_oid(trigger) != Some(oid) {
                     continue;
                 }
-                return Ok(Some(EventObjectRef::ForeignKeyTrigger {
+                return Ok(Some(EventObjectRef::InternalTrigger {
                     table: slot(if action { referenced } else { table })?,
                     oid,
-                    action,
+                    kind: if action {
+                        InternalTriggerKind::ForeignKeyAction
+                    } else {
+                        InternalTriggerKind::ForeignKeyCheck
+                    },
                 }));
             }
             for clone in definition.keyed_fkey_clones() {
@@ -5186,16 +5258,39 @@ fn foreign_key_trigger_object(
                     && clone.partition.slot() < storage.table_count()
                     && storage.table_position(clone.partition.slot()) == clone.partition
                 {
-                    return Ok(Some(EventObjectRef::ForeignKeyTrigger {
+                    return Ok(Some(EventObjectRef::InternalTrigger {
                         table: slot(clone.partition.slot())?,
                         oid,
-                        action: true,
+                        kind: InternalTriggerKind::ForeignKeyAction,
                     }));
                 }
             }
         }
+        if let Some(trigger) = definition
+            .deferrable_key_triggers()
+            .find(|trigger| trigger.oid() == oid)
+        {
+            return Ok(Some(EventObjectRef::InternalTrigger {
+                table: slot(table)?,
+                oid,
+                kind: if trigger.primary {
+                    InternalTriggerKind::PrimaryKey
+                } else {
+                    InternalTriggerKind::Unique
+                },
+            }));
+        }
     }
     Ok(None)
+}
+
+/// Which constraint owns an internal trigger, which names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InternalTriggerKind {
+    ForeignKeyAction,
+    ForeignKeyCheck,
+    PrimaryKey,
+    Unique,
 }
 
 fn partition_trigger_object(

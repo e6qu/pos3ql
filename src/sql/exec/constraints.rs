@@ -4104,39 +4104,34 @@ fn missing_parent_key(
 
 /// The name of the trigger PostgreSQL creates for the deferrable unique or
 /// exclusion key `name`, which orders the key's recheck among the row's AFTER
-/// triggers. Its number is the constraint's OID, which keeps creation order.
+/// triggers: its `pg_trigger` name.
 fn key_recheck_trigger_name<Definition0: crate::storage::DefinitionBacking>(
     def: &crate::storage::TableDefinition<Definition0>,
     name: SqlName,
 ) -> Result<SqlName, SqlError> {
-    let (primary, identity) = def
+    let identity = def
         .uniques()
         .iter()
         .find(|key| key.name == name)
-        .map(|key| (key.kind.is_primary(), key.identity))
+        .map(|key| key.identity)
         .or_else(|| {
             def.exclusions()
                 .iter()
                 .find(|constraint| constraint.name == name)
-                .map(|constraint| (false, constraint.identity))
+                .map(|constraint| constraint.identity)
         })
-        .and_then(|(primary, identity)| Some((primary, identity?)))
+        .flatten();
+    let trigger = def
+        .deferrable_key_triggers()
+        .find(|trigger| Some(trigger.constraint) == identity)
         .ok_or_else(|| {
             sql_err!(
                 sqlstate::INTERNAL_ERROR,
-                "deferrable key \"{}\" has no constraint identity",
+                "deferrable key \"{}\" has no recheck trigger",
                 name.as_str()
             )
         })?;
-    SqlName::parse(
-        crate::stack_format!(
-            64,
-            "{}_ConstraintTrigger_{}",
-            if primary { "PK" } else { "Unique" },
-            identity.oid()
-        )
-        .as_str(),
-    )
+    SqlName::parse(trigger.name().as_str())
 }
 
 /// The key `foreign_key` of `table` is attached to at the top of its

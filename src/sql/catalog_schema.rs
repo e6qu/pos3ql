@@ -476,6 +476,8 @@ pub(super) fn definition(name: &str, information_schema: bool) -> Option<SynthDe
             ("ev_type", ColType::Char),
             ("ev_enabled", ColType::Char),
             ("is_instead", ColType::Bool),
+            ("ev_qual", ColType::PgNodeTree),
+            ("ev_action", ColType::PgNodeTree),
         ],
         (false, "pg_available_extensions") => &[
             ("name", ColType::Name),

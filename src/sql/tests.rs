@@ -15,6 +15,7 @@ mod bound_definition_renames;
 mod bound_definitions_recovery;
 mod builtin_aggregate_resolution;
 mod builtin_argument_binding;
+mod builtin_catalog_objects;
 mod builtin_routine_changes;
 mod builtin_routine_comments;
 mod cache_space_waits;

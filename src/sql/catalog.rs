@@ -120,8 +120,36 @@ mod routines;
 mod builtin_properties;
 #[path = "catalog_conversions.rs"]
 mod conversions;
+#[path = "catalog_rewrite_rules.rs"]
+mod rewrite_rules;
 #[path = "catalog_system_constraints.rs"]
 mod system_constraints;
+
+pub(crate) use rewrite_rules::BuiltinRule;
+
+/// The rules PostgreSQL creates on `pg_catalog`'s relations, in OID order.
+pub(crate) fn builtin_rules() -> &'static [BuiltinRule] {
+    rewrite_rules::BUILTIN_RULES
+}
+
+/// The built-in rule numbered `oid`.
+pub(crate) fn builtin_rule(oid: i32) -> Option<&'static BuiltinRule> {
+    let rules = rewrite_rules::BUILTIN_RULES;
+    rules
+        .binary_search_by_key(&oid, |rule| rule.oid)
+        .ok()
+        .map(|index| &rules[index])
+}
+
+/// The query of the `pg_catalog` view `relation`, without the leading space
+/// and final semicolon `pg_get_viewdef` prints.
+pub(crate) fn builtin_view_query(relation: i32) -> Option<&'static str> {
+    let name = catalog_relation_name(relation)?;
+    view_definitions::DEFINITIONS
+        .iter()
+        .find_map(|(candidate, sql)| (*candidate == name).then_some(*sql))
+        .map(|sql| sql.trim_start().trim_end_matches(';'))
+}
 #[path = "catalog_type_io.rs"]
 mod type_io;
 #[path = "catalog_type_rows.rs"]
@@ -136,6 +164,15 @@ pub(crate) fn system_not_null_constraint(oid: i32) -> Option<(&'static str, i32,
     rows.binary_search_by_key(&oid, |&(candidate, ..)| candidate)
         .ok()
         .map(|index| (rows[index].1, rows[index].2, rows[index].3))
+}
+
+/// The not-null constraint `name` of the system catalog `relation`.
+pub(crate) fn system_not_null_constraint_oid(relation: i32, name: &str) -> Option<i32> {
+    system_constraints::SYSTEM_NOT_NULL_CONSTRAINTS
+        .iter()
+        .find_map(|&(oid, candidate, owner, _)| {
+            (owner == relation && candidate == name).then_some(oid)
+        })
 }
 
 /// The built-in conversion `pg_catalog.name`.
@@ -7005,7 +7042,7 @@ pub(crate) fn catalog_relation(
     Some(relation)
 }
 
-fn catalog_relation_oid(name: &str) -> Option<i32> {
+pub(crate) fn catalog_relation_oid(name: &str) -> Option<i32> {
     catalog_relation(name).map(|relation| relation.oid)
 }
 
@@ -13552,6 +13589,118 @@ fn write_routine_config_value(output: &mut impl core::fmt::Write, name: &str, va
     }
 }
 
+/// `pg_get_triggerdef` of a constraint's internal trigger, from its
+/// `pg_trigger` row: always an AFTER ... FOR EACH ROW constraint trigger.
+fn internal_trigger_def_text<'a>(
+    storage: &Storage,
+    txid: u32,
+    oid: i32,
+    pretty: bool,
+    arena: &'a Arena,
+) -> Result<Option<&'a str>, SqlError> {
+    use core::fmt::Write;
+    let triggers = pg_trigger(storage, txid, TableSelection::All, arena)?;
+    let field = |name: &str| {
+        triggers
+            .def
+            .column_index(name)
+            .expect("pg_trigger column exists")
+    };
+    let integer = |value: Datum| match value {
+        Datum::Int4(value) => Ok(value),
+        Datum::Oid(value) => Ok(value as i32),
+        Datum::Int2(value) => Ok(i32::from(value)),
+        _ => Err(sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "invalid internal trigger row"
+        )),
+    };
+    let Some(values) = triggers.rows.iter().find(|values| {
+        integer(values[field("oid")]).is_ok_and(|candidate| candidate == oid)
+            && values[field("tgisinternal")] == Datum::Bool(true)
+    }) else {
+        return Ok(None);
+    };
+    let relation_name = |relation: i32, qualify: bool| -> Result<StackStr<264>, SqlError> {
+        let slot = (0..storage.table_count())
+            .find(|&slot| {
+                storage.table_slot_visible_to(slot, txid)
+                    && user_table_oid(storage, slot) == relation
+            })
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "cache lookup failed for relation {}",
+                    relation
+                )
+            })?;
+        let definition = storage.table_def(slot, txid);
+        let visible = storage.resolve_relation(None, definition.name.as_str(), txid)
+            == Some(crate::storage::ResolvedRelation::Table(slot));
+        let mut name = StackStr::<264>::new();
+        if qualify || !visible {
+            write_identifier(&mut name, definition.schema.as_str());
+            let _ = name.write_char('.');
+        }
+        write_identifier(&mut name, definition.name.as_str());
+        Ok(name)
+    };
+    let trigger_type = integer(values[field("tgtype")])?;
+    let mut output = StackStr::<1024>::new();
+    let _ = output.write_str("CREATE CONSTRAINT TRIGGER ");
+    write_identifier(&mut output, view_rows::string(values[field("tgname")])?);
+    let _ = output.write_str(" AFTER");
+    let mut events = 0;
+    for (bit, event) in [(4, "INSERT"), (8, "DELETE"), (16, "UPDATE")] {
+        if trigger_type & bit != 0 {
+            let _ = write!(output, "{}{event}", if events == 0 { " " } else { " OR " });
+            events += 1;
+        }
+    }
+    let _ = write!(
+        output,
+        " ON {} ",
+        relation_name(integer(values[field("tgrelid")])?, !pretty)?.as_str()
+    );
+    let constrained = integer(values[field("tgconstrrelid")])?;
+    if constrained != 0 {
+        let _ = write!(
+            output,
+            "FROM {} ",
+            relation_name(constrained, false)?.as_str()
+        );
+    }
+    let _ = write!(
+        output,
+        "{}DEFERRABLE INITIALLY {} FOR EACH ROW EXECUTE FUNCTION {}()",
+        if values[field("tgdeferrable")] == Datum::Bool(true) {
+            ""
+        } else {
+            "NOT "
+        },
+        if values[field("tginitdeferred")] == Datum::Bool(true) {
+            "DEFERRED"
+        } else {
+            "IMMEDIATE"
+        },
+        routine_name_by_oid(
+            storage,
+            txid,
+            integer(values[field("tgfoid")])?,
+            false,
+            arena
+        )?
+        .ok_or_else(|| sql_err!(sqlstate::INTERNAL_ERROR, "invalid internal trigger routine"))?
+    );
+    if output.is_truncated() {
+        return Err(arena_full());
+    }
+    arena
+        .alloc_str(output.as_str())
+        .map(Some)
+        .map_err(|_| arena_full())
+}
+
 pub fn trigger_def_text<'a>(
     storage: &Storage,
     txid: u32,
@@ -13589,7 +13738,7 @@ pub fn trigger_def_text<'a>(
         }
     }
     let Some((trigger, render_target)) = found else {
-        return Ok(None);
+        return internal_trigger_def_text(storage, txid, oid, pretty, arena);
     };
     let mut output = StackStr::<8192>::new();
     use core::fmt::Write;
@@ -14348,9 +14497,32 @@ pub(crate) fn view_def_text_pretty<'a>(
     arena: &'a Arena,
 ) -> Result<Option<&'a str>, SqlError> {
     if let Some(name) = catalog_relation_name(oid) {
-        return Ok(view_definitions::DEFINITIONS
+        let Some(sql) = view_definitions::DEFINITIONS
             .iter()
-            .find_map(|(candidate, sql)| (*candidate == name).then_some(*sql)));
+            .find_map(|(candidate, sql)| (*candidate == name).then_some(*sql))
+        else {
+            return Ok(None);
+        };
+        if !layout.pretty {
+            return Ok(Some(sql));
+        }
+        // PostgreSQL's pretty text of a built-in view, which breaks before
+        // every output column; a wider wrap column is not shipped.
+        if !(0..=1).contains(&layout.wrap_column) {
+            return Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "pg_get_viewdef of built-in view \"{}\" with wrap column {} is not supported",
+                name,
+                layout.wrap_column
+            ));
+        }
+        return Ok(Some(
+            builtin_rules()
+                .iter()
+                .find(|rule| rule.relation == oid && rule.name == "_RETURN")
+                .and_then(|rule| rule.pretty_query)
+                .unwrap_or(sql),
+        ));
     }
     for slot in 0..storage.table_count() {
         if !storage.table_slot_visible_to(slot, txid) {
@@ -26042,7 +26214,9 @@ fn pg_trigger<'a>(
         .filter(|slot| storage.table_slot_visible_to(*slot, txid))
         .map(|slot| {
             let definition = storage.table_def(slot, txid);
-            definition.fkeys().len() * 4 + definition.fkey_clones().len() * 2
+            definition.fkeys().len() * 4
+                + definition.fkey_clones().len() * 2
+                + definition.deferrable_key_triggers().count()
         })
         .sum::<usize>();
     let user_trigger_rows = storage
@@ -26070,6 +26244,38 @@ fn pg_trigger<'a>(
             continue;
         }
         let child = storage.table_def(child_slot, txid);
+        for trigger in child.deferrable_key_triggers() {
+            if count == rows.len() {
+                return Err(catalog_capacity_exceeded("pg_trigger"));
+            }
+            // AFTER INSERT OR UPDATE FOR EACH ROW, running unique_key_recheck.
+            rows[count] = row(
+                &[
+                    Datum::Int4(PG_TRIGGER_OID),
+                    Datum::Int4(trigger.oid()),
+                    Datum::Int4(user_table_oid(storage, child_slot)),
+                    Datum::Int4(0),
+                    text(trigger.name().as_str(), arena)?,
+                    Datum::Int4(1250),
+                    Datum::Int2(21),
+                    Datum::Bpchar("O"),
+                    Datum::Bool(true),
+                    Datum::Int4(0),
+                    Datum::Int4(trigger.index),
+                    Datum::Int4(trigger.constraint.oid()),
+                    Datum::Bool(true),
+                    Datum::Bool(trigger.timing.initially_deferred()),
+                    Datum::Int2(0),
+                    int2vector(&[], None, arena)?,
+                    Datum::Bytea(&[]),
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Null,
+                ],
+                arena,
+            )?;
+            count += 1;
+        }
         for foreign_key in child.fkeys() {
             let Some(parent_slot) = parents.find(
                 storage,

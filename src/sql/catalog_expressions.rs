@@ -76,6 +76,10 @@ pub(super) fn current<'a>(
                 continue;
             }
             let source = super::view_rows::string(row[position])?;
+            if source == crate::sql::catalog_node::EMPTY {
+                row[position] = Datum::PgNodeTree(CatalogNode::EMPTY);
+                continue;
+            }
             let (relation, kind) = match (table.def.name.as_str(), column.name.as_str()) {
                 ("pg_constraint", "conbin") => (Some("conrelid"), Kind::Expression),
                 ("pg_attrdef", "adbin") => (
@@ -96,6 +100,10 @@ pub(super) fn current<'a>(
                     parameter_default_destinations(storage, transaction, &table, row, arena)?,
                 ),
                 ("pg_proc", "prosqlbody") => (None, Kind::Query),
+                // A rule's condition reads its `OLD` and `NEW` rows, not
+                // columns of one relation.
+                ("pg_rewrite", "ev_qual") => (None, Kind::Expression),
+                ("pg_rewrite", "ev_action") => (None, Kind::Query),
                 _ => {
                     return Err(sql_err!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -396,6 +404,10 @@ pub(super) fn deparse<'a>(
         )
     };
     CatalogNode::from_encoded(node).ok_or_else(corrupt)?;
+    // PostgreSQL deparses an empty node as an empty string.
+    if node == crate::sql::catalog_node::EMPTY {
+        return Ok(Some(""));
+    }
     let body = node.strip_prefix(HEADER).ok_or_else(|| {
         sql_err!(
             sqlstate::FEATURE_NOT_SUPPORTED,

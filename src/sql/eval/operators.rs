@@ -697,6 +697,9 @@ fn compare_collated_leaf(
     }
     let (left, right) = match (left, right) {
         (Datum::Text(left), Datum::Text(right)) => (*left, *right),
+        (Datum::PgNodeTree(left), Datum::PgNodeTree(right)) => (left.as_str(), right.as_str()),
+        (Datum::PgNodeTree(left), Datum::Text(right)) => (left.as_str(), *right),
+        (Datum::Text(left), Datum::PgNodeTree(right)) => (*left, right.as_str()),
         (Datum::Bpchar(left), Datum::Bpchar(right)) => {
             (left.trim_end_matches(' '), right.trim_end_matches(' '))
         }
@@ -869,6 +872,9 @@ pub fn compare_datums_with_catalog(
     }
     let (left, right) = match (left, right) {
         (Datum::Text(left), Datum::Text(right)) => (*left, *right),
+        (Datum::PgNodeTree(left), Datum::PgNodeTree(right)) => (left.as_str(), right.as_str()),
+        (Datum::PgNodeTree(left), Datum::Text(right)) => (left.as_str(), *right),
+        (Datum::Text(left), Datum::PgNodeTree(right)) => (*left, right.as_str()),
         (Datum::Bpchar(left), Datum::Bpchar(right)) => {
             (left.trim_end_matches(' '), right.trim_end_matches(' '))
         }
@@ -1198,6 +1204,10 @@ pub(crate) fn compare_datums_as(
         (Datum::Cid(a), Datum::Cid(b)) => a.cmp(b),
         (Datum::Char(a), Datum::Char(b)) => a.cmp(b),
         (Datum::Text(a), Datum::Text(b)) => a.cmp(b),
+        // pg_node_tree compares through its implicit binary cast to text.
+        (Datum::PgNodeTree(a), Datum::PgNodeTree(b)) => a.as_str().cmp(b.as_str()),
+        (Datum::PgNodeTree(a), Datum::Text(b)) => a.as_str().cmp(b),
+        (Datum::Text(a), Datum::PgNodeTree(b)) => (*a).cmp(b.as_str()),
         (Datum::AclItem(a), Datum::AclItem(b)) => (
             a.grantee(),
             a.grantor(),

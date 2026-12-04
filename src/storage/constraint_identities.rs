@@ -84,6 +84,12 @@ impl ConstraintIdentity {
         super::OidBand::AttributeDefault.oid(self.created_at())
     }
 
+    /// The `pg_trigger` OID of the recheck trigger of a deferrable key
+    /// constraint identified by this stamp.
+    pub(crate) fn deferrable_key_trigger_oid(self) -> i32 {
+        super::OidBand::DeferrableKeyTrigger.oid(self.created_at())
+    }
+
     pub(crate) fn foreign_key_trigger_oid(self, trigger: ForeignKeyTrigger) -> i32 {
         super::OidBand::ForeignKeyTrigger.oid(self.created_at() * 4 + trigger.ordinal() as u64)
     }

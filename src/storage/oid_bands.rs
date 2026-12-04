@@ -76,6 +76,9 @@ pub(crate) enum OidBand {
     DefaultAcl,
     RoleMembership,
     RewriteRule,
+    /// The internal trigger of a deferrable PRIMARY KEY, UNIQUE or exclusion
+    /// constraint, keyed by the constraint's stamp.
+    DeferrableKeyTrigger,
 }
 
 /// The largest checked creation stamp, as an ordinal.
@@ -84,7 +87,7 @@ const STAMPS: u32 = MAX_CATALOG_CREATION as u32;
 pub(crate) const FIRST_NORMAL_OBJECT_ID: i32 = 16_384;
 
 impl OidBand {
-    pub(crate) const ALL: [Self; 47] = [
+    pub(crate) const ALL: [Self; 48] = [
         Self::UserRole,
         Self::UserDatabase,
         Self::ParameterAcl,
@@ -132,6 +135,7 @@ impl OidBand {
         Self::DefaultAcl,
         Self::RoleMembership,
         Self::RewriteRule,
+        Self::DeferrableKeyTrigger,
     ];
 
     /// The OID just below the band's first OID.
@@ -184,6 +188,7 @@ impl OidBand {
             Self::DefaultAcl => 840_000_000,
             Self::RoleMembership => 860_000_000,
             Self::RewriteRule => 880_000_000,
+            Self::DeferrableKeyTrigger => 130_000_000,
         }
     }
 
@@ -249,7 +254,7 @@ impl OidBand {
 const fn check_registry() {
     let bands = &OidBand::ALL;
     // `ALL` lists every variant in declaration order; the last one closes it.
-    assert!(OidBand::RewriteRule as usize + 1 == bands.len());
+    assert!(OidBand::DeferrableKeyTrigger as usize + 1 == bands.len());
     let mut index = 0;
     while index < bands.len() {
         let band = bands[index];

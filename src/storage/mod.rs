@@ -1988,6 +1988,31 @@ impl InlineKeyName {
     };
 }
 
+/// The internal recheck trigger of a deferrable key constraint.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeferrableKeyTrigger {
+    pub(crate) constraint: ConstraintIdentity,
+    pub(crate) index: i32,
+    pub(crate) primary: bool,
+    pub(crate) timing: ConstraintTiming,
+}
+
+impl DeferrableKeyTrigger {
+    pub(crate) fn oid(self) -> i32 {
+        self.constraint.deferrable_key_trigger_oid()
+    }
+
+    /// `PK_ConstraintTrigger_<oid>` or `Unique_ConstraintTrigger_<oid>`.
+    pub(crate) fn name(self) -> crate::util::StackStr<64> {
+        crate::stack_format!(
+            64,
+            "{}_ConstraintTrigger_{}",
+            if self.primary { "PK" } else { "Unique" },
+            self.oid()
+        )
+    }
+}
+
 /// Named, multi-column, deferred or NULLS NOT DISTINCT key constraint.
 #[derive(Debug, Clone, Copy)]
 pub struct UniqueKey {
@@ -3142,6 +3167,29 @@ impl<B: DefinitionBacking> TableDefinition<B> {
 
     pub fn uniques(&self) -> &[UniqueKey] {
         &self.uniques.as_ref()[..self.n_uniques]
+    }
+
+    /// The internal `unique_key_recheck` triggers PostgreSQL creates for
+    /// each deferrable PRIMARY KEY, UNIQUE and exclusion constraint.
+    pub(crate) fn deferrable_key_triggers(&self) -> impl Iterator<Item = DeferrableKeyTrigger> {
+        let keys = self.uniques().iter().filter_map(|key| {
+            Some(DeferrableKeyTrigger {
+                constraint: key.identity?,
+                index: key.index_identity?.oid(),
+                primary: key.kind.is_primary(),
+                timing: key.timing,
+            })
+        });
+        let exclusions = self.exclusions().iter().filter_map(|key| {
+            Some(DeferrableKeyTrigger {
+                constraint: key.identity?,
+                index: key.index_identity?.oid(),
+                primary: false,
+                timing: key.timing,
+            })
+        });
+        keys.chain(exclusions)
+            .filter(|trigger| trigger.timing.is_deferrable())
     }
 
     pub fn checks(&self) -> &[CheckConstraint] {
@@ -7217,7 +7265,7 @@ impl RuleDefinition {
         self.condition.map(|span| self.text(span))
     }
 
-    pub(crate) fn action_sql(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn action_sql(&self) -> impl Iterator<Item = &str> + Clone {
         self.actions[..usize::from(self.action_count)]
             .iter()
             .map(|span| self.text(*span))

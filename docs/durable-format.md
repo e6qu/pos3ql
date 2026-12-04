@@ -551,7 +551,7 @@ removed the form record that earlier rows carried after a length word with bit
 | `TIP3` | Checked literal map: four-byte identity, four-byte count, 44-byte records (two eight-byte source offsets, type OID, type modifier, input kind, collation flag, collation code, eight-byte value length) each followed by its value, whose arrays carry the eight-byte element descriptor. Ordered by span and kind. `TIP1` and `TIP2` rejected. |
 | `STI1` | Groups `TIP3` maps by owner fragment: eight-byte header (identity, section count); each section has a two-byte kind, two-byte parameter/attribute number and eight-byte length. Nonempty images charge `table_metadata_bytes`. |
 | Record values | Tags `19`/`202` use one-byte counts and name lengths; wide tags `51`/`204` use two bytes; `202`/`204` add a four-byte type stamp. Record array elements use the same tags inside `AR01`. |
-| `pg_rewrite` images | Nine typed fields: six public, `tableoid`, private view definition text, private text array (condition, then actions). |
+| `pg_rewrite` images | Eleven typed fields: the eight public ones (`ev_qual` and `ev_action` as their source text), `tableoid`, private view definition text, private text array (condition, then actions). Nine-field images are rejected. |
 
 Saved input images keep the typed result of domain checks, so description,
 execution and recovery do not rerun user-defined checks.

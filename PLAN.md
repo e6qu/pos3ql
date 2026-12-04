@@ -473,17 +473,36 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 - [x] `pg_prepared_statements` lists protocol statements: SQL `PREPARE` and
   protocol Parse share one namespace, as in PostgreSQL.
-- [ ] `pg_type` lists `information_schema`'s view row types (needs the pinned
-  reference image).
-- [ ] Shipped `pg_description` text of built-in conversions and collations;
-  built-in `pg_conversion` rows.
-- [ ] `pg_rewrite` lists built-in views' rules (145 `_RETURN` rules,
-  `pg_settings_u`, `pg_settings_n`) and has `ev_qual` and `ev_action`.
-- [ ] `pg_trigger` lists the internal `PK_ConstraintTrigger_*` and
-  `Unique_ConstraintTrigger_*` rows; `pg_constraint` lists the system
-  catalogs' not-null constraints.
-- [ ] A new partition's equivalent `UNIQUE` or `PRIMARY KEY` constraint is
-  attached to the parent's plain unique index instead of building a copy.
+- [ ] `information_schema`'s 65 views and 4 tables are `pg_class` relations,
+  with their row types in `pg_type` and their 65 `_RETURN` rules in
+  `pg_rewrite` (the pinned reference image lists them; today
+  `information_schema.tables::regclass` is refused).
+- [x] Built-in `pg_conversion` rows (128, from `generate-pg18-conversions.py`)
+  with their shipped `pg_description` text, as are the built-in collations';
+  `DROP CONVERSION` of one fails with PostgreSQL's `2BP01` and `ALTER
+  CONVERSION` is refused (`0A000`). pos3ql has no `pg_c_utf8` or `unicode`
+  collation, so their descriptions are not listed.
+- [x] `pg_rewrite` lists `pg_catalog`'s 82 rules (80 `_RETURN` rules,
+  `pg_settings_u`, `pg_settings_n`, from `generate-pg18-rewrite-rules.py`) and
+  has `ev_qual` and `ev_action` in pos3ql's catalog node form (`<>` for no
+  condition, comparable as text like every `pg_node_tree`); `pg_get_ruledef`,
+  object descriptions, identities and addresses cover them, and
+  `pg_get_viewdef(view, true)` prints a system view's pretty text. A wrap
+  column other than 0 or 1 is refused for system views. `DROP RULE` on them is
+  refused (`42501`).
+- [x] `pg_trigger` lists the internal `PK_ConstraintTrigger_*` and
+  `Unique_ConstraintTrigger_*` rows of deferrable key and exclusion
+  constraints, with `pg_get_triggerdef`, descriptions and identities; turning
+  them off or to replica/always is refused (`0A000`) because the recheck
+  always runs. `pg_constraint` lists the system catalogs' 82 not-null
+  constraints (from `generate-pg18-catalog-constraints.py`).
+- [ ] Partition key indexes: `CREATE TABLE ... PARTITION OF` now copies the
+  parent's plain unique index beside the partition's own equivalent key, as
+  PostgreSQL does (it used to attach the key's index). Remaining: PostgreSQL
+  builds the copies before the partition's own keys, so a duplicate names
+  the copy first (pos3ql names the key), and a partition's own unnamed key
+  equivalent to an inherited key constraint is kept as a second constraint
+  (`p1_a_key1`; pos3ql merges them).
 - [ ] `pg_statistic` and `pg_stats` hold range and multirange histograms and
   distinct statistics for types without an ordering; a composite value inside
   a statistics array is sent in binary form (as text today).

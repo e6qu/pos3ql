@@ -76940,6 +76940,10 @@ enum PartitionIndexMatch {
     /// `ATTACH PARTITION` (PostgreSQL's `AttachPartitionEnsureIndexes`):
     /// only a valid unattached equivalent index.
     ValidEquivalent,
+    /// `CREATE TABLE ... PARTITION OF`: PostgreSQL copies the parent's
+    /// indexes before it builds the partition's own constraints, so none of
+    /// those stands in for a copy.
+    Copy,
 }
 
 /// PostgreSQL's unique-index partition-key rule for a partitioned table:
@@ -77160,7 +77164,8 @@ fn ensure_partition_index_in(
         };
         let candidate = candidate.definition_for(txn.txid);
         let definition = candidate.mutable_for(txn.txid);
-        if definition.parent.is_none()
+        if matching != PartitionIndexMatch::Copy
+            && definition.parent.is_none()
             && definition.kind.live()
             && (matching == PartitionIndexMatch::AnyEquivalent || definition.kind.valid())
             && parent_constraint
@@ -77181,7 +77186,8 @@ fn ensure_partition_index_in(
     )?;
     for (position, key) in keys.iter().enumerate() {
         let oid = key.definition.relation_oid();
-        if !key.exclusion
+        if matching != PartitionIndexMatch::Copy
+            && !key.exclusion
             && storage
                 .indexes_for(table.schema.as_str(), table.name.as_str(), txn.txid)
                 .all(|index| index.created_at != key.definition.created_at)
@@ -77366,7 +77372,10 @@ fn ensure_partition_indexes(
             txn,
             index,
             partition,
-            PartitionIndexMatch::ValidEquivalent,
+            match join {
+                PartitionJoin::Create => PartitionIndexMatch::Copy,
+                PartitionJoin::Attach => PartitionIndexMatch::ValidEquivalent,
+            },
             arena,
         )?;
     }
@@ -102052,11 +102061,25 @@ fn alter_foreign_key_trigger_modes(
     // PostgreSQL visits a table's triggers in name order and rejects the
     // first system trigger a non-superuser selects.
     let mut first: Option<SqlName> = None;
+    // A deferrable key's recheck trigger always fires; pos3ql refuses to
+    // change it rather than skip the recheck.
+    let mut unchanged_key_trigger = None;
     for child in 0..storage.table_count() {
         if !storage.table_slot_visible_to(child, txn.txid) {
             continue;
         }
         let definition = storage.table_def(child, txn.txid);
+        if child == table {
+            for trigger in definition.deferrable_key_triggers() {
+                let name = trigger.name();
+                if selected(name.as_str()) {
+                    unchanged_key_trigger.get_or_insert(name);
+                    if first.is_none_or(|first| name.as_str() < first.as_str()) {
+                        first = Some(SqlName::parse(name.as_str()).expect("trigger name fits"));
+                    }
+                }
+            }
+        }
         for foreign_key in definition.fkeys() {
             let parent = storage.find_visible(
                 foreign_key.parent_schema.as_str(),
@@ -102092,6 +102115,15 @@ fn alter_foreign_key_trigger_modes(
             sqlstate::INSUFFICIENT_PRIVILEGE,
             "permission denied: \"{}\" is a system trigger",
             first.as_str()
+        ));
+    }
+    if let Some(name) = unchanged_key_trigger
+        && mode != crate::storage::TriggerEnabled::Origin
+    {
+        return Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "changing when internal trigger \"{}\" fires is not supported",
+            name.as_str()
         ));
     }
     for child in 0..storage.table_count() {

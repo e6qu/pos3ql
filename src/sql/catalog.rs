@@ -118,10 +118,40 @@ mod routines;
 
 #[path = "catalog_builtin_properties.rs"]
 mod builtin_properties;
+#[path = "catalog_conversions.rs"]
+mod conversions;
+#[path = "catalog_system_constraints.rs"]
+mod system_constraints;
 #[path = "catalog_type_io.rs"]
 mod type_io;
 #[path = "catalog_type_rows.rs"]
 mod type_rows;
+
+pub(crate) use conversions::BuiltinConversion;
+
+/// The not-null constraint `oid` of a system catalog: its name, catalog
+/// and column number.
+pub(crate) fn system_not_null_constraint(oid: i32) -> Option<(&'static str, i32, i16)> {
+    let rows = system_constraints::SYSTEM_NOT_NULL_CONSTRAINTS;
+    rows.binary_search_by_key(&oid, |&(candidate, ..)| candidate)
+        .ok()
+        .map(|index| (rows[index].1, rows[index].2, rows[index].3))
+}
+
+/// The built-in conversion `pg_catalog.name`.
+pub(crate) fn builtin_conversion_named(name: &str) -> Option<&'static BuiltinConversion> {
+    conversions::BUILTIN_CONVERSIONS
+        .iter()
+        .find(|conversion| conversion.name == name)
+}
+
+/// The built-in conversion numbered `oid`.
+pub(crate) fn builtin_conversion_by_oid(oid: i32) -> Option<&'static BuiltinConversion> {
+    let rows = conversions::BUILTIN_CONVERSIONS;
+    rows.binary_search_by_key(&oid, |conversion| conversion.oid)
+        .ok()
+        .map(|index| &rows[index])
+}
 
 /// Every pg_catalog `pg_type` row of PostgreSQL 18.6, in OID order.
 pub(crate) fn builtin_type_rows() -> &'static [type_rows::BuiltinTypeRow] {
@@ -321,6 +351,20 @@ mod access_method_members;
 #[path = "catalog_object_descriptions.rs"]
 mod object_descriptions;
 
+/// The shipped descriptions of built-in objects pos3ql has: PostgreSQL's
+/// `pg_c_utf8` and ICU `unicode` collations are not among its collations.
+fn shipped_object_descriptions() -> impl Iterator<Item = (i32, i32, &'static str)> {
+    object_descriptions::OBJECT_DESCRIPTIONS
+        .iter()
+        .copied()
+        .filter(|&(class, object, _)| {
+            class != PG_COLLATION_OID
+                || crate::sql::ast::Collation::BUILTIN
+                    .into_iter()
+                    .any(|collation| collation.oid() == object)
+        })
+}
+
 /// The `pg_description` text PostgreSQL 18.6 ships for a built-in object of
 /// catalog `classoid` (any catalog when `None`; the lowest catalog OID wins, as
 /// one-argument `obj_description` reads the first matching row).
@@ -341,7 +385,7 @@ pub(crate) fn builtin_object_description(
     if let Some(description) = builtin_routine_description(oid) {
         consider(PG_PROC_OID, description);
     }
-    for &(class, object, description) in object_descriptions::OBJECT_DESCRIPTIONS {
+    for (class, object, description) in shipped_object_descriptions() {
         if object == oid {
             consider(class, description);
         }
@@ -376,9 +420,8 @@ pub(crate) fn comment_target_has_shipped_description(
     use crate::storage::CommentClass;
     let shipped = |classoid: i32, oid: Option<i32>| {
         oid.is_some_and(|oid| {
-            object_descriptions::OBJECT_DESCRIPTIONS
-                .iter()
-                .any(|&(class, object, _)| class == classoid && object == oid)
+            shipped_object_descriptions()
+                .any(|(class, object, _)| class == classoid && object == oid)
         })
     };
     let text_search = |classoid: i32| {
@@ -400,6 +443,20 @@ pub(crate) fn comment_target_has_shipped_description(
         CommentClass::TextSearchTemplate => text_search(PG_TS_TEMPLATE_OID),
         CommentClass::TextSearchDictionary => text_search(PG_TS_DICT_OID),
         CommentClass::TextSearchConfiguration => text_search(PG_TS_CONFIG_OID),
+        CommentClass::Collation => {
+            schema == "pg_catalog"
+                && shipped(
+                    PG_COLLATION_OID,
+                    crate::sql::ast::Collation::BUILTIN
+                        .into_iter()
+                        .find(|collation| collation.name() == name)
+                        .map(crate::sql::ast::Collation::oid),
+                )
+        }
+        CommentClass::Conversion => shipped(
+            PG_CONVERSION_OID,
+            conversion_oid(storage, schema, name, txid),
+        ),
         _ => false,
     }
 }
@@ -6952,7 +7009,33 @@ fn catalog_relation_oid(name: &str) -> Option<i32> {
     catalog_relation(name).map(|relation| relation.oid)
 }
 
-pub(super) fn catalog_relation_name(oid: i32) -> Option<&'static str> {
+/// The system catalog or system view of `pg_catalog` numbered `oid`.
+pub(crate) fn catalog_relation_by_oid(
+    oid: i32,
+) -> Option<crate::sql::catalog_metadata::CatalogRelation> {
+    crate::sql::catalog_metadata::RELATIONS
+        .iter()
+        .copied()
+        .find(|relation| relation.oid == oid)
+}
+
+/// The name of column `attnum` of the `pg_catalog` relation `relation`.
+pub(crate) fn catalog_attribute_name(relation: i32, attnum: i16) -> Option<&'static str> {
+    crate::sql::catalog_metadata::ATTRIBUTE_ROWS
+        .iter()
+        .find_map(
+            |attribute| match (attribute[0], attribute[1], attribute[4]) {
+                (Datum::Oid(owner), Datum::Text(name), Datum::Int2(number))
+                    if owner as i32 == relation && number == attnum =>
+                {
+                    Some(name)
+                }
+                _ => None,
+            },
+        )
+}
+
+pub(crate) fn catalog_relation_name(oid: i32) -> Option<&'static str> {
     crate::sql::catalog_metadata::RELATIONS
         .iter()
         .find_map(|relation| (relation.oid == oid).then_some(relation.name))
@@ -7630,7 +7713,7 @@ pub(crate) fn synthesize_current<'a>(
         (false, "pg_tables") => views::tables(storage, txid, views::Read::Current, arena),
         (false, "pg_indexes") => views::indexes(storage, txid, views::Read::Current, arena),
         (false, "pg_am") => pg_am(storage, txid, arena),
-        (false, "pg_constraint") => pg_constraint(storage, txid, purpose.tables(), arena),
+        (false, "pg_constraint") => pg_constraint(storage, txid, purpose, arena),
         (false, "pg_index") => pg_index(storage, txid, purpose.tables(), arena),
         (false, "pg_stats") => pg_stats(storage, txid, arena),
         (false, "pg_policy") => pg_policy(storage, txid, arena),
@@ -11871,10 +11954,45 @@ pub(crate) fn operator_family_oid_visibility(
 }
 
 pub(crate) fn conversion_oid_visibility(storage: &Storage, txid: u32, oid: i32) -> Option<bool> {
-    let (slot, definition) = storage
-        .conversions_visible_to(txid)
-        .find(|(slot, _)| storage.conversion(*slot).oid() == oid)?;
-    Some(storage.conversion_slot_on_path(None, definition.name.as_str(), txid) == Some(slot))
+    let created;
+    let name = match builtin_conversion_by_oid(oid) {
+        Some(builtin) => builtin.name,
+        None => {
+            created = storage
+                .conversions_visible_to(txid)
+                .find(|(slot, _)| storage.conversion(*slot).oid() == oid)?
+                .1
+                .name;
+            created.as_str()
+        }
+    };
+    Some(
+        storage
+            .conversion_on_path(None, name, txid)
+            .is_some_and(|found| conversion_ref_oid(storage, found) == oid),
+    )
+}
+
+/// The OID of the conversion `schema.name`, built-in or created.
+pub(crate) fn conversion_oid(
+    storage: &Storage,
+    schema: &str,
+    name: &str,
+    txid: u32,
+) -> Option<i32> {
+    storage
+        .conversion_on_path(Some(schema), name, txid)
+        .map(|found| conversion_ref_oid(storage, found))
+}
+
+pub(crate) fn conversion_ref_oid(
+    storage: &Storage,
+    conversion: crate::storage::ConversionRef,
+) -> i32 {
+    match conversion {
+        crate::storage::ConversionRef::Builtin(builtin) => builtin.oid,
+        crate::storage::ConversionRef::Created(slot) => storage.conversion(slot).oid(),
+    }
 }
 
 pub(crate) fn statistics_oid_visibility(storage: &Storage, txid: u32, oid: i32) -> Option<bool> {
@@ -14613,10 +14731,10 @@ fn pg_description<'a>(
                 (storage.collation(slot).oid(), PG_COLLATION_OID)
             }
             crate::storage::CommentClass::Conversion => {
-                let Some(slot) = storage.conversion_slot(schema, name, txid) else {
+                let Some(oid) = conversion_oid(storage, schema, name, txid) else {
                     continue;
                 };
-                (storage.conversion(slot).oid(), PG_CONVERSION_OID)
+                (oid, PG_CONVERSION_OID)
             }
             crate::storage::CommentClass::EventTrigger => {
                 let Some(slot) = storage.event_trigger_slot(name, txid) else {
@@ -14785,7 +14903,7 @@ fn pg_description<'a>(
         for &(oid, description) in routine_descriptions::ROUTINE_DESCRIPTIONS {
             ship(oid, PG_PROC_OID, description)?;
         }
-        for &(classoid, oid, description) in object_descriptions::OBJECT_DESCRIPTIONS {
+        for (classoid, oid, description) in shipped_object_descriptions() {
             ship(oid, classoid, description)?;
         }
         for (_, object) in storage.text_search_objects_visible_to(txid) {
@@ -15513,9 +15631,7 @@ fn visit_comments_for_object(
             "pg_conversion" => {
                 class == crate::storage::CommentClass::Conversion
                     && subid == 0
-                    && storage
-                        .conversion_slot(schema, name, txid)
-                        .is_some_and(|slot| Some(storage.conversion(slot).oid()) == signed_oid)
+                    && conversion_oid(storage, schema, name, txid) == signed_oid
             }
             "pg_event_trigger" => {
                 class == crate::storage::CommentClass::EventTrigger
@@ -16195,6 +16311,20 @@ pub fn constraint_def_text<'a>(
     pretty: bool,
     arena: &'a Arena,
 ) -> Result<Option<&'a str>, SqlError> {
+    if let Some((_, relation, attnum)) = system_not_null_constraint(oid) {
+        let column = catalog_attribute_name(relation, attnum).ok_or_else(|| {
+            sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "system constraint column is not a catalog attribute"
+            )
+        })?;
+        let rendered = stack_format!(128, "NOT NULL {}", column);
+        return Ok(Some(alloc_rendered(
+            &rendered,
+            "constraint definition is too long",
+            arena,
+        )?));
+    }
     if let Some(check) = super::information_schema_domains::InformationSchemaDomain::ALL
         .into_iter()
         .filter_map(super::information_schema_domains::InformationSchemaDomain::check)
@@ -22424,12 +22554,60 @@ fn index_reloptions<'a>(
 fn pg_constraint<'a>(
     storage: &Storage,
     txid: u32,
-    tables: TableSelection<'_>,
+    purpose: Materialization<'_>,
     arena: &'a Arena,
 ) -> Result<SynthTable<'a>, SqlError> {
-    let values = pg_constraint_values(storage, txid, tables, arena)?;
+    let values = pg_constraint_values(storage, txid, purpose.tables(), arena)?;
     let def = schema::require("pg_constraint", false);
-    finish_with_hidden(def, schema::hidden_columns(def.name, false), values, arena)
+    // The system catalogs' constraints never change, so history keeps only
+    // the created ones.
+    let system: &[(i32, &str, i32, i16)] = match purpose {
+        Materialization::Query => system_constraints::SYSTEM_NOT_NULL_CONSTRAINTS,
+        Materialization::History(_) => &[],
+    };
+    let rows = catalog_rows(arena, system.len() + values.len())?;
+    for (target, &(oid, name, relation, attnum)) in rows.iter_mut().zip(system) {
+        let source = row(
+            &[
+                Datum::Int4(oid),
+                text(name, arena)?,
+                Datum::Int4(relation),
+                Datum::Int4(0),
+                text("n", arena)?,
+                Datum::Int4(0),
+                Datum::Int4(0),
+                Datum::Int4(0),
+                Datum::Bool(false),
+                Datum::Bool(false),
+                Datum::Bool(true),
+                Datum::Bool(true),
+                Datum::Bool(false),
+                text(" ", arena)?,
+                text(" ", arena)?,
+                Datum::Array {
+                    element: super::types::ArrElem::Int4,
+                    raw: super::array::build(&[Datum::Int4(i32::from(attnum))], arena)?,
+                },
+                Datum::Null,
+                Datum::Int4(PG_CONSTRAINT_OID),
+                Datum::Int4(PG_CATALOG_NS_OID),
+                text(" ", arena)?,
+                Datum::Bool(true),
+                Datum::Int4(0),
+                Datum::Bool(false),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+            ],
+            arena,
+        )?;
+        *target = compatible_constraint_row(def, source, arena)?;
+    }
+    rows[system.len()..].copy_from_slice(values);
+    finish_with_hidden(def, schema::hidden_columns(def.name, false), rows, arena)
 }
 
 fn pg_constraint_values<'a>(
@@ -23145,29 +23323,38 @@ fn pg_constraint_values<'a>(
         )?;
         n += 1;
     }
-    // PostgreSQL 18 column order and types:
-    // https://www.postgresql.org/docs/18/catalog-pg-constraint.html
     let compatible = arena
         .alloc_slice_with(n, |_| &[] as &[Datum])
         .map_err(|_| arena_full())?;
+    for (target, source) in compatible.iter_mut().zip(&out[..n]) {
+        *target = compatible_constraint_row(def, source, arena)?;
+    }
+    Ok(compatible)
+}
+
+/// A `pg_constraint` row in PostgreSQL 18's column order and types, then
+/// `tableoid`, from the order its sources build it in.
+/// https://www.postgresql.org/docs/18/catalog-pg-constraint.html
+fn compatible_constraint_row<'a>(
+    def: SynthDef<'_>,
+    source: &[Datum<'a>],
+    arena: &'a Arena,
+) -> Result<&'a [Datum<'a>], SqlError> {
     const SOURCE_COLUMNS: [usize; 28] = [
         0, 1, 18, 4, 8, 9, 10, 11, 2, 3, 6, 5, 7, 13, 14, 19, 20, 21, 22, 12, 15, 16, 23, 24, 25,
         26, 27, 28,
     ];
-    for (target, source) in compatible.iter_mut().zip(&out[..n]) {
-        let mut values = [Datum::Null; 29];
-        for (column, ((_, ctype), original)) in def.columns.iter().zip(SOURCE_COLUMNS).enumerate() {
-            values[column] =
-                if *ctype == ColType::PgNodeTree && matches!(source[original], Datum::Text(_)) {
-                    source[original]
-                } else {
-                    super::eval::cast_to(source[original], *ctype, arena)?
-                };
-        }
-        values[28] = super::eval::cast_to(source[17], ColType::Oid, arena)?;
-        *target = row(&values, arena)?;
+    let mut values = [Datum::Null; 29];
+    for (column, ((_, ctype), original)) in def.columns.iter().zip(SOURCE_COLUMNS).enumerate() {
+        values[column] =
+            if *ctype == ColType::PgNodeTree && matches!(source[original], Datum::Text(_)) {
+                source[original]
+            } else {
+                super::eval::cast_to(source[original], *ctype, arena)?
+            };
     }
-    Ok(compatible)
+    values[28] = super::eval::cast_to(source[17], ColType::Oid, arena)?;
+    row(&values, arena)
 }
 
 fn available_extension_requires<'a>(
@@ -27759,10 +27946,34 @@ fn pg_conversion<'a>(
     arena: &'a Arena,
 ) -> Result<SynthTable<'a>, SqlError> {
     let definition = schema::require("pg_conversion", false);
+    let builtins = conversions::BUILTIN_CONVERSIONS;
     let output = arena
-        .alloc_slice_with(storage.conversion_capacity(), |_| &[] as &[Datum])
+        .alloc_slice_with(builtins.len() + storage.conversion_capacity(), |_| {
+            &[] as &[Datum]
+        })
         .map_err(|_| arena_full())?;
     let mut count = 0;
+    for conversion in builtins {
+        output[count] = row(
+            &[
+                Datum::Int4(PG_CONVERSION_OID),
+                Datum::Int4(conversion.oid),
+                text(conversion.name, arena)?,
+                Datum::Int4(PG_CATALOG_NS_OID),
+                Datum::Int4(10),
+                Datum::Int4(conversion.source),
+                Datum::Int4(conversion.destination),
+                Datum::RegObject {
+                    type_oid: super::types::oid::REGPROC,
+                    referenced_oid: conversion.routine_oid,
+                    name: conversion.routine,
+                },
+                Datum::Bool(conversion.default),
+            ],
+            arena,
+        )?;
+        count += 1;
+    }
     for (slot, conversion) in storage.conversions_visible_to(txid) {
         output[count] = row(
             &[

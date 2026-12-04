@@ -1659,25 +1659,34 @@ fn constraint_object<Definition0: crate::storage::DefinitionBacking>(
     name: &str,
     table: &crate::storage::TableDefinition<Definition0>,
 ) -> Result<EventObject, SqlError> {
+    relation_constraint_object(oid, name, table.schema.as_str(), table.name.as_str())
+}
+
+fn relation_constraint_object(
+    oid: i32,
+    name: &str,
+    schema: &str,
+    table: &str,
+) -> Result<EventObject, SqlError> {
     let mut identity = EventIdentity::new();
     write!(
         identity,
         "{} on {}",
         identifier(name).as_str(),
-        qualified(table.schema.as_str(), table.name.as_str())?.as_str()
+        qualified(schema, table)?.as_str()
     )
     .map_err(|_| graph_full())?;
     let mut object = base_object(
         catalog::PG_CONSTRAINT_OID,
         oid,
         "table constraint",
-        Some(table.schema.as_str()),
+        Some(schema),
         None,
         identity,
         false,
     );
-    object.address_names[0] = StackStr::from_str(table.schema.as_str());
-    object.address_names[1] = StackStr::from_str(table.name.as_str());
+    object.address_names[0] = StackStr::from_str(schema);
+    object.address_names[1] = StackStr::from_str(table);
     object.address_names[2] = StackStr::from_str(name);
     object.address_name_count = 3;
     Ok(object)
@@ -2583,6 +2592,49 @@ pub(crate) fn catalog_object_address(
             object_type
         ));
     }
+    // A conversion name resolves through the search path, `pg_catalog`'s
+    // built-ins included, as `get_object_address` resolves it.
+    if object_type == "conversion" {
+        let mut written = EventIdentity::new();
+        for (index, name) in names.iter().enumerate() {
+            if index != 0 {
+                written.write_char('.').map_err(|_| graph_full())?;
+            }
+            written.write_str(name).map_err(|_| graph_full())?;
+        }
+        let (schema, name) = match names {
+            [name] => (None, *name),
+            [schema, name] => (Some(*schema), *name),
+            _ => {
+                return Err(sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cross-database references are not implemented: {}",
+                    written.as_str()
+                ));
+            }
+        };
+        if let Some(schema) = schema
+            && !crate::sql::type_name_miss::type_schema_exists(storage, txid, schema)
+        {
+            return Err(sql_err!(
+                sqlstate::INVALID_SCHEMA_NAME,
+                "schema \"{}\" does not exist",
+                schema
+            ));
+        }
+        return match storage.conversion_on_path(schema, name, txid) {
+            Some(found) => Ok((
+                catalog::PG_CONVERSION_OID,
+                catalog::conversion_ref_oid(storage, found),
+                0,
+            )),
+            None => Err(sql_err!(
+                sqlstate::UNDEFINED_OBJECT,
+                "conversion \"{}\" does not exist",
+                written.as_str()
+            )),
+        };
+    }
     macro_rules! consider {
         ($reference:expr) => {
             if let Some(address) =
@@ -2993,6 +3045,80 @@ fn type_object_ref(storage: &Storage, txid: u32, object_id: i32) -> Option<Event
     })
 }
 
+/// A system catalog or system view of `pg_catalog`, or one of its columns.
+fn catalog_relation_object(object_id: i32, sub_id: i32) -> Option<Result<EventObject, SqlError>> {
+    let relation = catalog::catalog_relation_by_oid(object_id)?;
+    let kind = match relation.kind {
+        "v" => "view",
+        _ => "table",
+    };
+    let qualified_name = match qualified("pg_catalog", relation.name) {
+        Ok(name) => name,
+        Err(error) => return Some(Err(error)),
+    };
+    if sub_id == 0 {
+        return Some(Ok(base_object(
+            catalog::PG_CLASS_OID,
+            object_id,
+            kind,
+            Some("pg_catalog"),
+            Some(relation.name),
+            qualified_name,
+            false,
+        )));
+    }
+    let column = catalog::catalog_attribute_name(object_id, i16::try_from(sub_id).ok()?)?;
+    let mut identity = qualified_name;
+    if write!(identity, ".{}", identifier(column).as_str()).is_err() {
+        return Some(Err(graph_full()));
+    }
+    let mut object = base_object(
+        catalog::PG_CLASS_OID,
+        object_id,
+        if kind == "view" {
+            "view column"
+        } else {
+            "table column"
+        },
+        Some("pg_catalog"),
+        None,
+        identity,
+        false,
+    );
+    object.sub_id = sub_id;
+    object.address_names[0] = StackStr::from_str("pg_catalog");
+    object.address_names[1] = StackStr::from_str(relation.name);
+    object.address_names[2] = StackStr::from_str(column);
+    object.address_name_count = 3;
+    Some(Ok(object))
+}
+
+/// The row type, or its array type, of a `pg_catalog` relation.
+fn catalog_row_type_object(object_id: i32) -> Option<Result<EventObject, SqlError>> {
+    let row = catalog::builtin_type_rows()
+        .iter()
+        .find(|row| row.oid == object_id && row.kind == b'c')
+        .or_else(|| {
+            catalog::builtin_type_rows()
+                .iter()
+                .find(|row| row.array == object_id && row.kind == b'c')
+        })?;
+    if row.oid != object_id {
+        return Some(array_type_object("pg_catalog", row.name, object_id));
+    }
+    Some(qualified("pg_catalog", row.name).map(|identity| {
+        base_object(
+            catalog::PG_TYPE_OID,
+            object_id,
+            "type",
+            Some("pg_catalog"),
+            Some(row.name),
+            identity,
+            true,
+        )
+    }))
+}
+
 fn builtin_routine_object(object_id: i32) -> Result<Option<EventObject>, SqlError> {
     let Some(routine) = catalog::builtin_callable_by_oid(object_id) else {
         return Ok(None);
@@ -3120,8 +3246,10 @@ fn existing_catalog_object(
     }
     let reference = match class_id {
         catalog::PG_CLASS_OID => {
-            let relation = relation_object_ref(storage, txid, object_id)
-                .ok_or_else(|| catalog_lookup_failed(class_id, object_id))?;
+            let Some(relation) = relation_object_ref(storage, txid, object_id) else {
+                return catalog_relation_object(object_id, sub_id)
+                    .ok_or_else(|| catalog_lookup_failed(class_id, object_id))?;
+            };
             if sub_id == 0 {
                 relation
             } else {
@@ -3130,8 +3258,13 @@ fn existing_catalog_object(
                     .materialize(storage, txid);
             }
         }
-        catalog::PG_TYPE_OID => type_object_ref(storage, txid, object_id)
-            .ok_or_else(|| catalog_lookup_failed(class_id, object_id))?,
+        catalog::PG_TYPE_OID => match type_object_ref(storage, txid, object_id) {
+            Some(found) => found,
+            None => {
+                return catalog_row_type_object(object_id)
+                    .ok_or_else(|| catalog_lookup_failed(class_id, object_id))?;
+            }
+        },
         catalog::PG_PROC_OID => {
             if let Some(slot) = storage.routine_slot_by_oid(object_id, txid) {
                 EventObjectRef::Primary(ObjectRef::Routine(slot))
@@ -3164,6 +3297,12 @@ fn existing_catalog_object(
             }
         }
         catalog::PG_CONSTRAINT_OID => {
+            if let Some((name, relation, _)) =
+                catalog::system_not_null_constraint(object_id).filter(|_| sub_id == 0)
+            {
+                let table = catalog::catalog_relation_name(relation).ok_or_else(graph_full)?;
+                return relation_constraint_object(object_id, name, "pg_catalog", table);
+            }
             if let Some((table, name)) =
                 catalog::table_constraint_identity_by_oid(storage, txid, object_id)
             {
@@ -3228,12 +3367,29 @@ fn existing_catalog_object(
                 .find_map(|(slot, _)| (storage.collation(slot).oid() == object_id).then_some(slot))
                 .ok_or_else(|| catalog_lookup_failed(class_id, object_id))?,
         )),
-        catalog::PG_CONVERSION_OID => EventObjectRef::Primary(ObjectRef::Conversion(
-            storage
-                .conversions_visible_to(txid)
-                .find_map(|(slot, _)| (storage.conversion(slot).oid() == object_id).then_some(slot))
-                .ok_or_else(|| catalog_lookup_failed(class_id, object_id))?,
-        )),
+        catalog::PG_CONVERSION_OID => {
+            if let Some(builtin) =
+                catalog::builtin_conversion_by_oid(object_id).filter(|_| sub_id == 0)
+            {
+                return Ok(base_object(
+                    class_id,
+                    object_id,
+                    "conversion",
+                    Some("pg_catalog"),
+                    Some(builtin.name),
+                    qualified("pg_catalog", builtin.name)?,
+                    false,
+                ));
+            }
+            EventObjectRef::Primary(ObjectRef::Conversion(
+                storage
+                    .conversions_visible_to(txid)
+                    .find_map(|(slot, _)| {
+                        (storage.conversion(slot).oid() == object_id).then_some(slot)
+                    })
+                    .ok_or_else(|| catalog_lookup_failed(class_id, object_id))?,
+            ))
+        }
         catalog::PG_STATISTIC_EXT_OID => EventObjectRef::Primary(ObjectRef::Statistics(
             storage
                 .extended_statistics_visible(txid)
@@ -3693,8 +3849,13 @@ fn capture_original_drops<'a>(
         )?,
         Stmt::DropConversion { name, .. } => remember(
             storage
-                .conversion_slot_on_path(name.schema, name.name, txid)
-                .map(ObjectRef::Conversion),
+                .conversion_on_path(name.schema, name.name, txid)
+                .and_then(|found| match found {
+                    crate::storage::ConversionRef::Created(slot) => {
+                        Some(ObjectRef::Conversion(slot))
+                    }
+                    crate::storage::ConversionRef::Builtin(_) => None,
+                }),
         )?,
         Stmt::DropTextSearch { kind, names, .. } => {
             for name in *names {

@@ -5080,6 +5080,14 @@ impl TextSearchDef {
     }
 }
 
+/// A conversion a name resolves to: a built-in one in `pg_catalog`, which
+/// pos3ql cannot change, or the slot of a created one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ConversionRef {
+    Builtin(&'static crate::sql::catalog::BuiltinConversion),
+    Created(usize),
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ConversionDefinition {
     pub schema: SqlName,
@@ -59324,21 +59332,32 @@ impl Storage {
             })
     }
 
-    pub(crate) fn conversion_slot_on_path(
+    /// The conversion `name` resolves to: in `schema`, else the first schema
+    /// on the search path holding one, where `pg_catalog` holds the
+    /// built-ins.
+    pub(crate) fn conversion_on_path(
         &self,
         schema: Option<&str>,
         name: &str,
         txid: u32,
-    ) -> Option<usize> {
+    ) -> Option<ConversionRef> {
+        let builtin =
+            || crate::sql::catalog::builtin_conversion_named(name).map(ConversionRef::Builtin);
         match schema {
-            Some(schema) => self.conversion_slot(schema, name, txid),
+            Some("pg_catalog") => builtin(),
+            Some(schema) => self
+                .conversion_slot(schema, name, txid)
+                .map(ConversionRef::Created),
             None => self.path().entries().iter().find_map(|entry| match entry {
-                PathEntry::Schema(slot) => self.conversion_slot(
-                    self.schema_def_for(*slot as usize, txid).name.as_str(),
-                    name,
-                    txid,
-                ),
-                PathEntry::Catalog | PathEntry::InformationSchema | PathEntry::Toast => None,
+                PathEntry::Schema(slot) => self
+                    .conversion_slot(
+                        self.schema_def_for(*slot as usize, txid).name.as_str(),
+                        name,
+                        txid,
+                    )
+                    .map(ConversionRef::Created),
+                PathEntry::Catalog => builtin(),
+                PathEntry::InformationSchema | PathEntry::Toast => None,
             }),
         }
     }

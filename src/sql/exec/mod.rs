@@ -51691,12 +51691,22 @@ pub fn alter_conversion(
     action: crate::sql::ast::AlterConversionAction<'_>,
     responder: &mut Responder<'_>,
 ) -> Outcome {
-    let Some(slot) = storage.conversion_slot_on_path(name.schema, name.name, txn.txid) else {
-        return sql_fail(sql_err!(
-            sqlstate::UNDEFINED_OBJECT,
-            "conversion \"{}\" does not exist",
-            name.name
-        ));
+    let slot = match storage.conversion_on_path(name.schema, name.name, txn.txid) {
+        Some(crate::storage::ConversionRef::Created(slot)) => slot,
+        Some(crate::storage::ConversionRef::Builtin(builtin)) => {
+            return sql_fail(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "built-in conversion {} cannot be changed",
+                builtin.name
+            ));
+        }
+        None => {
+            return sql_fail(sql_err!(
+                sqlstate::UNDEFINED_OBJECT,
+                "conversion \"{}\" does not exist",
+                name.name
+            ));
+        }
     };
     let mut definition = storage.conversion(slot).definition_for(txn.txid);
     if let Err(error) = require_definition_owner(storage, txn.txid, definition.owner, "conversion")
@@ -52165,7 +52175,15 @@ pub fn drop_conversion(
     _cascade: bool,
     responder: &mut Responder<'_>,
 ) -> Outcome {
-    let Some(slot) = storage.conversion_slot_on_path(name.schema, name.name, txn.txid) else {
+    let found = storage.conversion_on_path(name.schema, name.name, txn.txid);
+    if let Some(crate::storage::ConversionRef::Builtin(builtin)) = found {
+        return sql_fail(sql_err!(
+            sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop conversion {} because it is required by the database system",
+            builtin.name
+        ));
+    }
+    let Some(crate::storage::ConversionRef::Created(slot)) = found else {
         if if_exists {
             responder.notice(
                 sqlstate::SUCCESSFUL_COMPLETION,
@@ -62384,27 +62402,33 @@ pub fn comment(
             )
         }
         CommentTarget::Conversion(conversion_name) => {
-            let Some(slot) =
-                storage.conversion_slot_on_path(conversion_name.schema, conversion_name.name, txid)
-            else {
-                return sql_fail(sql_err!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "conversion \"{}\" does not exist",
-                    conversion_name.name
-                ));
+            let (schema, name, owner) = match storage.conversion_on_path(
+                conversion_name.schema,
+                conversion_name.name,
+                txid,
+            ) {
+                Some(crate::storage::ConversionRef::Created(slot)) => {
+                    let definition = storage.conversion(slot).definition_for(txid);
+                    (definition.schema, definition.name, definition.owner)
+                }
+                Some(crate::storage::ConversionRef::Builtin(builtin)) => {
+                    match (SqlName::parse("pg_catalog"), SqlName::parse(builtin.name)) {
+                        (Ok(schema), Ok(name)) => (schema, name, 10),
+                        (Err(error), _) | (_, Err(error)) => return sql_fail(error),
+                    }
+                }
+                None => {
+                    return sql_fail(sql_err!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "conversion \"{}\" does not exist",
+                        conversion_name.name
+                    ));
+                }
             };
-            let definition = storage.conversion(slot).definition_for(txid);
-            if let Err(error) =
-                require_definition_owner(storage, txid, definition.owner, "conversion")
-            {
+            if let Err(error) = require_definition_owner(storage, txid, owner, "conversion") {
                 return sql_fail(error);
             }
-            (
-                CommentClass::Conversion,
-                definition.schema,
-                definition.name,
-                0u32,
-            )
+            (CommentClass::Conversion, schema, name, 0u32)
         }
         CommentTarget::TextSearch {
             kind,

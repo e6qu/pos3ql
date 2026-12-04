@@ -262,6 +262,7 @@ pub(crate) fn parse_stored_query<'a>(
     dependencies: crate::storage::StoredQueryDependencyView<'_>,
     arena: &'a Arena,
 ) -> Result<&'a Select<'a>, SqlError> {
+    super::eval::note_stored_definition(sql)?;
     let bindings =
         rebase_stored_query_inputs(input_source, sql, dependencies, storage, txid, arena)?;
     let select = super::parser::parse_query_with_type_inputs(sql, bindings, arena, |parser| {
@@ -317,6 +318,7 @@ pub(crate) fn parse_stored_expression<'a>(
     dependencies: crate::storage::StoredQueryDependencyView<'_>,
     arena: &'a Arena,
 ) -> Result<&'a Expr<'a>, SqlError> {
+    super::eval::note_stored_definition(sql)?;
     let inputs = match dependencies.type_inputs() {
         Some(inputs) => inputs.detached_bindings(section, arena)?,
         None => &[],
@@ -378,6 +380,7 @@ pub(crate) fn parse_stored_rule_expression<'a>(
 ) -> Result<&'a Expr<'a>, SqlError> {
     let inputs = rule_type_inputs(definition, fragment, dependencies, arena)?;
     let source = arena.alloc_str(fragment).map_err(|_| arena_full())?;
+    super::eval::note_stored_definition(source)?;
     super::parser::parse_expression_with_type_inputs(source, inputs, arena, |parser| {
         validate_stored_type_inputs(parser, storage, txid, dependencies)
     })
@@ -393,6 +396,7 @@ pub(crate) fn parse_stored_rule_statement<'a>(
 ) -> Result<&'a Stmt<'a>, SqlError> {
     let inputs = rule_type_inputs(definition, fragment, dependencies, arena)?;
     let source = arena.alloc_str(fragment).map_err(|_| arena_full())?;
+    super::eval::note_stored_definition(source)?;
     let mut parser = super::parser::Parser::new(source, arena)
         .map_err(|error| super::parse_error_to_sql(&error))?;
     parser.set_type_inputs(inputs);
@@ -10729,34 +10733,30 @@ pub(super) fn convert_literal<'a>(
     target: Option<ColType>,
     arena: &'a Arena,
 ) -> Result<(), SqlError> {
-    if let Some(target) = target.filter(|target| super::type_inputs::builtin_input_type(*target)) {
-        super::type_inputs::note_literal_target(literal, target.oid());
-    }
-    let Some(target) = target.filter(|target| {
-        matches!(
-            target,
-            ColType::Int2
-                | ColType::Int4
-                | ColType::Int8
-                | ColType::Float4
-                | ColType::Float8
-                | ColType::Numeric
-                | ColType::Bool
-                | ColType::Date
-                | ColType::Time
-                | ColType::Timetz
-                | ColType::Timestamp
-                | ColType::Timestamptz
-                | ColType::Interval
-                | ColType::Uuid
-                | ColType::Oid
-        )
-    }) else {
+    let Some(target) = target.filter(|target| super::type_inputs::builtin_input_type(*target))
+    else {
         return Ok(());
     };
-    crate::sql::eval::cast_to(Datum::Text(literal), target, arena)
-        .map(|_| ())
-        .map_err(|error| crate::sql::error_position::at_subject(error, literal))
+    super::type_inputs::note_literal_target(literal, target.oid());
+    // Catalog references resolve their names through the catalog, which
+    // evaluation reaches; text types convert without an input function.
+    if target.is_reg_object()
+        || matches!(
+            target,
+            ColType::Regtype | ColType::Text | ColType::Varchar | ColType::Bpchar
+        )
+        || matches!(target, ColType::Array(element) if element.is_catalog_reference())
+    {
+        return Ok(());
+    }
+    // The input function runs on the literal, raising its notices here.
+    match crate::sql::eval::with_input_subject(literal, || {
+        crate::sql::eval::cast_to(Datum::Text(literal), target, arena)
+    }) {
+        Ok(_) => Ok(()),
+        Err(error) if error.sqlstate == sqlstate::FEATURE_NOT_SUPPORTED => Ok(()),
+        Err(error) => Err(crate::sql::error_position::at_subject(error, literal)),
+    }
 }
 
 /// PostgreSQL has no equality or ordering for `json` — two documents differing

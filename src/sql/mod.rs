@@ -25476,6 +25476,8 @@ impl Engine {
         if reset_workspace {
             eval::clear_eval_messages();
             eval::clear_folded_notices();
+            eval::truncate_converted_literals(0);
+            eval::clear_stored_definitions();
             eval::clear_deferred_fold_error();
             event_trigger::clear_drop_order();
         }

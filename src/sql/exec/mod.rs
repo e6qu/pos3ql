@@ -38453,6 +38453,7 @@ fn coerce_plpgsql_table_rowtype<'a>(
                 input_collation: crate::sql::ast::Collation::None,
                 defined: cast.as_ref(),
                 site: None,
+                literal: None,
             },
             storage,
             txid,
@@ -38895,6 +38896,7 @@ fn local_fails_type_modifier_only<'a>(
                             input_collation: crate::sql::ast::Collation::None,
                             defined: cast.as_ref(),
                             site: None,
+                            literal: None,
                         },
                         storage,
                         txid,
@@ -39223,6 +39225,7 @@ fn assign_trigger_record_column<'a>(
             input_collation,
             defined: cast.as_ref(),
             site: None,
+            literal: None,
         },
         context.storage(),
         context.txn.txid,
@@ -39253,6 +39256,7 @@ fn assign_trigger_record_column<'a>(
                         input_collation,
                         defined: cast.as_ref(),
                         site: None,
+                        literal: None,
                     },
                     context.storage(),
                     context.txn.txid,
@@ -41464,12 +41468,22 @@ fn execute_trigger_step_in<'a>(
                                 crate::sql::error_context::QueryMode::Assignment,
                                 false,
                                 || {
-                                    eval_procedural_expression(
-                                        context,
-                                        assignment.expression,
-                                        &scope,
-                                        retained_parent.then_some(&mut status.pending_query),
-                                    )
+                                    let mut element = || {
+                                        eval_procedural_expression(
+                                            context,
+                                            assignment.expression,
+                                            &scope,
+                                            retained_parent.then_some(&mut status.pending_query),
+                                        )
+                                    };
+                                    // The element's input function runs on the
+                                    // literal.
+                                    match literal {
+                                        Some(literal) => {
+                                            super::eval::with_input_subject(literal, element)
+                                        }
+                                        None => element(),
+                                    }
                                     .map_err(|error| {
                                         match literal {
                                             // Storing through the subscripts runs
@@ -41514,13 +41528,23 @@ fn execute_trigger_step_in<'a>(
                             crate::sql::error_context::QueryMode::Assignment,
                             false,
                             || {
-                                assign_trigger_local(
-                                    context,
-                                    locals,
-                                    local_values,
-                                    assignment.name,
-                                    assigned,
-                                )
+                                let mut store = || {
+                                    assign_trigger_local(
+                                        context,
+                                        locals,
+                                        local_values,
+                                        assignment.name,
+                                        assigned,
+                                    )
+                                };
+                                // An assigned literal's input function runs on
+                                // the literal.
+                                match assignment.expression {
+                                    Expr::Str(literal) => {
+                                        super::eval::with_input_subject(literal, store)
+                                    }
+                                    _ => store(),
+                                }
                                 .map_err(|error| {
                                     // A kept plan resolves the target field
                                     // only when the value is stored.
@@ -112063,6 +112087,9 @@ struct PlannedAssignmentCast<'a> {
     input_collation: crate::sql::ast::Collation,
     defined: Option<&'a super::eval::BoundCast>,
     site: Option<super::type_inputs::AssignmentSite>,
+    /// The untyped literal written as the value, whose input function the
+    /// conversion runs.
+    literal: Option<&'a str>,
 }
 
 impl PlannedAssignmentCast<'_> {
@@ -112070,6 +112097,7 @@ impl PlannedAssignmentCast<'_> {
         input_collation: crate::sql::ast::Collation::None,
         defined: None,
         site: None,
+        literal: None,
     };
 }
 
@@ -112107,6 +112135,7 @@ impl<'a> AssignmentCasts<'a> {
                 input_collation: crate::sql::ast::Collation::None,
                 defined: entry.cast,
                 site: entry.site,
+                literal: None,
             })
             .ok_or_else(|| {
                 sql_err!(
@@ -112483,7 +112512,7 @@ fn prepare_assignment_cast(
 /// target in the enclosing range table, out of the query's reach.
 fn prepare_insert_select_casts<'a>(
     statement: &Insert<'_>,
-    select: &Select<'_>,
+    select: &Select<'a>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
@@ -112525,7 +112554,7 @@ fn prepare_insert_select_casts<'a>(
 
 fn prepare_insert_select_casts_for<'a>(
     statement: &Insert<'_>,
-    select: &Select<'_>,
+    select: &Select<'a>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
@@ -112627,6 +112656,7 @@ fn prepare_insert_select_casts_for<'a>(
                         node: super::type_inputs::AssignmentNode::SelectOutput { output: index },
                     }
                 }),
+                literal: select_output_literal(select, index),
             };
             index += 1;
             Ok(())
@@ -112670,6 +112700,28 @@ fn check_insert_values_shape(statement: &Insert<'_>, n_targets: usize) -> Result
 
 /// The written expression of output column `index` of `select`, through a
 /// set operation's first branch; None for an expanded `*`.
+/// The untyped literal a plain `SELECT` writes as output column `index`,
+/// which an INSERT converts to its target column's type. A set operation's
+/// outputs are typed before they are assigned.
+fn select_output_literal<'a>(select: &Select<'a>, index: usize) -> Option<&'a str> {
+    let items: &'a [SelectItem<'a>] = select.items;
+    if select.set_body.is_some()
+        || items
+            .iter()
+            .take(index + 1)
+            .any(|item| !matches!(item, SelectItem::Expr { .. }))
+    {
+        return None;
+    }
+    match items.get(index)? {
+        SelectItem::Expr {
+            expression: Expr::Str(literal),
+            ..
+        } => Some(literal),
+        _ => None,
+    }
+}
+
 pub(crate) fn select_output_expression<'a>(
     select: &'a Select<'a>,
     index: usize,
@@ -112880,6 +112932,23 @@ fn coerce_assignment<'a>(
     arena: &'a Arena,
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
 ) -> Result<Datum<'a>, SqlError> {
+    // A written untyped literal's input function runs on the literal.
+    if let Some(literal) = cast.literal {
+        return super::eval::with_input_subject(literal, || {
+            coerce_assignment(
+                value,
+                column,
+                PlannedAssignmentCast {
+                    literal: None,
+                    ..cast
+                },
+                storage,
+                txid,
+                arena,
+                sequences,
+            )
+        });
+    }
     let _site = cast
         .site
         .map(|site| super::query::input_progress::enter_assignment(Some(site)));
@@ -112938,6 +113007,7 @@ fn eval_assignment<'a>(
             input_collation: super::eval::coercion_input_collation(expression, row, hooks.catalog)?,
             defined: cast.as_ref(),
             site: None,
+            literal: None,
         },
         storage,
         txid,
@@ -113639,6 +113709,7 @@ fn coerce_composite_value_inner<'a>(
                     input_collation: crate::sql::ast::Collation::None,
                     defined: cast.as_ref(),
                     site: None,
+                    literal: None,
                 },
                 storage,
                 txid,

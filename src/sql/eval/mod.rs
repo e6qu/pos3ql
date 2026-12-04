@@ -586,6 +586,11 @@ pub enum EvalMessageLevel {
     Warning,
 }
 
+/// The bytes the error context and internal queries of queued evaluation
+/// messages share. A message whose context does not fit raises SQLSTATE
+/// 54000 instead.
+pub const MAX_EVAL_MESSAGE_CONTEXT_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Copy)]
 pub struct EvalMessage {
     pub level: EvalMessageLevel,
@@ -595,6 +600,45 @@ pub struct EvalMessage {
     /// The one-based character position in the client's statement of the
     /// literal whose input function raised the message.
     pub position: Option<usize>,
+    /// The error context (`CONTEXT` lines) of the frames active when the
+    /// message was raised.
+    context: TextRange,
+    /// The query a routine runs whose literal raised the message, with the
+    /// one-based position of the literal in it (`QUERY:` and its caret).
+    internal: Option<(TextRange, usize)>,
+    /// The order the thread queued the message in.
+    sequence: u64,
+}
+
+/// A range of the queued messages' context text.
+#[derive(Clone, Copy)]
+struct TextRange {
+    start: usize,
+    end: usize,
+}
+
+/// The context and internal query an evaluation message reports.
+pub struct EvalMessageContext<'t> {
+    pub context: &'t str,
+    pub internal: Option<(&'t str, usize)>,
+}
+
+/// Runs `report` with the context and internal query `message` recorded
+/// when it was raised.
+pub fn with_eval_message_context<R>(
+    message: &EvalMessage,
+    report: impl FnOnce(EvalMessageContext<'_>) -> R,
+) -> R {
+    EVAL_MESSAGE_CONTEXT.with(|text| {
+        let text = text.borrow();
+        let slice = |range: TextRange| text.as_str().get(range.start..range.end).unwrap_or("");
+        report(EvalMessageContext {
+            context: slice(message.context),
+            internal: message
+                .internal
+                .map(|(query, position)| (slice(query), position)),
+        })
+    })
 }
 
 struct PendingEvalMessages {
@@ -611,26 +655,192 @@ std::thread_local! {
 /// Runs `convert`, the input function of the statement's literal `subject`,
 /// so the notices and warnings it raises point at the literal, as
 /// PostgreSQL's parser position callback positions them.
-pub(crate) fn with_input_subject<R>(subject: &str, convert: impl FnOnce() -> R) -> R {
+///
+/// PostgreSQL converts a literal once, when it analyses the statement, and
+/// runs the constant it made. Here analysis converts it first and evaluation
+/// may convert it again, per row: only the first conversion of `subject` in
+/// the statement keeps its messages.
+pub(crate) fn with_input_subject<T>(
+    subject: &str,
+    convert: impl FnOnce() -> Result<T, SqlError>,
+) -> Result<T, SqlError> {
     struct Restore(Option<(*const u8, usize)>);
     impl Drop for Restore {
         fn drop(&mut self) {
             INPUT_SUBJECT.with(|subject| subject.set(self.0));
         }
     }
-    let _restore = Restore(
-        INPUT_SUBJECT.with(|active| active.replace(Some((subject.as_ptr(), subject.len())))),
-    );
-    convert()
+    let messages = eval_message_mark();
+    let first = MESSAGE_SEQUENCE.with(core::cell::Cell::get);
+    let value = {
+        let _restore = Restore(
+            INPUT_SUBJECT.with(|active| active.replace(Some((subject.as_ptr(), subject.len())))),
+        );
+        convert()?
+    };
+    if eval_message_mark() == messages {
+        return Ok(value);
+    }
+    // A stored definition's literals were converted when it was defined:
+    // PostgreSQL stores the constants, so reading it raises no notice.
+    if in_stored_definition(subject)
+        && crate::sql::error_position::notice_position(subject).is_none()
+    {
+        truncate_eval_messages(messages);
+        return Ok(value);
+    }
+    let key = (subject.as_ptr().addr(), subject.len());
+    let converted_before = CONVERTED_LITERALS.with(|converted| {
+        let converted = converted.borrow();
+        converted.literals[..converted.len]
+            .iter()
+            .any(|&(address, length, _)| (address, length) == key)
+    });
+    if converted_before {
+        truncate_eval_messages(messages);
+        return Ok(value);
+    }
+    CONVERTED_LITERALS.with(|converted| {
+        let mut converted = converted.borrow_mut();
+        let len = converted.len;
+        if len == MAX_CONVERTED_LITERALS {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "more than {} literals raised notices while converting in one statement",
+                MAX_CONVERTED_LITERALS
+            ));
+        }
+        converted.literals[len] = (key.0, key.1, first);
+        converted.len = len + 1;
+        Ok(value)
+    })
 }
 
-fn input_subject_position() -> Option<usize> {
+/// The most literals whose conversion raised messages one statement tracks;
+/// a statement with more fails with SQLSTATE 54000.
+pub const MAX_CONVERTED_LITERALS: usize = 256;
+
+struct ConvertedLiterals {
+    /// Each literal's address and length, with the sequence number of the
+    /// first message its conversion raised, in conversion order.
+    literals: [(usize, usize, u64); MAX_CONVERTED_LITERALS],
+    len: usize,
+}
+
+std::thread_local! {
+    /// The literals of this statement whose conversion raised messages that
+    /// still stand. The statement's parsed text outlives its conversions.
+    static CONVERTED_LITERALS: core::cell::RefCell<ConvertedLiterals> =
+        const {
+            core::cell::RefCell::new(ConvertedLiterals {
+                literals: [(0, 0, 0); MAX_CONVERTED_LITERALS],
+                len: 0,
+            })
+        };
+    /// The sequence number of the next queued evaluation message.
+    static MESSAGE_SEQUENCE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// The most stored definitions (view queries, defaults, rules) one statement
+/// reads; a statement that reads more fails with SQLSTATE 54000.
+pub const MAX_STORED_DEFINITIONS: usize = 1024;
+
+struct StoredDefinitions {
+    texts: [(usize, usize); MAX_STORED_DEFINITIONS],
+    len: usize,
+}
+
+std::thread_local! {
+    /// The texts of the stored definitions this statement parsed, as
+    /// addresses and lengths. They live in the statement's arena.
+    static STORED_DEFINITIONS: core::cell::RefCell<StoredDefinitions> =
+        const {
+            core::cell::RefCell::new(StoredDefinitions {
+                texts: [(0, 0); MAX_STORED_DEFINITIONS],
+                len: 0,
+            })
+        };
+}
+
+/// Notes that `text`, the text of a stored definition the statement reads,
+/// holds literals converted when the definition was made.
+pub(crate) fn note_stored_definition(text: &str) -> Result<(), SqlError> {
+    let key = (text.as_ptr().addr(), text.len());
+    STORED_DEFINITIONS.with(|stored| {
+        let mut stored = stored.borrow_mut();
+        let len = stored.len;
+        if stored.texts[..len].contains(&key) {
+            return Ok(());
+        }
+        if len == MAX_STORED_DEFINITIONS {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "more than {} stored definitions read by one statement",
+                MAX_STORED_DEFINITIONS
+            ));
+        }
+        stored.texts[len] = key;
+        stored.len = len + 1;
+        Ok(())
+    })
+}
+
+fn in_stored_definition(subject: &str) -> bool {
+    let (start, end) = (
+        subject.as_ptr().addr(),
+        subject.as_ptr().addr() + subject.len(),
+    );
+    STORED_DEFINITIONS.with(|stored| {
+        let stored = stored.borrow();
+        stored.texts[..stored.len]
+            .iter()
+            .any(|&(address, length)| start >= address && end <= address + length)
+    })
+}
+
+/// Starts a top-level statement: it has read no stored definition.
+pub fn clear_stored_definitions() {
+    STORED_DEFINITIONS.with(|stored| stored.borrow_mut().len = 0);
+}
+
+/// The number of tracked converted literals, for an attempt that restarts
+/// and raises its notices again.
+pub fn converted_literal_mark() -> usize {
+    CONVERTED_LITERALS.with(|converted| converted.borrow().len)
+}
+
+/// Forgets literals tracked after `mark`, whose notices the attempt withdrew.
+pub fn truncate_converted_literals(mark: usize) {
+    CONVERTED_LITERALS.with(|converted| {
+        let mut converted = converted.borrow_mut();
+        converted.len = converted.len.min(mark);
+    });
+}
+
+/// Forgets literals whose messages, from sequence number `first` on, were
+/// withdrawn unsent.
+fn withdraw_converted_literals(first: u64) {
+    CONVERTED_LITERALS.with(|converted| {
+        let mut converted = converted.borrow_mut();
+        let mut kept = 0;
+        for index in 0..converted.len {
+            let entry = converted.literals[index];
+            if entry.2 < first {
+                converted.literals[kept] = entry;
+                kept += 1;
+            }
+        }
+        converted.len = kept;
+    });
+}
+
+fn input_subject_position() -> Option<crate::sql::error_position::NoticePosition> {
     let (start, length) = INPUT_SUBJECT.with(core::cell::Cell::get)?;
     // SAFETY: `with_input_subject` borrows the subject until it restores
     // the previous one, and this runs within that call.
     let subject =
         unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(start, length)) };
-    crate::sql::error_position::client_position(subject)
+    crate::sql::error_position::notice_position(subject)
 }
 
 std::thread_local! {
@@ -642,6 +852,10 @@ std::thread_local! {
                 len: 0,
             })
         };
+    /// The context and internal query text of the queued messages, appended
+    /// in queue order and cleared once the queue empties.
+    static EVAL_MESSAGE_CONTEXT: core::cell::RefCell<StackStr<MAX_EVAL_MESSAGE_CONTEXT_BYTES>> =
+        const { core::cell::RefCell::new(StackStr::new()) };
 }
 
 /// Queues a client message raised by builtin evaluation.
@@ -687,16 +901,66 @@ fn queue_eval_message(
                 MAX_PENDING_EVAL_MESSAGES
             ));
         }
+        // A literal in a routine's query positions the message in that
+        // query, as PostgreSQL's SPI callback turns the cursor into an
+        // internal query.
+        let (position, internal_position) = match input_subject_position() {
+            Some(crate::sql::error_position::NoticePosition::Client(at)) => (Some(at), None),
+            Some(crate::sql::error_position::NoticePosition::Internal(at)) => (None, Some(at)),
+            None => (None, None),
+        };
+        let (context, internal) = record_message_context(internal_position)?;
         let at = (pending.head + pending.len) % MAX_PENDING_EVAL_MESSAGES;
+        let sequence = MESSAGE_SEQUENCE.with(|next| next.replace(next.get() + 1));
         pending.messages[at] = Some(EvalMessage {
             level,
             sqlstate: SqlState::from(sqlstate),
             message: text,
             detail,
-            position: input_subject_position(),
+            position,
+            context,
+            internal,
+            sequence,
         });
         pending.len += 1;
         Ok(())
+    })
+}
+
+/// Appends the active frames' context, and the internal query that claims
+/// `internal_position`, to the queued messages' context text.
+fn record_message_context(
+    internal_position: Option<usize>,
+) -> Result<(TextRange, Option<(TextRange, usize)>), SqlError> {
+    EVAL_MESSAGE_CONTEXT.with(|text| {
+        let mut text = text.borrow_mut();
+        let start = text.len();
+        let written = crate::sql::error_context::write_live(&mut *text, internal_position);
+        let context = TextRange {
+            start,
+            end: text.len(),
+        };
+        let mut internal = None;
+        if let Ok(Some((query, at))) = written {
+            let query_start = text.len();
+            let _ = core::fmt::Write::write_str(&mut *text, query);
+            internal = Some((
+                TextRange {
+                    start: query_start,
+                    end: text.len(),
+                },
+                at,
+            ));
+        }
+        if written.is_err() || text.is_truncated() {
+            text.truncate(start);
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "notices and warnings raised before the next output message exceed {} bytes of context",
+                MAX_EVAL_MESSAGE_CONTEXT_BYTES
+            ));
+        }
+        Ok((context, internal))
     })
 }
 
@@ -721,6 +985,9 @@ pub fn pop_eval_message() {
             pending.messages[head] = None;
             pending.head = (head + 1) % MAX_PENDING_EVAL_MESSAGES;
             pending.len -= 1;
+            if pending.len == 0 {
+                EVAL_MESSAGE_CONTEXT.with(|text| text.borrow_mut().clear());
+            }
         }
     });
 }
@@ -735,10 +1002,15 @@ pub fn eval_message_mark() -> usize {
 pub fn truncate_eval_messages(mark: usize) {
     PENDING_EVAL_MESSAGES.with(|pending| {
         let mut pending = pending.borrow_mut();
+        let mut first_dropped = None;
         while pending.len > mark {
             pending.len -= 1;
             let at = (pending.head + pending.len) % MAX_PENDING_EVAL_MESSAGES;
-            pending.messages[at] = None;
+            first_dropped = pending.messages[at].take();
+        }
+        if let Some(message) = first_dropped {
+            EVAL_MESSAGE_CONTEXT.with(|text| text.borrow_mut().truncate(message.context.start));
+            withdraw_converted_literals(message.sequence);
         }
     });
 }
@@ -814,6 +1086,7 @@ pub fn clear_eval_messages() {
         pending.head = 0;
         pending.len = 0;
     });
+    EVAL_MESSAGE_CONTEXT.with(|text| text.borrow_mut().clear());
 }
 
 /// The most constant expressions whose folding raised notices one statement
@@ -9294,6 +9567,7 @@ fn eval_full_inner<'a>(
                     saw_null = true;
                     continue;
                 }
+                let member = unknown_member(operand, v, item, member, arena, row, hooks)?;
                 let (left, right) = coerce_enum_literal(
                     v,
                     member,
@@ -13712,6 +13986,45 @@ fn static_type<'a>(e: &Expr<'a>, row: &impl ColumnLookup<'a>) -> Option<ColType>
 /// (column, function result, cast) does not.
 fn is_unknown_literal(expression: &Expr) -> bool {
     matches!(expression, Expr::Str(_) | Expr::Null | Expr::Param(_))
+}
+
+/// An `IN` list's untyped literal `item` takes the typed operand's built-in
+/// type, as PostgreSQL's common type for the list resolves it; its input
+/// function runs on the literal.
+fn unknown_member<'a>(
+    operand: &Expr<'a>,
+    value: Datum<'a>,
+    item: &Expr<'a>,
+    member: Datum<'a>,
+    arena: &'a Arena,
+    row: &impl ColumnLookup<'a>,
+    hooks: &EvalHooks<'_, 'a>,
+) -> Result<Datum<'a>, SqlError> {
+    let (Expr::Str(literal), Datum::Text(_)) = (item, member) else {
+        return Ok(member);
+    };
+    if is_unknown_literal(operand)
+        || matches!(
+            value,
+            Datum::Text(_)
+                | Datum::Bpchar(_)
+                | Datum::Enum { .. }
+                | Datum::Record(_)
+                | Datum::Composite { .. }
+        )
+    {
+        return Ok(member);
+    }
+    let oid = expression_type_identity(operand, row, hooks)?.routine_argument_oid();
+    match ColType::from_oid(oid) {
+        Some(target)
+            if crate::sql::type_inputs::builtin_input_type(target)
+                && !matches!(target, ColType::Text | ColType::Bpchar | ColType::Varchar) =>
+        {
+            with_input_subject(literal, || cast_to(member, target, arena))
+        }
+        _ => Ok(member),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

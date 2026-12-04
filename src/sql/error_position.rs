@@ -734,6 +734,27 @@ pub(crate) fn client_position(subject: &str) -> Option<usize> {
         .map(|(at, source)| character_position(source, at))
 }
 
+/// Where a notice about a slice of statement text points.
+pub(crate) enum NoticePosition {
+    /// A one-based character position in the client's statement.
+    Client(usize),
+    /// A one-based character position in a query a routine runs.
+    Internal(usize),
+}
+
+/// Where a notice about `subject` points, in the client's statement or in
+/// the routine query being analysed.
+pub(crate) fn notice_position(subject: &str) -> Option<NoticePosition> {
+    locate(subject).map(|(at, source)| {
+        let position = character_position(source, at);
+        if source.internal {
+            NoticePosition::Internal(position)
+        } else {
+            NoticePosition::Client(position)
+        }
+    })
+}
+
 /// Positions `error` where the parser recorded `position`.
 pub(crate) fn at_source_position(
     error: SqlError,

@@ -5189,14 +5189,13 @@ pub(crate) fn validate_literal_input(
     if target.oid() == target_oid {
         super::type_inputs::note_literal_target(text, target_oid);
     }
-    // A probe: the evaluation that converts the literal raises its notices.
-    super::eval::probe_constants(|| {
-        arena
-            .with_remaining_region(|scratch| {
-                convert_literal_input(storage, txid, text, target, scratch).map(|_| ())
-            })
-            .map_err(|_| super::query::arena_full_pub())?
-    })
+    // The conversion raises the literal's notices here, at analysis; an
+    // evaluation converting the literal again raises none.
+    arena
+        .with_remaining_region(|scratch| {
+            convert_literal_input(storage, txid, text, target, scratch).map(|_| ())
+        })
+        .map_err(|_| super::query::arena_full_pub())?
 }
 
 /// Runs the built-in `target`'s input function on the literal `text`, as

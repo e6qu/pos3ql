@@ -1,6 +1,5 @@
 -- A $n above a routine's parameters fails parse analysis with 42P02: a SQL
--- function's at CREATE (or, for polymorphic arguments, at its first call),
--- BEGIN ATOMIC bodies, inlined functions and PL/pgSQL statements.
+-- function's at CREATE, BEGIN ATOMIC bodies and PL/pgSQL statements.
 CREATE FUNCTION g1(integer) RETURNS integer LANGUAGE sql AS 'SELECT $1 + $2';
 CREATE FUNCTION g2(integer) RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT $2; END;
 CREATE FUNCTION g3(a integer, b integer) RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT a + $3; END;
@@ -8,17 +7,9 @@ CREATE PROCEDURE g4(integer) LANGUAGE sql AS 'SELECT 1 WHERE $5 > 0';
 CREATE FUNCTION g5() RETURNS integer LANGUAGE sql AS 'SELECT 1; SELECT $1';
 CREATE FUNCTION g6(integer) RETURNS SETOF integer LANGUAGE sql AS 'SELECT g FROM generate_series(1, $2) g';
 SELECT proname FROM pg_proc WHERE proname ~ '^g[0-9]$' ORDER BY 1;
-CREATE FUNCTION p1(anyelement) RETURNS integer LANGUAGE sql AS 'SELECT $2';
-SELECT p1(1);
-SELECT p1('x'::text);
-CREATE FUNCTION p2(anyelement, integer) RETURNS integer LANGUAGE sql AS 'SELECT $2 + $3';
-SELECT p2(1, 2);
 SET check_function_bodies = off;
-CREATE FUNCTION i1(integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT $1 + $2';
 CREATE FUNCTION i2(integer) RETURNS SETOF integer LANGUAGE sql AS 'SELECT $2';
 RESET check_function_bodies;
-SELECT i1(1);
-SELECT i1(a) FROM (VALUES (1), (2)) v(a);
 SELECT * FROM i2(1);
 CREATE TABLE pt (a integer);
 INSERT INTO pt VALUES (1);

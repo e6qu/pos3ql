@@ -1113,7 +1113,10 @@ object-store mode) have no saved root, so cleanup protects them differently
 (`src/storage/run_files.rs`). Every block a run writes is recorded in a fixed
 1 MiB startup log of eight generations, and a sorter is leased only while a file
 owner is selected: the running statement, or the result stream, paged portal
-or cursor whose query is reading. Each cleanup pass opens a new generation and
+or cursor whose query is reading. A `COPY FROM` row or end, routine calls
+included, keeps its runs with the `COPY`. Other SQL that runs outside a
+statement gets an owner for that work: a replicated change, a commit's
+deferred triggers, login event triggers. Each cleanup pass opens a new generation and
 forgets those no live owner started in; just before deleting a block, cleanup
 skips it if any kept generation may hold it. So a paged portal that keeps its
 `IN` list's run between client reads keeps those blocks until it closes. A

@@ -80780,6 +80780,108 @@ fn pgoutput_apply_is_typed_transactional_and_acknowledges_only_after_commit() {
     );
 }
 
+/// A replicated change runs its replica triggers outside any statement. In
+/// object-store mode their scalar subqueries stream through external runs,
+/// which the change owns while it applies.
+#[test]
+fn replicated_changes_own_their_external_runs() {
+    use crate::pg::pginput::copy_data;
+    use crate::pg::subscription_apply::{ApplyResult, SubscriptionApply};
+
+    fn receive(
+        apply: &mut SubscriptionApply,
+        engine: &mut Engine,
+        end_lsn: u64,
+        plugin: &[u8],
+    ) -> ApplyResult {
+        let mut frame = [0_u8; 256];
+        frame[0] = b'w';
+        frame[9..17].copy_from_slice(&end_lsn.to_be_bytes());
+        frame[25..25 + plugin.len()].copy_from_slice(plugin);
+        apply
+            .receive(engine, copy_data(&frame[..25 + plugin.len()]).unwrap())
+            .unwrap()
+    }
+
+    let name = "apply-run-owner";
+    let mut config = test_config(name);
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.object_store_bucket = format!("{name}-{}", std::process::id());
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 28));
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    run_with(
+        &mut engine,
+        &mut budget,
+        "CREATE TABLE replicated (id int PRIMARY KEY, body text); \
+         CREATE TABLE replicated_audit (note text, n bigint); \
+         CREATE FUNCTION audit_replicated() RETURNS trigger LANGUAGE plpgsql AS \
+         'BEGIN INSERT INTO public.replicated_audit VALUES \
+         (TG_WHEN, (SELECT count(*) FROM public.replicated)); RETURN NEW; END'; \
+         CREATE TRIGGER replicated_before BEFORE INSERT ON replicated \
+         FOR EACH ROW EXECUTE FUNCTION audit_replicated(); \
+         CREATE TRIGGER replicated_after AFTER INSERT ON replicated \
+         FOR EACH ROW EXECUTE FUNCTION audit_replicated(); \
+         ALTER TABLE replicated ENABLE REPLICA TRIGGER replicated_before; \
+         ALTER TABLE replicated ENABLE REPLICA TRIGGER replicated_after; \
+         CREATE SUBSCRIPTION apply_changes CONNECTION \
+         'host=127.0.0.1 port=5432 user=repl dbname=publisher sslmode=disable' \
+         PUBLICATION changes WITH (connect = false, slot_name = NONE)",
+    );
+    let stream = engine.subscription_stream("apply_changes").unwrap();
+    let mut apply = SubscriptionApply::new(
+        &mut budget,
+        stream,
+        &config,
+        engine.subscription_confirmed_lsn("apply_changes").unwrap(),
+        crate::storage::SubscriptionBehavior::POSTGRESQL_18_DEFAULT,
+    )
+    .unwrap();
+    let relation = [
+        b'R', 0, 0, 0, 1, b'p', b'u', b'b', b'l', b'i', b'c', 0, b'r', b'e', b'p', b'l', b'i',
+        b'c', b'a', b't', b'e', b'd', 0, b'd', 0, 2, 1, b'i', b'd', 0, 0, 0, 0, 23, 255, 255, 255,
+        255, 0, b'b', b'o', b'd', b'y', 0, 0, 0, 0, 25, 255, 255, 255, 255,
+    ];
+    assert_eq!(
+        receive(&mut apply, &mut engine, 1, &relation),
+        ApplyResult::None
+    );
+    let mut begin = [0_u8; 21];
+    begin[0] = b'B';
+    begin[8] = 40;
+    begin[20] = 1;
+    receive(&mut apply, &mut engine, 40, &begin);
+    let insert = [
+        b'I', 0, 0, 0, 1, b'N', 0, 2, b't', 0, 0, 0, 1, b'1', b't', 0, 0, 0, 5, b'f', b'i', b'r',
+        b's', b't',
+    ];
+    receive(&mut apply, &mut engine, 40, &insert);
+    let mut commit = [0_u8; 26];
+    commit[0] = b'C';
+    commit[9] = 40;
+    commit[17] = 41;
+    assert_eq!(
+        receive(&mut apply, &mut engine, 41, &commit),
+        ApplyResult::Acknowledge {
+            flushed_lsn: 41,
+            reply_requested: false
+        }
+    );
+    assert_eq!(
+        data_rows(&run_with(
+            &mut engine,
+            &mut budget,
+            "SELECT note, n FROM replicated_audit ORDER BY note"
+        )),
+        ["AFTER|1", "BEFORE|0"]
+    );
+    drop(engine);
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
 #[test]
 fn streamed_pgoutput_and_skip_share_the_exact_durable_frontier() {
     use crate::pg::pginput::{DecodeState, copy_data, copy_data_with_state};

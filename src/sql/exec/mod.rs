@@ -80815,6 +80815,20 @@ impl CopySetup {
         Ok(files)
     }
 
+    /// Selects the COPY's files, so work outside its rows' storage (a
+    /// routine call, its statement end) keeps them with the COPY's own.
+    pub(crate) fn enter_files(
+        &self,
+        storage: &Storage,
+    ) -> Result<Option<crate::storage::StatementFileScope>, SqlError> {
+        self.snapshot_lease
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|lease| lease.enter_files(storage))
+            .transpose()
+    }
+
     pub(crate) fn release_snapshot(&self) {
         let lease = self.snapshot_lease.lock().unwrap().take();
         drop(lease);

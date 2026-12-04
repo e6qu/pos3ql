@@ -3166,24 +3166,26 @@ fn catalog_relation_object(object_id: i32, sub_id: i32) -> Option<Result<EventOb
 
 /// The row type, or its array type, of a `pg_catalog` relation.
 fn catalog_row_type_object(object_id: i32) -> Option<Result<EventObject, SqlError>> {
-    let row = catalog::builtin_type_rows()
+    let (schema, name, array) = match catalog::builtin_type_rows()
         .iter()
-        .find(|row| row.oid == object_id && row.kind == b'c')
-        .or_else(|| {
-            catalog::builtin_type_rows()
-                .iter()
-                .find(|row| row.array == object_id && row.kind == b'c')
-        })?;
-    if row.oid != object_id {
-        return Some(array_type_object("pg_catalog", row.name, object_id));
+        .find(|row| (row.oid == object_id || row.array == object_id) && row.kind == b'c')
+    {
+        Some(row) => ("pg_catalog", row.name, row.oid != object_id),
+        None => {
+            let (relation, array) = catalog::information_schema_row_type(object_id)?;
+            ("information_schema", relation.name, array)
+        }
+    };
+    if array {
+        return Some(array_type_object(schema, name, object_id));
     }
-    Some(qualified("pg_catalog", row.name).map(|identity| {
+    Some(qualified(schema, name).map(|identity| {
         base_object(
             catalog::PG_TYPE_OID,
             object_id,
             "type",
-            Some("pg_catalog"),
-            Some(row.name),
+            Some(schema),
+            Some(name),
             identity,
             true,
         )

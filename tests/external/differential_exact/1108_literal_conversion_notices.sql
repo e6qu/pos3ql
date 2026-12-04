@@ -1,0 +1,44 @@
+-- An untyped literal converts once, at analysis: its input function's notice
+-- is raised once however many rows read it, before folding errors, and not
+-- again when a stored view, default or rule that holds it is read.
+CREATE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$ DECLARE v tsquery; BEGIN v := ''; PERFORM ''::tsquery; END $$;
+SELECT f() FROM generate_series(1, 3);
+DO $$ DECLARE v tsquery; BEGIN FOR i IN 1..3 LOOP v := ''; PERFORM ''::tsquery; END LOOP; END $$;
+CREATE TABLE t (q tsquery, a int);
+INSERT INTO t VALUES ('a', 1), ('b', 2), ('c', 3);
+SELECT a FROM t WHERE q = '' ORDER BY a;
+SELECT a FROM t WHERE q = '' OR q = '' ORDER BY a;
+SELECT a FROM t WHERE '' = q ORDER BY a;
+SELECT ''::tsquery, a FROM t ORDER BY a;
+SELECT a FROM t WHERE q = ''::tsquery ORDER BY a;
+SELECT a FROM t WHERE q IN ('', 'x') ORDER BY a;
+SELECT a FROM t WHERE q IN ('', '') ORDER BY a;
+SELECT a FROM t WHERE q = '' AND q = '' ORDER BY a;
+SELECT coalesce(q, '') FROM t ORDER BY a;
+SELECT CASE WHEN a > 100 THEN ''::tsquery END FROM t ORDER BY a;
+SELECT (SELECT count(*) FROM t WHERE q = '') FROM t;
+WITH c AS (SELECT a FROM t WHERE q = '') SELECT * FROM c, c d;
+UPDATE t SET a = 1/0 WHERE ''::tsquery IS NOT NULL;
+UPDATE t SET a = 1/0 WHERE q = '';
+UPDATE t SET a = a WHERE q = '';
+DELETE FROM t WHERE q = '';
+INSERT INTO t (q) SELECT '' FROM generate_series(1, 2);
+INSERT INTO t (q) VALUES (''), ('');
+INSERT INTO t (q) SELECT x FROM (VALUES (''), ('')) v(x);
+INSERT INTO t SELECT '', 1;
+SELECT x::tsquery FROM (VALUES (''), ('')) v(x);
+PREPARE p AS SELECT a FROM t WHERE q = '';
+EXECUTE p;
+EXECUTE p;
+CREATE VIEW vv AS SELECT ''::tsquery AS q, 1 AS a;
+SELECT * FROM vv;
+SELECT * FROM vv, vv w;
+CREATE VIEW vw AS SELECT a FROM t WHERE q = '';
+SELECT * FROM vw;
+CREATE TABLE d (q tsquery DEFAULT '', r tsquery DEFAULT ''::tsquery, i int);
+INSERT INTO d (i) VALUES (1), (2);
+INSERT INTO d DEFAULT VALUES;
+CREATE RULE r AS ON INSERT TO d DO ALSO INSERT INTO t VALUES ('', 9);
+INSERT INTO d (i) VALUES (3);
+SELECT count(*) FROM d;
+SELECT a FROM t WHERE a = 9;

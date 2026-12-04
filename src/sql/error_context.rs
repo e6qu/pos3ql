@@ -970,6 +970,20 @@ impl fmt::Display for Live {
     }
 }
 
+/// Writes the active frames' context, as a notice raised now reports it,
+/// after `out`'s text. `position` is the notice's cursor in a routine's
+/// query, which the first frame that runs a query claims as its internal
+/// query; the returned query is borrowed from that frame, so the caller
+/// copies it before the frame ends.
+pub(crate) fn write_live<'f>(
+    out: &mut dyn Write,
+    position: Option<usize>,
+) -> Result<Option<(&'f str, usize)>, fmt::Error> {
+    let internal = write_frames(out, false, position)?;
+    // The frame owning the query is active while the notice is raised.
+    Ok(internal.query.map(|(query, at)| (unsafe { &*query }, at)))
+}
+
 /// The assignment statement the innermost frame is running.
 pub(crate) fn innermost_assignment<'s>() -> Option<&'s str> {
     let node = HEAD.with(Cell::get);

@@ -17572,6 +17572,24 @@ fn analyze_gathers_range_histograms_and_distinct_statistics() {
         "{}",
         String::from_utf8_lossy(&output)
     );
+    // With fewer than two non-empty ranges PostgreSQL stores no histogram
+    // values: both histograms read NULL beside the empty fraction.
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "CREATE TABLE re (r int4range, m int4multirange); \
+         INSERT INTO re VALUES ('[1,3)', '{[1,3)}'), ('empty', '{}'), (NULL, NULL); \
+         ANALYZE re; \
+         SELECT attname, range_empty_frac, range_length_histogram IS NULL, \
+                range_bounds_histogram IS NULL \
+           FROM pg_stats WHERE tablename = 're' ORDER BY attname",
+    );
+    assert_eq!(
+        data_rows(&output),
+        ["m|0.5|t|t", "r|0.5|t|t"],
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
 }
 
 #[test]
@@ -73206,7 +73224,12 @@ fn reindex_rebuilds_named_index_and_table_cache() {
         &mut budget,
         "REINDEX INDEX absent_reindex_index",
     );
-    assert!(String::from_utf8_lossy(&missing).contains("42704"));
+    // `ReindexIndex` looks the name up as any relation.
+    assert!(
+        String::from_utf8_lossy(&missing)
+            .contains("relation \"absent_reindex_index\" does not exist")
+    );
+    assert!(String::from_utf8_lossy(&missing).contains("42P01"));
 }
 
 #[test]

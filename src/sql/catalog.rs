@@ -201,6 +201,37 @@ pub(crate) fn information_schema_row_type(
         })
 }
 
+/// The row type, or its array, of the information_schema relation a type
+/// name spells (`information_schema.tables`, `tables[]` or `_tables`); an
+/// unqualified name only while information_schema is on the search path.
+pub(crate) fn information_schema_row_type_oid(
+    written: &str,
+    unqualified_visible: bool,
+) -> Option<i32> {
+    let (base, array) = written
+        .strip_suffix("[]")
+        .map_or((written, false), |base| (base, true));
+    let name = match base.split_once('.') {
+        Some(("information_schema", name)) => name,
+        Some(_) => return None,
+        None if unqualified_visible => base,
+        None => return None,
+    };
+    if let Some(relation) = information_schema_relation(name) {
+        return Some(if array {
+            relation.array_type_oid
+        } else {
+            relation.row_type_oid
+        });
+    }
+    // The array type's own `pg_type` name.
+    let relation = name
+        .strip_prefix('_')
+        .filter(|_| !array)
+        .and_then(information_schema_relation)?;
+    Some(relation.array_type_oid)
+}
+
 /// The schema and name of the built-in relation `oid` of `pg_catalog` or
 /// `information_schema`.
 pub(crate) fn builtin_relation_name(oid: i32) -> Option<(&'static str, &'static str)> {
@@ -5189,14 +5220,13 @@ pub(crate) fn validate_literal_input(
     if target.oid() == target_oid {
         super::type_inputs::note_literal_target(text, target_oid);
     }
-    // A probe: the evaluation that converts the literal raises its notices.
-    super::eval::probe_constants(|| {
-        arena
-            .with_remaining_region(|scratch| {
-                convert_literal_input(storage, txid, text, target, scratch).map(|_| ())
-            })
-            .map_err(|_| super::query::arena_full_pub())?
-    })
+    // The conversion raises the literal's notices here, at analysis; an
+    // evaluation converting the literal again raises none.
+    arena
+        .with_remaining_region(|scratch| {
+            convert_literal_input(storage, txid, text, target, scratch).map(|_| ())
+        })
+        .map_err(|_| super::query::arena_full_pub())?
 }
 
 /// Runs the built-in `target`'s input function on the literal `text`, as
@@ -19212,9 +19242,9 @@ fn statistics_slots<'a>(
 /// `pg_stats`' `range_length_histogram`, `range_empty_frac` and
 /// `range_bounds_histogram` of a range or multirange column's `distribution`
 /// (`STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM` and
-/// `STATISTIC_KIND_BOUNDS_HISTOGRAM`); a multirange's bounds are ranges. The
-/// length histogram is an empty array, not NULL, with fewer than two
-/// non-empty ranges, as PostgreSQL stores it.
+/// `STATISTIC_KIND_BOUNDS_HISTOGRAM`); a multirange's bounds are ranges. With
+/// fewer than two non-empty ranges both histograms are NULL: PostgreSQL keeps
+/// the length slot for the empty fraction, but stores no values in it.
 fn statistics_range_slots<'a>(
     distribution: crate::storage::ColumnDistribution<'_>,
     ctype: ColType,
@@ -19227,14 +19257,18 @@ fn statistics_range_slots<'a>(
     let Some(empty_fraction) = distribution.range_empty_fraction() else {
         return Ok((Datum::Null, Datum::Null, Datum::Null));
     };
-    let lengths = arena
-        .alloc_slice_with(distribution.range_lengths_len(), |index| {
-            Datum::Float8(distribution.range_length(index))
-        })
-        .map_err(|_| arena_full())?;
-    let lengths = Datum::Array {
-        element: ArrElem::Float8,
-        raw: super::array::build(lengths, arena)?,
+    let lengths = if distribution.range_lengths_len() == 0 {
+        Datum::Null
+    } else {
+        let lengths = arena
+            .alloc_slice_with(distribution.range_lengths_len(), |index| {
+                Datum::Float8(distribution.range_length(index))
+            })
+            .map_err(|_| arena_full())?;
+        Datum::Array {
+            element: ArrElem::Float8,
+            raw: super::array::build(lengths, arena)?,
+        }
     };
     let bounds = if distribution.range_bounds_len() == 0 {
         Datum::Null

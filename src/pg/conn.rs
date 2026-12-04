@@ -3655,6 +3655,7 @@ impl Conn {
         } else {
             self.arena.reset();
         }
+        crate::sql::eval::begin_statement_analysis();
         let (n_params, statement_kind) = {
             let mut parser = match Parser::new(query, &self.arena) {
                 Ok(p) => p,

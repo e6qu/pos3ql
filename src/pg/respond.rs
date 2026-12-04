@@ -52,6 +52,16 @@ pub const MAX_RESULT_COLS: usize = crate::sql::exec::MAX_PROJ;
 /// The longest command tag: `INSERT 0 ` and a 20-digit row count fit.
 pub(crate) const COMMAND_TAG_MAX: usize = 64;
 
+/// Where a NoticeResponse's context comes from.
+#[derive(Clone, Copy)]
+enum NoticeContext<'r, 't> {
+    /// The frames active as it is sent: a notice sent where it is raised.
+    Live,
+    /// The context and internal query recorded when a queued evaluation
+    /// message was raised.
+    Recorded(&'r crate::sql::eval::EvalMessageContext<'t>),
+}
+
 /// An ErrorResponse cursor: the 1-based character position in the client's
 /// query string that PostgreSQL sends as the `P` field and psql shows as a
 /// caret under `LINE n:`. Multi-statement queries count from the start of the
@@ -379,6 +389,7 @@ pub(crate) struct AttemptMark {
     output: OutputMark,
     eval_messages: usize,
     folded_notices: usize,
+    converted_literals: usize,
 }
 
 impl AttemptMark {
@@ -1036,6 +1047,7 @@ impl<'b> Responder<'b> {
             output: self.mark(),
             eval_messages: crate::sql::eval::eval_message_mark(),
             folded_notices: crate::sql::eval::folded_notice_mark(),
+            converted_literals: crate::sql::eval::converted_literal_mark(),
         }
     }
 
@@ -1045,6 +1057,7 @@ impl<'b> Responder<'b> {
         self.truncate_to(mark.output)?;
         crate::sql::eval::truncate_eval_messages(mark.eval_messages);
         crate::sql::eval::truncate_folded_notices(mark.folded_notices);
+        crate::sql::eval::truncate_converted_literals(mark.converted_literals);
         Ok(())
     }
 
@@ -1143,15 +1156,18 @@ impl<'b> Responder<'b> {
                         crate::sql::eval::ErrorObjects::default(),
                     )
                 });
-                self.emit_now(OutputClass::Control, |buffer| {
-                    Self::build_notice_response(
-                        buffer,
-                        severity,
-                        sqlstate.as_str(),
-                        message.as_str(),
-                        diagnostic.as_ref(),
-                        cursor,
-                    )
+                crate::sql::eval::with_eval_message_context(&pending, |recorded| {
+                    self.emit_now(OutputClass::Control, |buffer| {
+                        Self::build_notice_response(
+                            buffer,
+                            severity,
+                            sqlstate.as_str(),
+                            message.as_str(),
+                            diagnostic.as_ref(),
+                            cursor,
+                            NoticeContext::Recorded(&recorded),
+                        )
+                    })
                 })?;
             }
             crate::sql::eval::pop_eval_message();
@@ -2607,7 +2623,15 @@ impl<'b> Responder<'b> {
         cursor: Option<CursorPosition>,
     ) -> Result<(), WireFull> {
         self.control(|buffer| {
-            Self::build_notice_response(buffer, severity, sqlstate, message, diagnostic, cursor)
+            Self::build_notice_response(
+                buffer,
+                severity,
+                sqlstate,
+                message,
+                diagnostic,
+                cursor,
+                NoticeContext::Live,
+            )
         })
     }
 
@@ -2618,6 +2642,7 @@ impl<'b> Responder<'b> {
         message: &str,
         diagnostic: Option<&crate::sql::eval::Diagnostic>,
         cursor: Option<CursorPosition>,
+        context: NoticeContext<'_, '_>,
     ) -> Result<(), WireFull> {
         // A notice whose DETAIL or HINT did not fit reports that instead.
         if let Some(error) = diagnostic.and_then(crate::sql::eval::Diagnostic::exhaustion) {
@@ -2628,6 +2653,7 @@ impl<'b> Responder<'b> {
                 error.message.as_str(),
                 None,
                 None,
+                context,
             );
         }
         {
@@ -2650,9 +2676,16 @@ impl<'b> Responder<'b> {
                     m.cstr(h.as_str());
                 }
             }
-            if crate::sql::error_context::is_active() {
-                m.u8(b'W');
-                m.cstr_display(&crate::sql::error_context::Live);
+            match context {
+                NoticeContext::Live if crate::sql::error_context::is_active() => {
+                    m.u8(b'W');
+                    m.cstr_display(&crate::sql::error_context::Live);
+                }
+                NoticeContext::Recorded(recorded) if !recorded.context.is_empty() => {
+                    m.u8(b'W');
+                    m.cstr(recorded.context);
+                }
+                _ => {}
             }
             if let Some(d) = diagnostic {
                 for (code, value) in d.objects.fields() {
@@ -2663,6 +2696,16 @@ impl<'b> Responder<'b> {
             if let Some(cursor) = cursor {
                 m.u8(b'P');
                 m.cstr(stack_format!(20, "{}", cursor.get()).as_str());
+            }
+            if let NoticeContext::Recorded(crate::sql::eval::EvalMessageContext {
+                internal: Some((query, position)),
+                ..
+            }) = context
+            {
+                m.u8(b'p');
+                m.cstr(stack_format!(20, "{}", position).as_str());
+                m.u8(b'q');
+                m.cstr(query);
             }
             m.u8(0);
             m.finish()

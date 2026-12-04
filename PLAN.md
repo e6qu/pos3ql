@@ -451,26 +451,43 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 **Messages, notices and positions:**
 
-- [ ] Notice and error positions: an `INSERT ... SELECT` output literal, the
-  internal query (`QUERY:` and its caret) of a notice a PL/pgSQL statement's
-  literal raises (`PERFORM ''::tsquery`), `regclass` literal arguments
-  (`nextval('nope')`), `CONSTANT` assignments, lexer-folded names, `PREPARE
-  p(t1) AS UPDATE t SET c = $1` assignment errors, and an unknown table in a
-  select list over a derived table whose `EXISTS` reads the same name.
-- [ ] A literal conversion's notice precedes folding errors (`UPDATE t SET a =
-  1/0 WHERE ''::tsquery IS NOT NULL` omits the notice today); an untyped
-  literal compared with a column (`WHERE q = ''`) converts once at analysis
-  (its notice repeats per row today).
+- [x] Notice and error positions: an `INSERT ... SELECT` output literal, a
+  column default's literal, the internal query (`QUERY:` and its caret) of a
+  notice a PL/pgSQL statement's literal raises (`PERFORM ''::tsquery`, `v :=
+  ''`, `v[1] := ''`, dynamic SQL), the `PL/pgSQL assignment` line of a
+  query's value converted for its variable (`v := (SELECT '')`), a `RETURN`
+  value's conversion context,
+  `regclass` literal arguments (`nextval('nope')`), `CONSTANT` assignments,
+  lexer-folded names, `PREPARE p(t1) AS UPDATE t SET c = $1` assignment
+  errors, and an unknown table in a select list over a derived table whose
+  `EXISTS` reads the same name. A notice keeps the context and internal query
+  live when it was raised. Fixtures 1108, 1109 and 1112.
+- [x] An untyped literal converts once, at analysis, and evaluation uses that
+  conversion: its notice is raised once however many rows read it (`WHERE q =
+  ''`, `IN ('', 'x')`, `INSERT ... SELECT ''`), precedes folding errors
+  (`UPDATE t SET a = 1/0 WHERE ''::tsquery IS NOT NULL`), and reading a
+  stored view, default, rule or policy raises none, as PostgreSQL stores the
+  converted constant. Fixture 1108.
 - [ ] Index key calls: a key whose calls nest restarts once per build, not
   per row; `REINDEX INDEX`, writes and table rewrites stop repeating the
   other indexes' key notices; a partial unique index's predicate and key
-  calls interleave as in PostgreSQL.
-- [ ] Parse converts the literals of `EXPLAIN`, `CREATE TABLE AS`, `CALL` and
-  `DECLARE` and reports every analysis error at Parse (`SELECT current_date +
-  $1`, `SELECT 1 WHERE 'x'` arrive at Bind or Execute today). Checks
-  PostgreSQL makes in parse analysis (type modifiers, `COPY` options, storage
-  parameters, sequence, database and large-object values, SQL/JSON result
-  types) are reported there, in PostgreSQL's order.
+  calls interleave as in PostgreSQL. Today an `INSERT` computes an
+  expression key twice per row (a `RAISE NOTICE` in its function is
+  repeated), `UPDATE t SET a = a` computes keys PostgreSQL's HOT check
+  skips, and `ALTER TABLE ... TYPE` rebuilds each expression key three times.
+- [ ] Parse converts the literals of `CREATE TABLE AS` and `DECLARE` (their
+  queries are parsed from text when they run, so their notices and analysis
+  errors arrive at Execute today). A utility statement's type modifier
+  checks wait for Execute (`CREATE TABLE t (a numeric(1001))` fails at Parse
+  today). `EXPLAIN`'s statement, `CALL`'s arguments and `LIMIT`/`OFFSET`
+  literals are analysed at Parse; fixture 1111.
+- [ ] Literal notices of routine calls: `PERFORM h('')` and `IF h('') = 1`
+  raise an argument literal's notice unpositioned (twice for `PERFORM`)
+  where PostgreSQL positions it once in the statement's query; a SQL function body's
+  literals raise an extra unpositioned notice at `CREATE FUNCTION`, and
+  their `during inlining` notices at a call are unpositioned; a PL/pgSQL
+  function's literal notices repeat on its second call in a session, where
+  PostgreSQL's cached plan raises none.
 - [x] A `$n` above a routine's parameters fails parse analysis at its `$`:
   a SQL function's (`42P02`, not `42P13`) at `CREATE` or, for polymorphic
   arguments, its first call, without the `SQL function` context line once
@@ -479,6 +496,10 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   where it is written, so its notices point at it. A PL/pgSQL `CALL` whose
   argument holds a subquery fails with `0A000` positioned in the statement,
   under the `at CALL` context, before the subquery reads a name or a row.
+  Several `$n` above the parameters report the one PostgreSQL's analysis
+  reaches first (FROM before the select list, ORDER BY before GROUP BY, WHERE
+  and RETURNING before an `UPDATE`'s SET, window definitions last); fixture
+  1110.
 - [x] Column-not-found errors carry PostgreSQL's `Perhaps you meant` hint,
   or its out-of-reach DETAIL, searching set-operation branches (correlated
   ones described with their enclosing query), enclosing queries, `excluded`
@@ -487,11 +508,35 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `GET STACKED DIAGNOSTICS`. A set operation's `ORDER BY` is checked before
   any branch runs, so its errors match over empty tables, in subqueries and
   with external sorts over object storage.
-- [ ] PL/pgSQL: block label versus row variable resolution
+- [x] PL/pgSQL: block label versus row variable resolution
   compares block by block; a rule created inside a routine words a missing
   `OLD.` column as PostgreSQL does; a SQL function whose earlier statements
   are not queries or data changes type-checks its final statement as
-  PostgreSQL does.
+  PostgreSQL does. Fixture 1112.
+- [x] `REINDEX INDEX` looks its name up as any relation: a missing one is
+  `42P01`, a missing schema `3F000`, a table or view `42809`. `DROP
+  RULE|TRIGGER|POLICY` look up their owning relation as PostgreSQL's
+  `get_object_address` does: a missing schema is `3F000` and a missing
+  relation `42P01`, both spelled as written; `IF EXISTS` skips with
+  PostgreSQL's notices naming the relation as written; a missing policy or
+  trigger on a view or system relation gives the skip notice or `42704`.
+  `CREATE POLICY` on a view is `42809` and on a catalog `42501`; `CREATE
+  TRIGGER` on a catalog is `42501`. `ALTER RULE ... RENAME` on a system view
+  checks missing (`42704`), taken (`42710`) and ON SELECT (`42P17`) before
+  refusing (`0A000`). Fixtures 1104, 1106 and 1112.
+- [ ] The `$n` context at a call of a polymorphic SQL function or one created
+  with `check_function_bodies = off` lacks PostgreSQL's `QUERY:`, caret and
+  `SQL function "f" during inlining` (or `statement 1`) line.
+- [ ] `"char"` concatenation: `text || "char"`, `"char" || text`, `varchar
+  || "char"` and `"char" || name` are ambiguous (`42725`) in PostgreSQL and
+  `"char" || "char"` too; pos3ql concatenates them (or gives `42883`).
+  Typed `||` over an empty table (`SELECT a || a FROM ee`, `a int`) is
+  checked only when a row runs.
+- [ ] `pg_temp` before the session's temporary schema exists: `DROP RULE IF
+  EXISTS rr ON pg_temp.nope_t` skips with `schema "pg_temp" does not exist`.
+- [ ] `ALTER POLICY ... RENAME TO` (a syntax error today), and `pg_toast`
+  relations, which a rule or trigger names (`CREATE RULE` on
+  `pg_toast.pg_toast_1255` is `42809` in PostgreSQL, `42P01` here).
 - [x] `DROP` messages: casts, operator classes and families, extensions,
   policies, triggers, rules, indexes and `DROP OWNED` describe dependents
   through the `pg_depend` walk, and `pg_event_trigger_dropped_objects` lists
@@ -527,6 +572,14 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   column other than 0 or 1 is refused for system views. `DROP RULE "_RETURN"`
   gives PostgreSQL's `2BP01`, rules on system catalogs its `42501`; other rule
   changes on system views are refused (`0A000`).
+- [x] `information_schema` row types are read by name (`regtype` input and
+  `to_regtype`, qualified, as `name[]` or `_name`, or unqualified on the
+  search path), and `pg_identify_object`/`pg_describe_object` cover them.
+  Fixture 1100.
+- [x] `range_length_histogram` and `range_bounds_histogram` are NULL with
+  fewer than two non-empty ranges, as PostgreSQL stores no values in the
+  slot. Fixture 1102. Partition index clones and separate equivalent keys
+  (fixture 1101) and recheck trigger switches (fixture 1103) are covered.
 - [x] `pg_trigger` lists the internal `PK_ConstraintTrigger_*` and
   `Unique_ConstraintTrigger_*` rows of deferrable key and exclusion
   constraints, with `pg_get_triggerdef`, descriptions and identities.

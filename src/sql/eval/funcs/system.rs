@@ -3323,6 +3323,17 @@ pub(crate) fn dispatch<'a>(
                             name: rendered,
                         });
                     }
+                    if let Some(catalog) = hooks.catalog
+                        && super::super::builtin_type_oid_by_name(type_name).is_none()
+                        && let Some(referenced_oid) =
+                            catalog.information_schema_row_type_oid(type_name)
+                    {
+                        return super::super::regtype_of_oid_with_catalog(
+                            i64::from(referenced_oid),
+                            Some(catalog),
+                            arena,
+                        );
+                    }
                     return match super::super::regtype_of_normalized_name(
                         type_name, type_name, arena,
                     ) {

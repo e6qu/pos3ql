@@ -34220,6 +34220,28 @@ fn plpgsql_element_assignment<'a>(
 
 /// The value a PL/pgSQL assignment stores: a subscripted target's
 /// assigned element, otherwise the whole expression.
+/// Stores an assignment's evaluated value in its variable. A value a query
+/// computed is converted to the variable's type inside that query, so what
+/// the conversion raises names the `PL/pgSQL assignment`.
+fn store_assigned_local<'a>(
+    context: &TriggerExecContext<'_, 'a, '_>,
+    locals: &[TriggerLocalDecl],
+    local_values: &mut [Datum<'a>],
+    assignment: TriggerLocalAssignment<'_>,
+    value: Datum<'a>,
+) -> Result<(), SqlError> {
+    let mut store = || assign_trigger_local(context, locals, local_values, assignment.name, value);
+    match crate::sql::error_context::innermost_assignment() {
+        Some(statement) if assignment.expression.contains_subquery() => in_procedural_query(
+            statement,
+            crate::sql::error_context::QueryMode::Assignment,
+            false,
+            store,
+        ),
+        _ => store(),
+    }
+}
+
 fn assigned_value<'e, 'a>(expression: &'e Expr<'a>) -> &'e Expr<'a> {
     match expression {
         Expr::Call {
@@ -38602,6 +38624,7 @@ fn coerce_plpgsql_table_rowtype<'a>(
                 input_collation: crate::sql::ast::Collation::None,
                 defined: cast.as_ref(),
                 site: None,
+                literal: None,
             },
             storage,
             txid,
@@ -39044,6 +39067,7 @@ fn local_fails_type_modifier_only<'a>(
                             input_collation: crate::sql::ast::Collation::None,
                             defined: cast.as_ref(),
                             site: None,
+                            literal: None,
                         },
                         storage,
                         txid,
@@ -39372,6 +39396,7 @@ fn assign_trigger_record_column<'a>(
             input_collation,
             defined: cast.as_ref(),
             site: None,
+            literal: None,
         },
         context.storage(),
         context.txn.txid,
@@ -39402,6 +39427,7 @@ fn assign_trigger_record_column<'a>(
                         input_collation,
                         defined: cast.as_ref(),
                         site: None,
+                        literal: None,
                     },
                     context.storage(),
                     context.txn.txid,
@@ -41613,12 +41639,22 @@ fn execute_trigger_step_in<'a>(
                                 crate::sql::error_context::QueryMode::Assignment,
                                 false,
                                 || {
-                                    eval_procedural_expression(
-                                        context,
-                                        assignment.expression,
-                                        &scope,
-                                        retained_parent.then_some(&mut status.pending_query),
-                                    )
+                                    let mut element = || {
+                                        eval_procedural_expression(
+                                            context,
+                                            assignment.expression,
+                                            &scope,
+                                            retained_parent.then_some(&mut status.pending_query),
+                                        )
+                                    };
+                                    // The element's input function runs on the
+                                    // literal.
+                                    match literal {
+                                        Some(literal) => {
+                                            super::eval::with_input_subject(literal, element)
+                                        }
+                                        None => element(),
+                                    }
                                     .map_err(|error| {
                                         match literal {
                                             // Storing through the subscripts runs
@@ -41663,13 +41699,26 @@ fn execute_trigger_step_in<'a>(
                             crate::sql::error_context::QueryMode::Assignment,
                             false,
                             || {
-                                assign_trigger_local(
-                                    context,
-                                    locals,
-                                    local_values,
-                                    assignment.name,
-                                    assigned,
-                                )
+                                let mut store = || {
+                                    assign_trigger_local(
+                                        context,
+                                        locals,
+                                        local_values,
+                                        assignment.name,
+                                        assigned,
+                                    )
+                                };
+                                // An assigned literal's input function runs on
+                                // the literal, a subscripted target's element
+                                // included.
+                                match assigned_value(assignment.expression) {
+                                    Expr::Str(literal)
+                                    | Expr::BoundLiteral {
+                                        source: Expr::Str(literal),
+                                        ..
+                                    } => super::eval::with_input_subject(literal, store),
+                                    _ => store(),
+                                }
                                 .map_err(|error| {
                                     // A kept plan resolves the target field
                                     // only when the value is stored.
@@ -41729,13 +41778,7 @@ fn execute_trigger_step_in<'a>(
                         {
                             check_multi_assignment(context.responder, width, fields.len())?;
                         }
-                        assign_trigger_local(
-                            context,
-                            locals,
-                            local_values,
-                            assignment.name,
-                            assigned,
-                        )?;
+                        store_assigned_local(context, locals, local_values, assignment, assigned)?;
                     } else if assignment.name.label.is_none()
                         && TriggerStatusVariable::parse(assignment.name.name.as_str()).is_some()
                     {
@@ -41758,13 +41801,7 @@ fn execute_trigger_step_in<'a>(
                             RecordNullAssignment::DropStructure,
                         )?;
                     } else {
-                        assign_trigger_local(
-                            context,
-                            locals,
-                            local_values,
-                            assignment.name,
-                            assigned,
-                        )?;
+                        store_assigned_local(context, locals, local_values, assignment, assigned)?;
                     }
 
                     Ok(None)
@@ -47617,9 +47654,9 @@ pub fn create_trigger(
     arena: &Arena,
     responder: &mut Responder,
 ) -> Outcome {
-    let (target, target_schema, target_name) = match storage.resolve_relation(
-        trigger.table.schema,
-        trigger.table.name,
+    let (target, target_schema, target_name) = match resolve_owning_relation(
+        storage,
+        &trigger.table,
         txn.txid,
     ) {
         Some(crate::storage::ResolvedRelation::Table(table)) => {
@@ -47727,7 +47764,25 @@ pub fn create_trigger(
                 definition.name,
             )
         }
-        _ => return sql_fail(undefined_qual(&trigger.table)),
+        Some(crate::storage::ResolvedRelation::Catalog)
+            if catalog_table(storage, &trigger.table, txn.txid) =>
+        {
+            return sql_fail(sql_err!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: \"{}\" is a system catalog",
+                trigger.table.name
+            ));
+        }
+        Some(crate::storage::ResolvedRelation::Catalog) => {
+            return sql_fail(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "triggers on system view \"{}\" are not supported",
+                trigger.table.name
+            ));
+        }
+        None => {
+            return sql_fail(missing_owning_relation(storage, &trigger.table, txn.txid));
+        }
     };
     let retained_table_definition;
     let target_definition = match target {
@@ -48372,10 +48427,33 @@ fn policy_table(
     table: &crate::sql::ast::QualName<'_>,
     txid: u32,
 ) -> Result<usize, SqlError> {
-    match storage.resolve_relation(table.schema, table.name, txid) {
+    match resolve_owning_relation(storage, table, txid) {
         Some(crate::storage::ResolvedRelation::Table(slot)) => Ok(slot),
-        _ => Err(undefined_qual(table)),
+        Some(crate::storage::ResolvedRelation::Catalog) if catalog_table(storage, table, txid) => {
+            Err(sql_err!(
+                sqlstate::INSUFFICIENT_PRIVILEGE,
+                "permission denied: \"{}\" is a system catalog",
+                table.name
+            ))
+        }
+        Some(
+            crate::storage::ResolvedRelation::View(_) | crate::storage::ResolvedRelation::Catalog,
+        ) => Err(sql_err!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"{}\" is not a table",
+            table.name
+        )),
+        None => Err(missing_owning_relation(storage, table, txid)),
     }
+}
+
+/// Whether a built-in relation a statement names is one of the system
+/// catalogs' tables, not a system view.
+fn catalog_table(storage: &Storage, relation: &QualName<'_>, txid: u32) -> bool {
+    crate::sql::catalog::relation_oid_for_name(storage, txid, relation.schema, relation.name)
+        .oid()
+        .and_then(crate::sql::catalog::catalog_relation_by_oid)
+        .is_some_and(|relation| relation.kind == "r")
 }
 
 pub fn create_policy(
@@ -48667,14 +48745,23 @@ pub fn drop_policy(
     _cascade: bool,
     responder: &mut Responder,
 ) -> Outcome {
-    let table = match policy_table(storage, &identity.table, txn.txid) {
-        Ok(table) => table,
-        Err(error) if if_exists => {
-            responder.notice(sqlstate::SUCCESSFUL_COMPLETION, error.message.as_str())?;
-            responder.command_complete("DROP POLICY")?;
-            return sql_ok();
+    // PostgreSQL looks the policy up on whatever relation is named; only a
+    // table can have one.
+    let table = match resolve_owning_relation(storage, &identity.table, txn.txid) {
+        Some(crate::storage::ResolvedRelation::Table(slot)) => slot,
+        Some(_) => return missing_policy(identity, if_exists, responder),
+        None => {
+            let error = missing_owning_relation(storage, &identity.table, txn.txid);
+            if if_exists {
+                return skip_missing_owning_relation(
+                    &error,
+                    &identity.table,
+                    "DROP POLICY",
+                    responder,
+                );
+            }
+            return sql_fail(error);
         }
-        Err(error) => return sql_fail(error),
     };
     if let Err(error) = storage.require_owner(
         storage.table_access_object(table, txn.txid),
@@ -48692,26 +48779,41 @@ pub fn drop_policy(
         return sql_fail(error);
     }
     let Some(slot) = storage.policy_slot_on(table, identity.name, txn.txid) else {
-        if if_exists {
-            responder.notice(
-                sqlstate::SUCCESSFUL_COMPLETION,
-                stack_format!(96, "policy \"{}\" does not exist, skipping", identity.name).as_str(),
-            )?;
-            responder.command_complete("DROP POLICY")?;
-            return sql_ok();
-        }
-        return sql_fail(sql_err!(
-            sqlstate::UNDEFINED_OBJECT,
-            "policy \"{}\" for table \"{}\" does not exist",
-            identity.name,
-            identity.table.name
-        ));
+        return missing_policy(identity, if_exists, responder);
     };
     if let Err(error) = drop_policy_slot(storage, wal, txn, slot) {
         return sql_fail(error);
     }
     responder.command_complete("DROP POLICY")?;
     sql_ok()
+}
+
+/// `DROP POLICY` of a policy its relation does not have.
+fn missing_policy(
+    identity: &crate::sql::ast::PolicyIdentity<'_>,
+    if_exists: bool,
+    responder: &mut Responder,
+) -> Outcome {
+    if if_exists {
+        responder.notice(
+            sqlstate::SUCCESSFUL_COMPLETION,
+            stack_format!(
+                200,
+                "policy \"{}\" for relation \"{}\" does not exist, skipping",
+                identity.name,
+                WrittenRelation(&identity.table)
+            )
+            .as_str(),
+        )?;
+        responder.command_complete("DROP POLICY")?;
+        return sql_ok();
+    }
+    sql_fail(sql_err!(
+        sqlstate::UNDEFINED_OBJECT,
+        "policy \"{}\" for table \"{}\" does not exist",
+        identity.name,
+        identity.table.name
+    ))
 }
 
 fn drop_policy_slot(
@@ -48760,6 +48862,26 @@ pub fn drop_trigger(
     _cascade: bool,
     responder: &mut Responder,
 ) -> Outcome {
+    // PostgreSQL looks the trigger up on whatever relation is named; a system
+    // relation has none.
+    match resolve_owning_relation(storage, &trigger.table, txn.txid) {
+        Some(crate::storage::ResolvedRelation::Catalog) => {
+            return missing_trigger(trigger, if_exists, responder);
+        }
+        Some(_) => {}
+        None => {
+            let error = missing_owning_relation(storage, &trigger.table, txn.txid);
+            if if_exists {
+                return skip_missing_owning_relation(
+                    &error,
+                    &trigger.table,
+                    "DROP TRIGGER",
+                    responder,
+                );
+            }
+            return sql_fail(error);
+        }
+    }
     let (target, target_kind, schema, relation) =
         match trigger_target_for_ddl(storage, &trigger.table, txn.txid) {
             Ok(target) => target,
@@ -48778,26 +48900,7 @@ pub fn drop_trigger(
                 trigger.table.name
             ));
         }
-        if if_exists {
-            responder.notice(
-                sqlstate::SUCCESSFUL_COMPLETION,
-                stack_format!(
-                    160,
-                    "trigger \"{}\" for relation \"{}\" does not exist, skipping",
-                    trigger.name,
-                    trigger.table.name
-                )
-                .as_str(),
-            )?;
-            responder.command_complete("DROP TRIGGER")?;
-            return sql_ok();
-        }
-        return sql_fail(sql_err!(
-            sqlstate::UNDEFINED_OBJECT,
-            "trigger \"{}\" for table \"{}\" does not exist",
-            trigger.name,
-            trigger.table.name
-        ));
+        return missing_trigger(trigger, if_exists, responder);
     };
     if let Err(error) = storage.drop_trigger(slot, txn.txid) {
         return sql_fail(error);
@@ -48833,6 +48936,34 @@ pub fn drop_trigger(
     sql_ok()
 }
 
+/// `DROP TRIGGER` of a trigger its relation does not have.
+fn missing_trigger(
+    trigger: &super::ast::TriggerIdentity<'_>,
+    if_exists: bool,
+    responder: &mut Responder,
+) -> Outcome {
+    if if_exists {
+        responder.notice(
+            sqlstate::SUCCESSFUL_COMPLETION,
+            stack_format!(
+                200,
+                "trigger \"{}\" for relation \"{}\" does not exist, skipping",
+                trigger.name,
+                WrittenRelation(&trigger.table)
+            )
+            .as_str(),
+        )?;
+        responder.command_complete("DROP TRIGGER")?;
+        return sql_ok();
+    }
+    sql_fail(sql_err!(
+        sqlstate::UNDEFINED_OBJECT,
+        "trigger \"{}\" for table \"{}\" does not exist",
+        trigger.name,
+        trigger.table.name
+    ))
+}
+
 fn trigger_target_for_ddl(
     storage: &Storage,
     relation: &QualName<'_>,
@@ -48846,7 +48977,7 @@ fn trigger_target_for_ddl(
     ),
     SqlError,
 > {
-    match storage.resolve_relation(relation.schema, relation.name, txid) {
+    match resolve_owning_relation(storage, relation, txid) {
         Some(crate::storage::ResolvedRelation::Table(slot)) => {
             storage.require_owner(storage.table_access_object(slot, txid), txid, "table")?;
             let definition = storage.table_def(slot, txid);
@@ -48879,7 +49010,7 @@ fn trigger_target_for_ddl(
             "\"{}\" is not a table or view",
             relation.name
         )),
-        None => Err(undefined_qual(relation)),
+        None => Err(missing_owning_relation(storage, relation, txid)),
     }
 }
 
@@ -60812,10 +60943,10 @@ fn drop_builtin_rule(
             responder.notice(
                 sqlstate::SUCCESSFUL_COMPLETION,
                 stack_format!(
-                    128,
+                    200,
                     "rule \"{}\" for relation \"{}\" does not exist, skipping",
                     name,
-                    table.name
+                    WrittenRelation(&table)
                 )
                 .as_str(),
             )?;
@@ -60849,12 +60980,67 @@ fn drop_builtin_rule(
     ))
 }
 
+/// `ALTER RULE ... RENAME` on a system view, with PostgreSQL's checks in its
+/// order: ownership, a missing rule, a taken name, then an `ON SELECT` rule,
+/// which keeps its name. pos3ql's built-in rules are fixed, so renaming
+/// `pg_settings_u` or `pg_settings_n` is refused.
+fn rename_builtin_rule(
+    storage: &Storage,
+    txid: u32,
+    name: &str,
+    table: crate::sql::ast::QualName<'_>,
+    new_name: &str,
+) -> SqlError {
+    if let Err(error) = require_definition_owner(
+        storage,
+        txid,
+        storage.role_oid(usize::from(crate::storage::BOOTSTRAP_ROLE)),
+        stack_format!(128, "relation {}", table.name).as_str(),
+    ) {
+        return error;
+    }
+    let relation =
+        crate::sql::catalog::relation_oid_for_name(storage, txid, table.schema, table.name).oid();
+    let rule = |name: &str| {
+        crate::sql::catalog::builtin_rules()
+            .iter()
+            .find(|rule| Some(rule.relation) == relation && rule.name == name)
+    };
+    let Some(renamed) = rule(name) else {
+        return sql_err!(
+            sqlstate::UNDEFINED_OBJECT,
+            "rule \"{}\" for relation \"{}\" does not exist",
+            name,
+            table.name
+        );
+    };
+    if rule(new_name).is_some() {
+        return sql_err!(
+            sqlstate::DUPLICATE_OBJECT,
+            "rule \"{}\" for relation \"{}\" already exists",
+            new_name,
+            table.name
+        );
+    }
+    if renamed.event == b'1' {
+        return sql_err!(
+            sqlstate::INVALID_OBJECT_DEFINITION,
+            "renaming an ON SELECT rule is not allowed"
+        );
+    }
+    sql_err!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "changing the rules of system view \"{}\" is not supported",
+        table.name
+    )
+}
+
 fn rule_target(
     storage: &Storage,
     name: crate::sql::ast::QualName<'_>,
     txid: u32,
 ) -> Result<crate::storage::RuleTarget, SqlError> {
-    match storage.resolve_relation(name.schema, name.name, txid) {
+    match resolve_owning_relation(storage, &name, txid) {
         Some(crate::storage::ResolvedRelation::Table(slot)) => u16::try_from(slot)
             .map(crate::storage::RuleTarget::Table)
             .map_err(|_| {
@@ -60874,12 +61060,7 @@ fn rule_target(
         // PostgreSQL forbids rules on its system catalogs; it allows them on
         // system views, whose rules pos3ql keeps fixed.
         Some(crate::storage::ResolvedRelation::Catalog) => {
-            let catalog_table =
-                crate::sql::catalog::relation_oid_for_name(storage, txid, name.schema, name.name)
-                    .oid()
-                    .and_then(crate::sql::catalog::catalog_relation_by_oid)
-                    .is_some_and(|relation| relation.kind == "r");
-            Err(if catalog_table {
+            Err(if catalog_table(storage, &name, txid) {
                 sql_err!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
                     "permission denied: \"{}\" is a system catalog",
@@ -60893,11 +61074,7 @@ fn rule_target(
                 )
             })
         }
-        None => Err(sql_err!(
-            sqlstate::UNDEFINED_TABLE,
-            "relation \"{}\" does not exist",
-            name.name
-        )),
+        None => Err(missing_owning_relation(storage, &name, txid)),
     }
 }
 
@@ -62210,6 +62387,14 @@ pub fn alter_rule(
     new_name: &str,
     responder: &mut Responder,
 ) -> Outcome {
+    if let Some(crate::storage::ResolvedRelation::Catalog) =
+        resolve_owning_relation(storage, &table, txn.txid)
+        && !catalog_table(storage, &table, txn.txid)
+    {
+        return sql_fail(rename_builtin_rule(
+            storage, txn.txid, name, table, new_name,
+        ));
+    }
     let target = match rule_target(storage, table, txn.txid) {
         Ok(target) => target,
         Err(error) => return sql_fail(error),
@@ -62347,10 +62532,18 @@ pub fn drop_rule(
         if_exists,
         cascade: _,
     } = rule;
-    if let Some(crate::storage::ResolvedRelation::Catalog) =
-        storage.resolve_relation(table.schema, table.name, txn.txid)
-    {
-        return drop_builtin_rule(storage, txn.txid, name, table, if_exists, arena, responder);
+    match resolve_owning_relation(storage, &table, txn.txid) {
+        Some(crate::storage::ResolvedRelation::Catalog) => {
+            return drop_builtin_rule(storage, txn.txid, name, table, if_exists, arena, responder);
+        }
+        Some(_) => {}
+        None => {
+            let error = missing_owning_relation(storage, &table, txn.txid);
+            if if_exists {
+                return skip_missing_owning_relation(&error, &table, "DROP RULE", responder);
+            }
+            return sql_fail(error);
+        }
     }
     let target = match rule_target(storage, table, txn.txid) {
         Ok(target) => target,
@@ -62384,10 +62577,10 @@ pub fn drop_rule(
             responder.notice(
                 sqlstate::SUCCESSFUL_COMPLETION,
                 stack_format!(
-                    128,
+                    200,
                     "rule \"{}\" for relation \"{}\" does not exist, skipping",
                     name,
-                    table.name
+                    WrittenRelation(&table)
                 )
                 .as_str(),
             )?;
@@ -80545,12 +80738,40 @@ pub fn reindex(
                 Ok(selected) => selected,
                 Err(error) => return sql_fail(error),
             };
+            // `ReindexIndex` looks the name up as any relation.
             let Some(selected) = selected else {
-                return sql_fail(sql_err!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "index \"{}\" does not exist",
-                    name.name
-                ));
+                if let Some(schema) = name.schema
+                    && storage.find_schema_visible(schema, txn.txid).is_none()
+                {
+                    return sql_fail(sql_err!(
+                        sqlstate::INVALID_SCHEMA_NAME,
+                        "schema \"{}\" does not exist",
+                        schema
+                    ));
+                }
+                if storage
+                    .resolve_relation(name.schema, name.name, txn.txid)
+                    .is_some()
+                {
+                    return sql_fail(sql_err!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "\"{}\" is not an index",
+                        name.name
+                    ));
+                }
+                return sql_fail(match name.schema {
+                    Some(schema) => sql_err!(
+                        sqlstate::UNDEFINED_TABLE,
+                        "relation \"{}.{}\" does not exist",
+                        schema,
+                        name.name
+                    ),
+                    None => sql_err!(
+                        sqlstate::UNDEFINED_TABLE,
+                        "relation \"{}\" does not exist",
+                        name.name
+                    ),
+                });
             };
             tables[0] = selected.table;
             selected_index_oid = Some(selected.oid);
@@ -112234,6 +112455,9 @@ struct PlannedAssignmentCast<'a> {
     input_collation: crate::sql::ast::Collation,
     defined: Option<&'a super::eval::BoundCast>,
     site: Option<super::type_inputs::AssignmentSite>,
+    /// The untyped literal written as the value, whose input function the
+    /// conversion runs.
+    literal: Option<&'a str>,
 }
 
 impl PlannedAssignmentCast<'_> {
@@ -112241,6 +112465,7 @@ impl PlannedAssignmentCast<'_> {
         input_collation: crate::sql::ast::Collation::None,
         defined: None,
         site: None,
+        literal: None,
     };
 }
 
@@ -112278,6 +112503,7 @@ impl<'a> AssignmentCasts<'a> {
                 input_collation: crate::sql::ast::Collation::None,
                 defined: entry.cast,
                 site: entry.site,
+                literal: None,
             })
             .ok_or_else(|| {
                 sql_err!(
@@ -112654,7 +112880,7 @@ fn prepare_assignment_cast(
 /// target in the enclosing range table, out of the query's reach.
 fn prepare_insert_select_casts<'a>(
     statement: &Insert<'_>,
-    select: &Select<'_>,
+    select: &Select<'a>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
@@ -112696,7 +112922,7 @@ fn prepare_insert_select_casts<'a>(
 
 fn prepare_insert_select_casts_for<'a>(
     statement: &Insert<'_>,
-    select: &Select<'_>,
+    select: &Select<'a>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
@@ -112798,6 +113024,7 @@ fn prepare_insert_select_casts_for<'a>(
                         node: super::type_inputs::AssignmentNode::SelectOutput { output: index },
                     }
                 }),
+                literal: select_output_literal(select, index),
             };
             index += 1;
             Ok(())
@@ -112841,6 +113068,28 @@ fn check_insert_values_shape(statement: &Insert<'_>, n_targets: usize) -> Result
 
 /// The written expression of output column `index` of `select`, through a
 /// set operation's first branch; None for an expanded `*`.
+/// The untyped literal a plain `SELECT` writes as output column `index`,
+/// which an INSERT converts to its target column's type. A set operation's
+/// outputs are typed before they are assigned.
+fn select_output_literal<'a>(select: &Select<'a>, index: usize) -> Option<&'a str> {
+    let items: &'a [SelectItem<'a>] = select.items;
+    if select.set_body.is_some()
+        || items
+            .iter()
+            .take(index + 1)
+            .any(|item| !matches!(item, SelectItem::Expr { .. }))
+    {
+        return None;
+    }
+    match items.get(index)? {
+        SelectItem::Expr {
+            expression: Expr::Str(literal),
+            ..
+        } => Some(literal),
+        _ => None,
+    }
+}
+
 pub(crate) fn select_output_expression<'a>(
     select: &'a Select<'a>,
     index: usize,
@@ -113051,6 +113300,23 @@ fn coerce_assignment<'a>(
     arena: &'a Arena,
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
 ) -> Result<Datum<'a>, SqlError> {
+    // A written untyped literal's input function runs on the literal.
+    if let Some(literal) = cast.literal {
+        return super::eval::with_input_subject(literal, || {
+            coerce_assignment(
+                value,
+                column,
+                PlannedAssignmentCast {
+                    literal: None,
+                    ..cast
+                },
+                storage,
+                txid,
+                arena,
+                sequences,
+            )
+        });
+    }
     let _site = cast
         .site
         .map(|site| super::query::input_progress::enter_assignment(Some(site)));
@@ -113109,6 +113375,7 @@ fn eval_assignment<'a>(
             input_collation: super::eval::coercion_input_collation(expression, row, hooks.catalog)?,
             defined: cast.as_ref(),
             site: None,
+            literal: None,
         },
         storage,
         txid,
@@ -113810,6 +114077,7 @@ fn coerce_composite_value_inner<'a>(
                     input_collation: crate::sql::ast::Collation::None,
                     defined: cast.as_ref(),
                     site: None,
+                    literal: None,
                 },
                 storage,
                 txid,
@@ -114968,6 +115236,81 @@ fn check_not_null<Definition0: crate::storage::DefinitionBacking>(
         }
     }
     Ok(())
+}
+
+/// A relation name as the statement wrote it, as PostgreSQL's
+/// `NameListToString` prints it in skip notices: `schema.name` or `name`.
+struct WrittenRelation<'a>(&'a QualName<'a>);
+
+impl core::fmt::Display for WrittenRelation<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if let Some(schema) = self.0.schema {
+            write!(formatter, "{schema}.")?;
+        }
+        formatter.write_str(self.0.name)
+    }
+}
+
+/// The relation a rule, trigger or policy statement names. A `pg_catalog`
+/// qualifier resolves to the system relations, so a name none of them has is
+/// missing, as any other.
+fn resolve_owning_relation(
+    storage: &Storage,
+    relation: &QualName<'_>,
+    txid: u32,
+) -> Option<crate::storage::ResolvedRelation> {
+    let resolved = storage.resolve_relation(relation.schema, relation.name, txid)?;
+    if matches!(resolved, crate::storage::ResolvedRelation::Catalog)
+        && crate::sql::catalog::relation_oid_for_name(storage, txid, relation.schema, relation.name)
+            .oid()
+            .is_none()
+    {
+        return None;
+    }
+    Some(resolved)
+}
+
+/// The error for a relation that owns a rule, trigger or policy and does not
+/// resolve, as PostgreSQL's `RangeVarGetRelid` reports it: a qualifier that
+/// names no schema is `3F000`, otherwise the relation is missing (`42P01`).
+fn missing_owning_relation(storage: &Storage, relation: &QualName<'_>, txid: u32) -> SqlError {
+    match relation.schema {
+        Some(schema)
+            if schema != "pg_temp"
+                && !storage.is_current_temporary_schema(schema)
+                && !storage.namespace_exists(schema, txid) =>
+        {
+            sql_err!(
+                sqlstate::INVALID_SCHEMA_NAME,
+                "schema \"{}\" does not exist",
+                schema
+            )
+        }
+        _ => undefined_qual(relation),
+    }
+}
+
+/// `DROP RULE|TRIGGER|POLICY IF EXISTS` on a relation that does not resolve:
+/// PostgreSQL's `owningrel_does_not_exist_skipping` notice, then success.
+fn skip_missing_owning_relation(
+    error: &SqlError,
+    relation: &QualName<'_>,
+    tag: &str,
+    responder: &mut Responder,
+) -> Outcome {
+    let message = match relation.schema {
+        Some(schema) if error.sqlstate == sqlstate::INVALID_SCHEMA_NAME => {
+            stack_format!(160, "schema \"{}\" does not exist, skipping", schema)
+        }
+        _ => stack_format!(
+            160,
+            "relation \"{}\" does not exist, skipping",
+            WrittenRelation(relation)
+        ),
+    };
+    responder.notice(sqlstate::SUCCESSFUL_COMPLETION, message.as_str())?;
+    responder.command_complete(tag)?;
+    sql_ok()
 }
 
 fn undefined_table(name: &str) -> SqlError {

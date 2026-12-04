@@ -132,7 +132,30 @@ pub(super) fn at_routine_exit<T>(
     invocation: TriggerInvocation<'_>,
     run: impl FnOnce() -> Result<T, SqlError>,
 ) -> Result<T, SqlError> {
-    run().map_err(|error| routine_exit_error(context, invocation, error))
+    // A notice the conversion raises names the phase too. The signature is
+    // looked up only when a line is written.
+    let frame = RoutineExitFrame {
+        context,
+        invocation,
+    };
+    crate::sql::error_context::with_frame(&frame, run)
+        .map_err(|error| routine_exit_error(context, invocation, error))
+}
+
+struct RoutineExitFrame<'c, 'r, 'a, 'b, 'i> {
+    context: &'c TriggerExecContext<'r, 'a, 'b>,
+    invocation: TriggerInvocation<'i>,
+}
+
+impl crate::sql::error_context::Frame for RoutineExitFrame<'_, '_, '_, '_, '_> {
+    fn write_line(&self, out: &mut dyn core::fmt::Write, _positioned: bool) -> core::fmt::Result {
+        let signature =
+            procedural_signature(self.context, self.invocation).map_err(|_| core::fmt::Error)?;
+        write!(
+            out,
+            "PL/pgSQL function {signature} while casting return value to function's return type"
+        )
+    }
 }
 
 /// Adds the routine-exit context line to `error`; waits and other internal

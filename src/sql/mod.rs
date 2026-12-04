@@ -1006,6 +1006,8 @@ struct TypeInputPlanSource<'a, 'c> {
     source: type_inputs::Source,
     text: &'a str,
     candidates: &'c [type_inputs::Candidate<'a>],
+    /// Literals analysis converted, which the plan keeps with its inputs.
+    converted: &'c [type_inputs::Binding<'a>],
     captured: Option<type_input_plans::InputImage>,
     wait: type_inputs::InputWait,
 }
@@ -22626,6 +22628,7 @@ impl Engine {
                         source,
                         text: body,
                         candidates: parser.type_input_candidates(),
+                        converted: &[],
                         captured: None,
                         wait: type_inputs::InputWait::Statement,
                     },
@@ -22841,40 +22844,7 @@ impl Engine {
                 Err(error) => return Ok(Err(error)),
             }
         };
-        let mut captured_planner = None;
-        if replayed.is_none() {
-            let (parser, _) = parsed.as_ref().expect("a new site has parsed its inputs");
-            let checked = parser.type_input_candidates().iter().any(|candidate| {
-                type_inputs::candidate_target_oid(&self.shared.storage, txn.txid, candidate)
-                    .is_some()
-            });
-            if !checked {
-                let captured = match self.capture_plpgsql_planner_inputs(
-                    site,
-                    row,
-                    relations,
-                    &[],
-                    arena,
-                    txn.txid,
-                ) {
-                    Ok(captured) => captured,
-                    Err(error) => return Ok(Err(error)),
-                };
-                if captured.is_empty() {
-                    sqlprep.routine_inputs.retire_unused_site(key);
-                    drop(parsed);
-                    // No checked values or planner candidates escape this
-                    // admission; its parser and dependency scratch are dead.
-                    unsafe { arena.rewind_to(parse_mark) };
-                    return Ok(Ok(PreparedTypeInputs {
-                        owner: key.owner,
-                        source,
-                        bindings: &[],
-                    }));
-                }
-                captured_planner = Some(captured);
-            }
-        }
+        let replayed_site = replayed.is_some();
         let prior = match replayed {
             Some(prior) => Some(prior),
             None => match sqlprep
@@ -22890,6 +22860,51 @@ impl Engine {
                 Err(error) => return Ok(Err(error)),
             },
         };
+        let mut captured_planner = None;
+        let mut converted = &[][..];
+        if !replayed_site {
+            let (parser, _) = parsed.as_ref().expect("a new site has parsed its inputs");
+            let checked = parser.type_input_candidates().iter().any(|candidate| {
+                type_inputs::candidate_target_oid(&self.shared.storage, txn.txid, candidate)
+                    .is_some()
+            });
+            if !checked {
+                // A prepared plan restores the constants its first analysis
+                // converted.
+                let restored = match prior {
+                    Some(type_input_plans::Lookup::Ready(_, ref image)) => match image.bindings(arena) {
+                        Ok(bindings) => bindings,
+                        Err(error) => return Ok(Err(error)),
+                    },
+                    _ => &[],
+                };
+                let captured = match self.capture_plpgsql_planner_inputs(
+                    site,
+                    row,
+                    relations,
+                    restored,
+                    arena,
+                    txn.txid,
+                ) {
+                    Ok(captured) => captured,
+                    Err(error) => return Ok(Err(error)),
+                };
+                converted = captured.converted;
+                if captured.is_empty() && restored.is_empty() {
+                    sqlprep.routine_inputs.retire_unused_site(key);
+                    drop(parsed);
+                    // No checked values or planner candidates escape this
+                    // admission; its parser and dependency scratch are dead.
+                    unsafe { arena.rewind_to(parse_mark) };
+                    return Ok(Ok(PreparedTypeInputs {
+                        owner: key.owner,
+                        source,
+                        bindings: &[],
+                    }));
+                }
+                captured_planner = Some(captured);
+            }
+        }
         let reserved = if prior.is_none() {
             let plan = match sqlprep.routine_inputs.reserve(key) {
                 Ok(plan) => plan,
@@ -22925,6 +22940,7 @@ impl Engine {
                 source,
                 text: site.text,
                 candidates,
+                converted,
                 captured: None,
                 wait,
             },
@@ -23177,6 +23193,7 @@ impl Engine {
                 candidates: parser
                     .as_ref()
                     .map_or(&[], |parser| parser.type_input_candidates()),
+                converted: &[],
                 captured,
                 wait: type_inputs::InputWait::Statement,
             },
@@ -23210,6 +23227,7 @@ impl Engine {
             source,
             text,
             candidates,
+            converted,
             mut captured,
             wait,
         } = input;
@@ -23357,7 +23375,11 @@ impl Engine {
                                     }
                                 };
                                 let ordered = arena
-                                    .alloc_slice_copy(bindings)
+                                    .alloc_slice_with(bindings.len() + converted.len(), |index| {
+                                        bindings.get(index).copied().unwrap_or_else(|| {
+                                            converted[index - bindings.len()]
+                                        })
+                                    })
                                     .map_err(|_| eval::arena_full())?;
                                 ordered.sort_unstable_by_key(|binding| {
                                     (binding.start, binding.end, binding.kind)

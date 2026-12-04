@@ -1466,3 +1466,136 @@ fn parameters_beyond_a_routine_and_array_literals_are_positioned() {
         );
     });
 }
+
+/// `DROP RULE|TRIGGER|POLICY` look their object up on whatever relation is
+/// named, as PostgreSQL's `get_object_address` does: a missing schema is
+/// `3F000`, a missing relation `42P01`, and `IF EXISTS` skips each with
+/// `owningrel_does_not_exist_skipping`'s notice, naming the relation as
+/// written. A system view's rules keep their names.
+#[test]
+fn owning_relations_of_dropped_rules_triggers_and_policies_follow_postgresql() {
+    with_engine("owning-relation-lookups", |engine, budget| {
+        run_with(
+            engine,
+            budget,
+            "CREATE TABLE rt (a int); CREATE VIEW rv AS SELECT a FROM rt",
+        );
+        let mut cases: Vec<(String, Vec<String>)> = Vec::new();
+        for (kind, object) in [
+            ("RULE", "rule"),
+            ("TRIGGER", "trigger"),
+            ("POLICY", "policy"),
+        ] {
+            let skip = |relation: &str| {
+                vec![format!(
+                    "N|C=00000|M={object} \"x\" for relation \"{relation}\" does not exist, skipping"
+                )]
+            };
+            cases.extend([
+                (
+                    format!("DROP {kind} IF EXISTS x ON nope_s.nope_t"),
+                    vec!["N|C=00000|M=schema \"nope_s\" does not exist, skipping".to_owned()],
+                ),
+                (
+                    format!("DROP {kind} IF EXISTS x ON public.nope_t"),
+                    vec![
+                        "N|C=00000|M=relation \"public.nope_t\" does not exist, skipping"
+                            .to_owned(),
+                    ],
+                ),
+                (
+                    format!("DROP {kind} IF EXISTS x ON nope_t"),
+                    vec!["N|C=00000|M=relation \"nope_t\" does not exist, skipping".to_owned()],
+                ),
+                (
+                    format!("DROP {kind} x ON nope_s.nope_t"),
+                    vec!["E|C=3F000|M=schema \"nope_s\" does not exist".to_owned()],
+                ),
+                (
+                    format!("DROP {kind} x ON public.nope_t"),
+                    vec!["E|C=42P01|M=relation \"public.nope_t\" does not exist".to_owned()],
+                ),
+                (
+                    format!("DROP {kind} IF EXISTS x ON public.rt"),
+                    skip("public.rt"),
+                ),
+                (
+                    format!("DROP {kind} IF EXISTS x ON pg_catalog.pg_class"),
+                    skip("pg_catalog.pg_class"),
+                ),
+            ]);
+        }
+        cases.extend([
+            (
+                "DROP POLICY IF EXISTS x ON rv".to_owned(),
+                vec![
+                    "N|C=00000|M=policy \"x\" for relation \"rv\" does not exist, skipping"
+                        .to_owned(),
+                ],
+            ),
+            (
+                "DROP POLICY x ON rv".to_owned(),
+                vec!["E|C=42704|M=policy \"x\" for table \"rv\" does not exist".to_owned()],
+            ),
+            (
+                "DROP TRIGGER x ON pg_class".to_owned(),
+                vec!["E|C=42704|M=trigger \"x\" for table \"pg_class\" does not exist".to_owned()],
+            ),
+            (
+                "DROP RULE IF EXISTS x ON pg_catalog.nope_t".to_owned(),
+                vec![
+                    "N|C=00000|M=relation \"pg_catalog.nope_t\" does not exist, skipping"
+                        .to_owned(),
+                ],
+            ),
+            (
+                "CREATE TRIGGER x AFTER INSERT ON nope_s.nope_t FOR EACH ROW \
+                 EXECUTE FUNCTION suppress_redundant_updates_trigger()"
+                    .to_owned(),
+                vec!["E|C=3F000|M=schema \"nope_s\" does not exist".to_owned()],
+            ),
+            (
+                "CREATE TRIGGER x AFTER INSERT ON pg_class FOR EACH ROW \
+                 EXECUTE FUNCTION suppress_redundant_updates_trigger()"
+                    .to_owned(),
+                vec!["E|C=42501|M=permission denied: \"pg_class\" is a system catalog".to_owned()],
+            ),
+            (
+                "CREATE POLICY x ON rv".to_owned(),
+                vec!["E|C=42809|M=\"rv\" is not a table".to_owned()],
+            ),
+            (
+                "CREATE POLICY x ON pg_class".to_owned(),
+                vec!["E|C=42501|M=permission denied: \"pg_class\" is a system catalog".to_owned()],
+            ),
+            (
+                "ALTER RULE x ON pg_settings RENAME TO y".to_owned(),
+                vec![
+                    "E|C=42704|M=rule \"x\" for relation \"pg_settings\" does not exist".to_owned(),
+                ],
+            ),
+            (
+                "ALTER RULE pg_settings_u ON pg_settings RENAME TO pg_settings_n".to_owned(),
+                vec![
+                    "E|C=42710|M=rule \"pg_settings_n\" for relation \"pg_settings\" already exists"
+                        .to_owned(),
+                ],
+            ),
+            (
+                "ALTER RULE \"_RETURN\" ON information_schema.tables RENAME TO y".to_owned(),
+                vec!["E|C=42P17|M=renaming an ON SELECT rule is not allowed".to_owned()],
+            ),
+            (
+                "ALTER RULE pg_settings_u ON pg_settings RENAME TO y".to_owned(),
+                vec![
+                    "E|C=0A000|M=changing the rules of system view \"pg_settings\" is not supported"
+                        .to_owned(),
+                ],
+            ),
+        ]);
+        for (sql, expected) in &cases {
+            let output = run_with(engine, budget, sql);
+            assert_eq!(&reports(&output), expected, "{sql}");
+        }
+    });
+}

@@ -154,6 +154,45 @@ fn information_schema_relations_are_catalog_relations() {
              information_schema.columns[]|rule _RETURN on view information_schema.columns"
         ]
     );
+    // Their row types are read by name as well, qualified or on the path.
+    assert_eq!(
+        rows(
+            &mut engine,
+            &mut budget,
+            "SELECT 'information_schema.sql_features'::regtype::oid, \
+             'information_schema.columns[]'::regtype, \
+             'information_schema._sql_parts'::regtype::oid, to_regtype('tables'), \
+             to_regtype('information_schema.__pg_user_mappings')"
+        ),
+        ["13478|information_schema.columns[]|13487|NULL|information_schema._pg_user_mappings[]"]
+    );
+    assert_eq!(
+        rows(
+            &mut engine,
+            &mut budget,
+            "SET search_path = information_schema; \
+             SELECT 'tables'::regtype::oid, '_tables'::regtype, 'tables[]'::regtype::oid; \
+             RESET search_path"
+        ),
+        ["13512|tables[]|13511"]
+    );
+    assert_eq!(
+        rows(
+            &mut engine,
+            &mut budget,
+            "SELECT (pg_identify_object('pg_type'::regclass, 13512, 0)).identity, \
+             (pg_identify_object('pg_type'::regclass, 13511, 0)).identity"
+        ),
+        ["information_schema.tables|information_schema.tables[]"]
+    );
+    assert_eq!(
+        error_sqlstates(&run_with(
+            &mut engine,
+            &mut budget,
+            "SELECT 'information_schema._tables[]'::regtype"
+        )),
+        ["42704"]
+    );
     assert_eq!(
         rows(
             &mut engine,

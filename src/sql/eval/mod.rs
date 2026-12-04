@@ -4014,6 +4014,11 @@ pub trait CatalogAccess {
     fn user_type_oid(&self, _type_name: &str) -> Option<i32> {
         None
     }
+    /// The row type, or its array, of the visible information_schema
+    /// relation a type name spells.
+    fn information_schema_row_type_oid(&self, _type_name: &str) -> Option<i32> {
+        None
+    }
     /// Resolves the declaration rather than inferring scalar/array identity
     /// from its representation: a scalar domain may itself contain an array.
     fn declared_user_type_oid(
@@ -15395,7 +15400,14 @@ pub(crate) fn regtype_cast<'a>(
             let name = without_catalog_qualifier(name, false)?;
             let (normalized, display) = written_type_name(name)?;
             if let Some(catalog) = catalog {
-                if let Some(referenced_oid) = catalog.user_type_oid(normalized.as_str()) {
+                if let Some(referenced_oid) =
+                    catalog.user_type_oid(normalized.as_str()).or_else(|| {
+                        builtin_type_oid_by_name(normalized.as_str())
+                            .is_none()
+                            .then(|| catalog.information_schema_row_type_oid(normalized.as_str()))
+                            .flatten()
+                    })
+                {
                     return regtype_of_oid_with_catalog(
                         i64::from(referenced_oid),
                         Some(catalog),

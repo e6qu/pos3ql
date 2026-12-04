@@ -5932,18 +5932,21 @@ pub enum ReplicaIdentityTarget<'a> {
     Index(QualName<'a>),
 }
 
-/// The independently optional foreign-key attributes of `ALTER CONSTRAINT`.
-/// Execution combines them with the existing typed definition before
-/// accepting the new state.
+/// The independently optional attributes of `ALTER CONSTRAINT name
+/// ConstraintAttributeSpec`: deferrability and enforceability, which only a
+/// foreign key takes, and `NO INHERIT`, which only a not-null constraint
+/// takes. Execution combines them with the existing typed definition before
+/// accepting the new state; an empty list changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForeignKeyConstraintAlteration {
     pub deferrable: Option<bool>,
     pub initially: Option<ConstraintMode>,
     pub enforced: Option<bool>,
+    pub no_inherit: bool,
 }
 
-/// `ALTER CONSTRAINT` has disjoint foreign-key and NOT NULL inheritance
-/// grammars, so mixed forms cannot reach execution.
+/// `ALTER CONSTRAINT`: an attribute list (a lone `NO INHERIT` is the not-null
+/// form), or `INHERIT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintAlteration {
     ForeignKey(ForeignKeyConstraintAlteration),

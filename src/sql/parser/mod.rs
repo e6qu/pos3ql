@@ -8092,65 +8092,9 @@ impl<'a> Parser<'a> {
                         alteration: ConstraintAlteration::NotNullInheritance { inherit: true },
                     });
                 }
-                let mut alteration = crate::sql::ast::ForeignKeyConstraintAlteration {
-                    deferrable: None,
-                    initially: None,
-                    enforced: None,
-                };
-                if self.eat_ident("no")? {
-                    if self.eat_ident("inherit")? {
-                        return Ok(AlterAction::AlterConstraint {
-                            name,
-                            alteration: ConstraintAlteration::NotNullInheritance { inherit: false },
-                        });
-                    }
-                    self.expect_ident("deferrable")?;
-                    alteration.deferrable = Some(false);
-                }
-                loop {
-                    if self.eat_ident("deferrable")? {
-                        if alteration.deferrable.replace(true).is_some() {
-                            return Err(self.err_here("duplicate DEFERRABLE clause"));
-                        }
-                    } else if self.eat_ident("not")? {
-                        self.expect_ident("enforced")?;
-                        if alteration.enforced.replace(false).is_some() {
-                            return Err(self.err_here("duplicate NOT ENFORCED clause"));
-                        }
-                    } else if self.eat_ident("initially")? {
-                        let mode = if self.eat_ident("deferred")? {
-                            ConstraintMode::Deferred
-                        } else {
-                            self.expect_ident("immediate")?;
-                            ConstraintMode::Immediate
-                        };
-                        if alteration.initially.replace(mode).is_some() {
-                            return Err(self.err_here("duplicate INITIALLY clause"));
-                        }
-                    } else if self.eat_ident("enforced")? {
-                        if alteration.enforced.replace(true).is_some() {
-                            return Err(self.err_here("duplicate ENFORCED clause"));
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                if alteration.deferrable.is_none()
-                    && alteration.initially.is_none()
-                    && alteration.enforced.is_none()
-                {
-                    return Err(self.syntax_error_here());
-                }
-                if alteration.deferrable == Some(false)
-                    && alteration.initially == Some(ConstraintMode::Deferred)
-                {
-                    return Err(
-                        self.err_here("constraint declared INITIALLY DEFERRED must be DEFERRABLE")
-                    );
-                }
                 return Ok(AlterAction::AlterConstraint {
                     name,
-                    alteration: ConstraintAlteration::ForeignKey(alteration),
+                    alteration: self.alter_constraint_attributes()?,
                 });
             }
             // ALTER [COLUMN] col { SET DEFAULT e | DROP DEFAULT | SET NOT NULL

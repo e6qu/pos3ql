@@ -430,10 +430,8 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   internal query (`QUERY:` and its caret) of a notice a PL/pgSQL statement's
   literal raises (`PERFORM ''::tsquery`), `regclass` literal arguments
   (`nextval('nope')`), `CONSTANT` assignments, lexer-folded names, `PREPARE
-  p(t1) AS UPDATE t SET c = $1` assignment errors, and an unknown table in a select
-  list over a derived table whose `EXISTS` reads the same name. A PL/pgSQL
-  `CALL` whose argument holds a subquery positions the error in the statement
-  (`QUERY:` with a `LINE` caret) under the `at CALL` context.
+  p(t1) AS UPDATE t SET c = $1` assignment errors, and an unknown table in a
+  select list over a derived table whose `EXISTS` reads the same name.
 - [ ] A literal conversion's notice precedes folding errors (`UPDATE t SET a =
   1/0 WHERE ''::tsquery IS NOT NULL` omits the notice today); an untyped
   literal compared with a column (`WHERE q = ''`) converts once at analysis
@@ -453,7 +451,9 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   arguments, its first call, without the `SQL function` context line once
   positioned in the statement; a PL/pgSQL statement's before it reads a row,
   with `QUERY:` and its caret. Each literal of a cast `ARRAY[...]` converts
-  where it is written, so its notices point at it.
+  where it is written, so its notices point at it. A PL/pgSQL `CALL` whose
+  argument holds a subquery fails with `0A000` positioned in the statement,
+  under the `at CALL` context, before the subquery reads a name or a row.
 - [x] Column-not-found errors carry PostgreSQL's `Perhaps you meant` hint,
   or its out-of-reach DETAIL, searching set-operation branches (correlated
   ones described with their enclosing query), enclosing queries, `excluded`

@@ -1204,13 +1204,23 @@ pub(crate) fn restore_position(error: &SqlError, position: usize) {
 /// Runs `run` with `text`, a query a routine runs, as the source its
 /// analysis errors are positioned in.
 pub(crate) fn with_internal_source<R>(text: &str, run: impl FnOnce() -> R) -> R {
+    with_internal_parsed_source(text, &[], run)
+}
+
+/// [`with_internal_source`] for `text` parsed with its node positions
+/// recorded in `copies`, so [`at_node`] can position an error at a node.
+pub(crate) fn with_internal_parsed_source<R>(
+    text: &str,
+    copies: &[SourceCopy],
+    run: impl FnOnce() -> R,
+) -> R {
     let _scope = SourceScope(
         SOURCE.with(|source| {
             source.replace(Source {
                 text: text.as_ptr(),
                 len: text.len(),
-                copies: (&[] as &[SourceCopy]).as_ptr(),
-                copies_len: 0,
+                copies: copies.as_ptr(),
+                copies_len: copies.len(),
                 offset_base: 0,
                 copies_base: 0,
                 internal: true,

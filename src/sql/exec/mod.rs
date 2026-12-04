@@ -40495,6 +40495,33 @@ fn prepare_static_plpgsql_statement<'a>(
                 "PL/pgSQL statement has no original input source"
             )
         })?;
+    // Parse analysis of a CALL argument rejects a subquery before it reads a
+    // name or a row.
+    // The statement's own text, which its query frame names, positions it.
+    let call_subquery = |statement: &Stmt<'_>| match statement {
+        Stmt::Call { arguments, .. } => arguments
+            .iter()
+            .any(|argument| argument.first_subquery().is_some()),
+        _ => false,
+    };
+    if let TriggerStatement::Call { statement, .. } = statement
+        && call_subquery(statement)
+        && let (Stmt::Call { arguments, .. }, copies) =
+            super::parser::parse_positioned_statement(site.text, context.arena)?
+        && let Some(subquery) = arguments
+            .iter()
+            .find_map(|argument| argument.first_subquery())
+    {
+        let error = sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot use subquery in CALL argument"
+        );
+        return Err(crate::sql::error_position::with_internal_parsed_source(
+            site.text,
+            copies,
+            || crate::sql::error_position::at_node(error, subquery),
+        ));
+    }
     let PlpgsqlExecHost::Routine {
         engine,
         guc,
@@ -77251,6 +77278,10 @@ fn ensure_partition_index_children(
 /// index of `partition` to `parent_index`, or build a copy (recursing into a
 /// partitioned partition). A copy is built and checked like any new index, so
 /// a unique copy rejects duplicate rows already in the partition.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a partition index step takes its parent, its partition and its stamp"
+)]
 fn ensure_partition_index(
     storage: &Storage,
     wal: &Wal,
@@ -77546,6 +77577,10 @@ enum PartitionJoin {
 /// Gives a partition just created or attached under `parent` a copy of each
 /// of the parent's partitioned indexes. A foreign partition takes no index
 /// copies and is refused when the parent has a unique one.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a partition takes its parent's indexes with their creation stamps"
+)]
 fn ensure_partition_indexes(
     storage: &Storage,
     wal: &Wal,
@@ -102300,10 +102335,10 @@ fn alter_foreign_key_trigger_modes(
         if child == table {
             for trigger in definition.deferrable_key_triggers() {
                 let name = trigger.name();
-                if selected(name.as_str()) {
-                    if first.is_none_or(|first| name.as_str() < first.as_str()) {
-                        first = Some(SqlName::parse(name.as_str()).expect("trigger name fits"));
-                    }
+                if selected(name.as_str())
+                    && first.is_none_or(|first| name.as_str() < first.as_str())
+                {
+                    first = Some(SqlName::parse(name.as_str()).expect("trigger name fits"));
                 }
             }
         }

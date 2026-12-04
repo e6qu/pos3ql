@@ -1443,6 +1443,22 @@ fn parameters_beyond_a_routine_and_array_literals_are_positioned() {
                     ],
                 ),
                 (
+                    "CREATE PROCEDURE cpp(x integer) LANGUAGE plpgsql AS $$BEGIN END$$",
+                    &[],
+                ),
+                (
+                    "DO $$BEGIN CALL cpp((SELECT nope FROM pg_class LIMIT 1)); END$$",
+                    &[
+                        "E|C=0A000|M=cannot use subquery in CALL argument|W=PL/pgSQL function inline_code_block line 1 at CALL|p=10|q=CALL cpp((SELECT nope FROM pg_class LIMIT 1))",
+                    ],
+                ),
+                (
+                    "DO $$BEGIN CALL cpp((SELECT 1/0)); END$$",
+                    &[
+                        "E|C=0A000|M=cannot use subquery in CALL argument|W=PL/pgSQL function inline_code_block line 1 at CALL|p=10|q=CALL cpp((SELECT 1/0))",
+                    ],
+                ),
+                (
                     "SELECT ARRAY['', 'a']::tsquery[]",
                     &["N|C=00000|M=text-search query doesn't contain lexemes: \"\"|P=14"],
                 ),

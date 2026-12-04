@@ -3243,7 +3243,7 @@ mod tests {
             }
             let mut uses = [0];
             let error = count_parameters(&Expr::Param(2), &mut uses, 0).unwrap_err();
-            assert_eq!(error.sqlstate.as_str(), sqlstate::DATA_EXCEPTION);
+            assert_eq!(error.sqlstate.as_str(), sqlstate::UNDEFINED_PARAMETER);
             let packed = array_argument_facts(
                 &[ArgumentFacts {
                     type_oid: oid::INT4,

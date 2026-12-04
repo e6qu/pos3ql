@@ -10042,6 +10042,12 @@ pub(crate) fn analyse_select<'a>(
     arena: &'a Arena,
     outer: Option<&dyn ColumnLookup<'a>>,
 ) -> Result<(), SqlError> {
+    // `transformLimitClause` coerces OFFSET, then LIMIT, to bigint.
+    for clause in [select.offset, select.limit].into_iter().flatten() {
+        if let Expr::Str(literal) = clause {
+            convert_literal(literal, Some(ColType::Int8), arena)?;
+        }
+    }
     if let Some(body) = select.set_body {
         return analyse_set_tree(body, storage, txid, arena, outer);
     }

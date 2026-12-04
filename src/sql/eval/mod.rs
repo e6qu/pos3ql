@@ -1140,6 +1140,15 @@ pub fn clear_folded_notices() {
     truncate_folded_notices(0);
 }
 
+/// Starts the analysis of a statement outside execution (the extended
+/// protocol's Parse): no literal has been converted and no stored definition
+/// read. Their addresses repeat across messages.
+pub fn begin_statement_analysis() {
+    clear_folded_notices();
+    truncate_converted_literals(0);
+    clear_stored_definitions();
+}
+
 /// Runs the folding `evaluate` of `source`, keeping the notices it raises
 /// only the first time this statement folds `source`.
 fn fold_once<T>(

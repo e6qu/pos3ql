@@ -13232,6 +13232,47 @@ impl Engine {
                                     )?;
                                     Ok(count)
                                 }
+                                // `transformCallStmt` converts the arguments'
+                                // literals to the procedure's parameter types.
+                                Stmt::Call {
+                                    name,
+                                    arguments,
+                                    argument_names,
+                                    variadic,
+                                } => {
+                                    let (slot, _) = self.select_call_procedure(
+                                        *name,
+                                        argument_names,
+                                        arguments,
+                                        *variadic,
+                                        txn.txid,
+                                        arena,
+                                    )?;
+                                    let routine = self.shared.storage.routine_for(slot, txn.txid);
+                                    let parameters = routine.parameters();
+                                    for (index, argument) in arguments.iter().enumerate() {
+                                        let parameter =
+                                            match argument_names.get(index).copied().flatten() {
+                                                Some(named) => {
+                                                    parameters.iter().find(|parameter| {
+                                                        parameter.name.as_str() == named
+                                                    })
+                                                }
+                                                None if *variadic => None,
+                                                None => parameters.get(index),
+                                            };
+                                        if let (ast::Expr::Str(literal), Some(parameter)) =
+                                            (argument, parameter)
+                                        {
+                                            query::convert_literal(
+                                                literal,
+                                                Some(parameter.ctype),
+                                                arena,
+                                            )?;
+                                        }
+                                    }
+                                    Ok(0)
+                                }
                                 _ => Err(sql_err!(
                                     sqlstate::SYNTAX_ERROR,
                                     "utility statements cannot be prepared"
@@ -17085,16 +17126,27 @@ impl Engine {
             return Ok((type_inputs::BoundInputs::Admitted(admitted), None));
         };
         let statement = &*arena.alloc(statement).map_err(|_| eval::arena_full())?;
-        if !matches!(
-            statement,
-            Stmt::Select(_)
-                | Stmt::SetQuery(_)
-                | Stmt::With { .. }
-                | Stmt::Insert(_)
-                | Stmt::Update(_)
-                | Stmt::Delete(_)
-                | Stmt::Merge(_)
-        ) {
+        let analysable = |statement: &Stmt<'_>| {
+            matches!(
+                statement,
+                Stmt::Select(_)
+                    | Stmt::SetQuery(_)
+                    | Stmt::With { .. }
+                    | Stmt::Insert(_)
+                    | Stmt::Update(_)
+                    | Stmt::Delete(_)
+                    | Stmt::Merge(_)
+            )
+        };
+        // `transformExplainStmt` analyses the explained statement at Parse.
+        let analysed = match statement {
+            Stmt::Explain { statement, .. } if analysable(statement) => Some(*statement),
+            statement if analysable(statement) || matches!(statement, Stmt::Call { .. }) => {
+                Some(statement)
+            }
+            _ => None,
+        };
+        let Some(analysed) = analysed else {
             // PostgreSQL's `UtilityTupleDescriptor`: a cursor not yet open
             // has no descriptor.
             let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
@@ -17114,7 +17166,7 @@ impl Engine {
                 ),
             };
             return Ok((type_inputs::BoundInputs::Admitted(admitted), count));
-        }
+        };
         type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
         let mut result_columns = [ColDesc::new("", 0, 0); MAX_PROJ];
         let source_copies = parser.source_copies();
@@ -17122,7 +17174,7 @@ impl Engine {
             error_position::with_statement_source(text, source_copies, true, 0, || {
                 self.analyze_prepared(
                     text,
-                    statement,
+                    analysed,
                     PreparedSyntax {
                         source_copies,
                         literals: parser.string_literals(),
@@ -17135,6 +17187,23 @@ impl Engine {
                     &mut result_columns,
                 )
             })?;
+        if !analysable(statement) {
+            // EXPLAIN and CALL describe their own results.
+            let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
+            let described = exec::with_bound_parameter_types(parameter_oids, || {
+                self.describe_statement(statement, arena, txn, Some(cursors), guc, &mut columns)
+            })?;
+            let count = match described {
+                Described::Columns(count) => {
+                    for (target, column) in result_types.iter_mut().zip(&columns[..count]) {
+                        *target = column.type_oid;
+                    }
+                    Some(count)
+                }
+                Described::NoData | Described::MissingCursor | Described::Cursor(..) => None,
+            };
+            return Ok((type_inputs::BoundInputs::Prepared(inputs), count));
+        }
         for (target, column) in result_types.iter_mut().zip(&result_columns[..count]) {
             *target = column.type_oid;
         }

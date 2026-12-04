@@ -80594,12 +80594,40 @@ pub fn reindex(
                 Ok(selected) => selected,
                 Err(error) => return sql_fail(error),
             };
+            // `ReindexIndex` looks the name up as any relation.
             let Some(selected) = selected else {
-                return sql_fail(sql_err!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "index \"{}\" does not exist",
-                    name.name
-                ));
+                if let Some(schema) = name.schema
+                    && storage.find_schema_visible(schema, txn.txid).is_none()
+                {
+                    return sql_fail(sql_err!(
+                        sqlstate::INVALID_SCHEMA_NAME,
+                        "schema \"{}\" does not exist",
+                        schema
+                    ));
+                }
+                if storage
+                    .resolve_relation(name.schema, name.name, txn.txid)
+                    .is_some()
+                {
+                    return sql_fail(sql_err!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "\"{}\" is not an index",
+                        name.name
+                    ));
+                }
+                return sql_fail(match name.schema {
+                    Some(schema) => sql_err!(
+                        sqlstate::UNDEFINED_TABLE,
+                        "relation \"{}.{}\" does not exist",
+                        schema,
+                        name.name
+                    ),
+                    None => sql_err!(
+                        sqlstate::UNDEFINED_TABLE,
+                        "relation \"{}\" does not exist",
+                        name.name
+                    ),
+                });
             };
             tables[0] = selected.table;
             selected_index_oid = Some(selected.oid);

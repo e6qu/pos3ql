@@ -16820,6 +16820,9 @@ fn select_into_rows_mode<'a>(
                 outer,
             );
         }
+        // The ORDER BY is checked before any branch runs.
+        let columns_owned =
+            setops::check_set_body_order(storage, txid, tree, arena, outer, statement.order_by)?;
         let stages = instrument::Stages::current();
         let _stages = stages.start();
         let (mut rows, _target, n) =
@@ -16829,26 +16832,6 @@ fn select_into_rows_mode<'a>(
         let limit =
             super::exec::eval_limit_pub(statement.limit, arena, params, &bound_hooks, outer)?;
         // A trailing ORDER BY needs one final sort over the combined multiset.
-        let columns_owned = if statement.order_by.is_empty() {
-            None
-        } else {
-            let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
-            // The description reads only the enclosing row's types.
-            let outer_types = outer.map(scope::OuterColumnTypes);
-            setops::describe_set_body(
-                storage,
-                tree,
-                txid,
-                &mut columns,
-                arena,
-                None,
-                crate::sql::exec::DescriptionTarget::Sql,
-                outer_types
-                    .as_ref()
-                    .map(|types| types as &dyn ColumnLookup<'_>),
-            )?;
-            Some(columns)
-        };
         if let Some(ref cols) = columns_owned {
             let rows_mut = arena
                 .alloc_slice_with(rows.len(), |i| rows[i])

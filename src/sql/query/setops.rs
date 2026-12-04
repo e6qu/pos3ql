@@ -86,6 +86,16 @@ pub fn set_query<'a>(
         Err(e) => return sql_fail(e),
     };
     if let Err(error) = require_set_equality_execute(storage, txid, arena, body, &columns[..n_cols])
+        .and_then(|()| {
+            check_set_order(
+                storage,
+                txid,
+                arena,
+                (body, None),
+                q.order_by,
+                &columns[..n_cols],
+            )
+        })
     {
         return sql_fail(error);
     }
@@ -266,6 +276,14 @@ pub(crate) fn set_query_into_rows<'a>(
         None,
     )?;
     require_set_equality_execute(storage, txid, arena, body, &columns[..column_count])?;
+    check_set_order(
+        storage,
+        txid,
+        arena,
+        (body, None),
+        query.order_by,
+        &columns[..column_count],
+    )?;
     let mut target = [ColType::Bool; MAX_PROJ];
     for (column, desc) in columns[..column_count].iter().enumerate() {
         target[column] = exec::catalog_column_type(storage, txid, desc.type_oid)
@@ -377,6 +395,64 @@ fn skip_set_duplicates(
             return Ok(count);
         }
     }
+}
+
+/// Checks a set operation's ORDER BY against its output `columns`, as
+/// PostgreSQL's parse analysis does before any branch runs: a key naming no
+/// output column fails for every input, empty or not, and in every execution
+/// mode.
+pub(crate) fn check_set_order(
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+    branches: SetOrderBranches<'_, '_>,
+    order_by: &[OrderBy<'_>],
+    columns: &[ColDesc],
+) -> Result<(), SqlError> {
+    if order_by.is_empty() {
+        return Ok(());
+    }
+    let mut keys = [(0usize, false, false); MAX_PROJ];
+    resolve_set_order(storage, txid, arena, branches, order_by, columns, &mut keys).map(|_| ())
+}
+
+/// [`check_set_order`] for a body its caller has not described yet. Returns
+/// the body's output columns for the sort, or `None` without an ORDER BY.
+pub(crate) fn check_set_body_order<'s, 'a: 's>(
+    storage: &'s Storage,
+    txid: u32,
+    tree: &'a SetTree<'a>,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'a>>,
+    order_by: &[OrderBy<'_>],
+) -> Result<Option<[ColDesc<'s>; MAX_PROJ]>, SqlError> {
+    if order_by.is_empty() {
+        return Ok(None);
+    }
+    let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
+    // The description reads only the enclosing row's types.
+    let outer_types = outer.map(super::scope::OuterColumnTypes);
+    let count = describe_set_body(
+        storage,
+        tree,
+        txid,
+        &mut columns,
+        arena,
+        None,
+        crate::sql::exec::DescriptionTarget::Sql,
+        outer_types
+            .as_ref()
+            .map(|types| types as &dyn ColumnLookup<'_>),
+    )?;
+    check_set_order(
+        storage,
+        txid,
+        arena,
+        (tree, outer),
+        order_by,
+        &columns[..count],
+    )?;
+    Ok(Some(columns))
 }
 
 fn resolve_set_order(
@@ -1019,6 +1095,14 @@ pub(crate) fn external_set_body_into<'a>(
             .map(|types| types as &dyn ColumnLookup<'_>),
     )?;
     require_set_equality_execute(storage, txid, arena, tree, &columns[..column_count])?;
+    check_set_order(
+        storage,
+        txid,
+        arena,
+        (tree, outer),
+        order_by,
+        &columns[..column_count],
+    )?;
     let mut target = [ColType::Bool; MAX_PROJ];
     for column in 0..column_count {
         target[column] = exec::catalog_column_type(storage, txid, columns[column].type_oid)

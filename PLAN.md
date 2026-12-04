@@ -445,7 +445,9 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   ones described with their enclosing query), enclosing queries, `excluded`
   and an `INSERT` source's table or view target as PostgreSQL's range tables
   do, in dynamic SQL too; PL/pgSQL handlers read them through
-  `GET STACKED DIAGNOSTICS`.
+  `GET STACKED DIAGNOSTICS`. A set operation's `ORDER BY` is checked before
+  any branch runs, so its errors match over empty tables, in subqueries and
+  with external sorts over object storage.
 - [ ] PL/pgSQL: a `$n` beyond a routine's parameters in a statement that reads
   no rows is rejected at analysis; block label versus row variable resolution
   compares block by block; a rule created inside a routine words a missing

@@ -153,3 +153,138 @@ fn dropping_a_column_checks_every_partition_key_first() {
         );
     });
 }
+
+/// The errors among a response's messages.
+fn errors(output: &[u8]) -> Vec<String> {
+    diagnostics(output)
+        .into_iter()
+        .filter(|message| message.starts_with("ERROR"))
+        .collect()
+}
+
+/// A set operation's ORDER BY is checked by analysis, before any branch
+/// runs: in memory and over object storage, where the sort is external, and
+/// over empty tables as over full ones.
+#[test]
+fn set_operation_order_by_is_checked_before_any_row_in_every_mode() {
+    let statements = [
+        (
+            "SELECT abc FROM ht UNION SELECT abc FROM hu ORDER BY abd",
+            "ERROR 42703",
+        ),
+        (
+            "SELECT abc FROM ht UNION SELECT abc FROM hu UNION SELECT abc FROM hw ORDER BY ab",
+            "ERROR 42703",
+        ),
+        (
+            "SELECT abc FROM ht UNION SELECT abc FROM hu ORDER BY abc + 1",
+            "ERROR 0A000",
+        ),
+        (
+            "SELECT abc FROM ht UNION SELECT abc FROM hu ORDER BY ht.abc",
+            "ERROR 42P01",
+        ),
+        (
+            "SELECT abc FROM ht UNION SELECT abc FROM hu ORDER BY 2",
+            "ERROR 42P10",
+        ),
+        (
+            "SELECT xyz FROM ht UNION SELECT qqq FROM hu ORDER BY qqq",
+            "ERROR 42703",
+        ),
+    ];
+    let mut reference: Option<Vec<Vec<String>>> = None;
+    for external in [false, true] {
+        for filled in [false, true] {
+            let name = format!("set-order-checked-{external}-{filled}");
+            let mut config = test_config(&name);
+            if external {
+                config.object_store_on = true;
+                config.object_store_sim = true;
+                config.object_store_bucket = format!("{name}-{}", std::process::id());
+                crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+            }
+            let mut budget = test_engine_budget(&config, 1 << 29);
+            let mut engine = Engine::new(&config, &mut budget).unwrap();
+            assert_eq!(engine.storage.spill_attached(), external);
+            let setup = run_with(
+                &mut engine,
+                &mut budget,
+                "CREATE TABLE ht (abc int, abe int, xyz int);
+                 CREATE TABLE hu (abc int, qqq int);
+                 CREATE TABLE hw (abc int, abe int);
+                 CREATE SEQUENCE set_order_effects;
+                 CREATE FUNCTION diag(query text) RETURNS text LANGUAGE plpgsql AS $$
+                 BEGIN EXECUTE query; RETURN 'none';
+                 EXCEPTION WHEN OTHERS THEN
+                   RETURN SQLSTATE || ' ' || SQLERRM;
+                 END $$",
+            );
+            assert!(errors(&setup).is_empty(), "{:?}", errors(&setup));
+            if filled {
+                run_with(
+                    &mut engine,
+                    &mut budget,
+                    "INSERT INTO ht VALUES (1, 2, 3), (4, 5, 6);
+                     INSERT INTO hu VALUES (1, 7), (8, 9);
+                     INSERT INTO hw VALUES (1, 2)",
+                );
+            }
+            let mut observed = Vec::new();
+            for (sql, expected) in statements {
+                let direct = errors(&run_with(&mut engine, &mut budget, sql));
+                assert_eq!(direct.len(), 1, "{external} {filled} {sql}: {direct:?}");
+                assert!(
+                    direct[0].starts_with(expected),
+                    "{external} {filled} {sql}: {direct:?}"
+                );
+                // A query run by a routine, and one nested in a subquery,
+                // take the row-sink paths.
+                let dynamic = data_rows(&run_with(
+                    &mut engine,
+                    &mut budget,
+                    &format!("SELECT diag('{sql}')"),
+                ));
+                assert!(
+                    dynamic[0].starts_with(&expected["ERROR ".len()..]),
+                    "{external} {filled} {sql}: {dynamic:?}"
+                );
+                let nested = errors(&run_with(
+                    &mut engine,
+                    &mut budget,
+                    &format!("SELECT EXISTS ({sql})"),
+                ));
+                assert!(
+                    nested
+                        .first()
+                        .is_some_and(|error| error.starts_with(expected)),
+                    "{external} {filled} {sql}: {nested:?}"
+                );
+                observed.push(direct);
+            }
+            // No branch ran before the ORDER BY was refused.
+            let effects = run_with(
+                &mut engine,
+                &mut budget,
+                "SELECT nextval('set_order_effects') UNION SELECT 1 ORDER BY bogus",
+            );
+            assert_eq!(errors(&effects).len(), 1);
+            assert_eq!(
+                data_rows(&run_with(
+                    &mut engine,
+                    &mut budget,
+                    "SELECT nextval('set_order_effects')"
+                )),
+                ["1"]
+            );
+            match &reference {
+                Some(reference) => assert_eq!(&observed, reference, "{external} {filled}"),
+                None => reference = Some(observed),
+            }
+            drop(engine);
+            if external {
+                crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+            }
+        }
+    }
+}

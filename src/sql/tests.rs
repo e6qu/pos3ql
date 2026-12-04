@@ -40899,6 +40899,53 @@ fn alter_constraint_reads_postgresql_attribute_lists() {
 }
 
 #[test]
+fn subquery_outputs_nothing_reads_are_not_computed() {
+    let (mut engine, mut budget) = test_engine();
+    let mut txn = TxnState::new(&mut budget, 256).unwrap();
+    let mut run = |sql: &str| run_txn_bytes(&mut engine, &mut budget, &mut txn, sql);
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    run("CREATE TABLE unread_out (x int); INSERT INTO unread_out VALUES (0), (2); \
+         CREATE TABLE unread_empty (x int)");
+    for (sql, rows) in [
+        (
+            "SELECT x FROM (SELECT 10 / x AS q, x FROM unread_out OFFSET 0) s ORDER BY x",
+            &["0", "2"][..],
+        ),
+        (
+            "SELECT x FROM unread_out WHERE EXISTS (SELECT 1 FROM (SELECT 10 / unread_out.x) s) \
+             ORDER BY x",
+            &["0", "2"],
+        ),
+        (
+            "SELECT x FROM (SELECT x, sum(10 / x) FROM unread_out GROUP BY x) s ORDER BY x",
+            &["0", "2"],
+        ),
+        (
+            "SELECT x FROM (SELECT x, 10 / x FROM unread_out UNION ALL SELECT 1, 1) s \
+             ORDER BY x",
+            &["0", "1", "2"],
+        ),
+        // An implicitly grouped subquery keeps its one row.
+        (
+            "SELECT 1 FROM (SELECT count(*), sum(10 / x) FROM unread_empty) s",
+            &["1"],
+        ),
+    ] {
+        assert_eq!(data_rows(&run(sql)), rows, "{sql}");
+    }
+    for sql in [
+        "SELECT x FROM (SELECT DISTINCT x, 10 / x FROM unread_out) s",
+        "SELECT x FROM (SELECT x, 10 / x AS q FROM unread_out ORDER BY q) s",
+        "SELECT x FROM (SELECT x, 10 / x FROM unread_out UNION ALL SELECT 1, 1.5) s",
+        "SELECT s FROM (SELECT x, 10 / x FROM unread_out OFFSET 0) s",
+        "SELECT x FROM (SELECT x, 10 / x AS q FROM unread_out OFFSET 0) s WHERE q > 0",
+    ] {
+        let failed = text(&run(sql));
+        assert!(failed.contains("22012"), "{sql}: {failed}");
+    }
+}
+
+#[test]
 fn exclusion_constraint_expression_elements_survive_journal_and_checkpoint_recovery() {
     for checkpoint in [false, true] {
         let name = format!("exclusion-expression-cold-{checkpoint}");

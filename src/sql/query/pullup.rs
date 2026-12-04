@@ -103,6 +103,7 @@ pub(crate) fn pull_up_subqueries<'a>(
         pull_up_sublinks,
         push_down_restrictions,
         move_having_to_where,
+        remove_unused_subquery_outputs,
     ] {
         let mark = arena.mark();
         match step(current, storage, txid, arena, outer) {
@@ -991,6 +992,506 @@ fn push_down_restrictions<'a>(
         .map_err(|_| Stop::full())?)
 }
 
+/// Replaces each output of a FROM subquery that stayed in place which the
+/// query reads nowhere with a NULL of its type, as PostgreSQL's
+/// `remove_unused_subquery_outputs` does, so `SELECT x FROM (SELECT x, 10 / x
+/// FROM t OFFSET 0) s` never divides. An output stays when its subquery
+/// sorts, groups, partitions or picks `DISTINCT ON` rows by it, or when it
+/// returns a set or calls a volatile function. Every output stays under a
+/// plain `DISTINCT`, a set operation other than a `UNION ALL` of same-typed
+/// branches, or a whole-row reference to the subquery.
+fn remove_unused_subquery_outputs<'a>(
+    select: &'a Select<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'a>>,
+) -> Step<&'a Select<'a>> {
+    let Some(from) = select.from.as_ref() else {
+        return Ok(select);
+    };
+    let count = 1 + from.joins.len();
+    if !(0..count).any(|index| item(from, index).subquery.is_some())
+        || !select.grouping_sets.is_empty()
+    {
+        return Ok(select);
+    }
+    // `USING` and `NATURAL` columns are read through the columns they merge.
+    let analysed = if merges_columns(from) {
+        spell_out_merged_columns(select, storage, txid, arena)?
+    } else {
+        select
+    };
+    let analysed_from = analysed.from.as_ref().ok_or(Stop::Keep)?;
+    let scope = QueryScope::resolve_schema(storage, analysed_from, txid, arena, outer)?;
+    let scope_schema = super::materialize::ScopeSchema(&scope);
+    let enclosing = super::scan::Chained {
+        inner: &scope_schema,
+        outer,
+    };
+    let mut rewritten_from = *from;
+    let mut joins: Option<&'a mut [Join<'a>]> = None;
+    let mut changed = false;
+    for position in 0..count {
+        let table = item(from, position);
+        let Some(body) = table.subquery else {
+            continue;
+        };
+        if table.join_members.is_some() {
+            continue;
+        }
+        let Some(width) = scope.defs.n_columns(position) else {
+            continue;
+        };
+        let used = arena
+            .alloc_slice_with(width, |_| false)
+            .map_err(|_| Stop::full())?;
+        let used = core::cell::Cell::from_mut(used).as_slice_of_cells();
+        let mark = arena.mark();
+        let read = read_outputs(analysed, &scope, position, used, storage, txid, arena);
+        // SAFETY: the analysis's allocations are unused once it returns;
+        // `used` was allocated before `mark`.
+        unsafe { arena.rewind_to(mark) };
+        match read {
+            Ok(()) => {}
+            Err(Stop::Keep) => continue,
+            Err(Stop::Full) => return Err(Stop::Full),
+        }
+        let mark = arena.mark();
+        let trimmed = match trim_outputs(body, used, storage, txid, arena, Some(&enclosing)) {
+            Ok(Some(trimmed)) => trimmed,
+            Ok(None) => continue,
+            Err(Stop::Keep) => {
+                // SAFETY: the failed attempt's allocations are unused.
+                unsafe { arena.rewind_to(mark) };
+                continue;
+            }
+            Err(Stop::Full) => return Err(Stop::Full),
+        };
+        changed = true;
+        let mut kept = *table;
+        kept.subquery = Some(trimmed);
+        if position == 0 {
+            rewritten_from.base = kept;
+        } else {
+            let slice = match joins.take() {
+                Some(slice) => slice,
+                None => arena
+                    .alloc_slice_copy(from.joins)
+                    .map_err(|_| Stop::full())?,
+            };
+            slice[position - 1].table = kept;
+            joins = Some(slice);
+        }
+    }
+    if !changed {
+        return Ok(select);
+    }
+    if let Some(joins) = joins {
+        rewritten_from.joins = joins;
+    }
+    Ok(&*arena
+        .alloc(Select {
+            from: Some(rewritten_from),
+            ..*select
+        })
+        .map_err(|_| Stop::full())?)
+}
+
+/// Marks in `used` each output column of the subquery at `position` that
+/// `select` reads: in its select list, conditions, grouping, ordering,
+/// windows, join conditions and later `LATERAL` items, nested queries
+/// included. A reference the analysis cannot place stops it.
+fn read_outputs<'a>(
+    select: &'a Select<'a>,
+    scope: &QueryScope<'a>,
+    position: usize,
+    used: &[core::cell::Cell<bool>],
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Step<()> {
+    let from = select.from.as_ref().ok_or(Stop::Keep)?;
+    let names = arena
+        .alloc_slice_with(used.len(), |column| scope.defs.column_name(position, column))
+        .map_err(|_| Stop::full())?;
+    let projected = arena
+        .alloc_slice_with(used.len(), |_| &Expr::Null)
+        .map_err(|_| Stop::full())?;
+    let rewrite = Rewrite {
+        storage,
+        txid,
+        arena,
+        top: Top::Outer {
+            scope,
+            inner: None,
+            position,
+            alias: scope.names[position],
+            names: &*names,
+            projected: &*projected,
+            nullable: false,
+            used: Some(used),
+        },
+    };
+    let output_names = output_names(select.items, scope, arena)?;
+    rewrite.items(select.items, scope)?;
+    for condition in [select.where_clause, select.having].into_iter().flatten() {
+        rewrite.expression(condition, None)?;
+    }
+    rewrite.expressions(select.group_by, None)?;
+    rewrite.output_keys(select.order_by, output_names)?;
+    rewrite.output_expressions(select.distinct_on, output_names)?;
+    for spec in select.windows {
+        rewrite.expressions(spec.partition_by, None)?;
+        rewrite.ordering(spec.order_by, None)?;
+    }
+    for (index, join) in from.joins.iter().enumerate() {
+        if let Some(condition) = join.on {
+            rewrite.expression(condition, None)?;
+        }
+        rewrite.table(&join.table, index + 1 > position)?;
+    }
+    Ok(())
+}
+
+/// `body` with each output `used` does not mark, and that nothing in `body`
+/// needs, replaced by a NULL of its type; `None` when none is. `enclosing`
+/// types the references `body` makes to the queries around it.
+fn trim_outputs<'a>(
+    body: &'a Select<'a>,
+    used: &[core::cell::Cell<bool>],
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    enclosing: Option<&dyn ColumnLookup<'a>>,
+) -> Step<Option<&'a Select<'a>>> {
+    if body.distinct && body.distinct_on.is_empty() {
+        return Ok(None);
+    }
+    if let Some(tree) = body.set_body {
+        // A `UNION ALL` of same-typed branches is an append of its branches,
+        // each trimmed alike, as PostgreSQL's `pull_up_simple_union_all`
+        // makes it.
+        if !body.order_by.is_empty()
+            || body.limit.is_some()
+            || body.offset.is_some()
+            || !body.locking.is_empty()
+        {
+            return Ok(None);
+        }
+        let mut first: Option<&[Option<(i32, i32)>]> = None;
+        same_typed_union_all(tree, used.len(), &mut first, storage, txid, arena, enclosing)?;
+        let mut trimmed_any = false;
+        let rebuilt =
+            trim_union_all(tree, used, storage, txid, arena, enclosing, &mut trimmed_any)?;
+        if !trimmed_any {
+            return Ok(None);
+        }
+        return Ok(Some(
+            &*arena
+                .alloc(Select {
+                    set_body: Some(rebuilt),
+                    ..*body
+                })
+                .map_err(|_| Stop::full())?,
+        ));
+    }
+    let inner = body
+        .from
+        .as_ref()
+        .map(|from| QueryScope::resolve_schema(storage, from, txid, arena, enclosing))
+        .transpose()?;
+    let types = output_types(body, inner.as_ref(), storage, txid, arena, enclosing)?;
+    if types.len() != used.len() {
+        return Err(Stop::Keep);
+    }
+    let items = arena
+        .alloc_slice_copy(body.items)
+        .map_err(|_| Stop::full())?;
+    // An implicitly grouped query returns one row while any aggregate stays
+    // in it; `HAVING` keeps that once the aggregates are dropped.
+    let implicitly_grouped = body.group_by.is_empty()
+        && body.grouping_sets.is_empty()
+        && body.having.is_none()
+        && has_aggregate(body, inner.as_ref(), storage, txid, arena, enclosing)?;
+    let mut changed = false;
+    for (index, entry) in items.iter_mut().enumerate() {
+        let SelectItem::Expr { expression, alias } = *entry else {
+            return Err(Stop::Keep);
+        };
+        if used[index].get()
+            || sorts_or_groups_by(body, expression, alias, index)
+            || super::has_project_set(core::slice::from_ref(entry), storage, txid)
+            || super::expression_contains_volatile(expression, storage, txid, false)
+        {
+            continue;
+        }
+        let Some((type_oid, type_mod)) = types[index] else {
+            continue;
+        };
+        *entry = SelectItem::Expr {
+            expression: typed_null(type_oid, type_mod, arena)?,
+            alias: Some(alias.unwrap_or_else(|| super::super::exec::derived_name(expression))),
+        };
+        changed = true;
+    }
+    if !changed {
+        return Ok(None);
+    }
+    let having = if implicitly_grouped {
+        Some(&Expr::Bool(true))
+    } else {
+        body.having
+    };
+    Ok(Some(
+        &*arena
+            .alloc(Select {
+                items,
+                having,
+                ..*body
+            })
+            .map_err(|_| Stop::full())?,
+    ))
+}
+
+/// Checks that `tree` is a `UNION ALL` of plain branches whose outputs all
+/// have the first branch's types.
+fn same_typed_union_all<'a>(
+    tree: &'a SetTree<'a>,
+    width: usize,
+    first: &mut Option<&'a [Option<(i32, i32)>]>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    enclosing: Option<&dyn ColumnLookup<'a>>,
+) -> Step<()> {
+    match tree {
+        SetTree::Select(leaf) => {
+            if leaf.set_body.is_some() {
+                return Err(Stop::Keep);
+            }
+            let inner = leaf
+                .from
+                .as_ref()
+                .map(|from| QueryScope::resolve_schema(storage, from, txid, arena, enclosing))
+                .transpose()?;
+            let types = output_types(leaf, inner.as_ref(), storage, txid, arena, enclosing)?;
+            if types.len() != width || types.iter().any(Option::is_none) {
+                return Err(Stop::Keep);
+            }
+            match first {
+                Some(first) if *first != types => Err(Stop::Keep),
+                Some(_) => Ok(()),
+                None => {
+                    *first = Some(types);
+                    Ok(())
+                }
+            }
+        }
+        SetTree::Op {
+            operator: crate::sql::ast::SetOp::Union,
+            all: true,
+            left,
+            right,
+            ..
+        } => {
+            same_typed_union_all(left, width, first, storage, txid, arena, enclosing)?;
+            same_typed_union_all(right, width, first, storage, txid, arena, enclosing)
+        }
+        SetTree::Op { .. } => Err(Stop::Keep),
+    }
+}
+
+fn trim_union_all<'a>(
+    tree: &'a SetTree<'a>,
+    used: &[core::cell::Cell<bool>],
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    enclosing: Option<&dyn ColumnLookup<'a>>,
+    trimmed_any: &mut bool,
+) -> Step<&'a SetTree<'a>> {
+    match tree {
+        SetTree::Select(leaf) => match trim_outputs(leaf, used, storage, txid, arena, enclosing)? {
+            Some(trimmed) => {
+                *trimmed_any = true;
+                Ok(&*arena
+                    .alloc(SetTree::Select(trimmed))
+                    .map_err(|_| Stop::full())?)
+            }
+            None => Ok(tree),
+        },
+        SetTree::Op {
+            syntax,
+            operator,
+            all,
+            left,
+            right,
+        } => {
+            let left = trim_union_all(left, used, storage, txid, arena, enclosing, trimmed_any)?;
+            let right = trim_union_all(right, used, storage, txid, arena, enclosing, trimmed_any)?;
+            Ok(&*arena
+                .alloc(SetTree::Op {
+                    syntax: *syntax,
+                    operator: *operator,
+                    all: *all,
+                    left,
+                    right,
+                })
+                .map_err(|_| Stop::full())?)
+        }
+    }
+}
+
+/// The type and type modifier of each output column of `body`, a query
+/// whose select list has no stars; `None` where it is not a type a NULL
+/// constant can stand for.
+fn output_types<'a>(
+    body: &'a Select<'a>,
+    inner: Option<&QueryScope<'a>>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    enclosing: Option<&dyn ColumnLookup<'a>>,
+) -> Step<&'a [Option<(i32, i32)>]> {
+    let schema = inner.map(super::materialize::ScopeSchema);
+    let empty = crate::sql::eval::NoColumns;
+    let row = super::scan::Chained {
+        inner: match &schema {
+            Some(schema) => schema,
+            None => &empty,
+        },
+        outer: enclosing,
+    };
+    let catalog = super::storage_catalog(storage, arena, txid);
+    let hooks = crate::sql::eval::EvalHooks {
+        catalog: Some(&catalog),
+        ..crate::sql::eval::NO_HOOKS
+    };
+    let types = arena
+        .alloc_slice_with(body.items.len(), |_| None)
+        .map_err(|_| Stop::full())?;
+    for (index, entry) in body.items.iter().enumerate() {
+        let SelectItem::Expr { expression, .. } = entry else {
+            return Err(Stop::Keep);
+        };
+        // An output whose type the analysis cannot name stays as written.
+        let Ok(identity) = crate::sql::eval::expression_type_identity(expression, &row, &hooks)
+        else {
+            continue;
+        };
+        let type_oid = identity.record_field_oid();
+        if type_oid != crate::sql::types::oid::UNKNOWN
+            && type_oid != crate::sql::types::oid::RECORD
+        {
+            types[index] = Some((
+                type_oid,
+                crate::sql::eval::expression_type_mod(expression, &row),
+            ));
+        }
+    }
+    Ok(types)
+}
+
+/// Whether `body`'s select list or ordering calls an aggregate of its own.
+fn has_aggregate<'a>(
+    body: &Select<'a>,
+    inner: Option<&QueryScope<'a>>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    enclosing: Option<&dyn ColumnLookup<'a>>,
+) -> Step<bool> {
+    let scoped;
+    let fromless;
+    let columns: &dyn crate::sql::exec::ColTypeResolver = match inner {
+        Some(scope) => {
+            scoped = CatalogScopeCols {
+                scope,
+                outer: enclosing,
+                storage,
+                txid,
+                arena,
+            };
+            &scoped
+        }
+        None => {
+            fromless = crate::sql::exec::CatalogCols {
+                remote_ctid: false,
+                definition: None,
+                alias: None,
+                output_aliases: &[],
+                storage,
+                txid,
+                arena,
+            };
+            &fromless
+        }
+    };
+    for expression in body
+        .items
+        .iter()
+        .filter_map(|entry| match entry {
+            SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
+                Some(*expression)
+            }
+            _ => None,
+        })
+        .chain(body.order_by.iter().map(|key| key.expression))
+    {
+        if super::expr_has_aggregate(expression, storage, txid, columns)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `body` sorts, groups, partitions or picks `DISTINCT ON` rows by
+/// its output `index`, written `expression AS alias`: such an output has a
+/// sort-group reference PostgreSQL never drops.
+fn sorts_or_groups_by(
+    body: &Select<'_>,
+    expression: &Expr<'_>,
+    alias: Option<&str>,
+    index: usize,
+) -> bool {
+    let names = |key: &Expr<'_>| {
+        *key == *expression
+            || matches!(key, Expr::Column { qualifier: None, name } if Some(*name) == alias)
+            || matches!(key, Expr::Int(ordinal) if usize::try_from(*ordinal) == Ok(index + 1))
+    };
+    let window_key = |spec: &crate::sql::ast::WindowSpec<'_>| {
+        spec.partition_by.iter().any(|key| **key == *expression)
+            || spec.order_by.iter().any(|key| *key.expression == *expression)
+    };
+    let mut inline = false;
+    for owner in super::select_window_owners(body) {
+        let _ = super::for_each_inline_window(owner, &mut |spec| {
+            inline |= window_key(spec);
+            Ok(())
+        });
+    }
+    inline
+        || body.windows.iter().any(|spec| window_key(spec))
+        || body.order_by.iter().any(|key| names(key.expression))
+        || body.group_by.iter().any(|key| names(key))
+        || body.distinct_on.iter().any(|key| names(key))
+}
+
+/// A NULL of `type_oid` and `type_mod`, standing for an output nothing reads.
+fn typed_null<'a>(type_oid: i32, type_mod: i32, arena: &'a Arena) -> Step<&'a Expr<'a>> {
+    let encoded = crate::sql::exec::encode_projected_pub(&[crate::sql::types::Datum::Null], arena)?;
+    Ok(&*arena
+        .alloc(Expr::BoundLiteral {
+            value: crate::sql::ast::BoundLiteralValue::Folded(encoded),
+            type_oid,
+            type_mod,
+            collation: None,
+            source: &Expr::Null,
+        })
+        .map_err(|_| Stop::full())?)
+}
+
 /// Whether every column `expression` reads is inside one of the grouping
 /// keys, so it is valid in `HAVING` and means the same per input row.
 /// Anything else stays in `HAVING`, where the grouping rule reports it.
@@ -1496,6 +1997,7 @@ fn pull_up_one<'a>(
             names: &*names,
             projected: &*projected,
             nullable,
+            used: None,
         },
     };
     let output_names = output_names(outer_select.items, &outer_scope, arena)?;
@@ -1916,6 +2418,8 @@ enum Top<'r, 'a> {
         /// substituted only when it is then null too, as PostgreSQL needs
         /// no placeholder for it.
         nullable: bool,
+        /// When set, the walk only marks which outputs the query reads.
+        used: Option<&'r [core::cell::Cell<bool>]>,
     },
     /// A query with `USING` or `NATURAL` joins: a merged column becomes its
     /// join output expression.
@@ -2167,11 +2671,16 @@ impl<'a> Rewrite<'_, 'a> {
         let Top::Outer {
             projected,
             nullable,
+            used,
             ..
         } = self.top
         else {
             unreachable!("outer substitution");
         };
+        if let Some(used) = used {
+            used[index].set(true);
+            return Ok(projected[index]);
+        }
         let expression = projected[index];
         if nullable && !nulled_with_columns(expression) {
             return Err(Stop::Keep);

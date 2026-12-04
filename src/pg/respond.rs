@@ -2635,10 +2635,6 @@ impl<'b> Responder<'b> {
         })
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "NoticeResponse fields in wire order"
-    )]
     fn build_notice_response(
         buffer: &mut FixedBuf,
         severity: &str,

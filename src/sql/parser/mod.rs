@@ -11851,6 +11851,41 @@ mod tests {
         });
     }
 
+    #[test]
+    fn undefined_parameters_follow_postgresql_analysis_order() {
+        let mut budget = crate::mem::budget::Budget::new(1 << 20);
+        let arena = Arena::new(&mut budget, "analysis order test", 1 << 18).unwrap();
+        // The `$n` analysis reaches first, named by the text after it.
+        let cases = [
+            ("SELECT $2 FROM generate_series(1, $3)", "$3)"),
+            ("UPDATE t SET a = $2 WHERE b = $3", "$3"),
+            ("UPDATE t SET a = 1 WHERE b = $3 RETURNING $2", "$3 R"),
+            ("SELECT a FROM t GROUP BY a + $2 ORDER BY a + $3", "$3"),
+            ("SELECT a FROM t LIMIT $3 OFFSET $2", "$2"),
+            (
+                "SELECT sum(a) OVER (PARTITION BY $3) FROM t WHERE a = $2",
+                "$2",
+            ),
+            (
+                "SELECT DISTINCT ON (a + $3) a FROM t ORDER BY a + $3, $2",
+                "$3, ",
+            ),
+            ("SELECT (SELECT $3) + $2", "$3)"),
+            ("SELECT $2 UNION SELECT $3 ORDER BY 1 LIMIT $4", "$2 U"),
+            ("SELECT 1 UNION SELECT 1 FROM f($3) ORDER BY $2", "$3)"),
+            ("WITH w AS (SELECT $3) SELECT $2", "$3)"),
+            ("INSERT INTO t VALUES ($3) RETURNING $2", "$3)"),
+            ("VALUES ($3) ORDER BY $2", "$3)"),
+        ];
+        for (sql, first) in cases {
+            let mut parser = Parser::new(sql, &arena).unwrap();
+            parser.limit_parameters(1);
+            parser.next_stmt().unwrap();
+            let (_, at) = parser.take_undefined_parameter().unwrap();
+            assert!(sql[at..].starts_with(first), "{sql}: {}", &sql[at..]);
+        }
+    }
+
     /// The pre-arena parser's fixed list boundary; tests cross it to prove
     /// the boundary is gone.
     const FORMER_LIST_LIMIT: usize = 64;

@@ -56,6 +56,46 @@ fn assert_reports(engine: &mut Engine, budget: &mut Budget, cases: &[(&str, &[&s
 }
 
 #[test]
+fn literal_conversion_notices_are_raised_once_where_written() {
+    with_engine("literal-conversion-notices", |engine, budget| {
+        run_with(
+            engine,
+            budget,
+            "CREATE TABLE nq (q tsquery, a int); INSERT INTO nq VALUES ('a', 1), ('b', 2); \
+             CREATE VIEW nv AS SELECT ''::tsquery AS q",
+        );
+        let notice = "N|C=00000|M=text-search query doesn't contain lexemes: \"\"";
+        let at = |position: &str| format!("{notice}|{position}");
+        let where_once = at("P=28");
+        let insert_select = at("P=27");
+        let before_fold = at("P=29");
+        let procedural =
+            at("W=PL/pgSQL function inline_code_block line 1 at PERFORM|p=8|q=SELECT ''::tsquery");
+        assert_reports(
+            engine,
+            budget,
+            &[
+                // Converted once at analysis, not per row.
+                ("SELECT a FROM nq WHERE q = '' ORDER BY a", &[&where_once]),
+                (
+                    "INSERT INTO nq (q) SELECT '' FROM generate_series(1, 2)",
+                    &[&insert_select],
+                ),
+                // The notice precedes the folding error.
+                (
+                    "UPDATE nq SET a = 1/0 WHERE ''::tsquery IS NOT NULL",
+                    &[&before_fold, "E|C=22012|M=division by zero"],
+                ),
+                // A stored view's constant was converted when it was made.
+                ("SELECT * FROM nv", &[]),
+                // A PL/pgSQL statement's literal is positioned in its query.
+                ("DO $$ BEGIN PERFORM ''::tsquery; END $$", &[&procedural]),
+            ],
+        );
+    });
+}
+
+#[test]
 fn constraint_violations_report_postgresql_detail_and_objects() {
     with_engine("constraint-violation-fields", |engine, budget| {
         run_with(

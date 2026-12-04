@@ -8415,6 +8415,117 @@ mod tests {
     /// A write keeps its progress when a routine call or a wait stops it,
     /// so each call sees every change made before it in the statement, as in
     /// PostgreSQL: writes through auto-updatable, `INSTEAD OF` and
+    /// A server where every scalar subquery streams through an external run
+    /// (object-store mode), with a table whose writes log a subquery's count
+    /// from a `BEFORE` trigger's routine call and, at commit, from a deferred
+    /// constraint trigger's. Each test drives one kind of work that runs SQL
+    /// outside a statement's own files.
+    fn work_owner_server(test: &str) -> (TestServer, std::net::SocketAddr, TestClient) {
+        fn spill(config: &mut crate::config::Config) {
+            config.object_store_on = true;
+            config.memtable_bytes = 256 << 10;
+        }
+        let (server, address, _operations) = start_four_worker_server(test, spill);
+        let mut control = TestClient::connect(address);
+        for statement in [
+            "CREATE TABLE wo_rows (a int)",
+            "CREATE TABLE wo_log (note text, n bigint)",
+            "CREATE FUNCTION wo_note(note text) RETURNS void LANGUAGE plpgsql AS $$ \
+             BEGIN INSERT INTO wo_log VALUES (note, (SELECT count(*) FROM wo_rows)); END $$",
+            "CREATE FUNCTION wo_before() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM wo_note('before'); RETURN new; END $$",
+            "CREATE TRIGGER wo_before BEFORE INSERT ON wo_rows \
+             FOR EACH ROW EXECUTE FUNCTION wo_before()",
+            "CREATE FUNCTION wo_commit() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM wo_note('commit'); RETURN NULL; END $$",
+            "CREATE CONSTRAINT TRIGGER wo_commit AFTER INSERT ON wo_rows \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wo_commit()",
+        ] {
+            control.query(statement).unwrap();
+        }
+        (server, address, control)
+    }
+
+    fn work_owner_log(control: &mut TestClient) -> String {
+        control.value("SELECT string_agg(note || ':' || n, ', ' ORDER BY note, n) FROM wo_log")
+    }
+
+    /// `COPY FROM` rows run their triggers' routine calls, and its implicit
+    /// commit its deferred triggers, after the statement that started it.
+    #[test]
+    fn copy_rows_and_their_commit_own_their_external_runs() {
+        let (server, _address, mut control) = work_owner_server("work-owner-copy");
+        for extended in [false, true] {
+            control
+                .copy_in("COPY wo_rows FROM STDIN", b"1\n2\n", 3, extended)
+                .unwrap();
+        }
+        assert_eq!(
+            work_owner_log(&mut control),
+            "before:0, before:1, before:2, before:3, commit:2, commit:2, commit:4, commit:4"
+        );
+        drop((control, server));
+    }
+
+    /// An extended-protocol statement commits at Sync, after the statement
+    /// ended, running its deferred triggers there.
+    #[test]
+    fn commits_at_sync_own_their_external_runs() {
+        let (server, _address, mut control) = work_owner_server("work-owner-sync");
+        control.extended("INSERT INTO wo_rows VALUES (1)").unwrap();
+        control.extended("INSERT INTO wo_rows VALUES (2)").unwrap();
+        assert_eq!(
+            work_owner_log(&mut control),
+            "before:0, before:1, commit:1, commit:2"
+        );
+        drop((control, server));
+    }
+
+    /// A procedure or `DO` block keeps running SQL after its own `COMMIT`.
+    #[test]
+    fn procedures_after_commit_own_their_external_runs() {
+        let (server, _address, mut control) = work_owner_server("work-owner-procedure");
+        control
+            .query(
+                "CREATE PROCEDURE wo_proc() LANGUAGE plpgsql AS $$ BEGIN \
+                 INSERT INTO wo_rows VALUES (1); COMMIT; PERFORM wo_note('call'); \
+                 INSERT INTO wo_rows VALUES (2); END $$",
+            )
+            .unwrap();
+        control.query("CALL wo_proc()").unwrap();
+        control
+            .query(
+                "DO $$ BEGIN INSERT INTO wo_rows VALUES (3); COMMIT; \
+                 PERFORM wo_note('do'); END $$",
+            )
+            .unwrap();
+        assert_eq!(
+            work_owner_log(&mut control),
+            "before:0, before:1, before:2, call:1, commit:1, commit:2, commit:3, do:3"
+        );
+        drop((control, server));
+    }
+
+    /// Login event triggers run when a session starts, before any statement.
+    #[test]
+    fn login_event_triggers_own_their_external_runs() {
+        let (server, address, mut control) = work_owner_server("work-owner-login");
+        for statement in [
+            "CREATE FUNCTION wo_login() RETURNS event_trigger LANGUAGE plpgsql AS $$ \
+             BEGIN PERFORM wo_note('login'); END $$",
+            "CREATE EVENT TRIGGER wo_login ON login EXECUTE FUNCTION wo_login()",
+            "INSERT INTO wo_rows VALUES (1)",
+        ] {
+            control.query(statement).unwrap();
+        }
+        let mut session = TestClient::connect(address);
+        assert_eq!(session.value("SELECT 1"), "1");
+        drop(session);
+        control.query("DROP EVENT TRIGGER wo_login").unwrap();
+        assert_eq!(work_owner_log(&mut control), "before:0, commit:1, login:1");
+        drop((control, server));
+    }
+
     /// `WITH CHECK OPTION` views hand their base table's `AFTER` work to the
     /// engine; a `BEFORE ROW` trigger that writes stays visible to a later
     /// trigger's call; and a function's write that waits after changing a row

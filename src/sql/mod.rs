@@ -956,10 +956,23 @@ impl CursorCommitContext<'_> {
 
 pub(crate) struct CommandSnapshot {
     lease: Option<crate::storage::StatementSnapshotLease>,
+    /// Selects the lease's files while the command runs.
+    _files: Option<crate::storage::StatementFileScope>,
     /// Owns the files of a command that retains no snapshot, such as the
     /// external runs it writes.
-    _owner: Option<crate::storage::StatementFileLease>,
+    _owner: WorkFileOwner,
+}
+
+/// The file owner of work that runs SQL outside any statement's own files:
+/// a command without a retained snapshot, a streamed part (a `COPY FROM`
+/// row or end, a replicated change), a commit's triggers, login event
+/// triggers. Every external run that work writes ends with it. Empty when
+/// an owner is already selected or no run can be written.
+#[must_use = "the work's external runs need their owner while it runs"]
+pub(crate) struct WorkFileOwner {
+    // Declared first: the scope is left before its owner is released.
     _files: Option<crate::storage::StatementFileScope>,
+    _owner: Option<crate::storage::StatementFileLease>,
 }
 
 #[derive(Clone, Copy)]
@@ -7944,20 +7957,34 @@ impl Engine {
             self.shared.storage.statement_snapshot_lsn(txn.txid)?
         };
         self.shared.storage.set_commit_snapshot(snapshot);
-        let owner = if lease.is_none() {
-            self.shared.storage.command_file_owner()?
-        } else {
-            None
-        };
-        let files = match (&lease, &owner) {
-            (Some(lease), _) => Some(lease.enter_files(&self.shared.storage)?),
-            (None, Some(owner)) => Some(owner.enter()?),
-            (None, None) => None,
+        let (files, owner) = match &lease {
+            Some(lease) => (
+                Some(lease.enter_files(&self.shared.storage)?),
+                WorkFileOwner {
+                    _files: None,
+                    _owner: None,
+                },
+            ),
+            None => (None, self.enter_work_file_owner()?),
         };
         Ok(CommandSnapshot {
             lease,
-            _owner: owner,
             _files: files,
+            _owner: owner,
+        })
+    }
+
+    /// Selects a [`WorkFileOwner`] for work that may run SQL outside a
+    /// statement's own files.
+    fn enter_work_file_owner(&self) -> Result<WorkFileOwner, SqlError> {
+        let owner = self.shared.storage.command_file_owner()?;
+        let files = owner
+            .as_ref()
+            .map(crate::storage::StatementFileLease::enter)
+            .transpose()?;
+        Ok(WorkFileOwner {
+            _files: files,
+            _owner: owner,
         })
     }
 
@@ -10625,6 +10652,7 @@ impl Engine {
         responder: &mut Responder,
         resumed: bool,
     ) -> Result<(), SqlError> {
+        let _files = self.enter_work_file_owner()?;
         let scope = sequence::enter_statement(
             arena,
             guc.seq_session(),
@@ -14112,6 +14140,7 @@ impl Engine {
         attempt: StreamedAttempt,
         part: impl FnOnce(&mut Self, &mut TxnState, &mut Responder) -> Result<T, SqlError>,
     ) -> Result<T, SqlError> {
+        let _files = self.enter_work_file_owner()?;
         let scope = sequence::enter_statement(
             arena,
             guc.seq_session(),
@@ -14275,6 +14304,9 @@ impl Engine {
         query::check_timeout()?;
         self.maintenance().check_writer_fence()?;
         let _atomic_reads = self.atomic_block_read_scope();
+        // The row's work, its routine calls included, keeps its files with
+        // the COPY's, which last until it ends.
+        let _files = setup.enter_files(&self.shared.storage)?;
         // The plans a COPY's rows prepare last until it ends.
         let owner = sqlprep.transient_owner(0)?;
         self.run_streamed_part(
@@ -14465,32 +14497,34 @@ impl Engine {
                 }
             })
         };
-        let result = flushed
-            .and_then(|()| cursors.plans.transient_owner(0))
-            .and_then(|owner| {
-                self.run_streamed_part(
-                    txn,
-                    guc,
-                    arena,
-                    responder,
-                    owner,
-                    true,
-                    attempt,
-                    |engine, txn, responder| {
-                        engine.finish_copy_statement(
-                            setup,
-                            txn,
-                            guc,
-                            cursors.cursors,
-                            cursors.plans,
-                            arena,
-                            responder,
-                            inserted,
-                            boundary,
-                        )
-                    },
-                )
-            });
+        let result = (|| {
+            flushed?;
+            // The statement end keeps its files with the COPY's.
+            let _files = setup.enter_files(&self.shared.storage)?;
+            let owner = cursors.plans.transient_owner(0)?;
+            self.run_streamed_part(
+                txn,
+                guc,
+                arena,
+                responder,
+                owner,
+                true,
+                attempt,
+                |engine, txn, responder| {
+                    engine.finish_copy_statement(
+                        setup,
+                        txn,
+                        guc,
+                        cursors.cursors,
+                        cursors.plans,
+                        arena,
+                        responder,
+                        inserted,
+                        boundary,
+                    )
+                },
+            )
+        })();
         match result {
             Err(error) if is_commit_wait(&error) => return Err(error),
             Err(error) => {
@@ -24613,6 +24647,7 @@ impl Engine {
     ) -> Result<(), SqlError> {
         let _atomic_reads = self.atomic_block_read_scope();
         self.ensure_txn(txn, TxnMode::Implicit, guc)?;
+        let _files = self.enter_work_file_owner()?;
         let result = (|| {
             let _guc_scope = guc::enter_eval_scope(guc, txn);
             let database = self

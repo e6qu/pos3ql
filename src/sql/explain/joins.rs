@@ -1186,6 +1186,7 @@ impl Writer<'_, '_, '_, '_> {
             domain_value: None,
             sublinks: None,
             references: None,
+            windows: None,
             folded: true,
             bare: None,
         };

@@ -576,6 +576,7 @@ pub(super) fn deparse<'a>(
                             domain_value: None,
                             sublinks: None,
                             references: None,
+                            windows: None,
                             folded: false,
                             bare: None,
                         },
@@ -618,6 +619,7 @@ pub(super) fn deparse<'a>(
             domain_value: None,
             sublinks: None,
             references: None,
+            windows: None,
             folded: false,
             bare: None,
         };

@@ -137,6 +137,9 @@ pub(crate) struct Context<'s> {
     /// expression this names prints in parentheses, as ruleutils prints a
     /// non-Var target read through `OUTER_VAR` or `INDEX_VAR`.
     pub references: Option<&'s dyn Fn(&Expr<'_>) -> bool>,
+    /// EXPLAIN's names for the query's window clauses (`w1`, ...): a window
+    /// function prints `OVER` its clause's name, wherever it appears.
+    pub windows: Option<&'s crate::sql::query::WindowNaming<'s>>,
 }
 
 /// How EXPLAIN refers to a subquery its plan runs separately.
@@ -462,6 +465,7 @@ pub(crate) fn column_constant<'a>(
         folded: false,
         sublinks: None,
         references: None,
+        windows: None,
     };
     let type_oid = super::catalog_column_type_oid(storage, column, txid)?;
     let type_mod = super::catalog_column_type_mod(column);
@@ -2691,7 +2695,10 @@ impl Context<'_> {
         }
         if let Some(window) = over {
             output.push(" OVER ")?;
-            match window.name {
+            let named = window
+                .name
+                .or_else(|| self.windows.and_then(|naming| naming.name(window)));
+            match named {
                 Some(name) => push_identifier(output, name)?,
                 None => query::window_spec(self, window, output)?,
             }
@@ -3176,6 +3183,7 @@ pub(crate) fn rule_action_definition<'a>(
         domain_value: None,
         sublinks: None,
         references: None,
+        windows: None,
         folded: false,
         bare: None,
     };

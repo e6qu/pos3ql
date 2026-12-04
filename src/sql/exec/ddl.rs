@@ -1240,6 +1240,7 @@ pub(crate) fn same_check_expression(
             folded: false,
             sublinks: None,
             references: None,
+            windows: None,
         };
         let analysed = |expression| {
             crate::sql::catalog::deparse::deparse_expression(

@@ -708,6 +708,7 @@ pub(super) fn rule_definition<'a>(
                     domain_value: None,
                     sublinks: None,
                     references: None,
+                    windows: None,
                     folded: false,
                     bare: None,
                 },

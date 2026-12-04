@@ -239,6 +239,7 @@ impl<'r> Writer<'r> {
             domain_value: None,
             sublinks: None,
             references: None,
+            windows: None,
             folded: false,
             bare: None,
         }

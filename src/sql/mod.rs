@@ -22175,10 +22175,32 @@ impl Engine {
                     let analyse = !declaration.arguments[..declaration.argument_count]
                         .iter()
                         .any(|argument| argument.polymorphic_type().is_some());
+                    if analyse {
+                        parser.limit_parameters(
+                            u32::try_from(declaration.argument_count).unwrap_or(u32::MAX),
+                        );
+                    }
                     while let Some(statement) = parser
                         .next_stmt()
                         .map_err(|error| error_position::body_parse_error(&error, written_body))?
                     {
+                        // Analysis rejects the `$n` it reaches first before
+                        // any later clause.
+                        if let Some((index, at)) = parser.take_undefined_parameter() {
+                            let error = sql_err!(
+                                eval::sqlstate::UNDEFINED_PARAMETER,
+                                "there is no parameter ${}",
+                                index
+                            );
+                            let error = error_position::with_internal_source(body, || {
+                                error_position::at_subject(error, &body[at..at + 1])
+                            });
+                            return Err(error_position::body_analysis_error(
+                                error,
+                                body,
+                                written_body,
+                            ));
+                        }
                         query::capture_contextual_type_inputs(
                             &parser,
                             &statement,

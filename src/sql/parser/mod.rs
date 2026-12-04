@@ -375,6 +375,7 @@ impl ParseError {
     }
 }
 
+mod analysis_order;
 mod analyze_options;
 mod copy_options;
 mod expr;
@@ -425,9 +426,9 @@ pub struct Parser<'a> {
     /// The first `$n` written and the byte offset of its `$`.
     first_param: Option<(u32, usize)>,
     /// A SQL function's parameter count, when its body is analysed, and the
-    /// first `$n` above it with the byte offset of its `$`.
+    /// `$n` above it that analysis reaches first.
     parameter_limit: Option<u32>,
-    first_undefined_param: Option<(u32, usize)>,
+    analysis_order: analysis_order::AnalysisOrder,
     // Source positions of string tokens considered by stored enum inference.
     // Grammar literals keep their syntax and leave their parameter slot unused.
     string_parameters: &'a [usize],
@@ -1468,7 +1469,7 @@ impl<'a> Parser<'a> {
             max_param: 0,
             first_param: None,
             parameter_limit: None,
-            first_undefined_param: None,
+            analysis_order: analysis_order::AnalysisOrder::new(),
             string_parameters: &[],
             string_parameter_base: 0,
             previous_token: None,
@@ -1913,13 +1914,15 @@ impl<'a> Parser<'a> {
         self.parameter_limit = Some(count);
     }
 
-    /// Takes the first `$n` above the limit written since the last call.
+    /// Takes the `$n` above the limit, written since the last call, that
+    /// PostgreSQL's analysis reaches first, with the byte offset of its `$`.
     pub(crate) fn take_undefined_parameter(&mut self) -> Option<(u32, usize)> {
-        self.first_undefined_param.take()
+        self.analysis_order.take_first()
     }
 
     /// Next statement, or None at end of input. Consumes separators.
     pub fn next_stmt(&mut self) -> Result<Option<Stmt<'a>>, ParseError> {
+        self.analysis_order.reset();
         self.analysis_error_reported = false;
         self.analysis_error = None;
         self.analysis_error_type = None;
@@ -3504,6 +3507,13 @@ impl<'a> Parser<'a> {
     /// A SELECT through HAVING, without the trailing ORDER BY / LIMIT / OFFSET
     /// (those belong to the enclosing query so a set operation can share them).
     fn select_core(&mut self) -> Result<Select<'a>, ParseError> {
+        let level = self.enter_query_level()?;
+        let select = self.select_core_level();
+        self.leave_query_level(level);
+        select
+    }
+
+    fn select_core_level(&mut self) -> Result<Select<'a>, ParseError> {
         self.expect_ident("select")?;
         // The WINDOW clause is written after HAVING, but the names it defines
         // are used in the select list above it, so it is parsed ahead of the
@@ -3517,6 +3527,7 @@ impl<'a> Parser<'a> {
             // `DISTINCT ON (expr, ...)`: keep the first row per distinct key.
             if self.eat_ident("on")? {
                 self.expect_op("(")?;
+                self.analysis_clause(analysis_order::rank::DISTINCT_ON);
                 let mut exprs = ArenaList::new(self.arena);
                 loop {
                     let expression = self.expression(0)?;
@@ -3557,6 +3568,7 @@ impl<'a> Parser<'a> {
                             | "for"
                     )
             );
+        self.analysis_clause(analysis_order::rank::SELECT_LIST);
         let items = if empty_list {
             &[][..]
         } else {
@@ -3589,12 +3601,15 @@ impl<'a> Parser<'a> {
             self.into_clause = Some((name, persistence, into_start, into_end));
         }
 
+        self.analysis_clause(analysis_order::rank::FROM);
         let from = if self.eat_ident("from")? {
             Some(self.from_clause()?)
         } else {
             None
         };
+        self.analysis_clause(analysis_order::rank::WHERE);
         let where_clause = self.where_clause()?;
+        self.analysis_clause(analysis_order::rank::GROUP_BY);
         let mut grouping_written: &'a [crate::sql::ast::GroupingElement<'a>] = &[];
         let (group_by, grouping_sets, grouping_set_quantifier) = if self.eat_ident("group")? {
             self.expect_ident("by")?;
@@ -3610,6 +3625,7 @@ impl<'a> Parser<'a> {
         } else {
             (&[][..], &[][..], GroupingSetQuantifier::All)
         };
+        self.analysis_clause(analysis_order::rank::HAVING);
         let having = if self.eat_ident("having")? {
             Some(self.expression(0)?)
         } else {
@@ -3617,6 +3633,7 @@ impl<'a> Parser<'a> {
         };
         // Consume the clause in its written position; the lookahead above left
         // the cursor before it.
+        self.analysis_clause(analysis_order::rank::WINDOW);
         if self.eat_ident("window")? {
             self.window_definitions()?;
         }
@@ -3704,6 +3721,7 @@ impl<'a> Parser<'a> {
         let mut order = ArenaList::new(self.arena);
         if self.eat_ident("order")? {
             self.expect_ident("by")?;
+            self.analysis_clause(analysis_order::rank::ORDER_BY);
             loop {
                 let expression = self.sort_group_key("ORDER BY")?;
                 let descending = self.order_direction()?;
@@ -3773,8 +3791,10 @@ impl<'a> Parser<'a> {
                     limit_all = true;
                     continue;
                 }
+                self.analysis_clause(analysis_order::rank::LIMIT);
                 limit = Some(self.expression(0)?);
             } else if offset.is_none() && self.eat_ident("offset")? {
+                self.analysis_clause(analysis_order::rank::OFFSET);
                 offset = Some(self.expression(0)?);
                 // Accept the noise words ROW/ROWS.
                 let _ = self.eat_ident("rows")? || self.eat_ident("row")?;
@@ -3788,6 +3808,7 @@ impl<'a> Parser<'a> {
                 if self.eat_ident("row")? || self.eat_ident("rows")? {
                     limit = Some(&Expr::Int(1));
                 } else {
+                    self.analysis_clause(analysis_order::rank::LIMIT);
                     limit = Some(self.expression(0)?);
                     if !(self.eat_ident("rows")? || self.eat_ident("row")?) {
                         return Err(self.syntax_error_here());
@@ -3890,9 +3911,14 @@ impl<'a> Parser<'a> {
         // appear; forbid it here (select_core checks the flag).
         let saved_allow = self.allow_into;
         self.allow_into = false;
+        let query = self.enter_query_level()?;
+        self.analysis_clause(analysis_order::rank::FROM);
         let body = self.set_union()?;
+        let trailing = self.trailing_clause_level(body)?;
         let ((order_by, limit, offset, with_ties, limit_all), locking) =
             self.order_limit_locking()?;
+        self.leave_query_level(trailing);
+        self.leave_query_level(query);
         self.allow_into = saved_allow;
         self.windows = enclosing_windows;
         if let SetTree::Select(s) = body {
@@ -4023,6 +4049,14 @@ impl<'a> Parser<'a> {
     /// (no set operator) folds those clauses back into itself.
     /// `WITH [RECURSIVE] name [(col, ...)] AS (SELECT ...), ... <SELECT body>`.
     fn with_query(&mut self) -> Result<Stmt<'a>, ParseError> {
+        let level = self.enter_query_level()?;
+        let query = self.with_query_level();
+        self.leave_query_level(level);
+        query
+    }
+
+    fn with_query_level(&mut self) -> Result<Stmt<'a>, ParseError> {
+        self.analysis_clause(analysis_order::rank::WITH);
         self.expect_ident("with")?;
         let recursive = self.eat_ident("recursive")?;
         let placeholder: &'a Select<'a> = self
@@ -4075,7 +4109,10 @@ impl<'a> Parser<'a> {
                     | Tok::Ident("delete")
                     | Tok::Ident("merge")
             ) {
-                let stmt = self.statement()?;
+                let level = self.enter_query_level()?;
+                let stmt = self.statement();
+                self.leave_query_level(level);
+                let stmt = stmt?;
                 let boxed_stmt = self
                     .arena
                     .alloc(stmt)
@@ -4154,6 +4191,7 @@ impl<'a> Parser<'a> {
             }
         }
         let ctes = ctes.as_slice();
+        self.analysis_clause(analysis_order::rank::FROM);
         match self.statement()? {
             Stmt::Select(mut sel) => {
                 sel.with = ctes;
@@ -4200,9 +4238,14 @@ impl<'a> Parser<'a> {
         let saved_allow = self.allow_into;
         let saved_into = self.into_clause.take();
         self.allow_into = true;
+        let query = self.enter_query_level()?;
+        self.analysis_clause(analysis_order::rank::FROM);
         let body = self.set_union()?;
+        let trailing = self.trailing_clause_level(body)?;
         let ((order_by, limit, offset, with_ties, limit_all), locking) =
             self.order_limit_locking()?;
+        self.leave_query_level(trailing);
+        self.leave_query_level(query);
         let stmt_end = self.peek_at;
         self.allow_into = saved_allow;
         let into = self.into_clause.take();
@@ -4332,8 +4375,13 @@ impl<'a> Parser<'a> {
             self.advance()?;
             let enclosing_windows =
                 core::mem::replace(&mut self.windows, ArenaList::new(self.arena));
+            let query = self.enter_query_level()?;
+            self.analysis_clause(analysis_order::rank::FROM);
             let inner = self.set_union()?;
+            let trailing = self.trailing_clause_level(inner)?;
             let (order_by, limit, offset, with_ties, limit_all) = self.order_limit()?;
+            self.leave_query_level(trailing);
+            self.leave_query_level(query);
             self.windows = enclosing_windows;
             self.expect_op(")")?;
             if order_by.is_empty() && limit.is_none() && offset.is_none() && !limit_all {
@@ -8634,6 +8682,7 @@ impl<'a> Parser<'a> {
             crate::sql::ast::Overriding::None
         };
         // Source is either VALUES (...), ... or any PostgreSQL query body.
+        self.analysis_clause(analysis_order::rank::FROM);
         let mut rows: ArenaList<'a, &'a [&'a Expr<'a>]> = ArenaList::new(self.arena);
         let mut select = None;
         if matches!(
@@ -8830,6 +8879,7 @@ impl<'a> Parser<'a> {
             columns = self.insert_target_columns(&targets)?;
         }
         let on_conflict = self.on_conflict()?;
+        self.analysis_clause(analysis_order::rank::INSERT_RETURNING);
         let returning = self.returning()?;
         Ok(Stmt::Insert(Insert {
             source_position,
@@ -9433,6 +9483,7 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.expect_ident("conflict")?;
+        self.analysis_clause(analysis_order::rank::CONFLICT_ARBITER);
         let mut target = ArenaList::new(self.arena);
         let mut constraint = None;
         let mut target_where = None;
@@ -9475,7 +9526,9 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_ident("update")?;
             self.expect_ident("set")?;
+            self.analysis_clause(analysis_order::rank::CONFLICT_SET);
             let assigns = self.assignment_list()?;
+            self.analysis_clause(analysis_order::rank::CONFLICT_WHERE);
             let where_clause = if self.eat_ident("where")? {
                 Some(self.expression(0)?)
             } else {
@@ -9504,7 +9557,9 @@ impl<'a> Parser<'a> {
                 None
             };
         self.expect_ident("set")?;
+        self.analysis_clause(analysis_order::rank::UPDATE_SET);
         let assignments = self.assignment_list()?;
+        self.analysis_clause(analysis_order::rank::FROM);
         let from = if self.eat_ident("from")? {
             let fc = self.dml_from_clause()?;
             Some(
@@ -9516,7 +9571,9 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.analysis_clause(analysis_order::rank::WHERE);
         let where_clause = self.where_clause()?;
+        self.analysis_clause(analysis_order::rank::DML_RETURNING);
         let returning = self.returning()?;
         Ok(Stmt::Update(Update {
             source_position,
@@ -10142,7 +10199,9 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
+        self.analysis_clause(analysis_order::rank::WHERE);
         let where_clause = self.where_clause()?;
+        self.analysis_clause(analysis_order::rank::DML_RETURNING);
         let returning = self.returning()?;
         Ok(Stmt::Delete(Delete {
             table,

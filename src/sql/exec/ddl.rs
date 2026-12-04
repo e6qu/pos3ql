@@ -776,7 +776,14 @@ pub(super) fn resolve_default(
                 let catalog = crate::sql::query::storage_catalog(storage, arena, txid);
                 crate::sql::eval::regobject_cast(v, target, Some(&catalog), arena)?
             }
-            _ => cast_to(v, ctype, arena).map_err(literal_input)?,
+            _ => match expression {
+                // The literal's input runs here, raising its notices at it.
+                Expr::Str(text) => {
+                    crate::sql::eval::with_input_subject(text, || cast_to(v, ctype, arena))
+                }
+                _ => cast_to(v, ctype, arena),
+            }
+            .map_err(literal_input)?,
         };
         // A value its type modifier rejects fails at each insert, as
         // PostgreSQL applies the modifier when the default is used.

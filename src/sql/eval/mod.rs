@@ -741,8 +741,9 @@ std::thread_local! {
     static MESSAGE_SEQUENCE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
 }
 
-/// The most stored definitions (view queries, defaults, rules) one statement
-/// reads; a statement that reads more fails with SQLSTATE 54000.
+/// The most stored definitions holding quoted literals (view queries,
+/// defaults, rules, policies) a statement holds parsed at once; one holding
+/// more fails with SQLSTATE 54000.
 pub const MAX_STORED_DEFINITIONS: usize = 1024;
 
 struct StoredDefinitions {
@@ -752,7 +753,7 @@ struct StoredDefinitions {
 
 std::thread_local! {
     /// The texts of the stored definitions this statement parsed, as
-    /// addresses and lengths. They live in the statement's arena.
+    /// addresses and lengths, in the order its arena holds them.
     static STORED_DEFINITIONS: core::cell::RefCell<StoredDefinitions> =
         const {
             core::cell::RefCell::new(StoredDefinitions {
@@ -762,20 +763,27 @@ std::thread_local! {
         };
 }
 
-/// Notes that `text`, the text of a stored definition the statement reads,
-/// holds literals converted when the definition was made.
+/// Notes that `text`, a stored definition the statement just copied into
+/// its arena to parse, holds literals converted when the definition was
+/// made.
 pub(crate) fn note_stored_definition(text: &str) -> Result<(), SqlError> {
+    // Only a quoted literal is converted with a notice.
+    if !text.contains(['\'', '$']) {
+        return Ok(());
+    }
     let key = (text.as_ptr().addr(), text.len());
     STORED_DEFINITIONS.with(|stored| {
         let mut stored = stored.borrow_mut();
-        let len = stored.len;
-        if stored.texts[..len].contains(&key) {
-            return Ok(());
+        // The arena allocates upward, so a text noted at or above this new
+        // one was released with the arena space it occupied.
+        let mut len = stored.len;
+        while len > 0 && stored.texts[len - 1].0 >= key.0 {
+            len -= 1;
         }
         if len == MAX_STORED_DEFINITIONS {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                "more than {} stored definitions read by one statement",
+                "more than {} stored definitions with literals held by one statement",
                 MAX_STORED_DEFINITIONS
             ));
         }

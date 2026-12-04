@@ -41538,11 +41538,14 @@ fn execute_trigger_step_in<'a>(
                                     )
                                 };
                                 // An assigned literal's input function runs on
-                                // the literal.
-                                match assignment.expression {
-                                    Expr::Str(literal) => {
-                                        super::eval::with_input_subject(literal, store)
-                                    }
+                                // the literal, a subscripted target's element
+                                // included.
+                                match assigned_value(assignment.expression) {
+                                    Expr::Str(literal)
+                                    | Expr::BoundLiteral {
+                                        source: Expr::Str(literal),
+                                        ..
+                                    } => super::eval::with_input_subject(literal, store),
                                     _ => store(),
                                 }
                                 .map_err(|error| {
@@ -41633,13 +41636,28 @@ fn execute_trigger_step_in<'a>(
                             RecordNullAssignment::DropStructure,
                         )?;
                     } else {
-                        assign_trigger_local(
-                            context,
-                            locals,
-                            local_values,
-                            assignment.name,
-                            assigned,
-                        )?;
+                        let mut store = || {
+                            assign_trigger_local(
+                                context,
+                                locals,
+                                local_values,
+                                assignment.name,
+                                assigned,
+                            )
+                        };
+                        match crate::sql::error_context::innermost_assignment() {
+                            // A query's value is converted to the target's
+                            // type inside the query.
+                            Some(statement) if assignment.expression.contains_subquery() => {
+                                in_procedural_query(
+                                    statement,
+                                    crate::sql::error_context::QueryMode::Assignment,
+                                    false,
+                                    store,
+                                )?
+                            }
+                            _ => store()?,
+                        }
                     }
 
                     Ok(None)

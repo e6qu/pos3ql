@@ -306,7 +306,7 @@ fn for_each_materialized_projection<'a>(
     } else {
         super::srf::ProjectSet::single()
     };
-    for expansion in 1..=project_set.count {
+    for expansion in 1..=project_set.calls() {
         let srf_hooks;
         let use_hooks: &EvalHooks = if project_set.any || has_srf {
             srf_hooks = EvalHooks {
@@ -330,6 +330,9 @@ fn for_each_materialized_projection<'a>(
             projected,
             outer,
         )?;
+        if !project_set.returns_row(expansion) {
+            break;
+        }
         let chained_row = Chained { inner: row, outer };
         for (key, expression) in order_exprs.iter().take(n_keys).enumerate() {
             let value = expression.expect("resolved").value(

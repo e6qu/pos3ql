@@ -13182,12 +13182,6 @@ impl Engine {
                                         arena,
                                         None,
                                     )?;
-                                    query::analyse_fromless_select(
-                                        select,
-                                        &self.shared.storage,
-                                        txn.txid,
-                                        arena,
-                                    )?;
                                     Ok(count)
                                 }),
                                 Stmt::SetQuery(query) => query::describe_set_query(
@@ -17185,6 +17179,9 @@ impl Engine {
         }
         // Parse already accepted this text, so a parse error here is reported.
         let mut parser = Parser::new(text, arena).map_err(|error| parse_error_to_sql(&error))?;
+        parser
+            .record_source_copies()
+            .map_err(|error| parse_error_to_sql(&error))?;
         parser.set_type_inputs(bound_inputs.decode(arena)?);
         let mut ambiguity = param_types::Ambiguity::default();
         if let Some(statement) = parser
@@ -17192,7 +17189,14 @@ impl Engine {
             .map_err(|error| parse_error_to_sql(&error))?
         {
             bound_inputs.validate(&parser, &self.shared.storage, txn.txid)?;
-            ambiguity = param_types::infer(&self.shared.storage, &statement, txn.txid, arena, oids);
+            // Analysis errors are positioned in the statement text.
+            ambiguity = error_position::with_statement_source(
+                text,
+                parser.source_copies(),
+                true,
+                0,
+                || param_types::infer(&self.shared.storage, &statement, txn.txid, arena, oids),
+            );
         }
         // A client's explicit (non-zero) parameter type overrides inference.
         for (i, bytes) in client_oid_bytes.as_chunks::<4>().0.iter().enumerate() {

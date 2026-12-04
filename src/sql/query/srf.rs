@@ -857,6 +857,20 @@ impl ProjectSet<'_> {
             any: false,
         }
     }
+
+    /// The calls PostgreSQL's `ExecProjectSRF` makes for one input row read
+    /// to its end: one per output row, then, when the list returns sets, one
+    /// that finds every set-returning function done. That last call still
+    /// evaluates the other outputs (their calls and errors happen) and
+    /// returns no row, so call `count + 1` is evaluated and discarded.
+    pub(super) const fn calls(&self) -> usize {
+        if self.any { self.count + 1 } else { self.count }
+    }
+
+    /// Whether call `call` (1-based) returns a row.
+    pub(super) const fn returns_row(&self, call: usize) -> bool {
+        call <= self.count
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

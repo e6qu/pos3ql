@@ -606,8 +606,6 @@ pub struct EvalMessage {
     /// The query a routine runs whose literal raised the message, with the
     /// one-based position of the literal in it (`QUERY:` and its caret).
     internal: Option<(TextRange, usize)>,
-    /// The order the thread queued the message in.
-    sequence: u64,
 }
 
 /// A range of the queued messages' context text.
@@ -655,11 +653,6 @@ std::thread_local! {
 /// Runs `convert`, the input function of the statement's literal `subject`,
 /// so the notices and warnings it raises point at the literal, as
 /// PostgreSQL's parser position callback positions them.
-///
-/// PostgreSQL converts a literal once, when it analyses the statement, and
-/// runs the constant it made. Here analysis converts it first and evaluation
-/// may convert it again, per row: only the first conversion of `subject` in
-/// the statement keeps its messages.
 pub(crate) fn with_input_subject<T>(
     subject: &str,
     convert: impl FnOnce() -> Result<T, SqlError>,
@@ -670,176 +663,10 @@ pub(crate) fn with_input_subject<T>(
             INPUT_SUBJECT.with(|subject| subject.set(self.0));
         }
     }
-    let messages = eval_message_mark();
-    let first = MESSAGE_SEQUENCE.with(core::cell::Cell::get);
-    let value = {
-        let _restore = Restore(
-            INPUT_SUBJECT.with(|active| active.replace(Some((subject.as_ptr(), subject.len())))),
-        );
-        convert()?
-    };
-    if eval_message_mark() == messages {
-        return Ok(value);
-    }
-    // A stored definition's literals were converted when it was defined:
-    // PostgreSQL stores the constants, so reading it raises no notice.
-    if in_stored_definition(subject)
-        && crate::sql::error_position::notice_position(subject).is_none()
-    {
-        truncate_eval_messages(messages);
-        return Ok(value);
-    }
-    let key = (subject.as_ptr().addr(), subject.len());
-    let converted_before = CONVERTED_LITERALS.with(|converted| {
-        let converted = converted.borrow();
-        converted.literals[..converted.len]
-            .iter()
-            .any(|&(address, length, _)| (address, length) == key)
-    });
-    if converted_before {
-        truncate_eval_messages(messages);
-        return Ok(value);
-    }
-    CONVERTED_LITERALS.with(|converted| {
-        let mut converted = converted.borrow_mut();
-        let len = converted.len;
-        if len == MAX_CONVERTED_LITERALS {
-            return Err(sql_err!(
-                sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                "more than {} literals raised notices while converting in one statement",
-                MAX_CONVERTED_LITERALS
-            ));
-        }
-        converted.literals[len] = (key.0, key.1, first);
-        converted.len = len + 1;
-        Ok(value)
-    })
-}
-
-/// The most literals whose conversion raised messages one statement tracks;
-/// a statement with more fails with SQLSTATE 54000.
-pub const MAX_CONVERTED_LITERALS: usize = 256;
-
-struct ConvertedLiterals {
-    /// Each literal's address and length, with the sequence number of the
-    /// first message its conversion raised, in conversion order.
-    literals: [(usize, usize, u64); MAX_CONVERTED_LITERALS],
-    len: usize,
-}
-
-std::thread_local! {
-    /// The literals of this statement whose conversion raised messages that
-    /// still stand. The statement's parsed text outlives its conversions.
-    static CONVERTED_LITERALS: core::cell::RefCell<ConvertedLiterals> =
-        const {
-            core::cell::RefCell::new(ConvertedLiterals {
-                literals: [(0, 0, 0); MAX_CONVERTED_LITERALS],
-                len: 0,
-            })
-        };
-    /// The sequence number of the next queued evaluation message.
-    static MESSAGE_SEQUENCE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
-}
-
-/// The most stored definitions holding quoted literals (view queries,
-/// defaults, rules, policies) a statement holds parsed at once; one holding
-/// more fails with SQLSTATE 54000.
-pub const MAX_STORED_DEFINITIONS: usize = 1024;
-
-struct StoredDefinitions {
-    texts: [(usize, usize); MAX_STORED_DEFINITIONS],
-    len: usize,
-}
-
-std::thread_local! {
-    /// The texts of the stored definitions this statement parsed, as
-    /// addresses and lengths, in the order its arena holds them.
-    static STORED_DEFINITIONS: core::cell::RefCell<StoredDefinitions> =
-        const {
-            core::cell::RefCell::new(StoredDefinitions {
-                texts: [(0, 0); MAX_STORED_DEFINITIONS],
-                len: 0,
-            })
-        };
-}
-
-/// Notes that `text`, a stored definition the statement just copied into
-/// its arena to parse, holds literals converted when the definition was
-/// made.
-pub(crate) fn note_stored_definition(text: &str) -> Result<(), SqlError> {
-    // Only a quoted literal is converted with a notice.
-    if !text.contains(['\'', '$']) {
-        return Ok(());
-    }
-    let key = (text.as_ptr().addr(), text.len());
-    STORED_DEFINITIONS.with(|stored| {
-        let mut stored = stored.borrow_mut();
-        // The arena allocates upward, so a text noted at or above this new
-        // one was released with the arena space it occupied.
-        let mut len = stored.len;
-        while len > 0 && stored.texts[len - 1].0 >= key.0 {
-            len -= 1;
-        }
-        if len == MAX_STORED_DEFINITIONS {
-            return Err(sql_err!(
-                sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                "more than {} stored definitions with literals held by one statement",
-                MAX_STORED_DEFINITIONS
-            ));
-        }
-        stored.texts[len] = key;
-        stored.len = len + 1;
-        Ok(())
-    })
-}
-
-fn in_stored_definition(subject: &str) -> bool {
-    let (start, end) = (
-        subject.as_ptr().addr(),
-        subject.as_ptr().addr() + subject.len(),
+    let _restore = Restore(
+        INPUT_SUBJECT.with(|active| active.replace(Some((subject.as_ptr(), subject.len())))),
     );
-    STORED_DEFINITIONS.with(|stored| {
-        let stored = stored.borrow();
-        stored.texts[..stored.len]
-            .iter()
-            .any(|&(address, length)| start >= address && end <= address + length)
-    })
-}
-
-/// Starts a top-level statement: it has read no stored definition.
-pub fn clear_stored_definitions() {
-    STORED_DEFINITIONS.with(|stored| stored.borrow_mut().len = 0);
-}
-
-/// The number of tracked converted literals, for an attempt that restarts
-/// and raises its notices again.
-pub fn converted_literal_mark() -> usize {
-    CONVERTED_LITERALS.with(|converted| converted.borrow().len)
-}
-
-/// Forgets literals tracked after `mark`, whose notices the attempt withdrew.
-pub fn truncate_converted_literals(mark: usize) {
-    CONVERTED_LITERALS.with(|converted| {
-        let mut converted = converted.borrow_mut();
-        converted.len = converted.len.min(mark);
-    });
-}
-
-/// Forgets literals whose messages, from sequence number `first` on, were
-/// withdrawn unsent.
-fn withdraw_converted_literals(first: u64) {
-    CONVERTED_LITERALS.with(|converted| {
-        let mut converted = converted.borrow_mut();
-        let mut kept = 0;
-        for index in 0..converted.len {
-            let entry = converted.literals[index];
-            if entry.2 < first {
-                converted.literals[kept] = entry;
-                kept += 1;
-            }
-        }
-        converted.len = kept;
-    });
+    convert()
 }
 
 fn input_subject_position() -> Option<crate::sql::error_position::NoticePosition> {
@@ -919,7 +746,6 @@ fn queue_eval_message(
         };
         let (context, internal) = record_message_context(internal_position)?;
         let at = (pending.head + pending.len) % MAX_PENDING_EVAL_MESSAGES;
-        let sequence = MESSAGE_SEQUENCE.with(|next| next.replace(next.get() + 1));
         pending.messages[at] = Some(EvalMessage {
             level,
             sqlstate: SqlState::from(sqlstate),
@@ -928,7 +754,6 @@ fn queue_eval_message(
             position,
             context,
             internal,
-            sequence,
         });
         pending.len += 1;
         Ok(())
@@ -1018,7 +843,6 @@ pub fn truncate_eval_messages(mark: usize) {
         }
         if let Some(message) = first_dropped {
             EVAL_MESSAGE_CONTEXT.with(|text| text.borrow_mut().truncate(message.context.start));
-            withdraw_converted_literals(message.sequence);
         }
     });
 }
@@ -1138,15 +962,6 @@ pub fn truncate_folded_notices(mark: usize) {
 /// Starts a top-level statement: no expression has been folded yet.
 pub fn clear_folded_notices() {
     truncate_folded_notices(0);
-}
-
-/// Starts the analysis of a statement outside execution (the extended
-/// protocol's Parse): no literal has been converted and no stored definition
-/// read. Their addresses repeat across messages.
-pub fn begin_statement_analysis() {
-    clear_folded_notices();
-    truncate_converted_literals(0);
-    clear_stored_definitions();
 }
 
 /// Runs the folding `evaluate` of `source`, keeping the notices it raises

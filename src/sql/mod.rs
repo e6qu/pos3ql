@@ -1509,6 +1509,48 @@ pub enum ExtendedExecutionStatus {
     Blocked { wait: StatementWait },
 }
 
+/// Whether parse analysis of `statement` describes and checks a query that
+/// reads or changes rows.
+fn analysable_query(statement: &Stmt<'_>) -> bool {
+    matches!(
+        statement,
+        Stmt::Select(_)
+            | Stmt::SetQuery(_)
+            | Stmt::With { .. }
+            | Stmt::Insert(_)
+            | Stmt::Update(_)
+            | Stmt::Delete(_)
+            | Stmt::Merge(_)
+    )
+}
+
+/// The statement whose literals PostgreSQL's parse analysis of `statement`
+/// converts: a query, the statement `EXPLAIN` explains
+/// (`transformExplainStmt`), or a `CALL`'s arguments (`transformCallStmt`).
+fn analysed_statement<'a>(statement: &'a Stmt<'a>) -> Option<&'a Stmt<'a>> {
+    match statement {
+        Stmt::Explain { statement, .. } if analysable_query(statement) => Some(*statement),
+        statement if analysable_query(statement) || matches!(statement, Stmt::Call { .. }) => {
+            Some(statement)
+        }
+        _ => None,
+    }
+}
+
+/// The query text of a statement whose query PostgreSQL analyses before
+/// it runs: a view's query, which its definition stores, the query
+/// `CREATE TABLE AS` or `CREATE MATERIALIZED VIEW` fills its table from
+/// (`transformCreateTableAsStmt`), or a cursor's (`transformDeclareCursorStmt`).
+fn analysed_query_text<'a>(statement: &Stmt<'a>) -> Option<&'a str> {
+    match *statement {
+        Stmt::CreateView { sql, .. } | Stmt::DeclareCursor { sql, .. } => Some(sql),
+        Stmt::CreateTableAs {
+            sql, execute: None, ..
+        } if !sql.is_empty() => Some(sql),
+        _ => None,
+    }
+}
+
 /// A prepared statement's parsed syntax that its analysis reads: source
 /// copies for error positions, its string literals, its type-input
 /// candidates and the inputs bound so far.
@@ -13126,7 +13168,7 @@ impl Engine {
     )]
     fn analyze_prepared<'a>(
         &'a self,
-        sql: &str,
+        sql: &'a str,
         statement: &'a Stmt<'a>,
         syntax: PreparedSyntax<'a>,
         parameter_oids: &[i32],
@@ -13140,15 +13182,9 @@ impl Engine {
             candidates,
             bindings,
         } = syntax;
-        let targets = arena
-            .alloc_slice_with(literals.len(), |_| type_inputs::LiteralTarget::Unseen)
-            .map_err(|_| eval::arena_full())?;
-        let literal_targets = type_inputs::LiteralTargets {
-            literals,
-            targets: core::cell::Cell::from_mut(targets).as_slice_of_cells(),
-        };
+        let literal_targets = type_inputs::LiteralTargets::new(sql, literals, candidates, arena)?;
         // Analysis errors are positioned in the statement text.
-        let described = type_inputs::record_literal_targets(&literal_targets, || {
+        let described = type_inputs::record_literal_targets(Some(&literal_targets), || {
             exec::with_bound_parameter_types(parameter_oids, || {
                 crate::sql::error_position::with_analysis_of_parsed(
                     sql,
@@ -13400,8 +13436,21 @@ impl Engine {
                 {
                     *type_mod = -1;
                 }
-                let value = eval::eval_full(&cast, arena, &[], &NoColumns, &hooks)
-                    .map_err(|error| error_position::at_subject(error, text))?;
+                // Analysis that typed the cast already ran the input
+                // function on its literal, without the modifier `interval`
+                // input reads.
+                let encoded = match targets.recorded_value(text, type_oid) {
+                    Some(encoded)
+                        if type_oid != types::oid::INTERVAL || candidate.type_mod == -1 =>
+                    {
+                        encoded
+                    }
+                    _ => {
+                        let value = eval::eval_full(&cast, arena, &[], &NoColumns, &hooks)
+                            .map_err(|error| error_position::at_subject(error, text))?;
+                        type_inputs::encode_converted_value(value, type_oid, arena)?
+                    }
+                };
                 bindings[count] = type_inputs::Binding {
                     kind: candidate.kind,
                     start: candidate.start,
@@ -13409,7 +13458,7 @@ impl Engine {
                     type_oid,
                     type_mod: candidate.type_mod,
                     collation: None,
-                    encoded: exec::encode_projected_pub(&[value], arena)?,
+                    encoded,
                 };
                 count += 1;
             } else {
@@ -13429,14 +13478,27 @@ impl Engine {
                 {
                     continue;
                 }
-                let Some(target) = types::ColType::from_oid(type_oid) else {
-                    continue;
-                };
-                let value =
-                    catalog::convert_literal_input(&self.shared.storage, txid, text, target, arena)
+                // Analysis kept the value it converted; a literal whose type
+                // converts without an input function converts here.
+                let encoded = match targets.values[index].get() {
+                    Some(encoded) => encoded,
+                    None => {
+                        let Some(target) = types::ColType::from_oid(type_oid) else {
+                            continue;
+                        };
+                        let value = catalog::convert_literal_input(
+                            &self.shared.storage,
+                            txid,
+                            text,
+                            target,
+                            arena,
+                        )
                         .map_err(|error| error_position::at_subject(error, text))?;
-                let Some(value) = value else {
-                    continue;
+                        let Some(value) = value else {
+                            continue;
+                        };
+                        type_inputs::encode_converted_value(value, type_oid, arena)?
+                    }
                 };
                 bindings[count] = type_inputs::Binding {
                     kind: type_inputs::InputKind::ImplicitLiteral,
@@ -13445,7 +13507,7 @@ impl Engine {
                     type_oid,
                     type_mod: -1,
                     collation: None,
-                    encoded: exec::encode_projected_pub(&[value], arena)?,
+                    encoded,
                 };
                 count += 1;
             }
@@ -15022,53 +15084,146 @@ impl Engine {
                 }
                 let mut statement_deadline = query::statement_deadline();
                 let mut source_bindings = &[][..];
+                // A statement analysed only as it runs, such as one whose
+                // definition is stored, records the literals it converts.
+                let mut definition_literals = None;
                 let statement = if *has_type_inputs {
-                    let bound_inputs = match self.admit_type_input_source(
-                        type_inputs::Source::RootCommand {
-                            statement: statement_index,
-                        },
-                        source,
-                        arena,
-                        txn,
-                        sqlprep,
-                        cursors,
-                        guc,
-                        responder,
-                        conn_id,
-                        lock_timeout_expired,
-                        StatementTimeoutEntry::Nested,
-                    )? {
-                        Ok(inputs) => inputs,
-                        Err(error)
-                            if error.sqlstate == sqlstate::INTERNAL_IO_WAIT
-                                || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT =>
-                        {
-                            return Ok(ExecutionStatus::Blocked {
-                                completed_statements: statement_index,
-                                output_mark: responder.mark(),
-                                wait: StatementWait::of_internal(error.sqlstate),
-                            });
-                        }
-                        Err(error) => {
-                            if txn.is_explicit() {
-                                txn.failed = true;
-                            } else {
-                                cursors.on_rollback();
-                                self.rollback_txn(txn, guc);
+                    let input_source = type_inputs::Source::RootCommand {
+                        statement: statement_index,
+                    };
+                    // A statement that runs again after a wait keeps the
+                    // constants its analysis made, and the notices it raised.
+                    let saved = match sqlprep.request_bound_inputs(input_source, source) {
+                        Some(bytes) => match arena.alloc_slice_copy(bytes) {
+                            Ok(bytes) => Some(&*bytes),
+                            Err(_) => {
+                                let error = eval::arena_full();
+                                responder.error(error.sqlstate, error.message.as_str())?;
+                                return Ok(ExecutionStatus::Complete);
                             }
-                            sqlprep.clear_request_type_inputs();
-                            responder.error(error.sqlstate, error.message.as_str())?;
-                            return Ok(ExecutionStatus::Complete);
+                        },
+                        None => None,
+                    };
+                    let (image, encoded) = if let Some(bytes) = saved {
+                        statement_deadline = sqlprep
+                            .request_input_progress()
+                            .expect("bound inputs retain their statement boundary")
+                            .deadline;
+                        (type_inputs::InputImage::Prepared, bytes)
+                    } else {
+                        let bound_inputs = match self.admit_type_input_source(
+                            input_source,
+                            source,
+                            arena,
+                            txn,
+                            sqlprep,
+                            cursors,
+                            guc,
+                            responder,
+                            conn_id,
+                            lock_timeout_expired,
+                            StatementTimeoutEntry::Nested,
+                        )? {
+                            Ok(inputs) => inputs,
+                            Err(error)
+                                if error.sqlstate == sqlstate::INTERNAL_IO_WAIT
+                                    || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT =>
+                            {
+                                return Ok(ExecutionStatus::Blocked {
+                                    completed_statements: statement_index,
+                                    output_mark: responder.mark(),
+                                    wait: StatementWait::of_internal(error.sqlstate),
+                                });
+                            }
+                            Err(error) => {
+                                if txn.is_explicit() {
+                                    txn.failed = true;
+                                } else {
+                                    cursors.on_rollback();
+                                    self.rollback_txn(txn, guc);
+                                }
+                                sqlprep.clear_request_type_inputs();
+                                responder.error(error.sqlstate, error.message.as_str())?;
+                                return Ok(ExecutionStatus::Complete);
+                            }
+                        };
+                        statement_deadline = bound_inputs.deadline;
+                        // An aborted transaction refuses the statement before
+                        // analysing it.
+                        let bound = if txn.failed {
+                            Ok(None)
+                        } else {
+                            eval::clear_eval_messages();
+                            self.bind_statement_literals(
+                                text,
+                                source,
+                                bound_inputs.encoded,
+                                arena,
+                                txn,
+                            )
+                            .and_then(|bound| {
+                                let Some(bound) = bound else {
+                                    return Ok(None);
+                                };
+                                let progress = prep::RequestInputProgress {
+                                    next: 0,
+                                    waiting: None,
+                                    complete: true,
+                                    mark: txn.statement_mark(
+                                        self.shared.wal.stage_mark(txn.txid),
+                                        self.shared.storage.lock_mark(),
+                                    ),
+                                    deadline: statement_deadline,
+                                };
+                                sqlprep.save_request_bound_inputs(
+                                    input_source,
+                                    source,
+                                    bound,
+                                    progress,
+                                )?;
+                                Ok(Some(bound))
+                            })
+                        };
+                        match bound {
+                            Ok(Some(bound)) => {
+                                // The analysis notices precede the statement's
+                                // output.
+                                responder.send_eval_messages()?;
+                                (type_inputs::InputImage::Prepared, bound)
+                            }
+                            Ok(None) => (type_inputs::InputImage::Admitted, bound_inputs.encoded),
+                            Err(error)
+                                if error.sqlstate == sqlstate::INTERNAL_IO_WAIT
+                                    || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT =>
+                            {
+                                eval::clear_eval_messages();
+                                return Ok(ExecutionStatus::Blocked {
+                                    completed_statements: statement_index,
+                                    output_mark: responder.mark(),
+                                    wait: StatementWait::of_internal(error.sqlstate),
+                                });
+                            }
+                            Err(error) => {
+                                if txn.is_explicit() {
+                                    txn.failed = true;
+                                } else {
+                                    cursors.on_rollback();
+                                    self.rollback_txn(txn, guc);
+                                }
+                                sqlprep.clear_request_type_inputs();
+                                responder.error(error.sqlstate, error.message.as_str())?;
+                                return Ok(ExecutionStatus::Complete);
+                            }
                         }
                     };
-                    statement_deadline = bound_inputs.deadline;
-                    if bound_inputs.encoded.is_empty() {
+                    let records = image == type_inputs::InputImage::Admitted;
+                    if encoded.is_empty() && !records {
                         statement
                     } else {
                         let parsed = (|| -> Result<_, SqlError> {
                             let mut parser = Parser::new(source, arena)
                                 .map_err(|error| parse_error_to_sql(&error))?;
-                            source_bindings = type_inputs::decode(bound_inputs.encoded, arena)?;
+                            source_bindings = image.decode(encoded, arena)?;
                             parser.set_type_inputs(source_bindings);
                             let statement = parser
                                 .next_stmt()
@@ -15076,11 +15231,15 @@ impl Engine {
                                 .ok_or_else(|| {
                                     sql_err!(sqlstate::INTERNAL_ERROR, "bound SQL command is empty")
                                 })?;
-                            type_inputs::validate_restored(
-                                &parser,
-                                &self.shared.storage,
-                                txn.txid,
-                            )?;
+                            image.validate(&parser, &self.shared.storage, txn.txid)?;
+                            if records {
+                                definition_literals = Some(type_inputs::LiteralTargets::new(
+                                    source,
+                                    parser.string_literals(),
+                                    parser.type_input_candidates(),
+                                    arena,
+                                )?);
+                            }
                             arena
                                 .alloc(statement)
                                 .map(|statement| &*statement)
@@ -15214,17 +15373,22 @@ impl Engine {
                                         *source_start
                                     },
                                     || {
-                                        self.execute_stmt(
-                                            statement,
-                                            arena,
-                                            NO_PARAMS,
-                                            txn,
-                                            sqlprep,
-                                            cursors,
-                                            guc,
-                                            routine_transaction_context,
-                                            responder,
-                                            StatementTimeoutEntry::Nested,
+                                        type_inputs::record_literal_targets(
+                                            definition_literals.as_ref(),
+                                            || {
+                                                self.execute_stmt(
+                                                    statement,
+                                                    arena,
+                                                    NO_PARAMS,
+                                                    txn,
+                                                    sqlprep,
+                                                    cursors,
+                                                    guc,
+                                                    routine_transaction_context,
+                                                    responder,
+                                                    StatementTimeoutEntry::Nested,
+                                                )
+                                            },
                                         )
                                     },
                                 )
@@ -17103,6 +17267,161 @@ impl Engine {
         Ok(Ok(&bindings[..count]))
     }
 
+    /// PostgreSQL's parse analysis of the simple-query statement `source`, a
+    /// slice of the Query message `text`, before it runs: each untyped literal
+    /// the analysis types converts once, raising its notices and analysis
+    /// errors here, and the statement runs with the constants it made.
+    /// Returns the statement's session input map (the array inputs `admitted`
+    /// bound and the converted literals), or `None` for a statement whose
+    /// literals parse analysis does not convert.
+    pub(crate) fn bind_statement_literals<'a>(
+        &self,
+        text: &str,
+        source: &'a str,
+        admitted: &'a [u8],
+        arena: &'a Arena,
+        txn: &TxnState,
+    ) -> Result<Option<&'a [u8]>, SqlError> {
+        let bindings = type_inputs::decode(admitted, arena)?;
+        let mut parser = Parser::new(source, arena).map_err(|error| parse_error_to_sql(&error))?;
+        parser
+            .record_source_copies()
+            .map_err(|error| parse_error_to_sql(&error))?;
+        parser.set_type_inputs(bindings);
+        let Some(statement) = parser
+            .next_stmt()
+            .map_err(|error| parse_error_to_sql(&error))?
+        else {
+            return Ok(None);
+        };
+        let statement = &*arena.alloc(statement).map_err(|_| eval::arena_full())?;
+        if let Some(analysed) = analysed_statement(statement) {
+            type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
+            let inputs = self.analyze_statement_literals(
+                text,
+                source,
+                analysed,
+                &parser,
+                bindings,
+                arena,
+                txn,
+            )?;
+            return Ok(Some(inputs));
+        }
+        let Some(query) = analysed_query_text(statement) else {
+            return Ok(None);
+        };
+        type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
+        self.bind_query_text_literals(text, source, query, bindings, arena, txn)
+            .map(Some)
+    }
+
+    /// Analyses `statement`, parsed by `parser` from `source`, converting its
+    /// literals: returns its session input map.
+    #[allow(clippy::too_many_arguments)]
+    fn analyze_statement_literals<'a>(
+        &self,
+        text: &str,
+        source: &'a str,
+        statement: &'a Stmt<'a>,
+        parser: &Parser<'a>,
+        bindings: &'a [type_inputs::Binding<'a>],
+        arena: &'a Arena,
+        txn: &TxnState,
+    ) -> Result<&'a [u8], SqlError> {
+        let mut result_columns = [ColDesc::new("", 0, 0); MAX_PROJ];
+        let source_copies = parser.source_copies();
+        let (_, inputs) =
+            error_position::with_statement_source(text, source_copies, true, 0, || {
+                self.analyze_prepared(
+                    source,
+                    statement,
+                    PreparedSyntax {
+                        source_copies,
+                        literals: parser.string_literals(),
+                        candidates: parser.type_input_candidates(),
+                        bindings,
+                    },
+                    &[],
+                    arena,
+                    txn,
+                    &mut result_columns,
+                )
+            })?;
+        // The map outlives the engine borrow analysis took.
+        arena
+            .alloc_slice_copy(inputs)
+            .map(|inputs| &*inputs)
+            .map_err(|_| eval::arena_full())
+    }
+
+    /// The session input map of `source`, a statement that holds the query
+    /// text `query` (see [`analysed_query_text`]), once analysis of that
+    /// query converted its literals; `bindings` is the statement's admitted
+    /// map.
+    fn bind_query_text_literals<'a>(
+        &self,
+        text: &str,
+        source: &'a str,
+        query: &'a str,
+        bindings: &'a [type_inputs::Binding<'a>],
+        arena: &'a Arena,
+        txn: &TxnState,
+    ) -> Result<&'a [u8], SqlError> {
+        let offset = (query.as_ptr() as usize)
+            .checked_sub(source.as_ptr() as usize)
+            .filter(|offset| offset + query.len() <= source.len())
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "a statement's query text lies outside its source"
+                )
+            })?;
+        let inner = type_inputs::bindings_for_source(source, bindings, query, arena)?;
+        let mut parser = Parser::new(query, arena).map_err(|error| parse_error_to_sql(&error))?;
+        parser
+            .record_source_copies()
+            .map_err(|error| parse_error_to_sql(&error))?;
+        parser.set_type_inputs(inner);
+        let statement = parser
+            .next_stmt()
+            .map_err(|error| parse_error_to_sql(&error))?
+            .ok_or_else(|| sql_err!(sqlstate::INTERNAL_ERROR, "a statement's query is empty"))?;
+        let statement = &*arena.alloc(statement).map_err(|_| eval::arena_full())?;
+        type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
+        let inner = self.analyze_statement_literals(
+            text, query, statement, &parser, inner, arena, txn,
+        )?;
+        let inner = type_inputs::InputImage::Prepared.decode(inner, arena)?;
+        // The query's map in the statement's spans, beside the statement's
+        // other admitted inputs.
+        let outside = bindings
+            .iter()
+            .filter(|binding| binding.end <= offset || binding.start >= offset + query.len());
+        let count = outside.clone().count() + inner.len();
+        let mut inner_bindings = inner.iter();
+        let mut outside = outside;
+        let merged = arena
+            .alloc_slice_with(count, |_| match outside.next() {
+                Some(binding) => *binding,
+                None => {
+                    let binding = inner_bindings.next().expect("counted query bindings");
+                    type_inputs::Binding {
+                        start: binding.start + offset,
+                        end: binding.end + offset,
+                        ..*binding
+                    }
+                }
+            })
+            .map_err(|_| eval::arena_full())?;
+        merged.sort_unstable_by_key(|binding| (binding.start, binding.end, binding.kind));
+        let bytes = arena
+            .alloc_slice_with(type_inputs::session_encoded_len(merged)?, |_| 0u8)
+            .map_err(|_| eval::arena_full())?;
+        type_inputs::encode_session_into(merged, bytes)?;
+        Ok(bytes)
+    }
+
     /// Parse analysis of a statement the extended protocol's Parse message
     /// prepares, once its parameter types are known: a query or data change
     /// converts its literals here, raising their notices and errors at Parse
@@ -17136,27 +17455,8 @@ impl Engine {
             return Ok((type_inputs::BoundInputs::Admitted(admitted), None));
         };
         let statement = &*arena.alloc(statement).map_err(|_| eval::arena_full())?;
-        let analysable = |statement: &Stmt<'_>| {
-            matches!(
-                statement,
-                Stmt::Select(_)
-                    | Stmt::SetQuery(_)
-                    | Stmt::With { .. }
-                    | Stmt::Insert(_)
-                    | Stmt::Update(_)
-                    | Stmt::Delete(_)
-                    | Stmt::Merge(_)
-            )
-        };
-        // `transformExplainStmt` analyses the explained statement at Parse.
-        let analysed = match statement {
-            Stmt::Explain { statement, .. } if analysable(statement) => Some(*statement),
-            statement if analysable(statement) || matches!(statement, Stmt::Call { .. }) => {
-                Some(statement)
-            }
-            _ => None,
-        };
-        let Some(analysed) = analysed else {
+        let analysable = analysable_query;
+        let Some(analysed) = analysed_statement(statement) else {
             // PostgreSQL's `UtilityTupleDescriptor`: a cursor not yet open
             // has no descriptor.
             let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
@@ -25577,8 +25877,6 @@ impl Engine {
         if reset_workspace {
             eval::clear_eval_messages();
             eval::clear_folded_notices();
-            eval::truncate_converted_literals(0);
-            eval::clear_stored_definitions();
             eval::clear_deferred_fold_error();
             event_trigger::clear_drop_order();
         }

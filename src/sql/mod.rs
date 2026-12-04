@@ -811,11 +811,10 @@ pub(crate) struct HandleCarry {
 pub(crate) enum ProtocolReset {
     #[default]
     None,
-    Plans {
-        first: u64,
-        count: usize,
-    },
+    /// Prepared statements closed or replanned: their routine input plans
+    /// go once no portal runs them.
     Statements,
+    /// `DISCARD ALL`: portals go too.
     All,
 }
 
@@ -957,7 +956,23 @@ impl CursorCommitContext<'_> {
 
 pub(crate) struct CommandSnapshot {
     lease: Option<crate::storage::StatementSnapshotLease>,
+    /// Selects the lease's files while the command runs.
     _files: Option<crate::storage::StatementFileScope>,
+    /// Owns the files of a command that retains no snapshot, such as the
+    /// external runs it writes.
+    _owner: WorkFileOwner,
+}
+
+/// The file owner of work that runs SQL outside any statement's own files:
+/// a command without a retained snapshot, a streamed part (a `COPY FROM`
+/// row or end, a replicated change), a commit's triggers, login event
+/// triggers. Every external run that work writes ends with it. Empty when
+/// an owner is already selected or no run can be written.
+#[must_use = "the work's external runs need their owner while it runs"]
+pub(crate) struct WorkFileOwner {
+    // Declared first: the scope is left before its owner is released.
+    _files: Option<crate::storage::StatementFileScope>,
+    _owner: Option<crate::storage::StatementFileLease>,
 }
 
 #[derive(Clone, Copy)]
@@ -1532,6 +1547,39 @@ impl ProtocolStatement {
             | Stmt::RollbackToSavepoint(_) => Self::TransactionExit,
             _ => Self::Utility,
         }
+    }
+}
+
+/// What a statement returns, for Describe.
+pub(crate) enum Described<'d> {
+    NoData,
+    /// The first `n` described columns.
+    Columns(usize),
+    /// An open cursor's captured RowDescription, and whether the cursor is
+    /// `BINARY`.
+    Cursor(&'d [u8], bool),
+    /// `FETCH` from a cursor that is not open.
+    MissingCursor,
+}
+
+impl Described<'_> {
+    /// A data change or procedure call returns rows only with result columns.
+    fn rows(count: usize) -> Self {
+        if count == 0 {
+            Self::NoData
+        } else {
+            Self::Columns(count)
+        }
+    }
+}
+
+/// The result types `pg_prepared_statements` lists for an analyzed query or
+/// data change: a query always describes its rows; a data change without
+/// `RETURNING` has no result descriptor.
+fn statement_result_types<'t>(statement: &Stmt<'_>, types: &'t [i32]) -> Option<&'t [i32]> {
+    match statement {
+        Stmt::Select(_) | Stmt::SetQuery(_) => Some(types),
+        _ => (!types.is_empty()).then_some(types),
     }
 }
 
@@ -4498,6 +4546,17 @@ impl Engine {
         core::mem::replace(&mut self.read_owner, owner)
     }
 
+    /// A result stream's row attempt starts; `resumed` when the row is
+    /// evaluated again after a wait. Its re-reads count their downloads with
+    /// the row's earlier attempts, so a row that would repeat them without
+    /// progress reads the rest of the row synchronously.
+    pub(crate) fn begin_stream_row_reads(&mut self, resumed: bool) -> Result<(), SqlError> {
+        match (&self.shared.block_reads, self.read_owner) {
+            (Some(reads), Some(owner)) => reads.begin_stream_row_reads(owner, resumed),
+            _ => Ok(()),
+        }
+    }
+
     /// The running statement kept progress across waits (a delivered row).
     pub(crate) fn statement_progressed(&mut self) {
         if let (Some(reads), Some(owner)) = (&self.shared.block_reads, self.read_owner) {
@@ -5911,12 +5970,30 @@ impl Engine {
         // local journal (possibly empty after disk loss) already covered.
         let mut segment_tip = replay_floor;
         if let Some(c) = ckpt.as_mut() {
+            // A journaled record that differs from the published one at its
+            // LSN belongs to another history (a stale disk after another
+            // writer published); startup refuses rather than choose either.
+            let mut diverged = None;
             c.replay_commit_batches(replay_floor, |lsn, record| {
                 segment_tip = segment_tip.max(lsn);
-                recovered.entry(lsn).or_insert_with(|| record.to_vec());
+                match recovered.entry(lsn) {
+                    std::collections::btree_map::Entry::Vacant(vacant) => {
+                        vacant.insert(record.to_vec());
+                    }
+                    std::collections::btree_map::Entry::Occupied(journaled) => {
+                        if journaled.get().as_slice() != record && diverged.is_none() {
+                            diverged = Some(lsn);
+                        }
+                    }
+                }
                 Ok(())
             })
             .map_err(EngineSetupError::Checkpoint)?;
+            if let Some(lsn) = diverged {
+                return Err(EngineSetupError::Checkpoint(
+                    crate::checkpoint::CheckpointSetupError::StaleJournal(lsn),
+                ));
+            }
         }
         validate_checkpoint_prepared_batches(&expected_prepared, &recovered)?;
         let workspace_pool = QueryWorkspacePool::new(config, budget, &storage.row_work)?;
@@ -7880,13 +7957,34 @@ impl Engine {
             self.shared.storage.statement_snapshot_lsn(txn.txid)?
         };
         self.shared.storage.set_commit_snapshot(snapshot);
-        let files = lease
-            .as_ref()
-            .map(|lease| lease.enter_files(&self.shared.storage))
-            .transpose()?;
+        let (files, owner) = match &lease {
+            Some(lease) => (
+                Some(lease.enter_files(&self.shared.storage)?),
+                WorkFileOwner {
+                    _files: None,
+                    _owner: None,
+                },
+            ),
+            None => (None, self.enter_work_file_owner()?),
+        };
         Ok(CommandSnapshot {
             lease,
             _files: files,
+            _owner: owner,
+        })
+    }
+
+    /// Selects a [`WorkFileOwner`] for work that may run SQL outside a
+    /// statement's own files.
+    fn enter_work_file_owner(&self) -> Result<WorkFileOwner, SqlError> {
+        let owner = self.shared.storage.command_file_owner()?;
+        let files = owner
+            .as_ref()
+            .map(crate::storage::StatementFileLease::enter)
+            .transpose()?;
+        Ok(WorkFileOwner {
+            _files: files,
+            _owner: owner,
         })
     }
 
@@ -10554,6 +10652,7 @@ impl Engine {
         responder: &mut Responder,
         resumed: bool,
     ) -> Result<(), SqlError> {
+        let _files = self.enter_work_file_owner()?;
         let scope = sequence::enter_statement(
             arena,
             guc.seq_session(),
@@ -11972,7 +12071,7 @@ impl Engine {
                         txn.record_statistics_plan_change(&self.shared.storage, slot as u32);
                     }
                     self.shared.storage.record_relation_analyze(
-                        slot,
+                        self.shared.storage.select_relation(slot),
                         statistics.rows,
                         datetime::now_micros().saturating_sub(started).max(0) as u64,
                     );
@@ -12064,7 +12163,7 @@ impl Engine {
                     txn.record_statistics_plan_change(&self.shared.storage, slot as u32);
                 }
                 self.shared.storage.record_relation_analyze(
-                    slot,
+                    self.shared.storage.select_relation(slot),
                     statistics.rows,
                     datetime::now_micros().saturating_sub(started).max(0) as u64,
                 );
@@ -12106,7 +12205,7 @@ impl Engine {
         let dead = self
             .shared
             .storage
-            .relation_cumulative_statistics(slot)
+            .relation_cumulative_statistics(self.shared.storage.select_relation(slot))
             .n_dead_tup;
         let previous_pages = self.shared.storage.table_statistics(slot, txid).pages;
         self.shared
@@ -12201,7 +12300,7 @@ impl Engine {
         if !options.full {
             self.shared
                 .storage
-                .record_relation_vacuum(slot, elapsed_micros);
+                .record_relation_vacuum(self.shared.storage.select_relation(slot), elapsed_micros);
         }
         Ok(())
     }
@@ -13381,9 +13480,18 @@ impl Engine {
             }
             Err(error) => return Ok(Err(parse_error_to_sql(&error))),
         }
+        let statement = match arena
+            .alloc(statement)
+            .map_err(|_| query::arena_full_pub())
+            .and_then(|statement| {
+                query::expand_outer_table_stars(statement, &self.shared.storage, txn.txid, arena)
+            }) {
+            Ok(statement) => statement,
+            Err(error) => return Ok(Err(error)),
+        };
         if let Err(error) = query::capture_contextual_type_inputs(
             &parser,
-            &statement,
+            statement,
             &self.shared.storage,
             txn.txid,
             arena,
@@ -13454,7 +13562,7 @@ impl Engine {
                 return Ok(Err(error));
             }
             (
-                statement,
+                *statement,
                 parser.source_copies(),
                 parser.string_literals(),
                 parser.type_input_candidates(),
@@ -13564,14 +13672,27 @@ impl Engine {
         for (target, column) in result_types.iter_mut().zip(&result_columns[..result_count]) {
             *target = column.type_oid;
         }
-        match sqlprep.store(
-            name,
-            sql,
-            parameter_oids,
-            &result_types[..result_count],
-            bound_inputs,
-        ) {
-            Ok(()) => {
+        // `pg_prepared_statements` lists the query string PREPARE came from.
+        let stored = error_position::with_source_containing(sql, |source| {
+            let source = source.ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "PREPARE text is outside its statement source"
+                )
+            })?;
+            sqlprep.store(prep::NewPrepared {
+                name,
+                origin: prep::PreparedOrigin::Sql,
+                source,
+                text: sql,
+                parameter_types: parameter_oids,
+                result_types: statement_result_types(statement, &result_types[..result_count]),
+                inputs: type_inputs::BoundInputs::Prepared(bound_inputs),
+                kind: ProtocolStatement::for_statement(statement),
+            })
+        });
+        match stored {
+            Ok(_) => {
                 responder.command_complete("PREPARE")?;
                 Ok(Ok(()))
             }
@@ -13585,18 +13706,13 @@ impl Engine {
         sqlprep: &mut SqlPreparedPool,
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
-        if let Some(name) = name {
-            if !sqlprep.remove(name) {
-                return Ok(Err(SqlError::formatted(
-                    SqlState::known(sqlstate::INVALID_SQL_STATEMENT_NAME),
-                    format_args!("prepared statement \"{}\" does not exist", name),
-                )));
-            }
-        } else {
-            sqlprep.clear();
-            if self.protocol_reset != ProtocolReset::All {
-                self.protocol_reset = ProtocolReset::Statements;
-            }
+        match name {
+            Some(name) if !sqlprep.remove(name) => return Ok(Err(prep::missing(name))),
+            Some(_) => {}
+            None => sqlprep.clear(),
+        }
+        if self.protocol_reset == ProtocolReset::None {
+            self.protocol_reset = ProtocolReset::Statements;
         }
         responder.command_complete(if name.is_some() {
             "DEALLOCATE"
@@ -13671,17 +13787,12 @@ impl Engine {
             }
             ast::DiscardTarget::Sequences => guc.seq_session().discard(),
             ast::DiscardTarget::Plans => {
-                let count = sqlprep.capacity();
-                let first = match sqlprep.reserve_plan_ids(count) {
-                    Ok(first) => first,
-                    Err(error) => return Ok(Err(error)),
-                };
+                if let Err(error) = sqlprep.renumber_plans() {
+                    return Ok(Err(error));
+                }
                 sqlprep.routine_inputs.discard_unpinned_plans();
-                if matches!(
-                    self.protocol_reset,
-                    ProtocolReset::None | ProtocolReset::Plans { .. }
-                ) {
-                    self.protocol_reset = ProtocolReset::Plans { first, count };
+                if self.protocol_reset == ProtocolReset::None {
+                    self.protocol_reset = ProtocolReset::Statements;
                 }
             }
             ast::DiscardTarget::Temporary => {}
@@ -14029,6 +14140,7 @@ impl Engine {
         attempt: StreamedAttempt,
         part: impl FnOnce(&mut Self, &mut TxnState, &mut Responder) -> Result<T, SqlError>,
     ) -> Result<T, SqlError> {
+        let _files = self.enter_work_file_owner()?;
         let scope = sequence::enter_statement(
             arena,
             guc.seq_session(),
@@ -14192,6 +14304,9 @@ impl Engine {
         query::check_timeout()?;
         self.maintenance().check_writer_fence()?;
         let _atomic_reads = self.atomic_block_read_scope();
+        // The row's work, its routine calls included, keeps its files with
+        // the COPY's, which last until it ends.
+        let _files = setup.enter_files(&self.shared.storage)?;
         // The plans a COPY's rows prepare last until it ends.
         let owner = sqlprep.transient_owner(0)?;
         self.run_streamed_part(
@@ -14382,32 +14497,34 @@ impl Engine {
                 }
             })
         };
-        let result = flushed
-            .and_then(|()| cursors.plans.transient_owner(0))
-            .and_then(|owner| {
-                self.run_streamed_part(
-                    txn,
-                    guc,
-                    arena,
-                    responder,
-                    owner,
-                    true,
-                    attempt,
-                    |engine, txn, responder| {
-                        engine.finish_copy_statement(
-                            setup,
-                            txn,
-                            guc,
-                            cursors.cursors,
-                            cursors.plans,
-                            arena,
-                            responder,
-                            inserted,
-                            boundary,
-                        )
-                    },
-                )
-            });
+        let result = (|| {
+            flushed?;
+            // The statement end keeps its files with the COPY's.
+            let _files = setup.enter_files(&self.shared.storage)?;
+            let owner = cursors.plans.transient_owner(0)?;
+            self.run_streamed_part(
+                txn,
+                guc,
+                arena,
+                responder,
+                owner,
+                true,
+                attempt,
+                |engine, txn, responder| {
+                    engine.finish_copy_statement(
+                        setup,
+                        txn,
+                        guc,
+                        cursors.cursors,
+                        cursors.plans,
+                        arena,
+                        responder,
+                        inserted,
+                        boundary,
+                    )
+                },
+            )
+        })();
         match result {
             Err(error) if is_commit_wait(&error) => return Err(error),
             Err(error) => {
@@ -16940,15 +17057,21 @@ impl Engine {
     /// converts its literals here, raising their notices and errors at Parse
     /// as PostgreSQL does, and returns the session input map that Bind,
     /// Describe and Execute restore. Other statements are analyzed when they
-    /// run and keep their `admitted` map.
+    /// run and keep their `admitted` map. Also writes the result types
+    /// `pg_prepared_statements` lists, returning their count, or `None` for
+    /// a statement without a result descriptor.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn analyze_protocol_statement<'a>(
         &'a self,
         text: &'a str,
         arena: &'a Arena,
         txn: &TxnState,
+        cursors: &'a cursor::CursorPool,
+        guc: &GucState,
         parameter_oids: &[i32],
         admitted: &'a [u8],
-    ) -> Result<type_inputs::BoundInputs<'a>, SqlError> {
+        result_types: &mut [i32; MAX_PROJ],
+    ) -> Result<(type_inputs::BoundInputs<'a>, Option<usize>), SqlError> {
         let bindings = type_inputs::decode(admitted, arena)?;
         let mut parser = Parser::new(text, arena).map_err(|error| parse_error_to_sql(&error))?;
         parser
@@ -16959,8 +17082,9 @@ impl Engine {
             .next_stmt()
             .map_err(|error| parse_error_to_sql(&error))?
         else {
-            return Ok(type_inputs::BoundInputs::Admitted(admitted));
+            return Ok((type_inputs::BoundInputs::Admitted(admitted), None));
         };
+        let statement = &*arena.alloc(statement).map_err(|_| eval::arena_full())?;
         if !matches!(
             statement,
             Stmt::Select(_)
@@ -16971,13 +17095,30 @@ impl Engine {
                 | Stmt::Delete(_)
                 | Stmt::Merge(_)
         ) {
-            return Ok(type_inputs::BoundInputs::Admitted(admitted));
+            // PostgreSQL's `UtilityTupleDescriptor`: a cursor not yet open
+            // has no descriptor.
+            let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
+            let described = exec::with_bound_parameter_types(parameter_oids, || {
+                self.describe_statement(statement, arena, txn, Some(cursors), guc, &mut columns)
+            })?;
+            let count = match described {
+                Described::NoData | Described::MissingCursor => None,
+                Described::Columns(count) => {
+                    for (target, column) in result_types.iter_mut().zip(&columns[..count]) {
+                        *target = column.type_oid;
+                    }
+                    Some(count)
+                }
+                Described::Cursor(description, _) => Some(
+                    crate::pg::respond::row_description_type_oids(description, result_types),
+                ),
+            };
+            return Ok((type_inputs::BoundInputs::Admitted(admitted), count));
         }
         type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
-        let statement = &*arena.alloc(statement).map_err(|_| eval::arena_full())?;
         let mut result_columns = [ColDesc::new("", 0, 0); MAX_PROJ];
         let source_copies = parser.source_copies();
-        let (_, inputs) =
+        let (count, inputs) =
             error_position::with_statement_source(text, source_copies, true, 0, || {
                 self.analyze_prepared(
                     text,
@@ -16994,7 +17135,11 @@ impl Engine {
                     &mut result_columns,
                 )
             })?;
-        Ok(type_inputs::BoundInputs::Prepared(inputs))
+        for (target, column) in result_types.iter_mut().zip(&result_columns[..count]) {
+            *target = column.type_oid;
+        }
+        let count = statement_result_types(statement, &result_types[..count]).map(<[i32]>::len);
+        Ok((type_inputs::BoundInputs::Prepared(inputs), count))
     }
 
     /// Infers each `$n` parameter's type OID from how it is used, as
@@ -17069,36 +17214,6 @@ impl Engine {
         )
     }
 
-    fn describe_data_modification<'a>(
-        &'a self,
-        statement: &'a Stmt<'a>,
-        arena: &'a Arena,
-        txn: &TxnState,
-        responder: &mut Responder,
-    ) -> Result<bool, WireFull> {
-        let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
-        match self.describe_data_modification_columns(
-            statement,
-            arena,
-            txn,
-            &mut columns,
-            crate::sql::exec::DescriptionTarget::Wire,
-        ) {
-            Ok(count) => {
-                if count == 0 {
-                    responder.no_data()?;
-                } else {
-                    responder.row_description(&columns[..count])?;
-                }
-                Ok(true)
-            }
-            Err(error) => {
-                responder.error(error.sqlstate, error.message.as_str())?;
-                Ok(false)
-            }
-        }
-    }
-
     /// Describe (statement or portal): RowDescription for SELECT/SHOW,
     /// NoData otherwise. Returns whether it succeeded.
     #[allow(clippy::too_many_arguments)]
@@ -17153,67 +17268,89 @@ impl Engine {
                 return Ok(false);
             }
         };
+        let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
+        match self.describe_statement(statement, arena, txn, cursors, guc, &mut columns) {
+            Ok(Described::NoData) => responder.no_data()?,
+            Ok(Described::Columns(count)) => responder.row_description(&columns[..count])?,
+            Ok(Described::Cursor(description, binary)) => {
+                let formats = cursor::fetch_formats(responder.result_formats(), binary);
+                responder.cursor_row_description(description, formats)?;
+            }
+            Ok(Described::MissingCursor) => {
+                let Stmt::FetchCursor { name, .. } = statement else {
+                    unreachable!("only FETCH reads a cursor's description");
+                };
+                responder.error(
+                    eval::sqlstate::UNDEFINED_CURSOR,
+                    stack_format!(96, "cursor \"{name}\" does not exist").as_str(),
+                )?;
+                return Ok(false);
+            }
+            Err(error) => {
+                responder.error(error.sqlstate, error.message.as_str())?;
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The rows a statement returns, as Describe reports them and
+    /// `pg_prepared_statements.result_types` lists them.
+    fn describe_statement<'d>(
+        &'d self,
+        statement: &'d Stmt<'d>,
+        arena: &'d Arena,
+        txn: &TxnState,
+        cursors: Option<&'d cursor::CursorPool>,
+        guc: &GucState,
+        columns: &mut [ColDesc<'d>; MAX_PROJ],
+    ) -> Result<Described<'d>, SqlError> {
         match statement {
             Stmt::Explain { options, .. } => {
-                responder.row_description(&[explain::result_column(options.format)])?;
-                Ok(true)
+                columns[0] = explain::result_column(options.format);
+                Ok(Described::Columns(1))
             }
-            Stmt::With { statement, .. } => {
-                self.describe_data_modification(statement, arena, txn, responder)
-            }
-            Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_) => {
-                self.describe_data_modification(statement, arena, txn, responder)
-            }
+            Stmt::With { statement, .. } => self
+                .describe_data_modification_columns(
+                    statement,
+                    arena,
+                    txn,
+                    columns,
+                    exec::DescriptionTarget::Wire,
+                )
+                .map(Described::rows),
+            Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_) => self
+                .describe_data_modification_columns(
+                    statement,
+                    arena,
+                    txn,
+                    columns,
+                    exec::DescriptionTarget::Wire,
+                )
+                .map(Described::rows),
             Stmt::Select(s) => {
                 // Describe the CTE-expanded query so derived columns resolve.
-                let s = match query::expand_ctes(s, &self.shared.storage, txn.txid, arena) {
-                    Ok(x) => x,
-                    Err(e) => {
-                        responder.error(e.sqlstate, e.message.as_str())?;
-                        return Ok(false);
-                    }
-                };
-                let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
-                let described = query::describe_select(
+                let s = query::expand_ctes(s, &self.shared.storage, txn.txid, arena)?;
+                query::describe_select(
                     s,
                     &self.shared.storage,
                     txn.txid,
                     arena,
-                    &mut columns,
+                    columns,
                     exec::DescriptionTarget::Wire,
                     None,
-                );
-                match described {
-                    Ok(n) => {
-                        responder.row_description(&columns[..n])?;
-                        Ok(true)
-                    }
-                    Err(e) => {
-                        responder.error(e.sqlstate, e.message.as_str())?;
-                        Ok(false)
-                    }
-                }
+                )
+                .map(Described::Columns)
             }
-            Stmt::SetQuery(q) => {
-                let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
-                match query::describe_set_query(
-                    &self.shared.storage,
-                    txn.txid,
-                    q,
-                    &mut columns,
-                    arena,
-                    crate::sql::exec::DescriptionTarget::Wire,
-                ) {
-                    Ok(n) => {
-                        responder.row_description(&columns[..n])?;
-                        Ok(true)
-                    }
-                    Err(e) => {
-                        responder.error(e.sqlstate, e.message.as_str())?;
-                        Ok(false)
-                    }
-                }
-            }
+            Stmt::SetQuery(q) => query::describe_set_query(
+                &self.shared.storage,
+                txn.txid,
+                q,
+                columns,
+                arena,
+                crate::sql::exec::DescriptionTarget::Wire,
+            )
+            .map(Described::Columns),
             Stmt::Call {
                 name,
                 arguments,
@@ -17221,99 +17358,68 @@ impl Engine {
                 variadic,
                 ..
             } => {
-                let (slot, _) = match self.select_call_procedure(
+                let (slot, _) = self.select_call_procedure(
                     *name,
                     argument_names,
                     arguments,
                     *variadic,
                     txn.txid,
                     arena,
-                ) {
-                    Ok(selected) => selected,
-                    Err(error) => {
-                        responder.error(error.sqlstate, error.message.as_str())?;
-                        return Ok(false);
-                    }
-                };
+                )?;
                 let routine = self.shared.storage.routine_for(slot, txn.txid);
-                let mut columns =
-                    [ColDesc::new("", types::oid::TEXT, -1); crate::storage::MAX_ROUTINE_ARGUMENTS];
                 let mut count = 0usize;
                 for parameter in routine.parameters() {
                     if !parameter.mode.is_output() {
                         continue;
                     }
-                    let Some(type_oid) = self.shared.storage.routine_type_oid(
-                        parameter.ctype,
-                        parameter.user_type,
-                        txn.txid,
-                    ) else {
-                        responder.error(
-                            sqlstate::INTERNAL_ERROR,
-                            "procedure output type identity is unavailable",
-                        )?;
-                        return Ok(false);
-                    };
+                    let type_oid = self
+                        .shared
+                        .storage
+                        .routine_type_oid(parameter.ctype, parameter.user_type, txn.txid)
+                        .ok_or_else(|| {
+                            sql_err!(
+                                sqlstate::INTERNAL_ERROR,
+                                "procedure output type identity is unavailable"
+                            )
+                        })?;
                     let name = crate::storage::output_column_name(parameter.name, count);
-                    let name = match arena.alloc_str(name.as_str()) {
-                        Ok(name) => name,
-                        Err(_) => {
-                            responder.error(
-                                sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                                "procedure description exceeds the statement arena",
-                            )?;
-                            return Ok(false);
-                        }
-                    };
+                    let name = arena.alloc_str(name.as_str()).map_err(|_| {
+                        sql_err!(
+                            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                            "procedure description exceeds the statement arena"
+                        )
+                    })?;
                     columns[count] = ColDesc::new(name, type_oid, parameter.ctype.typlen());
                     count += 1;
                 }
-                if count == 0 {
-                    responder.no_data()?;
-                } else {
-                    responder.row_description(&columns[..count])?;
-                }
-                Ok(true)
+                Ok(Described::rows(count))
             }
             Stmt::Show(name) => {
                 // A custom parameter keeps the spelling that defined it.
-                let title = match guc.show_title(name) {
-                    Ok(title) => title,
-                    Err(error) => {
-                        responder.error(error.sqlstate, error.message.as_str())?;
-                        return Ok(false);
-                    }
-                };
-                responder.row_description(&[ColDesc::new(title.as_str(), types::oid::TEXT, -1)])?;
-                Ok(true)
+                let title = guc.show_title(name)?;
+                let title = arena
+                    .alloc_str(title.as_str())
+                    .map_err(|_| eval::arena_full())?;
+                columns[0] = ColDesc::new(title, types::oid::TEXT, -1);
+                Ok(Described::Columns(1))
             }
             Stmt::ShowAll => {
-                responder.row_description(&guc::SHOW_ALL_COLUMNS)?;
-                Ok(true)
+                columns[..guc::SHOW_ALL_COLUMNS.len()].copy_from_slice(&guc::SHOW_ALL_COLUMNS);
+                Ok(Described::Columns(guc::SHOW_ALL_COLUMNS.len()))
             }
             Stmt::FetchCursor {
                 name, move_only, ..
             } => {
                 if *move_only {
-                    responder.no_data()?;
-                    return Ok(true);
+                    return Ok(Described::NoData);
                 }
-                let Some((description, formats)) = cursors.and_then(|cursors| {
-                    cursors.fetch_description(name, responder.result_formats())
-                }) else {
-                    responder.error(
-                        eval::sqlstate::UNDEFINED_CURSOR,
-                        stack_format!(96, "cursor \"{name}\" does not exist").as_str(),
-                    )?;
-                    return Ok(false);
-                };
-                responder.cursor_row_description(description, formats)?;
-                Ok(true)
+                Ok(cursors
+                    .and_then(|cursors| cursors.described(name))
+                    .map_or(Described::MissingCursor, |(description, binary)| {
+                        Described::Cursor(description, binary)
+                    }))
             }
-            _ => {
-                responder.no_data()?;
-                Ok(true)
-            }
+            _ => Ok(Described::NoData),
         }
     }
 
@@ -20051,6 +20157,7 @@ impl Engine {
     fn update_pg_settings(
         &mut self,
         update: &ast::Update<'_>,
+        level: StatementLevel,
         arena: &Arena,
         params: &[Datum],
         txn: &mut TxnState,
@@ -20064,8 +20171,9 @@ impl Engine {
             Err(error) => return Ok(Err(error)),
         };
         responder.begin_command_completion_capture();
-        let outcome =
-            self.execute_select(select, arena, params, txn, sqlprep, cursors, guc, responder)?;
+        let outcome = self.execute_select(
+            select, level, arena, params, txn, sqlprep, cursors, guc, responder,
+        )?;
         if outcome.is_err() {
             return Ok(outcome);
         }
@@ -20083,6 +20191,7 @@ impl Engine {
     fn execute_select(
         &mut self,
         statement: &ast::Select<'_>,
+        level: StatementLevel,
         arena: &Arena,
         params: &[Datum],
         txn: &mut TxnState,
@@ -20096,6 +20205,7 @@ impl Engine {
             // for a routine call rolls their row changes back.
             return self.execute_modification_resumable(
                 &Stmt::Select(*statement),
+                level,
                 arena,
                 params,
                 txn,
@@ -20638,10 +20748,16 @@ impl Engine {
         Ok(Ok(Some(emitted)))
     }
 
+    /// Runs a write on the resumable executor. Only a top-level write keeps
+    /// its progress in its transaction across a wait. A nested one (a
+    /// routine body's `EXPLAIN ANALYZE`, a SQL function's `WITH` write)
+    /// belongs to the statement or body that owns the wait: it reads
+    /// synchronously, and a lock wait undoes it for that owner to run again.
     #[allow(clippy::too_many_arguments)]
     fn execute_modification_resumable(
         &mut self,
         statement: &Stmt<'_>,
+        level: StatementLevel,
         arena: &Arena,
         params: &[Datum],
         txn: &mut TxnState,
@@ -20650,8 +20766,15 @@ impl Engine {
         guc: &GucState,
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
+        let nested = level == StatementLevel::Nested;
+        // The rows' read reopening and effects toggle the nested write's own
+        // scope, never the enclosing statement's.
+        let _nested_reads = nested.then(|| self.atomic_block_read_scope()).flatten();
+        let nested_effects = nested.then(|| self.deferred_block_read_scope()).flatten();
+        let _nested_effects =
+            nested.then(|| query::enter_statement_read_effect_scope(nested_effects.as_ref()));
         let mut after_steps = false;
-        if let Some(completion) = txn.pending_write_completion.as_ref() {
+        if !nested && let Some(completion) = txn.pending_write_completion.as_ref() {
             let step = completion.step();
             let resumed =
                 exec::resume_write_completion(self, txn, arena, sqlprep, cursors, guc, responder)?;
@@ -20673,15 +20796,25 @@ impl Engine {
         }
         // A write that waited inside its rows continues with the progress
         // its transaction kept.
+        let retained = if nested {
+            None
+        } else {
+            txn.take_retained_write()
+        };
         let exec::RetainedWrite {
             mut progress,
             invocations,
             mut replay,
-        } = match txn.take_retained_write() {
+        } = match retained {
             Some(write) => write,
-            None => match sequence::begin_replay_cursor()
-                .and_then(|replay| Ok((replay, exec::RowProgress::retained(&self.shared.storage)?)))
-            {
+            None => match sequence::begin_replay_cursor().and_then(|replay| {
+                let progress = if nested {
+                    exec::RowProgress::new(&self.shared.storage)?
+                } else {
+                    exec::RowProgress::retained(&self.shared.storage)?
+                };
+                Ok((replay, progress))
+            }) {
                 Ok((replay, progress)) => exec::RetainedWrite {
                     progress,
                     invocations: query::RoutineInvocationState::new(
@@ -20835,7 +20968,7 @@ impl Engine {
                     },
                     command: txn.command_id(),
                     depth: txn.trigger_depth(),
-                    retained: true,
+                    retained: !nested,
                     statement_end: completion_handoff,
                     step: rule_steps,
                 });
@@ -20934,6 +21067,12 @@ impl Engine {
                 let resumed = exec::resume_write_completion(
                     self, txn, arena, sqlprep, cursors, guc, responder,
                 )?;
+                let resumed = match resumed {
+                    Err(wait) if nested && exec::is_wait(&wait) => {
+                        return Ok(self.undo_waiting_nested_write(txn, &progress, wait));
+                    }
+                    resumed => resumed,
+                };
                 if !step {
                     return Ok(resumed);
                 }
@@ -20968,6 +21107,9 @@ impl Engine {
             let Err(error) = outcome else {
                 return Ok(outcome);
             };
+            if nested && exec::is_wait(&error) {
+                return Ok(self.undo_waiting_nested_write(txn, &progress, error));
+            }
             if exec::is_wait(&error) {
                 return self.retain_waiting_write(
                     txn,
@@ -21040,6 +21182,9 @@ impl Engine {
                 guc,
                 responder,
             )? {
+                if nested && exec::is_wait(&error) {
+                    return Ok(self.undo_waiting_nested_write(txn, &progress, error));
+                }
                 if exec::is_wait(&error) {
                     return self.retain_waiting_write(
                         txn,
@@ -21056,6 +21201,24 @@ impl Engine {
                 return Ok(Err(error));
             }
         }
+    }
+
+    /// A nested write that waits keeps nothing: its changes and unfinished
+    /// AFTER work roll back to its first start, and the statement or routine
+    /// body that owns the wait runs it again.
+    fn undo_waiting_nested_write(
+        &mut self,
+        txn: &mut TxnState,
+        progress: &exec::RowProgress,
+        wait: SqlError,
+    ) -> Result<(), SqlError> {
+        // The unfinished AFTER work began inside the write.
+        drop(txn.pending_write_completion.take());
+        if let Some((start, _)) = progress.first_start() {
+            self.rollback_waiting_statement(txn, start);
+        }
+        self.dml_scratch.clear();
+        Err(wait)
     }
 
     /// A storage or lock wait of a top-level write. A write that changed rows
@@ -23038,6 +23201,7 @@ impl Engine {
     pub(crate) fn execute_explained_statement(
         &mut self,
         statement: &Stmt<'_>,
+        level: StatementLevel,
         arena: &Arena,
         params: &[Datum],
         txn: &mut TxnState,
@@ -23079,6 +23243,7 @@ impl Engine {
                 let select = select.expect("a SELECT is selected");
                 self.execute_modification_resumable(
                     &Stmt::Select(*select),
+                    level,
                     arena,
                     params,
                     txn,
@@ -23093,7 +23258,7 @@ impl Engine {
             | Stmt::Delete(_)
             | Stmt::Merge(_)
             | Stmt::With { .. } => self.execute_modification_resumable(
-                statement, arena, params, txn, sqlprep, cursors, guc, responder,
+                statement, level, arena, params, txn, sqlprep, cursors, guc, responder,
             ),
             Stmt::CreateTableAs {
                 execute: Some(execute),
@@ -24541,6 +24706,7 @@ impl Engine {
     ) -> Result<(), SqlError> {
         let _atomic_reads = self.atomic_block_read_scope();
         self.ensure_txn(txn, TxnMode::Implicit, guc)?;
+        let _files = self.enter_work_file_owner()?;
         let result = (|| {
             let _guc_scope = guc::enter_eval_scope(guc, txn);
             let database = self
@@ -24627,16 +24793,12 @@ impl Engine {
                 format_args!("statement too large for SQL arena"),
             )
         })?;
-        let inputs = arena
-            .alloc_slice_copy(sqlprep.type_inputs(name).ok_or_else(|| {
-                sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "prepared statement type inputs are missing"
-                )
-            })?)
-            .map_err(|_| eval::arena_full())?;
+        let inputs = sqlprep
+            .type_inputs(name)
+            .ok_or_else(|| prepared_statement_missing(name))?
+            .copy_into(arena)?;
         let mut parser = Parser::new(text, arena).map_err(|error| parse_error_to_sql(&error))?;
-        parser.set_type_inputs(type_inputs::decode_session(inputs, arena)?);
+        parser.set_type_inputs(inputs.decode(arena)?);
         let statement = parser
             .next_stmt()
             .map_err(|error| parse_error_to_sql(&error))?
@@ -24651,7 +24813,7 @@ impl Engine {
                 "prepared statement must contain exactly one statement"
             ));
         }
-        type_inputs::validate_prepared(&parser, &self.shared.storage, txid)?;
+        inputs.validate(&parser, &self.shared.storage, txid)?;
         arena
             .alloc(statement)
             .map(|statement| &*statement)
@@ -25441,14 +25603,22 @@ impl Engine {
             Ok(lease) => lease,
             Err(error) => return Ok(Err(error)),
         };
+        // A nested query's `name.*` naming an enclosing query's FROM item
+        // expands under the statement's search path and snapshot, as
+        // PostgreSQL's parse analysis expands it.
+        let expanded =
+            query::expand_outer_table_stars(statement, &self.shared.storage, txn.txid, arena);
+        let statement = *expanded.as_ref().unwrap_or(&statement);
         // Built under the statement's session context and snapshot, before
         // it runs; the execution arena is only their scratch space.
-        let prebuilt = query::prebuild_statement_catalog_images(
-            statement,
-            &self.shared.storage,
-            txn.txid,
-            &self.work,
-        );
+        let prebuilt = expanded.and_then(|_| {
+            query::prebuild_statement_catalog_images(
+                statement,
+                &self.shared.storage,
+                txn.txid,
+                &self.work,
+            )
+        });
         let touched_before = txn.touched().len();
         let result = if let Err(error) = prebuilt {
             Ok(Err(error))
@@ -25904,18 +26074,10 @@ impl Engine {
         };
         let bound_inputs = match sqlprep
             .type_inputs(prepared)
-            .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "prepared statement type inputs are missing"
-                )
-            })
-            .and_then(|bytes| {
-                arena
-                    .alloc_slice_copy(bytes)
-                    .map_err(|_| eval::arena_full())
-            }) {
-            Ok(bytes) => bytes,
+            .ok_or_else(|| prepared_statement_missing(prepared))
+            .and_then(|inputs| inputs.copy_into(arena))
+        {
+            Ok(inputs) => inputs,
             Err(error) => return Ok(Err(error)),
         };
         // `EvaluateParams` checks the argument count, then evaluates them.
@@ -25931,7 +26093,7 @@ impl Engine {
             Ok(prepared) => prepared,
             Err(error) => return Ok(Err(error)),
         };
-        let source_bindings = match type_inputs::decode_session(bound_inputs, arena) {
+        let source_bindings = match bound_inputs.decode(arena) {
             Ok(bindings) => bindings,
             Err(error) => return Ok(Err(error)),
         };
@@ -26141,6 +26303,7 @@ impl Engine {
                         responder.begin_discard_query_output(options.serialize);
                         let ran = self.execute_explained_statement(
                             statement,
+                            statement_level(reset_workspace),
                             arena,
                             params,
                             txn,
@@ -26432,6 +26595,7 @@ impl Engine {
                                 } else {
                                     self.execute_explained_statement(
                                         executed,
+                                        statement_level(reset_workspace),
                                         arena,
                                         execution_params,
                                         txn,
@@ -26538,7 +26702,15 @@ impl Engine {
                 }
             }
             Stmt::With { .. } if reset_workspace => self.execute_modification_resumable(
-                statement, arena, params, txn, sqlprep, cursors, guc, responder,
+                statement,
+                StatementLevel::TopLevel,
+                arena,
+                params,
+                txn,
+                sqlprep,
+                cursors,
+                guc,
+                responder,
             ),
             Stmt::With { ctes, statement } => self.execute_with_data_modification(
                 ctes,
@@ -26554,11 +26726,23 @@ impl Engine {
                 None,
             ),
             Stmt::Select(select) => {
-                self.execute_select(select, arena, params, txn, sqlprep, cursors, guc, responder)
+                let level = statement_level(reset_workspace);
+                self.execute_select(
+                    select, level, arena, params, txn, sqlprep, cursors, guc, responder,
+                )
             }
             Stmt::SetQuery(q) => match query::set_query_select(q, arena) {
-                Ok(select) => self
-                    .execute_select(select, arena, params, txn, sqlprep, cursors, guc, responder),
+                Ok(select) => self.execute_select(
+                    select,
+                    statement_level(reset_workspace),
+                    arena,
+                    params,
+                    txn,
+                    sqlprep,
+                    cursors,
+                    guc,
+                    responder,
+                ),
                 Err(error) => Ok(Err(error)),
             },
             Stmt::CreateTable(c) => exec::create_table(
@@ -26763,6 +26947,7 @@ impl Engine {
                 names,
                 *if_exists,
                 *cascade,
+                arena,
                 responder,
             ),
             Stmt::CreateOperatorClass(class) => exec::create_operator_class(
@@ -28006,14 +28191,31 @@ impl Engine {
             Stmt::Delete(delete) if is_pg_settings(delete.table) => Ok(Err(
                 query::function_view_write_error("pg_settings", query::ViewWrite::Delete),
             )),
-            Stmt::Update(update) if is_pg_settings(update.table) => self
-                .update_pg_settings(update, arena, params, txn, sqlprep, cursors, guc, responder),
+            Stmt::Update(update) if is_pg_settings(update.table) => self.update_pg_settings(
+                update,
+                statement_level(reset_workspace),
+                arena,
+                params,
+                txn,
+                sqlprep,
+                cursors,
+                guc,
+                responder,
+            ),
             Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
                 if reset_workspace =>
             {
                 debug_assert!(capture.is_none());
                 self.execute_modification_resumable(
-                    statement, arena, params, txn, sqlprep, cursors, guc, responder,
+                    statement,
+                    StatementLevel::TopLevel,
+                    arena,
+                    params,
+                    txn,
+                    sqlprep,
+                    cursors,
+                    guc,
+                    responder,
                 )
             }
             Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => {
@@ -28760,8 +28962,10 @@ impl Engine {
                 if let Some(sql) = c.query {
                     let seq =
                         sequence::SeqEval::new(&self.shared.storage, guc.seq_session(), txn.txid);
-                    return Ok(
-                        match exec::copy_out_query(
+                    // The written query is analysed in place, so its errors
+                    // point into the statement.
+                    let copied = error_position::with_analysis_in(sql, || {
+                        exec::copy_out_query(
                             &self.shared.storage,
                             txn.txid,
                             sql,
@@ -28770,16 +28974,17 @@ impl Engine {
                             arena,
                             params,
                             responder,
-                        )? {
-                            Ok(count) => {
-                                responder.command_complete(
-                                    crate::stack_format!(32, "COPY {count}").as_str(),
-                                )?;
-                                Ok(())
-                            }
-                            Err(e) => Err(e),
-                        },
-                    );
+                        )
+                    });
+                    return Ok(match copied? {
+                        Ok(count) => {
+                            responder.command_complete(
+                                crate::stack_format!(32, "COPY {count}").as_str(),
+                            )?;
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    });
                 }
                 // PostgreSQL enters copy-in before it refuses these targets.
                 let refused = match exec::copy_from_refusal(&self.shared.storage, c, txn.txid) {
@@ -28926,25 +29131,14 @@ impl Engine {
             ),
             Stmt::ExecutePrepared { name, args } => {
                 let Some(text) = sqlprep.get(name) else {
-                    return Ok(Err(SqlError::formatted(
-                        SqlState::known(sqlstate::INVALID_SQL_STATEMENT_NAME),
-                        format_args!("prepared statement \"{}\" does not exist", name),
-                    )));
+                    return Ok(Err(prepared_statement_missing(name)));
                 };
                 let bound_inputs = match sqlprep
                     .type_inputs(name)
-                    .ok_or_else(|| {
-                        sql_err!(
-                            sqlstate::INTERNAL_ERROR,
-                            "prepared statement type inputs are missing"
-                        )
-                    })
-                    .and_then(|bytes| {
-                        arena
-                            .alloc_slice_copy(bytes)
-                            .map_err(|_| eval::arena_full())
-                    }) {
-                    Ok(bytes) => bytes,
+                    .ok_or_else(|| prepared_statement_missing(name))
+                    .and_then(|inputs| inputs.copy_into(arena))
+                {
+                    Ok(inputs) => inputs,
                     Err(error) => return Ok(Err(error)),
                 };
                 // Copy to the arena so the pool borrow ends before the
@@ -28979,14 +29173,14 @@ impl Engine {
                         )));
                     }
                 };
-                let source_bindings = match type_inputs::decode_session(bound_inputs, arena) {
+                let source_bindings = match bound_inputs.decode(arena) {
                     Ok(bindings) => bindings,
                     Err(error) => return Ok(Err(error)),
                 };
                 inner.set_type_inputs(source_bindings);
                 let owner = sqlprep
                     .plan_owner(name)
-                    .expect("a live SQL prepared statement owns its input plans");
+                    .expect("a live prepared statement owns its input plans");
                 type_input_plans::with_owner(owner, || {
                     type_inputs::with_source(
                         type_inputs::Source::RootCommand { statement: 0 },
@@ -28994,11 +29188,9 @@ impl Engine {
                         source_bindings,
                         || match inner.next_stmt() {
                             Ok(Some(statement)) => {
-                                if let Err(error) = type_inputs::validate_prepared(
-                                    &inner,
-                                    &self.shared.storage,
-                                    txn.txid,
-                                ) {
+                                if let Err(error) =
+                                    bound_inputs.validate(&inner, &self.shared.storage, txn.txid)
+                                {
                                     return Ok(Err(error));
                                 }
                                 let choice = sqlprep.choose_plan(name, guc.plan_cache_mode());

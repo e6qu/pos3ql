@@ -457,7 +457,10 @@ client reads them and yields when the client is behind (`Client`/`ClientWrite`
 in `pg_stat_activity`), when a row waits for an object download, and when a row
 waits for a lock. Delivered rows are final: a wait inside a row re-evaluates
 only that row, and an effect makes only the rest of that row read
-synchronously. A delivered row's receipts are released before the next row,
+synchronously. The stream's scans and builds resume at their read
+positions, so their downloads never count toward the restart bound; a list
+probe's run reads, which start over with the row, count across the row's
+attempts until it is delivered. A delivered row's receipts are released before the next row,
 so memory holds one row's receipts however long the stream runs.
 
 Every other large result spools, decided before any of its rows reach the
@@ -687,7 +690,14 @@ executor):
 when an expression first reads it, as PostgreSQL's initPlans and hashed
 subplans do, and keeps its value for the statement (in `result_stream_bytes`
 or the statement arena's persistent tail); a list keeps its members as encoded
-rows or, in object-store mode, an external run. So `SELECT (SELECT 1/x FROM
+rows or, in object-store mode, an external run. A probe reads that run from
+its first block for every row and yields on an uncached block like any other
+read; the row's next attempt finds it in the block cache. Without a cache each
+attempt can download the run's blocks again; those downloads count toward the
+restart bound (**Restarts always finish** under
+[Execution model](#execution-model)), also across a result stream row's
+attempts, so one that repeats them without progress reads the rest of the statement
+(in a stream, the row) synchronously. So `SELECT (SELECT 1/x FROM
 z) FROM empty_table` returns no rows (`DeferredSubquery` in
 `src/sql/eval/mod.rs`). A `WHERE` conjunct reading no column of its query runs
 once before the scan, as PostgreSQL's one-time filter. A data change's
@@ -1086,8 +1096,33 @@ waits. Saved-file cleanup visits published inventories and installed row
 generations over multiple turns. It rechecks readers that acquired a file
 during discovery and validates the complete keep-set before deleting;
 durable file writers pause while that decision drains, while foreground RAM
-edits continue. A cleanup pass has a fixed cutoff; newer checkpoints queue the
-next cutoff instead of restarting it.
+edits continue. A database clone that shares saved files restarts the table
+inventory of a pass in progress. A cleanup pass has a fixed cutoff; newer
+checkpoints queue the next cutoff instead of restarting it.
+
+Cleanup and checkpoint output admit each other at one boundary on each side
+(`src/checkpoint/garbage.rs`). Files a checkpoint writes stay owned until its
+manifest publication resolves; a publication that is retrying, or whose writer
+was fenced, keeps them. While a checkpoint or an upload owns files no saved
+root names, cleanup neither captures a keep-set nor deletes. While cleanup
+holds a keep-set, no producer writes, including the first write of a new
+checkpoint. An upload is cancelled only by the job that wrote it.
+
+External query runs (the sorted rows of a sort, grouping or `IN` list in
+object-store mode) have no saved root, so cleanup protects them differently
+(`src/storage/run_files.rs`). Every block a run writes is recorded in a fixed
+1 MiB startup log of eight generations, and a sorter is leased only while a file
+owner is selected: the running statement, or the result stream, paged portal
+or cursor whose query is reading. A `COPY FROM` row or end, routine calls
+included, keeps its runs with the `COPY`. Other SQL that runs outside a
+statement gets an owner for that work: a replicated change, a commit's
+deferred triggers, login event triggers. Each cleanup pass opens a new generation and
+forgets those no live owner started in; just before deleting a block, cleanup
+skips it if any kept generation may hold it. So a paged portal that keeps its
+`IN` list's run between client reads keeps those blocks until it closes. A
+false positive only keeps a garbage block until a later pass. While a deletion
+is in flight its block is fenced: a run writing that same content-addressed
+block waits (`ObjectIo`) and writes it again after the deletion completes.
 
 **Example:** while an index on saved `orders(customer_id)` waits for storage, a
 cached order lookup and another connection's commit can finish. The index
@@ -1152,7 +1187,7 @@ row-work memory.
 
 | Setting | Reservation |
 |---|---|
-| `prepared_bytes`, `max_prepared` | One `prepared_bytes` buffer per prepared-statement slot plus one for active input preparation: `max_prepared=8` reserves `17 * prepared_bytes`. Text, parameter declarations and checked literals share each buffer |
+| `prepared_bytes`, `max_prepared` | One prepared-statement pool per session serves SQL `PREPARE` and protocol Parse, as PostgreSQL's single namespace does. It holds one `prepared_bytes` buffer for each of the `max_prepared` named statements, the unnamed statement, each of the `max_portals` statements an open portal may keep after Close, and active input preparation: the defaults (`max_prepared=64`, `max_portals=4`) reserve `70 * prepared_bytes`. Text, parameter declarations and checked literals share each buffer. A SQL `PREPARE` keeps the whole query string it arrived in, as `pg_prepared_statements.statement` shows it, with its own text stored once inside it; a longer string is refused with `54000` |
 | `routine_input_slots` | Plan-control records per backend (starter: 128), also bounding watched plans. Values lease actual bytes from `table_metadata_bytes` |
 | `max_ddl_per_transaction` | DDL event controls per transaction; actual-length records use `table_metadata_bytes` |
 | `cursor_query_bytes` | Per-cursor query state, including the declared type IDs a `WITH HOLD` cursor keeps after commit |

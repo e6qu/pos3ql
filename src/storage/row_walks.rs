@@ -136,9 +136,15 @@ pub(crate) struct RowScan<'storage> {
 /// An admitted scan with no resident overlay needs only its saved-file owners.
 pub(crate) struct ImmutableRowScan<'arena> {
     roots: super::spill_generations::CapturedSpillRoots<'arena>,
+    relation: super::SelectedRelation,
 }
 
 impl ImmutableRowScan<'_> {
+    /// The table whose files this scan captured; its counters are charged.
+    pub(crate) const fn selected_relation(&self) -> super::SelectedRelation {
+        self.relation
+    }
+
     pub(crate) fn for_each_spilled_row_batch<'arena, 'callback>(
         &self,
         arena: &'arena crate::mem::arena::Arena,
@@ -299,13 +305,14 @@ impl Storage {
                 if !rows.is_empty() {
                     return Ok(None);
                 }
+                let relation = image.selected_relation();
                 let roots = super::spill_generations::CapturedSpillRoots::capture(
                     self,
                     image,
                     generations,
                     arena,
                 )?;
-                Ok(Some(ImmutableRowScan { roots }))
+                Ok(Some(ImmutableRowScan { roots, relation }))
             },
         )
     }

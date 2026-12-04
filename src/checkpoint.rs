@@ -218,7 +218,7 @@ fn parse_writer_fence(bytes: &[u8]) -> Result<(&str, WriterToken), &'static str>
     Ok((state, token))
 }
 
-pub(crate) const MANIFEST_HEADER: &str = "pos3ql-manifest-v51";
+pub(crate) const MANIFEST_HEADER: &str = "pos3ql-manifest-v52";
 
 struct ManifestMetadata {
     lsn: u64,
@@ -635,7 +635,7 @@ impl SliceLayout {
         layout.created_at = storage.table(slot).created_at();
         layout.rewrite_generation = storage.table(slot).rewrite_generation();
         layout.n_columns = definition.n_columns as u16;
-        layout.fillfactor = definition.storage_options.fillfactor.unwrap_or(0);
+        layout.fillfactor = definition.storage_options.fillfactor().unwrap_or(0);
         for (target, column) in layout.column_types.iter_mut().zip(definition.columns()) {
             *target = column.ctype;
         }
@@ -1135,7 +1135,13 @@ impl TemporarySpiller {
             .set_pax_schema(&schema[..columns])
             .map_err(temporary_sst_to_sql)?;
         self.writer
-            .set_packed_fillfactor(storage.table(slot).definition().storage_options.fillfactor)
+            .set_packed_fillfactor(
+                storage
+                    .table(slot)
+                    .definition()
+                    .storage_options
+                    .fillfactor(),
+            )
             .map_err(temporary_sst_to_sql)?;
         let writer = &mut self.writer;
         let blocks = &self.blocks;
@@ -1371,6 +1377,19 @@ impl BlockReads {
             .map_err(|error| sst_to_sql(crate::store::SstError::Store(error)))
     }
 
+    pub(crate) fn begin_stream_row_reads(
+        &self,
+        owner: crate::store::ReadOwner,
+        resumed: bool,
+    ) -> Result<(), SqlError> {
+        self.0
+            .lock()
+            .expect("block store lock poisoned")
+            .base_mut()
+            .begin_stream_row_reads(owner, resumed)
+            .map_err(|error| sst_to_sql(crate::store::SstError::Store(error)))
+    }
+
     pub(crate) fn statement_progressed(&self, owner: crate::store::ReadOwner) {
         self.0
             .lock()
@@ -1582,7 +1601,7 @@ pub(crate) struct Checkpointer {
     /// fallible row and value-index write succeeds.
     slice_scratch: SlotList,
     /// Pre-reserved scratch for cold commit replay and object deletion batches.
-    commit_scratch: Vec<StackStr<64>>,
+    commit_scratch: Vec<(CommitBatchId, StackStr<64>)>,
     backup_scratch: Vec<StackStr<BACKUP_NAME_BYTES>>,
     file_backup_scratch: Vec<StackStr<BACKUP_NAME_BYTES>>,
     file_backup_roster_loaded: bool,
@@ -1595,10 +1614,12 @@ pub(crate) struct Checkpointer {
     legacy_garbage_loaded: bool,
     legacy_garbage_overflow: bool,
     block_garbage_loaded: bool,
-    /// Sliced-checkpoint sweep state: whether a sweep is mid-flight, the
-    /// table generation each slot's slice captured, and which slots were
-    /// sliced this sweep.
-    sweeping: bool,
+    /// Sliced-checkpoint sweep state: the owner of a mid-flight sweep's
+    /// files, the table generation each slot's slice captured, and which
+    /// slots were sliced this sweep.
+    unpublished_sweep: Option<garbage::UnpublishedSweep>,
+    /// File cleanup fenced the block it is deleting from run writes.
+    run_file_fence: bool,
     /// A manifest is durable but its bounded garbage sweep still needs a
     /// retry. Its LSN is withheld until maintenance completes.
     published_lsn_pending_maintenance: Option<u64>,
@@ -1785,7 +1806,8 @@ impl Checkpointer {
             + config.checkpoint_live_blocks * core::mem::size_of::<(BlockId, Option<BlockType>)>()
             + config.checkpoint_garbage_batch_objects
                 * (core::mem::size_of::<StackStr<80>>() + 2 * core::mem::size_of::<StackStr<64>>())
-            + config.checkpoint_commit_batches * core::mem::size_of::<StackStr<64>>()
+            + config.checkpoint_commit_batches
+                * core::mem::size_of::<(CommitBatchId, StackStr<64>)>()
             + 3 * config.max_backups * core::mem::size_of::<StackStr<BACKUP_NAME_BYTES>>()
             + core::mem::size_of::<bool>()
             + config.checkpoint_merge_entries * core::mem::size_of::<(SstKey, u8)>()
@@ -1889,7 +1911,7 @@ impl Checkpointer {
             .set_pax_schema(&schema[..columns])
             .map_err(sst_to_sql)?;
         self.merge_writer
-            .set_packed_fillfactor(definition.storage_options.fillfactor)
+            .set_packed_fillfactor(definition.storage_options.fillfactor())
             .map_err(sst_to_sql)
     }
 
@@ -1928,9 +1950,7 @@ impl Checkpointer {
         if !valid {
             self.maintenance_read_wait = None;
             self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
-            self.block_output
-                .discard(&mut self.block_uploads)
-                .map_err(upload_to_sql)?;
+            self.discard_physical_output(PhysicalOutputOwner::Merge)?;
             self.merge_writer.reset();
             return Ok(());
         }
@@ -1980,9 +2000,7 @@ impl Checkpointer {
                 self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
                 // A read can fail after cursors, checksum or writer state changed.
                 // Retry the same immutable pair with one coherent empty output.
-                self.block_output
-                    .discard(&mut self.block_uploads)
-                    .map_err(upload_to_sql)?;
+                self.discard_physical_output(PhysicalOutputOwner::Merge)?;
                 let reset = self.reset_merge_writer(storage, job.slot);
                 self.merge_scratch.clear();
                 self.merge_source_cursors = [
@@ -2693,7 +2711,8 @@ impl Checkpointer {
             legacy_garbage_loaded: false,
             legacy_garbage_overflow: false,
             block_garbage_loaded: false,
-            sweeping: false,
+            unpublished_sweep: None,
+            run_file_fence: false,
             published_lsn_pending_maintenance: None,
             commit_prune_through: None,
             commit_prune_next: None,
@@ -3398,22 +3417,25 @@ impl Checkpointer {
     }
 
     fn claim_physical_output(&mut self, owner: PhysicalOutputOwner) -> Result<(), SqlError> {
-        if self.file_gc_holds_keep_set() {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "physical output cannot start while file cleanup owns a keep-set"
-            ));
-        }
-        if !self.block_output.is_empty() {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "physical output must finish before another producer can write"
-            ));
-        }
+        self.admit_physical_output()?;
         // A producer can finish a turn without emitting bytes. Its old tag
         // must never classify a later table or merge emission as stale index work.
         self.physical_output_owner = Some(owner);
         Ok(())
+    }
+
+    /// Cancels an emission only on behalf of the producer that claimed it, so
+    /// switching producers never cancels another job's files.
+    fn discard_physical_output(&mut self, producer: PhysicalOutputOwner) -> Result<(), SqlError> {
+        if !self.block_output.is_empty() && self.physical_output_owner != Some(producer) {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "physical output belongs to another producer"
+            ));
+        }
+        self.block_output
+            .discard(&mut self.block_uploads)
+            .map_err(upload_to_sql)
     }
 
     pub(crate) fn physical_output_stale(&self, storage: &Storage) -> bool {
@@ -3440,9 +3462,8 @@ impl Checkpointer {
             ));
         }
         if self.physical_output_stale(storage) {
-            self.block_output
-                .discard(&mut self.block_uploads)
-                .map_err(upload_to_sql)?;
+            let producer = self.physical_output_owner.expect("checked producer");
+            self.discard_physical_output(producer)?;
             self.physical_output_owner = None;
             return Ok(true);
         }
@@ -3749,11 +3770,14 @@ impl Checkpointer {
                     "commit descriptor does not match its head",
                 ));
             }
-            self.commit_scratch.push(crate::stack_format!(
-                64,
-                "commits/{:020}-{:08x}.batch",
-                current.first_lsn,
-                current.digest
+            self.commit_scratch.push((
+                current,
+                crate::stack_format!(
+                    64,
+                    "commits/{:020}-{:08x}.batch",
+                    current.first_lsn,
+                    current.digest
+                ),
             ));
             batch = previous;
             // A batch is identified by its first record, not its last. The
@@ -3764,8 +3788,13 @@ impl Checkpointer {
                 break;
             }
         }
+        // Every batch is checked whole against its identity before startup
+        // admits writes: the caller applies nothing until replay returns.
+        let mut previous_lsn = 0u64;
         for index in (0..self.commit_scratch.len()).rev() {
-            let key = self.commit_scratch[index];
+            let (identity, key) = self.commit_scratch[index];
+            let mut digest = crate::wal::crc32c::Crc32c::new();
+            let mut first_record = true;
             // Ranged, buffer-sized windows: a segment is one committed WAL
             // batch, whose size is bounded by wal_buffer_bytes — which may
             // exceed the response buffer. An unranged GET would upload fine
@@ -3793,24 +3822,43 @@ impl Checkpointer {
                     break;
                 }
                 // Records are the same framed format as the local journal.
-                let consumed = replay_segment_bytes(body, floor, &mut apply)
-                    .map_err(CheckpointSetupError::Replay)?;
+                let consumed = replay_segment_bytes(
+                    body,
+                    floor,
+                    SegmentOrder {
+                        first_lsn: identity.first_lsn,
+                        first_record: &mut first_record,
+                        previous_lsn: &mut previous_lsn,
+                    },
+                    &mut apply,
+                )?;
+                digest.update(&body[..consumed]);
+                let whole = body.len() < self.client.response_capacity();
+                if whole && consumed < body.len() {
+                    // An uploaded batch is immutable and whole, so bytes that
+                    // do not frame a record are damage, not a torn tail.
+                    return Err(CheckpointSetupError::Corrupt(
+                        "commit batch ends inside a WAL record",
+                    ));
+                }
                 if consumed == 0 {
-                    if body.len() < self.client.response_capacity() {
-                        // A trailing partial record (torn upload tail): the
-                        // local-journal replay rule — stop at the first
-                        // invalid record — applies here too.
-                        break;
-                    }
                     return Err(CheckpointSetupError::ObjectStore(format!(
                         "commit record in {} exceeds object_store_response_bytes; raise it past wal_buffer_bytes",
                         key.as_str()
                     )));
                 }
                 offset += consumed as u64;
-                if body.len() < self.client.response_capacity() {
+                if whole {
                     break;
                 }
+            }
+            if first_record {
+                return Err(CheckpointSetupError::Corrupt("commit batch is empty"));
+            }
+            if digest.finish() != identity.digest {
+                return Err(CheckpointSetupError::Corrupt(
+                    "commit batch does not match its digest",
+                ));
             }
         }
         Ok(())
@@ -4482,23 +4530,16 @@ impl Checkpointer {
                         }
                         crate::storage::TableTypeMembership::Composite(reference)
                     };
-                    let fillfactor: u8 = parse_field(words.next(), "table fillfactor")?;
-                    if fillfactor != 0 && !(10..=100).contains(&fillfactor) {
-                        return Err(CheckpointSetupError::Corrupt("invalid table fillfactor"));
-                    }
-                    let storage_options = words
-                        .next()
-                        .and_then(|word| word.split_once('/'))
-                        .and_then(|(flags, spelling)| {
-                            crate::storage::TableStorageOptions {
-                                fillfactor: (fillfactor != 0).then_some(fillfactor),
-                                ..crate::storage::TableStorageOptions::DEFAULT
-                            }
-                            .with_autovacuum_code(flags.parse().ok()?, spelling)
-                        })
-                        .ok_or(CheckpointSetupError::Corrupt(
-                            "invalid table autovacuum_enabled",
-                        ))?;
+                    let storage_options = decode_manifest_hex_bytes(words.next().ok_or(
+                        CheckpointSetupError::Corrupt("table storage parameters missing"),
+                    )?)?;
+                    let storage_options =
+                        crate::storage::TableStorageOptions::decode(&storage_options)
+                            .filter(|(_, used)| *used == storage_options.len())
+                            .map(|(options, _)| options)
+                            .ok_or(CheckpointSetupError::Corrupt(
+                                "invalid table storage parameters",
+                            ))?;
                     let inputs = decode_manifest_hex_bytes(
                         words
                             .next()
@@ -4507,7 +4548,7 @@ impl Checkpointer {
                     let type_inputs = storage
                         .decode_stored_type_inputs(&inputs)
                         .map_err(|_| CheckpointSetupError::Corrupt("invalid table type inputs"))?;
-                    let name = rest_of(line, 14 + inheritance_count)?;
+                    let name = rest_of(line, 13 + inheritance_count)?;
                     let def = TableDefBuilder {
                         type_inputs,
                         // The current format omits `tsch` for the public schema.
@@ -10342,7 +10383,8 @@ impl Checkpointer {
     /// Whether a sweep is mid-flight — once true, every beat advances it
     /// until the manifest publishes, trigger conditions or not.
     pub(crate) fn sweep_active(&self) -> bool {
-        self.sweeping || self.requested_checkpoint_epoch > self.published_checkpoint_epoch
+        self.unpublished_sweep.is_some()
+            || self.requested_checkpoint_epoch > self.published_checkpoint_epoch
     }
 
     pub(crate) fn schedule_file_cleanup(&mut self, lsn: u64) {
@@ -10354,7 +10396,7 @@ impl Checkpointer {
         // A sweep owns newly written files that its manifest has not named yet.
         // Starting reader-release garbage collection here would delete those
         // files as orphans. Publication schedules collection at the safe boundary.
-        if self.sweeping {
+        if self.unnamed_files() == Some(garbage::UnnamedFiles::Checkpoint) {
             return;
         }
         if !self.block_garbage_pending && storage.take_retained_file_reclamation() {
@@ -10373,6 +10415,7 @@ impl Checkpointer {
             ));
         }
         self.gc_yields_to_capture = false;
+        self.settle_run_file_fence(storage);
         self.observe_retained_root_release(storage);
         while self.published_lsn_pending_maintenance.is_some() || self.commit_cleanup_pending() {
             self.metadata_io.wait_ready()?;
@@ -10408,6 +10451,7 @@ impl Checkpointer {
         priority: CapturePriority,
     ) -> Result<CheckpointStep, SqlError> {
         self.gc_yields_to_capture = false;
+        self.settle_run_file_fence(storage);
         if self.manifest_publication_pending() {
             return self.advance_manifest_publication(storage);
         }
@@ -10436,7 +10480,7 @@ impl Checkpointer {
         self.gc_yields_to_capture = (priority == CapturePriority::CacheWaiters
             || self.requested_checkpoint_epoch > self.published_checkpoint_epoch)
             && self.sweep_due(storage);
-        if self.published_lsn_pending_maintenance.is_some() && !self.sweeping {
+        if self.published_lsn_pending_maintenance.is_some() && self.admit_file_cleanup().is_ok() {
             if self.gc_yields_to_capture && !self.file_io.busy() {
                 self.reset_file_gc();
             } else {
@@ -10490,8 +10534,10 @@ impl Checkpointer {
         if !sweep_due {
             return Ok(CheckpointStep::Idle);
         }
-        if !self.sweeping {
-            self.sweeping = true;
+        if self.unpublished_sweep.is_none() {
+            // The sweep's first write must not land beside a captured keep-set.
+            self.admit_physical_output()?;
+            self.unpublished_sweep = Some(garbage::UnpublishedSweep::begin());
             self.sliced_generation.iter_mut().for_each(|g| *g = 0);
             self.sliced_lsn.iter_mut().for_each(|lsn| *lsn = 0);
             self.sliced_layout
@@ -11268,21 +11314,23 @@ impl Checkpointer {
                     "table manifest line exceeds fixed capacity"
                 )
             })?;
-            write!(
-                table_line,
-                " {}",
-                definition.storage_options.fillfactor.unwrap_or(0)
-            )
-            .and_then(|()| {
-                let (autovacuum, spelling) = definition.storage_options.autovacuum_code();
-                write!(table_line, " {autovacuum}/{spelling}")
-            })
-            .map_err(|_| {
-                sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "table manifest line exceeds fixed capacity"
-                )
-            })?;
+            let _ = table_line.write_str(" ");
+            definition
+                .storage_options
+                .encode(|bytes| {
+                    bytes
+                        .iter()
+                        .all(|byte| write!(table_line, "{byte:02x}").is_ok())
+                })
+                .then_some(())
+                .filter(|()| !table_line.is_truncated())
+                .ok_or(())
+                .map_err(|_| {
+                    sql_err!(
+                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        "table manifest line exceeds fixed capacity"
+                    )
+                })?;
             write_manifest(
                 &mut self.manifest_output,
                 format_args!(
@@ -14482,7 +14530,8 @@ impl Checkpointer {
                     self.pending_installs.clear();
                     self.pending_value_installs.clear();
                     self.merge_done.fill(None);
-                    self.sweeping = false;
+                    // The manifest now names every file the sweep kept.
+                    self.unpublished_sweep = None;
                     self.published_checkpoint_epoch = self.captured_checkpoint_epoch;
                     self.manifest_publication = None;
                     self.published_lsn_pending_maintenance = Some(lsn);
@@ -14644,7 +14693,13 @@ impl Checkpointer {
                 .map_err(sst_to_sql)?;
         }
         self.slice_writer
-            .set_packed_fillfactor(storage.table(slot).definition().storage_options.fillfactor)
+            .set_packed_fillfactor(
+                storage
+                    .table(slot)
+                    .definition()
+                    .storage_options
+                    .fillfactor(),
+            )
             .map_err(sst_to_sql)?;
         job.phase = if delta {
             TableSlicePhase::Write {
@@ -14690,9 +14745,7 @@ impl Checkpointer {
         if !Self::table_slice_matches(storage, &job) {
             self.maintenance_read_wait = None;
             self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
-            self.block_output
-                .discard(&mut self.block_uploads)
-                .map_err(upload_to_sql)?;
+            self.discard_physical_output(PhysicalOutputOwner::Table)?;
             self.table_output.clear();
             self.slice_writer.reset();
             self.source_cursor.reset();
@@ -14869,9 +14922,7 @@ impl Checkpointer {
             self.blocks.cancel_read_owner(MAINTENANCE_READ_OWNER);
         }
         if writer_failed {
-            self.block_output
-                .discard(&mut self.block_uploads)
-                .map_err(upload_to_sql)?;
+            self.discard_physical_output(PhysicalOutputOwner::Table)?;
             self.table_output.clear();
             self.slice_writer.reset();
             self.source_cursor.reset();
@@ -15949,9 +16000,7 @@ impl Checkpointer {
             }
             Ok(None) => self.value_schedule_job = Some(job),
             Err(error) => {
-                self.block_output
-                    .discard(&mut self.block_uploads)
-                    .map_err(upload_to_sql)?;
+                self.discard_physical_output(PhysicalOutputOwner::IndexSchedule)?;
                 self.slice_writer.reset();
                 self.source_cursor.reset();
                 self.value_changed_rowids.clear();
@@ -16106,9 +16155,7 @@ impl Checkpointer {
                 Ok(())
             }
             Err(error) => {
-                self.block_output
-                    .discard(&mut self.block_uploads)
-                    .map_err(upload_to_sql)?;
+                self.discard_physical_output(PhysicalOutputOwner::Index)?;
                 self.reset_value_index_output(&mut job);
                 self.value_job = Some(job);
                 Err(error)
@@ -16845,17 +16892,25 @@ fn object_store_to_sql(e: ObjectError) -> SqlError {
     sql_err!(SQLSTATE_IO, "{}", e)
 }
 
-/// Parses framed WAL records from an uploaded segment (same layout as the
-/// local journal: crc u32 | len u32 | lsn u64 | payload) and applies each
-/// with lsn > floor. Returns the highest LSN seen.
-/// Replays the complete records in `bytes`, returning (highest applied LSN,
-/// bytes consumed) — a trailing partial record is left for the caller's next
-/// window to re-fetch whole.
+/// Where a commit batch's records must fall: the first at the batch's own
+/// LSN, and each after every record of the batches before it.
+struct SegmentOrder<'a> {
+    first_lsn: u64,
+    first_record: &'a mut bool,
+    previous_lsn: &'a mut u64,
+}
+
+/// Replays the complete records in `bytes` (the local journal's framing:
+/// crc u32 | len u32 | lsn u64 | payload), applying each past `floor`, and
+/// returns the bytes consumed. A trailing partial record is left for the
+/// caller's next window to re-fetch whole; a record whose checksum fails or
+/// whose LSN is out of order is corrupt.
 fn replay_segment_bytes(
     bytes: &[u8],
     floor: u64,
+    order: SegmentOrder<'_>,
     apply: &mut impl FnMut(u64, &[u8]) -> Result<(), SqlError>,
-) -> Result<usize, SqlError> {
+) -> Result<usize, CheckpointSetupError> {
     const HEADER_LEN: usize = 24;
     let mut at = 0usize;
     while at + HEADER_LEN <= bytes.len() {
@@ -16867,12 +16922,25 @@ fn replay_segment_bytes(
             break;
         }
         if crate::wal::crc32c::crc32c(&bytes[at + 4..at + total]) != stored_crc {
-            break;
+            return Err(CheckpointSetupError::Corrupt(
+                "commit batch record fails its checksum",
+            ));
         }
+        if core::mem::take(order.first_record) && lsn != order.first_lsn {
+            return Err(CheckpointSetupError::Corrupt(
+                "commit batch does not start at its first LSN",
+            ));
+        }
+        if lsn <= *order.previous_lsn {
+            return Err(CheckpointSetupError::Corrupt(
+                "commit batch records are out of LSN order",
+            ));
+        }
+        *order.previous_lsn = lsn;
         if lsn > floor {
             // Hand over from the kind byte (offset 16) to end of record;
             // decode_record skips the kind + 7 pad bytes.
-            apply(lsn, &bytes[at + 16..at + total])?;
+            apply(lsn, &bytes[at + 16..at + total]).map_err(CheckpointSetupError::Replay)?;
         }
         at += total;
     }
@@ -16884,6 +16952,8 @@ pub enum CheckpointSetupError {
     Budget(BudgetError),
     ObjectStore(String),
     Corrupt(&'static str),
+    /// The local journal's record at this LSN differs from the published one.
+    StaleJournal(u64),
     Replay(SqlError),
 }
 
@@ -16893,6 +16963,10 @@ impl std::fmt::Display for CheckpointSetupError {
             Self::Budget(e) => write!(f, "checkpoint: {e}"),
             Self::ObjectStore(what) => write!(f, "checkpoint: {what}"),
             Self::Corrupt(what) => write!(f, "checkpoint: corrupt bucket state: {what}"),
+            Self::StaleJournal(lsn) => write!(
+                f,
+                "checkpoint: stale local journal: its record at LSN {lsn} differs from the published commit history"
+            ),
             Self::Replay(e) => write!(f, "checkpoint: wal replay failed: {}", e.message.as_str()),
         }
     }
@@ -21662,7 +21736,7 @@ mod stored_dependency_tests {
             )
             .unwrap();
         let manifest = format!(
-            "pos3ql-manifest-v51\nlsn 7\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nvix 0 1 0 0 - {} 1 7\ntypes_end\nend\n",
+            "pos3ql-manifest-v52\nlsn 7\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nvix 0 1 0 0 - {} 1 7\ntypes_end\nend\n",
             index_gc_hex(old.roster)
         );
         // Two backups and two readers share the same graph at the four-block limit.
@@ -21914,6 +21988,182 @@ mod stored_dependency_tests {
         );
         assert!(namespace.borrow().object_bytes(&old_key).is_none());
         drop((storage, checkpoint));
+        crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    }
+
+    #[test]
+    fn file_cleanup_restarts_table_inventory_when_a_clone_adds_aliases() {
+        use garbage::{FileRootProgress, TableRootSource};
+        for clone in [true, false] {
+            let (mut checkpoint, storage, table, config) =
+                index_gc_fixture(&format!("clone-alias-inventory-{clone}"), 32);
+            let mut row = [0u8; 7];
+            crate::storage::rowenc::encode(&[crate::sql::types::Datum::Int4(1)], &mut row);
+            checkpoint.slice_writer.reset();
+            let mut blocks = checkpoint.blocks.lock().unwrap();
+            checkpoint
+                .slice_writer
+                .append(&mut *blocks, 1, &row)
+                .unwrap();
+            let handle = checkpoint
+                .slice_writer
+                .finish(&mut *blocks)
+                .unwrap()
+                .unwrap();
+            drop(blocks);
+            let key = format!("blocks/{}", index_gc_hex(handle.roster));
+            for _ in 0..16 {
+                if matches!(
+                    checkpoint.file_gc,
+                    FileGcProgress::Readers {
+                        after_tables: Some(_),
+                        ..
+                    }
+                ) {
+                    break;
+                }
+                assert!(
+                    !crate::mem::guard::forbid_alloc(
+                        || checkpoint.collect_block_garbage_batch(&storage)
+                    )
+                    .unwrap()
+                );
+            }
+            assert!(matches!(
+                checkpoint.file_gc,
+                FileGcProgress::Readers {
+                    after_tables: Some(_),
+                    ..
+                }
+            ));
+            // Only a clone gains a file owner mid-pass, in a slot the table
+            // inventory may already have passed.
+            let reservation = storage
+                .reserve_spill_generation(
+                    table,
+                    storage.table(table).created_at(),
+                    storage.table(table).rewrite_generation(),
+                )
+                .unwrap();
+            storage
+                .append_spill_through(&reservation, handle, 0)
+                .unwrap();
+            if clone {
+                storage.note_file_aliases();
+            }
+            assert!(
+                !crate::mem::guard::forbid_alloc(
+                    || checkpoint.collect_block_garbage_batch(&storage)
+                )
+                .unwrap()
+            );
+            assert_eq!(
+                matches!(
+                    checkpoint.file_gc,
+                    FileGcProgress::Roots {
+                        progress: FileRootProgress::Table {
+                            slot: 0,
+                            source: TableRootSource::Published(0),
+                        },
+                        ..
+                    }
+                ),
+                clone
+            );
+            assert!(
+                crate::mem::guard::forbid_alloc(|| drain_block_gc(&mut checkpoint, &storage))
+                    .unwrap()
+            );
+            // The restarted inventory keeps the alias; a pass that missed it
+            // would delete a file the table still owns.
+            assert_eq!(checkpoint.client.get(&key, None).is_ok(), clone);
+            drop((checkpoint, storage));
+            crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+        }
+    }
+
+    #[test]
+    fn file_cleanup_and_physical_output_admit_each_other_at_one_boundary() {
+        let (mut checkpoint, storage, _, config) = index_gc_fixture("cleanup-admission", 32);
+        let orphan = write_gc_index(&checkpoint, b"orphan");
+        let orphan_key = format!("blocks/{}", index_gc_hex(orphan.roster));
+        checkpoint.schedule_file_cleanup(storage.lsn());
+
+        // An unfinished checkpoint owns its files until publication resolves.
+        checkpoint.unpublished_sweep = Some(garbage::UnpublishedSweep::begin());
+        crate::mem::guard::forbid_alloc(|| {
+            assert!(matches!(
+                checkpoint.admit_file_cleanup(),
+                Err(garbage::UnnamedFiles::Checkpoint)
+            ));
+            let error = checkpoint
+                .collect_block_garbage_batch(&storage)
+                .unwrap_err();
+            assert_eq!(error.sqlstate, sqlstate::INTERNAL_ERROR);
+            assert!(error.message.as_str().contains("unpublished checkpoint"));
+            assert!(!checkpoint.file_gc_holds_keep_set());
+        });
+        assert!(
+            checkpoint.finish_maintenance(&storage).is_err(),
+            "explicit maintenance shares the admission"
+        );
+        assert!(checkpoint.client.get(&orphan_key, None).is_ok());
+        checkpoint.unpublished_sweep = None;
+
+        // An uploading emission belongs to its producer alone.
+        checkpoint
+            .claim_physical_output(PhysicalOutputOwner::Table)
+            .unwrap();
+        crate::mem::guard::forbid_alloc(|| {
+            checkpoint
+                .block_output
+                .write_block(b"unnamed", BlockType::SstData, 0)
+                .unwrap();
+            assert!(matches!(
+                checkpoint.admit_file_cleanup(),
+                Err(garbage::UnnamedFiles::Emission)
+            ));
+            assert!(checkpoint.collect_block_garbage_batch(&storage).is_err());
+            for producer in [
+                PhysicalOutputOwner::Merge,
+                PhysicalOutputOwner::IndexSchedule,
+                PhysicalOutputOwner::Index,
+            ] {
+                assert_eq!(
+                    checkpoint
+                        .discard_physical_output(producer)
+                        .unwrap_err()
+                        .sqlstate,
+                    sqlstate::INTERNAL_ERROR
+                );
+                assert!(checkpoint.physical_output_pending());
+                assert!(checkpoint.claim_physical_output(producer).is_err());
+            }
+            checkpoint
+                .discard_physical_output(PhysicalOutputOwner::Table)
+                .unwrap();
+            assert!(!checkpoint.physical_output_pending());
+        });
+
+        // Once cleanup captures a keep-set, no producer may write until it
+        // finishes, including the first write of a new sweep.
+        assert!(
+            !crate::mem::guard::forbid_alloc(|| checkpoint.collect_block_garbage_batch(&storage))
+                .unwrap()
+        );
+        assert!(checkpoint.file_gc_holds_keep_set());
+        assert!(checkpoint.admit_physical_output().is_err());
+        assert!(
+            checkpoint
+                .claim_physical_output(PhysicalOutputOwner::Merge)
+                .is_err()
+        );
+        assert!(
+            crate::mem::guard::forbid_alloc(|| drain_block_gc(&mut checkpoint, &storage)).unwrap()
+        );
+        assert!(checkpoint.client.get(&orphan_key, None).is_err());
+        checkpoint.admit_physical_output().unwrap();
+        drop((checkpoint, storage));
         crate::object_store::sim::drop_namespace(&config.object_store_bucket);
     }
 
@@ -22545,7 +22795,7 @@ mod stored_dependency_tests {
             .append_spill_through(&reservation, old.handle, 0)
             .unwrap();
         assert!(checkpoint.prev_ssts[table].push(old));
-        checkpoint.sweeping = true;
+        checkpoint.unpublished_sweep = Some(garbage::UnpublishedSweep::begin());
         checkpoint.sliced_this_sweep[table] = true;
         checkpoint.sliced_generation[table] = storage.table(table).generation();
         checkpoint.sliced_layout[table] = SliceLayout::from_storage(&storage, table);
@@ -22735,7 +22985,7 @@ mod stored_dependency_tests {
             );
             let empty_list =
                 b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
-            let manifest = b"pos3ql-manifest-v51\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n";
+            let manifest = b"pos3ql-manifest-v52\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n";
             let body: &[u8] = match phase {
                 "rows" | "index" => &root_body,
                 "manifest" => manifest,
@@ -22866,7 +23116,7 @@ mod stored_dependency_tests {
         let mut budget = Budget::new(Checkpointer::budget_bytes(&config));
         let mut checkpoint = Checkpointer::new(&config, &mut budget).unwrap();
         assert_eq!(budget.remaining(), 0);
-        let manifest = b"pos3ql-manifest-v51\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n";
+        let manifest = b"pos3ql-manifest-v52\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n";
         for index in 0..65 {
             checkpoint
                 .client
@@ -23480,7 +23730,7 @@ mod stored_dependency_tests {
                     let mut budget = Budget::new(bytes);
                     let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
                     let mut checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
-                    let mut manifest = String::from("pos3ql-manifest-v51\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\n");
+                    let mut manifest = String::from("pos3ql-manifest-v52\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\n");
                     for (oid, name) in [(first_oid, first_name), (second_oid, second_name)] {
                         let encoded = name
                             .as_bytes()
@@ -23506,7 +23756,7 @@ mod stored_dependency_tests {
                     let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
                     let mut checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
                     assert!(matches!(checkpointer.load_manifest_text(&mut storage,
-                        "pos3ql-manifest-v51\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nsset 73616d706c65 6669727374\nsset 73616d706c65 7365636f6e64\ntypes_end\nend\n"),
+                        "pos3ql-manifest-v52\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nsset 73616d706c65 6669727374\nsset 73616d706c65 7365636f6e64\ntypes_end\nend\n"),
                         Err(CheckpointSetupError::Corrupt("duplicate system setting record"))));
                     assert_eq!(storage.system_settings().find(|(_, image)| image.live).unwrap().1
                         .value.as_str(), "first");
@@ -23515,7 +23765,7 @@ mod stored_dependency_tests {
                     let mut budget = Budget::new(bytes);
                     let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
                     let mut checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
-                    let manifest = format!("pos3ql-manifest-v51\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nptx 10 1 2 0 5 10 6669727374\nptx {transaction_id} 1 2 0 5 10 {gid}\ntypes_end\nend\n");
+                    let manifest = format!("pos3ql-manifest-v52\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nptx 10 1 2 0 5 10 6669727374\nptx {transaction_id} 1 2 0 5 10 {gid}\ntypes_end\nend\n");
                     match checkpointer.load_manifest_text(&mut storage, &manifest) {
                         Err(CheckpointSetupError::ObjectStore(message)) => {
                             assert!(message.contains("duplicate prepared transaction catalog identity"));
@@ -23575,7 +23825,7 @@ mod stored_dependency_tests {
         commit.checkpoint_commit_batches += 1;
         assert_eq!(
             Checkpointer::budget_bytes(&commit) - base_bytes,
-            core::mem::size_of::<StackStr<64>>()
+            core::mem::size_of::<(CommitBatchId, StackStr<64>)>()
         );
 
         let mut backups = base.clone();
@@ -23730,7 +23980,7 @@ mod stored_dependency_tests {
                 "pos3ql-manifest-v48",
                 "pos3ql-manifest-v49",
                 "pos3ql-manifest-v50",
-                "pos3ql-manifest-v51 trailing",
+                "pos3ql-manifest-v52 trailing",
             ] {
                 let rejected = stack_format!(512, "{header}\n{body}");
                 assert!(matches!(
@@ -23812,11 +24062,11 @@ mod stored_dependency_tests {
 
     #[test]
     fn backup_commit_floor_includes_prepared_transactions_and_logical_slots() {
-        let manifest = b"pos3ql-manifest-v51\nlsn 100\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nptx 7 41 50 0 5 10 78\nrslot 736c6f74 60 70 0\ntypes_end\nend\n";
+        let manifest = b"pos3ql-manifest-v52\nlsn 100\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nptx 7 41 50 0 5 10 78\nrslot 736c6f74 60 70 0\ntypes_end\nend\n";
         assert_eq!(manifest_lsn(manifest).unwrap(), 100);
         assert_eq!(manifest_commit_retention_floor(manifest).unwrap(), 40);
 
-        let slot_only = b"pos3ql-manifest-v51\nlsn 100\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nrslot 736c6f74 60 70 0\ntypes_end\nend\n";
+        let slot_only = b"pos3ql-manifest-v52\nlsn 100\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nrslot 736c6f74 60 70 0\ntypes_end\nend\n";
         assert_eq!(manifest_commit_retention_floor(slot_only).unwrap(), 60);
     }
 
@@ -24230,7 +24480,7 @@ mod stored_dependency_tests {
         let mut manifest = FixedBuf::new(&mut budget, "manifest", 1024).unwrap();
         manifest
             .append(
-                b"pos3ql-manifest-v51\nlsn 7\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n",
+                b"pos3ql-manifest-v52\nlsn 7\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n",
             );
         let before = manifest.readable().to_vec();
         retag_manifest_root(&mut manifest, replacement).unwrap();

@@ -1601,19 +1601,66 @@ fn type_dependencies(
                 })?;
             }
         }
-        if routine.body_kind == crate::storage::RoutineBodyKind::String {
+        // The visit may allocate rows, so the snapshot stays in the arena.
+        let snapshot = storage.snapshot_routine_dependencies_for(slot, txid, arena)?;
+        let entries = snapshot.entries();
+        if entries.is_empty() {
             continue;
         }
-        // The visit may allocate rows, so the snapshot stays in the arena.
-        stored_query_edges(
-            storage,
-            txid,
-            ObjectAddress::new(PG_PROC_OID, routine_oid, 0),
-            storage
-                .snapshot_routine_dependencies_for(slot, txid, arena)?
-                .entries(),
-            visit,
-        )?;
+        // PostgreSQL records the parameter defaults' dependencies apart from
+        // the SQL-standard body's, each once. A default records only the
+        // enum types its bound literals name; every other entry is the
+        // body's, as are those its own bound literals name.
+        let in_defaults = arena
+            .alloc_slice_with(entries.len(), |_| false)
+            .map_err(|_| crate::sql::eval::arena_full())?;
+        let in_body = arena
+            .alloc_slice_with(entries.len(), |_| false)
+            .map_err(|_| crate::sql::eval::arena_full())?;
+        for default in routine
+            .parameters()
+            .iter()
+            .filter_map(|parameter| parameter.mode.default())
+        {
+            crate::sql::enum_values::bound_dependencies(default.as_str(), arena, &mut |index| {
+                if let Some(entry) = in_defaults.get_mut(index) {
+                    *entry = true;
+                }
+            })?;
+        }
+        if routine.body_kind != crate::storage::RoutineBodyKind::String {
+            crate::sql::enum_values::bound_dependencies(
+                routine.body.as_str(),
+                arena,
+                &mut |index| {
+                    if let Some(entry) = in_body.get_mut(index) {
+                        *entry = true;
+                    }
+                },
+            )?;
+            for (body, default) in in_body.iter_mut().zip(in_defaults.iter()) {
+                *body |= !*default;
+            }
+        }
+        for section in [&*in_defaults, &*in_body] {
+            let mut selected = crate::mem::arena::ArenaList::new(arena);
+            for (entry, _) in entries
+                .iter()
+                .zip(section)
+                .filter(|(_, selected)| **selected)
+            {
+                selected
+                    .push(*entry)
+                    .map_err(|_| crate::sql::eval::arena_full())?;
+            }
+            stored_query_edges(
+                storage,
+                txid,
+                ObjectAddress::new(PG_PROC_OID, routine_oid, 0),
+                selected.as_slice(),
+                visit,
+            )?;
+        }
     }
     Ok(())
 }

@@ -455,9 +455,11 @@ fn start_leaf(
             if let Some(scan) = scan
                 && let RetainedSource::Physical(cursor) = &scan.source
             {
-                cursor
-                    .relation_read()
-                    .record_scan(pull.storage, pull.txid, pull.observed_at)?;
+                cursor.selected_relation().record_scan(
+                    pull.storage,
+                    pull.txid,
+                    pull.observed_at,
+                )?;
             }
             *state = ReaderState::Reading;
             Ok(true)
@@ -539,7 +541,7 @@ fn advance<'a>(
                     && let RetainedSource::Physical(cursor) = &scan.source
                 {
                     cursor
-                        .relation_read()
+                        .selected_relation()
                         .record_tuple(pull.storage, pull.txid)?;
                 }
                 pending.counted = true;

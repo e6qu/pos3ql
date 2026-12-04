@@ -130,10 +130,32 @@ impl SimNamespace {
     }
 
     #[cfg(test)]
+    pub(crate) fn object_keys(&self, prefix: &str) -> Vec<String> {
+        self.objects
+            .iter()
+            .filter(|object| object.key.as_str().starts_with(prefix))
+            .map(|object| object.key.as_str().to_owned())
+            .collect()
+    }
+
+    #[cfg(test)]
     pub(crate) fn object_bytes(&self, key: &str) -> Option<&[u8]> {
         self.find(key)
             .ok()
             .map(|at| self.objects[at].bytes.as_slice())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
+        self.objects.iter().map(|object| object.key.as_str())
+    }
+
+    /// Damages a stored object in place, as bit rot or an operator would:
+    /// the key and ETag stay the same.
+    #[cfg(test)]
+    pub(crate) fn overwrite_bytes(&mut self, key: &str, bytes: &[u8]) {
+        let at = self.find(key).expect("overwritten object exists");
+        self.objects[at].bytes = bytes.to_vec();
     }
 
     fn find(&self, key: &str) -> Result<usize, usize> {

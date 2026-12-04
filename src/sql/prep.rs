@@ -1,6 +1,6 @@
-//! SQL-level prepared statements (PREPARE / EXECUTE / DEALLOCATE).
-//! A separate namespace from protocol-level prepared statements, as in
-//! PostgreSQL. Fixed pool per connection.
+//! Prepared statements: SQL `PREPARE` / `EXECUTE` / `DEALLOCATE` and the
+//! extended protocol's Parse / Bind / Close share one namespace per
+//! connection, as in PostgreSQL. A fixed pool per connection.
 
 use crate::config::Config;
 use crate::mem::arena::Arena;
@@ -11,14 +11,45 @@ use crate::sql_err;
 use crate::storage::SqlName;
 
 use super::eval::SqlError;
+use super::type_inputs::{BoundInputs, InputImage};
 use core::cell::Cell;
 
 /// PostgreSQL's unsigned 16-bit prepared-parameter boundary.
 pub const MAX_PREP_PARAMS: usize = u16::MAX as usize;
 const MAX_PREP_RESULTS: usize = super::exec::MAX_PROJ;
 
+/// Who created a prepared statement: SQL `PREPARE` or the extended
+/// protocol's Parse message (`pg_prepared_statements.from_sql`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum PreparedOrigin {
+    Sql,
+    Protocol,
+}
+
+/// A statement to store in the pool.
+pub(crate) struct NewPrepared<'a> {
+    /// The statement's name; empty for the protocol's unnamed statement.
+    pub(crate) name: &'a str,
+    pub(crate) origin: PreparedOrigin,
+    /// The query string the statement was prepared from, which
+    /// `pg_prepared_statements.statement` lists: the whole client string of
+    /// a SQL `PREPARE`, the Parse message's text for the protocol.
+    pub(crate) source: &'a str,
+    /// The statement that executions parse.
+    pub(crate) text: &'a str,
+    pub(crate) parameter_types: &'a [i32],
+    /// `None` when the statement returns no rows: PostgreSQL's statement
+    /// without a result descriptor, listed with null `result_types`.
+    pub(crate) result_types: Option<&'a [i32]>,
+    pub(crate) inputs: BoundInputs<'a>,
+    pub(crate) kind: super::ProtocolStatement,
+}
+
 pub struct SqlPreparedPool {
     slots: Vec<Slot>,
+    /// Named statements the pool admits (`max_prepared`); the remaining
+    /// slots hold the unnamed statement and statements portals still run.
+    named_capacity: usize,
     request: FixedBuf,
     request_owner: Option<RequestInputOwner>,
     /// The running simple-query request's parse notices reached its output.
@@ -56,19 +87,109 @@ pub(crate) struct PendingTypeInput {
 }
 
 struct Slot {
+    /// The statement holds its name in the namespace.
     active: bool,
+    /// A bound portal still runs the statement; its bytes stay until the
+    /// portal goes, even after the name is closed.
+    retained: bool,
     name: SqlName,
-    /// Query text, parameter type OIDs, result OIDs, then bound type inputs.
-    /// All metadata shares the slot's configured `prepared_bytes` reservation.
+    origin: PreparedOrigin,
+    kind: super::ProtocolStatement,
+    image: InputImage,
+    /// Source text when it differs from the statement, statement text unless
+    /// the source holds it, parameter type OIDs, result type OIDs, then bound
+    /// type inputs. All share the slot's configured `prepared_bytes`
+    /// reservation.
     data: FixedBuf,
+    source_len: usize,
+    /// Where the statement text starts: inside the source when the source
+    /// holds it, else just after the source.
+    text_start: usize,
     text_len: usize,
+    /// Where the parameter type OIDs start, after the stored texts.
+    parameters_start: usize,
     n_params: usize,
+    n_results: Option<usize>,
+    input_bytes: usize,
     prepared_at: i64,
     generic_plans: i64,
     custom_plans: i64,
-    n_results: usize,
-    input_bytes: usize,
     plan: u64,
+    /// A Bind without parameters planned the statement's routine inputs.
+    planner_ready: bool,
+}
+
+impl Slot {
+    fn text_start(&self) -> usize {
+        self.text_start
+    }
+
+    fn parameters_start(&self) -> usize {
+        self.parameters_start
+    }
+
+    fn results_start(&self) -> usize {
+        self.parameters_start() + self.n_params * 4
+    }
+
+    fn inputs_start(&self) -> usize {
+        self.results_start() + self.n_results.unwrap_or(0) * 4
+    }
+
+    fn text(&self) -> &str {
+        core::str::from_utf8(
+            &self.data.readable()[self.text_start()..self.text_start() + self.text_len],
+        )
+        .expect("prepared text was stored from valid UTF-8")
+    }
+
+    fn source(&self) -> &str {
+        if self.source_len == 0 {
+            return self.text();
+        }
+        core::str::from_utf8(&self.data.readable()[..self.source_len])
+            .expect("prepared source was stored from valid UTF-8")
+    }
+
+    fn owner(&self) -> super::type_input_plans::Owner {
+        match self.origin {
+            PreparedOrigin::Sql => super::type_input_plans::Owner::SqlPrepared(self.plan),
+            PreparedOrigin::Protocol => super::type_input_plans::Owner::ProtocolPrepared(self.plan),
+        }
+    }
+
+    fn view(&self) -> PreparedStatement<'_> {
+        let parameters = self.parameters_start();
+        let results = self.results_start();
+        let inputs = self.inputs_start();
+        let bytes = self.data.readable();
+        PreparedStatement {
+            name: self.name.as_str(),
+            origin: self.origin,
+            kind: self.kind,
+            source: self.source(),
+            text: self.text(),
+            parameter_types: PreparedTypeOids {
+                bytes: &bytes[parameters..results],
+            },
+            result_types: self.n_results.map(|_| PreparedTypeOids {
+                bytes: &bytes[results..inputs],
+            }),
+            inputs: match self.image {
+                InputImage::Admitted => {
+                    BoundInputs::Admitted(&bytes[inputs..inputs + self.input_bytes])
+                }
+                InputImage::Prepared => {
+                    BoundInputs::Prepared(&bytes[inputs..inputs + self.input_bytes])
+                }
+            },
+            prepared_at: self.prepared_at,
+            generic_plans: self.generic_plans,
+            custom_plans: self.custom_plans,
+            owner: self.owner(),
+            planner_ready: self.planner_ready,
+        }
+    }
 }
 
 thread_local! {
@@ -97,14 +218,33 @@ pub(crate) fn with_active<R>(f: impl FnOnce(Option<&SqlPreparedPool>) -> R) -> R
     })
 }
 
-pub(crate) struct PreparedInfo<'a> {
+/// One stored statement, borrowed from the pool.
+#[derive(Clone, Copy)]
+pub(crate) struct PreparedStatement<'a> {
     pub(crate) name: &'a str,
-    pub(crate) statement: &'a str,
+    pub(crate) origin: PreparedOrigin,
+    pub(crate) kind: super::ProtocolStatement,
+    pub(crate) source: &'a str,
+    pub(crate) text: &'a str,
     pub(crate) parameter_types: PreparedTypeOids<'a>,
+    pub(crate) result_types: Option<PreparedTypeOids<'a>>,
+    pub(crate) inputs: BoundInputs<'a>,
     pub(crate) prepared_at: i64,
     pub(crate) generic_plans: i64,
     pub(crate) custom_plans: i64,
-    pub(crate) result_types: PreparedTypeOids<'a>,
+    pub(crate) owner: super::type_input_plans::Owner,
+    pub(crate) planner_ready: bool,
+}
+
+impl PreparedStatement<'_> {
+    /// The big-endian parameter type OIDs, as the protocol stores them.
+    pub(crate) fn parameter_oid_bytes(&self) -> &[u8] {
+        self.parameter_types.bytes
+    }
+
+    pub(crate) fn parameter_count(&self) -> usize {
+        self.parameter_types.len()
+    }
 }
 
 /// Type OIDs stored big-endian in a prepared statement's slot. Parameters
@@ -143,10 +283,34 @@ impl PreparedTypeOids<'_> {
     }
 }
 
+/// PostgreSQL's error for a prepared statement name that is not defined.
+pub(crate) fn missing(name: &str) -> SqlError {
+    if name.is_empty() {
+        sql_err!(
+            sqlstate::INVALID_SQL_STATEMENT_NAME,
+            "unnamed prepared statement does not exist"
+        )
+    } else {
+        sql_err!(
+            sqlstate::INVALID_SQL_STATEMENT_NAME,
+            "prepared statement \"{}\" does not exist",
+            name
+        )
+    }
+}
+
 impl SqlPreparedPool {
-    pub const fn budget_bytes(config: &Config) -> usize {
+    /// Slots: `max_prepared` named statements, the unnamed statement, and
+    /// one closed statement per portal that may still run it.
+    const fn slot_count(config: &Config) -> usize {
         config
             .max_prepared
+            .saturating_add(config.max_portals)
+            .saturating_add(1)
+    }
+
+    pub const fn budget_bytes(config: &Config) -> usize {
+        Self::slot_count(config)
             .saturating_add(1)
             .saturating_mul(config.prepared_bytes)
             .saturating_add(super::type_input_plans::RoutineInputPlans::budget_bytes(
@@ -160,26 +324,36 @@ impl SqlPreparedPool {
     }
 
     pub fn new(config: &Config, budget: &mut Budget) -> Result<Self, BudgetError> {
-        let mut slots = Vec::with_capacity(config.max_prepared);
-        for _ in 0..config.max_prepared {
+        let count = Self::slot_count(config);
+        let mut slots = Vec::with_capacity(count);
+        for _ in 0..count {
             slots.push(Slot {
                 active: false,
-                name: SqlName::parse("").expect("empty fits"),
-                data: FixedBuf::new(budget, "sql_prepared_data", config.prepared_bytes)?,
+                retained: false,
+                name: SqlName::EMPTY,
+                origin: PreparedOrigin::Sql,
+                kind: super::ProtocolStatement::Utility,
+                image: InputImage::Prepared,
+                data: FixedBuf::new(budget, "prepared_data", config.prepared_bytes)?,
+                source_len: 0,
+                text_start: 0,
                 text_len: 0,
+                parameters_start: 0,
                 n_params: 0,
+                n_results: None,
+                input_bytes: 0,
                 prepared_at: 0,
                 generic_plans: 0,
                 custom_plans: 0,
-                n_results: 0,
-                input_bytes: 0,
                 plan: 0,
+                planner_ready: false,
             });
         }
         let request = FixedBuf::new(budget, "sql_request_type_inputs", config.prepared_bytes)?;
         let routine_inputs = super::type_input_plans::RoutineInputPlans::new(config, budget)?;
         Ok(Self {
             slots,
+            named_capacity: config.max_prepared,
             request,
             request_owner: None,
             request_notices: false,
@@ -193,105 +367,265 @@ impl SqlPreparedPool {
         })
     }
 
-    pub fn store(
-        &mut self,
-        name: &str,
-        sql: &str,
-        param_types: &[i32],
-        result_types: &[i32],
-        type_inputs: &[u8],
-    ) -> Result<(), SqlError> {
-        if self.get(name).is_some() {
+    /// Stores a statement under its name, failing on a name already in use
+    /// by either SQL or the protocol. An unnamed statement replaces the
+    /// previous one, which is gone even when this one fails. Returns the
+    /// statement's slot.
+    pub(crate) fn store(&mut self, new: NewPrepared<'_>) -> Result<usize, SqlError> {
+        if !new.name.is_empty() && self.find(new.name).is_some() {
             return Err(sql_err!(
-                crate::sql::eval::sqlstate::DUPLICATE_PREPARED_STATEMENT,
+                sqlstate::DUPLICATE_PREPARED_STATEMENT,
                 "prepared statement \"{}\" already exists",
-                name
+                new.name
             ));
         }
-        if param_types.len() > MAX_PREP_PARAMS {
+        if new.parameter_types.len() > MAX_PREP_PARAMS {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "too many declared parameters (max {})",
                 MAX_PREP_PARAMS
             ));
         }
-        if result_types.len() > MAX_PREP_RESULTS {
+        if new
+            .result_types
+            .is_some_and(|types| types.len() > MAX_PREP_RESULTS)
+        {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "too many prepared-statement result columns"
             ));
         }
-        let plan = self.reserve_plan_ids(1)?;
-        let Some(slot) = self.slots.iter_mut().find(|s| !s.active) else {
+        let name = SqlName::parse(new.name)?;
+        if !new.name.is_empty()
+            && self
+                .slots
+                .iter()
+                .filter(|slot| slot.active && !slot.name.as_str().is_empty())
+                .count()
+                >= self.named_capacity
+        {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "too many prepared statements (max_prepared)"
+            ));
+        }
+        let source = if new.source == new.text {
+            ""
+        } else {
+            new.source
+        };
+        let (image, inputs) = match new.inputs {
+            BoundInputs::Admitted(bytes) => (InputImage::Admitted, bytes),
+            BoundInputs::Prepared(bytes) => (InputImage::Prepared, bytes),
+        };
+        let results = new.result_types.unwrap_or(&[]);
+        // Parse replaces the unnamed statement before preparing its new one,
+        // so the slots always hold it: `max_prepared` named statements, the
+        // unnamed one and one closed statement per portal.
+        if new.name.is_empty()
+            && let Some(prior) = self.find("")
+        {
+            self.close_slot(prior);
+        }
+        let Some(index) = self
+            .slots
+            .iter()
+            .position(|slot| !slot.active && !slot.retained)
+        else {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "too many prepared statements (max_prepared)"
             ));
         };
-        slot.data.clear();
-        let result_bytes = result_types.len().saturating_mul(4);
-        if sql
+        // PostgreSQL keeps the whole query string a SQL PREPARE came from;
+        // the statement's own text is a slice of it, stored once.
+        let text_in_source = (!source.is_empty())
+            .then(|| {
+                let start = (new.text.as_ptr() as usize).checked_sub(source.as_ptr() as usize)?;
+                (start + new.text.len() <= source.len()).then_some(start)
+            })
+            .flatten();
+        let stored_text = if text_in_source.is_some() {
+            ""
+        } else {
+            new.text
+        };
+        if source
             .len()
-            .saturating_add(param_types.len().saturating_mul(4))
-            .saturating_add(result_bytes)
-            .saturating_add(type_inputs.len())
-            > slot.data.capacity()
+            .saturating_add(stored_text.len())
+            .saturating_add(new.parameter_types.len().saturating_mul(4))
+            .saturating_add(results.len().saturating_mul(4))
+            .saturating_add(inputs.len())
+            > self.slots[index].data.capacity()
         {
             return Err(sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
                 "prepared statement text and type metadata exceed prepared_bytes"
             ));
         }
-        assert!(slot.data.append(sql.as_bytes()), "capacity checked above");
-        for type_oid in param_types.iter().chain(result_types) {
+        let plan = self.reserve_plan_ids(1)?;
+        let slot = &mut self.slots[index];
+        slot.data.clear();
+        assert!(
+            slot.data.append(source.as_bytes()),
+            "capacity checked above"
+        );
+        assert!(
+            slot.data.append(stored_text.as_bytes()),
+            "capacity checked above"
+        );
+        for type_oid in new.parameter_types.iter().chain(results) {
             assert!(
                 slot.data.append(&type_oid.to_be_bytes()),
                 "capacity checked above"
             );
         }
-        assert!(slot.data.append(type_inputs), "capacity checked above");
-        slot.text_len = sql.len();
-        slot.n_params = param_types.len();
-        slot.n_results = result_types.len();
-        slot.input_bytes = type_inputs.len();
-        slot.name = SqlName::parse(name)?;
+        assert!(slot.data.append(inputs), "capacity checked above");
+        slot.active = true;
+        slot.retained = false;
+        slot.name = name;
+        slot.origin = new.origin;
+        slot.kind = new.kind;
+        slot.image = image;
+        slot.source_len = source.len();
+        slot.text_start = text_in_source.unwrap_or(source.len());
+        slot.text_len = new.text.len();
+        slot.parameters_start = source.len() + stored_text.len();
+        slot.n_params = new.parameter_types.len();
+        slot.n_results = new.result_types.map(<[i32]>::len);
+        slot.input_bytes = inputs.len();
         slot.prepared_at = crate::sql::datetime::now_micros();
         slot.generic_plans = 0;
         slot.custom_plans = 0;
-        slot.active = true;
         slot.plan = plan;
-        Ok(())
+        slot.planner_ready = false;
+        Ok(index)
+    }
+
+    /// The slot of the statement named `name` (the unnamed one for "").
+    pub(crate) fn find(&self, name: &str) -> Option<usize> {
+        self.slots
+            .iter()
+            .position(|slot| slot.active && slot.name.as_str() == name)
+    }
+
+    /// The statement in `slot`, live or still run by a portal.
+    pub(crate) fn statement(&self, slot: usize) -> PreparedStatement<'_> {
+        let stored = &self.slots[slot];
+        assert!(
+            stored.active || stored.retained,
+            "a prepared statement slot is read only while named or bound"
+        );
+        stored.view()
+    }
+
+    /// The statement named `name`.
+    pub(crate) fn named(&self, name: &str) -> Option<PreparedStatement<'_>> {
+        self.find(name).map(|slot| self.slots[slot].view())
     }
 
     pub fn get(&self, name: &str) -> Option<&str> {
-        self.slots
-            .iter()
-            .find(|s| s.active && s.name.as_str() == name)
-            .map(|s| {
-                core::str::from_utf8(&s.data.readable()[..s.text_len])
-                    .expect("stored from valid UTF-8")
-            })
+        self.named(name).map(|statement| statement.text)
     }
 
-    /// Every `$n` parameter type a prepared statement recorded at PREPARE,
-    /// or None if the statement does not exist.
+    /// Every `$n` parameter type a prepared statement recorded when it was
+    /// prepared, or None if the statement does not exist.
     pub(crate) fn parameter_types(&self, name: &str) -> Option<PreparedTypeOids<'_>> {
-        self.slots
-            .iter()
-            .find(|s| s.active && s.name.as_str() == name)
-            .map(|s| PreparedTypeOids {
-                bytes: &s.data.readable()[s.text_len..s.text_len + s.n_params * 4],
-            })
+        self.named(name).map(|statement| statement.parameter_types)
     }
 
-    pub(crate) fn type_inputs(&self, name: &str) -> Option<&[u8]> {
-        self.slots
-            .iter()
-            .find(|slot| slot.active && slot.name.as_str() == name)
-            .map(|slot| {
-                let start = slot.text_len + (slot.n_params + slot.n_results) * 4;
-                &slot.data.readable()[start..start + slot.input_bytes]
-            })
+    pub(crate) fn type_inputs(&self, name: &str) -> Option<BoundInputs<'_>> {
+        self.named(name).map(|statement| statement.inputs)
+    }
+
+    pub(crate) fn plan_owner(&self, name: &str) -> Option<super::type_input_plans::Owner> {
+        self.named(name).map(|statement| statement.owner)
+    }
+
+    /// Records that a Bind without parameters planned the statement.
+    pub(crate) fn set_planner_ready(&mut self, slot: usize) {
+        self.slots[slot].planner_ready = true;
+    }
+
+    /// Marks the slots bound portals still run, so a new statement never
+    /// reuses their bytes. The connection calls this before any statement
+    /// can store or close prepared statements.
+    pub(crate) fn set_portal_references(&mut self, referenced: impl Fn(usize) -> bool) {
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            slot.retained = referenced(index);
+        }
+    }
+
+    /// Retires the routine input plans of prepared statements and portals
+    /// nothing runs any more: a statement's plans stay while it is named or
+    /// a portal runs it, and a portal's while `portal_owned` says so.
+    pub(crate) fn retire_unreferenced_plans(
+        &mut self,
+        portal_owned: impl Fn(super::type_input_plans::Owner) -> bool,
+    ) {
+        let slots = &self.slots;
+        self.routine_inputs
+            .retire_unreferenced_statement_owners(|owner| {
+                slots
+                    .iter()
+                    .any(|slot| (slot.active || slot.retained) && slot.owner() == owner)
+                    || portal_owned(owner)
+            });
+    }
+
+    /// Ends a statement's name. Its routine input plans go with it unless a
+    /// portal still runs it; the connection retires those once the portal
+    /// goes.
+    fn close_slot(&mut self, index: usize) {
+        let slot = &mut self.slots[index];
+        slot.active = false;
+        if !slot.retained {
+            let owner = slot.owner();
+            self.routine_inputs.retire(owner);
+        }
+    }
+
+    /// Returns whether the statement existed.
+    pub fn remove(&mut self, name: &str) -> bool {
+        match self.find(name) {
+            Some(index) => {
+                self.close_slot(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Closes every statement, named and unnamed (`DEALLOCATE ALL`).
+    pub fn clear(&mut self) {
+        for index in 0..self.slots.len() {
+            if self.slots[index].active {
+                self.close_slot(index);
+            }
+        }
+    }
+
+    /// Forgets every statement, including those portals ran, for a new
+    /// session.
+    pub(crate) fn reset(&mut self) {
+        for slot in &mut self.slots {
+            slot.active = false;
+            slot.retained = false;
+        }
+    }
+
+    /// Gives every live statement a new plan identity (`DISCARD PLANS`):
+    /// plans cached under the old ones are no longer found and are retired
+    /// once nothing runs them.
+    pub(crate) fn renumber_plans(&mut self) -> Result<(), SqlError> {
+        let first = self.reserve_plan_ids(self.slots.len())?;
+        for (index, slot) in self.slots.iter_mut().enumerate() {
+            if slot.active {
+                slot.plan = first + index as u64;
+                slot.planner_ready = false;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn request_type_inputs(
@@ -396,10 +730,6 @@ impl SqlPreparedPool {
         Ok(id)
     }
 
-    pub(crate) fn capacity(&self) -> usize {
-        self.slots.len()
-    }
-
     pub(crate) fn transient_owner(
         &mut self,
         statement: usize,
@@ -496,61 +826,19 @@ impl SqlPreparedPool {
         Ok(super::type_input_plans::Owner::Dynamic { epoch, generation })
     }
 
-    pub(crate) fn plan_owner(&self, name: &str) -> Option<super::type_input_plans::Owner> {
+    /// The named statements `pg_prepared_statements` lists.
+    pub(crate) fn len(&self) -> usize {
         self.slots
             .iter()
-            .find(|slot| slot.active && slot.name.as_str() == name)
-            .map(|slot| super::type_input_plans::Owner::SqlPrepared(slot.plan))
+            .filter(|slot| slot.active && !slot.name.as_str().is_empty())
+            .count()
     }
 
-    /// Returns whether the statement existed.
-    pub fn remove(&mut self, name: &str) -> bool {
-        if let Some(s) = self
-            .slots
-            .iter_mut()
-            .find(|s| s.active && s.name.as_str() == name)
-        {
-            s.active = false;
-            self.routine_inputs
-                .retire(super::type_input_plans::Owner::SqlPrepared(s.plan));
-            true
-        } else {
-            false
-        }
-    }
-
-    pub fn clear(&mut self) {
-        for s in &mut self.slots {
-            if s.active {
-                self.routine_inputs
-                    .retire(super::type_input_plans::Owner::SqlPrepared(s.plan));
+    pub(crate) fn visit(&self, mut visitor: impl FnMut(PreparedStatement<'_>)) {
+        for slot in &self.slots {
+            if slot.active && !slot.name.as_str().is_empty() {
+                visitor(slot.view());
             }
-            s.active = false;
-        }
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.slots.iter().filter(|slot| slot.active).count()
-    }
-
-    pub(crate) fn visit(&self, mut visitor: impl FnMut(PreparedInfo<'_>)) {
-        for slot in self.slots.iter().filter(|slot| slot.active) {
-            let result_start = slot.text_len + slot.n_params * 4;
-            let result_end = result_start + slot.n_results * 4;
-            visitor(PreparedInfo {
-                name: slot.name.as_str(),
-                statement: core::str::from_utf8(&slot.data.readable()[..slot.text_len])
-                    .expect("prepared SQL was validated as UTF-8"),
-                parameter_types: PreparedTypeOids {
-                    bytes: &slot.data.readable()[slot.text_len..result_start],
-                },
-                prepared_at: slot.prepared_at,
-                generic_plans: slot.generic_plans,
-                custom_plans: slot.custom_plans,
-                result_types: PreparedTypeOids {
-                    bytes: &slot.data.readable()[result_start..result_end],
-                },
-            });
         }
     }
 
@@ -566,10 +854,18 @@ impl SqlPreparedPool {
         mode: crate::sql::guc::PlanCacheMode,
     ) -> PlanChoice {
         let slot = self
-            .slots
-            .iter_mut()
-            .find(|slot| slot.active && slot.name.as_str() == name)
+            .find(name)
             .expect("prepared statement was resolved before execution");
+        self.choose_plan_at(slot, mode)
+    }
+
+    /// [`Self::choose_plan`] for the statement a Bind runs.
+    pub(crate) fn choose_plan_at(
+        &mut self,
+        slot: usize,
+        mode: crate::sql::guc::PlanCacheMode,
+    ) -> PlanChoice {
+        let slot = &mut self.slots[slot];
         let custom = slot.n_params > 0
             && match mode {
                 crate::sql::guc::PlanCacheMode::ForceGenericPlan => false,
@@ -734,4 +1030,146 @@ pub(crate) fn coerce_argument<'a>(
         arena,
         sequences,
     )
+}
+
+#[cfg(all(test, not(feature = "sql-fixture-suite")))]
+mod tests {
+    use super::*;
+
+    fn pool(max_prepared: usize, max_portals: usize) -> SqlPreparedPool {
+        let mut config = Config::default_dev();
+        config.max_prepared = max_prepared;
+        config.max_portals = max_portals;
+        let mut budget = Budget::new(SqlPreparedPool::budget_bytes(&config));
+        SqlPreparedPool::new(&config, &mut budget).unwrap()
+    }
+
+    fn statement<'a>(name: &'a str, origin: PreparedOrigin, text: &'a str) -> NewPrepared<'a> {
+        NewPrepared {
+            name,
+            origin,
+            source: text,
+            text,
+            parameter_types: &[23],
+            result_types: Some(&[23]),
+            inputs: BoundInputs::Prepared(&[]),
+            kind: super::super::ProtocolStatement::Query,
+        }
+    }
+
+    #[test]
+    fn sql_and_protocol_statements_share_one_namespace() {
+        let mut pool = pool(2, 1);
+        pool.store(statement("a", PreparedOrigin::Sql, "SELECT $1"))
+            .unwrap();
+        let duplicate = pool
+            .store(statement("a", PreparedOrigin::Protocol, "SELECT 2"))
+            .unwrap_err();
+        assert_eq!(duplicate.sqlstate, sqlstate::DUPLICATE_PREPARED_STATEMENT);
+        assert_eq!(
+            duplicate.message.as_str(),
+            "prepared statement \"a\" already exists"
+        );
+        pool.store(statement("b", PreparedOrigin::Protocol, "SELECT $1 + 1"))
+            .unwrap();
+        let full = pool
+            .store(statement("c", PreparedOrigin::Sql, "SELECT 3"))
+            .unwrap_err();
+        assert_eq!(full.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
+        // The unnamed statement does not count against `max_prepared`.
+        pool.store(statement("", PreparedOrigin::Protocol, "SELECT 4"))
+            .unwrap();
+        let mut listed = Vec::new();
+        pool.visit(|prepared| listed.push((prepared.name.to_string(), prepared.origin)));
+        listed.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            listed,
+            [
+                ("a".to_string(), PreparedOrigin::Sql),
+                ("b".to_string(), PreparedOrigin::Protocol)
+            ]
+        );
+        assert_eq!(pool.named("b").unwrap().text, "SELECT $1 + 1");
+        assert!(pool.remove("a"));
+        assert!(!pool.remove("a"));
+        assert_eq!(missing("a").sqlstate, sqlstate::INVALID_SQL_STATEMENT_NAME);
+        assert_eq!(
+            missing("").message.as_str(),
+            "unnamed prepared statement does not exist"
+        );
+    }
+
+    #[test]
+    fn unnamed_statement_is_replaced_even_when_its_successor_fails() {
+        let mut pool = pool(1, 1);
+        let first = pool
+            .store(statement("", PreparedOrigin::Protocol, "SELECT 1"))
+            .unwrap();
+        let second = pool
+            .store(statement("", PreparedOrigin::Protocol, "SELECT 2"))
+            .unwrap();
+        assert_eq!(pool.statement(second).text, "SELECT 2");
+        assert!(first == second || pool.find("") == Some(second));
+        let oversized = "x".repeat(Config::default_dev().prepared_bytes + 1);
+        let failed = pool
+            .store(statement("", PreparedOrigin::Protocol, &oversized))
+            .unwrap_err();
+        assert_eq!(failed.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
+        assert!(
+            pool.find("").is_none(),
+            "PostgreSQL drops it before parsing"
+        );
+    }
+
+    #[test]
+    fn a_portal_keeps_its_closed_statement_until_it_goes() {
+        let mut pool = pool(1, 1);
+        let slot = pool
+            .store(statement("kept", PreparedOrigin::Protocol, "SELECT $1"))
+            .unwrap();
+        pool.set_portal_references(|index| index == slot);
+        assert!(pool.remove("kept"));
+        assert!(pool.find("kept").is_none());
+        // The name is free again, but the running statement's bytes are not
+        // reused while its portal is open.
+        let other = pool
+            .store(statement("kept", PreparedOrigin::Sql, "SELECT 9"))
+            .unwrap();
+        assert_ne!(other, slot);
+        assert_eq!(pool.statement(slot).text, "SELECT $1");
+        pool.set_portal_references(|_| false);
+        assert!(pool.remove("kept"));
+        assert_eq!(pool.len(), 0);
+    }
+
+    #[test]
+    fn a_statement_inside_its_query_string_is_stored_once() {
+        let mut pool = pool(1, 1);
+        let capacity = pool.slots[0].data.capacity();
+        // The query string fills the slot but for the type OIDs; its
+        // statement, a slice of it, takes no further room.
+        let mut source = "SELECT $1; ".to_string();
+        source.push_str(&"-".repeat(capacity - source.len() - 8));
+        let text = &source[..9];
+        let stored = pool
+            .store(NewPrepared {
+                source: &source,
+                ..statement("whole", PreparedOrigin::Sql, text)
+            })
+            .unwrap();
+        let prepared = pool.statement(stored);
+        assert_eq!(prepared.source, source);
+        assert_eq!(prepared.text, "SELECT $1");
+        assert_eq!(prepared.parameter_types.iter().collect::<Vec<_>>(), [23]);
+        assert!(pool.remove("whole"));
+        // A query string one byte longer exceeds `prepared_bytes`, loudly.
+        source.push('-');
+        let refused = pool
+            .store(NewPrepared {
+                source: &source,
+                ..statement("whole", PreparedOrigin::Sql, &source[..9])
+            })
+            .unwrap_err();
+        assert_eq!(refused.sqlstate, sqlstate::PROGRAM_LIMIT_EXCEEDED);
+    }
 }

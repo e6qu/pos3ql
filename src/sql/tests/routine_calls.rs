@@ -799,7 +799,10 @@ fn sorted_and_paged_projection_effects(external: bool) {
 
 #[test]
 fn query_positions_do_not_repeat_completed_projection_effects() {
-    let config = test_config("retained-query-positions");
+    let mut config = test_config("retained-query-positions");
+    // The script runs as one query string, which each of its PREPAREs keeps
+    // whole as PostgreSQL's `pg_prepared_statements.statement` shows it.
+    config.prepared_bytes = 16 << 10;
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     let mut session = ConfiguredTransactionSession::new(&config, &mut budget);

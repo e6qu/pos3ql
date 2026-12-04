@@ -135,8 +135,11 @@ impl Engine {
         let mut set_query = false;
         let (source, source_len) = match statement {
             Stmt::Select(select) => (
-                query::stream_query(select, &self.shared.storage, txid, &self.work).and_then(
-                    |stream| {
+                query::expand_outer_query_stars(select, &self.shared.storage, txid, &self.work)
+                    .and_then(|select| {
+                        query::stream_query(select, &self.shared.storage, txid, &self.work)
+                    })
+                    .and_then(|stream| {
                         set_query = select.set_body.is_some();
                         stream.map_or(Ok(None), |select| {
                             query::RetainedSelect::stream_source(
@@ -147,12 +150,19 @@ impl Engine {
                                 &self.work,
                             )
                         })
-                    },
-                ),
+                    }),
                 source_len,
             ),
             Stmt::SetQuery(set) => (
                 query::set_query_select(set, &self.work)
+                    .and_then(|select| {
+                        query::expand_outer_query_stars(
+                            select,
+                            &self.shared.storage,
+                            txid,
+                            &self.work,
+                        )
+                    })
                     .and_then(|select| {
                         query::stream_query(select, &self.shared.storage, txid, &self.work)
                     })
@@ -176,6 +186,12 @@ impl Engine {
                     .copy_query_text(copy, txid, &self.work)
                     .and_then(|text| {
                         let select = crate::sql::parser::parse_query(text, &self.work)?;
+                        let select = query::expand_outer_query_stars(
+                            select,
+                            &self.shared.storage,
+                            txid,
+                            &self.work,
+                        )?;
                         set_query = select.set_body.is_some();
                         let Some(select) =
                             query::stream_query(select, &self.shared.storage, txid, &self.work)?
@@ -409,6 +425,14 @@ impl Engine {
                     inputs.image(),
                     owner,
                     |parser| inputs.validate(parser, &self.shared.storage, txid),
+                    |statement, arena| {
+                        query::expand_outer_table_stars(
+                            statement,
+                            &self.shared.storage,
+                            txid,
+                            arena,
+                        )
+                    },
                 )
                 .map_err(stream_capacity)?;
             self.shared.storage.set_read_snapshot(source_snapshot);
@@ -628,9 +652,6 @@ impl Engine {
         conn_id: i32,
         lock_timeout_expired: bool,
     ) -> Result<StreamStep, WireFull> {
-        // A stream resumes at its read position and never restarts, so the
-        // downloads before this wait are progress, not repeated work.
-        self.statement_progressed();
         let Some(mut state) = stream.state.filter(|state| !state.suspended) else {
             return self.fail_result_stream(
                 Some(stream),
@@ -656,6 +677,11 @@ impl Engine {
                 guc,
                 responder,
             );
+        }
+        // The stream resumes at its read positions, so earlier downloads were
+        // progress, except a resumed row's re-reads, which start over.
+        if let Err(error) = self.begin_stream_row_reads(state.resumed) {
+            return self.fail_result_stream(Some(stream), error, txn, cursors, guc, responder);
         }
         txn.begin_statement_clock();
         txn.restore_statement_deadline(state.deadline);

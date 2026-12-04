@@ -12,6 +12,7 @@ mod alter_type_rebuild;
 mod array_element_comparisons;
 mod assignment_and_name_diagnostics;
 mod bound_definition_renames;
+mod bound_definitions_recovery;
 mod builtin_aggregate_resolution;
 mod builtin_argument_binding;
 mod builtin_routine_changes;
@@ -61,6 +62,7 @@ mod joined_dml_returning;
 mod key_index_marks;
 mod key_preparation;
 mod lateral_spilled_rows;
+mod missing_column_hints;
 mod nested_planner_inputs;
 mod notice_parity;
 pub(super) mod object_reads;
@@ -20362,7 +20364,8 @@ fn run_as(engine: &mut Engine, budget: &mut Budget, conn_id: i32, sql_text: &str
 fn test_pool(budget: &mut Budget) -> SqlPreparedPool {
     let mut c = Config::default_dev();
     c.max_prepared = 4;
-    c.prepared_bytes = 1024;
+    // A statement keeps the whole query string it was prepared from.
+    c.prepared_bytes = 8 << 10;
     SqlPreparedPool::new(&c, budget).unwrap()
 }
 
@@ -26248,6 +26251,71 @@ fn catalog_snapshot_rows_follow_isolation_while_object_names_remain_current() {
             "SELECT relname FROM pg_class WHERE relname IN ('orders', 'sales', 'private_orders') ORDER BY relname",
         );
         assert_eq!(data_rows(&fresh), ["sales"]);
+    }
+}
+
+/// A listing's indexes, comment, dependency rows and columns all come from
+/// the snapshot that listed the table, so a repeatable-read transaction
+/// keeps reading the objects it listed while another session changes them;
+/// read committed reads each statement's catalog. PostgreSQL 18 gives these
+/// rows for the same statements run in order.
+#[test]
+fn catalog_snapshot_indexes_comments_and_dependency_rows_follow_the_listing() {
+    let listing = "SELECT string_agg(x.relname, ',' ORDER BY x.relname), \
+                   obj_description(c.oid, 'pg_class'), \
+                   (SELECT count(*) FROM pg_depend d WHERE d.refobjid = c.oid \
+                      AND d.classid = 'pg_rewrite'::regclass), \
+                   (SELECT string_agg(a.attname, ',' ORDER BY a.attnum) FROM pg_attribute a \
+                      WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) \
+                   FROM pg_class c LEFT JOIN pg_index i ON i.indrelid = c.oid \
+                   LEFT JOIN pg_class x ON x.oid = i.indexrelid \
+                   WHERE c.relname = 'orders' GROUP BY c.oid";
+    for (isolation, expected) in [
+        ("REPEATABLE READ", "orders_id|old|1|id,note"),
+        ("READ COMMITTED", "orders_note|new|3|id,note,extra"),
+    ] {
+        let (mut engine, mut budget) = test_engine();
+        let setup = run_with(
+            &mut engine,
+            &mut budget,
+            "CREATE TABLE orders(id integer, note text); CREATE INDEX orders_id ON orders(id); \
+             COMMENT ON TABLE orders IS 'old'; CREATE VIEW orders_view AS SELECT id FROM orders",
+        );
+        assert!(!String::from_utf8_lossy(&setup).contains("ERROR"));
+        let mut transaction = TxnState::new(&mut budget, 64).unwrap();
+        let guc = GucState::new();
+        let started = run_session_transaction(
+            &mut engine,
+            &mut budget,
+            &mut transaction,
+            &guc,
+            &format!("BEGIN ISOLATION LEVEL {isolation}; {listing}"),
+        );
+        assert_eq!(data_rows(&started), ["orders_id|old|1|id,note"]);
+        let changed = run_with(
+            &mut engine,
+            &mut budget,
+            "DROP INDEX orders_id; CREATE INDEX orders_note ON orders(note); \
+             COMMENT ON TABLE orders IS 'new'; \
+             CREATE VIEW orders_view2 AS SELECT id, note FROM orders; \
+             ALTER TABLE orders ADD COLUMN extra int",
+        );
+        assert!(
+            !String::from_utf8_lossy(&changed).contains("ERROR"),
+            "{}",
+            String::from_utf8_lossy(&changed)
+        );
+        for _ in 0..2 {
+            let listed =
+                run_session_transaction(&mut engine, &mut budget, &mut transaction, &guc, listing);
+            assert_eq!(
+                data_rows(&listed),
+                [expected],
+                "{isolation}: {}",
+                String::from_utf8_lossy(&listed)
+            );
+        }
+        run_session_transaction(&mut engine, &mut budget, &mut transaction, &guc, "COMMIT");
     }
 }
 
@@ -80712,6 +80780,108 @@ fn pgoutput_apply_is_typed_transactional_and_acknowledges_only_after_commit() {
     );
 }
 
+/// A replicated change runs its replica triggers outside any statement. In
+/// object-store mode their scalar subqueries stream through external runs,
+/// which the change owns while it applies.
+#[test]
+fn replicated_changes_own_their_external_runs() {
+    use crate::pg::pginput::copy_data;
+    use crate::pg::subscription_apply::{ApplyResult, SubscriptionApply};
+
+    fn receive(
+        apply: &mut SubscriptionApply,
+        engine: &mut Engine,
+        end_lsn: u64,
+        plugin: &[u8],
+    ) -> ApplyResult {
+        let mut frame = [0_u8; 256];
+        frame[0] = b'w';
+        frame[9..17].copy_from_slice(&end_lsn.to_be_bytes());
+        frame[25..25 + plugin.len()].copy_from_slice(plugin);
+        apply
+            .receive(engine, copy_data(&frame[..25 + plugin.len()]).unwrap())
+            .unwrap()
+    }
+
+    let name = "apply-run-owner";
+    let mut config = test_config(name);
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.object_store_bucket = format!("{name}-{}", std::process::id());
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 28));
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    run_with(
+        &mut engine,
+        &mut budget,
+        "CREATE TABLE replicated (id int PRIMARY KEY, body text); \
+         CREATE TABLE replicated_audit (note text, n bigint); \
+         CREATE FUNCTION audit_replicated() RETURNS trigger LANGUAGE plpgsql AS \
+         'BEGIN INSERT INTO public.replicated_audit VALUES \
+         (TG_WHEN, (SELECT count(*) FROM public.replicated)); RETURN NEW; END'; \
+         CREATE TRIGGER replicated_before BEFORE INSERT ON replicated \
+         FOR EACH ROW EXECUTE FUNCTION audit_replicated(); \
+         CREATE TRIGGER replicated_after AFTER INSERT ON replicated \
+         FOR EACH ROW EXECUTE FUNCTION audit_replicated(); \
+         ALTER TABLE replicated ENABLE REPLICA TRIGGER replicated_before; \
+         ALTER TABLE replicated ENABLE REPLICA TRIGGER replicated_after; \
+         CREATE SUBSCRIPTION apply_changes CONNECTION \
+         'host=127.0.0.1 port=5432 user=repl dbname=publisher sslmode=disable' \
+         PUBLICATION changes WITH (connect = false, slot_name = NONE)",
+    );
+    let stream = engine.subscription_stream("apply_changes").unwrap();
+    let mut apply = SubscriptionApply::new(
+        &mut budget,
+        stream,
+        &config,
+        engine.subscription_confirmed_lsn("apply_changes").unwrap(),
+        crate::storage::SubscriptionBehavior::POSTGRESQL_18_DEFAULT,
+    )
+    .unwrap();
+    let relation = [
+        b'R', 0, 0, 0, 1, b'p', b'u', b'b', b'l', b'i', b'c', 0, b'r', b'e', b'p', b'l', b'i',
+        b'c', b'a', b't', b'e', b'd', 0, b'd', 0, 2, 1, b'i', b'd', 0, 0, 0, 0, 23, 255, 255, 255,
+        255, 0, b'b', b'o', b'd', b'y', 0, 0, 0, 0, 25, 255, 255, 255, 255,
+    ];
+    assert_eq!(
+        receive(&mut apply, &mut engine, 1, &relation),
+        ApplyResult::None
+    );
+    let mut begin = [0_u8; 21];
+    begin[0] = b'B';
+    begin[8] = 40;
+    begin[20] = 1;
+    receive(&mut apply, &mut engine, 40, &begin);
+    let insert = [
+        b'I', 0, 0, 0, 1, b'N', 0, 2, b't', 0, 0, 0, 1, b'1', b't', 0, 0, 0, 5, b'f', b'i', b'r',
+        b's', b't',
+    ];
+    receive(&mut apply, &mut engine, 40, &insert);
+    let mut commit = [0_u8; 26];
+    commit[0] = b'C';
+    commit[9] = 40;
+    commit[17] = 41;
+    assert_eq!(
+        receive(&mut apply, &mut engine, 41, &commit),
+        ApplyResult::Acknowledge {
+            flushed_lsn: 41,
+            reply_requested: false
+        }
+    );
+    assert_eq!(
+        data_rows(&run_with(
+            &mut engine,
+            &mut budget,
+            "SELECT note, n FROM replicated_audit ORDER BY note"
+        )),
+        ["AFTER|1", "BEFORE|0"]
+    );
+    drop(engine);
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
 #[test]
 fn streamed_pgoutput_and_skip_share_the_exact_durable_frontier() {
     use crate::pg::pginput::{DecodeState, copy_data, copy_data_with_state};
@@ -83450,7 +83620,7 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
     cursor
         .open(&engine.storage, table, reader_txid, &arena)
         .unwrap();
-    let selected = cursor.relation_read();
+    let selected = cursor.selected_relation();
     let read = |cursor: &mut RowCursor, engine: &Engine| {
         let row = cursor
             .next(CursorScratch::Statement, &arena, &arena, None)
@@ -83477,7 +83647,7 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
     reader.success(&mut engine, "ROLLBACK TO SAVEPOINT count_reads", false);
     let statistics = engine
         .storage
-        .relation_transaction_statistics(reader_txid, table);
+        .relation_transaction_statistics(reader_txid, selected);
     assert_eq!((statistics.seq_scan, statistics.seq_tup_read), (1, 1));
 
     writer.success(&mut engine, "DROP TABLE owned_rows", false);
@@ -83507,7 +83677,9 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
     assert_eq!(read(&mut cursor, &engine), 2);
     cursor.close();
     reader.success(&mut engine, "RELEASE SAVEPOINT count_reads; COMMIT", false);
-    let statistics = engine.storage.relation_cumulative_statistics(table);
+    let statistics = engine
+        .storage
+        .relation_cumulative_statistics(engine.storage.select_relation(table));
     assert_eq!((statistics.seq_scan, statistics.seq_tup_read), (0, 0));
 
     // Complete the reader-triggered pass first. The backup still owns the files.
@@ -83574,6 +83746,140 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
             &mut recovered,
             &mut budget,
             "SELECT replacement FROM owned_rows"
+        )),
+        ["new"],
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
+#[test]
+fn unfinished_checkpoint_owns_its_files_through_backup_deletion_and_cold_recovery() {
+    let mut config = test_config("unfinished-checkpoint-files");
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("unfinished-checkpoint-files-{}", std::process::id());
+    config.object_store_response_bytes = 1 << 20;
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.block_cache_bytes = 0;
+    config.disk_cache_bytes = 0;
+    config.checkpoint_delete_objects_per_beat = 1;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 0);
+    let mut budget = test_engine_budget(&config, 1 << 30);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut writer = ConfiguredTransactionSession::new(&config, &mut budget);
+    writer.success(
+        &mut engine,
+        "CREATE TABLE pinned_rows(original integer); INSERT INTO pinned_rows VALUES (1), (2)",
+        false,
+    );
+    engine.create_backup("pinned").unwrap();
+    let roster_key = |engine: &Engine| {
+        let table = engine.storage.find_table("public", "pinned_rows").unwrap();
+        let handle = engine
+            .storage
+            .table(table)
+            .spill_generations()
+            .handle(0)
+            .unwrap();
+        let mut hex = [0; 64];
+        handle.roster.write_key(&mut hex);
+        format!("blocks/{}", std::str::from_utf8(&hex).unwrap())
+    };
+    let old_key = roster_key(&engine);
+    // After the replacement only the backup still owns the original files.
+    writer.success(
+        &mut engine,
+        "DROP TABLE pinned_rows; CREATE TABLE pinned_rows(replacement text); \
+         INSERT INTO pinned_rows VALUES ('new')",
+        false,
+    );
+    let before: std::collections::BTreeSet<String> = namespace
+        .borrow()
+        .object_keys("blocks/")
+        .into_iter()
+        .collect();
+    // Upload the replacement and queue its manifest without publishing it.
+    {
+        let mut publisher = engine.test_publisher();
+        let checkpointer = publisher.ckpt.as_mut().unwrap();
+        for _ in 0..256 {
+            if checkpointer.manifest_publication_pending() {
+                break;
+            }
+            checkpointer
+                .checkpoint_step(
+                    &engine.storage,
+                    crate::checkpoint::CapturePriority::Ordinary,
+                )
+                .unwrap();
+        }
+        assert!(checkpointer.manifest_publication_pending());
+    }
+    let unnamed: Vec<String> = namespace
+        .borrow()
+        .object_keys("blocks/")
+        .into_iter()
+        .filter(|key| !before.contains(key))
+        .collect();
+    assert!(!unnamed.is_empty(), "the sweep uploaded unnamed files");
+
+    // Deleting the backup schedules cleanup, which waits for the publication.
+    assert!(engine.test_maintenance().delete_backup("pinned").unwrap());
+    let error = engine
+        .test_publisher()
+        .ckpt
+        .as_mut()
+        .unwrap()
+        .finish_maintenance(&engine.storage)
+        .unwrap_err();
+    assert!(
+        error.message.as_str().contains("unpublished checkpoint"),
+        "{}",
+        error.message.as_str()
+    );
+    for key in unnamed.iter().chain([&old_key]) {
+        assert!(namespace.borrow().object_bytes(key).is_some(), "{key}");
+    }
+
+    // Paced beats publish the manifest and only then delete unowned files.
+    let pending = |engine: &Engine| {
+        let publisher = engine.test_publisher();
+        let checkpointer = publisher.ckpt.as_ref().unwrap();
+        checkpointer.manifest_publication_pending()
+            || checkpointer.maintenance_pending(&engine.storage)
+    };
+    for _ in 0..512 {
+        if !pending(&engine) {
+            break;
+        }
+        // The reactor advances request completions between beats.
+        engine
+            .test_publisher()
+            .ckpt
+            .as_mut()
+            .unwrap()
+            .advance_background_io(std::time::Instant::now());
+        assert!(!engine.checkpoint_beat().failed());
+    }
+    assert!(!pending(&engine));
+    let new_key = roster_key(&engine);
+    assert!(unnamed.contains(&new_key));
+    assert!(namespace.borrow().object_bytes(&new_key).is_some());
+    assert!(namespace.borrow().object_bytes(&old_key).is_none());
+
+    drop((writer, engine));
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+    let mut budget = test_engine_budget(&config, 1 << 30);
+    let mut recovered = Engine::new(&config, &mut budget).unwrap();
+    assert_eq!(
+        data_rows(&run_with(
+            &mut recovered,
+            &mut budget,
+            "SELECT replacement FROM pinned_rows"
         )),
         ["new"],
     );
@@ -97399,6 +97705,7 @@ fn type_reference_moves_sequence_programs_require_session_execution() {
             &[],
             &[],
             |_| Ok(()),
+            Ok,
         )
         .unwrap();
         assert_eq!(
@@ -97423,6 +97730,7 @@ fn type_reference_moves_sequence_programs_require_session_execution() {
             &[],
             &[],
             |_| Ok(()),
+            Ok,
         )
         .unwrap();
         assert_eq!(
@@ -97441,6 +97749,7 @@ fn type_reference_moves_sequence_programs_require_session_execution() {
             &[],
             &[],
             |_| Ok(()),
+            Ok,
         )
         .unwrap();
         assert_eq!(
@@ -104447,4 +104756,242 @@ fn a_statement_rerun_after_the_memtable_wait_repeats_no_sequence_value_or_notice
     drop(session);
     drop(engine);
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}
+
+/// An object-store configuration whose every commit publishes its own batch.
+fn published_commit_config(name: &str) -> Config {
+    let mut config = test_config(name);
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("{name}-{}", std::process::id());
+    config.object_store_response_bytes = 1 << 20;
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.wal_upload_buffer_bytes = 1 << 20;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    config
+}
+
+/// The newest published commit batch's full key.
+fn newest_commit_batch(namespace: &crate::object_store::sim::SimNamespaceHandle) -> String {
+    namespace
+        .borrow()
+        .keys()
+        .filter(|key| key.contains("commits/") && key.ends_with(".batch"))
+        .max()
+        .expect("a commit batch is published")
+        .to_string()
+}
+
+#[test]
+fn cold_recovery_refuses_damaged_commit_batches_before_accepting_writes() {
+    let config = published_commit_config("damaged-commit-batch");
+    let namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 41);
+    let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 28));
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    for statement in [
+        "CREATE TABLE damaged (id int, note text)",
+        "INSERT INTO damaged VALUES (1, 'kept')",
+    ] {
+        let output = run_with(&mut engine, &mut budget, statement);
+        assert!(!message_types(&output).contains(&b'E'), "{statement}");
+    }
+    drop(engine);
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+
+    let key = newest_commit_batch(&namespace);
+    let original = namespace.borrow().object_bytes(&key).unwrap().to_vec();
+    let total = 24 + u32::from_le_bytes(original[4..8].try_into().unwrap()) as usize;
+    assert!(total > 24 && total <= original.len());
+    let reframed = |mut bytes: Vec<u8>| {
+        let crc = crate::wal::crc32c::crc32c(&bytes[4..total]);
+        bytes[..4].copy_from_slice(&crc.to_le_bytes());
+        bytes
+    };
+    let mut flipped = original.clone();
+    flipped[total - 1] ^= 0x5a;
+    let mut moved = original.clone();
+    let first_lsn = u64::from_le_bytes(moved[8..16].try_into().unwrap());
+    moved[8..16].copy_from_slice(&(first_lsn + 1).to_le_bytes());
+    let mut repeated = original.clone();
+    repeated.extend_from_slice(&original[..total]);
+    let damages: [(Vec<u8>, &str); 5] = [
+        (flipped.clone(), "commit batch record fails its checksum"),
+        (
+            original[..original.len() - 3].to_vec(),
+            "commit batch ends inside a WAL record",
+        ),
+        (
+            reframed(moved),
+            "commit batch does not start at its first LSN",
+        ),
+        (repeated, "commit batch records are out of LSN order"),
+        (reframed(flipped), "commit batch does not match its digest"),
+    ];
+    for (damaged, expected) in damages {
+        namespace.borrow_mut().overwrite_bytes(&key, &damaged);
+        let before = namespace
+            .borrow()
+            .keys()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 28));
+        let error = Engine::new(&config, &mut budget)
+            .err()
+            .expect("a damaged commit batch must refuse startup");
+        assert!(
+            matches!(
+                error,
+                EngineSetupError::Checkpoint(crate::checkpoint::CheckpointSetupError::Corrupt(
+                    message
+                )) if message == expected
+            ),
+            "{expected}: {error:?}"
+        );
+        let saved = namespace.borrow();
+        assert_eq!(
+            saved.keys().map(str::to_string).collect::<Vec<_>>(),
+            before,
+            "{expected}: a refused startup publishes nothing"
+        );
+        assert_eq!(saved.object_bytes(&key), Some(damaged.as_slice()));
+        drop(saved);
+        std::fs::remove_dir_all(&config.data_dir).unwrap();
+    }
+
+    namespace.borrow_mut().overwrite_bytes(&key, &original);
+    let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 28));
+    let mut recovered = Engine::new(&config, &mut budget).unwrap();
+    assert_eq!(
+        data_rows(&run_with(
+            &mut recovered,
+            &mut budget,
+            "SELECT id, note FROM damaged"
+        )),
+        ["1|kept"]
+    );
+    drop(recovered);
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+}
+
+#[test]
+fn cold_recovery_refuses_a_local_journal_from_another_history() {
+    let published = published_commit_config("stale-journal-published");
+    let other = published_commit_config("stale-journal-other");
+    for (config, value) in [(&published, 1), (&other, 2)] {
+        let mut budget = test_engine_budget(config, test_engine_budget_bytes(1 << 28));
+        let mut engine = Engine::new(config, &mut budget).unwrap();
+        for statement in [
+            "CREATE TABLE timeline (id int)".to_string(),
+            format!("INSERT INTO timeline VALUES ({value})"),
+        ] {
+            let output = run_with(&mut engine, &mut budget, &statement);
+            assert!(!message_types(&output).contains(&b'E'), "{statement}");
+        }
+        drop(engine);
+    }
+    let namespace = crate::object_store::sim::open_namespace(&published.object_store_bucket, 43);
+    let before = namespace
+        .borrow()
+        .keys()
+        .map(str::to_string)
+        .collect::<Vec<_>>();
+    // The published bucket's own disk is replaced by the other history's.
+    std::fs::copy(
+        format!("{}/journal.wal", other.data_dir),
+        format!("{}/journal.wal", published.data_dir),
+    )
+    .unwrap();
+    let mut budget = test_engine_budget(&published, test_engine_budget_bytes(1 << 28));
+    let error = Engine::new(&published, &mut budget)
+        .err()
+        .expect("a journal from another history must refuse startup");
+    assert!(
+        matches!(
+            error,
+            EngineSetupError::Checkpoint(crate::checkpoint::CheckpointSetupError::StaleJournal(_))
+        ),
+        "{error:?}"
+    );
+    assert!(error.to_string().contains("stale local journal"), "{error}");
+    assert_eq!(
+        namespace
+            .borrow()
+            .keys()
+            .map(str::to_string)
+            .collect::<Vec<_>>(),
+        before,
+        "a refused startup publishes nothing"
+    );
+
+    // Without the stale disk, the bucket's history recovers whole.
+    std::fs::remove_dir_all(&published.data_dir).unwrap();
+    let mut budget = test_engine_budget(&published, test_engine_budget_bytes(1 << 28));
+    let mut recovered = Engine::new(&published, &mut budget).unwrap();
+    assert_eq!(
+        data_rows(&run_with(
+            &mut recovered,
+            &mut budget,
+            "SELECT id FROM timeline"
+        )),
+        ["1"]
+    );
+    drop(recovered);
+    for config in [&published, &other] {
+        crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+        let _ = std::fs::remove_dir_all(&config.data_dir);
+    }
+}
+
+#[test]
+fn lost_commit_replies_resolve_to_all_changes_or_none() {
+    let config = published_commit_config("lost-commit-reply");
+    let mut budget = test_engine_budget(&config, (1 << 29) + (96 << 20));
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut setup = ConfiguredTransactionSession::new(&config, &mut budget);
+    setup.success(
+        &mut engine,
+        "CREATE TABLE replies (id int, note text)",
+        false,
+    );
+
+    // The client vanished before COMMIT: its connection rolls back, so
+    // neither row exists anywhere.
+    let mut abandoned =
+        ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(2);
+    abandoned.success(&mut engine, "BEGIN", false);
+    abandoned.success(&mut engine, "INSERT INTO replies VALUES (1, 'none')", false);
+    abandoned.success(&mut engine, "INSERT INTO replies VALUES (2, 'none')", false);
+    engine.rollback_txn(&mut abandoned.transaction, &abandoned.guc);
+
+    // The client vanished after COMMIT was staged: the server finishes the
+    // detached commit, so both rows survive the loss of the local disk.
+    engine.enable_async_durability();
+    let mut detached =
+        ConfiguredTransactionSession::new(&config, &mut budget).with_connection_id(3);
+    detached.success(&mut engine, "BEGIN", false);
+    detached.success(&mut engine, "INSERT INTO replies VALUES (3, 'all')", false);
+    detached.success(&mut engine, "INSERT INTO replies VALUES (4, 'all')", false);
+    stage_without_publication(&mut engine, &mut detached, "COMMIT");
+    engine.commit_wal().unwrap();
+    engine
+        .finish_pending_transaction(&mut detached.transaction, &detached.guc)
+        .unwrap();
+    drop(engine);
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+
+    let mut budget = test_engine_budget(&config, (1 << 29) + (96 << 20));
+    let mut recovered = Engine::new(&config, &mut budget).unwrap();
+    assert_eq!(
+        data_rows(&run_with(
+            &mut recovered,
+            &mut budget,
+            "SELECT id, note FROM replies ORDER BY id"
+        )),
+        ["3|all", "4|all"]
+    );
+    drop(recovered);
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
 }

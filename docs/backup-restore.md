@@ -53,7 +53,9 @@ is still kept, even though restore rejects it without a completion record.
 Cleanup scans reader-owned roots, saved manifest records and row rosters in
 batches.
 It validates every saved manifest before listing blocks for deletion.
-Capacity exhaustion stops cleanup before any deletion.
+Capacity exhaustion stops cleanup before any deletion. Files a checkpoint has
+uploaded but not yet named in a published manifest are never deleted: cleanup
+waits until that publication finishes.
 
 `--delete-backup` removes the completion record first and the manifest last.
 The command runs saved-file and journal cleanup against the remaining manifests

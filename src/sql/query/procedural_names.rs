@@ -33,14 +33,27 @@ use super::QueryScope;
 struct Level<'s, 'a> {
     scope: Option<&'s QueryScope<'a>>,
     parent: Option<&'s Level<'s, 'a>>,
+    /// A query level, whose FROM items a nested query's `name.*` may name;
+    /// false only for the statement level outside any query.
+    query: bool,
 }
 
-impl Level<'_, '_> {
+impl<'s, 'a> Level<'s, 'a> {
     /// The statement level, outside any FROM clause.
     const fn root() -> Self {
         Self {
             scope: None,
             parent: None,
+            query: false,
+        }
+    }
+
+    /// A query level reading `scope`, inside `parent`.
+    const fn query(scope: Option<&'s QueryScope<'a>>, parent: Option<&'s Level<'s, 'a>>) -> Self {
+        Self {
+            scope,
+            parent,
+            query: true,
         }
     }
 
@@ -112,6 +125,22 @@ struct Check<'a, 's> {
     /// reference as written: the pass analysis runs on a statement before
     /// its execution binds the variables.
     wildcards_only: bool,
+    pass: Pass,
+    /// The probe met a nested query's `name.*`.
+    nested_star: core::cell::Cell<bool>,
+}
+
+/// What a walk over a statement does.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pass {
+    /// Binds PL/pgSQL variables, and expands nested `name.*`.
+    Procedural,
+    /// Only finds whether a nested query has a `name.*` select item, without
+    /// resolving any FROM schema.
+    Probe,
+    /// Only expands nested `name.*` select items naming an enclosing
+    /// query's FROM item.
+    OuterStars,
 }
 
 /// Applies `plpgsql.variable_conflict` to `statement`: reports the first
@@ -133,6 +162,8 @@ pub(crate) fn bind_statement<'a>(
         variables,
         detached: core::cell::Cell::new(None),
         wildcards_only: false,
+        pass: Pass::Procedural,
+        nested_star: core::cell::Cell::new(false),
     }
     .statement(statement)
     .map_err(|Failure(error)| error)
@@ -154,6 +185,8 @@ pub(crate) fn bind_expression<'a>(
         variables,
         detached: core::cell::Cell::new(None),
         wildcards_only: false,
+        pass: Pass::Procedural,
+        nested_star: core::cell::Cell::new(false),
     }
     .expression(expression, &Level::root())
     .map_err(|Failure(error)| error)
@@ -176,6 +209,8 @@ pub(crate) fn bind_variable_wildcards<'a>(
         variables,
         detached: core::cell::Cell::new(None),
         wildcards_only: true,
+        pass: Pass::Procedural,
+        nested_star: core::cell::Cell::new(false),
     }
     .statement(statement)
     .map_err(|Failure(error)| error)
@@ -196,9 +231,78 @@ pub(crate) fn bind_expression_wildcards<'a>(
         variables,
         detached: core::cell::Cell::new(None),
         wildcards_only: true,
+        pass: Pass::Procedural,
+        nested_star: core::cell::Cell::new(false),
     }
     .expression(expression, &Level::root())
     .map_err(|Failure(error)| error)
+}
+
+/// Expands each `name.*` select item of a nested query that names a FROM
+/// item of an enclosing query, not one of its own, into that item's columns
+/// as outer references, as PostgreSQL's parse analysis does. A statement
+/// without such an item is returned as given, after a walk that resolves
+/// nothing.
+pub(crate) fn expand_outer_table_stars<'a>(
+    statement: &'a Stmt<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<&'a Stmt<'a>, SqlError> {
+    outer_stars(storage, txid, arena, |check| check.statement(statement))
+}
+
+/// [`expand_outer_table_stars`] for a query.
+pub(crate) fn expand_outer_query_stars<'a>(
+    select: &'a Select<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<&'a Select<'a>, SqlError> {
+    outer_stars(storage, txid, arena, |check| {
+        check.select(select, &Level::root())
+    })
+}
+
+/// Runs `walk` as the probe, then, when it met a nested `name.*`, as the
+/// expansion; the probe resolves and allocates nothing.
+fn outer_stars<'a, T: Copy>(
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    walk: impl Fn(&Check<'a, '_>) -> Bound<T>,
+) -> Result<T, SqlError> {
+    let check = |pass| Check {
+        storage,
+        txid,
+        arena,
+        variables: &crate::sql::eval::NoColumns,
+        detached: core::cell::Cell::new(None),
+        wildcards_only: true,
+        pass,
+        nested_star: core::cell::Cell::new(false),
+    };
+    let probe = check(Pass::Probe);
+    let unchanged = walk(&probe).map_err(|Failure(error)| error)?;
+    if !probe.nested_star.get() {
+        return Ok(unchanged);
+    }
+    walk(&check(Pass::OuterStars)).map_err(|Failure(error)| error)
+}
+
+/// [`keep`] for a query level, whose rebuilt copy keeps the original's
+/// identity, by which errors find their position and `EXPLAIN ANALYZE`
+/// counts its operators.
+fn keep_select<'a>(
+    original: &'a Select<'a>,
+    mut rebuilt: Select<'a>,
+    changed: bool,
+    arena: &'a Arena,
+) -> Bound<&'a Select<'a>> {
+    if changed {
+        rebuilt.instrument_origin = Some(original.instrument_identity());
+    }
+    keep(original, rebuilt, changed, arena)
 }
 
 /// The rebuilt value, or the original when nothing inside it changed.
@@ -215,6 +319,15 @@ impl<'a: 's, 's> Check<'a, 's> {
     /// its error and any position it recorded are discarded here.
     fn quietly<T>(&self, resolve: impl FnOnce() -> Result<T, SqlError>) -> Option<T> {
         crate::sql::error_position::preserving_pending(|| resolve().ok())
+    }
+
+    /// A level's FROM schema, which the probe for nested `name.*` never
+    /// resolves.
+    fn resolved<T>(&self, resolve: impl FnOnce() -> Result<T, SqlError>) -> Option<T> {
+        if self.pass == Pass::Probe {
+            return None;
+        }
+        self.quietly(resolve)
     }
 
     fn statement(&self, statement: &'a Stmt<'a>) -> Bound<&'a Stmt<'a>> {
@@ -259,6 +372,20 @@ impl<'a: 's, 's> Check<'a, 's> {
                     self.arena.alloc(Stmt::Merge(*rebuilt))?
                 }
             }
+            Stmt::Explain {
+                options,
+                statement: explained,
+            } => {
+                let rebuilt = self.statement(explained)?;
+                if core::ptr::eq(rebuilt, *explained) {
+                    statement
+                } else {
+                    self.arena.alloc(Stmt::Explain {
+                        options: *options,
+                        statement: rebuilt,
+                    })?
+                }
+            }
             Stmt::With {
                 ctes,
                 statement: main,
@@ -301,11 +428,9 @@ impl<'a: 's, 's> Check<'a, 's> {
         if let Some(copy) = rows {
             rebuilt.rows = copy;
         }
-        if let Some(scope) = self.dml_scope(insert.table, insert.alias, None) {
-            let target = Level {
-                scope: Some(&scope),
-                parent: None,
-            };
+        let scope = self.dml_scope(insert.table, insert.alias, None);
+        if scope.is_some() || self.pass == Pass::Probe {
+            let target = Level::query(scope.as_ref(), None);
             if let Some(conflict) = insert.on_conflict {
                 let mut conflict_changed = false;
                 let update = conflict
@@ -378,13 +503,11 @@ impl<'a: 's, 's> Check<'a, 's> {
     }
 
     fn update(&self, update: &'a Update<'a>) -> Bound<&'a Update<'a>> {
-        let Some(scope) = self.dml_scope(update.table, update.alias, update.from) else {
+        let scope = self.dml_scope(update.table, update.alias, update.from);
+        if scope.is_none() && self.pass != Pass::Probe {
             return Ok(update);
-        };
-        let target = Level {
-            scope: Some(&scope),
-            parent: None,
-        };
+        }
+        let target = Level::query(scope.as_ref(), None);
         let mut rebuilt = *update;
         let mut changed = false;
         if let Some(from) = update.from {
@@ -397,13 +520,11 @@ impl<'a: 's, 's> Check<'a, 's> {
     }
 
     fn delete(&self, delete: &'a Delete<'a>) -> Bound<&'a Delete<'a>> {
-        let Some(scope) = self.dml_scope(delete.table, delete.alias, delete.using) else {
+        let scope = self.dml_scope(delete.table, delete.alias, delete.using);
+        if scope.is_none() && self.pass != Pass::Probe {
             return Ok(delete);
-        };
-        let target = Level {
-            scope: Some(&scope),
-            parent: None,
-        };
+        }
+        let target = Level::query(scope.as_ref(), None);
         let mut rebuilt = *delete;
         let mut changed = false;
         if let Some(using) = delete.using {
@@ -425,15 +546,15 @@ impl<'a: 's, 's> Check<'a, 's> {
     ) -> Bound<&'a crate::sql::ast::Merge<'a>> {
         use crate::sql::ast::{MergeSourceAction, MergeTargetAction, MergeWhen};
         let mut changed = false;
-        let source = self.table(merge.source, &Level::root(), &mut changed)?;
+        let source = self.table(merge.source, &Level::root(), &mut changed, None)?;
         let source_from: &'a FromClause<'a> = self.arena.alloc(FromClause {
             base: source,
             joins: &[],
         })?;
-        let (Some(both), Some(target_only), Some(source_only)) = (
+        let scopes = (
             self.dml_scope(merge.target, merge.target_alias, Some(source_from)),
             self.dml_scope(merge.target, merge.target_alias, None),
-            self.quietly(|| {
+            self.resolved(|| {
                 QueryScope::resolve_schema(
                     self.storage,
                     source_from,
@@ -442,15 +563,17 @@ impl<'a: 's, 's> Check<'a, 's> {
                     Some(self.variables),
                 )
             }),
-        ) else {
+        );
+        if self.pass != Pass::Probe
+            && (scopes.0.is_none() || scopes.1.is_none() || scopes.2.is_none())
+        {
             return Ok(merge);
-        };
-        let level = |scope| Level {
-            scope: Some(scope),
-            parent: None,
-        };
-        let (both, target_only, source_only) =
-            (level(&both), level(&target_only), level(&source_only));
+        }
+        let (both, target_only, source_only) = (
+            Level::query(scopes.0.as_ref(), None),
+            Level::query(scopes.1.as_ref(), None),
+            Level::query(scopes.2.as_ref(), None),
+        );
         let mut rebuilt = *merge;
         rebuilt.source = source;
         rebuilt.on = self.expression(merge.on, &both)?;
@@ -518,7 +641,7 @@ impl<'a: 's, 's> Check<'a, 's> {
         alias: Option<&'a str>,
         extra: Option<&'a FromClause<'a>>,
     ) -> Option<QueryScope<'s>> {
-        self.quietly(|| {
+        self.resolved(|| {
             super::dependencies::dml_dependency_scope(
                 self.storage,
                 target,
@@ -608,6 +731,13 @@ impl<'a: 's, 's> Check<'a, 's> {
 
     fn expression(&self, expression: &'a Expr<'a>, level: &Level<'_, 's>) -> Bound<&'a Expr<'a>> {
         crate::sql::ast::rewrite_expression(expression, self.arena, &mut |node| match node {
+            Expr::Subquery(_)
+            | Expr::Exists(_)
+            | Expr::ArraySubquery(_)
+            | Expr::RowSubquery { .. }
+            | Expr::InSubquery { .. }
+            | Expr::QuantifiedSubquery { .. } => self.subquery_node(node, level),
+            _ if self.pass != Pass::Procedural => Ok(None),
             Expr::Column { qualifier, name } => self.reference(node, *qualifier, name, level),
             Expr::Field {
                 base:
@@ -688,6 +818,17 @@ impl<'a: 's, 's> Check<'a, 's> {
             }
             // `name.*` of a row variable elsewhere is its whole value.
             Expr::WholeRow(name) => self.row_variable_star(name, level),
+            _ => Ok(None),
+        })
+    }
+
+    /// A subquery expression, its query walked as a level inside `level`.
+    fn subquery_node(
+        &self,
+        node: &'a Expr<'a>,
+        level: &Level<'_, 's>,
+    ) -> Bound<Option<&'a Expr<'a>>> {
+        match node {
             Expr::Subquery(select) => self.subquery(select, level, Expr::Subquery),
             Expr::Exists(select) => self.subquery(select, level, Expr::Exists),
             Expr::ArraySubquery(select) => self.subquery(select, level, Expr::ArraySubquery),
@@ -738,7 +879,7 @@ impl<'a: 's, 's> Check<'a, 's> {
                 )
             }
             _ => Ok(None),
-        })
+        }
     }
 
     fn subquery(
@@ -816,6 +957,10 @@ impl<'a: 's, 's> Check<'a, 's> {
         level: &Level<'_, 's>,
         changed: &mut bool,
     ) -> Bound<&'a [SelectItem<'a>]> {
+        if let Some(expanded) = self.outer_stars(items, level)? {
+            *changed = true;
+            return self.items(expanded, level, changed);
+        }
         let mut rebuilt: Option<&'a mut [SelectItem<'a>]> = None;
         for (index, item) in items.iter().enumerate() {
             let new = match item {
@@ -852,6 +997,83 @@ impl<'a: 's, 's> Check<'a, 's> {
             }
             None => items,
         })
+    }
+
+    /// `items` with each `name.*` that names no FROM item of `level` but one
+    /// of an enclosing query replaced by that item's columns, qualified by
+    /// `name`; `None` when there is none. The probe only notes such an item.
+    fn outer_stars(
+        &self,
+        items: &'a [SelectItem<'a>],
+        level: &Level<'_, 's>,
+    ) -> Bound<Option<&'a [SelectItem<'a>]>> {
+        let Some(enclosing) = level.parent.filter(|parent| parent.query) else {
+            return Ok(None);
+        };
+        if !items
+            .iter()
+            .any(|item| matches!(item, SelectItem::TableWildcard(_)))
+        {
+            return Ok(None);
+        }
+        if self.pass == Pass::Probe {
+            self.nested_star.set(true);
+            return Ok(None);
+        }
+        let names = |scope: &QueryScope<'_>, name: &str| {
+            self.quietly(|| scope.qualified_star_columns(name))
+        };
+        let mut expanded: Option<crate::mem::arena::ArenaList<'a, SelectItem<'a>>> = None;
+        for (index, item) in items.iter().enumerate() {
+            let source = match item {
+                SelectItem::TableWildcard(name)
+                    if level.scope.is_none_or(|scope| names(scope, name).is_none())
+                        && self.variables.whole_row_type(name).is_none() =>
+                {
+                    let mut current = Some(enclosing);
+                    let mut found = None;
+                    while let Some(candidate) = current {
+                        if let Some(scope) = candidate.scope
+                            && let Some(width) = names(scope, name)
+                        {
+                            found = Some((scope, *name, width));
+                            break;
+                        }
+                        current = candidate.parent;
+                    }
+                    found
+                }
+                _ => None,
+            };
+            let Some((scope, name, width)) = source else {
+                if let Some(list) = expanded.as_mut() {
+                    list.push(*item)?;
+                }
+                continue;
+            };
+            let list = match expanded.as_mut() {
+                Some(list) => list,
+                None => {
+                    let mut list = crate::mem::arena::ArenaList::new(self.arena);
+                    for earlier in &items[..index] {
+                        list.push(*earlier)?;
+                    }
+                    expanded.insert(list)
+                }
+            };
+            for column in 0..width {
+                let entry = scope.qualified_star_entry(name, column).map_err(Failure)?;
+                let column = self.arena.alloc_str(scope.output_name(entry))?;
+                list.push(SelectItem::Expr {
+                    expression: self.arena.alloc(Expr::Column {
+                        qualifier: Some(name),
+                        name: column,
+                    })?,
+                    alias: None,
+                })?;
+            }
+        }
+        Ok(expanded.map(|list| list.as_slice()))
     }
 
     /// The rebuilt `(expression).*` select item, or `None` when unchanged.
@@ -1010,21 +1232,30 @@ impl<'a: 's, 's> Check<'a, 's> {
         }
     }
 
+    /// A FROM item's subquery and function arguments. `preceding` is the
+    /// query whose FROM items before this one a `LATERAL` subquery reads.
     fn table(
         &self,
         table: TableRef<'a>,
         parent: &Level<'_, 's>,
         changed: &mut bool,
+        preceding: Option<&'a Select<'a>>,
     ) -> Bound<TableRef<'a>> {
         let mut rebuilt = table;
         if let Some(subquery) = table.subquery {
-            // A LATERAL subquery may name the FROM items beside it, which
-            // this pass does not resolve; it keeps reading the row.
+            // A LATERAL subquery may name the FROM items before it. Variable
+            // binding does not resolve them, and keeps reading the row; the
+            // outer-star passes read them as a level enclosing the subquery.
             let outer = self.detached.get();
             if !table.lateral {
                 self.detached.set(Some(outer.unwrap_or(&[])));
             }
-            let new = self.select(subquery, parent);
+            let preceding = (table.lateral && self.pass != Pass::Procedural)
+                .then(|| preceding.and_then(|owner| self.level_scope(owner)));
+            let beside = preceding
+                .as_ref()
+                .map(|scope| Level::query(scope.as_ref(), Some(parent)));
+            let new = self.select(subquery, beside.as_ref().unwrap_or(parent));
             self.detached.set(outer);
             let new = new?;
             *changed |= !core::ptr::eq(new, subquery);
@@ -1045,22 +1276,37 @@ impl<'a: 's, 's> Check<'a, 's> {
         changed: &mut bool,
     ) -> Bound<&'a FromClause<'a>> {
         let mut from_changed = false;
-        let rebuilt = self.join_sources(*from, parent, &mut from_changed)?;
+        let rebuilt = self.join_sources(*from, parent, &mut from_changed, None)?;
         *changed |= from_changed;
         keep(from, rebuilt, from_changed, self.arena)
     }
 
+    /// The FROM items of `owner`, when they belong to a query level whose
+    /// `LATERAL` subqueries may read the items before them.
     fn join_sources(
         &self,
         from: FromClause<'a>,
         parent: &Level<'_, 's>,
         changed: &mut bool,
+        owner: Option<&'a Select<'a>>,
     ) -> Bound<FromClause<'a>> {
-        let base = self.table(from.base, parent, changed)?;
+        let base = self.table(from.base, parent, changed, None)?;
         let mut joins: Option<&'a mut [Join<'a>]> = None;
         for (index, join) in from.joins.iter().enumerate() {
             let mut join_changed = false;
-            let table = self.table(join.table, parent, &mut join_changed)?;
+            let preceding = match owner {
+                Some(owner) if join.table.lateral && self.pass == Pass::OuterStars => {
+                    Some(&*self.arena.alloc(Select {
+                        from: Some(FromClause {
+                            base: from.base,
+                            joins: &from.joins[..index],
+                        }),
+                        ..*owner
+                    })?)
+                }
+                _ => None,
+            };
+            let table = self.table(join.table, parent, &mut join_changed, preceding)?;
             if join_changed {
                 let copy = match joins.as_deref_mut() {
                     Some(copy) => copy,
@@ -1079,6 +1325,41 @@ impl<'a: 's, 's> Check<'a, 's> {
         })
     }
 
+    /// The FROM schema of `select`, or `None` when it does not resolve (the
+    /// statement's own analysis reports that) or the pass is the probe.
+    fn level_scope(&self, select: &'a Select<'a>) -> Option<QueryScope<'s>> {
+        self.resolved(|| {
+            let select = match self.detached.get() {
+                Some(earlier) if !earlier.is_empty() => {
+                    // The earlier queries of the enclosing clause
+                    // resolve this level's FROM items.
+                    let mut with = crate::mem::arena::ArenaList::new(self.arena);
+                    for cte in earlier.iter().chain(select.with) {
+                        with.push(*cte).map_err(|_| super::arena_full())?;
+                    }
+                    &*self
+                        .arena
+                        .alloc(Select {
+                            with: with.as_slice(),
+                            ..*select
+                        })
+                        .map_err(|_| super::arena_full())?
+                }
+                _ => select,
+            };
+            let select = super::expand_ctes(select, self.storage, self.txid, self.arena)?;
+            let from = select.from.as_ref().expect("expansion keeps FROM");
+            let from = super::cte::expand_from_schema(from, self.storage, self.txid, self.arena)?;
+            QueryScope::resolve_schema(
+                self.storage,
+                from,
+                self.txid,
+                self.arena,
+                Some(self.variables),
+            )
+        })
+    }
+
     /// One query level, in PostgreSQL's analysis order: WITH, FROM, the
     /// output list, WHERE, HAVING, ORDER BY, GROUP BY, DISTINCT ON, LIMIT
     /// and OFFSET.
@@ -1091,11 +1372,12 @@ impl<'a: 's, 's> Check<'a, 's> {
             let new = self.set_tree(body, parent)?;
             changed |= !core::ptr::eq(new, body);
             rebuilt.set_body = Some(new);
-            return keep(select, rebuilt, changed, self.arena);
+            return keep_select(select, rebuilt, changed, self.arena);
         }
         let scope = match &select.from {
             Some(from) => {
-                rebuilt.from = Some(self.join_sources(*from, parent, &mut changed)?);
+                rebuilt.from =
+                    Some(self.join_sources(*from, parent, &mut changed, Some(select))?);
                 // The level's FROM schema is that of its rebuilt items, whose
                 // derived tables may expand variables.
                 let select: &'a Select<'a> = if changed {
@@ -1106,49 +1388,17 @@ impl<'a: 's, 's> Check<'a, 's> {
                 } else {
                     select
                 };
-                let expanded = self.quietly(|| {
-                    let select = match self.detached.get() {
-                        Some(earlier) if !earlier.is_empty() => {
-                            // The earlier queries of the enclosing clause
-                            // resolve this level's FROM items.
-                            let mut with = crate::mem::arena::ArenaList::new(self.arena);
-                            for cte in earlier.iter().chain(select.with) {
-                                with.push(*cte).map_err(|_| super::arena_full())?;
-                            }
-                            &*self
-                                .arena
-                                .alloc(Select {
-                                    with: with.as_slice(),
-                                    ..*select
-                                })
-                                .map_err(|_| super::arena_full())?
-                        }
-                        _ => select,
-                    };
-                    let select = super::expand_ctes(select, self.storage, self.txid, self.arena)?;
-                    let from = select.from.as_ref().expect("expansion keeps FROM");
-                    let from =
-                        super::cte::expand_from_schema(from, self.storage, self.txid, self.arena)?;
-                    QueryScope::resolve_schema(
-                        self.storage,
-                        from,
-                        self.txid,
-                        self.arena,
-                        Some(self.variables),
-                    )
-                });
+                let expanded = self.level_scope(select);
                 match expanded {
                     Some(scope) => Some(scope),
+                    None if self.pass == Pass::Probe => None,
                     // The statement's own analysis reports this level.
-                    None => return keep(select, rebuilt, changed, self.arena),
+                    None => return keep_select(select, rebuilt, changed, self.arena),
                 }
             }
             None => None,
         };
-        let level = Level {
-            scope: scope.as_ref(),
-            parent: Some(parent),
-        };
+        let level = Level::query(scope.as_ref(), Some(parent));
         if let Some(from) = rebuilt.from {
             let mut joins: Option<&'a mut [Join<'a>]> = None;
             for (index, join) in from.joins.iter().enumerate() {
@@ -1205,7 +1455,7 @@ impl<'a: 's, 's> Check<'a, 's> {
         rebuilt.distinct_on = self.expressions(select.distinct_on, &level, &mut changed)?;
         rebuilt.limit = self.optional(select.limit, &level, &mut changed)?;
         rebuilt.offset = self.optional(select.offset, &level, &mut changed)?;
-        keep(select, rebuilt, changed, self.arena)
+        keep_select(select, rebuilt, changed, self.arena)
     }
 }
 

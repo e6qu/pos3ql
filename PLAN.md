@@ -127,8 +127,8 @@ Each PR completes a related set of behavior and its tests.
 
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
-| 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | In progress | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | Not started | — |
+| 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (refusals that guarded internal figures removed; executor, message and catalog gaps open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -199,34 +199,13 @@ schema changes, commits and maintenance continue; cleanup never removes
 anything a reader or backup still needs. This is a prerequisite for several
 CPU workers.
 
-**Remaining:**
-
-- [ ] Catalog reads after listing an object refer to that same object
-  (columns, indexes, comments, repeated dependency rows); unfinished edits stay
-  private; an old listing and a current name lookup split as in PostgreSQL (an
-  older report lists `orders` while `to_regclass('sales')` finds the renamed
-  table).
-- [ ] Old rows, indexes and saved files stay until readers and backups finish
-  and are removed in bounded batches. Deleting a backup schedules fresh
-  saved-file and journal cleanup, including when the database has no newer
-  writes. Root discovery deduplicates through the fixed keep-set. A retained
-  scan, a table replacement, a backup, and cold recovery share an end-to-end
-  regression. Publication and installed row inventories keep their position
-  across turns. Reader root walks run in batches before and after the table
-  scan and revisit positions changed by removal. The walks use the registry
-  directly, freeing the startup reservation for copied roots. A database clone
-  that adds aliases restarts the inventory. Saved manifests and row rosters
-  are marked in batches before deletion begins.
-- [ ] Files of an unfinished checkpoint stay owned until its publication
-  resolves; durable manifests never name unfinished uploads; switching output
-  producers never cancels another job's files. File cleanup and physical
-  output enforce exclusive admission at their shared boundaries.
-- [ ] Read counters survive savepoint rollback and release; a table reusing a
-  slot never inherits a retired table's counters. Physical sequential scans
-  carry the selected table identity from the row and file snapshot through
-  scan accounting.
-- [ ] Corrupt or stale restored state is rejected before writes are accepted;
-  a lost commit reply resolves to all changes or none.
+**Done.** Catalog listings, statistics views and read counters follow the
+selected object and snapshot; file cleanup and checkpoint output admit each
+other at one typed boundary, an unfinished checkpoint owns its files until
+publication resolves, and query external runs stay out of cleanup while
+their statement, stream, portal or cursor lives; cold recovery refuses
+damaged commit batches and a stale local journal before accepting writes,
+and a lost commit reply resolves to all changes or none.
 
 **Done when:** overlapping reads, schema edits, publication and maintenance
 keep readers on their selected objects and values, new reads see whole
@@ -248,7 +227,7 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `ORDER BY` checks its row count and that each row exists, and an aggregate
   whose result depends on input order (`string_agg(x, ',')` without its own
   `ORDER BY`) is rewritten in the fixture with one.
-- [ ] `EXPLAIN` fixtures (200 of the 716 exact fixtures run `EXPLAIN`) check
+- [ ] `EXPLAIN` fixtures (222 of the 729 exact fixtures run `EXPLAIN`) check
   option validation, errors, and that the output has PostgreSQL's format: the
   text layout, and the node and field names of `FORMAT JSON`, `XML` and
   `YAML`. Plan shape, costs, rows, `BUFFERS`, memory and sort figures are not
@@ -355,6 +334,14 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [x] `EXPLAIN ANALYZE` of a write rules rewrite into several queries counts
   its `RETURNING` rows at the query returning them (the original for a `DO
   ALSO` rule, the rule's action for `DO INSTEAD`), not as zero.
+- [x] `EXPLAIN ANALYZE` of a write inside a routine body (for example a
+  PL/pgSQL `FOR line IN EXECUTE 'EXPLAIN (ANALYZE) INSERT ...'` loop), and a
+  SQL function's data-modifying `WITH`, run as nested statements: their
+  reads never wait on object storage, and a lock wait undoes the write for
+  the enclosing statement or body to run again. They no longer keep their
+  progress in the transaction as a top-level write does, which made the
+  next call fail with `pending routine call storage is inactive` once a
+  read missed the cache (fixture 939 in the forced-spill differential).
 - [x] A join's scan tests the error-safe conjuncts of its relation that read
   InitPlans or hashed SubPlans, from `WHERE` and from an inner join's `ON`,
   where `EXPLAIN` prints them, so `EXPLAIN ANALYZE` counts the rows they
@@ -369,6 +356,19 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   keys with their types' hash functions.
 - [x] `EXPLAIN (ANALYZE, BUFFERS)` of a write that compresses a value works,
   counting the row as pos3ql forms it.
+- [x] A subquery in `RETURNING` reads the old and new row images, through a
+  rule-rewritten view write too (fixture 1036). A subquery's `t.*` naming an
+  enclosing query's FROM item expands to that item's columns as outer
+  references, in every statement that holds a query, so
+  `SELECT (SELECT t.*) FROM t` over a two-column `t` gives `42601` (1044).
+  An enum label in a SQL-standard routine body or a parameter default is
+  stored bound to its member, so renaming the value, the type or its schema
+  keeps calls working and `pg_get_functiondef` shows the new label;
+  `pg_depend` lists a routine's default and body dependencies apart (1037).
+  Every heap storage parameter, `toast.` ones included, is checked as
+  PostgreSQL 18 checks it and listed in `reloptions` as written and in the
+  order written (`fillfactor='070'`), surviving journal replay and
+  checkpoints; view options keep their order (1038, 1039).
 - [ ] A btree entry over 2,704 bytes that fits only if PostgreSQL compresses a
   value whose compression pos3ql does not model (`an entry of index ... is
   not supported`) is decided without the model, once the index size error
@@ -448,35 +448,31 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   PostgreSQL makes in parse analysis (type modifiers, `COPY` options, storage
   parameters, sequence, database and large-object values, SQL/JSON result
   types) are reported there, in PostgreSQL's order.
-- [ ] Column-not-found errors carry the `Perhaps you meant` hint.
-- [ ] Wrong error codes: a whole-row reference (`SELECT t FROM t`) has the
-  table's row type (`record` today, so `WHERE t = '(1,a)'` gives `42883`); a
-  subquery's `t.*` naming an enclosing query's item (`42601`/`42P01`); `INSERT
-  INTO t VALUES (1) UNION SELECT ...` (`42601`); a subquery reading `old` or
-  `new` in `RETURNING` of a view write through an `INSTEAD OF` trigger or rule
-  (`42P01`); a missing field of an anonymous row passed to a `record`
-  parameter reports `record "r" has no field "a"` (`42P01`); renaming an enum
-  value spelled in a SQL-standard body (`RETURN 'a'::e`) keeps the call
-  working (`22P02`); `ALTER VIEW v DISABLE RULE r` (`42809`, `42601` today);
-  heap storage parameters beyond `fillfactor` and `autovacuum_enabled`
-  (`22023`); a parameter inside a `FROM` subquery of `PREPARE` is typed before
-  the subquery is described (`42883`).
+- [x] Column-not-found errors carry PostgreSQL's `Perhaps you meant` hint,
+  or its out-of-reach DETAIL, searching set-operation branches (correlated
+  ones described with their enclosing query), enclosing queries, `excluded`
+  and an `INSERT` source's table or view target as PostgreSQL's range tables
+  do, in dynamic SQL too; PL/pgSQL handlers read them through
+  `GET STACKED DIAGNOSTICS`. A set operation's `ORDER BY` is checked before
+  any branch runs, so its errors match over empty tables, in subqueries and
+  with external sorts over object storage.
 - [ ] PL/pgSQL: a `$n` beyond a routine's parameters in a statement that reads
   no rows is rejected at analysis; block label versus row variable resolution
   compares block by block; a rule created inside a routine words a missing
   `OLD.` column as PostgreSQL does; a SQL function whose earlier statements
   are not queries or data changes type-checks its final statement as
   PostgreSQL does.
-- [ ] `DROP` messages: casts, operator classes and families, extensions,
+- [x] `DROP` messages: casts, operator classes and families, extensions,
   policies, triggers, rules, indexes and `DROP OWNED` describe dependents
   through the `pg_depend` walk, and `pg_event_trigger_dropped_objects` lists
   every statement's objects; `DROP COLUMN` with inheritance children reports
-  `cannot drop desired object(s)`; exclusion constraints join the shared
-  `2BP01` report.
+  `cannot drop desired object(s)` after checking every descendant's partition
+  key; exclusion constraints join the shared `2BP01` report.
 
 **Catalog contents:**
 
-- [ ] `pg_prepared_statements` lists protocol statements.
+- [x] `pg_prepared_statements` lists protocol statements: SQL `PREPARE` and
+  protocol Parse share one namespace, as in PostgreSQL.
 - [ ] `pg_type` lists `information_schema`'s view row types (needs the pinned
   reference image).
 - [ ] Shipped `pg_description` text of built-in conversions and collations;
@@ -488,8 +484,6 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   catalogs' not-null constraints.
 - [ ] A new partition's equivalent `UNIQUE` or `PRIMARY KEY` constraint is
   attached to the parent's plain unique index instead of building a copy.
-- [ ] `fillfactor` prints as written (`'070'`); view `reloptions` list in the
-  order set, with an explicit `security_invoker=false`.
 - [ ] `pg_statistic` and `pg_stats` hold range and multirange histograms and
   distinct statistics for types without an ordering; a composite value inside
   a statistics array is sent in binary form (as text today).
@@ -1131,6 +1125,12 @@ lists the shared pools today.
   cannot reserve statistics space, the old statistics stay usable).
 - [ ] Reduce the remaining catalog reservations from measured component
   costs.
+- [ ] Prepared statement text draws on a shared pool instead of a fixed
+  `prepared_bytes` slot each: a SQL `PREPARE` keeps its whole query string,
+  as `pg_prepared_statements.statement` shows it, so one simple-query string
+  over the slot (8 KiB by default) that contains a `PREPARE` fails with
+  `54000` today. Until then the differential capacity config sizes every
+  slot for the 65,535-parameter `PREPARE` query string (1,114,262 bytes).
 - [ ] Commit-time catalog history captures only the rows a change touches:
   `pg_type`, `pg_shdepend`, `pg_description`, `pg_publication_rel`,
   `pg_policy`, `pg_statistic_ext`, `pg_partitioned_table`, `pg_rewrite` and

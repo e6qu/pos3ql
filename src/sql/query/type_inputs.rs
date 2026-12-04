@@ -1299,6 +1299,18 @@ impl<'storage, 'v, 'callback> Walker<'storage, 'v, 'callback> {
         let select = super::expand_ctes(select, self.storage, self.txid, self.arena)?;
         if let Some(tree) = select.set_body {
             self.set_tree(tree, outer)?;
+            // A set operation's ORDER BY names only its output columns, which
+            // no FROM scope of this select holds.
+            if matches!(self.planner, PlannerPass::Analyze) {
+                super::setops::check_set_body_order(
+                    self.storage,
+                    self.txid,
+                    tree,
+                    self.arena,
+                    outer,
+                    select.order_by,
+                )?;
+            }
             let storage = self.storage;
             let txid = self.txid;
             let arena = self.arena;
@@ -1546,7 +1558,13 @@ impl<'storage, 'v, 'callback> Walker<'storage, 'v, 'callback> {
             .where_clause
             .into_iter()
             .chain(select.having)
-            .chain(select.order_by.iter().map(|order| order.expression))
+            .chain(
+                select
+                    .order_by
+                    .iter()
+                    .filter(|_| select.set_body.is_none())
+                    .map(|order| order.expression),
+            )
             .chain(select.group_by.iter().copied())
             .chain(select.distinct_on.iter().copied())
             .chain(select.offset)
@@ -1832,8 +1850,13 @@ impl<'storage, 'v, 'callback> Walker<'storage, 'v, 'callback> {
                 );
             }
             // The source inherits procedural variables, not the target table's
-            // columns. Its own FROM entries still resolve in the inner scope.
-            self.select(select, outer, Some(targets))?;
+            // columns. Its own FROM entries still resolve in the inner scope;
+            // the target is in the enclosing range table, out of reach.
+            crate::sql::column_suggestion::with_insert_target(
+                insert.alias.unwrap_or(insert.table.name),
+                definition.columns(),
+                || self.select(select, outer, Some(targets)),
+            )?;
         }
         if let Stmt::Merge(merge) = statement {
             self.expression(merge.on, &columns, &row)?;

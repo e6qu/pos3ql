@@ -86,7 +86,6 @@ fn alter_pass(action: &AlterAction) -> u8 {
         AlterAction::SetForeignOptions(_)
         | AlterAction::SetColumnForeignOptions { .. }
         | AlterAction::SetStorageOptions(_)
-        | AlterAction::SetViewOptions { .. }
         | AlterAction::ResetStorageOptions(_) => 4,
         // Standalone forms; never appear in a multi-action list.
         AlterAction::RenameTable(_)
@@ -428,6 +427,9 @@ pub struct Parser<'a> {
     // Source positions of string tokens considered by stored enum inference.
     // Grammar literals keep their syntax and leave their parameter slot unused.
     string_parameters: &'a [usize],
+    /// The parameters numbered before the string tokens' own: a routine
+    /// body's arguments keep `$1` to `$n`.
+    string_parameter_base: u32,
     /// The `WINDOW name AS (...)` definitions of the SELECT being parsed, which
     /// `OVER name` resolves against. Scoped to that SELECT: the length is saved
     /// and truncated back around a nested one, since a subquery neither sees
@@ -970,6 +972,41 @@ pub(crate) fn parse_query_with_string_parameters<'a>(
     })
 }
 
+/// Parses an SQL-standard routine body (`RETURN` as `SELECT expr`, or the
+/// statements of `BEGIN ATOMIC`) with the string tokens at `positions` as
+/// parameters numbered after the routine's arguments, which its argument
+/// names read.
+pub(crate) fn parse_routine_body_with_string_parameters<'a>(
+    sql: &'a str,
+    arena: &'a Arena,
+    positions: &'a [usize],
+    routine_name: &'a str,
+    parameters: &[crate::storage::RoutineArgumentDef],
+) -> Result<&'a [Stmt<'a>], super::eval::SqlError> {
+    let to_sql = |m: &str| {
+        super::eval::SqlError::formatted(
+            super::eval::SqlState::known(super::eval::sqlstate::SYNTAX_ERROR),
+            format_args!("invalid routine body: {}", m),
+        )
+    };
+    let full = || {
+        super::eval::SqlError::formatted(
+            super::eval::SqlState::known(super::eval::sqlstate::PROGRAM_LIMIT_EXCEEDED),
+            format_args!("routine body too large for SQL arena"),
+        )
+    };
+    let mut parser = Parser::new(sql, arena)
+        .and_then(|parser| parser.with_routine_parameters(routine_name, parameters))
+        .map_err(|e| to_sql(e.message.as_str()))?;
+    parser.string_parameters = positions;
+    parser.string_parameter_base = u32::try_from(parameters.len()).map_err(|_| full())?;
+    let mut statements = ArenaList::new(arena);
+    while let Some(statement) = parser.next_stmt().map_err(|e| to_sql(e.message.as_str()))? {
+        statements.push(statement).map_err(|_| full())?;
+    }
+    Ok(statements.as_slice())
+}
+
 /// Parses a PL/pgSQL expression, keeping the grammar error and its cursor
 /// so the routine can position it in its body.
 pub(crate) fn parse_procedural_expression<'a>(
@@ -1391,6 +1428,7 @@ impl<'a> Parser<'a> {
             max_param: 0,
             first_param: None,
             string_parameters: &[],
+            string_parameter_base: 0,
             previous_token: None,
             column_sources: None,
             namespace_sources: None,
@@ -1707,9 +1745,9 @@ impl<'a> Parser<'a> {
             });
         }
         if let Ok(index) = self.string_parameters.binary_search(&source_at) {
-            let parameter = index
-                .checked_add(1)
-                .and_then(|index| u32::try_from(index).ok())
+            let parameter = u32::try_from(index)
+                .ok()
+                .and_then(|index| index.checked_add(1 + self.string_parameter_base))
                 .ok_or_else(|| self.arena_full("too many stored string literals"))?;
             self.max_param = self.max_param.max(parameter);
             self.arena_expr(Expr::Param(parameter))
@@ -7250,158 +7288,27 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `CREATE VIEW ... WITH (...)` options through `)`, checked as
+    /// `view_reloptions` checks them, in the order written.
     fn view_options(&mut self) -> Result<&'a [crate::sql::ast::ViewOption], ParseError> {
-        let (storage, options) = self.relation_options()?;
-        if let Some(name) = storage.first_name() {
-            return Err(self.unrecognized_parameter(name));
-        }
-        Ok(options)
-    }
-
-    fn unrecognized_parameter(&self, option: &str) -> ParseError {
-        ParseError {
-            at: self.peek_at,
-            message: stack_format!(PARSE_MESSAGE_BYTES, "unrecognized parameter \"{}\"", option),
-            sqlstate: sqlstate::INVALID_PARAMETER_VALUE,
-            cursor: None,
-            hint: None,
-            near: None,
-            detail: None,
-        }
-    }
-
-    /// A `SET (...)` list of table storage parameters and view options,
-    /// through `)`. Which of them a relation has is checked when the
-    /// statement runs, as PostgreSQL validates them against its kind.
-    fn relation_options(
-        &mut self,
-    ) -> Result<
-        (
-            crate::sql::ast::RelationStorageOptions,
-            &'a [crate::sql::ast::ViewOption],
-        ),
-        ParseError,
-    > {
-        use crate::sql::ast::{
-            RelationStorageOptions, ViewCheckOption, ViewOption, ViewOptionValue,
-        };
-        let mut storage = RelationStorageOptions::DEFAULT;
-        let mut options = [ViewOption {
-            value: ViewOptionValue::SecurityInvoker(false),
-            spelling: crate::storage::ReloptionSpelling::EMPTY,
-        }; 3];
-        let mut count = 0usize;
-        let mut seen = [false; 5];
-        loop {
-            let option = self.any_ident("relation option name")?;
-            let index = if option.eq_ignore_ascii_case("security_invoker") {
-                let (enabled, spelling) = self.reloption_bool(option)?;
-                options[count] = ViewOption {
-                    value: ViewOptionValue::SecurityInvoker(enabled),
-                    spelling,
-                };
-                0
-            } else if option.eq_ignore_ascii_case("security_barrier") {
-                let (enabled, spelling) = self.reloption_bool(option)?;
-                options[count] = ViewOption {
-                    value: ViewOptionValue::SecurityBarrier(enabled),
-                    spelling,
-                };
-                1
-            } else if option.eq_ignore_ascii_case("check_option") {
-                self.expect_op("=")?;
-                let value = match self.peeked {
-                    Tok::Ident(value) | Tok::QuotedIdent(value) | Tok::Str(value) => value,
-                    _ => return Err(self.syntax_error_here()),
-                };
-                let spelling = crate::storage::ReloptionSpelling::new(value);
-                let checked = if value.eq_ignore_ascii_case("local") {
-                    ViewCheckOption::Local
-                } else if value.eq_ignore_ascii_case("cascaded") {
-                    ViewCheckOption::Cascaded
-                } else {
-                    return Err(ParseError {
-                        at: self.peek_at,
-                        message: stack_format!(
-                            PARSE_MESSAGE_BYTES,
-                            "invalid value for enum option \"check_option\": {}",
-                            value
-                        ),
-                        sqlstate: sqlstate::INVALID_PARAMETER_VALUE,
-                        cursor: None,
-                        hint: None,
-                        near: None,
-                        detail: Some("Valid values are \"local\" and \"cascaded\"."),
-                    });
-                };
-                self.advance()?;
-                options[count] = ViewOption {
-                    value: ViewOptionValue::CheckOption(checked),
-                    spelling: spelling.expect("check option values are spellings"),
-                };
-                2
-            } else if option.eq_ignore_ascii_case("fillfactor") {
-                self.expect_op("=")?;
-                storage.fillfactor = Some(self.integer_reloption("fillfactor", 10, 100)? as u8);
-                3
-            } else if option.eq_ignore_ascii_case("autovacuum_enabled") {
-                storage.autovacuum_enabled = Some(self.reloption_bool(option)?);
-                storage.autovacuum_first = storage.fillfactor.is_none();
-                4
-            } else {
-                return Err(self.unrecognized_parameter(option));
-            };
-            if core::mem::replace(&mut seen[index], true) {
-                return Err(Self::duplicate_reloption(self.peek_at, option));
-            }
-            if index < 3 {
-                count += 1;
-            }
-            if !self.eat_op(",")? {
-                break;
-            }
-        }
-        self.expect_op(")")?;
-        Ok((storage, self.arena_slice(&options[..count])?))
-    }
-
-    /// A boolean reloption and its spelling: absent means `true`; otherwise
-    /// any spelling PostgreSQL's `parse_bool` accepts (`on`, `yes`, `1`,
-    /// `t`, `of`, ...).
-    fn reloption_bool(
-        &mut self,
-        option: &str,
-    ) -> Result<(bool, crate::storage::ReloptionSpelling), ParseError> {
-        if !self.eat_op("=")? {
-            return Ok((
-                true,
-                crate::storage::ReloptionSpelling::new("true").expect("a spelling"),
-            ));
-        }
         let at = self.peek_at;
-        let value = match self.peeked {
-            Tok::Ident(value) | Tok::QuotedIdent(value) | Tok::Str(value) | Tok::Num(value) => {
-                value
-            }
-            _ => return Err(self.err_here("syntax error")),
-        };
-        self.advance()?;
-        // Unlike boolean input, reloption parsing does not trim whitespace.
-        (value.trim() == value)
-            .then(|| crate::sql::eval::parse_bool(value).ok())
-            .flatten()
-            .zip(crate::storage::ReloptionSpelling::new(value))
-            .ok_or_else(|| {
-                Self::invalid_reloption(
+        let written = self.written_reloptions()?;
+        self.expect_op(")")?;
+        let (options, count) =
+            crate::storage::reloptions::view_options(written.written).map_err(|error| {
+                let mut message = StackStr::<PARSE_MESSAGE_BYTES>::new();
+                let _ = error.message(&mut message);
+                ParseError {
                     at,
-                    stack_format!(
-                        PARSE_MESSAGE_BYTES,
-                        "invalid value for boolean option \"{}\": {}",
-                        option,
-                        value
-                    ),
-                )
-            })
+                    message,
+                    sqlstate: sqlstate::INVALID_PARAMETER_VALUE,
+                    cursor: None,
+                    hint: None,
+                    near: None,
+                    detail: error.detail(),
+                }
+            })?;
+        self.arena_slice(&options[..count])
     }
 
     /// PostgreSQL validates reloptions after parsing, as `22023`.
@@ -7449,10 +7356,9 @@ impl<'a> Parser<'a> {
                 AlterAction::SetWithoutOids
             }
         } else if self.eat_op("(")? {
-            match self.relation_options()? {
-                (storage, []) => AlterAction::SetStorageOptions(storage),
-                (storage, options) => AlterAction::SetViewOptions { options, storage },
-            }
+            let options = self.written_reloptions()?;
+            self.expect_op(")")?;
+            AlterAction::SetStorageOptions(options)
         } else {
             self.expect_ident("access")?;
             self.expect_ident("method")?;
@@ -8044,9 +7950,9 @@ impl<'a> Parser<'a> {
             self.alter_table_set_action()
         } else if self.eat_ident("reset")? {
             self.expect_op("(")?;
-            let names = self.relation_storage_option_names()?;
+            let options = self.written_reloptions()?;
             self.expect_op(")")?;
-            Ok(AlterAction::ResetStorageOptions(names))
+            Ok(AlterAction::ResetStorageOptions(options))
         } else if self.eat_ident("add")? {
             // ADD [CONSTRAINT name] <table constraint> vs ADD [COLUMN] <def>.
             let constraint_at = SourcePosition::new(Some(self.peek_at));
@@ -12301,7 +12207,14 @@ mod tests {
                 let Some(Stmt::CreateTable(inherited)) = parser.next_stmt().unwrap() else {
                     panic!("inheritance definition did not parse")
                 };
-                assert_eq!(inherited.storage_options.fillfactor, Some(80));
+                assert_eq!(
+                    inherited.storage_options.written,
+                    [crate::sql::ast::WrittenReloption {
+                        namespace: None,
+                        name: "fillfactor",
+                        value: Some("80")
+                    }]
+                );
                 assert!(matches!(
                     inherited.membership,
                     crate::sql::ast::TableMembership::Inherits(parents)
@@ -12320,12 +12233,12 @@ mod tests {
                 assert!(matches!(
                     parser.next_stmt().unwrap(),
                     Some(Stmt::AlterTable(AlterTable { actions, .. }))
-                        if matches!(actions, [AlterAction::SetStorageOptions(options)] if options.fillfactor == Some(70))
+                        if matches!(actions, [AlterAction::SetStorageOptions(options)] if options.written == [crate::sql::ast::WrittenReloption { namespace: None, name: "fillfactor", value: Some("70") }])
                 ));
                 assert!(matches!(
                     parser.next_stmt().unwrap(),
                     Some(Stmt::AlterTable(AlterTable { actions, .. }))
-                        if matches!(actions, [AlterAction::ResetStorageOptions(names)] if names.fillfactor)
+                        if matches!(actions, [AlterAction::ResetStorageOptions(names)] if names.written == [crate::sql::ast::WrittenReloption { namespace: None, name: "fillfactor", value: None }])
                 ));
                 assert!(matches!(
                     parser.next_stmt().unwrap(),
@@ -12718,12 +12631,12 @@ mod tests {
                 assert!(matches!(
                     actions[1],
                     crate::sql::ast::AlterAction::SetStorageOptions(options)
-                    if options.fillfactor == Some(90)
+                    if options.written == [crate::sql::ast::WrittenReloption { namespace: None, name: "fillfactor", value: Some("90") }]
                 ));
                 assert!(matches!(
                     actions[2],
                     crate::sql::ast::AlterAction::ResetStorageOptions(options)
-                    if options.fillfactor
+                    if options.written == [crate::sql::ast::WrittenReloption { namespace: None, name: "fillfactor", value: None }]
                 ));
             },
         );
@@ -12906,7 +12819,14 @@ mod tests {
                     panic!("CREATE MATERIALIZED VIEW did not parse")
                 };
                 assert_eq!(kind, crate::sql::ast::CreateTableAsKind::MaterializedView);
-                assert_eq!(options.storage_options.fillfactor, Some(75));
+                assert_eq!(
+                    options.storage_options.written,
+                    [crate::sql::ast::WrittenReloption {
+                        namespace: None,
+                        name: "fillfactor",
+                        value: Some("75")
+                    }]
+                );
                 let Some(Stmt::CreateTableAs {
                     kind, persistence, ..
                 }) = parser.next_stmt().unwrap()

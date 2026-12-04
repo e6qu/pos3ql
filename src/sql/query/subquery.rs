@@ -56,6 +56,7 @@ impl SubqueryListProbe for ExternalSubqueryList {
         catalog: Option<&dyn crate::sql::eval::CatalogAccess>,
         arena: &'a Arena,
     ) -> Result<(bool, bool), SqlError> {
+        let _rereads = self.access.rereads();
         let mut reader = self.access.reader()?;
         self.access
             .with_blocks(|blocks| reader.start(blocks, self.run))?;
@@ -103,6 +104,7 @@ impl SubqueryListProbe for ExternalSubqueryList {
         catalog: Option<&dyn crate::sql::eval::CatalogAccess>,
         arena: &'a Arena,
     ) -> Result<Datum<'a>, SqlError> {
+        let _rereads = self.access.rereads();
         let mut reader = self.access.reader()?;
         self.access
             .with_blocks(|blocks| reader.start(blocks, self.run))?;
@@ -4125,7 +4127,8 @@ pub(crate) fn subquery_expression_type<'a>(
                 })?
         }
         _ => {
-            return super::subquery_result_type(expression, None, storage, txid, arena)
+            let types = super::scope::OuterColumnTypes(outer);
+            return super::subquery_result_type(expression, Some(&types), storage, txid, arena)
                 .map(|result| result.map(|result| result.type_oid));
         }
     };
@@ -5036,40 +5039,35 @@ fn run_set_subquery<'a>(
         ..crate::sql::eval::NO_HOOKS
     };
 
+    // The ORDER BY is checked before any branch runs.
+    let order_columns = super::setops::check_set_body_order(
+        storage,
+        txid,
+        tree,
+        arena,
+        outer,
+        outer_select.order_by,
+    )?;
     let (rows, target, n_cols) = super::setops::materialize_set_body_tied(
         storage, txid, tree, arena, params, sequences, outer,
     )?;
     // The trailing ORDER BY sorts the combined rows before LIMIT and OFFSET.
-    let rows = if outer_select.order_by.is_empty() {
-        rows
-    } else {
-        let mut columns = [crate::sql::types::ColDesc::new("", 0, 0); MAX_PROJ];
-        // The description reads only the enclosing row's types.
-        let outer_types = outer.map(super::scope::OuterColumnTypes);
-        super::setops::describe_set_body(
-            storage,
-            tree,
-            txid,
-            &mut columns,
-            arena,
-            None,
-            crate::sql::exec::DescriptionTarget::Sql,
-            outer_types
-                .as_ref()
-                .map(|types| types as &dyn ColumnLookup<'_>),
-        )?;
+    let rows = if let Some(columns) = order_columns {
         let sorted = arena.alloc_slice_copy(rows).map_err(|_| arena_full())?;
         super::setops::sort_set_rows(
             storage,
             txid,
             arena,
             sorted,
+            (tree, outer),
             outer_select.order_by,
             &columns[..n_cols],
             None,
             super::instrument::node(super::instrument::Role::Sort),
         )?;
         &*sorted
+    } else {
+        rows
     };
     if n_cols != row_arity {
         return Err(sql_err!(

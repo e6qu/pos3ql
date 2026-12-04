@@ -137,7 +137,8 @@ mod procedural_names;
 pub(crate) use procedural_names::{
     anonymous_record_variable, bind_expression as bind_procedural_expression,
     bind_expression_wildcards, bind_statement as bind_procedural_statement,
-    bind_variable_wildcards, record_type_not_registered, unregistered_record_variable,
+    bind_variable_wildcards, expand_outer_query_stars, expand_outer_table_stars,
+    record_type_not_registered, unregistered_record_variable,
 };
 mod type_inputs;
 pub(crate) use type_inputs::capture_contextual_expression_type_inputs;
@@ -264,7 +265,7 @@ pub(crate) fn parse_stored_query<'a>(
 ) -> Result<&'a Select<'a>, SqlError> {
     let bindings =
         rebase_stored_query_inputs(input_source, sql, dependencies, storage, txid, arena)?;
-    super::parser::parse_query_with_type_inputs(sql, bindings, arena, |parser| {
+    let select = super::parser::parse_query_with_type_inputs(sql, bindings, arena, |parser| {
         super::type_inputs::validate_restored_with(parser, |name| {
             if let Some(oid) = cte::captured_type_oid(name, dependencies) {
                 return Ok(matches!(
@@ -275,7 +276,8 @@ pub(crate) fn parse_stored_query<'a>(
             }
             Ok(super::type_inputs::target_oid(storage, txid, name))
         })
-    })
+    })?;
+    expand_outer_query_stars(select, storage, txid, arena)
 }
 
 pub(crate) fn rebase_stored_query_inputs<'a>(
@@ -3617,6 +3619,9 @@ pub(crate) enum RoutineFunctionResult<'a> {
 /// A SQL-language function program with one typed final result statement.
 /// PostgreSQL runs every preceding statement and takes values only from the final result.
 pub(crate) struct RoutineFunctionProgram<'a> {
+    /// The text the statements were parsed from: a `RETURN` body's is the
+    /// `SELECT` query written around it.
+    pub source: &'a str,
     pub preceding: &'a [RoutinePrelude<'a>],
     pub result: RoutineFunctionResult<'a>,
 }
@@ -3776,7 +3781,8 @@ pub(crate) const ROUTINE_RESULT_STATEMENT_DETAIL: &str =
 
 /// Parses a SQL-language function body. PostgreSQL permits supported SQL
 /// statements before the final result; transaction control is rejected only
-/// when execution reaches it.
+/// when execution reaches it. `analyse` runs on each statement as parsed, as
+/// PostgreSQL's parse analysis does (expanding nested `name.*`).
 #[expect(
     clippy::too_many_arguments,
     reason = "routine parsing keeps its result contract, body form and input sources explicit"
@@ -3790,6 +3796,7 @@ pub(crate) fn parse_routine_function_program<'a>(
     parameters: &[crate::storage::RoutineArgumentDef],
     inputs: &'a [super::type_inputs::Binding<'a>],
     validate: impl FnOnce(&super::parser::Parser<'a>) -> Result<(), SqlError>,
+    mut analyse: impl FnMut(&'a Stmt<'a>) -> Result<&'a Stmt<'a>, SqlError>,
 ) -> Result<RoutineFunctionProgram<'a>, SqlError> {
     let mut parser = super::parser::Parser::new(body, arena)
         .and_then(|parser| parser.with_routine_parameters(routine_name, parameters))
@@ -3807,7 +3814,7 @@ pub(crate) fn parse_routine_function_program<'a>(
         let step = if let Some(name) = routine_statement_forbidden(&statement) {
             RoutinePrelude::Forbidden(name)
         } else {
-            RoutinePrelude::Statement(arena.alloc(statement).map_err(|_| arena_full())?)
+            RoutinePrelude::Statement(analyse(arena.alloc(statement).map_err(|_| arena_full())?)?)
         };
         debug_assert!(count < parsed.len());
         parsed[count] = Some(step);
@@ -3847,6 +3854,7 @@ pub(crate) fn parse_routine_function_program<'a>(
             ));
         }
         return Ok(RoutineFunctionProgram {
+            source: body,
             preceding: &[],
             result: RoutineFunctionResult::Empty,
         });
@@ -3886,7 +3894,11 @@ pub(crate) fn parse_routine_function_program<'a>(
             parsed[index].expect("counted routine step")
         })
         .map_err(|_| arena_full())?;
-    Ok(RoutineFunctionProgram { preceding, result })
+    Ok(RoutineFunctionProgram {
+        source: body,
+        preceding,
+        result,
+    })
 }
 
 #[expect(
@@ -3902,6 +3914,7 @@ pub(crate) fn parse_stored_routine_function_program<'a>(
     parameters: &[crate::storage::RoutineArgumentDef],
     inputs: &'a [super::type_inputs::Binding<'a>],
     validate: impl FnOnce(&super::parser::Parser<'a>) -> Result<(), SqlError>,
+    analyse: impl FnMut(&'a Stmt<'a>) -> Result<&'a Stmt<'a>, SqlError>,
 ) -> Result<RoutineFunctionProgram<'a>, SqlError> {
     let (executable, inputs) = if body_kind == crate::storage::RoutineBodyKind::Return {
         use core::fmt::Write;
@@ -3932,6 +3945,7 @@ pub(crate) fn parse_stored_routine_function_program<'a>(
         parameters,
         inputs,
         validate,
+        analyse,
     )
 }
 
@@ -5685,6 +5699,9 @@ impl StorageCatalog<'_, '_, '_, '_> {
             inputs,
             |parser| {
                 validate_stored_type_inputs(parser, self.storage, self.txid, dependencies.view())
+            },
+            |statement| {
+                expand_outer_table_stars(statement, self.storage, self.txid, self.routine_workspace)
             },
         )?;
         super::exec::check_polymorphic_sql_result(
@@ -9920,6 +9937,7 @@ pub(crate) fn analyse_routine_statement<'a>(
     txid: u32,
     arena: &'a Arena,
 ) -> Result<(), SqlError> {
+    let statement = expand_outer_table_stars(statement, storage, txid, arena)?;
     let target = match statement {
         Stmt::Select(select) => {
             let mark = arena.mark();
@@ -10417,6 +10435,9 @@ pub(crate) fn check_literal_operands_typed<'a>(
             let (Some(ctype), Some(symbol)) = (infer(other), operator.operator_name()) else {
                 return Ok(());
             };
+            if record_comparison(operator, ctype) {
+                return Err(anonymous_record_input(literal));
+            }
             // Object-identifier types compare with the `oid` operators, so the
             // literal converts to `oid`, not to the other operand's type.
             let ctype = if ctype == ColType::Regtype || ctype.is_reg_object() {
@@ -10606,6 +10627,16 @@ pub(crate) fn check_literal_operands_typed<'a>(
                 None => Ok(()),
             }
         }
+        // `row = ANY('{...}')` reads the literal as `record[]`.
+        Expr::AnyAll {
+            operand,
+            operator,
+            array: Expr::Str(literal),
+            ..
+        } if infer(operand).is_some_and(|ctype| record_comparison(operator, ctype)) => {
+            check_literal_operands_typed(operand, infer, storage, txid, arena)?;
+            Err(anonymous_record_input(literal))
+        }
         Expr::Subquery(_)
         | Expr::Exists(_)
         | Expr::ArraySubquery(_)
@@ -10616,6 +10647,26 @@ pub(crate) fn check_literal_operands_typed<'a>(
             check_literal_operands_typed(child, infer, storage, txid, arena)
         }),
     }
+}
+
+/// Whether `operator` compares a row value of type `ctype` through
+/// PostgreSQL's `record` operators, which read an unknown literal as an
+/// anonymous `record`.
+fn record_comparison(operator: &crate::sql::ast::BinaryOp, ctype: ColType) -> bool {
+    use crate::sql::ast::BinaryOp::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
+    matches!(ctype, ColType::Record | ColType::Composite(_))
+        && matches!(operator, Eq | NotEq | Lt | LtEq | Gt | GtEq)
+}
+
+/// `record_in`'s refusal of an untyped row literal, at the literal.
+fn anonymous_record_input(literal: &str) -> SqlError {
+    crate::sql::error_position::at_subject(
+        sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "input of anonymous composite types is not implemented"
+        ),
+        literal,
+    )
 }
 
 /// Converts the unknown literals of a (nested) array constructor to its
@@ -11646,6 +11697,7 @@ pub(crate) fn describe_query<'a>(
     out: &mut [ColDesc<'a>],
 ) -> Result<usize, SqlError> {
     let (sel, _) = super::parser::parse_query_with_parameters(sql, variables, arena)?;
+    let sel = expand_outer_query_stars(sel, storage, txid, arena)?;
     let sel = expand_ctes(sel, storage, txid, arena)?;
     describe_select(
         sel,
@@ -11672,6 +11724,7 @@ pub(crate) fn describe_query_under<'a>(
     let select = super::parser::parse_query_with_type_inputs(sql, inputs, arena, |parser| {
         super::type_inputs::validate_restored(parser, storage, txid)
     })?;
+    let select = expand_outer_query_stars(select, storage, txid, arena)?;
     let select = expand_ctes_under(select, storage, txid, path, arena)?;
     let count = describe_select(
         select,
@@ -16767,6 +16820,9 @@ fn select_into_rows_mode<'a>(
                 outer,
             );
         }
+        // The ORDER BY is checked before any branch runs.
+        let columns_owned =
+            setops::check_set_body_order(storage, txid, tree, arena, outer, statement.order_by)?;
         let stages = instrument::Stages::current();
         let _stages = stages.start();
         let (mut rows, _target, n) =
@@ -16776,26 +16832,6 @@ fn select_into_rows_mode<'a>(
         let limit =
             super::exec::eval_limit_pub(statement.limit, arena, params, &bound_hooks, outer)?;
         // A trailing ORDER BY needs one final sort over the combined multiset.
-        let columns_owned = if statement.order_by.is_empty() {
-            None
-        } else {
-            let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
-            // The description reads only the enclosing row's types.
-            let outer_types = outer.map(scope::OuterColumnTypes);
-            setops::describe_set_body(
-                storage,
-                tree,
-                txid,
-                &mut columns,
-                arena,
-                None,
-                crate::sql::exec::DescriptionTarget::Sql,
-                outer_types
-                    .as_ref()
-                    .map(|types| types as &dyn ColumnLookup<'_>),
-            )?;
-            Some(columns)
-        };
         if let Some(ref cols) = columns_owned {
             let rows_mut = arena
                 .alloc_slice_with(rows.len(), |i| rows[i])
@@ -16805,6 +16841,7 @@ fn select_into_rows_mode<'a>(
                 txid,
                 arena,
                 rows_mut,
+                (tree, outer),
                 statement.order_by,
                 &cols[..n],
                 setops::set_sort_bound(
@@ -20277,6 +20314,7 @@ pub(crate) fn check_data_modification_aggregates<'a>(
         txid,
         arena,
         from,
+        [returning.old_name(), returning.new_name()],
         clauses.as_slice(),
     )
 }

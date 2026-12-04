@@ -374,6 +374,15 @@ impl<S: BlockStore> TieredStore<S> {
         }
     }
 
+    /// Drops a block from the RAM tier; whether it was resident there.
+    #[cfg(test)]
+    pub(crate) fn evict_from_ram(&mut self, id: &super::BlockId) -> bool {
+        match self {
+            Self::WithRam(cache) => cache.evict(id),
+            Self::WithoutRam(_) => false,
+        }
+    }
+
     pub(crate) fn base_mut(&mut self) -> &mut S {
         match self {
             Self::WithRam(cache) => cache.inner_mut().base_mut(),

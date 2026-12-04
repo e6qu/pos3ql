@@ -237,8 +237,9 @@ impl<'arena> TableRowSnapshot<'arena> {
         self.table_slot == slot && self.created_at == created_at
     }
 
-    pub(super) fn relation_read(&self) -> super::RelationRead {
-        super::RelationRead {
+    /// The table whose rows and files this snapshot captured.
+    pub(crate) fn selected_relation(&self) -> super::SelectedRelation {
+        super::SelectedRelation {
             table: self.table_slot,
             database: self.database,
             created_at: self.created_at,

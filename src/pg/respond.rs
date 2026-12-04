@@ -858,6 +858,24 @@ fn serialized_row_len(
     })
 }
 
+/// Copies the column type OIDs of a cursor's captured RowDescription into
+/// `type_oids`, returning the column count. Cursor sealing has already
+/// validated the message.
+pub(crate) fn row_description_type_oids(
+    captured: &[u8],
+    type_oids: &mut [i32; crate::sql::exec::MAX_PROJ],
+) -> usize {
+    let payload = &captured[5..];
+    let count = i16::from_be_bytes([payload[0], payload[1]]) as usize;
+    let mut at = 2usize;
+    for type_oid in &mut type_oids[..count] {
+        let name_end = payload[at..].iter().position(|byte| *byte == 0).unwrap() + at + 1;
+        *type_oid = i32::from_be_bytes(payload[name_end + 6..name_end + 10].try_into().unwrap());
+        at = name_end + 18;
+    }
+    count
+}
+
 impl<'b> Responder<'b> {
     fn with_rows(buffer: &'b mut FixedBuf, cursor_rows: CursorRowOutput<'b>) -> Self {
         Self {

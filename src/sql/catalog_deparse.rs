@@ -1869,29 +1869,15 @@ impl Context<'_> {
                     return output.unsupported();
                 };
                 // `transformArrayExpr`: a cast of an ARRAY constructor
-                // coerces each element to the element type instead; an empty
-                // one keeps the cast as its type.
+                // coerces each element, through nested constructors, to the
+                // element type instead; an empty one keeps the cast as its
+                // type.
                 if let Expr::Array(items) = operand
-                    && !items.is_empty()
                     && *type_mod < 0
+                    && cast_reaches_elements(items)
                     && let Some(element) = crate::sql::assignment_path::element_type_oid(target)
-                    && !items.iter().any(|item| matches!(item, Expr::Array(_)))
                 {
-                    output.push("ARRAY[")?;
-                    for (index, item) in items.iter().enumerate() {
-                        if index != 0 {
-                            output.push(", ")?;
-                        }
-                        match self.type_of(item)? {
-                            Some(natural) if natural != element => {
-                                self.wrapped(item, None, Parent::Cast, true, output)?;
-                                output.push("::")?;
-                                self.type_name(element, output)?;
-                            }
-                            _ => self.write(item, Some(element), output)?,
-                        }
-                    }
-                    return output.push("]");
+                    return self.cast_array_items(items, element, output);
                 }
                 match operand {
                     // A cast literal is converted while parsing.
@@ -2482,6 +2468,35 @@ impl Context<'_> {
         }
         self.write(operand, None, output)?;
         output.push_display(format_args!(" {symbol} ({hashed}SubPlan {number}).col1))"))
+    }
+
+    /// A cast ARRAY constructor, its items, through nested constructors,
+    /// converted to `element`.
+    fn cast_array_items(
+        &self,
+        items: &[&Expr<'_>],
+        element: i32,
+        output: &mut Output<'_>,
+    ) -> Result<(), SqlError> {
+        output.push("ARRAY[")?;
+        for (index, item) in items.iter().enumerate() {
+            if index != 0 {
+                output.push(", ")?;
+            }
+            if let Expr::Array(nested) = item {
+                self.cast_array_items(nested, element, output)?;
+                continue;
+            }
+            match self.type_of(item)? {
+                Some(natural) if natural != element => {
+                    self.wrapped(item, None, Parent::Cast, true, output)?;
+                    output.push("::")?;
+                    self.type_name(element, output)?;
+                }
+                _ => self.write(item, Some(element), output)?,
+            }
+        }
+        output.push("]")
     }
 
     /// `ARRAY[...]`: its items coerced to the element type, `member` when
@@ -3472,6 +3487,23 @@ fn write_targets(
                     target(output, &column, None)?;
                 }
             }
+            // `name.*` expands to the item's columns, each qualified.
+            crate::sql::ast::SelectItem::TableWildcard(qualifier) => {
+                let Some(item) = context
+                    .joined
+                    .iter()
+                    .find(|item| item.level == 0 && item.addressable && item.name == *qualifier)
+                else {
+                    return Ok(false);
+                };
+                for index in 0..item.columns.len() {
+                    let column = Expr::Column {
+                        qualifier: Some(item.name),
+                        name: item.columns.name(index),
+                    };
+                    target(output, &column, None)?;
+                }
+            }
             _ => return Ok(false),
         }
     }
@@ -3494,4 +3526,21 @@ impl DeparseTable for crate::storage::TableDefinitionRead<'_> {
     fn column_index(&self, name: &str) -> Option<usize> {
         crate::storage::TableDef::column_index(self, name)
     }
+}
+
+/// Whether a cast of the ARRAY constructor of `items` converts its elements:
+/// it and every nested constructor have items, and a constructor's items are
+/// all constructors or none are.
+fn cast_reaches_elements(items: &[&Expr<'_>]) -> bool {
+    let nested = items
+        .iter()
+        .filter(|item| matches!(item, Expr::Array(_)))
+        .count();
+    !items.is_empty()
+        && (nested == 0
+            || nested == items.len()
+                && items.iter().all(|item| match item {
+                    Expr::Array(inner) => cast_reaches_elements(inner),
+                    _ => false,
+                }))
 }

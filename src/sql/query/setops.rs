@@ -86,6 +86,16 @@ pub fn set_query<'a>(
         Err(e) => return sql_fail(e),
     };
     if let Err(error) = require_set_equality_execute(storage, txid, arena, body, &columns[..n_cols])
+        .and_then(|()| {
+            check_set_order(
+                storage,
+                txid,
+                arena,
+                (body, None),
+                q.order_by,
+                &columns[..n_cols],
+            )
+        })
     {
         return sql_fail(error);
     }
@@ -151,6 +161,7 @@ pub fn set_query<'a>(
         txid,
         arena,
         rows,
+        (body, None),
         q.order_by,
         &columns[..n_cols],
         set_sort_bound(q.limit.is_some(), q.with_ties, limit, offset),
@@ -265,6 +276,14 @@ pub(crate) fn set_query_into_rows<'a>(
         None,
     )?;
     require_set_equality_execute(storage, txid, arena, body, &columns[..column_count])?;
+    check_set_order(
+        storage,
+        txid,
+        arena,
+        (body, None),
+        query.order_by,
+        &columns[..column_count],
+    )?;
     let mut target = [ColType::Bool; MAX_PROJ];
     for (column, desc) in columns[..column_count].iter().enumerate() {
         target[column] = exec::catalog_column_type(storage, txid, desc.type_oid)
@@ -298,6 +317,7 @@ pub(crate) fn set_query_into_rows<'a>(
         txid,
         arena,
         rows,
+        (body, None),
         query.order_by,
         &columns[..column_count],
         set_sort_bound(query.limit.is_some(), query.with_ties, limit, offset),
@@ -377,41 +397,79 @@ fn skip_set_duplicates(
     }
 }
 
+/// Checks a set operation's ORDER BY against its output `columns`, as
+/// PostgreSQL's parse analysis does before any branch runs: a key naming no
+/// output column fails for every input, empty or not, and in every execution
+/// mode.
+pub(crate) fn check_set_order(
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+    branches: SetOrderBranches<'_, '_>,
+    order_by: &[OrderBy<'_>],
+    columns: &[ColDesc],
+) -> Result<(), SqlError> {
+    if order_by.is_empty() {
+        return Ok(());
+    }
+    let mut keys = [(0usize, false, false); MAX_PROJ];
+    resolve_set_order(storage, txid, arena, branches, order_by, columns, &mut keys).map(|_| ())
+}
+
+/// [`check_set_order`] for a body its caller has not described yet. Returns
+/// the body's output columns for the sort, or `None` without an ORDER BY.
+pub(crate) fn check_set_body_order<'s, 'a: 's>(
+    storage: &'s Storage,
+    txid: u32,
+    tree: &'a SetTree<'a>,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'a>>,
+    order_by: &[OrderBy<'_>],
+) -> Result<Option<[ColDesc<'s>; MAX_PROJ]>, SqlError> {
+    if order_by.is_empty() {
+        return Ok(None);
+    }
+    let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
+    // The description reads only the enclosing row's types.
+    let outer_types = outer.map(super::scope::OuterColumnTypes);
+    let count = describe_set_body(
+        storage,
+        tree,
+        txid,
+        &mut columns,
+        arena,
+        None,
+        crate::sql::exec::DescriptionTarget::Sql,
+        outer_types
+            .as_ref()
+            .map(|types| types as &dyn ColumnLookup<'_>),
+    )?;
+    check_set_order(
+        storage,
+        txid,
+        arena,
+        (tree, outer),
+        order_by,
+        &columns[..count],
+    )?;
+    Ok(Some(columns))
+}
+
 fn resolve_set_order(
-    order_by: &[OrderBy],
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+    branches: SetOrderBranches<'_, '_>,
+    order_by: &[OrderBy<'_>],
     columns: &[ColDesc],
     keys: &mut [(usize, bool, bool); MAX_PROJ],
 ) -> Result<usize, SqlError> {
     let mut count = 0usize;
     for order in order_by {
-        let index = match order.expression {
-            Expr::Int(position) if *position >= 1 && (*position as usize) <= columns.len() => {
-                (*position as usize) - 1
-            }
-            Expr::Column {
-                name,
-                qualifier: None,
-            }
-            | Expr::RoutineParam {
-                name,
-                qualifier: None,
-                ..
-            } => columns
-                .iter()
-                .position(|column| column.name == *name)
-                .ok_or_else(|| {
-                    sql_err!(
-                        sqlstate::UNDEFINED_COLUMN,
-                        "ORDER BY column \"{}\" does not exist in the set-operation result",
-                        name
-                    )
-                })?,
-            _ => {
-                return Err(sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "ORDER BY on a set operation must name an output column or its position"
-                ));
-            }
+        let Some(index) = set_order_column(order, columns) else {
+            return Err(set_order_error(
+                storage, txid, arena, branches, order, columns,
+            ));
         };
         if columns[index].collation_derivation == CollationDerivation::Indeterminate {
             return Err(crate::sql::eval::indeterminate_string_comparison());
@@ -421,6 +479,182 @@ fn resolve_set_order(
         count += 1;
     }
     Ok(count)
+}
+
+/// A set operation's tree and the row enclosing it, whose branches a
+/// rejected ORDER BY key's error searches.
+pub(crate) type SetOrderBranches<'b, 'r> = (&'b SetTree<'b>, Option<&'b dyn ColumnLookup<'r>>);
+
+/// The output column an ORDER BY key over a set operation names: by
+/// position, or by an output column's name. PostgreSQL accepts nothing else.
+fn set_order_column(order: &OrderBy<'_>, columns: &[ColDesc<'_>]) -> Option<usize> {
+    match order.expression {
+        Expr::Int(position) if *position >= 1 && (*position as usize) <= columns.len() => {
+            Some(*position as usize - 1)
+        }
+        Expr::Column {
+            name,
+            qualifier: None,
+        }
+        | Expr::RoutineParam {
+            name,
+            qualifier: None,
+            ..
+        } => columns.iter().position(|column| column.name == *name),
+        _ => None,
+    }
+}
+
+/// PostgreSQL's error for an ORDER BY key over a set operation that names
+/// no output column (`transformSetOperationStmt`). The key is analysed
+/// first: a column it reads must be an output column, and a missing one is
+/// searched for in the branches, `*SELECT* n` in the query's range table.
+/// Anything else would add a sort column, which PostgreSQL rejects.
+fn set_order_error(
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+    (tree, outer): SetOrderBranches<'_, '_>,
+    order: &OrderBy<'_>,
+    columns: &[ColDesc],
+) -> SqlError {
+    use crate::sql::error_position as position;
+    let expression = order.expression;
+    if let Expr::Int(number) = expression {
+        return position::at_expression(
+            sql_err!(
+                sqlstate::INVALID_COLUMN_REFERENCE,
+                "ORDER BY position {} is not in select list",
+                number
+            ),
+            expression,
+        );
+    }
+    let mut missing = None;
+    if let Err(error) = super::walk_expression_tree(expression, &mut |node| {
+        if missing.is_some() {
+            return;
+        }
+        if let Expr::Column { name, qualifier }
+        | Expr::RoutineParam {
+            name, qualifier, ..
+        } = node
+            && (qualifier.is_some() || !columns.iter().any(|column| column.name == *name))
+        {
+            missing = Some((*qualifier, *name));
+        }
+    }) {
+        return error;
+    }
+    match missing {
+        Some((Some(qualifier), name)) => position::column_reference(
+            sql_err!(
+                sqlstate::UNDEFINED_TABLE,
+                "missing FROM-clause entry for table \"{}\"",
+                qualifier
+            ),
+            Some(qualifier),
+            name,
+        ),
+        Some((None, name)) => {
+            // The description reads only the enclosing row's types.
+            let outer_types = outer.map(super::scope::OuterColumnTypes);
+            match missing_set_order_column(
+                storage,
+                txid,
+                arena,
+                tree,
+                outer_types
+                    .as_ref()
+                    .map(|types| types as &dyn ColumnLookup<'_>),
+                name,
+            ) {
+                Ok(error) | Err(error) => error,
+            }
+        }
+        None => position::at_expression(
+            position::with_hint(
+                position::with_detail(
+                    sql_err!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "invalid UNION/INTERSECT/EXCEPT ORDER BY clause"
+                    ),
+                    format_args!(
+                        "Only result column names can be used, not expressions or functions."
+                    ),
+                ),
+                "Add the expression/function to every SELECT, or move the UNION into a FROM clause.",
+            ),
+            expression,
+        ),
+    }
+}
+
+/// PostgreSQL's `errorMissingColumn` for a set operation's ORDER BY: the
+/// branches' columns are out of reach, so an exact match explains that, and
+/// otherwise the closest is suggested.
+fn missing_set_order_column<'s>(
+    storage: &'s Storage,
+    txid: u32,
+    arena: &'s Arena,
+    tree: &'s SetTree<'s>,
+    outer: Option<&'s dyn ColumnLookup<'s>>,
+    name: &str,
+) -> Result<SqlError, SqlError> {
+    use crate::sql::error_position as position;
+    let mut leaves = ArenaList::new(arena);
+    collect_set_leaves(tree, &mut leaves)?;
+    let mut joins = ArenaList::new(arena);
+    collect_set_joins(tree, None, &mut joins)?;
+    let joins = joins.as_slice();
+    let mut suggestion = crate::sql::column_suggestion::ColumnSuggestion::new(None, name);
+    let mut exact: Option<&str> = None;
+    let mut exact_count = 0usize;
+    let mut number = 0usize;
+    for (index, leaf) in leaves.as_slice().iter().enumerate() {
+        // A VALUES list's later rows are part of its branch.
+        if matches!(joins[index], Some(SetJoin::Values)) {
+            continue;
+        }
+        number += 1;
+        let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
+        let mut types = [0; MAX_PROJ];
+        let count = describe_leaf(storage, leaf, txid, &mut columns, arena, &mut types, outer)?;
+        let (branch, names) = earlier_branch(number, &columns[..count], arena)?;
+        if names.contains(&name) {
+            exact_count += 1;
+            exact.get_or_insert(branch);
+        }
+        suggestion.relation(branch, names.iter().copied());
+    }
+    // Describing a branch may have recorded the same error for its own
+    // reference to `name`; this one is about the ORDER BY key.
+    let error = position::at_reference(
+        position::unannotated(sql_err!(
+            sqlstate::UNDEFINED_COLUMN,
+            "column \"{}\" does not exist",
+            name
+        )),
+        name,
+    );
+    Ok(match (exact, exact_count) {
+        (Some(_), 2..) => position::with_hint(
+            position::with_detail(
+                error,
+                format_args!(
+                    "There are columns named \"{name}\", but they are in tables that cannot be referenced from this part of the query."
+                ),
+            ),
+            "Try using a table-qualified name.",
+        ),
+        (Some(branch), _) => position::with_detail(
+            error,
+            format_args!(
+                "There is a column named \"{name}\" in table \"{branch}\", but it cannot be referenced from this part of the query."
+            ),
+        ),
+        (None, _) => position::with_column_suggestion(error, &suggestion),
+    })
 }
 
 fn missing_equality(ctype: ColType) -> bool {
@@ -861,6 +1095,14 @@ pub(crate) fn external_set_body_into<'a>(
             .map(|types| types as &dyn ColumnLookup<'_>),
     )?;
     require_set_equality_execute(storage, txid, arena, tree, &columns[..column_count])?;
+    check_set_order(
+        storage,
+        txid,
+        arena,
+        (tree, outer),
+        order_by,
+        &columns[..column_count],
+    )?;
     let mut target = [ColType::Bool; MAX_PROJ];
     for column in 0..column_count {
         target[column] = exec::catalog_column_type(storage, txid, columns[column].type_oid)
@@ -903,7 +1145,15 @@ pub(crate) fn external_set_body_into<'a>(
         run
     } else {
         let mut keys = [(0usize, false, false); MAX_PROJ];
-        let key_count = resolve_set_order(order_by, &columns[..column_count], &mut keys)?;
+        let key_count = resolve_set_order(
+            storage,
+            txid,
+            arena,
+            (tree, outer),
+            order_by,
+            &columns[..column_count],
+            &mut keys,
+        )?;
         let mut reader = storage.external_run_reader()?;
         let mut sorter = storage.external_sorter()?;
         sorter.reset();
@@ -1042,7 +1292,15 @@ fn external_set_query<'a>(
         run
     } else {
         let mut keys = [(0usize, false, false); MAX_PROJ];
-        let key_count = match resolve_set_order(query.order_by, columns, &mut keys) {
+        let key_count = match resolve_set_order(
+            storage,
+            txid,
+            arena,
+            (tree, None),
+            query.order_by,
+            columns,
+            &mut keys,
+        ) {
             Ok(count) => count,
             Err(error) => return sql_fail(error),
         };
@@ -1238,6 +1496,52 @@ where
         }
     }
     Ok(())
+}
+
+/// Runs `analyse` again, the pass over branch `index` of `tree` that found a
+/// column missing, with the branches before it as `*SELECT* n` in reach of
+/// the column's spelling suggestion, as [`visit_set_branches`] does for a
+/// pass that walks the branches in order. `outer` is the enclosing row that
+/// correlated branches read.
+pub(super) fn reanalyse_with_earlier_branches(
+    tree: &SetTree<'_>,
+    index: usize,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+    outer: Option<&dyn ColumnLookup<'_>>,
+    analyse: &mut dyn FnMut() -> Result<(), SqlError>,
+) -> Result<(), SqlError> {
+    let mut leaves = ArenaList::new(arena);
+    collect_set_leaves(tree, &mut leaves)?;
+    let mut joins = ArenaList::new(arena);
+    collect_set_joins(tree, None, &mut joins)?;
+    let (leaves, joins) = (leaves.as_slice(), joins.as_slice());
+    if index == 0 || matches!(joins[index], Some(SetJoin::Values)) {
+        return analyse();
+    }
+    let branches = arena
+        .alloc_slice_with(index, |_| ("", &[] as &[&str]))
+        .map_err(|_| arena_full())?;
+    // The description reads only the enclosing row's types.
+    let outer_types = outer.map(super::scope::OuterColumnTypes);
+    for (number, leaf) in leaves[..index].iter().enumerate() {
+        let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
+        let mut types = [0; MAX_PROJ];
+        let count = describe_leaf(
+            storage,
+            leaf,
+            txid,
+            &mut columns,
+            arena,
+            &mut types,
+            outer_types
+                .as_ref()
+                .map(|types| types as &dyn ColumnLookup<'_>),
+        )?;
+        branches[number] = earlier_branch(number + 1, &columns[..count], arena)?;
+    }
+    crate::sql::column_suggestion::with_set_branches(branches, analyse)
 }
 
 /// An earlier set-operation branch as PostgreSQL names it in the range
@@ -2561,9 +2865,6 @@ fn compare_set_rows(
     Ok(core::cmp::Ordering::Equal)
 }
 
-/// Sorts combined set-operation rows by the trailing ORDER BY, which may
-/// reference an output column by 1-based position or by name (from the first
-/// leaf). Other ORDER BY expressions over a set operation are unsupported.
 /// Whether two set-operation output rows tie on every ORDER BY column (the
 /// `WITH TIES` peer test). The ORDER BY has already been validated by
 /// [`sort_set_rows`], so an unresolvable key conservatively counts as no tie.
@@ -2576,21 +2877,8 @@ pub(crate) fn set_rows_tie(
     columns: &[ColDesc],
 ) -> Result<bool, SqlError> {
     for ob in order_by {
-        let index = match ob.expression {
-            Expr::Int(n) if *n >= 1 && (*n as usize) <= columns.len() => (*n as usize) - 1,
-            Expr::Column {
-                name,
-                qualifier: None,
-            }
-            | Expr::RoutineParam {
-                name,
-                qualifier: None,
-                ..
-            } => match columns.iter().position(|c| c.name == *name) {
-                Some(i) => i,
-                None => return Ok(false),
-            },
-            _ => return Ok(false),
+        let Some(index) = set_order_column(ob, columns) else {
+            return Ok(false);
         };
         if !super::materialize::compare_materialized_key(
             storage,
@@ -2607,6 +2895,9 @@ pub(crate) fn set_rows_tie(
     Ok(true)
 }
 
+/// Sorts combined set-operation rows by the trailing ORDER BY, which may
+/// reference an output column by 1-based position or by name (from the first
+/// leaf); `branches` are the set operation's, for a rejected key's error.
 #[expect(
     clippy::too_many_arguments,
     reason = "sort keys and their limit's bound"
@@ -2616,6 +2907,7 @@ pub(crate) fn sort_set_rows<'a>(
     txid: u32,
     arena: &'a Arena,
     rows: &mut [&'a [u8]],
+    branches: SetOrderBranches<'_, '_>,
     order_by: &[OrderBy],
     columns: &[ColDesc],
     bound: Option<usize>,
@@ -2626,42 +2918,7 @@ pub(crate) fn sort_set_rows<'a>(
     }
     // Resolve each key to an output column index.
     let mut keys: [(usize, bool, bool); MAX_PROJ] = [(0, false, false); MAX_PROJ];
-    let mut nk = 0;
-    for ob in order_by {
-        let index = match ob.expression {
-            Expr::Int(n) if *n >= 1 && (*n as usize) <= columns.len() => (*n as usize) - 1,
-            Expr::Column {
-                name,
-                qualifier: None,
-            }
-            | Expr::RoutineParam {
-                name,
-                qualifier: None,
-                ..
-            } => match columns.iter().position(|c| c.name == *name) {
-                Some(i) => i,
-                None => {
-                    return Err(sql_err!(
-                        sqlstate::UNDEFINED_COLUMN,
-                        "ORDER BY column \"{}\" does not exist in the set-operation result",
-                        name
-                    ));
-                }
-            },
-            _ => {
-                return Err(sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "ORDER BY on a set operation must name an output column or its position"
-                ));
-            }
-        };
-        if columns[index].collation_derivation == CollationDerivation::Indeterminate {
-            return Err(crate::sql::eval::indeterminate_string_comparison());
-        }
-        reject_missing_ordering(columns[index].type_oid)?;
-        keys[nk] = (index, ob.descending, ob.nulls_first);
-        nk += 1;
-    }
+    let nk = resolve_set_order(storage, txid, arena, branches, order_by, columns, &mut keys)?;
     let keys = &keys[..nk];
     // The sort holds every column of a row; past twice its limit's bound it
     // keeps only a heap of the rows the limit returns, as PostgreSQL's does.

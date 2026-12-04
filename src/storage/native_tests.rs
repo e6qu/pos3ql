@@ -21,10 +21,8 @@ fn visible_row_heap_ownership_statistics_exhaustion_reverts_pending_append() {
                 .relation_transactions
                 .push(RelationTransactionStatistics::new(
                     8,
-                    table,
+                    storage.select_relation(table),
                     1,
-                    storage.tables[table].database(),
-                    storage.tables[table].identity().created_at,
                 ))
                 .unwrap();
         }
@@ -4934,13 +4932,21 @@ fn cursor_read_statistics_survive_nested_savepoints_without_double_counting() {
                     for level in [2, 3] {
                         storage.set_cumulative_transaction_nest_level(7, level);
                         storage
-                            .record_relation_scan(7, table, None, 0, level as i64)
+                            .record_relation_scan(
+                                7,
+                                storage.select_relation(table),
+                                None,
+                                0,
+                                level as i64,
+                            )
                             .unwrap();
-                        storage.record_relation_tuple_read(7, table, None).unwrap();
+                        storage
+                            .record_relation_tuple_read(7, storage.select_relation(table), None)
+                            .unwrap();
                         storage
                             .record_relation_scan(
                                 7,
-                                table,
+                                storage.select_relation(table),
                                 Some(&storage.capture_index_statistics(7, table, index).unwrap()),
                                 3,
                                 level as i64,
@@ -4949,7 +4955,7 @@ fn cursor_read_statistics_survive_nested_savepoints_without_double_counting() {
                         storage
                             .record_relation_tuple_read(
                                 7,
-                                table,
+                                storage.select_relation(table),
                                 Some(&storage.capture_index_statistics(7, table, index).unwrap()),
                             )
                             .unwrap();
@@ -4958,7 +4964,8 @@ fn cursor_read_statistics_survive_nested_savepoints_without_double_counting() {
                     storage.finish_cumulative_subtransactions(7, 2, release_outer);
                     // Finishing an already-finished savepoint must not add its reads again.
                     storage.finish_cumulative_subtransactions(7, 2, release_outer);
-                    let transaction = storage.relation_transaction_statistics(7, table);
+                    let transaction =
+                        storage.relation_transaction_statistics(7, storage.select_relation(table));
                     assert_eq!(transaction.seq_scan, 2);
                     assert_eq!(transaction.seq_tup_read, 2);
                     assert_eq!(transaction.idx_scan, 2);
@@ -4966,13 +4973,21 @@ fn cursor_read_statistics_survive_nested_savepoints_without_double_counting() {
                     assert_eq!(transaction.idx_tup_fetch, 2);
                     assert_eq!(transaction.last_seq_scan, Some(3));
                     assert_eq!(transaction.last_idx_scan, Some(3));
-                    assert_eq!(storage.relation_cumulative_statistics(table).seq_scan, 0);
-                    storage.finish_cumulative_transaction(7, commit);
                     assert_eq!(
-                        storage.relation_transaction_statistics(7, table).seq_scan,
+                        storage
+                            .relation_cumulative_statistics(storage.select_relation(table))
+                            .seq_scan,
                         0
                     );
-                    let total = storage.relation_cumulative_statistics(table);
+                    storage.finish_cumulative_transaction(7, commit);
+                    assert_eq!(
+                        storage
+                            .relation_transaction_statistics(7, storage.select_relation(table))
+                            .seq_scan,
+                        0
+                    );
+                    let total =
+                        storage.relation_cumulative_statistics(storage.select_relation(table));
                     assert_eq!(total.seq_scan, 2);
                     assert_eq!(total.seq_tup_read, 2);
                     assert_eq!(total.idx_scan, 2);
@@ -4997,24 +5012,37 @@ fn cursor_read_statistics_never_follow_a_reused_table_slot() {
         .create_table(make_def("old_statistics", &[("id", ColType::Int4, true)]))
         .unwrap();
     storage.set_cumulative_transaction_nest_level(7, 3);
-    storage.record_relation_scan(7, old, None, 0, 1).unwrap();
-    storage.record_relation_tuple_read(7, old, None).unwrap();
+    storage
+        .record_relation_scan(7, storage.select_relation(old), None, 0, 1)
+        .unwrap();
+    storage
+        .record_relation_tuple_read(7, storage.select_relation(old), None)
+        .unwrap();
     storage.record_relation_write(7, old, false, true).unwrap();
     storage.rollback_create(old);
     let new = storage
         .create_table(make_def("new_statistics", &[("id", ColType::Int4, true)]))
         .unwrap();
     assert_eq!(old, new, "the regression must exercise slot reuse");
-    assert_eq!(storage.relation_transaction_statistics(7, new).seq_scan, 0);
-    storage.record_relation_scan(7, new, None, 0, 2).unwrap();
-    storage.record_relation_tuple_read(7, new, None).unwrap();
+    assert_eq!(
+        storage
+            .relation_transaction_statistics(7, storage.select_relation(new))
+            .seq_scan,
+        0
+    );
+    storage
+        .record_relation_scan(7, storage.select_relation(new), None, 0, 2)
+        .unwrap();
+    storage
+        .record_relation_tuple_read(7, storage.select_relation(new), None)
+        .unwrap();
     storage.finish_cumulative_subtransactions(7, 3, false);
     storage.finish_cumulative_subtransactions(7, 2, true);
-    let transaction = storage.relation_transaction_statistics(7, new);
+    let transaction = storage.relation_transaction_statistics(7, storage.select_relation(new));
     assert_eq!(transaction.seq_scan, 1);
     assert_eq!(transaction.seq_tup_read, 1);
     storage.finish_cumulative_transaction(7, true);
-    let total = storage.relation_cumulative_statistics(new);
+    let total = storage.relation_cumulative_statistics(storage.select_relation(new));
     assert_eq!(total.seq_scan, 1);
     assert_eq!(total.seq_tup_read, 1);
     assert_eq!(total.n_tup_ins, 0);
@@ -5023,6 +5051,60 @@ fn cursor_read_statistics_never_follow_a_reused_table_slot() {
     let cumulative = storage.cumulative_statistics();
     assert_eq!(cumulative.databases[database].tup_returned, 2);
     assert_eq!(cumulative.databases[database].tup_inserted, 1);
+}
+
+#[test]
+fn retired_relation_counters_never_reach_a_reusing_table() {
+    let config = test_config();
+    let mut budget = test_budget(&config);
+    let storage = Storage::new(&config, &mut budget, 0).unwrap();
+    let slot = storage
+        .create_table(make_def("retired_counters", &[("id", ColType::Int4, true)]))
+        .unwrap();
+    let retired = storage.select_relation(slot);
+    storage
+        .record_relation_scan(4, retired, None, 0, 1)
+        .unwrap();
+    storage
+        .record_relation_tuple_read(4, retired, None)
+        .unwrap();
+    storage.finish_cumulative_transaction(4, true);
+    storage.record_relation_analyze(retired, 1, 1);
+    assert_eq!(storage.relation_cumulative_statistics(retired).seq_scan, 1);
+    storage.drop_table(slot).unwrap();
+    let reused = storage
+        .create_table(make_def("reusing_counters", &[("id", ColType::Int4, true)]))
+        .unwrap();
+    assert_eq!(reused, slot, "the regression must exercise slot reuse");
+    let current = storage.select_relation(reused);
+    assert_ne!(current, retired);
+    // A scan that selected the retired table before the slot was reused
+    // keeps charging it, never the table now in the slot.
+    storage
+        .record_relation_scan(5, retired, None, 0, 2)
+        .unwrap();
+    storage
+        .record_relation_tuple_read(5, retired, None)
+        .unwrap();
+    storage.finish_cumulative_transaction(5, true);
+    // A late retired-table maintenance count does not reach the new table.
+    storage.record_relation_vacuum(retired, 1);
+    let fresh = storage.relation_cumulative_statistics(current);
+    assert_eq!(
+        (
+            fresh.seq_scan,
+            fresh.seq_tup_read,
+            fresh.analyze_count,
+            fresh.vacuum_count
+        ),
+        (0, 0, 0, 0)
+    );
+    storage
+        .record_relation_scan(6, current, None, 0, 3)
+        .unwrap();
+    storage.finish_cumulative_transaction(6, true);
+    assert_eq!(storage.relation_cumulative_statistics(current).seq_scan, 1);
+    assert_eq!(storage.relation_cumulative_statistics(retired).seq_scan, 0);
 }
 
 #[test]
@@ -5047,14 +5129,14 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
             .capture_index_statistics(1, table, original)
             .unwrap();
         storage
-            .record_relation_scan(1, table, Some(&capture), 3, 1)
+            .record_relation_scan(1, storage.select_relation(table), Some(&capture), 3, 1)
             .unwrap();
         storage
-            .record_relation_tuple_read(1, table, Some(&capture))
+            .record_relation_tuple_read(1, storage.select_relation(table), Some(&capture))
             .unwrap();
         storage.reset_index_statistics(database, original);
         storage
-            .record_relation_scan(1, table, Some(&capture), 3, 2)
+            .record_relation_scan(1, storage.select_relation(table), Some(&capture), 3, 2)
             .unwrap();
         assert_eq!(
             storage
@@ -5102,7 +5184,7 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
         );
         // A reader which selected the retired source keeps its own counter.
         storage
-            .record_relation_scan(1, table, Some(&capture), 3, 3)
+            .record_relation_scan(1, storage.select_relation(table), Some(&capture), 3, 3)
             .unwrap();
         assert_eq!(
             storage
@@ -5133,7 +5215,13 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
             .capture_index_statistics(7, table, transient)
             .unwrap();
         storage
-            .record_relation_scan(7, table, Some(&transient_reader), 1, 3)
+            .record_relation_scan(
+                7,
+                storage.select_relation(table),
+                Some(&transient_reader),
+                1,
+                3,
+            )
             .unwrap();
         let (target, selected) = storage.select_table_definition(table, 7);
         let mut next = TableDefBuilder::from_definition(&selected);
@@ -5175,7 +5263,7 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
         assert_ne!(saved, original);
         let capture = storage.capture_index_statistics(3, table, saved).unwrap();
         storage
-            .record_relation_scan(3, table, Some(&capture), 1, 4)
+            .record_relation_scan(3, storage.select_relation(table), Some(&capture), 1, 4)
             .unwrap();
         let (target, selected) = storage.select_table_definition(table, 3);
         let mut next = TableDefBuilder::from_definition(&selected);
@@ -5210,7 +5298,13 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
             .capture_index_statistics(3, table, discarded)
             .unwrap();
         storage
-            .record_relation_scan(3, table, Some(&discarded_capture), 1, 5)
+            .record_relation_scan(
+                3,
+                storage.select_relation(table),
+                Some(&discarded_capture),
+                1,
+                5,
+            )
             .unwrap();
         storage.rollback_table_def(third);
         assert_eq!(
@@ -5247,7 +5341,7 @@ fn relation_identity_statistics_follow_savepoint_and_index_lifetimes() {
         let oid = crate::sql::catalog::explicit_index_oid(&storage.index(slot));
         let capture = storage.capture_index_statistics(6, table, oid).unwrap();
         storage
-            .record_relation_scan(6, table, Some(&capture), 1, 6)
+            .record_relation_scan(6, storage.select_relation(table), Some(&capture), 1, 6)
             .unwrap();
         assert_eq!(
             storage.index_cumulative_statistics(database, oid).idx_scan,
@@ -5339,10 +5433,10 @@ fn index_statistics_admission_exhaustion_preserves_catalogs_and_active_readers()
         // Reset does not discard the admission needed by an already selected reader.
         storage.reset_index_statistics(database, explicit_oid);
         storage
-            .record_relation_scan(2, table, Some(&reader), 4, 1)
+            .record_relation_scan(2, storage.select_relation(table), Some(&reader), 4, 1)
             .unwrap();
         storage
-            .record_relation_tuple_read(2, table, Some(&reader))
+            .record_relation_tuple_read(2, storage.select_relation(table), Some(&reader))
             .unwrap();
         assert_eq!(
             storage
@@ -5352,7 +5446,7 @@ fn index_statistics_admission_exhaustion_preserves_catalogs_and_active_readers()
         );
         storage.reset_current_database_statistics();
         storage
-            .record_relation_scan(2, table, Some(&reader), 4, 2)
+            .record_relation_scan(2, storage.select_relation(table), Some(&reader), 4, 2)
             .unwrap();
         assert_eq!(
             storage
@@ -5373,7 +5467,7 @@ fn index_statistics_admission_exhaustion_preserves_catalogs_and_active_readers()
             sqlstate::PROGRAM_LIMIT_EXCEEDED
         );
         storage
-            .record_relation_scan(2, table, Some(&reader), 4, 2)
+            .record_relation_scan(2, storage.select_relation(table), Some(&reader), 4, 2)
             .unwrap();
         drop(reader);
         let replacement = storage.create_index(overflow, 2).unwrap();
@@ -5390,7 +5484,7 @@ fn index_statistics_admission_exhaustion_preserves_catalogs_and_active_readers()
             .capture_index_statistics(3, table, original)
             .unwrap();
         storage
-            .record_relation_scan(3, table, Some(&reader), 1, 3)
+            .record_relation_scan(3, storage.select_relation(table), Some(&reader), 1, 3)
             .unwrap();
         assert_eq!(
             storage
@@ -5462,12 +5556,17 @@ fn index_statistics_source_pins_survive_table_slot_reuse_without_cross_database_
             .oid();
         assert_ne!(new_oid, old_oid);
         storage
-            .record_relation_scan(1, old, Some(&reader), 5, 1)
+            .record_relation_scan(1, storage.select_relation(old), Some(&reader), 5, 1)
             .unwrap();
         storage
-            .record_relation_tuple_read(1, old, Some(&reader))
+            .record_relation_tuple_read(1, storage.select_relation(old), Some(&reader))
             .unwrap();
-        assert_eq!(storage.relation_transaction_statistics(1, new).idx_scan, 0);
+        assert_eq!(
+            storage
+                .relation_transaction_statistics(1, storage.select_relation(new))
+                .idx_scan,
+            0
+        );
         assert_eq!(
             storage
                 .index_cumulative_statistics(old_identity.database, new_oid)
@@ -5482,7 +5581,7 @@ fn index_statistics_source_pins_survive_table_slot_reuse_without_cross_database_
         );
         let current = storage.capture_index_statistics(2, new, new_oid).unwrap();
         storage
-            .record_relation_scan(2, new, Some(&current), 2, 2)
+            .record_relation_scan(2, storage.select_relation(new), Some(&current), 2, 2)
             .unwrap();
         assert_eq!(
             storage

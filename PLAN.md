@@ -432,7 +432,9 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [x] Notice and error positions: an `INSERT ... SELECT` output literal, a
   column default's literal, the internal query (`QUERY:` and its caret) of a
   notice a PL/pgSQL statement's literal raises (`PERFORM ''::tsquery`, `v :=
-  ''`, `v[1] := ''`, dynamic SQL), a `RETURN` value's conversion context,
+  ''`, `v[1] := ''`, dynamic SQL), the `PL/pgSQL assignment` line of a
+  query's value converted for its variable (`v := (SELECT '')`), a `RETURN`
+  value's conversion context,
   `regclass` literal arguments (`nextval('nope')`), `CONSTANT` assignments,
   lexer-folded names, `PREPARE p(t1) AS UPDATE t SET c = $1` assignment
   errors, and an unknown table in a select list over a derived table whose
@@ -459,8 +461,7 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   literals are analysed at Parse; fixture 1111.
 - [ ] Literal notices of routine calls: `PERFORM h('')` and `IF h('') = 1`
   raise an argument literal's notice unpositioned (twice for `PERFORM`)
-  where PostgreSQL positions it once in the statement's query; `v := (SELECT
-  '')` lacks the `PL/pgSQL assignment` context line; a SQL function body's
+  where PostgreSQL positions it once in the statement's query; a SQL function body's
   literals raise an extra unpositioned notice at `CREATE FUNCTION`, and
   their `during inlining` notices at a call are unpositioned; a PL/pgSQL
   function's literal notices repeat on its second call in a session, where

@@ -1121,7 +1121,8 @@ lists the shared pools today.
   `prepared_bytes` slot each: a SQL `PREPARE` keeps its whole query string,
   as `pg_prepared_statements.statement` shows it, so one simple-query string
   over the slot (8 KiB by default) that contains a `PREPARE` fails with
-  `54000` today.
+  `54000` today. Until then the differential capacity config sizes every
+  slot for the 65,535-parameter `PREPARE` query string (1,114,262 bytes).
 - [ ] Commit-time catalog history captures only the rows a change touches:
   `pg_type`, `pg_shdepend`, `pg_description`, `pg_publication_rel`,
   `pg_policy`, `pg_statistic_ext`, `pg_partitioned_table`, `pg_rewrite` and

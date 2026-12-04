@@ -9693,11 +9693,43 @@ mod tests {
         }
     }
 
-    #[test]
-    fn parse_bind_and_execute_share_the_complete_statement_parameter_width() {
-        let directory =
-            std::env::temp_dir().join(format!("pos3ql-wide-bind-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&directory);
+    /// One simple query that prepares, runs, lists and deallocates a SQL
+    /// statement with every parameter PostgreSQL allows, as
+    /// `tests/external/parameter_capacity_diff.py` sends it.
+    fn wide_sql_prepare_query() -> String {
+        let mut sql = String::with_capacity(MAX_BIND_PARAMS * 13);
+        sql.push_str("PREPARE sql_wide (");
+        for index in 0..MAX_BIND_PARAMS {
+            if index != 0 {
+                sql.push(',');
+            }
+            sql.push_str("integer");
+        }
+        sql.push_str(") AS SELECT $");
+        let _ = core::fmt::Write::write_fmt(&mut sql, format_args!("{MAX_BIND_PARAMS}"));
+        sql.push_str("; EXECUTE sql_wide (");
+        for index in 0..MAX_BIND_PARAMS {
+            if index != 0 {
+                sql.push(',');
+            }
+            sql.push_str(if index + 1 == MAX_BIND_PARAMS {
+                "42"
+            } else {
+                "NULL"
+            });
+        }
+        sql.push_str("); SELECT cardinality(parameter_types) FROM pg_prepared_statements WHERE name = 'sql_wide'; DEALLOCATE sql_wide");
+        sql
+    }
+
+    /// The `prepared_bytes` [`wide_sql_prepare_query`]'s statement needs:
+    /// its whole query string, which holds the statement's text once, and a
+    /// four-byte type OID per parameter and per result column.
+    const WIDE_SQL_PREPARE_QUERY_BYTES: usize = 852_118;
+    const WIDE_SQL_PREPARE_BYTES: usize = WIDE_SQL_PREPARE_QUERY_BYTES + MAX_BIND_PARAMS * 4 + 4;
+
+    fn wide_parameter_config(directory: &std::path::Path, prepared_bytes: usize) -> Config {
+        let _ = std::fs::remove_dir_all(directory);
         let mut config = Config::default_dev();
         config.data_dir = directory.to_string_lossy().into_owned();
         config.max_tables = 8;
@@ -9707,11 +9739,74 @@ mod tests {
         config.conn_recv_buffer_bytes = 2 << 20;
         config.conn_send_buffer_bytes = 1 << 20;
         config.sql_arena_bytes = 32 << 20;
-        // `pg_prepared_statements` keeps the whole simple-query string, which
-        // spells out every parameter type and argument.
         config.max_prepared = 4;
-        config.prepared_bytes = 2 << 20;
+        config.prepared_bytes = prepared_bytes;
         config.portal_bytes = 512 << 10;
+        config
+    }
+
+    /// Runs [`wide_sql_prepare_query`] and returns the response.
+    fn run_wide_sql_prepare(connection: &mut Conn, engine: &mut Engine) -> Vec<u8> {
+        let mut query_message = wide_sql_prepare_query().into_bytes();
+        query_message.push(0);
+        assert!(
+            connection
+                .recv
+                .append(&frontend(wire::FMSG_QUERY, &query_message))
+        );
+        let step = crate::mem::guard::forbid_alloc(|| connection.process_message(engine));
+        assert!(matches!(step, Step::Continue));
+        let response = connection.send.readable().to_vec();
+        connection.send.clear();
+        response
+    }
+
+    /// `pg_prepared_statements` shows a SQL PREPARE's whole query string, so
+    /// its slot holds that string, with the statement's own text inside it
+    /// rather than copied, and its type OIDs: exactly
+    /// `WIDE_SQL_PREPARE_BYTES`. One byte less is a loud 54000.
+    #[test]
+    fn a_wide_sql_prepare_needs_its_query_string_and_type_oids_only() {
+        assert_eq!(wide_sql_prepare_query().len(), WIDE_SQL_PREPARE_QUERY_BYTES);
+        let directory =
+            std::env::temp_dir().join(format!("pos3ql-wide-prepare-{}", std::process::id()));
+        for (prepared_bytes, fits) in [
+            (WIDE_SQL_PREPARE_BYTES - 1, false),
+            (WIDE_SQL_PREPARE_BYTES, true),
+        ] {
+            let config = wide_parameter_config(&directory, prepared_bytes);
+            let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
+            let mut engine = Engine::new(&config, &mut budget).expect("engine");
+            let mut connection = Conn::new(&config, &mut budget).expect("connection");
+            connection.enter_ready_for_tests(&engine);
+            let response = run_wide_sql_prepare(&mut connection, &mut engine);
+            let text = String::from_utf8_lossy(&response);
+            assert_eq!(
+                has_backend_message(&response, wire::MSG_ERROR_RESPONSE),
+                !fits,
+                "{prepared_bytes}: {text}"
+            );
+            if fits {
+                assert!(response.windows(5).any(|bytes| bytes == b"65535"));
+            } else {
+                assert!(
+                    text.contains(
+                        "prepared statement text and type metadata exceed prepared_bytes"
+                    ),
+                    "{text}"
+                );
+            }
+            drop(connection);
+            drop(engine);
+            std::fs::remove_dir_all(&directory).unwrap();
+        }
+    }
+
+    #[test]
+    fn parse_bind_and_execute_share_the_complete_statement_parameter_width() {
+        let directory =
+            std::env::temp_dir().join(format!("pos3ql-wide-bind-{}", std::process::id()));
+        let config = wide_parameter_config(&directory, WIDE_SQL_PREPARE_BYTES);
         let mut budget = crate::sql::test_engine_budget(&config, 1 << 30);
         let mut engine = Engine::new(&config, &mut budget).expect("engine");
         let mut connection = Conn::new(&config, &mut budget).expect("connection");
@@ -9827,38 +9922,8 @@ mod tests {
         ));
         connection.send.clear();
 
-        let mut sql = String::with_capacity(MAX_BIND_PARAMS * 13);
-        sql.push_str("PREPARE sql_wide (");
-        for index in 0..MAX_BIND_PARAMS {
-            if index != 0 {
-                sql.push(',');
-            }
-            sql.push_str("integer");
-        }
-        sql.push_str(") AS SELECT $");
-        let _ = core::fmt::Write::write_fmt(&mut sql, format_args!("{MAX_BIND_PARAMS}"));
-        sql.push_str("; EXECUTE sql_wide (");
-        for index in 0..MAX_BIND_PARAMS {
-            if index != 0 {
-                sql.push(',');
-            }
-            sql.push_str(if index + 1 == MAX_BIND_PARAMS {
-                "42"
-            } else {
-                "NULL"
-            });
-        }
-        sql.push_str("); SELECT cardinality(parameter_types) FROM pg_prepared_statements WHERE name = 'sql_wide'; DEALLOCATE sql_wide");
-        let mut query_message = sql.into_bytes();
-        query_message.push(0);
-        assert!(
-            connection
-                .recv
-                .append(&frontend(wire::FMSG_QUERY, &query_message))
-        );
-        let step = crate::mem::guard::forbid_alloc(|| connection.process_message(&mut engine));
-        assert!(matches!(step, Step::Continue));
-        let response = connection.send.readable();
+        let response = run_wide_sql_prepare(&mut connection, &mut engine);
+        let response = response.as_slice();
         assert!(
             !has_backend_message(response, wire::MSG_ERROR_RESPONSE),
             "{}",

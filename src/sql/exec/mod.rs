@@ -37951,6 +37951,7 @@ fn execute_plpgsql_dynamic_explain(
             let run = || {
                 engine.execute_explained_statement(
                     planned.statement,
+                    super::StatementLevel::Nested,
                     arena,
                     planned.arguments,
                     txn,

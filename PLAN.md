@@ -394,19 +394,31 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 **Fix results that differ without an error:**
 
-- [ ] Postponed select lists (`make_sort_input_target`): a volatile or
-  routine-calling list runs after the sort and limit (it runs for every input
-  row today).
+- [x] Postponed select lists (`make_sort_input_target`): volatile output, and
+  under a `LIMIT` output costing more than 10 operators, runs after the sort,
+  `DISTINCT ON` and the limit, in memory and over external runs; a
+  correlated subquery that scans a table counts as costly, one with no `FROM`
+  costs its expression. An output item that is a sort key keeps its sorted
+  value (1074).
+- [ ] The rest of `make_sort_input_target`: a set-returning select list and
+  a list above window functions still run for every input row.
 - [ ] `WITH` queries: a query PostgreSQL runs once runs whole at its first
   read, and a recursive one read by a join runs an iteration at a time, so
   rows PostgreSQL never computes are evaluated (and can error); a reader past
   an earlier stop reruns it (`0A000` when volatile).
-- [ ] Derived tables drop unread outputs (`remove_unused_subquery_outputs`):
-  `SELECT * FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 10 / t.x) s)` fails on
-  a zero `x` today.
-- [ ] A scrollable cursor ordered by a non-column expression evaluates
-  volatile output once per row (it re-evaluates it today); a row-locking
-  cursor over a join locks as PostgreSQL does (per fetch today).
+- [x] Derived tables drop unread outputs (`remove_unused_subquery_outputs`),
+  so `SELECT * FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 10 / t.x) s)` no
+  longer fails on a zero `x`. A routine body's column names stay read, and
+  `GROUP BY ()` and empty grouping sets group a derived table's rows as
+  PostgreSQL does (1071).
+- [x] A cursor ordered by an expression saves each row's sort key with the
+  row, so a scrollable cursor runs its volatile output again whenever FETCH
+  revisits a row and only for the rows it returns, as PostgreSQL's plan above
+  the sort does (1074).
+- [ ] A cursor ordered by a volatile expression (`ORDER BY random()`) still
+  sorts its rows at DECLARE and returns saved output on revisit.
+- [ ] A row-locking cursor over a join locks each row as FETCH returns it;
+  today the first FETCH locks every joined row.
 - [ ] A `WITH` query that one reader of a materialized `INSERT ... SELECT`
   source reads row by row and a later reader reads whole (an aggregate, a
   sort or a join over it) runs its calls as the source materializes; in
@@ -415,14 +427,24 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c` gives every `n`
   the same count. The later reader needs the source's rows to stream rather
   than materialize.
-- [ ] Constant folding of aggregate arguments, window specifications, `FROM`
-  subqueries, `MERGE` into a view, join conditions inside a parenthesized join
-  and custom plan parameters, where folding decides whether PostgreSQL raises
-  an error or sends a notice before reading rows.
-- [ ] Parameter inference follows PostgreSQL's left-to-right analysis (some
-  `42P18` and `42804` cases are accepted today).
-- [ ] `ON CONFLICT DO NOTHING` without a target on a table with a deferrable
-  constraint skips a row an earlier arbiter skips (`55000` today).
+- [x] Constant folding of aggregate arguments, filters and orderings, window
+  specifications, `FROM` subqueries, `MERGE` into a view, join conditions
+  inside a parenthesized join and custom plan parameters: folding raises an
+  error or sends a notice before any row is read, as PostgreSQL does. A
+  custom plan's values bind only the statement they were given for, not a
+  routine or trigger body it runs (1072).
+- [x] Parameter inference follows PostgreSQL's analysis order: join
+  conditions, output list, `WHERE`, `HAVING`, `ORDER BY`, `GROUP BY`,
+  `DISTINCT ON`, `OFFSET`, `LIMIT`; `UPDATE` reads `SET` last and `INSERT`
+  coerces each `VALUES` row. Common types for set operations, `VALUES`,
+  `CASE`, `COALESCE`, `ARRAY` and `IN` take the first use's type, and a
+  later use of another type raises `42P08` with PostgreSQL's detail (1073).
+- [ ] A `PREPARE` whose parameter is typed inside an `EXISTS` subquery that
+  an earlier use contradicts (`$1 = 'x' AND EXISTS (... a = $1)`) is accepted
+  until Parse-time analysis types subqueries.
+- [x] `ON CONFLICT DO NOTHING` without a target checks its arbiters in index
+  order, so a deferrable constraint no longer raises `55000` for a row an
+  earlier arbiter skips; `ALTER CONSTRAINT` reads its attribute lists (1070).
 
 **Messages, notices and positions:**
 

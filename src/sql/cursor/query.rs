@@ -831,6 +831,25 @@ impl CursorQuery {
         })
     }
 
+    /// The values of the ORDER BY expressions a saved input row carries.
+    pub(crate) fn evaluate_order_keys<'frame>(
+        &'frame self,
+        storage: &crate::storage::Storage,
+        txid: u32,
+        frame: &'frame Arena,
+    ) -> Result<&'frame [Datum<'frame>], SqlError> {
+        let _runs = self.enter_runs();
+        let bound = self.bound.as_ref().expect("bound cursor query");
+        crate::sql::type_input_plans::with_owner(self.owner, || {
+            crate::sql::exec::with_bound_parameter_types(bound.parameter_types, || {
+                self.retained
+                    .as_ref()
+                    .expect("retained cursor input")
+                    .evaluate_order_keys(storage, txid, frame, bound.params)
+            })
+        })
+    }
+
     pub(crate) fn items_len(&self) -> usize {
         self.retained
             .as_ref()

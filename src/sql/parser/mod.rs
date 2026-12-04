@@ -11197,7 +11197,9 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let (grouping_sets, written) = if explicit {
+        // `GROUP BY ()` groups by the empty set: one group, like a grouping
+        // set list of it.
+        let (grouping_sets, written) = if explicit || flat.as_slice().is_empty() {
             (acc.as_slice(), written.as_slice())
         } else {
             (&[][..], &[][..])

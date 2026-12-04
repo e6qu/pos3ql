@@ -40797,8 +40797,10 @@ fn on_conflict_checks_arbiters_in_index_order_up_to_a_deferrable_one() {
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
     // The primary key's index comes first, then `a`'s deferrable key, then
     // `c`'s key, as PostgreSQL numbers them.
-    run("CREATE TABLE arbiter_order (a int UNIQUE DEFERRABLE, b int PRIMARY KEY, c int UNIQUE); \
-         INSERT INTO arbiter_order VALUES (1, 1, 1)");
+    run(
+        "CREATE TABLE arbiter_order (a int UNIQUE DEFERRABLE, b int PRIMARY KEY, c int UNIQUE); \
+         INSERT INTO arbiter_order VALUES (1, 1, 1)",
+    );
     assert_eq!(
         data_rows(&run(
             "INSERT INTO arbiter_order VALUES (1, 1, 2) ON CONFLICT DO NOTHING RETURNING a; \
@@ -40882,9 +40884,11 @@ fn alter_constraint_reads_postgresql_attribute_lists() {
             "{sql}: {failed}"
         );
     }
-    run("ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey DEFERRABLE DEFERRABLE; \
+    run(
+        "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey DEFERRABLE DEFERRABLE; \
          ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_a_key; \
-         ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey NOT DEFERRABLE");
+         ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey NOT DEFERRABLE",
+    );
     assert_eq!(
         data_rows(&run(
             "SELECT conname || ':' || condeferrable FROM pg_constraint \
@@ -40904,8 +40908,10 @@ fn subquery_outputs_nothing_reads_are_not_computed() {
     let mut txn = TxnState::new(&mut budget, 256).unwrap();
     let mut run = |sql: &str| run_txn_bytes(&mut engine, &mut budget, &mut txn, sql);
     let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
-    run("CREATE TABLE unread_out (x int); INSERT INTO unread_out VALUES (0), (2); \
-         CREATE TABLE unread_empty (x int)");
+    run(
+        "CREATE TABLE unread_out (x int); INSERT INTO unread_out VALUES (0), (2); \
+         CREATE TABLE unread_empty (x int)",
+    );
     for (sql, rows) in [
         (
             "SELECT x FROM (SELECT 10 / x AS q, x FROM unread_out OFFSET 0) s ORDER BY x",

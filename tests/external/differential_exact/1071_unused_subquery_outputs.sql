@@ -71,5 +71,20 @@ SELECT x FROM (SELECT x, usf(x) AS q FROM ut OFFSET 0) s;
 DROP FUNCTION uf(int);
 DROP FUNCTION uvf(int);
 DROP FUNCTION usf(int);
+-- A routine body's name reads the subquery's column before the parameter.
+CREATE FUNCTION urf(x int) RETURNS int LANGUAGE sql AS 'SELECT urf.x + x FROM (SELECT x, 10 / x AS q FROM ut WHERE x = 2) AS source';
+SELECT urf(40);
+CREATE FUNCTION urs(x int) RETURNS int LANGUAGE sql AS 'SELECT urs.x + x FROM (VALUES (2)) AS urs(x)';
+SELECT urs(40);
+DROP FUNCTION urf(int);
+DROP FUNCTION urs(int);
+-- Grouping sets of only empty sets give one row each, read or not.
+SELECT count(*) FROM (SELECT count(*) FROM ue GROUP BY GROUPING SETS ((), ())) s;
+SELECT count(*) FROM (SELECT count(*) FROM ut GROUP BY GROUPING SETS ((), (), ())) s;
+SELECT * FROM (SELECT 1 FROM ut GROUP BY GROUPING SETS ((), ())) s;
+SELECT * FROM (SELECT 1 FROM ue GROUP BY ()) s;
+SELECT * FROM (SELECT 1 FROM ut GROUP BY ()) s;
+SELECT 1 FROM ut GROUP BY () FOR UPDATE;
+SELECT 1 FROM ut GROUP BY GROUPING SETS ((), ()) FOR UPDATE;
 DROP TABLE ut;
 DROP TABLE ue;

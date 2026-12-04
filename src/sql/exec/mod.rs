@@ -1817,8 +1817,9 @@ pub(crate) use describe::{
     visit_array_constructor_conversions, with_temporary_record_shapes,
 };
 pub(crate) use describe::{
-    bound_parameter_context_active, bound_parameter_type_oid, enter_routine_parameter_types,
-    routine_parameter_collation, routine_parameter_depth, with_bound_parameter_types,
+    bound_parameter_context_active, bound_parameter_statement, bound_parameter_type_oid,
+    enter_routine_parameter_types, routine_parameter_collation, routine_parameter_depth,
+    with_bound_parameter_types,
 };
 pub(crate) use describe::{
     describe_data_modification_columns, describe_returning_items, reject_scalar_expansion,
@@ -8811,7 +8812,10 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
         let consulted = match arbiter {
             Arbiter::Any(deferrable) => {
                 !exclusion.timing.is_deferrable()
-                    && DeferrableArbiter::precedes(*deferrable, arbiter_oid(exclusion.index_identity))
+                    && DeferrableArbiter::precedes(
+                        *deferrable,
+                        arbiter_oid(exclusion.index_identity),
+                    )
             }
             Arbiter::Exclusion(selected) => *selected == position,
             Arbiter::Keys { .. } => false,
@@ -91409,15 +91413,11 @@ where
             };
             let leaf_arbiter;
             let arbiter = if mapping.is_some() {
-                leaf_arbiter = match arbiter.for_physical(
-                    storage,
-                    logical_definition,
-                    definition,
-                    txn.txid,
-                ) {
-                    Ok(arbiter) => arbiter,
-                    Err(error) => return Ok(Err(error)),
-                };
+                leaf_arbiter =
+                    match arbiter.for_physical(storage, logical_definition, definition, txn.txid) {
+                        Ok(arbiter) => arbiter,
+                        Err(error) => return Ok(Err(error)),
+                    };
                 &leaf_arbiter
             } else {
                 arbiter
@@ -107151,11 +107151,15 @@ fn alter_table_relation(
                         .iter()
                         .any(|exclusion| exclusion.name.as_str() == *name)
                     || named_key_columns(&new_def, name).is_some()
-                    || new_def.columns().iter().enumerate().any(|(column, metadata)| {
-                        metadata.not_null.is_required()
-                            && new_def.not_null_names[column]
-                                .is_some_and(|stored| stored.as_str() == *name)
-                    })
+                    || new_def
+                        .columns()
+                        .iter()
+                        .enumerate()
+                        .any(|(column, metadata)| {
+                            metadata.not_null.is_required()
+                                && new_def.not_null_names[column]
+                                    .is_some_and(|stored| stored.as_str() == *name)
+                        })
                 {
                     // PostgreSQL rejects a deferrability change first, then
                     // an enforceability change, on a non-foreign-key

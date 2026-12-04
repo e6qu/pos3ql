@@ -3806,7 +3806,7 @@ pub(crate) fn window_select<'a>(
     offset: u64,
     responder: &mut Responder,
 ) -> Outcome {
-    if !statement.group_by.is_empty() || statement.having.is_some() {
+    if statement.groups_rows() {
         return sql_fail(sql_err!(
             sqlstate::FEATURE_NOT_SUPPORTED,
             "grouped window queries reach this executor only after rewriting"

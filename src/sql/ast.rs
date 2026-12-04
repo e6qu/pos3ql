@@ -3351,6 +3351,13 @@ impl CursorFraction {
 }
 
 impl Select<'_> {
+    /// Whether the query groups its rows without an aggregate: by `GROUP
+    /// BY` keys or grouping sets (`GROUP BY ()` is one empty set) or under a
+    /// `HAVING`. An aggregate call groups a query too.
+    pub(crate) fn groups_rows(&self) -> bool {
+        !self.group_by.is_empty() || !self.grouping_sets.is_empty() || self.having.is_some()
+    }
+
     /// The identity `EXPLAIN ANALYZE` counts this subquery's operators by:
     /// its address, for a `min`/`max` subquery its aggregate's, or for a
     /// rebound query the original's.

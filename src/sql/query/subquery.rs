@@ -2292,8 +2292,7 @@ fn needs_row_source<'a>(
     txid: u32,
     arena: &'a Arena,
 ) -> Result<bool, SqlError> {
-    if !select.group_by.is_empty()
-        || select.having.is_some()
+    if select.groups_rows()
         || select.distinct
         || (!select.order_by.is_empty() && select.limit.is_some())
         || super::aggregate_levels::select_owns_nested_aggregates(select)

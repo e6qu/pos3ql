@@ -2899,7 +2899,7 @@ fn plan_upper<'a>(
     let Some(statement) = expanded_items(deparser, statement, arena)? else {
         return Ok(None);
     };
-    let mut aggregated = !statement.group_by.is_empty() || statement.having.is_some();
+    let mut aggregated = statement.groups_rows();
     for item in statement.items {
         let SelectItem::Expr { expression, .. } = item else {
             unreachable!("stars expanded above")

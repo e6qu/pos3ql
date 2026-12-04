@@ -2456,7 +2456,18 @@ pub(crate) fn with_bound_parameter_types<R>(oids: &[i32], run: impl FnOnce() -> 
         BOUND_PARAMETER_TYPES.with(|slot| slot.replace(current)),
         PARAMETER_CONTEXT.with(|slot| slot.replace(ParameterContext::Bound)),
     );
+    let _claim = crate::sql::eval::claim_custom_plan((current.oids.addr(), current.len));
     run()
+}
+
+/// The bound parameter types of the statement running now, by address and
+/// length; none inside a routine body, whose `$n` are its arguments.
+pub(crate) fn bound_parameter_statement() -> Option<(usize, usize)> {
+    if !matches!(PARAMETER_CONTEXT.with(Cell::get), ParameterContext::Bound) {
+        return None;
+    }
+    let current = BOUND_PARAMETER_TYPES.with(Cell::get);
+    (!current.oids.is_null()).then_some((current.oids.addr(), current.len))
 }
 
 pub(crate) fn bound_parameter_type_oid(index: u32) -> Option<i32> {

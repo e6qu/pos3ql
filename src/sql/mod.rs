@@ -4223,7 +4223,12 @@ impl TriggerCursorRead<'_, '_> {
                     return Ok(true);
                 }
                 if read.evaluate_row(true, CursorRowSink::FilterOnly)? {
-                    read.cursors.save_pending_input(read.at)?;
+                    read.cursors.save_pending_input(
+                        read.at,
+                        read.storage,
+                        read.txid,
+                        read.arena,
+                    )?;
                 }
                 read.cursors.execution_parts(read.at).0.finish_row(false);
                 Ok(false)
@@ -4367,7 +4372,12 @@ impl TriggerCursorRead<'_, '_> {
                         None
                     };
                     if source && (passed || read.cursors.scroll_rescans(read.at)) {
-                        read.cursors.save_pending_input(read.at)?;
+                        read.cursors.save_pending_input(
+                            read.at,
+                            read.storage,
+                            read.txid,
+                            read.arena,
+                        )?;
                     }
                     read.cursors.execution_parts(read.at).0.finish_row(passed);
                     let outcome = if passed {
@@ -13631,18 +13641,18 @@ impl Engine {
             sql,
             bindings,
             || -> Result<(), SqlError> {
-                let ambiguity = param_types::infer(
-                    &self.shared.storage,
-                    statement,
-                    txn.txid,
-                    arena,
-                    parameter_oids,
-                );
-                parameter_oids[..types.len()].copy_from_slice(types);
                 error_position::with_analysis_of_parsed(sql, Some(parser.source_copies()), || {
-                    reject_unknown_parameter_fields(parser.parameter_fields(), parameter_oids)
-                })?;
-                param_types::finish_unresolved(sql, arena, parameter_oids, ambiguity)
+                    let ambiguity = param_types::infer(
+                        &self.shared.storage,
+                        statement,
+                        txn.txid,
+                        arena,
+                        parameter_oids,
+                    );
+                    parameter_oids[..types.len()].copy_from_slice(types);
+                    reject_unknown_parameter_fields(parser.parameter_fields(), parameter_oids)?;
+                    param_types::finish_unresolved(sql, arena, parameter_oids, ambiguity)
+                })
             },
         );
         if let Err(error) = inferred {
@@ -26130,7 +26140,7 @@ impl Engine {
                 text,
                 source_bindings,
                 || {
-                    let mut run = || {
+                    let run = || {
                         exec::with_bound_parameter_types(parameter_oids, || {
                             self.create_table_as_writing(
                                 statement,
@@ -26148,11 +26158,12 @@ impl Engine {
                             )
                         })
                     };
-                    // A generic plan's access paths know no argument's value.
+                    // A generic plan's access paths know no argument's value;
+                    // a custom plan folds the values in as constants.
                     if choice == prep::PlanChoice::Generic {
                         eval::with_generic_plan_parameters(values, run)
                     } else {
-                        run()
+                        eval::with_custom_plan_parameters(values, run)
                     }
                 },
             )
@@ -29194,7 +29205,7 @@ impl Engine {
                                     return Ok(Err(error));
                                 }
                                 let choice = sqlprep.choose_plan(name, guc.plan_cache_mode());
-                                let mut run = || {
+                                let run = || {
                                     exec::with_bound_parameter_types(parameter_oids, || {
                                         self.execute_stmt(
                                             &statement,
@@ -29211,11 +29222,12 @@ impl Engine {
                                     })
                                 };
                                 // A generic plan's access paths know no
-                                // argument's value.
+                                // argument's value; a custom plan folds
+                                // the values in as constants.
                                 if choice == prep::PlanChoice::Generic {
                                     eval::with_generic_plan_parameters(inner_params, run)
                                 } else {
-                                    run()
+                                    eval::with_custom_plan_parameters(inner_params, run)
                                 }
                             }
                             Ok(None) => Ok(Ok(())),
@@ -31354,7 +31366,7 @@ impl Engine {
                 responder,
             )?;
             if passed {
-                cursors.save_pending_input(at)?;
+                cursors.save_pending_input(at, &self.shared.storage, txid, arena)?;
             }
             cursors.execution_parts(at).0.finish_row(false);
             if txn.commit_preparing() {
@@ -31761,7 +31773,7 @@ impl Engine {
                         // The sorted input is already saved at this index.
                         cursors.finish_sorted_row(at);
                     } else if source && (passed || cursors.scroll_rescans(at)) {
-                        cursors.save_pending_input(at)?;
+                        cursors.save_pending_input(at, &self.shared.storage, txn.txid, arena)?;
                     }
                     cursors.execution_parts(at).0.finish_row(passed);
                     let outcome = if passed {

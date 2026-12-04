@@ -981,6 +981,7 @@ pub mod sqlstate {
     pub const INVALID_COLUMN_REFERENCE: &str = "42P10";
     pub const COLLATION_MISMATCH: &str = "42P21";
     pub const INDETERMINATE_DATATYPE: &str = "42P18";
+    pub const AMBIGUOUS_PARAMETER: &str = "42P08";
     pub const INDETERMINATE_COLLATION: &str = "42P22";
     pub const INVALID_FUNCTION_DEFINITION: &str = "42P13";
     pub const FUNCTION_EXECUTED_NO_RETURN_STATEMENT: &str = "2F005";
@@ -5184,23 +5185,100 @@ thread_local! {
     /// The parameter values of the custom plan being planned, if any.
     static CUSTOM_PLAN_PARAMETERS: core::cell::Cell<(*const Datum<'static>, usize)> =
         const { core::cell::Cell::new((core::ptr::null(), 0)) };
+    /// The bound parameter types (address and length) of the statement
+    /// whose `$n` the custom plan's values stand for, with the procedural
+    /// frame it runs in; `None` until that statement installs its types.
+    static CUSTOM_PLAN_STATEMENT: core::cell::Cell<Option<(usize, usize, usize)>> =
+        const { core::cell::Cell::new(None) };
 }
 
-struct CustomPlanScope((*const Datum<'static>, usize));
+struct CustomPlanScope(
+    (*const Datum<'static>, usize),
+    Option<(usize, usize, usize)>,
+);
 
 impl Drop for CustomPlanScope {
     fn drop(&mut self) {
         CUSTOM_PLAN_PARAMETERS.with(|slot| slot.set(self.0));
+        CUSTOM_PLAN_STATEMENT.with(|slot| slot.set(self.1));
     }
 }
 
 /// Plans `run` as a custom plan of a prepared statement (`BuildCachedPlan`
 /// with `boundParams`): planner folding replaces each `$n` with its value
-/// in `values`, so conditions on it fold and print as constants.
+/// in `values`, so conditions on it fold and print as constants. The values
+/// belong to the statement whose bound parameter types are installed now,
+/// or, when none of `values`' length are, to the next one installed; a
+/// routine or trigger body the statement runs, in a frame of its own, binds
+/// its own `$n`.
 pub(crate) fn with_custom_plan_parameters<R>(values: &[Datum<'_>], run: impl FnOnce() -> R) -> R {
     let current = (values.as_ptr().cast::<Datum<'static>>(), values.len());
-    let _scope = CustomPlanScope(CUSTOM_PLAN_PARAMETERS.with(|slot| slot.replace(current)));
+    let statement = super::exec::bound_parameter_statement()
+        .filter(|(_, len)| *len == values.len())
+        .map(|(types, len)| (types, len, crate::sql::error_context::frame_mark()));
+    let _scope = CustomPlanScope(
+        CUSTOM_PLAN_PARAMETERS.with(|slot| slot.replace(current)),
+        CUSTOM_PLAN_STATEMENT.with(|slot| slot.replace(statement)),
+    );
     run()
+}
+
+/// Restores the custom plan's statement binding when a bound parameter
+/// scope ends.
+pub(crate) struct CustomPlanClaim(Option<Option<(usize, usize, usize)>>);
+
+impl Drop for CustomPlanClaim {
+    fn drop(&mut self) {
+        if let Some(prior) = self.0 {
+            CUSTOM_PLAN_STATEMENT.with(|slot| slot.set(prior));
+        }
+    }
+}
+
+/// Binds a pending custom plan's values to the statement installing the
+/// bound parameter types `statement`, when their counts agree.
+pub(crate) fn claim_custom_plan(statement: (usize, usize)) -> CustomPlanClaim {
+    let (values, len) = CUSTOM_PLAN_PARAMETERS.with(core::cell::Cell::get);
+    let pending = CUSTOM_PLAN_STATEMENT.with(core::cell::Cell::get).is_none();
+    if values.is_null() || !pending || len != statement.1 {
+        return CustomPlanClaim(None);
+    }
+    let claimed = (
+        statement.0,
+        statement.1,
+        crate::sql::error_context::frame_mark(),
+    );
+    CustomPlanClaim(Some(
+        CUSTOM_PLAN_STATEMENT.with(|slot| slot.replace(Some(claimed))),
+    ))
+}
+
+/// The custom plan's values while its own statement's parameters are the
+/// ones bound, or none.
+fn active_custom_plan() -> (*const Datum<'static>, usize) {
+    let (values, len) = CUSTOM_PLAN_PARAMETERS.with(core::cell::Cell::get);
+    let statement = CUSTOM_PLAN_STATEMENT.with(core::cell::Cell::get);
+    let current = super::exec::bound_parameter_statement()
+        .map(|(types, len)| (types, len, crate::sql::error_context::frame_mark()));
+    if values.is_null() || statement.is_none() || statement != current {
+        return (core::ptr::null(), 0);
+    }
+    (values, len)
+}
+
+/// Runs a prepared statement's execution under the plan chosen for it: a
+/// custom plan's folding reads `values` as constants, a generic plan's
+/// startup prunes with them.
+pub(crate) fn with_plan_choice<R>(
+    custom: bool,
+    values: &[Datum<'_>],
+    run: impl FnOnce() -> R,
+) -> R {
+    match (values.is_empty(), custom) {
+        (true, _) => run(),
+        (false, true) => with_custom_plan_parameters(values, run),
+        (false, false) => with_generic_plan_parameters(values, run),
+    }
 }
 
 thread_local! {
@@ -5249,13 +5327,13 @@ pub(crate) fn generic_plan_active() -> bool {
 /// Whether a custom plan being planned binds `$index` to a value, which
 /// makes it a planner constant.
 pub(crate) fn custom_plan_binds(index: u32) -> bool {
-    let (_, len) = CUSTOM_PLAN_PARAMETERS.with(core::cell::Cell::get);
+    let (_, len) = active_custom_plan();
     index >= 1 && (index as usize) <= len
 }
 
 /// The custom plan's parameter values, or none outside one.
 pub(crate) fn custom_plan_parameters<'v>() -> &'v [Datum<'v>] {
-    let (values, len) = CUSTOM_PLAN_PARAMETERS.with(core::cell::Cell::get);
+    let (values, len) = active_custom_plan();
     if values.is_null() {
         return NO_PARAMS;
     }
@@ -5268,7 +5346,7 @@ pub(crate) fn custom_plan_parameters<'v>() -> &'v [Datum<'v>] {
 /// installed it; [`folded_literal`] copies it before the scope ends.
 pub(crate) fn custom_plan_parameter<'v>(index: u32) -> Option<Datum<'v>> {
     let index = index.checked_sub(1)? as usize;
-    let (values, len) = CUSTOM_PLAN_PARAMETERS.with(core::cell::Cell::get);
+    let (values, len) = active_custom_plan();
     // SAFETY: `with_custom_plan_parameters` keeps the slice alive while it
     // is installed and restores the prior slice before returning.
     (index < len).then(|| unsafe { *values.add(index).cast::<Datum<'v>>() })
@@ -5364,6 +5442,118 @@ pub fn fold_constants_in_scope<'a>(
         active: None,
     };
     Ok(fold(expression, arena, folding)?.0)
+}
+
+/// [`fold_constants`] of a window specification: its partitioning, ordering
+/// and frame offsets, which the planner folds once for the statement.
+pub(crate) fn fold_window_constants<'a>(
+    spec: &'a super::ast::WindowSpec<'a>,
+    arena: &'a Arena,
+    catalog: &dyn CatalogAccess,
+    columns: Option<&dyn crate::sql::exec::ColTypeResolver>,
+) -> Result<&'a super::ast::WindowSpec<'a>, SqlError> {
+    let folding = Folding {
+        catalog: Some(catalog),
+        replace: true,
+        columns,
+        active: None,
+    };
+    fold_window(spec, arena, folding)
+}
+
+fn fold_window<'a>(
+    spec: &'a super::ast::WindowSpec<'a>,
+    arena: &'a Arena,
+    folding: Folding<'_>,
+) -> Result<&'a super::ast::WindowSpec<'a>, SqlError> {
+    use super::ast::FrameBound;
+    let partition_by = fold_operands(spec.partition_by, arena, folding)?;
+    let order_by = fold_ordering(spec.order_by, arena, folding)?;
+    let bound = |bound: FrameBound<'a>| -> Result<FrameBound<'a>, SqlError> {
+        Ok(match bound {
+            FrameBound::Preceding(offset) => FrameBound::Preceding(fold(offset, arena, folding)?.0),
+            FrameBound::Following(offset) => FrameBound::Following(fold(offset, arena, folding)?.0),
+            other => other,
+        })
+    };
+    let frame = spec
+        .frame
+        .map(|frame| -> Result<_, SqlError> {
+            Ok(super::ast::WindowFrame {
+                start: bound(frame.start)?,
+                end: bound(frame.end)?,
+                ..frame
+            })
+        })
+        .transpose()?;
+    let same_bound = |new: FrameBound<'_>, old: FrameBound<'_>| match (new, old) {
+        (FrameBound::Preceding(new), FrameBound::Preceding(old))
+        | (FrameBound::Following(new), FrameBound::Following(old)) => core::ptr::eq(new, old),
+        _ => true,
+    };
+    if core::ptr::eq(partition_by, spec.partition_by)
+        && core::ptr::eq(order_by, spec.order_by)
+        && frame.zip(spec.frame).is_none_or(|(new, old)| {
+            same_bound(new.start, old.start) && same_bound(new.end, old.end)
+        })
+    {
+        return Ok(spec);
+    }
+    arena
+        .alloc(super::ast::WindowSpec {
+            partition_by,
+            order_by,
+            frame,
+            ..*spec
+        })
+        .map(|spec| &*spec)
+        .map_err(|_| super::query::arena_full_pub())
+}
+
+/// Each of `operands` folded; `operands` itself when none changes.
+fn fold_operands<'a>(
+    operands: &'a [&'a Expr<'a>],
+    arena: &'a Arena,
+    folding: Folding<'_>,
+) -> Result<&'a [&'a Expr<'a>], SqlError> {
+    let mut copy: Option<&'a mut [&'a Expr<'a>]> = None;
+    for (index, operand) in operands.iter().enumerate() {
+        let new = fold(operand, arena, folding)?.0;
+        if !core::ptr::eq(new, *operand) && copy.is_none() {
+            copy = Some(
+                arena
+                    .alloc_slice_copy(operands)
+                    .map_err(|_| super::query::arena_full_pub())?,
+            );
+        }
+        if let Some(copy) = copy.as_deref_mut() {
+            copy[index] = new;
+        }
+    }
+    Ok(copy.map_or(operands, |copy| &*copy))
+}
+
+/// Each key of `keys` folded; `keys` itself when none changes.
+fn fold_ordering<'a>(
+    keys: &'a [super::ast::OrderBy<'a>],
+    arena: &'a Arena,
+    folding: Folding<'_>,
+) -> Result<&'a [super::ast::OrderBy<'a>], SqlError> {
+    let mut copy: Option<&'a mut [super::ast::OrderBy<'a>]> = None;
+    for (index, key) in keys.iter().enumerate() {
+        let new = fold(key.expression, arena, folding)?.0;
+        if !core::ptr::eq(new, key.expression) && copy.is_none() {
+            copy = Some(
+                arena
+                    .alloc_slice_copy(keys)
+                    .map_err(|_| super::query::arena_full_pub())?,
+            );
+        }
+        if let Some(copy) = copy.as_deref_mut() {
+            copy[index].expression = new;
+        }
+    }
+    Ok(copy.map_or(keys, |copy| &*copy))
 }
 
 /// The simplification-aware core of [`check_constant_errors`] and
@@ -5751,58 +5941,51 @@ fn fold<'a>(
                 None,
             ))
         }
-        // Grouped evaluation finds an aggregate's result by its call's
-        // address, so an aggregate call keeps its node and its arguments
-        // evaluate for each input row; their constants only report errors.
-        Expr::Call { .. } if folding.replace && expression.is_aggregate() => {
-            let probe = Folding {
-                replace: false,
-                ..folding
-            };
-            probe_constants(|| fold(expression, arena, probe).map(|_| ()))?;
-            Ok((expression, None))
-        }
-        // A window keeps its specification as written: the statement's
-        // windows are matched by their keys, which the WINDOW clause holds
-        // unfolded.
+        // An aggregate or window call runs with the statement; its
+        // arguments, ordering, filter and window specification fold in
+        // place, as `eval_const_expressions` folds an `Aggref` or
+        // `WindowFunc` and the planner its window clause. The statement's
+        // `WINDOW` clause folds alike, so a window naming one still matches
+        // it, and its grouped evaluation finds the rebuilt call it reads.
         Expr::Call {
-            over: Some(_),
+            over,
             args,
             filter,
+            order_by,
             ..
-        } if folding.replace => {
-            let mut changed = false;
-            let mut new_args: Option<&'a mut [&'a Expr<'a>]> = None;
-            for (index, argument) in args.iter().enumerate() {
-                let new = fold(argument, arena, folding)?.0;
-                if !core::ptr::eq(new, *argument) && new_args.is_none() {
-                    new_args = Some(
-                        arena
-                            .alloc_slice_copy(args)
-                            .map_err(|_| super::query::arena_full_pub())?,
-                    );
-                }
-                if let Some(copy) = new_args.as_deref_mut() {
-                    copy[index] = new;
-                }
-            }
-            let new_filter = match filter {
-                Some(filter) => Some(fold(filter, arena, folding)?.0),
-                None => None,
-            };
-            changed |= new_args.is_some();
-            changed |= new_filter
-                .zip(*filter)
-                .is_some_and(|(new, old)| !core::ptr::eq(new, old));
-            if !changed {
+        } if folding.replace && (over.is_some() || expression.is_aggregate()) => {
+            let new_args = fold_operands(args, arena, folding)?;
+            let new_order = fold_ordering(order_by, arena, folding)?;
+            let new_filter = filter
+                .map(|filter| fold(filter, arena, folding).map(|(new, _)| new))
+                .transpose()?;
+            let new_over = over
+                .map(|spec| fold_window(spec, arena, folding))
+                .transpose()?;
+            if core::ptr::eq(new_args, *args)
+                && core::ptr::eq(new_order, *order_by)
+                && new_filter
+                    .zip(*filter)
+                    .is_none_or(|(new, old)| core::ptr::eq(new, old))
+                && new_over
+                    .zip(*over)
+                    .is_none_or(|(new, old)| core::ptr::eq(new, old))
+            {
                 return Ok((expression, None));
             }
             let mut copy = *expression;
-            if let Expr::Call { args, filter, .. } = &mut copy {
-                if let Some(new_args) = new_args {
-                    *args = new_args;
-                }
+            if let Expr::Call {
+                args,
+                filter,
+                order_by,
+                over,
+                ..
+            } = &mut copy
+            {
+                *args = new_args;
+                *order_by = new_order;
                 *filter = new_filter;
+                *over = new_over;
             }
             Ok((alloc(copy)?, None))
         }

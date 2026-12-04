@@ -1113,7 +1113,9 @@ fn read_outputs<'a>(
 ) -> Step<()> {
     let from = select.from.as_ref().ok_or(Stop::Keep)?;
     let names = arena
-        .alloc_slice_with(used.len(), |column| scope.defs.column_name(position, column))
+        .alloc_slice_with(used.len(), |column| {
+            scope.defs.column_name(position, column)
+        })
         .map_err(|_| Stop::full())?;
     let projected = arena
         .alloc_slice_with(used.len(), |_| &Expr::Null)
@@ -1180,10 +1182,25 @@ fn trim_outputs<'a>(
             return Ok(None);
         }
         let mut first: Option<&[Option<(i32, i32)>]> = None;
-        same_typed_union_all(tree, used.len(), &mut first, storage, txid, arena, enclosing)?;
+        same_typed_union_all(
+            tree,
+            used.len(),
+            &mut first,
+            storage,
+            txid,
+            arena,
+            enclosing,
+        )?;
         let mut trimmed_any = false;
-        let rebuilt =
-            trim_union_all(tree, used, storage, txid, arena, enclosing, &mut trimmed_any)?;
+        let rebuilt = trim_union_all(
+            tree,
+            used,
+            storage,
+            txid,
+            arena,
+            enclosing,
+            &mut trimmed_any,
+        )?;
         if !trimmed_any {
             return Ok(None);
         }
@@ -1381,8 +1398,7 @@ fn output_types<'a>(
             continue;
         };
         let type_oid = identity.record_field_oid();
-        if type_oid != crate::sql::types::oid::UNKNOWN
-            && type_oid != crate::sql::types::oid::RECORD
+        if type_oid != crate::sql::types::oid::UNKNOWN && type_oid != crate::sql::types::oid::RECORD
         {
             types[index] = Some((
                 type_oid,
@@ -1462,7 +1478,10 @@ fn sorts_or_groups_by(
     };
     let window_key = |spec: &crate::sql::ast::WindowSpec<'_>| {
         spec.partition_by.iter().any(|key| **key == *expression)
-            || spec.order_by.iter().any(|key| *key.expression == *expression)
+            || spec
+                .order_by
+                .iter()
+                .any(|key| *key.expression == *expression)
     };
     let mut inline = false;
     for owner in super::select_window_owners(body) {
@@ -2705,6 +2724,20 @@ impl<'a> Rewrite<'_, 'a> {
         }
     }
 
+    /// Whether, while marking the outputs a query reads, a routine parameter
+    /// spelled `qualifier.name` could name one of the item's columns.
+    fn reads_as_column(&self, qualifier: Option<&str>, name: &str) -> bool {
+        match self.top {
+            Top::Outer {
+                alias,
+                names,
+                used: Some(_),
+                ..
+            } => qualifier.is_none_or(|qualifier| qualifier == alias) && names.contains(&name),
+            _ => false,
+        }
+    }
+
     fn whole_row(&self, name: &str) -> bool {
         match self.top {
             Top::Outer { alias, inner, .. } => name == alias || names_relation(inner, name),
@@ -2766,6 +2799,11 @@ impl<'a> Rewrite<'_, 'a> {
                     Err(Stop::Keep)
                 }
             }
+            // A routine body's name binds a column before a parameter, so a
+            // read of one of the item's columns may be spelled as either.
+            Expr::RoutineParam {
+                qualifier, name, ..
+            } if self.reads_as_column(*qualifier, name) => Err(Stop::Keep),
             Expr::RoutineParam {
                 qualifier: None,
                 name,

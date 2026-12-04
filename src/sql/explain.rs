@@ -4036,7 +4036,7 @@ fn has_aggregate(
     txid: u32,
     columns: &dyn crate::sql::exec::ColTypeResolver,
 ) -> Result<bool, SqlError> {
-    if !statement.group_by.is_empty() || statement.having.is_some() {
+    if statement.groups_rows() {
         return Ok(true);
     }
     for item in statement.items {
@@ -7591,7 +7591,7 @@ fn plan_pulled_select<'a>(
     if aggregate {
         // PostgreSQL's `cost_agg` over the chosen scan of one relation.
         let exact = match chosen_path {
-            Some(path) if statement.group_by.is_empty() && statement.having.is_none() => {
+            Some(path) if !statement.groups_rows() => {
                 plain_aggregate_cost(storage, txid, statement, columns, &path, arena)?
             }
             _ => None,

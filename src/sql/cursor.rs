@@ -1528,17 +1528,35 @@ impl CursorPool {
         Ok(before as u32)
     }
 
-    /// Saves the pending source row as the next saved input.
-    pub(crate) fn save_pending_input(&mut self, at: usize) -> Result<(), SqlError> {
-        let slot = &mut self.slots[at];
-        let source =
-            slot.query.retained.as_ref().ok_or_else(|| {
-                sql_err!(sqlstate::INTERNAL_ERROR, "cursor source is not retained")
-            })?;
-        let length = source.pending_input_len()?;
-        let (offset, bytes) = slot.rows.push_tail(length).ok_or_else(history_full)?;
-        source.encode_pending_input(bytes)?;
-        slot.spans.push_input((offset as u32, length as u32))
+    /// Saves the pending source row as the next saved input, with the values
+    /// of its ORDER BY expressions, evaluated in `scratch`.
+    pub(crate) fn save_pending_input(
+        &mut self,
+        at: usize,
+        storage: &crate::storage::Storage,
+        txid: u32,
+        scratch: &crate::mem::arena::Arena,
+    ) -> Result<(), SqlError> {
+        let CursorSlot {
+            query, rows, spans, ..
+        } = &mut self.slots[at];
+        let source = query
+            .retained
+            .as_ref()
+            .ok_or_else(|| sql_err!(sqlstate::INTERNAL_ERROR, "cursor source is not retained"))?;
+        scratch
+            .with_remaining_region(|frame| -> Result<(), SqlError> {
+                let keys = if source.order_expressions_len() == 0 {
+                    &[][..]
+                } else {
+                    query.evaluate_order_keys(storage, txid, frame)?
+                };
+                let length = source.pending_input_len(keys)?;
+                let (offset, bytes) = rows.push_tail(length).ok_or_else(history_full)?;
+                source.encode_pending_input(bytes, keys)?;
+                spans.push_input((offset as u32, length as u32))
+            })
+            .map_err(|_| super::eval::arena_full())?
     }
 
     /// Makes saved input `index` the cursor source's pending row, unless a

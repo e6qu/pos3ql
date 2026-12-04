@@ -2378,37 +2378,43 @@ fn check_row_keys(
     // A deferrable key of a stored row is checked now, and only a row that
     // meets a possible conflict is queued for the recheck, as PostgreSQL's
     // partial unique check queues only those rows. The recheck then reports
-    // that row against the one it met.
-    let mut defer_on_conflict =
-        |name: SqlName, check: Result<(), SqlError>| -> Result<(), SqlError> {
-            let Err(error) = check else {
-                return Ok(());
-            };
-            if let Some(rowid) = row.stored()
-                && let Some(transaction) = txn.as_deref_mut()
-                && (error.sqlstate == sqlstate::UNIQUE_VIOLATION
-                    || error.sqlstate == sqlstate::EXCLUSION_VIOLATION
-                    || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
-            {
-                crate::sql::eval::take_diagnostic();
-                let identity = transaction.constraint_identity(constraint_table as u32, name);
-                return transaction.pend_key_check_event(
-                    table_index as u16,
-                    key_recheck_trigger_name(def, name)?,
-                    identity,
-                    crate::sql::txn::KeyCheck::Unique,
-                    constraint_table as u16,
-                    if row.excluded().is_some() {
-                        crate::sql::ast::TriggerEvents::UPDATE
-                    } else {
-                        crate::sql::ast::TriggerEvents::INSERT
-                    },
-                    rowid,
-                    None,
-                );
-            }
-            Err(error)
+    // that row against the one it met. A recheck trigger that does not fire
+    // under `session_replication_role` queues nothing, so the row stays.
+    let mut defer_on_conflict = |name: SqlName,
+                                 recheck: crate::storage::TriggerEnabled,
+                                 check: Result<(), SqlError>|
+     -> Result<(), SqlError> {
+        let Err(error) = check else {
+            return Ok(());
         };
+        if let Some(rowid) = row.stored()
+            && let Some(transaction) = txn.as_deref_mut()
+            && (error.sqlstate == sqlstate::UNIQUE_VIOLATION
+                || error.sqlstate == sqlstate::EXCLUSION_VIOLATION
+                || error.sqlstate == sqlstate::INTERNAL_LOCK_WAIT)
+        {
+            crate::sql::eval::take_diagnostic();
+            if !recheck.fires_in(crate::sql::guc::active_session_replication_role()?) {
+                return Ok(());
+            }
+            let identity = transaction.constraint_identity(constraint_table as u32, name);
+            return transaction.pend_key_check_event(
+                table_index as u16,
+                key_recheck_trigger_name(def, name)?,
+                identity,
+                crate::sql::txn::KeyCheck::Unique,
+                constraint_table as u16,
+                if row.excluded().is_some() {
+                    crate::sql::ast::TriggerEvents::UPDATE
+                } else {
+                    crate::sql::ast::TriggerEvents::INSERT
+                },
+                rowid,
+                None,
+            );
+        }
+        Err(error)
+    };
     for_each_row_key(storage, def, txid, &mut |key| match key {
         RowKey::Column(_) | RowKey::Table(_) | RowKey::Index(_) if existing => Ok(()),
         RowKey::Column(column) => {
@@ -2447,7 +2453,7 @@ fn check_row_keys(
                 duplicate,
             );
             if key.timing.is_deferrable() {
-                defer_on_conflict(key.name, checked)
+                defer_on_conflict(key.name, key.recheck, checked)
             } else {
                 checked
             }
@@ -2476,7 +2482,7 @@ fn check_row_keys(
                 duplicate,
             );
             if exclusion.timing.is_deferrable() {
-                defer_on_conflict(exclusion.name, checked)
+                defer_on_conflict(exclusion.name, exclusion.recheck, checked)
             } else {
                 checked
             }

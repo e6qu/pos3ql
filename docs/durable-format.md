@@ -233,8 +233,8 @@ inserts a missing writer.
 | `implicit_index POSITION CREATED_AT` | Constraint-created index identities, including the current TOAST index. |
 | `inline_key_name ATTRIBUTE HEX_NAME` | One per active inline primary or unique key. |
 | `constraint_identity POSITION CREATED_AT` | Table constraint identities in the [canonical order](#constraints-and-keys). |
-| `ukey` | Starts with the unique-key mode tag. |
-| `excl4` | Timing, method and element count, then per element `c COLUMN` or `e HEX_EXPRESSION` followed by the operator OID and the journal's fifteen key-option bytes in hex, then the hexadecimal name and predicate (`-` for none). Other element tags and over-long expression text are rejected. |
+| `ukey2` | The unique-key mode tag, timing, the recheck trigger's `tgenabled` byte (`O` unless the key is deferrable), the key-column count, the positions and the hexadecimal name. `ukey` lines are rejected. |
+| `excl5` | Timing, method, the recheck trigger's `tgenabled` byte (as for `ukey2`; `excl4` lines are rejected) and element count, then per element `c COLUMN` or `e HEX_EXPRESSION` followed by the operator OID and the journal's fifteen key-option bytes in hex, then the hexadecimal name and predicate (`-` for none). Other element tags and over-long expression text are rejected. |
 | `dom8`, `enm3`, `cmp2` | Domain, enum and composite types; written before the required `types_end`. Later type records or a missing/duplicate `types_end` are rejected. |
 | `nsp` | Creation stamp, database-owner flag (`0`/`1`), hexadecimal name. Stamp zero is an initial public schema. |
 | `pub` | Creation stamp after the owner, before the flags. |
@@ -432,7 +432,7 @@ the saved counter, or shared by distinct tables or domains in one database.
 | Rule | Format |
 |---|---|
 | Per-kind capacity | 64 table constraints per kind, 64 domain checks; journal counts are bytes; the 65th returns `54000` |
-| Unique-key mode | Tag `0` NULLs distinct, `1` primary key, `2` `NULLS NOT DISTINCT`; other tags rejected. Stored as tag, key-column count and timing as three bytes before positions |
+| Unique-key mode | Tag `0` NULLs distinct, `1` primary key, `2` `NULLS NOT DISTINCT`; other tags rejected. Stored as tag, key-column count, timing and the recheck trigger's `tgenabled` byte as four bytes before positions; an exclusion stores the same byte after its method. A key that is not deferrable has no recheck trigger and must store `O` |
 | Constraint-created indexes | Own stamp; stored beside stable attribute numbers within the 512-byte column metadata bound |
 | Inline key names | Chosen once at admission (63-byte limit, no split UTF-8, collision suffix); stored as two-byte attribute number plus bounded name per key |
 | NOT NULL names | Stored for columns and domains; renaming `orders` keeps `orders_id_not_null` |

@@ -473,10 +473,16 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 - [x] `pg_prepared_statements` lists protocol statements: SQL `PREPARE` and
   protocol Parse share one namespace, as in PostgreSQL.
-- [ ] `information_schema`'s 65 views and 4 tables are `pg_class` relations,
-  with their row types in `pg_type` and their 65 `_RETURN` rules in
-  `pg_rewrite` (the pinned reference image lists them; today
-  `information_schema.tables::regclass` is refused).
+- [x] `information_schema`'s 65 views and 4 tables are `pg_class` relations
+  with PostgreSQL's OIDs and ACLs, their columns (system columns included, as
+  for `pg_catalog`'s tables) in `pg_attribute`, their row and array types in
+  `pg_type` and their 65 `_RETURN` rules in `pg_rewrite`, all generated from
+  the pinned image by `generate-pg18-information-schema-relations.py`;
+  `pg_views`, `pg_get_viewdef`, `regclass`, `regtype` and descriptions cover
+  them. `information_schema_catalog_name` and the four `sql_*` tables read
+  PostgreSQL's rows (`COLLATING SEQUENCE` names the database-default
+  collation); the 22 views pos3ql does not read are refused (listed under
+  [Implement refused features](#implement-refused-features)).
 - [x] Built-in `pg_conversion` rows (128, from `generate-pg18-conversions.py`)
   with their shipped `pg_description` text, as are the built-in collations';
   `DROP CONVERSION` of one fails with PostgreSQL's `2BP01` and `ALTER
@@ -488,13 +494,16 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   condition, comparable as text like every `pg_node_tree`); `pg_get_ruledef`,
   object descriptions, identities and addresses cover them, and
   `pg_get_viewdef(view, true)` prints a system view's pretty text. A wrap
-  column other than 0 or 1 is refused for system views. `DROP RULE` on them is
-  refused (`42501`).
+  column other than 0 or 1 is refused for system views. `DROP RULE "_RETURN"`
+  gives PostgreSQL's `2BP01`, rules on system catalogs its `42501`; other rule
+  changes on system views are refused (`0A000`).
 - [x] `pg_trigger` lists the internal `PK_ConstraintTrigger_*` and
   `Unique_ConstraintTrigger_*` rows of deferrable key and exclusion
-  constraints, with `pg_get_triggerdef`, descriptions and identities; turning
-  them off or to replica/always is refused (`0A000`) because the recheck
-  always runs. `pg_constraint` lists the system catalogs' 82 not-null
+  constraints, with `pg_get_triggerdef`, descriptions and identities.
+  `ALTER TABLE ... ENABLE|DISABLE [REPLICA|ALWAYS] TRIGGER` sets their
+  `tgenabled`, and a recheck trigger that does not fire under
+  `session_replication_role` keeps a conflicting row as PostgreSQL does.
+  `pg_constraint` lists the system catalogs' 82 not-null
   constraints (from `generate-pg18-catalog-constraints.py`).
 - [ ] Partition key indexes: `CREATE TABLE ... PARTITION OF` now copies the
   parent's plain unique index beside the partition's own equivalent key, as
@@ -1096,6 +1105,21 @@ describes current behavior.
 - [ ] `COPY` to or from a server file or program, `COPY ... FREEZE`, and
   `ENCODING` other than UTF8: implement, or record each as an architecture
   boundary in the compatibility guide.
+- [ ] Built-in objects that PostgreSQL lets a superuser change: `ALTER
+  CONVERSION` of a built-in conversion (rename, owner, schema), and `CREATE
+  RULE`, `ALTER RULE ... RENAME` and `DROP RULE` (`pg_settings_u`,
+  `pg_settings_n`) on system views. These need a durable record of changed
+  built-in rows; `0A000` today. `pg_class` and the other system catalogs
+  refuse rules as PostgreSQL does (`42501`), and a view's `_RETURN` rule gives
+  `2BP01`.
+- [ ] information_schema views pos3ql lists in the catalogs but does not read
+  (`0A000`): `attributes`, `character_sets`,
+  `check_constraint_routine_usage`, `column_column_usage`,
+  `data_type_privileges`, `element_types`, `role_udt_grants`,
+  `routine_column_usage`, `routine_routine_usage`, `routine_sequence_usage`,
+  `routine_table_usage`, `transforms`, `triggered_update_columns`, `triggers`,
+  `udt_privileges`, `user_defined_types`, `view_routine_usage` and the five
+  `_pg_foreign_*`/`_pg_user_mappings` views.
 - [ ] `ANALYZE VERBOSE` and `VACUUM VERBOSE` reports (pos3ql's own figures in
   PostgreSQL's message layout). Maintenance option validation and table
   selection are covered by `1013` and `1015`.

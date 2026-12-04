@@ -68,7 +68,7 @@ source_image=$(docker inspect "$container" --format '{{.Image}}')
         JOIN pg_catalog.pg_type AS t ON t.oid = a.atttypid
         WHERE c.relnamespace = 'pg_catalog'::regnamespace
           AND c.relkind IN ('r', 'v', 'm', 'p', 'S')
-          AND a.attnum > 0
+          AND a.attnum <> 0
           AND NOT a.attisdropped
         ORDER BY a.attrelid, a.attnum;"
     printf '%s\n' '];'

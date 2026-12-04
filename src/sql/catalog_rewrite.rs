@@ -180,7 +180,8 @@ fn matview_rule_row<'a>(
     )
 }
 
-/// A rule PostgreSQL creates on a `pg_catalog` relation.
+/// A rule PostgreSQL creates on a `pg_catalog` or `information_schema`
+/// relation.
 fn builtin_rule_row<'a>(
     rule: &super::BuiltinRule,
     arena: &'a Arena,
@@ -449,7 +450,7 @@ pub(super) fn view_definition<'a>(
     }
 }
 
-/// `pg_get_ruledef` of a rule PostgreSQL creates on a `pg_catalog` relation,
+/// `pg_get_ruledef` of a rule PostgreSQL creates on a built-in relation,
 /// which pretty output names without its schema when the search path finds
 /// it.
 fn builtin_rule_definition<'a>(
@@ -459,7 +460,7 @@ fn builtin_rule_definition<'a>(
     pretty: bool,
     arena: &'a Arena,
 ) -> Result<&'a str, SqlError> {
-    let relation = super::catalog_relation_name(rule.relation).ok_or_else(|| {
+    let (namespace, relation) = super::builtin_relation_name(rule.relation).ok_or_else(|| {
         sql_err!(
             sqlstate::INTERNAL_ERROR,
             "cache lookup failed for relation {}",
@@ -469,7 +470,8 @@ fn builtin_rule_definition<'a>(
     let unqualified = pretty
         && super::relation_oid_for_name(storage, transaction, None, relation)
             .matches_oid(rule.relation);
-    let schema = if unqualified { "" } else { "pg_catalog." };
+    let schema = crate::stack_format!(64, "{namespace}.");
+    let schema = if unqualified { "" } else { schema.as_str() };
     if let (Some(definition), Some(pretty_definition)) = (rule.definition, rule.pretty_definition) {
         if !pretty {
             return Ok(definition);

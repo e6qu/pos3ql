@@ -8121,36 +8121,37 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
                 slot: slot as u16,
             },
             Some(crate::storage::ResolvedRelation::Catalog) => {
-                let name = match relation {
-                    PrivilegeRelation::Name(name) => {
-                        super::identifiers::QualifiedObjectName::parse(name)?.name
-                    }
-                    PrivilegeRelation::Oid(oid) => crate::storage::SqlName::parse(
-                        super::catalog::catalog_relation_name(oid)
-                            .expect("catalog identity was resolved"),
-                    )?,
-                };
+                let oid = privilege_relation_oid(self.storage, self.txid, relation)?;
+                let (schema, name) = super::catalog::builtin_relation_name(oid)
+                    .expect("catalog identity was resolved");
                 // PostgreSQL 18.6 system_views.sql revokes PUBLIC access to
                 // these views; initdb also protects pg_authid/pg_largeobject.
-                let public_select = !matches!(
-                    name.as_str(),
-                    "pg_authid"
-                        | "pg_largeobject"
-                        | "pg_shadow"
-                        | "pg_statistic"
-                        | "pg_statistic_ext_data"
-                        | "pg_file_settings"
-                        | "pg_hba_file_rules"
-                        | "pg_ident_file_mappings"
-                        | "pg_config"
-                        | "pg_shmem_allocations"
-                        | "pg_shmem_allocations_numa"
-                        | "pg_backend_memory_contexts"
-                        | "pg_user_mapping"
-                        | "pg_replication_origin_status"
-                        | "pg_subscription"
-                        | "pg_aios"
-                );
+                // information_schema.sql grants PUBLIC SELECT on most of its
+                // relations.
+                let public_select = if schema == "information_schema" {
+                    super::catalog::information_schema_relation_by_oid(oid)
+                        .is_some_and(|relation| relation.public)
+                } else {
+                    !matches!(
+                        name,
+                        "pg_authid"
+                            | "pg_largeobject"
+                            | "pg_shadow"
+                            | "pg_statistic"
+                            | "pg_statistic_ext_data"
+                            | "pg_file_settings"
+                            | "pg_hba_file_rules"
+                            | "pg_ident_file_mappings"
+                            | "pg_config"
+                            | "pg_shmem_allocations"
+                            | "pg_shmem_allocations_numa"
+                            | "pg_backend_memory_contexts"
+                            | "pg_user_mapping"
+                            | "pg_replication_origin_status"
+                            | "pg_subscription"
+                            | "pg_aios"
+                    )
+                };
                 let owned = self
                     .storage
                     .role_slot_by_oid(10, self.txid)
@@ -9321,7 +9322,7 @@ fn privilege_relation_oid(
         parsed.schema.as_ref().map(crate::storage::SqlName::as_str),
         parsed.name.as_str(),
     )
-    .require_supported()?
+    .oid()
     .ok_or_else(|| {
         sql_err!(
             sqlstate::UNDEFINED_TABLE,

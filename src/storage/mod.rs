@@ -1995,6 +1995,7 @@ pub(crate) struct DeferrableKeyTrigger {
     pub(crate) index: i32,
     pub(crate) primary: bool,
     pub(crate) timing: ConstraintTiming,
+    pub(crate) enabled: TriggerEnabled,
 }
 
 impl DeferrableKeyTrigger {
@@ -2004,11 +2005,19 @@ impl DeferrableKeyTrigger {
 
     /// `PK_ConstraintTrigger_<oid>` or `Unique_ConstraintTrigger_<oid>`.
     pub(crate) fn name(self) -> crate::util::StackStr<64> {
+        Self::name_of(self.constraint, self.primary)
+    }
+
+    /// The trigger name of the deferrable key `constraint`.
+    pub(crate) fn name_of(
+        constraint: ConstraintIdentity,
+        primary: bool,
+    ) -> crate::util::StackStr<64> {
         crate::stack_format!(
             64,
             "{}_ConstraintTrigger_{}",
-            if self.primary { "PK" } else { "Unique" },
-            self.oid()
+            if primary { "PK" } else { "Unique" },
+            constraint.deferrable_key_trigger_oid()
         )
     }
 }
@@ -2023,6 +2032,9 @@ pub struct UniqueKey {
     pub n_cols: usize,
     pub kind: UniqueKeyKind,
     pub timing: ConstraintTiming,
+    /// `tgenabled` of a deferrable key's recheck trigger; `Origin` for a
+    /// key that is not deferrable, which has none.
+    pub(crate) recheck: TriggerEnabled,
 }
 
 impl UniqueKey {
@@ -2034,6 +2046,7 @@ impl UniqueKey {
         n_cols: 0,
         kind: UniqueKeyKind::UniqueNullsDistinct,
         timing: ConstraintTiming::NotDeferrable,
+        recheck: TriggerEnabled::Origin,
     };
 
     pub fn columns(&self) -> &[u16] {
@@ -2157,6 +2170,8 @@ pub struct ExclusionConstraint {
     expression_text: StackStr<EXCLUSION_EXPRESSIONS_MAX>,
     pub predicate: Option<StackStr<EXCLUSION_PREDICATE_MAX>>,
     pub timing: ConstraintTiming,
+    /// `tgenabled` of a deferrable constraint's recheck trigger.
+    pub(crate) recheck: TriggerEnabled,
 }
 
 impl ExclusionConstraint {
@@ -2172,6 +2187,7 @@ impl ExclusionConstraint {
         expression_text: StackStr::new(),
         predicate: None,
         timing: ConstraintTiming::NotDeferrable,
+        recheck: TriggerEnabled::Origin,
     };
 
     pub const fn len(&self) -> usize {
@@ -3178,6 +3194,7 @@ impl<B: DefinitionBacking> TableDefinition<B> {
                 index: key.index_identity?.oid(),
                 primary: key.kind.is_primary(),
                 timing: key.timing,
+                enabled: key.recheck,
             })
         });
         let exclusions = self.exclusions().iter().filter_map(|key| {
@@ -3186,6 +3203,7 @@ impl<B: DefinitionBacking> TableDefinition<B> {
                 index: key.index_identity?.oid(),
                 primary: false,
                 timing: key.timing,
+                enabled: key.recheck,
             })
         });
         keys.chain(exclusions)
@@ -12686,6 +12704,13 @@ impl TriggerEnabled {
             matches!(self, Self::Origin | Self::Always)
         }
     }
+}
+
+/// The stored `tgenabled` code of a key's recheck trigger: any mode for a
+/// deferrable key, only `O` for a key that has no recheck trigger.
+pub(crate) fn recheck_trigger_mode(timing: ConstraintTiming, code: u8) -> Option<TriggerEnabled> {
+    let mode = TriggerEnabled::from_code(code)?;
+    (timing.is_deferrable() || mode == TriggerEnabled::Origin).then_some(mode)
 }
 
 /// Separates an unchanged ALTER from a changed definition whose previous
@@ -26116,6 +26141,20 @@ impl Storage {
         debug_assert!(self.collation.is_none());
         self.collation = Some(CollationRuntime::new(config, budget)?);
         Ok(())
+    }
+
+    /// The configured database-default collation, which the initial
+    /// databases take as `datcollate` (PostgreSQL's initdb locale).
+    pub(crate) fn default_collation_name(&self) -> Result<&str, SqlError> {
+        self.collation
+            .as_ref()
+            .map(|runtime| runtime.name.as_str())
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "the database-default collation is not configured"
+                )
+            })
     }
 
     /// Loads PostgreSQL control and SQL files before the allocator freezes.

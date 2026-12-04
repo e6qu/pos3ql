@@ -2682,8 +2682,9 @@ pub(crate) fn catalog_object_address(
             return Ok((object.class_id, object.object_id, object.sub_id));
         }
     }
-    // The rules and not-null constraints of `pg_catalog`'s relations.
-    if names.len() == 3 && names[0] == "pg_catalog" {
+    // The rules of `pg_catalog`'s and `information_schema`'s relations and
+    // the not-null constraints of `pg_catalog`'s.
+    if names.len() == 3 && matches!(names[0], "pg_catalog" | "information_schema") {
         if object_type == "rule" {
             for rule in catalog::builtin_rules() {
                 if let Some(address) =
@@ -3082,17 +3083,17 @@ fn type_object_ref(storage: &Storage, txid: u32, object_id: i32) -> Option<Event
     })
 }
 
-/// A system catalog or system view of `pg_catalog`, or one of its columns.
-/// A rule PostgreSQL creates on a `pg_catalog` relation.
+/// A rule PostgreSQL creates on a `pg_catalog` or `information_schema`
+/// relation.
 fn builtin_rule_object(rule: &catalog::BuiltinRule) -> Result<EventObject, SqlError> {
-    let relation = catalog::catalog_relation_name(rule.relation)
+    let (schema, relation) = catalog::builtin_relation_name(rule.relation)
         .ok_or_else(|| catalog_lookup_failed(catalog::PG_CLASS_OID, rule.relation))?;
     let mut identity = EventIdentity::new();
     write!(
         identity,
         "{} on {}",
         identifier(rule.name).as_str(),
-        qualified("pg_catalog", relation)?.as_str()
+        qualified(schema, relation)?.as_str()
     )
     .map_err(|_| graph_full())?;
     let mut object = base_object(
@@ -3104,20 +3105,25 @@ fn builtin_rule_object(rule: &catalog::BuiltinRule) -> Result<EventObject, SqlEr
         identity,
         false,
     );
-    object.address_names[0] = StackStr::from_str("pg_catalog");
+    object.address_names[0] = StackStr::from_str(schema);
     object.address_names[1] = StackStr::from_str(relation);
     object.address_names[2] = StackStr::from_str(rule.name);
     object.address_name_count = 3;
     Ok(object)
 }
 
+/// A system catalog or system view of `pg_catalog`, an `information_schema`
+/// view or table, or one of its columns.
 fn catalog_relation_object(object_id: i32, sub_id: i32) -> Option<Result<EventObject, SqlError>> {
-    let relation = catalog::catalog_relation_by_oid(object_id)?;
-    let kind = match relation.kind {
-        "v" => "view",
-        _ => "table",
+    let (schema, name, view) = match catalog::catalog_relation_by_oid(object_id) {
+        Some(relation) => ("pg_catalog", relation.name, relation.kind == "v"),
+        None => {
+            let relation = catalog::information_schema_relation_by_oid(object_id)?;
+            ("information_schema", relation.name, relation.kind == b'v')
+        }
     };
-    let qualified_name = match qualified("pg_catalog", relation.name) {
+    let kind = if view { "view" } else { "table" };
+    let qualified_name = match qualified(schema, name) {
         Ok(name) => name,
         Err(error) => return Some(Err(error)),
     };
@@ -3126,8 +3132,8 @@ fn catalog_relation_object(object_id: i32, sub_id: i32) -> Option<Result<EventOb
             catalog::PG_CLASS_OID,
             object_id,
             kind,
-            Some("pg_catalog"),
-            Some(relation.name),
+            Some(schema),
+            Some(name),
             qualified_name,
             false,
         )));
@@ -3145,14 +3151,14 @@ fn catalog_relation_object(object_id: i32, sub_id: i32) -> Option<Result<EventOb
         } else {
             "table column"
         },
-        Some("pg_catalog"),
+        Some(schema),
         None,
         identity,
         false,
     );
     object.sub_id = sub_id;
-    object.address_names[0] = StackStr::from_str("pg_catalog");
-    object.address_names[1] = StackStr::from_str(relation.name);
+    object.address_names[0] = StackStr::from_str(schema);
+    object.address_names[1] = StackStr::from_str(name);
     object.address_names[2] = StackStr::from_str(column);
     object.address_name_count = 3;
     Some(Ok(object))

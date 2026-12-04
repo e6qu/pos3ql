@@ -44,7 +44,7 @@ fn builtin_conversions_rules_and_system_constraints_are_listed() {
             "SELECT count(*), count(*) FILTER (WHERE rulename = '_RETURN'), \
              count(*) FILTER (WHERE ev_qual = '<>') FROM pg_rewrite"
         ),
-        ["82|80|81"]
+        ["147|145|146"]
     );
     assert_eq!(
         rows(
@@ -73,6 +73,31 @@ fn builtin_conversions_rules_and_system_constraints_are_listed() {
         )),
         ["0A000"]
     );
+    // A view requires its `_RETURN` rule; the other built-in rules are fixed.
+    for (sql, sqlstate) in [
+        ("DROP RULE \"_RETURN\" ON pg_settings", "2BP01"),
+        (
+            "DROP RULE \"_RETURN\" ON information_schema.tables",
+            "2BP01",
+        ),
+        ("DROP RULE nope ON pg_settings", "42704"),
+        ("DROP RULE pg_settings_u ON pg_settings", "0A000"),
+        (
+            "CREATE RULE r1 AS ON INSERT TO pg_class DO INSTEAD NOTHING",
+            "42501",
+        ),
+    ] {
+        assert_eq!(
+            error_sqlstates(&run_with(&mut engine, &mut budget, sql)),
+            [sqlstate],
+            "{sql}"
+        );
+    }
+    rows(
+        &mut engine,
+        &mut budget,
+        "DROP RULE IF EXISTS nope ON pg_class",
+    );
     assert_eq!(
         rows(
             &mut engine,
@@ -81,6 +106,88 @@ fn builtin_conversions_rules_and_system_constraints_are_listed() {
              WHERE contype = 'n' AND connamespace = 11"
         ),
         ["82|NOT NULL oid"]
+    );
+}
+
+#[test]
+fn information_schema_relations_are_catalog_relations() {
+    let config = test_config("information-schema-relations");
+    let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 27));
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    assert_eq!(
+        rows(
+            &mut engine,
+            &mut budget,
+            "SELECT count(*), count(*) FILTER (WHERE relkind = 'v'), \
+             count(*) FILTER (WHERE relacl IS NULL) FROM pg_class \
+             WHERE relnamespace = 'information_schema'::regnamespace"
+        ),
+        ["69|65|7"]
+    );
+    assert_eq!(
+        rows(
+            &mut engine,
+            &mut budget,
+            "SELECT count(*) FROM pg_type WHERE typnamespace = 'information_schema'::regnamespace"
+        ),
+        ["148"]
+    );
+    assert_eq!(
+        rows(
+            &mut engine,
+            &mut budget,
+            "SELECT count(*) FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class \
+             WHERE c.relnamespace = 'information_schema'::regnamespace"
+        ),
+        ["65"]
+    );
+    assert_eq!(
+        rows(
+            &mut engine,
+            &mut budget,
+            "SELECT 'information_schema.tables'::regclass::oid, 13381::regclass, \
+             13383::regtype, 13382::regtype, \
+             pg_describe_object('pg_rewrite'::regclass, 13384, 0)"
+        ),
+        [
+            "13510|information_schema.columns|information_schema.columns|\
+             information_schema.columns[]|rule _RETURN on view information_schema.columns"
+        ]
+    );
+    assert_eq!(
+        rows(
+            &mut engine,
+            &mut budget,
+            "SELECT count(*) FROM pg_views WHERE schemaname = 'information_schema' \
+             AND definition LIKE ' SELECT%'"
+        ),
+        ["65"]
+    );
+    assert_eq!(
+        rows(
+            &mut engine,
+            &mut budget,
+            "SELECT count(*), count(*) FILTER (WHERE is_supported = 'YES') \
+             FROM information_schema.sql_features"
+        ),
+        ["755|459"]
+    );
+    assert_eq!(
+        rows(
+            &mut engine,
+            &mut budget,
+            "SELECT supported_value FROM information_schema.sql_sizing WHERE sizing_id = 100"
+        ),
+        ["1664"]
+    );
+    // A view pos3ql does not synthesize yet is refused, not missing.
+    assert_eq!(
+        error_sqlstates(&run_with(
+            &mut engine,
+            &mut budget,
+            "SELECT * FROM information_schema.triggers"
+        )),
+        ["0A000"]
     );
 }
 
@@ -119,20 +226,37 @@ fn deferrable_keys_list_their_recheck_triggers() {
              DEFERRABLE INITIALLY IMMEDIATE FOR EACH ROW EXECUTE FUNCTION unique_key_recheck()"
         ]
     );
-    // The recheck always fires: switching it off is refused, not ignored.
+    // A disabled recheck keeps the conflicting row, as in PostgreSQL; once
+    // enabled again, a further duplicate is rejected.
+    rows(
+        &mut engine,
+        &mut budget,
+        "ALTER TABLE ut DISABLE TRIGGER ALL; \
+         INSERT INTO ut VALUES (1, 1, 1), (1, 1, 2)",
+    );
     assert_eq!(
-        error_sqlstates(&run_with(
+        rows(
             &mut engine,
             &mut budget,
-            "ALTER TABLE ut DISABLE TRIGGER ALL"
-        )),
-        ["0A000"]
+            "SELECT string_agg(tgenabled::text, ',' ORDER BY tgname), \
+             (SELECT count(*) FROM ut) FROM pg_trigger WHERE tgrelid = 'ut'::regclass"
+        ),
+        ["D,D|2"]
     );
     rows(
         &mut engine,
         &mut budget,
-        "ALTER TABLE ut ENABLE TRIGGER ALL",
+        "ALTER TABLE ut ENABLE TRIGGER ALL; DELETE FROM ut WHERE c = 2",
     );
+    assert_eq!(
+        error_sqlstates(&run_with(
+            &mut engine,
+            &mut budget,
+            "INSERT INTO ut VALUES (1, 3, 3)"
+        )),
+        ["23505"]
+    );
+
     rows(
         &mut engine,
         &mut budget,

@@ -7594,6 +7594,7 @@ fn copy_like_constraints(
                     ));
                 }
                 let mut exclusion = remap_exclusion(def, &source, source_exclusion)?;
+                exclusion.recheck = crate::storage::TriggerEnabled::Origin;
                 exclusion.name =
                     ddl::auto_exclusion_name(storage, def, &exclusion, txid, None, arena)?;
                 def.exclusions[def.n_exclusions] = exclusion;
@@ -60518,6 +60519,68 @@ fn publish_rewritten_view(
     Ok(())
 }
 
+/// `DROP RULE` on a system relation, with PostgreSQL's checks in its order:
+/// a missing rule, then ownership, then a view's `_RETURN` rule, which the
+/// view requires. pos3ql's built-in rules are fixed, so dropping
+/// `pg_settings_u` or `pg_settings_n` is refused.
+fn drop_builtin_rule(
+    storage: &Storage,
+    txid: u32,
+    name: &str,
+    table: crate::sql::ast::QualName<'_>,
+    if_exists: bool,
+    arena: &Arena,
+    responder: &mut Responder,
+) -> Outcome {
+    let relation =
+        crate::sql::catalog::relation_oid_for_name(storage, txid, table.schema, table.name).oid();
+    let rule = relation.and_then(|relation| {
+        crate::sql::catalog::builtin_rules()
+            .iter()
+            .find(|rule| rule.relation == relation && rule.name == name)
+    });
+    let (Some(relation), Some(rule)) = (relation, rule) else {
+        if if_exists {
+            responder.notice(
+                sqlstate::SUCCESSFUL_COMPLETION,
+                stack_format!(
+                    128,
+                    "rule \"{}\" for relation \"{}\" does not exist, skipping",
+                    name,
+                    table.name
+                )
+                .as_str(),
+            )?;
+            responder.command_complete("DROP RULE")?;
+            return sql_ok();
+        }
+        return sql_fail(sql_err!(
+            sqlstate::UNDEFINED_OBJECT,
+            "rule \"{}\" for relation \"{}\" does not exist",
+            name,
+            table.name
+        ));
+    };
+    if let Err(error) = require_definition_owner(
+        storage,
+        txid,
+        storage.role_oid(usize::from(crate::storage::BOOTSTRAP_ROLE)),
+        stack_format!(128, "relation {}", table.name).as_str(),
+    ) {
+        return sql_fail(error);
+    }
+    if rule.name == "_RETURN" {
+        return sql_fail(return_rule_required(
+            storage, txid, rule.oid, relation, arena,
+        ));
+    }
+    sql_fail(sql_err!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "dropping built-in rule \"{}\" is not supported",
+        rule.name
+    ))
+}
+
 fn rule_target(
     storage: &Storage,
     name: crate::sql::ast::QualName<'_>,
@@ -60540,10 +60603,28 @@ fn rule_target(
                     "relation slot is out of range"
                 )
             }),
-        Some(crate::storage::ResolvedRelation::Catalog) => Err(sql_err!(
-            sqlstate::INSUFFICIENT_PRIVILEGE,
-            "permission denied: system catalog rewrite rules are fixed"
-        )),
+        // PostgreSQL forbids rules on its system catalogs; it allows them on
+        // system views, whose rules pos3ql keeps fixed.
+        Some(crate::storage::ResolvedRelation::Catalog) => {
+            let catalog_table =
+                crate::sql::catalog::relation_oid_for_name(storage, txid, name.schema, name.name)
+                    .oid()
+                    .and_then(crate::sql::catalog::catalog_relation_by_oid)
+                    .is_some_and(|relation| relation.kind == "r");
+            Err(if catalog_table {
+                sql_err!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied: \"{}\" is a system catalog",
+                    name.name
+                )
+            } else {
+                sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "changing the rules of system view \"{}\" is not supported",
+                    name.name
+                )
+            })
+        }
         None => Err(sql_err!(
             sqlstate::UNDEFINED_TABLE,
             "relation \"{}\" does not exist",
@@ -61998,6 +62079,11 @@ pub fn drop_rule(
         if_exists,
         cascade: _,
     } = rule;
+    if let Some(crate::storage::ResolvedRelation::Catalog) =
+        storage.resolve_relation(table.schema, table.name, txn.txid)
+    {
+        return drop_builtin_rule(storage, txn.txid, name, table, if_exists, arena, responder);
+    }
     let target = match rule_target(storage, table, txn.txid) {
         Ok(target) => target,
         Err(error) => return sql_fail(error),
@@ -102027,12 +102113,15 @@ fn alter_table_trigger_enabled(
     sql_ok()
 }
 
-/// Sets the firing mode of the foreign key RI triggers on `table` that
-/// `target` selects: `ALL` or one `RI_ConstraintTrigger_*` name, never
-/// `USER`. A referencing table owns its check triggers and a referenced table
-/// its action triggers; both live in the referencing table's definition.
-/// Only superusers may change these system triggers. Returns whether any
-/// trigger matched.
+/// Sets the firing mode of the system triggers on `table` that `target`
+/// selects: `ALL` or one `RI_ConstraintTrigger_*`, `PK_ConstraintTrigger_*`
+/// or `Unique_ConstraintTrigger_*` name, never `USER`. A referencing table
+/// owns its foreign keys' check triggers and a referenced table their action
+/// triggers; both live in the referencing table's definition. A deferrable
+/// key's recheck trigger belongs to its own table and, as in PostgreSQL, a
+/// partitioned table's change does not reach its partitions' keys. Only
+/// superusers may change these system triggers. Returns whether any trigger
+/// matched.
 fn alter_foreign_key_trigger_modes(
     storage: &Storage,
     wal: &Wal,
@@ -102061,9 +102150,6 @@ fn alter_foreign_key_trigger_modes(
     // PostgreSQL visits a table's triggers in name order and rejects the
     // first system trigger a non-superuser selects.
     let mut first: Option<SqlName> = None;
-    // A deferrable key's recheck trigger always fires; pos3ql refuses to
-    // change it rather than skip the recheck.
-    let mut unchanged_key_trigger = None;
     for child in 0..storage.table_count() {
         if !storage.table_slot_visible_to(child, txn.txid) {
             continue;
@@ -102073,7 +102159,6 @@ fn alter_foreign_key_trigger_modes(
             for trigger in definition.deferrable_key_triggers() {
                 let name = trigger.name();
                 if selected(name.as_str()) {
-                    unchanged_key_trigger.get_or_insert(name);
                     if first.is_none_or(|first| name.as_str() < first.as_str()) {
                         first = Some(SqlName::parse(name.as_str()).expect("trigger name fits"));
                     }
@@ -102117,15 +102202,6 @@ fn alter_foreign_key_trigger_modes(
             first.as_str()
         ));
     }
-    if let Some(name) = unchanged_key_trigger
-        && mode != crate::storage::TriggerEnabled::Origin
-    {
-        return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "changing when internal trigger \"{}\" fires is not supported",
-            name.as_str()
-        ));
-    }
     for child in 0..storage.table_count() {
         if !storage.table_slot_visible_to(child, txn.txid) {
             continue;
@@ -102133,6 +102209,31 @@ fn alter_foreign_key_trigger_modes(
         let (edit_target, definition) = storage.select_table_definition(child, txn.txid);
         let mut next = TableDefBuilder::from_definition(&definition);
         let mut changed = false;
+        if child == table {
+            let n_uniques = next.n_uniques;
+            let n_exclusions = next.n_exclusions;
+            let keys = next.uniques[..n_uniques].iter_mut().map(|key| {
+                (
+                    key.timing,
+                    key.kind.is_primary(),
+                    key.identity,
+                    &mut key.recheck,
+                )
+            });
+            let exclusions = next.exclusions[..n_exclusions]
+                .iter_mut()
+                .map(|key| (key.timing, false, key.identity, &mut key.recheck));
+            for (timing, primary, identity, recheck) in keys.chain(exclusions) {
+                let Some(constraint) = identity.filter(|_| timing.is_deferrable()) else {
+                    continue;
+                };
+                let name = crate::storage::DeferrableKeyTrigger::name_of(constraint, primary);
+                if selected(name.as_str()) && *recheck != mode {
+                    *recheck = mode;
+                    changed = true;
+                }
+            }
+        }
         for foreign_key in &mut next.fkeys[..next.n_fkeys] {
             let parent = storage.find_visible(
                 foreign_key.parent_schema.as_str(),
@@ -102532,6 +102633,8 @@ fn inherit_partition_constraints<Definition0: crate::storage::DefinitionBacking>
         let mut inherited = *constraint;
         inherited.identity = None;
         inherited.index_identity = None;
+        // A new key has its own recheck trigger, enabled `ORIGIN`.
+        inherited.recheck = crate::storage::TriggerEnabled::Origin;
         inherited.columns = columns;
         inherited.name = auto_key_name(
             storage,
@@ -102713,6 +102816,7 @@ fn inherit_partition_constraints<Definition0: crate::storage::DefinitionBacking>
         }
         inherited.identity = None;
         inherited.index_identity = None;
+        inherited.recheck = crate::storage::TriggerEnabled::Origin;
         inherited.name = ddl::auto_exclusion_name(
             storage,
             child,

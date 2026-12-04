@@ -141,14 +141,75 @@ pub(crate) fn builtin_rule(oid: i32) -> Option<&'static BuiltinRule> {
         .map(|index| &rules[index])
 }
 
-/// The query of the `pg_catalog` view `relation`, without the leading space
+/// The query of the built-in view `relation`, without the leading space
 /// and final semicolon `pg_get_viewdef` prints.
 pub(crate) fn builtin_view_query(relation: i32) -> Option<&'static str> {
+    builtin_view_definition(relation).map(|sql| sql.trim_start().trim_end_matches(';'))
+}
+
+/// `pg_get_viewdef(view)` of the built-in view `relation`.
+fn builtin_view_definition(relation: i32) -> Option<&'static str> {
+    if let Some(view) = information_schema_relation_by_oid(relation) {
+        return view.definition;
+    }
     let name = catalog_relation_name(relation)?;
     view_definitions::DEFINITIONS
         .iter()
         .find_map(|(candidate, sql)| (*candidate == name).then_some(*sql))
-        .map(|sql| sql.trim_start().trim_end_matches(';'))
+}
+
+#[path = "catalog_information_relations.rs"]
+mod information_relations;
+
+pub(crate) use information_relations::InformationSchemaRelation;
+
+/// information_schema's views and tables, in OID order.
+pub(crate) fn information_schema_relations() -> &'static [InformationSchemaRelation] {
+    information_relations::RELATIONS
+}
+
+/// The information_schema view or table `name`.
+pub(crate) fn information_schema_relation(
+    name: &str,
+) -> Option<&'static InformationSchemaRelation> {
+    information_relations::RELATIONS
+        .iter()
+        .find(|relation| relation.name == name)
+}
+
+/// The information_schema view or table numbered `oid`.
+pub(crate) fn information_schema_relation_by_oid(
+    oid: i32,
+) -> Option<&'static InformationSchemaRelation> {
+    let rows = information_relations::RELATIONS;
+    rows.binary_search_by_key(&oid, |relation| relation.oid)
+        .ok()
+        .map(|index| &rows[index])
+}
+
+/// The information_schema relation whose row type (`false`) or row type's
+/// array (`true`) is `oid`.
+pub(crate) fn information_schema_row_type(
+    oid: i32,
+) -> Option<(&'static InformationSchemaRelation, bool)> {
+    information_relations::RELATIONS
+        .iter()
+        .find_map(|relation| {
+            (relation.row_type_oid == oid)
+                .then_some((relation, false))
+                .or((relation.array_type_oid == oid).then_some((relation, true)))
+        })
+}
+
+/// The schema and name of the built-in relation `oid` of `pg_catalog` or
+/// `information_schema`.
+pub(crate) fn builtin_relation_name(oid: i32) -> Option<(&'static str, &'static str)> {
+    catalog_relation_name(oid)
+        .map(|name| ("pg_catalog", name))
+        .or_else(|| {
+            information_schema_relation_by_oid(oid)
+                .map(|relation| ("information_schema", relation.name))
+        })
 }
 #[path = "catalog_type_io.rs"]
 mod type_io;
@@ -7056,10 +7117,12 @@ pub(crate) fn catalog_relation_by_oid(
         .find(|relation| relation.oid == oid)
 }
 
-/// The name of column `attnum` of the `pg_catalog` relation `relation`.
+/// The name of column `attnum` of the `pg_catalog` or `information_schema`
+/// relation `relation`.
 pub(crate) fn catalog_attribute_name(relation: i32, attnum: i16) -> Option<&'static str> {
     crate::sql::catalog_metadata::ATTRIBUTE_ROWS
         .iter()
+        .chain(information_relations::ATTRIBUTE_ROWS)
         .find_map(
             |attribute| match (attribute[0], attribute[1], attribute[4]) {
                 (Datum::Oid(owner), Datum::Text(name), Datum::Int2(number))
@@ -7081,51 +7144,7 @@ pub(crate) fn catalog_relation_name(oid: i32) -> Option<&'static str> {
 pub fn is_catalog_relation(qualifier: Option<&str>, name: &str) -> bool {
     match qualifier {
         Some("pg_catalog") => true,
-        Some("information_schema") => matches!(
-            name,
-            "tables"
-                | "columns"
-                | "column_options"
-                | "foreign_data_wrapper_options"
-                | "foreign_data_wrappers"
-                | "foreign_server_options"
-                | "foreign_servers"
-                | "foreign_table_options"
-                | "foreign_tables"
-                | "schemata"
-                | "table_constraints"
-                | "key_column_usage"
-                | "constraint_column_usage"
-                | "constraint_table_usage"
-                | "referential_constraints"
-                | "table_privileges"
-                | "role_table_grants"
-                | "sequences"
-                | "usage_privileges"
-                | "role_usage_grants"
-                | "domains"
-                | "domain_constraints"
-                | "check_constraints"
-                | "column_domain_usage"
-                | "column_udt_usage"
-                | "domain_udt_usage"
-                | "collations"
-                | "collation_character_set_applicability"
-                | "applicable_roles"
-                | "administrable_role_authorizations"
-                | "enabled_roles"
-                | "column_privileges"
-                | "role_column_grants"
-                | "views"
-                | "view_table_usage"
-                | "view_column_usage"
-                | "routines"
-                | "parameters"
-                | "routine_privileges"
-                | "role_routine_grants"
-                | "user_mapping_options"
-                | "user_mappings"
-        ),
+        Some("information_schema") => information_schema_relation(name).is_some(),
         Some(_) => false,
         None => catalog_relation(name).is_some(),
     }
@@ -7244,6 +7263,13 @@ pub(crate) fn synthesize_definition<'a>(
 ) -> Result<SynthTable<'a>, SqlError> {
     let information_schema = qualifier == Some("information_schema");
     let specification = schema::definition(name, information_schema).ok_or_else(|| {
+        if information_schema && information_schema_relation(name).is_some() {
+            return sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "reading information_schema relation \"{}\" is not implemented",
+                name
+            );
+        }
         if !information_schema && catalog_relation(name).is_some() {
             return sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -7963,6 +7989,12 @@ pub(crate) fn synthesize_current<'a>(
             arena,
         ),
         (true, "views") => information::views(storage, txid, views::Read::Current, arena),
+        (true, "information_schema_catalog_name") => {
+            information::catalog_name(storage, txid, arena)
+        }
+        (true, "sql_features" | "sql_implementation_info" | "sql_parts" | "sql_sizing") => {
+            information::conformance_table(storage, name, arena)
+        }
         (true, "routines") => routines::routines(storage, txid, views::Read::Current, arena),
         (true, "parameters") => routines::parameters(storage, txid, views::Read::Current, arena),
         (true, "routine_privileges") => privileges::routines(
@@ -10932,7 +10964,7 @@ pub(crate) fn index_maintenance_target(
     schema: Option<&str>,
     name: &str,
 ) -> Result<Option<IndexMaintenanceTarget>, SqlError> {
-    let Some(oid) = relation_oid_for_name(storage, txid, schema, name).require_supported()? else {
+    let Some(oid) = relation_oid_for_name(storage, txid, schema, name).oid() else {
         return Ok(None);
     };
     let mut found = None;
@@ -11203,8 +11235,8 @@ pub fn relname_text<'a>(
             .map(Some)
             .map_err(|_| arena_full())
     };
-    if let Some(name) = catalog_relation_name(oid) {
-        return reference("pg_catalog", name);
+    if let Some((schema, name)) = builtin_relation_name(oid) {
+        return reference(schema, name);
     }
     if let Some(slot) = table_slot_by_oid(storage, txid, oid) {
         let table = storage.table_def(slot, txid);
@@ -11254,13 +11286,13 @@ pub fn reloid_of_name(storage: &Storage, txid: u32, name: &str) -> Result<Option
             {
                 storage.require_schema_usage(schema.as_str(), txid)?;
             }
-            relation_oid_for_name(
+            Ok(relation_oid_for_name(
                 storage,
                 txid,
                 parsed.schema.as_ref().map(SqlName::as_str),
                 parsed.name.as_str(),
             )
-            .require_supported()
+            .oid())
         }
     }
 }
@@ -11269,7 +11301,6 @@ pub fn reloid_of_name(storage: &Storage, txid: u32, name: &str) -> Result<Option
 pub(super) enum RelationOidLookup {
     Found(i32),
     Missing,
-    UnsupportedInformationSchema,
 }
 
 impl RelationOidLookup {
@@ -11277,14 +11308,10 @@ impl RelationOidLookup {
         matches!(self, Self::Found(selected) if selected == oid)
     }
 
-    pub(super) fn require_supported(self) -> Result<Option<i32>, SqlError> {
+    pub(super) fn oid(self) -> Option<i32> {
         match self {
-            Self::Found(oid) => Ok(Some(oid)),
-            Self::Missing => Ok(None),
-            Self::UnsupportedInformationSchema => Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "relation OIDs for information_schema views are not supported"
-            )),
+            Self::Found(oid) => Some(oid),
+            Self::Missing => None,
         }
     }
 }
@@ -11298,8 +11325,10 @@ pub(super) fn relation_oid_for_name(
     let ordinary =
         |oid: Option<i32>| oid.map_or(RelationOidLookup::Missing, RelationOidLookup::Found);
     if let Some(schema) = schema {
-        if schema == "information_schema" && is_catalog_relation(Some(schema), name) {
-            return RelationOidLookup::UnsupportedInformationSchema;
+        if schema == "information_schema"
+            && let Some(relation) = information_schema_relation(name)
+        {
+            return RelationOidLookup::Found(relation.oid);
         }
         if schema == "pg_temp" {
             return ordinary(storage.temporary_schema().ok().and_then(|temporary| {
@@ -11322,8 +11351,8 @@ pub(super) fn relation_oid_for_name(
                 SqlName::parse("pg_catalog").expect("catalog name fits")
             }
             crate::storage::PathEntry::InformationSchema => {
-                if is_catalog_relation(Some("information_schema"), name) {
-                    return RelationOidLookup::UnsupportedInformationSchema;
+                if let Some(relation) = information_schema_relation(name) {
+                    return RelationOidLookup::Found(relation.oid);
                 }
                 continue;
             }
@@ -11399,7 +11428,7 @@ fn table_slot_by_written_name(
         parsed.schema.as_ref().map(SqlName::as_str),
         parsed.name.as_str(),
     )
-    .require_supported()?;
+    .oid();
     Ok(oid.and_then(|oid| table_slot_by_oid(storage, txid, oid)))
 }
 
@@ -11474,7 +11503,7 @@ pub fn relation_oid_is_visible(storage: &Storage, txid: u32, oid: i32) -> bool {
 }
 
 pub(crate) fn relation_oid_visibility(storage: &Storage, txid: u32, oid: i32) -> Option<bool> {
-    if let Some(name) = catalog_relation_name(oid) {
+    if let Some((_, name)) = builtin_relation_name(oid) {
         return Some(relation_oid_for_name(storage, txid, None, name).matches_oid(oid));
     }
     for slot in 0..storage.table_count() {
@@ -11517,7 +11546,7 @@ pub(crate) fn relation_oid_visibility(storage: &Storage, txid: u32, oid: i32) ->
 }
 
 pub(super) fn catalog_relation_oid_by_oid(oid: i32) -> bool {
-    catalog_relation_name(oid).is_some()
+    builtin_relation_name(oid).is_some()
 }
 
 pub fn type_oid_is_visible(storage: &Storage, txid: u32, oid: i32) -> bool {
@@ -14496,11 +14525,8 @@ pub(crate) fn view_def_text_pretty<'a>(
     layout: deparse::ViewLayout,
     arena: &'a Arena,
 ) -> Result<Option<&'a str>, SqlError> {
-    if let Some(name) = catalog_relation_name(oid) {
-        let Some(sql) = view_definitions::DEFINITIONS
-            .iter()
-            .find_map(|(candidate, sql)| (*candidate == name).then_some(*sql))
-        else {
+    if let Some((_, name)) = builtin_relation_name(oid) {
+        let Some(sql) = builtin_view_definition(oid) else {
             return Ok(None);
         };
         if !layout.pretty {
@@ -15340,6 +15366,19 @@ pub(crate) fn user_type_name_fixed(
             let _ = rendered.write_str("information_schema.");
         }
         let _ = rendered.write_str(domain.name());
+        if array {
+            let _ = rendered.write_str("[]");
+        }
+        return Ok(Some(rendered));
+    }
+    // The row type of an information_schema relation, or its array.
+    if let Some((relation, array)) = information_schema_row_type(oid) {
+        let mut rendered = StackStr::<260>::new();
+        use core::fmt::Write as _;
+        if !storage.information_schema_on_path() {
+            let _ = rendered.write_str("information_schema.");
+        }
+        write_identifier(&mut rendered, relation.name);
         if array {
             let _ = rendered.write_str("[]");
         }
@@ -21817,7 +21856,12 @@ fn pg_class<'a>(
         Materialization::Query => crate::sql::catalog_metadata::RELATIONS,
         Materialization::History(_) => &[],
     };
+    let information_schema: &[InformationSchemaRelation] = match purpose {
+        Materialization::Query => information_schema_relations(),
+        Materialization::History(_) => &[],
+    };
     let out_capacity = catalogs.len()
+        + information_schema.len()
         + visible_tables
         + toast_relations
         + toast_indexes.len()
@@ -21864,6 +21908,55 @@ fn pg_class<'a>(
                         builtin_acl(&["postgres=arwdDxtm/postgres", "=r/postgres"], arena)?
                     }
                     _ => Datum::Null,
+                },
+                Datum::Int4(0),
+                Datum::Int4(0),
+                Datum::Int4(0),
+                Datum::Int4(0),
+                Datum::Null,
+                Datum::Bool(true),
+                Datum::Null,
+            ],
+            arena,
+        )?;
+        n += 1;
+    }
+    for relation in information_schema {
+        let view = relation.kind == b'v';
+        out[n] = row(
+            &[
+                Datum::Int4(relation.oid),
+                text(relation.name, arena)?,
+                Datum::Int4(INFORMATION_SCHEMA_NS_OID),
+                text(if view { "v" } else { "r" }, arena)?,
+                Datum::Int4(i32::from(relation.attributes)),
+                Datum::Float8(-1.0),
+                Datum::Int4(0),
+                Datum::Int4(relation.access_method),
+                Datum::Int4(10),
+                Datum::Int4(0),
+                Datum::Bool(false),
+                Datum::Bool(view),
+                Datum::Bool(false),
+                Datum::Bool(false),
+                Datum::Bool(false),
+                Datum::Bool(false),
+                Datum::Int4(0),
+                Datum::Int4(0),
+                Datum::Int4(0),
+                text("p", arena)?,
+                text(if view { "n" } else { "d" }, arena)?,
+                Datum::Int4(PG_CLASS_OID),
+                Datum::Int4(relation.row_type_oid),
+                if relation.public {
+                    builtin_initial_acl(
+                        storage,
+                        txid,
+                        &["postgres=arwdDxtm/postgres", "=r/postgres"],
+                        arena,
+                    )?
+                } else {
+                    Datum::Null
                 },
                 Datum::Int4(0),
                 Datum::Int4(0),
@@ -24487,12 +24580,17 @@ fn pg_attribute<'a>(
         Materialization::Query => crate::sql::catalog_metadata::ATTRIBUTE_ROWS,
         Materialization::History(_) => &[],
     };
+    let information_schema_rows: &[_] = match purpose {
+        Materialization::Query => information_relations::ATTRIBUTE_ROWS,
+        Materialization::History(_) => &[],
+    };
     let builtin_attributes = builtin_rows
         .iter()
         .filter(|attributes| {
             matches!(attributes[0], Datum::Oid(oid) if catalog_relation_name(oid as i32).is_some())
         })
-        .count();
+        .count()
+        + information_schema_rows.len();
     let capacity = builtin_attributes
         .checked_add(table_attributes)
         .and_then(|count| count.checked_add(composite_attributes))
@@ -24513,6 +24611,10 @@ fn pg_attribute<'a>(
     for attributes in builtin_rows.iter().filter(|attributes| {
         matches!(attributes[0], Datum::Oid(oid) if catalog_relation_name(oid as i32).is_some())
     }) {
+        out[n] = attributes;
+        n += 1;
+    }
+    for attributes in information_schema_rows {
         out[n] = attributes;
         n += 1;
     }
@@ -26258,7 +26360,12 @@ fn pg_trigger<'a>(
                     text(trigger.name().as_str(), arena)?,
                     Datum::Int4(1250),
                     Datum::Int2(21),
-                    Datum::Bpchar("O"),
+                    Datum::Bpchar(match trigger.enabled {
+                        crate::storage::TriggerEnabled::Origin => "O",
+                        crate::storage::TriggerEnabled::Replica => "R",
+                        crate::storage::TriggerEnabled::Always => "A",
+                        crate::storage::TriggerEnabled::Disabled => "D",
+                    }),
                     Datum::Bool(true),
                     Datum::Int4(0),
                     Datum::Int4(trigger.index),
@@ -30677,9 +30784,13 @@ fn pg_type<'a>(
             "invalid pg_type source identity"
         )),
     };
-    let generated: &[type_rows::BuiltinTypeRow] = match purpose {
-        Materialization::Query => type_rows::BUILTIN_TYPE_ROWS,
-        Materialization::History(_) => &[],
+    // information_schema's row types and their arrays follow pg_catalog's.
+    let (generated, information_types): (&[type_rows::BuiltinTypeRow], &[_]) = match purpose {
+        Materialization::Query => (
+            type_rows::BUILTIN_TYPE_ROWS,
+            information_relations::TYPE_ROWS,
+        ),
+        Materialization::History(_) => (&[], &[]),
     };
     let mut derived_count = 0usize;
     for source in &out[..n] {
@@ -30687,14 +30798,17 @@ fn pg_type<'a>(
             derived_count += 1;
         }
     }
-    let compatible = catalog_rows(arena, generated.len() + derived_count)?;
+    let compatible = catalog_rows(
+        arena,
+        generated.len() + information_types.len() + derived_count,
+    )?;
     let regproc = |function: crate::sql::catalog_metadata::TypeIoRoutine| Datum::RegObject {
         type_oid: crate::sql::types::oid::REGPROC,
         referenced_oid: function.oid,
         name: function.name,
     };
     let mut filled = 0usize;
-    for ty in generated {
+    for ty in generated.iter().chain(information_types) {
         let routine = |oid: i32, index: usize| {
             regproc(crate::sql::catalog_metadata::TypeIoRoutine {
                 oid,

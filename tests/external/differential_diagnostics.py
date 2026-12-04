@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Compare psql data and diagnostics of every severity with their SQL source positions.
 
-Result tables whose row order SQL leaves unspecified are compared as sets
-(`result_order`); every other byte of stdout is compared verbatim.
+Result tables compare as SQL and PostgreSQL's interface specify them
+(`result_order`: unordered rows as multisets, `EXPLAIN` output by its
+format); every other byte of stdout is compared verbatim.
 
 `sqlstate` compares each diagnostic's severity and SQLSTATE, `verbose` adds
 its primary message and COPY context, and `full` adds every DETAIL, HINT,
@@ -16,7 +17,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from result_order import sort_unordered_tables
+from result_order import normalize_tables
 from sql_script import split_sql
 
 
@@ -153,15 +154,11 @@ def write_transcript(stdout, byte_count, stderr, diagnostics, copy_positions, ou
         copied += len(chunk)
     if copied != byte_count:
         raise ValueError("corpus stdout changed while capturing its transcript")
-    # Sorting an unordered table's records moves whole lines, so the length
-    # is unchanged.
-    text = sort_unordered_tables(
-        b"".join(chunks).decode("utf-8", errors="surrogateescape"), source)
-    data = text.encode("utf-8", errors="surrogateescape")
-    if len(data) != byte_count:
-        raise ValueError("sorting unordered result rows changed the transcript's length")
+    data = normalize_tables(
+        b"".join(chunks).decode("utf-8", errors="surrogateescape"), source
+    ).encode("utf-8", errors="surrogateescape")
     # Length framing keeps data that resembles these markers unambiguous.
-    output.write(f"STDOUT {byte_count} bytes\n".encode())
+    output.write(f"STDOUT {len(data)} bytes\n".encode())
     output.write(data)
     output.write(b"\nDIAGNOSTICS\n")
     for record in records:

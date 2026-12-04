@@ -2591,32 +2591,47 @@ const BTREE_ITEM_HINT: &str = "Values larger than 1/3 of a buffer page cannot be
 pub(crate) enum HeapTuple {
     /// A row being written, placed after the stored rows.
     New,
-    /// A stored row an index build reads, at its heap position when the
-    /// table's physical layout is known.
-    Stored(Option<(u64, usize)>),
+    /// A stored row an index build reads, at its [`scan_position`].
+    Stored((u64, usize)),
+}
+
+/// Rows a [`scan_position`] block numbers: the most a tuple identifier's
+/// offset holds.
+const POSITIONS_PER_BLOCK: u64 = 65_535;
+
+/// pos3ql's position of a table's `ordinal`th row (from 1) in a sequential
+/// scan, as error details name a heap tuple (`(block,offset)`): pos3ql
+/// stores no heap pages, so it numbers the rows in scan order, 65,535 to a
+/// block. The first row is `(0,1)`, as in a PostgreSQL table whose rows
+/// were only ever inserted.
+pub(crate) const fn scan_position(ordinal: u64) -> (u64, usize) {
+    let index = ordinal.saturating_sub(1);
+    (
+        index / POSITIONS_PER_BLOCK,
+        (index % POSITIONS_PER_BLOCK) as usize + 1,
+    )
 }
 
 /// The length of the btree tuple `index_form_tuple` forms of `key`, each
 /// value sized as its declared type in `hints` where that differs from the
 /// datum's own (`name`): a value longer than `TOAST_INDEX_TARGET` is
 /// compressed when pglz shortens it enough, a short one takes a one-byte
-/// header. `None` when the tuple could only fit after compressing bytes the
-/// pglz model does not have: whether PostgreSQL raises its size error then
-/// is unknown.
+/// header. Only values whose stored bytes pos3ql forms as PostgreSQL does
+/// (text, `bytea`, `json`, `xml`, `tsvector`, geometric types) are
+/// compressed; any other value counts at its full size, pos3ql's own limit.
 pub(super) fn btree_tuple_size(
     key: &[Datum],
     hints: &[Option<i32>],
     storage: &Storage,
     txid: u32,
     arena: &Arena,
-) -> Result<Option<usize>, SqlError> {
+) -> Result<usize, SqlError> {
     let catalog = crate::sql::query::storage_catalog(storage, arena, txid);
     let sizing = crate::sql::query::postgres_memory::Sizing {
         catalog: Some(&catalog),
         scratch: arena,
     };
     let mut data = 0usize;
-    let mut unknown = false;
     for (value, hint) in key.iter().zip(hints) {
         if value.is_null() {
             continue;
@@ -2648,8 +2663,8 @@ pub(super) fn btree_tuple_size(
                     data = aligned(data) + size;
                     continue;
                 }
-                crate::sql::toast::Compression::Incompressible => {}
-                crate::sql::toast::Compression::Unknown => unknown = true,
+                crate::sql::toast::Compression::Incompressible
+                | crate::sql::toast::Compression::Unknown => {}
             }
         }
         data = if layout.storage != b'p' && payload < 127 {
@@ -2664,14 +2679,11 @@ pub(super) fn btree_tuple_size(
     } else {
         8
     };
-    let size = (header + data).next_multiple_of(8);
-    // Compression only shortens a value: a tuple that fits uncompressed fits.
-    Ok((!unknown || size <= BTREE_MAX_ITEM_SIZE).then_some(size))
+    Ok((header + data).next_multiple_of(8))
 }
 
 /// `_bt_check_third_page` of the btree index `index_name` on the table
-/// `def` (slot `table_slot`), whose entry for the row `values` holds `key`
-/// and then `included`.
+/// `def` (slot `table_slot`), whose entry `entry` the row at `heap` forms.
 #[allow(clippy::too_many_arguments)]
 fn check_btree_item_size(
     storage: &Storage,
@@ -2680,34 +2692,25 @@ fn check_btree_item_size(
     index_name: &str,
     entry: &[Datum],
     hints: &[Option<i32>],
-    values: &[Datum],
     heap: HeapTuple,
     txid: u32,
     arena: &Arena,
 ) -> Result<(), SqlError> {
-    let Some(size) = btree_tuple_size(entry, hints, storage, txid, arena)? else {
-        return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "an entry of index \"{}\" that fits only if PostgreSQL compresses a value whose compression is not modelled is not supported",
-            index_name
-        ));
-    };
+    let size = btree_tuple_size(entry, hints, storage, txid, arena)?;
     if size <= BTREE_MAX_ITEM_SIZE {
         return Ok(());
     }
-    let position = match heap {
+    let (page, offset) = match heap {
         HeapTuple::Stored(position) => position,
-        HeapTuple::New => super::new_row_heap_position(storage, table_slot, txid, values, arena)?,
+        HeapTuple::New => super::new_row_heap_position(storage, table_slot, txid, arena)?,
     };
     crate::sql::eval::stash_full_diagnostic(crate::sql::eval::Diagnostic::new(
-        position.map(|(page, offset)| {
-            crate::sql::eval::DiagnosticText::format(format_args!(
-                "Index row references tuple ({},{}) in relation \"{}\".",
-                page,
-                offset,
-                def.name.as_str()
-            ))
-        }),
+        Some(crate::sql::eval::DiagnosticText::format(format_args!(
+            "Index row references tuple ({},{}) in relation \"{}\".",
+            page,
+            offset,
+            def.name.as_str()
+        ))),
         Some(crate::sql::eval::DiagnosticText::copy(BTREE_ITEM_HINT)),
         crate::sql::eval::ErrorObjects::table_constraint(
             def.schema.as_str(),
@@ -2797,7 +2800,6 @@ fn check_index_tuple_sizes_inner(
                 name.as_str(),
                 &entry[..columns.len()],
                 &hints[..columns.len()],
-                values,
                 heap,
                 txid,
                 arena,
@@ -2936,7 +2938,6 @@ fn check_index_tuple_sizes_inner(
                 index_name.as_str(),
                 &entry[..width],
                 &hints[..width],
-                values,
                 heap,
                 txid,
                 arena,

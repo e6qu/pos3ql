@@ -14,7 +14,7 @@ select ('{1}'::da302)[1];
 select (row(1))[1];
 select * from t302 where a[1] = 1;
 select array_agg(a)[1] from t302;
-select (array_agg(a))[1] from t302;
+select (array_agg(a ORDER BY a))[1] from t302;
 select jb[1:2] from t302;
 select p[0:1] from t302;
 update t302 set a[1] = 2;

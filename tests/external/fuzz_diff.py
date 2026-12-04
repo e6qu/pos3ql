@@ -26,7 +26,7 @@ import argparse
 import random
 import sys
 
-from result_diff import has_outer_order_by, rows_key
+from result_diff import rows_agree
 
 try:
     import psycopg
@@ -441,7 +441,7 @@ def run_one(cur, sql):
             rows = cur.fetchall()
         except psycopg.ProgrammingError:
             rows = None
-        return ("ok", rows)
+        return ("ok", rows, tuple(column.name for column in cur.description or ()))
     except psycopg.Error as e:
         state = getattr(getattr(e, "diag", None), "sqlstate", None) or "?????"
         message = getattr(getattr(e, "diag", None), "message_primary", None) or str(e)
@@ -527,7 +527,7 @@ def main():
         pg_res = run_one(pg, sql)
         p3_res = run_one(p3, sql)
 
-        verdict = classify(pg_res, p3_res, sql)
+        verdict = classify(pg_res, p3_res, sql, pg)
         if verdict == "match":
             stats["match"] += 1
         elif verdict == "unsupported":
@@ -569,7 +569,7 @@ def main():
     sys.exit(1 if stats["divergence"] > 0 or unsupported_over_budget else 0)
 
 
-def classify(pg_res, p3_res, sql):
+def classify(pg_res, p3_res, sql, reference):
     if pg_res[0] == "decode_error" or p3_res[0] == "decode_error":
         return "divergence"
     if pg_res[0] == "err" and p3_res[0] == "err":
@@ -580,8 +580,11 @@ def classify(pg_res, p3_res, sql):
         return "unsupported" if is_unsupported(p3_res) else "divergence"
     if pg_res[0] == "err" and p3_res[0] == "ok":
         return "divergence"
-    ordered = has_outer_order_by(sql)
-    return "match" if rows_key(pg_res[1], ordered) == rows_key(p3_res[1], ordered) else "divergence"
+    def run_reference(query):
+        result = run_one(reference, query)
+        return result[1] if result[0] == "ok" else None
+    agree = rows_agree(sql, pg_res[2], pg_res[1], p3_res[1], run_reference)
+    return "match" if agree else "divergence"
 
 
 def summarize(res):

@@ -34,13 +34,13 @@ SELECT g, variance(n), stddev(b) FROM t963 GROUP BY g;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
 SELECT g, sum(b), avg(iv), min(iv) FROM t963 GROUP BY g;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
-SELECT g, string_agg(t, ',') FROM t963 GROUP BY g;
+SELECT g, string_agg(t, ',' ORDER BY i) FROM t963 GROUP BY g;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
-SELECT g, array_agg(i), array_agg(t), array_agg(n) FROM t963 GROUP BY g;
+SELECT g, array_agg(i ORDER BY i), array_agg(t ORDER BY i), array_agg(n ORDER BY i) FROM t963 GROUP BY g;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
-SELECT g, string_agg(t, ',') FILTER (WHERE i % 7 = 0), min(t || 'x') FROM t963 GROUP BY g;
+SELECT g, string_agg(t, ',' ORDER BY i) FILTER (WHERE i % 7 = 0), min(t || 'x') FROM t963 GROUP BY g;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
-SELECT g % 5, string_agg(t, ''), min(repeat(t, 400)) FROM t963 GROUP BY 1;
+SELECT g % 5, string_agg(t, '' ORDER BY i), min(repeat(t, 400)) FROM t963 GROUP BY 1;
 SELECT g, min(t), max(t), sum(n), length(string_agg(t, ',')), array_length(array_agg(i), 1)
 FROM t963 GROUP BY g;
 SELECT g, avg(n), min(c), max(y) FROM t963 WHERE i < 400 GROUP BY g;
@@ -54,7 +54,7 @@ SELECT i % 2000, min(t), sum(n) FROM t963 GROUP BY 1 LIMIT 30;
 \c :origin
 SET work_mem = '64kB';
 SET enable_sort = off;
-SELECT i % 1500, array_agg(g), max(t) FROM t963 GROUP BY 1 LIMIT 30;
+SELECT i % 1500, array_agg(g ORDER BY i), max(t) FROM t963 GROUP BY 1 LIMIT 30;
 -- A join's grouping spills under 256kB.
 \c :origin
 SET work_mem = '256kB';

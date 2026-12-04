@@ -200,7 +200,7 @@ impl<'t, 'a> BoundedSort<'t, 'a> {
         let model = self
             .model
             .get_or_insert_with(|| self.tuples.model(Some(first), Some(self.bound)));
-        let (_, chunk) = self
+        let chunk = self
             .tuples
             .push_charged(self.source, model, Some(first), row)?;
         let bounded = model.bounded();

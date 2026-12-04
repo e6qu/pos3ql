@@ -430,24 +430,9 @@ impl InputSort {
         self.model.push(size.length, size.written);
     }
 
-    /// Feeds one row; the row count of the run it made `dumptuples` write.
-    pub(crate) fn push_run(&mut self, size: &RowSize) -> Option<usize> {
-        self.model.push(size.length, size.written)
-    }
-
-    /// The last run the sort writes when its input ends.
-    pub(crate) fn finish_run(&mut self) -> Option<usize> {
-        self.model.finish_run()
-    }
-
     /// Whether the rows outgrew `work_mem`.
     pub(crate) fn spilled(&self) -> bool {
         self.model.spilled()
-    }
-
-    /// The tapes the spilled sort merges.
-    pub(crate) fn merge_order(&self) -> Option<usize> {
-        self.model.merge_order()
     }
 
     /// The method and space the sort reports.

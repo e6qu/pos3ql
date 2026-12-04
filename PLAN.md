@@ -222,21 +222,24 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 **Narrow the checks to the public interface:**
 
-- [ ] Equal-key rows under `ORDER BY` are compared as groups in every
-  harness (unordered results already compare as sets); a `LIMIT` without
-  `ORDER BY` checks its row count and that each row exists, and an aggregate
-  whose result depends on input order (`string_agg(x, ',')` without its own
-  `ORDER BY`) is rewritten in the fixture with one.
-- [ ] `EXPLAIN` fixtures (222 of the 729 exact fixtures run `EXPLAIN`) check
-  option validation, errors, and that the output has PostgreSQL's format: the
-  text layout, and the node and field names of `FORMAT JSON`, `XML` and
-  `YAML`. Plan shape, costs, rows, `BUFFERS`, memory and sort figures are not
-  compared with PostgreSQL. Fixtures that only compared figures are deleted;
-  pos3ql's own plans are covered by tests of its planner.
-- [ ] Fixtures that compare `relpages`, `reltuples`, `ctid` values, generated
-  OIDs or the physical order of catalog rows check pos3ql's documented values
-  instead. (Done: fixtures no longer compare `pg_column_size` of stored
-  values; it reports pos3ql's formed size.)
+- [x] Equal-key rows under `ORDER BY` compare as groups in every harness
+  (`result_diff`, `result_order`): a key is an output position, a heading, or
+  an expression written as a select-list item; other keys compare exactly.
+  A `LIMIT`, `FETCH FIRST` or `OFFSET` without `ORDER BY` compares its row
+  count and that each row is one the query returns without it; under
+  `ORDER BY` the tie group it cuts compares by its keys and count.
+  Order-dependent aggregates in fixtures carry their own `ORDER BY`.
+- [x] `EXPLAIN` results compare only their format (`explain_format`):
+  PostgreSQL 18's node names, field labels and indentation in text, and its
+  node and field names in `JSON`, `XML` and `YAML`; option validation and
+  errors compare as before. 23 fixtures that compared only figures through
+  wrapper routines were deleted, and wrapper calls were removed from 12
+  others.
+- [x] `relpages` and `relallvisible` compare only as present or not
+  (`relpages > 0`); `reltuples` compares the rows or entries counted. Catalog
+  rows read without `ORDER BY` compare as sets; the OIDs fixtures compare are
+  initdb's fixed ones or offsets within one server. (Done earlier: fixtures no
+  longer compare `pg_column_size` of stored values.)
 
 **Remove refusals that guard only an internal figure:**
 
@@ -248,8 +251,7 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   uninlined SQL functions, parallel-scan candidates, rule actions inserting
   several rows, hash aggregates and sorts without a PostgreSQL memory figure,
   bounded sorts, merge joins that spill, and pruning by a subquery value.
-  `VERBOSE` omits an `Output:` line the deparser cannot print; `BUFFERS`
-  counts nothing for pages outside its model. The second `EXPLAIN` path
+  `VERBOSE` omits an `Output:` line the deparser cannot print. The second `EXPLAIN` path
   describes the executor's own plan where the ported planner reports a shape
   outside its model (`Planned::Outside`: index paths it does not cost, more
   than 32 indexes or conditions, join clauses other than comparisons, trees of
@@ -369,28 +371,29 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   PostgreSQL 18 checks it and listed in `reloptions` as written and in the
   order written (`fillfactor='070'`), surviving journal replay and
   checkpoints; view options keep their order (1038, 1039).
-- [ ] A btree entry over 2,704 bytes that fits only if PostgreSQL compresses a
-  value whose compression pos3ql does not model (`an entry of index ... is
-  not supported`) is decided without the model, once the index size error
-  becomes pos3ql's own limit.
-- [ ] Unique index builds PostgreSQL would sort in parallel or beyond 64 MB
-  `maintenance_work_mem` report duplicates as PostgreSQL does (`0A000` today).
-- [ ] Error details that name a row position (`index row size ... exceeds
-  btree version 4 maximum 2704`, `989`; the partner row of a GiST exclusion
-  violation) always appear and name pos3ql's position and scan order.
-- [ ] Delete the code that exists only to reproduce internal figures, once no
-  public behavior depends on it: btree
-  page-split and placement models (`nbtsort`, `nbtsplitloc`), heap placement
-  and free-space-map order, `BUFFERS` page models,
-  index `relpages` and `reltuples` counting, and tie order in external sorts.
-  Keep statistics, the join search and the estimates the planner uses to
-  choose plans.
-- [ ] Rewrite the [query planning guide](docs/query-planning.md) to describe
-  pos3ql's own plans, figures and sizes. (The compatibility guide's
-  [large values section](docs/postgresql-18-compatibility.md#large-values-and-their-size-toast)
-  is done: TOAST stored forms are gone; the row-too-big and btree entry
-  errors are decided from the values, and `pg_column_size` reports the formed
-  size.)
+- [x] The btree entry size limit (2,704 bytes, `54000`) is pos3ql's own: a
+  value of a type whose stored bytes pos3ql does not form as PostgreSQL does
+  (a long array or `jsonb`) counts at full size instead of failing with
+  `0A000`.
+- [x] Unique index builds of any size or `maintenance_work_mem` report the
+  first duplicate pos3ql's sort compares (`0A000` before).
+- [x] Error details that name a row always appear: `Index row references
+  tuple (b,o)` counts rows in a sequential scan's order from `(0,1)`, 65,535
+  to a block; exclusion builds name the first conflicting pair in that
+  order.
+- [x] The code that existed only to reproduce internal figures is gone: the
+  `nbtsort` btree build model (a btree's pages are now pos3ql's estimate
+  from its entries' sizes and fillfactor), heap placement of new rows and
+  free-space-map order, the `BUFFERS` page models of scans and writes
+  (`Buffers:` counts pos3ql's block cache hits and reads; `Heap Blocks` and
+  `Heap Fetches` count rows pos3ql fetched), the index page counts that
+  `VACUUM` kept, and PostgreSQL's run and tape merge order for ties in
+  sorts past `work_mem` (the three fixtures that compared only that order are
+  deleted). Statistics, the join search and the planner's
+  estimates stay.
+- [x] The [query planning guide](docs/query-planning.md) describes pos3ql's
+  own plans, figures and sizes: page estimates, block counts and which
+  figures follow a model of PostgreSQL's allocations.
 
 **Fix results that differ without an error:**
 
@@ -621,7 +624,7 @@ server under load and checks recovery.
   effect-epoch bumps take process-unique values. Each connection owns its
   per-session and per-statement values (published identity, search path and
   visibility, clocks, diagnostics, effect epochs, write-order memos,
-  `EXPLAIN (BUFFERS)` misses, UUIDv7 time) between steps, and the reactor
+  `EXPLAIN (BUFFERS)` block counts, UUIDv7 time) between steps, and the reactor
   enters them before any engine call it makes for the connection. Each query
   workspace owns its record shape registry. Storage's spill readers, scan
   and cursor contexts, value scratch, external sort readers, index and

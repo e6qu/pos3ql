@@ -2014,66 +2014,21 @@ fn first_clause_sort<'a>(
 }
 
 /// Orders `order`, the rows in the order they reach a window clause's sort,
-/// by `keys` as PostgreSQL's tuplesort does. Each row's tuple (the window
-/// input target and the results of the clauses below) is charged as it
-/// arrives; a sort that outgrows `work_mem` forms its runs where
-/// `dumptuples` does and merges them as `mergeruns` does, which is where
-/// rows with equal keys come out in PostgreSQL's order.
+/// by `keys` with one `pg_qsort`.
 #[allow(clippy::too_many_arguments)]
 fn sort_clause_input<'a>(
     order: &mut [usize],
     keys: &[OrderBy<'a>],
-    tuple: &[super::window_figures::InputColumn<'a>],
     scope: &QueryScope<'a>,
     rows: &[&'a [Datum<'a>]],
     offs: &[usize],
-    win_vals: &[&'a [Datum<'a>]],
     arena: &'a Arena,
     params: &[Datum<'a>],
     hooks: &EvalHooks<'_, 'a>,
     storage: &Storage,
     txid: u32,
 ) -> Result<(), SqlError> {
-    use super::window_figures as figures;
     let start = arena.mark();
-    let runs = arena
-        .alloc_slice_with(order.len(), |_| 0u32)
-        .map_err(|_| arena_full())?;
-    let mut run_count = 0usize;
-    let mut sort = figures::InputSort::new(tuple);
-    for &row in order.iter() {
-        let mark = arena.mark();
-        let size = figures::row_size(
-            super::postgres_memory::SizeSource { storage, txid },
-            tuple,
-            arena,
-            |column| match *column {
-                figures::InputColumn::Column(table, index) => Ok(rows[row][offs[table] + index]),
-                figures::InputColumn::Expression(expression) => {
-                    let lookup = window_row(scope, rows[row], offs);
-                    eval_full(expression, arena, params, &lookup, hooks)
-                }
-                figures::InputColumn::Result(node) => match win_vals[node].get(row) {
-                    Some(&value) => Ok(value),
-                    None => Err(sql_err!(
-                        sqlstate::INTERNAL_ERROR,
-                        "a window clause sorts before the clause below it ran"
-                    )),
-                },
-            },
-        );
-        // SAFETY: only the size escapes the values allocated since `mark`.
-        unsafe { arena.rewind_to(mark) };
-        let size = size?;
-        if let Some(rows) = sort.push_run(&size) {
-            runs[run_count] = rows as u32;
-            run_count += 1;
-        }
-    }
-    if let Some(rows) = sort.finish_run() {
-        runs[run_count] = rows as u32;
-        run_count += 1;
-    }
     let positions = arena
         .alloc_slice_with(order.len(), |at| order[at] as u32)
         .map_err(|_| arena_full())?;
@@ -2092,34 +2047,7 @@ fn sort_clause_input<'a>(
             txid,
         )
     };
-    match sort.merge_order() {
-        Some(merge_order) => {
-            let scratch = crate::sql::pg_qsort::RunScratch {
-                moved: arena
-                    .alloc_slice_with(order.len(), |_| 0u32)
-                    .map_err(|_| arena_full())?,
-                bounds: arena
-                    .alloc_slice_with(2 * (run_count + 1), |_| 0u32)
-                    .map_err(|_| arena_full())?,
-                heap: arena
-                    .alloc_slice_with(merge_order, |_| 0u32)
-                    .map_err(|_| arena_full())?,
-                cursor: arena
-                    .alloc_slice_with(merge_order, |_| 0u32)
-                    .map_err(|_| arena_full())?,
-            };
-            crate::sql::pg_qsort::pg_tuplesort_runs(
-                positions,
-                &runs[..run_count],
-                merge_order,
-                scratch,
-                &mut compare,
-            )?;
-        }
-        None => {
-            crate::sql::pg_qsort::pg_tuplesort(positions, None, &mut compare)?;
-        }
-    }
+    crate::sql::pg_qsort::pg_tuplesort(positions, None, &mut compare)?;
     for (slot, &position) in order.iter_mut().zip(positions.iter()) {
         *slot = position as usize;
     }
@@ -2468,11 +2396,8 @@ pub(crate) fn project_window_rows<'a>(
             None => {
                 let keys = window_sort_keys(window_spec(win_nodes[window])?, arena)?;
                 if !keys.is_empty() && !ordered_by.starts_with(keys) {
-                    let target = figures::input_target(scope, statement, win_nodes, arena)?;
-                    let tuple = clause_input_tuple(&clauses, target, clause, arena)?;
                     sort_clause_input(
-                        row_order, keys, tuple, scope, rows, offs, win_vals, arena, params, hooks,
-                        storage, txid,
+                        row_order, keys, scope, rows, offs, arena, params, hooks, storage, txid,
                     )?;
                     ordered_by = keys;
                 }
@@ -2620,8 +2545,6 @@ struct ModeledRows<'a> {
     model: super::postgres_memory::TuplesortModel,
     copies: super::postgres_memory::SortTuples,
     lengths: &'a [usize],
-    /// The row counts of the runs `dumptuples` wrote, in order.
-    runs: &'a [u32],
 }
 
 pub(crate) struct WindowRows<'a> {
@@ -2724,8 +2647,6 @@ impl<'a> WindowRows<'a> {
         let lengths = arena
             .alloc_slice_with(count, |_| 0usize)
             .map_err(|_| arena_full())?;
-        let mut runs: &mut [u32] = &mut [];
-        let mut run_count = 0usize;
         let mut model = TuplesortModel::new(copies, bound.filter(|&bound| bound > 0));
         if reuse_array {
             model = model.reuse_array();
@@ -2746,37 +2667,18 @@ impl<'a> WindowRows<'a> {
                 (size, written)
             });
             *length = size;
-            if let Some(run) = model.push(*length, written) {
-                if runs.is_empty() {
-                    runs = arena
-                        .alloc_slice_with(count, |_| 0u32)
-                        .map_err(|_| arena_full())?;
-                }
-                runs[run_count] = run as u32;
-                run_count += 1;
-            }
-        }
-        if let Some(run) = model.finish_run() {
-            if runs.is_empty() {
-                runs = arena
-                    .alloc_slice_with(count, |_| 0u32)
-                    .map_err(|_| arena_full())?;
-            }
-            runs[run_count] = run as u32;
-            run_count += 1;
+            model.push(*length, written);
         }
         Ok(ModeledRows {
             model,
             copies,
             lengths,
-            runs: &runs[..run_count],
         })
     }
 
-    /// Reorders `order`, the row positions in arrival order, as PostgreSQL's
-    /// tuplesort does: its runs merged as `mergeruns` does once the rows
-    /// outgrow `work_mem`, a heap of the `bound` rows a limit returns, else
-    /// one `pg_qsort`.
+    /// Reorders `order`, the row positions in arrival order: a heap of the
+    /// `bound` rows a limit returns, as PostgreSQL's tuplesort keeps one,
+    /// else one `pg_qsort`.
     fn tuplesort(
         &self,
         source: super::postgres_memory::SizeSource<'_>,
@@ -2791,33 +2693,8 @@ impl<'a> WindowRows<'a> {
             .alloc_slice_with(count, |at| order[at] as u32)
             .map_err(|_| arena_full())?;
         let mut compare_at = |left: u32, right: u32| compare(&(left as usize), &(right as usize));
-        let mut kept = count;
-        if let Some(merge_order) = modeled.model.merge_order() {
-            let scratch = crate::sql::pg_qsort::RunScratch {
-                moved: arena
-                    .alloc_slice_with(count, |_| 0u32)
-                    .map_err(|_| arena_full())?,
-                bounds: arena
-                    .alloc_slice_with(2 * (modeled.runs.len() + 1), |_| 0u32)
-                    .map_err(|_| arena_full())?,
-                heap: arena
-                    .alloc_slice_with(merge_order, |_| 0u32)
-                    .map_err(|_| arena_full())?,
-                cursor: arena
-                    .alloc_slice_with(merge_order, |_| 0u32)
-                    .map_err(|_| arena_full())?,
-            };
-            crate::sql::pg_qsort::pg_tuplesort_runs(
-                positions,
-                modeled.runs,
-                merge_order,
-                scratch,
-                &mut compare_at,
-            )?;
-        } else {
-            let heap = modeled.model.bounded().then_some(bound).flatten();
-            kept = crate::sql::pg_qsort::pg_tuplesort(positions, heap, &mut compare_at)?;
-        }
+        let heap = modeled.model.bounded().then_some(bound).flatten();
+        let kept = crate::sql::pg_qsort::pg_tuplesort(positions, heap, &mut compare_at)?;
         for (slot, &position) in order.iter_mut().zip(positions.iter()).take(kept) {
             *slot = position as usize;
         }

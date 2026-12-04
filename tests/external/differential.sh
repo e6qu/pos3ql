@@ -299,6 +299,12 @@ run_corpus() { # port name file diagnostics
     *) printf 'FAIL: unknown corpus diagnostics %s\n' "$diagnostics" >&2; return 1 ;;
   esac
   printf 'RUN: differential: %s\n' "$2"
+  # Both servers run the script with each limited query's unlimited rows
+  # added (`result_order.py`), from one path their diagnostics name.
+  mkdir -p "$WORK/sources"
+  local source=$WORK/sources/$(basename "$3")
+  python3 "$EXT/result_order.py" "$3" "$source" || return 1
+  set -- "$1" "$2" "$source" "$4"
   if [[ "$1" == "$PG_PORT" ]]; then
     PGOPTIONS="$REFERENCE_PGOPTIONS" \
       "$PSQL" -h 127.0.0.1 -p "$1" -U postgres -d "$REFERENCE_DATABASE" -X -e -P pager=off \

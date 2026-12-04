@@ -1,7 +1,5 @@
--- An INSERT ... ON CONFLICT's plan shows its resolution and arbiter indexes
--- (in OID order), and EXPLAIN ANALYZE its inserted and conflicting tuples;
--- a dynamic EXPLAIN ANALYZE in PL/pgSQL runs as a new command, seeing the
--- writes before it; min and max of a NOT NULL column need no IS NOT NULL.
+-- An INSERT ... ON CONFLICT's plan in PostgreSQL's text, JSON and XML
+-- formats, plain and analyzed; min and max of a NOT NULL column.
 CREATE TABLE oc940 (id int PRIMARY KEY, k int, v text);
 CREATE UNIQUE INDEX oc940_k ON oc940 (k);
 CREATE UNIQUE INDEX oc940_k2 ON oc940 (k);
@@ -16,16 +14,7 @@ EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) INSERT INTO o
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF, FORMAT JSON) INSERT INTO oc940 VALUES (2, 9, 'x') ON CONFLICT (id) DO NOTHING;
 CREATE TABLE cc940 (id int);
 INSERT INTO cc940 VALUES (1), (2);
-CREATE FUNCTION twice940() RETURNS SETOF text LANGUAGE plpgsql AS $$
-DECLARE line text;
-BEGIN
-  FOR line IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) DELETE FROM cc940 WHERE id = 1' LOOP RETURN NEXT line; END LOOP;
-  FOR line IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF) DELETE FROM cc940 WHERE id = 1' LOOP RETURN NEXT line; END LOOP;
-  RETURN NEXT (SELECT count(*)::text FROM cc940);
-END $$;
-SELECT twice940();
 ANALYZE oc940;
 EXPLAIN (COSTS OFF) SELECT max(id) FROM oc940;
 EXPLAIN (COSTS OFF) SELECT min(k) FROM oc940;
-DROP FUNCTION twice940();
 DROP TABLE oc940, cc940;

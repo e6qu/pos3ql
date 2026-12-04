@@ -12,7 +12,7 @@
 use super::*;
 use crate::mem::lease_pool::{LeaseError, MutableSlice};
 use crate::sql::ast::Collation;
-use crate::sql::pg_qsort::{RunScratch, pg_incremental_sort, pg_tuplesort, pg_tuplesort_runs};
+use crate::sql::pg_qsort::{pg_incremental_sort, pg_tuplesort};
 
 #[derive(Clone, Copy)]
 pub(super) struct SortKey<'a> {
@@ -495,8 +495,6 @@ impl<'a> SortState<'a> {
             self.next = 0;
             return Ok(());
         }
-        let mut runs = pool.lease::<u32>(0).map_err(sort_full)?;
-        let mut merge_order = None;
         let mut heap_bound = None;
         if let Some(tuples) = self.tuples {
             let tuples = tuples.bounded(self.bound.is_some());
@@ -504,44 +502,14 @@ impl<'a> SortState<'a> {
             let source = super::postgres_memory::SizeSource { storage, txid };
             let mut model = tuples.model(first, self.bound);
             for &entry in entries {
-                if let Some(length) = tuples.push(source, &mut model, first, row(entry))? {
-                    runs.push(length as u32).map_err(sort_full)?;
-                }
+                tuples.push(source, &mut model, first, row(entry))?;
             }
-            if let Some(length) = model.finish_run() {
-                runs.push(length as u32).map_err(sort_full)?;
-            }
-            merge_order = model.merge_order();
             if model.bounded() {
                 heap_bound = self.bound;
             }
         }
-        if let Some(merge_order) = merge_order {
-            let bounds_len = 2 * (runs.len() + 1);
-            let scratch_len = entries.len() + bounds_len + 2 * merge_order;
-            let mut scratch = pool.lease::<u32>(scratch_len).map_err(sort_full)?;
-            for _ in 0..scratch_len {
-                scratch.push_reserved(0).map_err(sort_full)?;
-            }
-            let (moved, rest) = scratch.as_mut_slice().split_at_mut(entries.len());
-            let (bounds, rest) = rest.split_at_mut(bounds_len);
-            let (heap, cursor) = rest.split_at_mut(merge_order);
-            pg_tuplesort_runs(
-                self.order.as_mut_slice(),
-                runs.as_slice(),
-                merge_order,
-                RunScratch {
-                    moved,
-                    bounds,
-                    heap,
-                    cursor,
-                },
-                &mut compare,
-            )?;
-        } else {
-            let kept = pg_tuplesort(self.order.as_mut_slice(), heap_bound, &mut compare)?;
-            self.order.truncate(kept);
-        }
+        let kept = pg_tuplesort(self.order.as_mut_slice(), heap_bound, &mut compare)?;
+        self.order.truncate(kept);
         self.filled = true;
         self.next = 0;
         Ok(())

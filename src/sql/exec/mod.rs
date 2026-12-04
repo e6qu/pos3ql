@@ -9266,22 +9266,8 @@ where
         arena,
     )?
     else {
-        crate::sql::query::write_buffers::conflict_checked(
-            storage,
-            txn.txid,
-            table_index,
-            false,
-            arena,
-        )?;
         return Ok(ConflictOutcome::Store);
     };
-    crate::sql::query::write_buffers::conflict_checked(
-        storage,
-        txn.txid,
-        table_index,
-        true,
-        arena,
-    )?;
     crate::sql::query::instrument::node(crate::sql::query::instrument::Role::Modify).conflicted();
     let rowid = conflict.rowid;
     if let Some(assigns) = oc.update {
@@ -9647,15 +9633,6 @@ where
         storage,
         table_index,
         txn.txid,
-        &new_values[..def.n_columns],
-        arena,
-    )?;
-    crate::sql::query::write_buffers::row_updated(
-        storage,
-        txn.txid,
-        table_index,
-        rowid,
-        &existing[..def.n_columns],
         &new_values[..def.n_columns],
         arena,
     )?;
@@ -76475,18 +76452,7 @@ pub(crate) fn measure_index_counts(
                 // Another access method's layout over rows is not modelled.
                 (None, _) => return Ok(None),
             };
-            let previous_pages = previous.map_or(0, |previous| previous.layout.pages);
-            let previous_height = previous.map_or(0, |previous| previous.layout.height);
-            let (pages, height) = match measurement {
-                IndexMeasurement::Build | IndexMeasurement::Truncate { .. } => {
-                    (layout.pages, layout.height)
-                }
-                // The file keeps every page it had; deleted pages stay.
-                IndexMeasurement::Vacuum | IndexMeasurement::Analyze { .. } => (
-                    layout.pages.max(previous_pages),
-                    layout.height.max(previous_height),
-                ),
-            };
+            let (pages, height) = (layout.pages, layout.height);
             // A build of no entries leaves an uncounted index's counts as they
             // were (`index_update_stats` updates only counted relations).
             let uncounted = measurement == IndexMeasurement::Build
@@ -76694,88 +76660,32 @@ fn for_each_index_build_row(
     Ok(())
 }
 
-/// Whether the table in slot `table_index`, which holds `rows` rows, keeps
-/// them in PostgreSQL's heap layout: it has only ever had rows inserted, all
-/// of them present, since its statistics were counted (PostgreSQL leaves an
-/// updated, deleted or rolled-back row's tuple in place until a vacuum, and
-/// a vacuum lets later rows reuse its line pointers).
-fn heap_layout_known(storage: &Storage, table_index: usize, txid: u32, rows: Option<u64>) -> bool {
-    let relation = storage.select_relation(table_index);
-    let committed = storage.relation_cumulative_statistics(relation);
-    let pending = storage.relation_transaction_statistics(txid, relation);
-    committed.n_tup_upd == 0
-        && committed.n_tup_del == 0
-        && committed.n_dead_tup == 0
-        && committed.vacuum_count == 0
-        && pending.n_tup_upd == 0
-        && pending.n_tup_del == 0
-        && rows.is_none_or(|rows| committed.n_tup_ins.saturating_add(pending.n_tup_ins) == rows)
-}
-
-/// The stored rows of the table in slot `table_index` in a sequential
-/// scan's physical order, packed into heap pages.
-fn pack_stored_rows(
-    storage: &Storage,
-    table_index: usize,
-    txid: u32,
-    arena: &Arena,
-) -> Result<(crate::storage::heap_layout::HeapPacking, u64), SqlError> {
-    let definition = storage.table_def(table_index, txid);
-    let mut schema = [ColType::Bool; MAX_COLUMNS];
-    definition.schema(&mut schema);
-    let schema = &schema[..definition.n_columns];
-    let mut packing = crate::storage::heap_layout::HeapPacking::new();
-    let mut rows = 0u64;
-    let scan = storage.index_validation_scan_in(table_index, txid, arena)?;
-    let scanned = scan.for_each_home_physically(arena, &mut |rowid, home| {
-        storage.with_row_bytes(table_index, rowid, home, |bytes| {
-            let mut values = [Datum::Null; MAX_COLUMNS];
-            rowenc::decode(bytes, schema, &mut values)?;
-            packing.add(crate::storage::heap_layout::tuple_length(
-                &values[..schema.len()],
-                schema,
-            ));
-            rows += 1;
-            Ok(())
-        })?;
-        Ok(core::ops::ControlFlow::Continue(()))
-    })?;
-    if scanned.is_break() {
-        return Err(sql_err!(
-            sqlstate::INTERNAL_ERROR,
-            "heap layout scan stopped before completing"
-        ));
-    }
-    Ok((packing, rows))
-}
-
-/// The heap position (`ctid`) PostgreSQL gives the new row `values` of the
-/// table in slot `table_index`: after its stored rows, as the statement
-/// forms it. `None` when the table's heap layout is not known.
+/// pos3ql's position of the new row of the table in slot `table_index`, as
+/// an index entry error names it: after the stored rows in a sequential
+/// scan's order ([`constraints::scan_position`]).
 pub(crate) fn new_row_heap_position(
     storage: &Storage,
     table_index: usize,
     txid: u32,
-    values: &[Datum],
     arena: &Arena,
-) -> Result<Option<(u64, usize)>, SqlError> {
-    if !heap_layout_known(storage, table_index, txid, None) {
-        return Ok(None);
-    }
+) -> Result<(u64, usize), SqlError> {
     let mark = arena.mark();
     let result = (|| {
-        let (mut packing, rows) = pack_stored_rows(storage, table_index, txid, arena)?;
-        if !heap_layout_known(storage, table_index, txid, Some(rows)) {
-            return Ok(None);
+        let mut rows = 0u64;
+        let scan = storage.index_validation_scan_in(table_index, txid, arena)?;
+        let scanned = scan.for_each_home_physically(arena, &mut |_, _| {
+            rows += 1;
+            Ok(core::ops::ControlFlow::Continue(()))
+        })?;
+        if scanned.is_break() {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "row count scan stopped before completing"
+            ));
         }
-        let definition = storage.table_def(table_index, txid);
-        let mut schema = [ColType::Bool; MAX_COLUMNS];
-        definition.schema(&mut schema);
-        let schema = &schema[..definition.n_columns];
-        packing.add(crate::storage::heap_layout::tuple_length(values, schema));
-        Ok(Some(packing.position()))
+        Ok(constraints::scan_position(rows + 1))
     })();
-    // SAFETY: the scan and the row's forms are consumed before returning.
+    // SAFETY: the scan is consumed before returning.
     unsafe { arena.rewind_to(mark) };
     result
 }
@@ -76801,13 +76711,10 @@ fn scan_index_rows(
         let mut schema = [ColType::Bool; MAX_COLUMNS];
         definition.schema(&mut schema);
         let schema = &schema[..definition.n_columns];
-        // A stored row's heap position, while the layout may be known; an
-        // index build's error names it after the rows are counted.
-        let layout_known = heap_layout_known(storage, table_index, txid, None);
         let mut validate_values =
             |rowid: u64, values: &[Datum], position: (u64, usize)| -> Result<(), SqlError> {
                 let row_mark = arena.mark();
-                let heap = constraints::HeapTuple::Stored(layout_known.then_some(position));
+                let heap = constraints::HeapTuple::Stored(position);
                 let result = crate::sql::query::index_key_calls::with_key_row(rowid, || {
                     check_index_tuple_sizes(storage, &definition, values, only, heap, txid, arena)
                 })
@@ -76821,10 +76728,11 @@ fn scan_index_rows(
         let mut rows = 0u64;
         let mut row_bytes = 0u64;
         let mut packing = crate::storage::heap_layout::HeapPacking::new();
-        let mut pack = |values: &[Datum]| -> Result<(u64, usize), SqlError> {
+        // Each row's page estimate, and its position in the scan.
+        let mut pack = |values: &[Datum], rows: u64| -> Result<(u64, usize), SqlError> {
             let schema = &schema[..definition.n_columns];
             packing.add(crate::storage::heap_layout::tuple_length(values, schema));
-            Ok(packing.position())
+            Ok(constraints::scan_position(rows + 1))
         };
         // A sequential scan's order: saved rows, then resident rows.
         scan.for_each_spilled_row_batch(arena, true, None, &mut |batch| {
@@ -76846,7 +76754,7 @@ fn scan_index_rows(
                         &crate::storage::SpilledValues { encoded: bytes, .. },
                     ) => bytes,
                 };
-                let position = pack(values)?;
+                let position = pack(values, rows)?;
                 validate_values(spilled.rowid, values, position)?;
                 rows = rows.saturating_add(1);
                 row_bytes = row_bytes.saturating_add(bytes.len() as u64);
@@ -76857,7 +76765,7 @@ fn scan_index_rows(
             storage.with_row_bytes(table_index, rowid, home, |bytes| {
                 let mut values = [Datum::Null; MAX_COLUMNS];
                 rowenc::decode(bytes, schema, &mut values)?;
-                let position = pack(&values[..definition.n_columns])?;
+                let position = pack(&values[..definition.n_columns], rows)?;
                 validate_values(rowid, &values[..definition.n_columns], position)?;
                 rows = rows.saturating_add(1);
                 row_bytes = row_bytes.saturating_add(bytes.len() as u64);
@@ -76883,23 +76791,7 @@ fn scan_index_rows(
             .min(u64::from(u32::MAX)) as u32;
         statistics.analyzed_generation = scan.publication_generation(storage, table_index)?;
         Ok(statistics)
-    })()
-    .inspect_err(|error| {
-        // A btree entry too long names its row's heap position only when
-        // every row the table ever had is present.
-        if error.sqlstate == sqlstate::PROGRAM_LIMIT_EXCEEDED
-            && error.message.as_str().starts_with("index row size ")
-            && heap_layout_known(storage, table_index, txid, None)
-            && let Some(diagnostic) = crate::sql::eval::take_diagnostic()
-        {
-            let known = pack_stored_rows(storage, table_index, txid, arena)
-                .is_ok_and(|(_, rows)| heap_layout_known(storage, table_index, txid, Some(rows)));
-            crate::sql::eval::stash_full_diagnostic(crate::sql::eval::Diagnostic {
-                detail: if known { diagnostic.detail } else { None },
-                ..diagnostic
-            });
-        }
-    });
+    })();
     // SAFETY: the retained scan and callbacks have ended. Validation publishes
     // no references; the caller's SQL and catalog state precede the mark.
     unsafe { arena.rewind_to(mark) };
@@ -88375,10 +88267,6 @@ fn merge_target<'a>(
             source_rows,
             source_def,
             source_members,
-            pages: match JoinedWritePages::of(storage, txn.txid, leaves, None, arena) {
-                Ok(pages) => pages,
-                Err(error) => return sql_fail(error),
-            },
         });
     }
     let layout = MergeCursor::resume(
@@ -89030,14 +88918,6 @@ fn merge_target<'a>(
                                 ) {
                                     return sql_fail(error);
                                 }
-                                if let Err(error) = crate::sql::query::write_buffers::row_deleted(
-                                    storage,
-                                    txn.txid,
-                                    target_tables[j],
-                                    arena,
-                                ) {
-                                    return sql_fail(error);
-                                }
                                 match txn.write_row(
                                     storage,
                                     row_target,
@@ -89466,7 +89346,6 @@ fn merge_target<'a>(
                                 // The new version keeps the stored datums it
                                 // passes on; a row moving to another
                                 // partition is inserted there.
-                                let in_place = updated_table == target_tables[j];
                                 let out = match encode_table_row(
                                     storage,
                                     updated_table,
@@ -89477,28 +89356,6 @@ fn merge_target<'a>(
                                     Ok(out) => out,
                                     Err(error) => return sql_fail(error),
                                 };
-                                let counted = if in_place {
-                                    crate::sql::query::write_buffers::row_updated(
-                                        storage,
-                                        txn.txid,
-                                        updated_table,
-                                        target_ids[j],
-                                        pair_physical,
-                                        &persisted[..new_definition.n_columns],
-                                        arena,
-                                    )
-                                } else {
-                                    crate::sql::query::write_buffers::row_inserted(
-                                        storage,
-                                        txn.txid,
-                                        updated_table,
-                                        &persisted[..new_definition.n_columns],
-                                        arena,
-                                    )
-                                };
-                                if let Err(error) = counted {
-                                    return sql_fail(error);
-                                }
                                 let image = match storage.heap.append_image(out) {
                                     Ok(x) => x,
                                     Err(e) => return sql_fail(e),
@@ -89808,62 +89665,6 @@ struct MergeScans<'r, 'a, Definition0: crate::storage::DefinitionBacking> {
     source_rows: &'r [&'a [u8]],
     source_def: &'r crate::storage::RelationDefinition<'r>,
     source_members: MergeSourceMembers<'r>,
-    /// The heap pages each scan reads in full when `EXPLAIN` counts
-    /// buffers: each target member's, then a stored source table's.
-    pages: Option<JoinedWritePages<'r>>,
-}
-
-/// The heap pages a joined write's scans read in full: `(pages, local)`
-/// of each target member, and of a stored source table.
-#[derive(Clone, Copy)]
-struct JoinedWritePages<'r> {
-    target: &'r [(u64, bool)],
-    source: Option<(u64, bool)>,
-}
-
-impl<'r> JoinedWritePages<'r> {
-    /// The pages of the target members `leaves` and of the stored source
-    /// table `source`, when the analyzed statement counts buffers.
-    fn of(
-        storage: &Storage,
-        txid: u32,
-        leaves: &[usize],
-        source: Option<usize>,
-        arena: &'r Arena,
-    ) -> Result<Option<Self>, SqlError> {
-        if !crate::sql::query::instrument::buffers_counted() {
-            return Ok(None);
-        }
-        let pages = |slot: usize| -> Result<(u64, bool), SqlError> {
-            let (_, pages) = crate::sql::query::instrument::heap_pages(storage, slot, txid, arena)?;
-            Ok((
-                pages,
-                storage.table_def(slot, txid).persistence
-                    == crate::storage::RelationPersistence::Temporary,
-            ))
-        };
-        let mut target = [(0u64, false); MAX_WRITE_MEMBERS];
-        for (held, &leaf) in target.iter_mut().zip(leaves) {
-            *held = pages(leaf)?;
-        }
-        let target = arena
-            .alloc_slice_copy(&target[..leaves.len().min(MAX_WRITE_MEMBERS)])
-            .map_err(|_| arena_full())?;
-        Ok(Some(Self {
-            target,
-            source: source.map(pages).transpose()?,
-        }))
-    }
-}
-
-/// The pages of a scan of `(pages, local)` that read `counts`' rows: every
-/// page when it read them all, its first when it stopped at the first row.
-fn full_scan_pages(
-    (pages, local): (u64, bool),
-    first_only: bool,
-) -> crate::sql::query::instrument::BufferUsage {
-    let read = if first_only { pages.min(1) } else { pages };
-    crate::sql::query::instrument::BufferUsage::accessed(local, read, 0)
 }
 
 /// Records what a `MERGE`'s scans and its join's inner node did, as
@@ -89915,13 +89716,10 @@ fn record_merge_scans<Definition0: crate::storage::DefinitionBacking>(
                 counts
             };
             node.add_counted(counts.passed, counts.removed);
-            if let Some(source) = scans.pages.and_then(|pages| pages.source) {
-                node.add_buffers(full_scan_pages(source, first_only));
-            }
             return;
         }
         let mut done = false;
-        for (at, (&leaf, &member_counts)) in scans.leaves.iter().zip(scans.target).enumerate() {
+        for (&leaf, &member_counts) in scans.leaves.iter().zip(scans.target) {
             if done {
                 break;
             }
@@ -89935,14 +89733,6 @@ fn record_merge_scans<Definition0: crate::storage::DefinitionBacking>(
             let _member = member.start();
             member.add_counted(counts.passed, counts.removed);
             node.add_counted(counts.passed, counts.removed);
-            if let Some(&pages) = scans.pages.and_then(|pages| pages.target.get(at)) {
-                let usage = full_scan_pages(pages, first_only && done);
-                if member.measured() {
-                    member.add_buffers(usage);
-                } else {
-                    node.add_buffers(usage);
-                }
-            }
         }
     };
     if outer_runs {
@@ -91127,13 +90917,6 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
                 )),
                 description,
             )?;
-            crate::sql::query::write_buffers::row_inserted(
-                storage,
-                txn.txid,
-                row_target.table(),
-                &row_arr[..def.n_columns],
-                arena,
-            )?;
             store_row(
                 storage,
                 txn,
@@ -91556,23 +91339,14 @@ where
                     Ok(false) => return Ok(Ok(false)),
                     Err(error) => return Ok(Err(error)),
                 }
-            } else if let Err(error) = crate::sql::query::write_buffers::row_inserted(
+            } else if let Err(error) = store_row(
                 storage,
-                txn.txid,
-                row_target.table(),
+                txn,
+                row_target,
+                row.stored(),
                 &values[..definition.n_columns],
                 arena,
-            )
-            .and_then(|()| {
-                store_row(
-                    storage,
-                    txn,
-                    row_target,
-                    row.stored(),
-                    &values[..definition.n_columns],
-                    arena,
-                )
-            }) {
+            ) {
                 return Ok(Err(error));
             }
             if let Err(error) = fire_partition_row_triggers(
@@ -97956,28 +97730,6 @@ pub(crate) fn update<'a>(
                     Err(error) => return sql_fail(error),
                 }
             }
-            let counted = if target_table == row_table {
-                crate::sql::query::write_buffers::encoded_row_updated(
-                    storage,
-                    txn.txid,
-                    row_table,
-                    rowid,
-                    &physical_old[..row_definition.n_columns],
-                    new_bytes,
-                    arena,
-                )
-            } else {
-                crate::sql::query::write_buffers::encoded_row_inserted(
-                    storage,
-                    txn.txid,
-                    target_table,
-                    new_bytes,
-                    arena,
-                )
-            };
-            if let Err(error) = counted {
-                return sql_fail(error);
-            }
             let new_image = match storage.heap.append_image(new_bytes) {
                 Ok(x) => x,
                 Err(e) => return sql_fail(e),
@@ -99337,11 +99089,6 @@ pub(crate) fn delete<'a>(
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(error) => return sql_fail(error),
-            }
-            if let Err(error) =
-                crate::sql::query::write_buffers::row_deleted(storage, txn.txid, row_table, arena)
-            {
-                return sql_fail(error);
             }
             match txn.write_row(
                 storage,
@@ -107831,13 +107578,15 @@ fn alter_table_relation(
             Err(error) => return sql_fail(error),
         };
         // The rebuilt indexes evaluate their keys over the rewritten rows.
+        let mut rewritten = 0u64;
         if let Err(error) = rows(true, &mut |_, values, _| {
+            rewritten += 1;
             constraints::check_index_tuple_sizes(
                 storage,
                 &new_def,
                 values,
                 None,
-                constraints::HeapTuple::Stored(None),
+                constraints::HeapTuple::Stored(constraints::scan_position(rewritten)),
                 txn.txid,
                 arena,
             )
@@ -110212,7 +109961,7 @@ pub(super) fn collect_matches<'a>(
         }
         let layout = images.capture_layout(leaf, &def, &physical, capture, arena, storage, txid)?;
         let capture_bytes = capture.needs_bytes(storage, table_index, leaf, txid);
-        let pages = target_scan_pages(
+        let bitmap_scan = target_bitmap_scan(
             storage,
             leaf,
             txid,
@@ -110222,18 +109971,18 @@ pub(super) fn collect_matches<'a>(
                 chosen
             },
             if member_orders.is_some() {
-                (member, true)
+                member
             } else {
-                (scan, false)
+                scan
             },
-            arena,
-        )?;
-        // A scan through an index reaches the rows its search finds; a
-        // condition only the change loop checks reaches them all.
-        let reached_all = pages.is_some_and(|pages| pages.sequential || access.is_some());
+        );
+        // A bitmap heap scan fetches the rows its index search finds; a
+        // condition only the change loop checks leaves it the rows that loop
+        // qualifies.
+        let fetched_all = access.is_some();
         let mut visit = |rowid, loc: crate::storage::VisibleRowHome| {
-            if reached_all && let Some(pages) = pages {
-                pages.reach(rowid);
+            if fetched_all && let Some(node) = bitmap_scan {
+                node.bitmap_heap_row();
             }
             storage.record_relation_tuple_read(txid, selected, statistics.as_ref())?;
             let snapshot = loc.snapshot();
@@ -110267,8 +110016,8 @@ pub(super) fn collect_matches<'a>(
                             error
                         )
                     })?;
-                if !reached_all && let Some(pages) = pages {
-                    pages.reach(rowid);
+                if !fetched_all && let Some(node) = bitmap_scan {
+                    node.bitmap_heap_row();
                 }
                 // A candidate counts when the change loop qualifies it.
                 if selection == DmlSelection::Qualified {
@@ -110311,99 +110060,23 @@ pub(super) fn collect_matches<'a>(
     images.finish()
 }
 
-/// How `EXPLAIN (ANALYZE, BUFFERS)` counts the pages of a write's scan of
-/// its target: the heap pages of the rows it reaches, and the index pages
-/// its search reads.
-#[derive(Clone, Copy)]
-struct TargetScanPages<'a> {
-    node: crate::sql::query::instrument::Node,
-    /// The `Bitmap Index Scan` under a bitmap heap scan.
-    bitmap: crate::sql::query::instrument::Node,
-    sequential: bool,
-    heap: &'a [(u64, u64)],
-}
-
-impl TargetScanPages<'_> {
-    /// Counts the scan's reaching the row `rowid`.
-    fn reach(self, rowid: u64) {
-        if self.sequential {
-            self.node.examined();
-        } else {
-            self.node.index_entry();
-            self.bitmap.index_entry();
-        }
-        if let Ok(at) = self.heap.binary_search_by_key(&rowid, |&(row, _)| row) {
-            self.node.heap_page(self.heap[at].1);
-        }
-    }
-}
-
-/// The page counts of the scan `node` of the write target's leaf `leaf` (a
-/// `member` of its tree) by `order` (a sequential scan when `None`), when
-/// the analyzed statement counts buffers.
-fn target_scan_pages<'a>(
+/// The scan `node` of the write target's leaf `leaf` by `order`, when it is
+/// a bitmap heap scan `EXPLAIN ANALYZE` measures, set to count its
+/// `Heap Blocks`.
+fn target_bitmap_scan(
     storage: &Storage,
     leaf: usize,
     txid: u32,
     order: Option<WriteScanOrder>,
-    (node, member): (crate::sql::query::instrument::Node, bool),
-    arena: &'a Arena,
-) -> Result<Option<TargetScanPages<'a>>, SqlError> {
-    use crate::sql::query::index_paths::ScanKind;
-    use crate::sql::query::instrument;
-    if !instrument::buffers_counted() || !node.measured() {
-        return Ok(None);
+    node: crate::sql::query::instrument::Node,
+) -> Option<crate::sql::query::instrument::Node> {
+    let order = order?;
+    if order.kind != crate::sql::query::index_paths::ScanKind::Bitmap || !node.measured() {
+        return None;
     }
-    let (heap, relation_pages) = instrument::heap_pages(storage, leaf, txid, arena)?;
-    let kind = order.map_or(ScanKind::Seq, |order| order.kind);
-    let index = order.and_then(|order| order.index_pages);
-    let model = instrument::PageModel {
-        local: storage.table_def(leaf, txid).persistence
-            == crate::storage::RelationPersistence::Temporary,
-        relation_pages,
-        rows: heap.len() as u64,
-        index: None,
-        sequential: kind == ScanKind::Seq,
-        visibility_map: false,
-    };
-    let bitmap = match kind {
-        ScanKind::Seq => {
-            node.page_model(model);
-            instrument::Node::NONE
-        }
-        ScanKind::Index | ScanKind::IndexOnly => {
-            let Some(index) = index else {
-                return Ok(None);
-            };
-            node.page_model(instrument::PageModel {
-                index: Some(index),
-                ..model
-            });
-            instrument::Node::NONE
-        }
-        ScanKind::Bitmap => {
-            let Some(index) = index else {
-                return Ok(None);
-            };
-            node.page_model(model);
-            let bitmap = instrument::node(if member {
-                instrument::Role::MemberBitmapIndex(0, u32::try_from(leaf).unwrap_or(u32::MAX))
-            } else {
-                instrument::Role::BitmapIndex(0)
-            });
-            bitmap.page_model(instrument::PageModel {
-                index: Some(index),
-                ..model
-            });
-            bitmap
-        }
-    };
-    Ok(Some(TargetScanPages {
-        node,
-        bitmap,
-        sequential: kind == ScanKind::Seq,
-        heap,
-    }))
+    let pages = crate::sql::query::index_paths::relation_size(storage, leaf, txid).pages;
+    node.bitmap_heap_scan(pages.ceil() as u64);
+    Some(node)
 }
 
 /// The order an `UPDATE` or `DELETE` changes its target's rows in: the kind
@@ -110417,9 +110090,6 @@ struct WriteScanOrder {
     deduplicated: bool,
     /// The index, whose expression keys the order evaluates.
     index_name: crate::util::StackStr<64>,
-    /// The pages an index scan's search reads, or a bitmap heap scan's
-    /// single bitmap index scan's.
-    index_pages: Option<crate::sql::query::index_paths::IndexPages>,
 }
 
 impl WriteScanOrder {
@@ -110438,24 +110108,6 @@ impl WriteScanOrder {
             backward: path.backward,
             deduplicated: path.deduplicated,
             index_name: path.index_name,
-            index_pages: match (path.kind, path.bitmap) {
-                (
-                    crate::sql::query::index_paths::ScanKind::Index
-                    | crate::sql::query::index_paths::ScanKind::IndexOnly,
-                    _,
-                ) => Some(path.index_pages),
-                (
-                    crate::sql::query::index_paths::ScanKind::Bitmap,
-                    [
-                        crate::sql::query::index_paths::BitmapPlanNode {
-                            kind:
-                                crate::sql::query::index_paths::BitmapPlanKind::Index { pages, .. },
-                            ..
-                        },
-                    ],
-                ) => Some(*pages),
-                _ => None,
-            },
         }
     }
 }
@@ -111635,7 +111287,6 @@ fn collect_planned_join<'a, Definition0: crate::storage::DefinitionBacking>(
             source_rows,
             source_def: &source_definition,
             source_members: MergeSourceMembers::NONE,
-            pages: JoinedWritePages::of(storage, txid, leaves, Some(source_slot), arena)?,
         });
         let join = instrument::node(Role::Join(1));
         if join.measured() {

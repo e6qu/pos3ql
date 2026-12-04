@@ -15,7 +15,7 @@ INSERT INTO pt750 SELECT g, (g * 7) % 1009, 'x' || g FROM generate_series(0, 149
 CREATE INDEX ON pt750 (id);
 CREATE INDEX ON pt750_2 (k);
 ANALYZE pt750;
-SELECT relname, reltuples, relpages FROM pg_class WHERE relname LIKE 'pt750%' AND relkind IN ('r', 'p') ORDER BY 1;
+SELECT relname, reltuples, relpages > 0 AS relpages FROM pg_class WHERE relname LIKE 'pt750%' AND relkind IN ('r', 'p') ORDER BY 1;
 SELECT tablename, attname, inherited, null_frac, avg_width, n_distinct
   FROM pg_stats WHERE tablename = 'pt750' ORDER BY 2, 3;
 EXPLAIN SELECT * FROM pt750 WHERE id = 5;

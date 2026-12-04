@@ -1631,9 +1631,17 @@ What pos3ql keeps from PostgreSQL's behavior is what a client can observe:
   fails if the row still exceeds a page. A column set to `lz4`, whose
   compressed size pos3ql does not compute, is never refused.
 - A btree entry over 2,704 bytes fails with `index row size ... exceeds btree
-  version 4 maximum 2704` (`989`), also decided from the entry's value. An
-  entry that fits only if PostgreSQL compresses a value whose compression
-  pos3ql does not model fails with `0A000`.
+  version 4 maximum 2704` (`54000`, `989`), also decided from the entry's
+  value. This limit is pos3ql's own: it compresses a value with pglz, as
+  PostgreSQL's `index_form_tuple` does, only for types whose stored bytes it
+  forms as PostgreSQL does (text, `bytea`, `json`, `xml`, `tsvector` and the
+  geometric types). Any other value, a long array or `jsonb` document for
+  example, counts at its full size, so such an entry fails even where
+  PostgreSQL's compression would make it fit. The error's DETAIL (`Index
+  row references tuple (0,3) in relation "t".`) names the row by pos3ql's
+  position: the row's place in a sequential scan, counted from `(0,1)`
+  with 65,535 rows to a block, which is PostgreSQL's position for a table
+  whose small rows were only ever inserted.
 
 ### What `pg_column_size` reports
 
@@ -1718,9 +1726,14 @@ operator class, and under btree `DESC` and `NULLS FIRST/LAST`; the elements'
 expressions together hold at most 256 bytes of stored text (`54000` beyond).
 Operator class options on an element fail with `0A000`. A build sorts rows by
 the equality elements and sweeps one range-overlap element in O(n log n)
-comparisons, naming the first conflicting row in heap order (`746`, `792`,
-`797`); for a GiST constraint without such elements PostgreSQL names the
-partner its index scan finds first. `CLUSTER` and `REPLICA IDENTITY
+comparisons, naming the first conflicting row in a sequential scan's order
+and its first partner in that order (`746`, `792`, `797`). Which row
+PostgreSQL names depends on its heap order and, for a GiST constraint
+without such elements, on the order its index scan finds the partner, so
+where several rows conflict the DETAIL can name another pair. A unique index
+build over several duplicated keys likewise names the first duplicate
+pos3ql's sort compares, whatever the table's size or
+`maintenance_work_mem`. `CLUSTER` and `REPLICA IDENTITY
 USING INDEX` accept a primary key or unique constraint's index as well as an
 ordinary index.
 

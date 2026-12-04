@@ -55323,6 +55323,26 @@ fn explain_analyze_counts_each_node_of_the_plan_it_runs() {
     );
 }
 
+/// Whether `row` is a text plan's `Buffers:` line of pos3ql's figures:
+/// `shared` with only its nonzero `hit` and `read` counters, in that order.
+pub(super) fn buffers_line_shape(row: &str) -> bool {
+    let Some(counters) = row.trim_start().strip_prefix("Buffers: shared ") else {
+        return false;
+    };
+    let labels: Vec<_> = counters
+        .split(' ')
+        .map(|counter| {
+            let (label, value) = counter.split_once('=')?;
+            value.parse::<u64>().ok().filter(|&value| value > 0)?;
+            Some(label)
+        })
+        .collect();
+    matches!(
+        labels.as_slice(),
+        [Some("hit")] | [Some("read")] | [Some("hit"), Some("read")]
+    )
+}
+
 #[test]
 fn explain_uses_statistics_and_analyze_executes_without_returning_query_rows() {
     let (mut engine, mut budget) = test_engine();
@@ -55356,18 +55376,29 @@ fn explain_uses_statistics_and_analyze_executes_without_returning_query_rows() {
         "{rows:?}"
     );
 
-    // PostgreSQL 18 counts buffers under ANALYZE by default: the scan of
-    // the table's one heap page shows it, a plan that did not run none.
+    // PostgreSQL 18 counts buffers under ANALYZE by default. The figures
+    // are pos3ql's block reads, which depend on what its caches hold, so
+    // only their shape is checked: a text line shows the nonzero shared
+    // counters, and structured formats every counter.
     for explain in [
         "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) SELECT payload FROM ep WHERE payload = 'b'",
         "EXPLAIN (ANALYZE, TIMING OFF) SELECT payload FROM ep WHERE payload = 'b'",
     ] {
         let counted = data_rows(&run_with(&mut engine, &mut budget, explain));
-        assert!(
-            counted.iter().any(|row| row == "  Buffers: shared hit=1"),
-            "{explain}: {counted:?}"
-        );
+        for row in counted.iter().filter(|row| row.contains("Buffers:")) {
+            assert!(buffers_line_shape(row), "{explain}: {row}");
+        }
     }
+    let structured = data_rows(&run_with(
+        &mut engine,
+        &mut budget,
+        "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT payload FROM ep WHERE payload = 'b'",
+    ));
+    assert!(
+        structured[0].contains("\"Shared Hit Blocks\": ")
+            && structured[0].contains("\"Shared Dirtied Blocks\": 0"),
+        "{structured:?}"
+    );
     let planned = data_rows(&run_with(
         &mut engine,
         &mut budget,
@@ -72559,6 +72590,18 @@ fn expression_and_partial_indexes_drive_queries_joins_dml_and_cold_ordering() {
             "        Index Cond: (lower(email) = 'alpha@example.com'::text)",
         ]
     );
+    // Its `Heap Blocks` are pos3ql's own: the rows it fetched, at most the
+    // table's pages.
+    let analyzed = data_rows(&run_with(
+        &mut engine,
+        &mut budget,
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+             SELECT payload FROM indexed_documents WHERE lower(email) = 'alpha@example.com'",
+    ));
+    assert!(
+        analyzed.iter().any(|row| row == "  Heap Blocks: exact=1"),
+        "{analyzed:?}"
+    );
     // The partial index whose predicate the conditions imply serves them,
     // as PostgreSQL's costs choose.
     let partial = data_rows(&run_with(
@@ -73705,8 +73748,7 @@ fn index_file_owners_unrelated_commits_preserve_index_access_for_an_older_snapsh
         "UPDATE index_invoices SET note = 'new' WHERE id = 1",
         true,
     );
-    // PostgreSQL's plan is the same index-only scan; the visibility map
-    // decides its heap fetches.
+    // The plan stays the same index-only scan after the update.
     let plan = data_rows(&reader.success(
         &mut engine,
         "EXPLAIN SELECT id, note FROM index_invoices WHERE id = 1 ORDER BY id",

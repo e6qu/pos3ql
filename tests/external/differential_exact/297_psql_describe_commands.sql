@@ -69,7 +69,7 @@ SELECT pg_table_size('describe_sequence') IS NOT NULL,
        pg_relation_size(0), pg_indexes_size(0);
 SELECT pg_relation_size('describe_parent', 'bogus');
 SELECT f.opfname,
-       (SELECT string_agg(format_type(c.opcintype, NULL), ', ') FROM pg_opclass c
+       (SELECT string_agg(format_type(c.opcintype, NULL), ', ' ORDER BY c.opcname) FROM pg_opclass c
          WHERE c.opcfamily = f.oid) AS types
   FROM pg_opfamily f WHERE f.opfname IN ('float_ops', 'integer_ops', 'text_ops')
  ORDER BY f.opfmethod, f.opfname;

@@ -196,22 +196,37 @@ pub(crate) struct NodeCounters {
     pub(crate) incremental: Option<IncrementalGroups>,
     /// The rows each kind of a `MERGE`'s actions changed.
     pub(crate) merged: MergeTuples,
-    /// A bitmap heap scan's distinct heap pages (`Heap Blocks: exact`).
+    /// A bitmap heap scan's `Heap Blocks: exact`: per loop, the rows it
+    /// fetched from its table, at most the planner's estimate of the table's
+    /// pages, summed over loops. pos3ql keeps no row-to-page map.
     pub(crate) heap_blocks: u64,
-    /// An index-only scan's rows read from pages not all-visible.
+    /// An index-only scan's `Heap Fetches`: the rows its index search found,
+    /// each of which pos3ql reads from the table to check its visibility
+    /// (pos3ql keeps no visibility map), including rows its `Filter` then
+    /// removed.
     pub(crate) heap_fetches: u64,
     /// A `Memoize` node's cache figures.
     pub(crate) memoize: Option<MemoizeStats>,
-    /// The pages the node itself read and changed, without its inputs'.
+    /// The block reads the node itself made, without its inputs'.
     pub(crate) buffers: BufferUsage,
     /// The rows an `INSERT ... ON CONFLICT` found conflicting.
     pub(crate) conflicts: u64,
 }
 
-/// Page accesses in PostgreSQL's `BufferUsage` terms, each page the 8 kB
-/// heap or index page the planner's page counts model: `shared` for
-/// permanent relations, `local` for temporary ones, `temp` for the work
-/// files of sorts and tuplestores that outgrow memory.
+/// A node's `BUFFERS` figures, in PostgreSQL's `BufferUsage` fields but
+/// counting pos3ql's own work, not PostgreSQL's 8 kB pages:
+///
+/// - `shared_hit`: block reads pos3ql's RAM block cache served while the
+///   node's loop was the innermost one running.
+/// - `shared_read`: block reads in that time that went to the local disk
+///   cache or object storage.
+/// - `temp_read` and `temp_written`: 8 kB units of the work files of sorts
+///   and tuplestores that outgrew memory.
+///
+/// A block read while no node runs counts in the statement's
+/// `ModifyTable` node, if it has one. Every block read counts as shared,
+/// a temporary table's too; pos3ql has no shared buffers to dirty or
+/// write, so the dirtied, written and `local` counters stay zero.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct BufferUsage {
     pub(crate) shared_hit: u64,
@@ -242,32 +257,6 @@ impl BufferUsage {
         }
     }
 
-    /// `pages` page accesses of a permanent (`local` false) or temporary
-    /// relation, of which `read` needed storage the RAM cache did not hold.
-    pub(crate) const fn accessed(local: bool, pages: u64, read: u64) -> Self {
-        let hit = pages.saturating_sub(read);
-        let mut usage = Self {
-            shared_hit: 0,
-            shared_read: 0,
-            shared_dirtied: 0,
-            shared_written: 0,
-            local_hit: 0,
-            local_read: 0,
-            local_dirtied: 0,
-            local_written: 0,
-            temp_read: 0,
-            temp_written: 0,
-        };
-        if local {
-            usage.local_hit = hit;
-            usage.local_read = read;
-        } else {
-            usage.shared_hit = hit;
-            usage.shared_read = read;
-        }
-        usage
-    }
-
     pub(crate) const fn is_zero(&self) -> bool {
         self.shared_hit == 0
             && self.shared_read == 0
@@ -280,42 +269,6 @@ impl BufferUsage {
             && self.temp_read == 0
             && self.temp_written == 0
     }
-}
-
-/// How a scan's page accesses are counted: the relation's modeled heap
-/// pages and, for an index search, its index's pages.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct PageModel {
-    /// A temporary relation, whose pages are local.
-    pub(crate) local: bool,
-    /// The relation's heap pages and visible rows.
-    pub(crate) relation_pages: u64,
-    pub(crate) rows: u64,
-    /// The index the node searches each loop, if any.
-    pub(crate) index: Option<super::index_paths::IndexPages>,
-    /// A sequential scan, whose read stream holds the page after the one
-    /// it stopped on (`read_stream_next_buffer`).
-    pub(crate) sequential: bool,
-    /// An index-only scan reading the relation's visibility map, which
-    /// pins its one page for the node's whole run.
-    pub(crate) visibility_map: bool,
-}
-
-/// The current loop's page accesses of a node with a [`PageModel`].
-#[derive(Clone, Copy, Default)]
-struct PageLoop {
-    /// The heap page the scan last read, which reading again costs nothing.
-    last: Option<u64>,
-    heap: u64,
-    /// Of `heap`, the pages whose reaching took a block the RAM cache did
-    /// not hold.
-    read: u64,
-    /// Rows a sequential scan examined.
-    examined: u64,
-    /// Index entries the search reached.
-    entries: u64,
-    /// The thread's RAM misses when the last page was counted.
-    misses: u64,
 }
 
 /// A `Memoize` node's cache figures (`MemoizeInstrumentation`).
@@ -756,16 +709,16 @@ impl SortTuples {
         super::postgres_memory::TuplesortModel::new(self.copies(first), bound)
     }
 
-    /// Feeds one row to `model`: the row count of the run this row's arrival
-    /// made `dumptuples` write, if it did.
+    /// Feeds one row to `model`.
     pub(crate) fn push(
         &self,
         source: super::postgres_memory::SizeSource<'_>,
         model: &mut super::postgres_memory::TuplesortModel,
         copies_of_first: Option<&[u8]>,
         row: &[u8],
-    ) -> Result<Option<usize>, crate::sql::SqlError> {
-        Ok(self.push_charged(source, model, copies_of_first, row)?.0)
+    ) -> Result<(), crate::sql::SqlError> {
+        self.push_charged(source, model, copies_of_first, row)?;
+        Ok(())
     }
 
     /// [`Self::push`], also returning the row's [`Self::chunk`], sized once.
@@ -775,13 +728,14 @@ impl SortTuples {
         model: &mut super::postgres_memory::TuplesortModel,
         copies_of_first: Option<&[u8]>,
         row: &[u8],
-    ) -> Result<(Option<usize>, usize), crate::sql::SqlError> {
+    ) -> Result<usize, crate::sql::SqlError> {
         let copies = self.copies(copies_of_first);
         let (length, written) = source.with(|sizing| {
             let length = self.length(Some(sizing), row);
             (length, self.tape_bytes(Some(sizing), row, length, copies))
         });
-        Ok((model.push(length, written), Self::charge(copies, length)))
+        model.push(length, written);
+        Ok(Self::charge(copies, length))
     }
 
     fn charge(copies: super::postgres_memory::SortTuples, length: usize) -> usize {
@@ -863,13 +817,10 @@ impl SortTuples {
         Ok(model.space(heap_charge))
     }
 
-    /// PostgreSQL's tuplesort of `rows` in arrival order, as `tuplesort.c`
-    /// runs it: the tuples are charged as they arrive, a sort that outgrows
-    /// `work_mem` forms its runs where `dumptuples` does, sorts each with
-    /// `pg_qsort` and merges them as `mergeruns` does, a sort bounded by a
-    /// limit past twice its bound keeps a heap, and any other sort is one
-    /// `pg_qsort`. Rows `compare` ranks equal come out in that order, and
-    /// the figures `EXPLAIN ANALYZE` prints are the machine's own.
+    /// Sorts `rows` in arrival order: the tuples are charged as they arrive
+    /// to size the space `EXPLAIN ANALYZE` prints, a sort bounded by a limit
+    /// past twice its bound keeps a heap, and any other sort is one
+    /// `pg_qsort`.
     ///
     /// `rows` are reordered in place and the count of those a bounded sort
     /// returns comes back with the space.
@@ -884,27 +835,8 @@ impl SortTuples {
         let count = rows.len();
         let first = rows.first().copied();
         let mut model = self.model(first, bound.filter(|&bound| bound > 0));
-        let mut runs: &mut [u32] = &mut [];
-        let mut run_count = 0usize;
         for row in rows.iter() {
-            if let Some(length) = self.push(source, &mut model, first, row)? {
-                if runs.is_empty() {
-                    runs = arena
-                        .alloc_slice_with(count, |_| 0u32)
-                        .map_err(|_| super::arena_full_pub())?;
-                }
-                runs[run_count] = length as u32;
-                run_count += 1;
-            }
-        }
-        if let Some(length) = model.finish_run() {
-            if runs.is_empty() {
-                runs = arena
-                    .alloc_slice_with(count, |_| 0u32)
-                    .map_err(|_| super::arena_full_pub())?;
-            }
-            runs[run_count] = length as u32;
-            run_count += 1;
+            self.push(source, &mut model, first, row)?;
         }
         let order = arena
             .alloc_slice_with(count, |at| at as u32)
@@ -916,29 +848,7 @@ impl SortTuples {
             |left: u32, right: u32| compare(held[left as usize], held[right as usize]);
         let mut kept = count;
         let mut heap_charge = None;
-        if let Some(merge_order) = model.merge_order() {
-            let scratch = crate::sql::pg_qsort::RunScratch {
-                moved: arena
-                    .alloc_slice_with(count, |_| 0u32)
-                    .map_err(|_| super::arena_full_pub())?,
-                bounds: arena
-                    .alloc_slice_with(2 * (run_count + 1), |_| 0u32)
-                    .map_err(|_| super::arena_full_pub())?,
-                heap: arena
-                    .alloc_slice_with(merge_order, |_| 0u32)
-                    .map_err(|_| super::arena_full_pub())?,
-                cursor: arena
-                    .alloc_slice_with(merge_order, |_| 0u32)
-                    .map_err(|_| super::arena_full_pub())?,
-            };
-            crate::sql::pg_qsort::pg_tuplesort_runs(
-                order,
-                &runs[..run_count],
-                merge_order,
-                scratch,
-                &mut compare_at,
-            )?;
-        } else if model.bounded() {
+        if model.bounded() {
             let bound = bound.expect("a bounded sort has a bound");
             kept = crate::sql::pg_qsort::pg_tuplesort(order, Some(bound), &mut compare_at)?;
             let positions = arena
@@ -1292,9 +1202,11 @@ pub(crate) struct Slot {
     /// A `Materialize` node's tuplestore, as its first loop fills it; `None`
     /// inside once a row had no PostgreSQL size.
     store: Option<Option<super::postgres_memory::Tuplestore>>,
-    /// How the node's page accesses are counted, once a scan installs it.
-    pages: Option<PageModel>,
-    page_loop: PageLoop,
+    /// A bitmap heap scan's table pages, the most `Heap Blocks` one loop
+    /// counts; zero for other nodes.
+    bitmap_pages: u64,
+    /// Rows the open loop of a bitmap heap scan fetched from its table.
+    loop_fetched: u64,
     counters: NodeCounters,
     /// Nested starts of the open loop; only the outermost one counts.
     open: u32,
@@ -1318,15 +1230,8 @@ impl Slot {
             recursive: None,
             hash_agg: None,
             store: None,
-            pages: None,
-            page_loop: PageLoop {
-                last: None,
-                heap: 0,
-                read: 0,
-                examined: 0,
-                entries: 0,
-                misses: 0,
-            },
+            bitmap_pages: 0,
+            loop_fetched: 0,
             counters: NodeCounters {
                 loops: 0,
                 rows: 0,
@@ -1391,10 +1296,11 @@ impl Slot {
     }
 
     fn restart(&mut self, attempt: u32) {
-        let (carried, rerun) = (self.carried, self.rerun);
+        let (carried, rerun, bitmap_pages) = (self.carried, self.rerun, self.bitmap_pages);
         *self = Self::new(self.key)
             .with_hash_columns(self.hash_columns)
             .with_hash_agg(self.hash_agg);
+        self.bitmap_pages = bitmap_pages;
         self.attempt = attempt;
         self.rerun = rerun;
         if let Some((rows, filtered)) = carried {
@@ -1408,43 +1314,24 @@ impl Slot {
         self.counters
     }
 
-    /// Adds the ending loop's page accesses: the heap pages it read, the
-    /// page a sequential scan's read stream holds past the one it stopped
-    /// on, its index search's pages and a visibility map's page.
-    fn end_page_loop(&mut self) {
-        let Some(model) = self.pages else {
-            return;
-        };
-        let pages = self.page_loop;
-        let ahead = model.sequential
-            && pages.examined < model.rows
-            && pages
-                .last
-                .is_some_and(|last| last + 1 < model.relation_pages);
-        let index = model.index.map_or(0, |index| index.search(pages.entries));
-        let map = model.visibility_map && self.counters.loops == 0;
-        let accessed = pages.heap + u64::from(ahead) + index + u64::from(map);
-        self.counters.buffers =
-            self.counters
-                .buffers
-                .plus(BufferUsage::accessed(model.local, accessed, pages.read));
-        self.page_loop = PageLoop {
-            misses: pages.misses,
-            ..PageLoop::default()
-        };
+    /// Adds the ending loop's `Heap Blocks` of a bitmap heap scan: the
+    /// rows it fetched, at most its table's pages.
+    fn end_bitmap_loop(&mut self) {
+        let blocks = self.loop_fetched.min(self.bitmap_pages);
+        self.counters.heap_blocks = self.counters.heap_blocks.saturating_add(blocks);
+        self.loop_fetched = 0;
     }
 }
 
 struct Registry {
     slots: NonNull<[Slot]>,
     timing: bool,
-    /// `BUFFERS`: scans count the pages they access.
+    /// `BUFFERS`: nodes count the block reads made while they run.
     buffers: bool,
-    /// Tables' heap page maps, built once per statement for the scans
-    /// that count pages (see [`heap_pages`]).
-    heap_pages: [Option<HeldHeap>; HEAP_PAGE_TABLES],
-    /// The nodes with an open loop, innermost last, whose work a page
-    /// access no node counts itself belongs to.
+    /// The thread's block reads when they were last settled.
+    blocks: crate::store::ThreadBlocks,
+    /// The nodes with an open loop, innermost last, whose work a block read
+    /// belongs to.
     open: [Option<NonNull<Slot>>; OPEN_NODES],
     /// For a statement rewrite rules turn into several queries, the
     /// position of the next query to run.
@@ -1506,8 +1393,8 @@ impl Drop for Restore {
 }
 
 /// Runs `execute` with `slots` counting its operators, starting at the top
-/// block. `timing` measures each loop's time as well, `buffers` the pages
-/// each scan accesses.
+/// block. `timing` measures each loop's time as well, `buffers` the block
+/// reads each node makes.
 pub(crate) fn analyze<R>(
     slots: &mut [Slot],
     timing: bool,
@@ -1539,7 +1426,7 @@ fn install<R>(
         slots: NonNull::from(slots),
         timing,
         buffers,
-        heap_pages: [None; HEAP_PAGE_TABLES],
+        blocks: crate::store::thread_blocks(),
         open: [None; OPEN_NODES],
         next_query,
         attempt: 0,
@@ -1549,7 +1436,12 @@ fn install<R>(
         active: ACTIVE.with(|active| active.replace(Some(NonNull::from(&mut registry)))),
         block: BLOCK.with(|block| block.replace(BlockId::ROOT)),
     };
-    execute()
+    let result = execute();
+    if let Some(mut registry) = ACTIVE.with(Cell::get) {
+        // SAFETY: see `node`; the statement has finished running.
+        settle_blocks(unsafe { registry.as_mut() });
+    }
+    result
 }
 
 /// Starts the next of the queries rewrite rules turned the analyzed
@@ -1561,6 +1453,7 @@ pub(crate) fn next_query() {
     };
     // SAFETY: see `node`; nothing else borrows the registry here.
     let registry = unsafe { registry.as_mut() };
+    settle_blocks(registry);
     if let Some(position) = registry.next_query {
         BLOCK.with(|block| block.set(BlockId::ROOT.child(Segment::Query(position))));
         registry.next_query = Some(position.saturating_add(1));
@@ -1578,9 +1471,8 @@ pub(crate) fn restart() {
     // SAFETY: see `node`; no `Node` of the statement is open between
     // attempts, and nothing else borrows the registry here.
     let registry = unsafe { registry.as_mut() };
+    settle_blocks(registry);
     registry.attempt = registry.attempt.wrapping_add(1);
-    // A later attempt may run in a fresh workspace.
-    registry.heap_pages = [None; HEAP_PAGE_TABLES];
     registry.open = [None; OPEN_NODES];
     if registry.next_query.is_some() {
         registry.next_query = Some(0);
@@ -1657,21 +1549,50 @@ pub(crate) fn active() -> bool {
     ACTIVE.with(Cell::get).is_some()
 }
 
-/// The tables whose heap page maps one analyzed statement keeps.
-const HEAP_PAGE_TABLES: usize = 16;
-
-/// The nested open loops whose nodes [`page_accessed`] can count; deeper
-/// loops count in the innermost one tracked.
+/// The nested open loops [`settle_blocks`] can tell apart; deeper loops
+/// count in the innermost one tracked.
 const OPEN_NODES: usize = 64;
 
+/// Adds the block reads this thread made since the last call to the node
+/// whose loop is innermost open, else to the current block's
+/// `ModifyTable` node; with neither, they are not shown.
+fn settle_blocks(registry: &mut Registry) {
+    if !registry.buffers {
+        return;
+    }
+    let now = crate::store::thread_blocks();
+    let held = core::mem::replace(&mut registry.blocks, now);
+    let usage = BufferUsage {
+        shared_hit: now.hits.wrapping_sub(held.hits),
+        shared_read: now.reads.wrapping_sub(held.reads),
+        ..BufferUsage::default()
+    };
+    if usage.is_zero() {
+        return;
+    }
+    let slot = match registry.open.iter().rev().flatten().next() {
+        Some(&slot) => Some(slot),
+        None => slot_of(registry, Role::Modify),
+    };
+    let target = Node {
+        slot,
+        timing: registry.timing,
+        attempt: registry.attempt,
+    };
+    target.with(|slot, _| slot.counters.buffers = slot.counters.buffers.plus(usage));
+}
+
 /// Tracks `slot`'s loop as the innermost open one (`opened`), or no longer
-/// open.
+/// open, first settling the block reads made until now.
 fn track_open(slot: NonNull<Slot>, opened: bool) {
     let Some(mut registry) = ACTIVE.with(Cell::get) else {
         return;
     };
-    // SAFETY: see `node`; nothing else borrows the registry here.
-    let open = &mut unsafe { registry.as_mut() }.open;
+    // SAFETY: see `node`; nothing else borrows the registry here, and
+    // `settle_blocks` holds no reference into a slot across calls.
+    let registry = unsafe { registry.as_mut() };
+    settle_blocks(registry);
+    let open = &mut registry.open;
     if opened {
         if let Some(free) = open.iter_mut().find(|held| held.is_none()) {
             *free = Some(slot);
@@ -1682,175 +1603,6 @@ fn track_open(slot: NonNull<Slot>, opened: bool) {
         open.copy_within(at + 1.., at);
         open[OPEN_NODES - 1] = None;
     }
-}
-
-/// Counts an access of one page of a relation no scan node reads (a
-/// sequence's, as `nextval` reads it): PostgreSQL counts it in the node
-/// whose expression made it, the innermost running node, else the
-/// statement's `ModifyTable`.
-pub(crate) fn page_accessed(local: bool) {
-    let Some(registry) = ACTIVE.with(Cell::get) else {
-        return;
-    };
-    // SAFETY: see `node`; the registry outlives its installation.
-    let registry = unsafe { registry.as_ref() };
-    if !registry.buffers {
-        return;
-    }
-    let usage = BufferUsage::accessed(local, 1, 0);
-    match registry.open.iter().rev().flatten().next() {
-        Some(&slot) => Node {
-            slot: Some(slot),
-            timing: registry.timing,
-            attempt: registry.attempt,
-        }
-        .add_buffers(usage),
-        None => node(Role::Modify).add_buffers(usage),
-    }
-}
-
-/// A table's `(row identity, heap page)` pairs sorted by identity, and its
-/// heap pages.
-pub(crate) type HeapPageMap<'a> = (&'a [(u64, u64)], u64);
-
-/// A table's modeled heap layout: each visible row's page, sorted by row
-/// identity, each page's free bytes and the packing past the last row.
-pub(crate) struct HeapLayout<'a> {
-    pub(crate) rows: &'a mut [(u64, u64)],
-    pub(crate) free: &'a mut [u16],
-    pub(crate) packing: crate::storage::heap_layout::HeapPacking,
-}
-
-/// The heap layout the analyzed statement keeps for the table in `slot`,
-/// as its first read found it, and the state its writes changed.
-#[derive(Clone, Copy)]
-pub(crate) struct HeldHeap {
-    slot: usize,
-    rows: NonNull<[(u64, u64)]>,
-    /// The table's pages when the statement first read them, which its
-    /// scans read.
-    pages: u64,
-    /// Each page's free bytes, which the statement's updates use up.
-    free: NonNull<[u16]>,
-    /// The packing past the last row, which the statement's new tuples
-    /// continue.
-    pub(crate) packing: crate::storage::heap_layout::HeapPacking,
-    /// The table's indexes as its writes descend them, once read.
-    pub(crate) indexes: Option<super::write_buffers::WriteIndexes>,
-}
-
-impl HeldHeap {
-    /// The rows the statement's first read saw.
-    pub(crate) fn rows(&self) -> usize {
-        self.rows.len()
-    }
-
-    /// The page of the row `rowid`, when the statement's first read saw it.
-    pub(crate) fn page_of(&self, rowid: u64) -> Option<u64> {
-        // SAFETY: the map lives in the owning arena's persistent tail, which
-        // no front rewind reclaims and which outlives the statement's
-        // analysis; a restarted attempt forgets it.
-        let rows = unsafe { self.rows.as_ref() };
-        rows.binary_search_by_key(&rowid, |&(row, _)| row)
-            .ok()
-            .map(|at| rows[at].1)
-    }
-
-    /// The free bytes of page `page`, which `take` uses up when they fit
-    /// it; `false` when they do not.
-    pub(crate) fn take_free(&mut self, page: u64, take: usize) -> bool {
-        // SAFETY: see `page_of`; nothing else borrows the free bytes.
-        let free = unsafe { self.free.as_mut() };
-        let Some(free) = free.get_mut(page as usize) else {
-            return false;
-        };
-        if usize::from(*free) < take {
-            return false;
-        }
-        *free -= take as u16;
-        true
-    }
-}
-
-/// The heap layout of the table in `slot`, built in the persistent tail of
-/// the statement's owning `arena` the first time the analyzed statement
-/// reads or writes the table, so a scan run once per outer row does not
-/// build it again, then `visit`ed.
-pub(crate) fn held_heap<R>(
-    storage: &crate::storage::Storage,
-    slot: usize,
-    txid: u32,
-    arena: &crate::mem::arena::Arena,
-    visit: impl FnOnce(&mut HeldHeap) -> R,
-) -> Result<R, crate::sql::SqlError> {
-    let build = |arena| -> Result<HeldHeap, crate::sql::SqlError> {
-        let layout = super::scan::heap_pages_of_rows(storage, slot, txid, arena)?;
-        Ok(HeldHeap {
-            slot,
-            pages: layout.packing.pages(),
-            rows: NonNull::from(layout.rows),
-            free: NonNull::from(layout.free),
-            packing: layout.packing,
-            indexes: None,
-        })
-    };
-    let Some(mut registry) = ACTIVE.with(Cell::get) else {
-        return Ok(visit(&mut build(arena)?));
-    };
-    // SAFETY: see `node`; nothing else borrows the registry here.
-    let registry = unsafe { registry.as_mut() };
-    if let Some(held) = registry
-        .heap_pages
-        .iter_mut()
-        .flatten()
-        .find(|held| held.slot == slot)
-    {
-        return Ok(visit(held));
-    }
-    let mut held = build(arena)?;
-    let result = visit(&mut held);
-    if let Some(free) = registry.heap_pages.iter_mut().find(|held| held.is_none()) {
-        *free = Some(held);
-    }
-    Ok(result)
-}
-
-/// The leading heap pages of the table in `slot` its visibility map marks
-/// all-visible: the pages VACUUM set that no later change touched. Only
-/// VACUUM sets the map, so where the rows live never changes it.
-pub(crate) fn all_visible_pages(storage: &crate::storage::Storage, slot: usize, txid: u32) -> u64 {
-    if storage
-        .relation_cumulative_statistics(storage.select_relation(slot))
-        .n_dead_tup
-        != 0
-    {
-        return 0;
-    }
-    storage
-        .table_statistics(slot, txid)
-        .relation_all_visible_pages()
-        .max(0) as u64
-}
-
-/// The heap page map of the table in `slot` (see [`held_heap`]).
-pub(crate) fn heap_pages<'a>(
-    storage: &crate::storage::Storage,
-    slot: usize,
-    txid: u32,
-    arena: &'a crate::mem::arena::Arena,
-) -> Result<HeapPageMap<'a>, crate::sql::SqlError> {
-    held_heap(storage, slot, txid, arena, |held| {
-        // SAFETY: see `HeldHeap::page_of`.
-        (unsafe { held.rows.as_ref() }, held.pages)
-    })
-}
-
-/// Whether the analyzed statement counts the pages its scans access.
-pub(crate) fn buffers_counted() -> bool {
-    // SAFETY: see `node`; the registry outlives its installation.
-    ACTIVE
-        .with(Cell::get)
-        .is_some_and(|registry| unsafe { registry.as_ref() }.buffers)
 }
 
 /// The block the executor is running.
@@ -1916,18 +1668,26 @@ pub(crate) fn node(role: Role) -> Node {
     let Some(registry) = ACTIVE.with(Cell::get) else {
         return Node::NONE;
     };
-    let key = NodeKey::new(BLOCK.with(Cell::get), role);
     // SAFETY: `analyze` keeps the registry and its slots alive and
     // unaliased while it is installed, and `Node`s do not outlive the
     // execution it runs.
     let registry = unsafe { registry.as_ref() };
-    let slots = unsafe { &mut *registry.slots.as_ptr() };
-    let slot = slots.iter_mut().find(|slot| slot.key == Some(key));
     Node {
-        slot: slot.map(NonNull::from),
+        slot: slot_of(registry, role),
         timing: registry.timing,
         attempt: registry.attempt,
     }
+}
+
+/// The slot of the node with `role` in the current block.
+fn slot_of(registry: &Registry, role: Role) -> Option<NonNull<Slot>> {
+    let key = NodeKey::new(BLOCK.with(Cell::get), role);
+    // SAFETY: see `node`.
+    let slots = unsafe { &mut *registry.slots.as_ptr() };
+    slots
+        .iter_mut()
+        .find(|slot| slot.key == Some(key))
+        .map(NonNull::from)
 }
 
 /// An operator's counters, or nothing outside `EXPLAIN ANALYZE`.
@@ -2241,29 +2001,16 @@ impl Node {
         });
     }
 
-    /// Counts a heap page a bitmap heap scan read.
-    pub(crate) fn heap_block(self) {
-        self.with(|slot, _| {
-            slot.counters.heap_blocks = slot.counters.heap_blocks.saturating_add(1)
-        });
+    /// Makes the node a bitmap heap scan of a table of `pages` pages (the
+    /// planner's estimate, at least one), whose `Heap Blocks` each loop
+    /// counts the rows it fetched, at most the table's pages.
+    pub(crate) fn bitmap_heap_scan(self, pages: u64) {
+        self.with(|slot, _| slot.bitmap_pages = pages.max(1));
     }
 
-    /// Counts the node's page accesses by `model` from now on.
-    pub(crate) fn page_model(self, model: PageModel) {
-        self.with(|slot, _| {
-            if slot.pages.is_none() {
-                slot.page_loop.misses = crate::store::thread_misses();
-            }
-            slot.pages = Some(model);
-        });
-    }
-
-    /// Adds page accesses the node made outside a page model's scan: a
-    /// write's, or a sequence's.
-    pub(crate) fn add_buffers(self, usage: BufferUsage) {
-        self.with(|slot, _| {
-            slot.counters.buffers = slot.counters.buffers.plus(usage);
-        });
+    /// Counts a row a bitmap heap scan fetched from its table.
+    pub(crate) fn bitmap_heap_row(self) {
+        self.with(|slot, _| slot.loop_fetched = slot.loop_fetched.saturating_add(1));
     }
 
     /// Counts a row an `INSERT ... ON CONFLICT` found conflicting.
@@ -2271,46 +2018,15 @@ impl Node {
         self.with(|slot, _| slot.counters.conflicts = slot.counters.conflicts.saturating_add(1));
     }
 
-    /// Counts a read of heap page `page`, unless it is the page the scan
-    /// read last.
-    pub(crate) fn heap_page(self, page: u64) {
-        self.with(|slot, _| {
-            let pages = &mut slot.page_loop;
-            if slot.pages.is_none() || pages.last == Some(page) {
-                return;
-            }
-            pages.last = Some(page);
-            pages.heap += 1;
-            let misses = crate::store::thread_misses();
-            if misses != pages.misses {
-                pages.misses = misses;
-                pages.read += 1;
-            }
-        });
-    }
-
-    /// Counts a row a sequential scan examined.
-    pub(crate) fn examined(self) {
-        self.with(|slot, _| {
-            if slot.pages.is_some() {
-                slot.page_loop.examined += 1;
-            }
-        });
-    }
-
-    /// Counts an index entry the node's search reached.
-    pub(crate) fn index_entry(self) {
-        self.with(|slot, _| {
-            if slot.pages.is_some() {
-                slot.page_loop.entries += 1;
-            }
-        });
-    }
-
-    /// Counts a row an index-only scan read from its heap page.
+    /// Counts a row an index-only scan read from its table.
     pub(crate) fn heap_fetch(self) {
+        self.heap_fetches(1);
+    }
+
+    /// Counts `count` rows an index-only scan read from its table.
+    pub(crate) fn heap_fetches(self, count: u64) {
         self.with(|slot, _| {
-            slot.counters.heap_fetches = slot.counters.heap_fetches.saturating_add(1);
+            slot.counters.heap_fetches = slot.counters.heap_fetches.saturating_add(count);
         });
     }
 
@@ -2373,7 +2089,7 @@ impl Node {
                 return;
             }
             closed = true;
-            slot.end_page_loop();
+            slot.end_bitmap_loop();
             let first = slot.counters.loops == 0;
             slot.counters.loops = 1;
             if let Some(started) = slot.started.take() {
@@ -2401,7 +2117,7 @@ impl Node {
                 return;
             }
             closed = true;
-            slot.end_page_loop();
+            slot.end_bitmap_loop();
             slot.counters.loops += 1;
             if let Some(started) = slot.started.take() {
                 let total = elapsed_nanos(started);

@@ -1,33 +1,36 @@
 # Query planning and EXPLAIN
 
-Use this guide to answer "will this query run with PostgreSQL's plan, row
-order and `EXPLAIN` output?". A *plan* is the tree of steps (scans, joins,
-sorts, aggregates) PostgreSQL's planner chooses from its cost estimates; the
-order of rows a query returns without `ORDER BY`, and every `EXPLAIN` figure,
-follow from it.
+Use this guide to see which plan pos3ql runs for a query and what its
+`EXPLAIN` output means. A *plan* is the tree of steps (scans, joins, sorts,
+aggregates) the planner chooses from its cost estimates.
 
-pos3ql ports PostgreSQL 18's planner for the shapes listed here, from the
-statistics `ANALYZE` gathers. For those shapes `EXPLAIN` prints the same plan,
-costs and row estimates, and the query returns its rows in the same order.
-For any other shape `EXPLAIN` prints the plan pos3ql runs, with pos3ql's own
-costs and figures, in PostgreSQL's format. For example, with
-`SET min_parallel_table_scan_size = 0` PostgreSQL may plan a `Gather` for
-`SELECT * FROM t`; pos3ql prints the `Seq Scan on t` it runs.
+Plans are pos3ql's own. Its planner ports much of PostgreSQL 18's (the
+functions named below), from the statistics `ANALYZE` gathers, so it often
+chooses the plan PostgreSQL would; where it does not, it plans for object
+storage. `EXPLAIN` prints the plan pos3ql runs in PostgreSQL's format: the
+same node and field names, text layout and `JSON`, `XML` and `YAML`
+structure, with pos3ql's own costs, row estimates, timings, buffer counts,
+memory and sort figures. For example, with `SET min_parallel_table_scan_size
+= 0` PostgreSQL may plan a `Gather` for `SELECT * FROM t`; pos3ql prints the
+`Seq Scan on t` it runs.
 
-This guide describes current behavior. Plans, costs, `EXPLAIN` figures and
-row order without `ORDER BY` are not part of pos3ql's
-[public interface](../PLAN.md#the-public-interface): pos3ql will plan for
-object storage ([PLAN.md](../PLAN.md#match-postgresql-at-the-public-interface)).
-Do not depend on a query returning rows in PostgreSQL's order unless it has an
-`ORDER BY`.
+What pos3ql matches is the [public interface](../PLAN.md#the-public-interface):
+a query returns the rows PostgreSQL's would, and `EXPLAIN` accepts the same
+options and reports the same errors. Row order where SQL leaves it unspecified
+(without `ORDER BY`, among rows with equal sort keys, or the rows a `LIMIT`
+without `ORDER BY` keeps), plan shape and every `EXPLAIN` figure are not part
+of it. Do not depend on a query returning rows in a particular order unless
+its `ORDER BY` decides it.
 
 **User example:** after `ANALYZE orders`, `SELECT * FROM orders WHERE
-customer = 17 OR id = 5` reads a bitmap heap scan over a `BitmapOr` of two
-bitmap index scans and returns rows by heap position, as PostgreSQL does.
+customer = 17 OR id = 5` can read a bitmap heap scan over a `BitmapOr` of two
+bitmap index scans, as PostgreSQL's would, and returns the same rows in an
+order of pos3ql's choosing.
 
 Fixture numbers below refer to `tests/external/differential_exact/`, which
-compares output with PostgreSQL 18.6. PostgreSQL function names identify the
-ported code.
+compares results, errors and `EXPLAIN`'s format with PostgreSQL 18.6; pos3ql's
+plans and figures are covered by its planner tests. PostgreSQL function names
+identify the ported code.
 
 ## Scans of one table
 
@@ -38,8 +41,9 @@ costs (`cost_index` with `btcostestimate`, `cost_bitmap_heap_scan` over
 with pathkeys, `cost_sort` and `cost_incremental_sort` under `ORDER BY`,
 `create_limit_path` under `LIMIT`) and return rows in that scan's order: an
 index scan by key (backward for a reverse order), a bitmap heap or sequential
-scan by heap position (`691`, `692`, `720`-`723`). Constraint validation,
-index builds, `VACUUM` and `ANALYZE` read rows in the same order.
+scan in pos3ql's storage order (`691`, `692`, `720`-`723`). Constraint
+validation, index builds, `VACUUM` and `ANALYZE` read rows in a sequential
+scan's order, and an error naming a row position counts in that order.
 
 The model covers:
 
@@ -73,8 +77,8 @@ The model covers:
   `783`).
 - Cast costs: a built-in's argument of another type is charged its cast
   function unless binary coercible; integer cross-type and `real`/`double
-  precision` operators cast nothing (`793`); `real` against an integer or
-  `numeric` takes the `real`-`double precision` operator (`796`).
+  precision` operators cast nothing; `real` against an integer or `numeric`
+  takes the `real`-`double precision` operator (`796`).
 - The target list's width and evaluation cost
   (`apply_scanjoin_target_to_paths`).
 - `min` and `max` of a column as `preprocess_minmax_aggregates` InitPlans over
@@ -108,9 +112,9 @@ single-table planner applies them as `statext_clauselist_selectivity` does
 (`896`, `897`, `899`-`901`). Join estimates do not use them yet.
 
 SQL functions whose body is one expression are inlined before planning
-(`inline_function`, `800`), under PostgreSQL's conditions, with errors
-reported `during inlining`; variadic, polymorphic and subquery cases follow
-(`890`-`895`). Set-returning SQL functions in `FROM` that are neither strict
+(`inline_function`), under PostgreSQL's conditions, with errors reported
+`during inlining`; variadic, polymorphic and subquery cases follow (`890`,
+`892`-`894`). Set-returning SQL functions in `FROM` that are neither strict
 nor volatile become subqueries (`inline_set_returning_function`). A `Function
 Scan` costs as `cost_functionscan`, with `generate_series` and `unnest` rows
 from their support functions.
@@ -132,20 +136,25 @@ Maintenance operations (`CREATE INDEX`, index builds of `ALTER TABLE`,
 `REINDEX`, `ANALYZE`, materialized view population) evaluate under the search
 path `pg_catalog, pg_temp`, as PostgreSQL's `RestrictSearchPath` does (`754`).
 
-### Page layouts the costs read
+### Page counts the costs read
 
-PostgreSQL's costs read page counts, so pos3ql emulates its layouts: rows
-packed in physical order, a btree laid out as `_bt_buildadd` fills its pages
-(an index grown by inserts is costed as if built, although PostgreSQL's page
-splits leave it larger), and a visibility map whose
-pages stay all-visible after `VACUUM` until an update, delete or insert. A
-single-column btree's NULL keys form their own run at the end of the index
-(`862`). The btree layout is computed from column statistics, so it can
-differ by a page from PostgreSQL's real build.
+PostgreSQL's cost formulas read page counts. pos3ql stores no 8 kB pages, so
+it estimates them, and `pg_class.relpages` reports the same estimates:
 
-The local reference used to verify costs runs on arm64, whose compiler fuses
-multiply-adds, so a cost there can differ from x86-64's (and pos3ql's) in its
-last printed digit.
+- A table's pages: its rows as heap tuples (a 23-byte header, a null bitmap,
+  aligned values) packed into 8 kB pages, at most 291 to a page. `VACUUM`
+  and `ANALYZE` count them; pages stay all-visible after `VACUUM` until an
+  update, delete or insert.
+- A btree's pages: its entries, each at the size `index_form_tuple` gives
+  it, packed into leaves filled to the index's `fillfactor` (90 by default),
+  one level above per page of pivots of average entry size until a single
+  root, and a metapage. `CREATE INDEX`, `REINDEX`, `VACUUM` and `ANALYZE`
+  estimate it; its `reltuples` is the entries they count. An index of
+  another access method has pages only while its table is empty.
+
+For example, an `int4` btree of 6,000 rows estimates 17 leaves, a root and a
+metapage: 19 pages. These figures are pos3ql's own: PostgreSQL's page splits,
+posting lists and free space make its real files differ.
 
 ## Joins
 
@@ -202,11 +211,11 @@ plan. Covered:
   descending or with NULLs first (`874`); `Incremental Sort` batches and
   counters (`875`).
 - Grouping, `DISTINCT` and aggregates over joins (`add_paths_to_grouping_rel`,
-  `878`-`881`, `887`, `908`, `946`) and windows (`create_window_paths`, `886`,
+  `878`-`881`, `887`, `946`) and windows (`create_window_paths`, `886`,
   `935`).
 - `EXPLAIN VERBOSE` target lists as `createplan.c` builds them (`930`).
 - Row estimates as doubles clamped at `MAXIMUM_ROWCOUNT` (1e100), so GEQO
-  finds PostgreSQL's plan for huge cross products (`970`, `971`).
+  plans huge cross products.
 - A parameterized scan's filter testing a subplan costs `cost_subplan` (`950`),
   and a correlated scalar subquery in a select list costs its subplan per row,
   its outer columns parameters of unknown value (`PARAM_EXEC`, `977`).
@@ -229,8 +238,8 @@ across rescans, and split a build larger than `work_mem` times
 (`842`, `843`, `854`). Batched keys hash with `hashint2`, `hashint4`,
 `hashint8`, `hashtext` and `hashchar`; other key types (`numeric`) keep the
 search out of such joins. Merge joins sort with PostgreSQL's quicksort and
-replay a `Materialize`'s mark and restore (`910`); a merge join reads an index
-scan in order as far as it fetches (`945`).
+mark and restore a `Materialize`'s position; a merge join reads an index scan
+in order as far as it fetches (`945`).
 
 **Capacities.** The startup setting `max_join_relations` (2 to 255, default
 128) sets how many relations one query's search plans; a query of more fails
@@ -266,11 +275,10 @@ subplans (`475`, `802`, `474`).
 
 An `UPDATE ... FROM` or `DELETE ... USING` of one plain analyzed FROM table
 without an index on the columns its conditions read runs the hash join or
-nested loop PostgreSQL's costs pick, changing rows in the join's order, so
-triggers and `RETURNING` see PostgreSQL's order (`670`-`672`, `740`, `798`).
-PostgreSQL estimates a table from its current size on disk, so a table that
-rolled-back or deleted rows grew since its last `ANALYZE` can make it pick the
-other order. Into a partitioned table it joins over the pruned `Append`
+nested loop the costs pick, changing rows in the join's order, which
+triggers and `RETURNING` see (`670`-`672`, `740`, `798`). PostgreSQL
+estimates a table from its current size on disk, so its choice can differ
+from pos3ql's after rolled-back or deleted rows. Into a partitioned table it joins over the pruned `Append`
 (`630`, `671`).
 
 A `MERGE` joins its target and source as PostgreSQL plans relations with
@@ -387,12 +395,16 @@ that moves every plan onto pull nodes.
 
 ## Sorting, hashing and memory figures
 
-Every sort that orders rows the client sees runs one port of `tuplesort.c`
-(`915`-`921`): tuples are charged at PostgreSQL's size as they arrive, a sort
-past `work_mem` forms runs where `dumptuples` does and merges them as
-`mergeruns` does, and a limit directly above bounds a heap. `EXPLAIN ANALYZE`
-prints PostgreSQL's `Sort Method` (`quicksort`, `top-N heapsort`, `external
-merge`), `Memory` and `Disk` (8,176-byte tape blocks, `906`; `476`, `820`).
+The memory and disk figures `EXPLAIN ANALYZE` prints for sorts, hash tables,
+stores and windows are pos3ql's own. pos3ql computes them with a model of
+PostgreSQL's allocations, so they are often close to PostgreSQL's, and the
+same model decides when a sort or hash aggregate is charged past `work_mem`.
+
+Every sort that orders rows the client sees charges tuples at PostgreSQL's
+size as they arrive (`915`-`921`), and a limit directly above bounds a heap.
+`EXPLAIN ANALYZE` prints a `Sort Method` (`quicksort`, `top-N heapsort`,
+`external merge`) with its `Memory` or `Disk`. Rows with equal sort keys come
+out in an order of pos3ql's choosing.
 A sort under a limit takes its rows as they arrive (`980`): once it forms
 its bounded heap it keeps only the rows the limit returns, in two
 `plan_build_bytes` leases (`54000` naming the setting when they fill), so
@@ -404,9 +416,8 @@ Values are charged at PostgreSQL's sizes, including `jsonb`
 (`convertToJsonb`), arrays, records, ranges, multiranges, `tsquery` and
 `jsonpath`; `pg_column_size` reports the same (`919`). A value with no size
 here fails with `0A000`. `jsonb` orders as `compareJsonbContainers` does.
-With an object store attached, a sort fitting the external sorter's one
-256 KiB chunk orders ties as PostgreSQL does; beyond it ties keep arrival
-order.
+With an object store attached, a sort past its memory runs in the external
+sorter.
 
 A `HashAggregate` runs as `nodeAgg.c` does (`926`): past the memory or group
 limit it spills new groups to a power of two of partitions, estimated by a
@@ -466,13 +477,13 @@ minimal tuple plus 8 bytes per bucket (a 1,500-row build reports `Buckets:
 2048  Batches: 1`). A `Materialize` reports its tuplestore (`Storage: Memory
 Maximum Storage: 18kB` for 40 small rows, mostly its initial array of 2,048
 row pointers). A `CTE Scan`, `Recursive Union` and nested loop `Materialize`
-report `tuplestore_get_stats` figures (`534`, `536`, `537`, `561`, `820`).
+report `tuplestore_get_stats` figures (`534`, `536`, `537`).
 
 Windows: each clause plans its own `WindowAgg` in PostgreSQL's evaluation
 order (`w1`, `w2`, ...) over a `Sort` or `Incremental Sort`; `EXPLAIN ANALYZE`
 replays PostgreSQL's partition tuplestore for the default and `ROWS UNBOUNDED
 PRECEDING` frames and for `row_number`, `rank`, `dense_rank` and plain
-aggregates (`472`, `564`, `907`, `909`, `911`, `912`, `935`); other frames and
+aggregates (`472`, `909`); other frames and
 functions are replayed as an aggregate over a `RANGE` frame, pos3ql's own
 figure. An integer in a window's `PARTITION BY` or
 `ORDER BY` is a constant, never an output position (`914`).
@@ -509,22 +520,24 @@ a condition folded to false, and an `IN` list of constants as one array.
 ## `EXPLAIN` output
 
 - `ANALYZE` counts loops, rows, rows removed by `Filter` and `Join Filter`,
-  `(never executed)` nodes, `Index Searches`, `Heap Fetches` and `Heap
-  Blocks`, in all four formats. Times are measured per loop; in pos3ql's
-  push-based executor a node's time includes the nodes reading its rows. A
-  rewritten statement runs once, each query in its own plan, its time and I/O
-  on the last query.
-- `BUFFERS` is on by default under `ANALYZE`, as in PostgreSQL 18 (`936`,
-  `939`). pos3ql has no 8 kB buffer pool, so it counts its own pages: the heap
-  pages its rows would fill and its modeled btree pages, the same pages
-  `pg_class.relpages` uses. A page is a `hit` unless reaching it needed a block
-  the RAM cache missed (`read`); temporary tables count `local`, spilled sorts
-  and stores `temp`. A sequential scan of a table filling 22 pages prints
-  `Buffers: shared hit=22`; inserting one row into a table with a two-level
-  primary key prints `shared hit=3`. Existing pages count as already dirty, so
-  only new pages are `dirtied`. Planning reads no pages. Pages outside the
-  model (a write into a table with an index other than a plain column btree,
-  a foreign table's, a hash join's batch files) count nothing.
+  `(never executed)` nodes and `Index Searches`, in all four formats. Times
+  are measured per loop; in pos3ql's push-based executor a node's time
+  includes the nodes reading its rows. A rewritten statement runs once, each
+  query in its own plan, its time and I/O on the last query.
+- `Heap Fetches` of an index-only scan counts every row its index search
+  found: pos3ql has no visibility map and checks each row in the table, so
+  `VACUUM` does not bring it to 0. `Heap Blocks: exact=N` of a bitmap heap
+  scan counts, per loop, the rows it fetched, at most the table's estimated
+  pages (see [Page counts the costs read](#page-counts-the-costs-read)).
+- `BUFFERS` is on by default under `ANALYZE`, as in PostgreSQL 18. pos3ql has
+  no 8 kB buffer pool, so it counts its own block reads (blocks of up to 256
+  KiB): `shared hit` for a block its RAM cache served, `shared read` for one
+  read from the local disk cache or object storage, each counted in the node
+  whose loop was running (reads while no node runs count in a write's
+  `ModifyTable`). `dirtied`, `written` and `local` stay 0; `temp` counts the
+  8 kB blocks of spilled sorts and stores. A table whose rows are resident in
+  memory often reads no block, so its scan prints no `Buffers:` line; after a
+  restart without a RAM cache, the same scan prints `Buffers: shared read=1`.
 - `INSERT ... ON CONFLICT` prints its resolution, arbiter indexes (every
   unique index `infer_arbiter_indexes` picks) and, analyzed, its inserted and
   conflicting tuples (`940`, `948`).
@@ -554,7 +567,7 @@ decides it:
   PostgreSQL uses instead of trying every join order once a join problem has
   `geqo_threshold` (12) relations or more. pos3ql runs the same algorithm with
   the same random numbers, so at a given `geqo_seed` a query gets PostgreSQL's
-  plan (`952`-`959`). Its pool holds at most 500 join orders (`50 *
+  plan (`952`-`956`, `958`, `959`). Its pool holds at most 500 join orders (`50 *
   geqo_effort` at most); a larger `geqo_pool_size` fails with `54000` when a
   join is planned.
 - `join_collapse_limit` and `from_collapse_limit` split join problems as

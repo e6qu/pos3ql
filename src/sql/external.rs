@@ -12,7 +12,7 @@
 //! that wrote it lives. A sorter is leased only under such an owner.
 
 use crate::sql::query::instrument::{SortMethod, SortSpace};
-use crate::sql::query::postgres_memory::{MAX_MERGE_ORDER, TuplesortSpace};
+use crate::sql::query::postgres_memory::TuplesortSpace;
 use core::cmp::Ordering;
 
 use crate::mem::budget::{Budget, BudgetError};
@@ -234,27 +234,17 @@ impl ExternalRunReader {
 struct ExactScratch {
     held: Box<[BufferedRow]>,
     order: Box<[u32]>,
-    moved: Box<[u32]>,
-    bounds: Box<[u32]>,
-    heap: Box<[u32]>,
-    cursor: Box<[u32]>,
 }
 
 impl ExactScratch {
     fn budget_bytes() -> usize {
-        ROWS_PER_CHUNK * core::mem::size_of::<BufferedRow>()
-            + (2 * ROWS_PER_CHUNK + 2 * (ROWS_PER_CHUNK + 1) + 2 * MAX_MERGE_ORDER)
-                * core::mem::size_of::<u32>()
+        ROWS_PER_CHUNK * (core::mem::size_of::<BufferedRow>() + core::mem::size_of::<u32>())
     }
 
     fn new() -> Self {
         Self {
             held: vec![EMPTY_BUFFERED_ROW; ROWS_PER_CHUNK].into_boxed_slice(),
             order: vec![0u32; ROWS_PER_CHUNK].into_boxed_slice(),
-            moved: vec![0u32; ROWS_PER_CHUNK].into_boxed_slice(),
-            bounds: vec![0u32; 2 * (ROWS_PER_CHUNK + 1)].into_boxed_slice(),
-            heap: vec![0u32; MAX_MERGE_ORDER].into_boxed_slice(),
-            cursor: vec![0u32; MAX_MERGE_ORDER].into_boxed_slice(),
         }
     }
 }
@@ -288,10 +278,6 @@ pub(crate) struct ExternalSorter {
     txid: u32,
     /// PostgreSQL's sort of the rows pushed so far, once one was.
     model: Option<crate::sql::query::postgres_memory::TuplesortModel>,
-    /// The row counts of the runs the model's `dumptuples` wrote, in
-    /// order.
-    pg_runs: Box<[u32]>,
-    pg_run_count: usize,
     /// The rows were put in PostgreSQL's order already.
     ordered: bool,
     /// Scratch for ordering a chunk as PostgreSQL's tuplesort does.
@@ -311,7 +297,6 @@ impl ExternalSorter {
             + SstWriter::budget_bytes()
             + MERGE_FAN_IN * 4 * MAX_PAYLOAD
             + ROWS_PER_CHUNK * core::mem::size_of::<usize>()
-            + ROWS_PER_CHUNK * core::mem::size_of::<u32>()
             + ExactScratch::budget_bytes()
     }
 
@@ -336,8 +321,6 @@ impl ExternalSorter {
             bound: None,
             txid: 0,
             model: None,
-            pg_runs: vec![0u32; ROWS_PER_CHUNK].into_boxed_slice(),
-            pg_run_count: 0,
             ordered: false,
             exact: ExactScratch::new(),
             heap_charge: None,
@@ -379,7 +362,6 @@ impl ExternalSorter {
         self.bound = None;
         self.txid = 0;
         self.model = None;
-        self.pg_run_count = 0;
         self.ordered = false;
         self.heap_charge = None;
         for reader in &mut self.readers {
@@ -425,13 +407,7 @@ impl ExternalSorter {
             storage,
             txid: self.txid,
         };
-        if let Some(rows) = tuples.push(source, model, Some(row), row)?
-            && let Some(slot) = self.pg_runs.get_mut(self.pg_run_count)
-        {
-            *slot = rows as u32;
-            self.pg_run_count += 1;
-        }
-        Ok(())
+        tuples.push(source, model, Some(row), row)
     }
 
     /// What PostgreSQL's sort of the rows reports, `None` when no sort was
@@ -718,8 +694,7 @@ impl ExternalSorter {
         if self.ordered {
             return Ok(());
         }
-        // The whole input sits in this chunk, so PostgreSQL's order of rows
-        // that compare equal is reproducible.
+        // The whole input sits in this chunk: one `pg_qsort` orders it.
         if last && self.model.is_some() && self.spilled_bytes == 0 {
             return self.order_as_postgres(compare);
         }
@@ -770,28 +745,14 @@ impl ExternalSorter {
         Ok(())
     }
 
-    /// Orders the buffered rows, in arrival order, as PostgreSQL's tuplesort
-    /// does: its runs where `dumptuples` wrote them, merged as `mergeruns`
-    /// does, or one `pg_qsort`.
+    /// Orders the buffered rows, in arrival order, with one `pg_qsort`.
     fn order_as_postgres(
         &mut self,
         compare: &mut impl FnMut(&[u8], &[u8]) -> Result<Ordering, SqlError>,
     ) -> Result<(), SqlError> {
         let count = self.row_count;
-        let mut model = self.model.expect("sized rows");
-        let mut runs = self.pg_run_count;
-        if let Some(rows) = model.finish_run()
-            && let Some(slot) = self.pg_runs.get_mut(runs)
-        {
-            *slot = rows as u32;
-            runs += 1;
-        }
         let Self {
-            chunk,
-            rows,
-            exact,
-            pg_runs,
-            ..
+            chunk, rows, exact, ..
         } = self;
         exact.held[..count].copy_from_slice(&rows[..count]);
         for (at, slot) in exact.order[..count].iter_mut().enumerate() {
@@ -806,22 +767,7 @@ impl ExternalSorter {
             };
             compare(row(&held[left as usize]), row(&held[right as usize]))
         };
-        if let Some(merge_order) = model.merge_order() {
-            crate::sql::pg_qsort::pg_tuplesort_runs(
-                &mut exact.order[..count],
-                &pg_runs[..runs],
-                merge_order,
-                crate::sql::pg_qsort::RunScratch {
-                    moved: &mut exact.moved,
-                    bounds: &mut exact.bounds,
-                    heap: &mut exact.heap[..merge_order],
-                    cursor: &mut exact.cursor[..merge_order],
-                },
-                &mut compare_at,
-            )?;
-        } else {
-            crate::sql::pg_qsort::pg_tuplesort(&mut exact.order[..count], None, &mut compare_at)?;
-        }
+        crate::sql::pg_qsort::pg_tuplesort(&mut exact.order[..count], None, &mut compare_at)?;
         for (slot, &at) in rows[..count].iter_mut().zip(&exact.order[..count]) {
             *slot = exact.held[at as usize];
         }

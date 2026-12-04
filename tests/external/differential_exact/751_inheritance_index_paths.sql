@@ -13,7 +13,7 @@ INSERT INTO id751 SELECT g, g % 7, 'y' || g FROM generate_series(1, 300) g;
 CREATE INDEX ON ic751 (k);
 CREATE INDEX ON id751 (id);
 ANALYZE ip751;
-SELECT relname, reltuples, relpages FROM pg_class WHERE relname IN ('ip751', 'ic751', 'id751') ORDER BY 1;
+SELECT relname, reltuples, relpages > 0 AS relpages FROM pg_class WHERE relname IN ('ip751', 'ic751', 'id751') ORDER BY 1;
 SELECT tablename, attname, inherited, null_frac, avg_width, n_distinct
   FROM pg_stats WHERE tablename = 'ip751' ORDER BY 2, 3;
 EXPLAIN SELECT * FROM ip751 WHERE k = 5;

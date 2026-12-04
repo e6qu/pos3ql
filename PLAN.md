@@ -1115,6 +1115,11 @@ lists the shared pools today.
   cannot reserve statistics space, the old statistics stay usable).
 - [ ] Reduce the remaining catalog reservations from measured component
   costs.
+- [ ] Prepared statement text draws on a shared pool instead of a fixed
+  `prepared_bytes` slot each: a SQL `PREPARE` keeps its whole query string,
+  as `pg_prepared_statements.statement` shows it, so one simple-query string
+  over the slot (8 KiB by default) that contains a `PREPARE` fails with
+  `54000` today.
 - [ ] Commit-time catalog history captures only the rows a change touches:
   `pg_type`, `pg_shdepend`, `pg_description`, `pg_publication_rel`,
   `pg_policy`, `pg_statistic_ext`, `pg_partitioned_table`, `pg_rewrite` and

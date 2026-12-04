@@ -75,11 +75,80 @@ pub(super) fn sorts(statement: &Select<'_>) -> bool {
     !statement.order_by.is_empty() || !statement.distinct_on.is_empty()
 }
 
+/// Whether `expression` can run before a sort, once per input row, the same
+/// way it would run after it: non-volatile, and needing no routine hand-off.
+/// A cast that cannot run here clears `safe_casts`.
+fn runs_before_sort(
+    expression: &Expr<'_>,
+    columns: &CatalogScopeCols<'_, '_, '_, '_>,
+    catalog: &dyn crate::sql::eval::CatalogAccess,
+    safe_casts: &mut bool,
+) -> Result<bool, SqlError> {
+    let storage = columns.storage;
+    validate_statement_casts(expression, columns, safe_casts)?;
+    Ok(
+        retained_expression(expression, catalog, Some((storage, columns.txid)))
+            && retained_scalar_calls(expression, columns)?
+            && !crate::sql::eval::routine_input_handoff_kept_subqueries(expression, Some(catalog))
+            && !super::predicate_safety::expression_properties(
+                expression,
+                columns,
+                storage,
+                columns.txid,
+                super::predicate_safety::AnalysisStage::RuntimeProjection,
+                columns.arena,
+            )?
+            .volatile,
+    )
+}
+
+/// Whether a declared cursor's ORDER BY expression can be evaluated as the
+/// cursor saves each input row, before it sorts them.
+pub(super) fn key_admitted(
+    expression: &Expr<'_>,
+    columns: &CatalogScopeCols<'_, '_, '_, '_>,
+    catalog: &dyn crate::sql::eval::CatalogAccess,
+) -> Result<bool, SqlError> {
+    let mut safe_casts = true;
+    Ok(runs_before_sort(expression, columns, catalog, &mut safe_casts)? && safe_casts)
+}
+
+/// Whether output item `expression`, which is no sort key, runs after the
+/// sort, as `make_sort_input_target` places it: volatile output, and under
+/// a `LIMIT` costly output too.
+fn postponed_item(
+    statement: &Select<'_>,
+    expression: &Expr<'_>,
+    columns: &CatalogScopeCols<'_, '_, '_, '_>,
+) -> Result<bool, SqlError> {
+    let volatile = super::predicate_safety::expression_properties(
+        expression,
+        columns,
+        columns.storage,
+        columns.txid,
+        super::predicate_safety::AnalysisStage::RuntimeProjection,
+        columns.arena,
+    )?
+    .volatile;
+    Ok(crate::sql::query::plan::volatile_output(
+        expression,
+        volatile,
+        columns.storage,
+        columns.txid,
+    ) || crate::sql::query::plan::sorted_expensive(
+        statement,
+        expression,
+        columns.scope,
+        columns.storage,
+        columns.txid,
+        columns.arena,
+    ))
+}
+
 /// Decides whether a retained reader can sort this statement itself, before
-/// it runs: keys and filter that are non-volatile and need no routine hand-off, and output
-/// items that either run before the sort the same way or are volatile and
-/// run after it. With `LIMIT`/`OFFSET`, PostgreSQL may also postpone costly
-/// output, so only columns and constants run before such a sort.
+/// it runs: keys and filter that are non-volatile and need no routine
+/// hand-off, and output items that either run before the sort the same way
+/// or run after it (see [`postponed_item`]).
 pub(super) fn sort_admitted(
     statement: &Select<'_>,
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
@@ -94,35 +163,17 @@ pub(super) fn sort_admitted(
     {
         return Ok(false);
     }
-    let volatile = |expression: &Expr<'_>| {
-        super::predicate_safety::expression_properties(
-            expression,
-            columns,
-            storage,
-            columns.txid,
-            super::predicate_safety::AnalysisStage::RuntimeProjection,
-            columns.arena,
-        )
-        .map(|properties| properties.volatile)
-    };
     let mut safe_casts = true;
     let mut before_sort = |expression: &Expr<'_>| -> Result<bool, SqlError> {
-        validate_statement_casts(expression, columns, &mut safe_casts)?;
-        Ok(
-            retained_expression(expression, catalog, Some((storage, columns.txid)))
-                && retained_scalar_calls(expression, columns)?
-                && !crate::sql::eval::routine_input_handoff_kept_subqueries(
-                    expression,
-                    Some(catalog),
-                )
-                && !volatile(expression)?,
-        )
+        runs_before_sort(expression, columns, catalog, &mut safe_casts)
     };
     let keys = statement
         .order_by
         .iter()
         .map(|order| order.expression)
         .chain(statement.distinct_on.iter().copied());
+    let mut key_targets = [&Expr::Null; MAX_PROJ];
+    let mut n_keys = 0;
     for key in keys {
         let expression = crate::sql::exec::resolve_order_expr_pub(key, statement.items)?;
         let expression = if let Expr::Int(position) = expression {
@@ -147,37 +198,32 @@ pub(super) fn sort_admitted(
         if !before_sort(expression)? {
             return Ok(false);
         }
+        if n_keys == MAX_PROJ {
+            return Ok(false);
+        }
+        key_targets[n_keys] = expression;
+        n_keys += 1;
     }
     if let Some(predicate) = statement.where_clause
         && !before_sort(predicate)?
     {
         return Ok(false);
     }
-    let bounded = statement.limit.is_some() || statement.offset.is_some();
     for item in statement.items {
         let expression = match item {
             SelectItem::Expr { expression, .. } => expression,
             SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => continue,
             SelectItem::RecordStar(_) => return Ok(false),
         };
-        // The general executor postpones volatile output past a sort only
-        // without DISTINCT ON.
-        if volatile(expression)? && statement.distinct_on.is_empty() {
+        // Postponed output runs after the sort and `DISTINCT ON`, for the
+        // rows returned.
+        let keyed = key_targets[..n_keys]
+            .iter()
+            .any(|key| **key == **expression);
+        if !keyed && postponed_item(statement, expression, columns)? {
             continue;
         }
-        if !before_sort(expression)?
-            || bounded
-                && !matches!(
-                    expression,
-                    Expr::Column { .. }
-                        | Expr::Null
-                        | Expr::Bool(_)
-                        | Expr::Int(_)
-                        | Expr::Float(_)
-                        | Expr::NumericLit(_)
-                        | Expr::Str(_)
-                )
-        {
+        if !before_sort(expression)? {
             return Ok(false);
         }
     }
@@ -196,17 +242,6 @@ impl<'a> SortState<'a> {
         columns: &CatalogScopeCols<'_, 'a, '_, '_>,
         arena: &'a Arena,
     ) -> Result<Self, SqlError> {
-        let volatile = |expression: &Expr<'_>| {
-            super::predicate_safety::expression_properties(
-                expression,
-                columns,
-                storage,
-                txid,
-                super::predicate_safety::AnalysisStage::RuntimeProjection,
-                arena,
-            )
-            .map(|properties| properties.volatile)
-        };
         let n_order = statement.order_by.len();
         let keys = arena
             .alloc_slice_with(n_order + statement.distinct_on.len(), |_| SortKey {
@@ -276,7 +311,10 @@ impl<'a> SortState<'a> {
         let mut keeps_inputs = false;
         for ((place, item), original) in places.iter_mut().zip(items).zip(statement.items) {
             if let SelectItem::Expr { expression, .. } = original
-                && volatile(expression)?
+                && !targets[..keys.len()]
+                    .iter()
+                    .any(|key| **key == **expression)
+                && postponed_item(statement, expression, columns)?
             {
                 keeps_inputs = true;
                 continue;

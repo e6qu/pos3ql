@@ -3870,7 +3870,7 @@ pub(crate) fn filter_view_rows<'a>(
         arena,
     )?;
     let mut rewritten = *select;
-    let mut grouped = !select.group_by.is_empty() || select.having.is_some();
+    let mut grouped = select.groups_rows();
     if !grouped {
         for expression in projected {
             if super::expr_has_aggregate(expression, storage, txid, source_columns)? {

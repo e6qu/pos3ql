@@ -581,6 +581,12 @@ fn probing() -> bool {
     PROBES.with(Cell::get) != 0
 }
 
+/// The innermost active frame's identity, which changes as a routine or
+/// trigger body's frame becomes active.
+pub(crate) fn frame_mark() -> usize {
+    HEAD.with(Cell::get).addr()
+}
+
 /// Runs `run` with `frame` active.
 pub(crate) fn with_frame<R>(frame: &dyn Frame, run: impl FnOnce() -> R) -> R {
     let node = Node {

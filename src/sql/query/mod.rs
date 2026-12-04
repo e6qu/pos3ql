@@ -1023,7 +1023,7 @@ use group::{grouped_rows, grouped_select};
 
 mod plan;
 pub(crate) use plan::join_order;
-use plan::{postpone_cost, reorder_qual, simplify_qual, where_passes};
+use plan::{reorder_qual, simplify_qual, where_passes};
 
 mod subquery;
 #[cfg(test)]
@@ -10222,8 +10222,7 @@ fn check_rule_query_grouping(select: &Select<'_>) -> Result<(), SqlError> {
             _ => None,
         })
     };
-    let grouped = !select.group_by.is_empty()
-        || select.having.is_some()
+    let grouped = select.groups_rows()
         || items().chain(select.having).any(|expression| {
             let mut aggregate = false;
             let _ = walk_expression_tree(expression, &mut |node| {
@@ -13140,9 +13139,9 @@ fn with_nested_level_columns<'a, R>(
 /// subexpressions replaced with their values (see
 /// [`super::eval::fold_constants`]), in the order PostgreSQL's planner
 /// preprocesses them: the target list with its `ORDER BY`, `GROUP BY` and
-/// `DISTINCT ON` entries, then `WHERE`, `HAVING`, `OFFSET` and `LIMIT`. A key written like a select item is that
-/// item's target entry and folds with it. Window specifications keep their
-/// constants, which only report errors.
+/// `DISTINCT ON` entries, then `WHERE`, `HAVING`, `OFFSET` and `LIMIT`. A key
+/// written like a select item is that item's target entry and folds with it.
+/// Aggregate arguments and window specifications fold too.
 pub fn fold_select_constants<'a>(
     statement: &'a Select<'a>,
     arena: &'a Arena,
@@ -13571,11 +13570,27 @@ fn fold_select_level<'a>(
     catalog: &dyn super::eval::CatalogAccess,
     columns: Option<&dyn super::exec::ColTypeResolver>,
 ) -> Result<&'a Select<'a>, SqlError> {
-    let fold = |expression: &'a Expr<'a>| match columns {
-        Some(columns) => super::eval::fold_constants_in_scope(expression, arena, catalog, columns),
-        None => super::eval::fold_constants(expression, arena, Some(catalog)),
-    };
+    // The `WINDOW` clause folds first, with the target entries its keys
+    // are; a call naming one of its windows reads the folded window.
+    let windows = arena
+        .alloc_slice_copy(statement.windows)
+        .map_err(|_| arena_full())?;
     let mut changed = false;
+    for spec in windows.iter_mut() {
+        let folded = super::eval::fold_window_constants(spec, arena, catalog, columns)?;
+        changed |= !core::ptr::eq(folded, *spec);
+        *spec = folded;
+    }
+    let windows = &*windows;
+    let fold = |expression: &'a Expr<'a>| {
+        let expression = with_folded_windows(expression, statement.windows, windows, arena)?;
+        match columns {
+            Some(columns) => {
+                super::eval::fold_constants_in_scope(expression, arena, catalog, columns)
+            }
+            None => super::eval::fold_constants(expression, arena, Some(catalog)),
+        }
+    };
     let mut rebuilt = *statement;
     let items = arena
         .alloc_slice_copy(statement.items)
@@ -13738,30 +13753,10 @@ fn fold_select_level<'a>(
             .zip(old)
             .is_none_or(|(new, old)| core::ptr::eq(new, old));
     }
-    super::eval::probe_constants(|| {
-        let catalog = storage_catalog(storage, arena, txid);
-        let mut window_constants = |spec: &crate::sql::ast::WindowSpec<'a>| {
-            for key in spec
-                .partition_by
-                .iter()
-                .copied()
-                .chain(spec.order_by.iter().map(|key| key.expression))
-            {
-                super::eval::check_constant_errors(key, arena, Some(&catalog))?;
-            }
-            Ok(())
-        };
-        for spec in statement.windows {
-            window_constants(spec)?;
-        }
-        for expression in select_window_owners(statement) {
-            for_each_inline_window(expression, &mut window_constants)?;
-        }
-        Ok(())
-    })?;
     if !changed {
         return Ok(statement);
     }
+    rebuilt.windows = windows;
     rebuilt.items = items;
     rebuilt.order_by = order_by;
     rebuilt.group_by = group_by;
@@ -13770,6 +13765,46 @@ fn fold_select_level<'a>(
         .alloc(rebuilt)
         .map(|select| &*select)
         .map_err(|_| arena_full())
+}
+
+/// `expression` with each window call whose specification is one of the
+/// `WINDOW` clause's `written` windows reading its `folded` form instead.
+fn with_folded_windows<'a>(
+    expression: &'a Expr<'a>,
+    written: &[&'a crate::sql::ast::WindowSpec<'a>],
+    folded: &[&'a crate::sql::ast::WindowSpec<'a>],
+    arena: &'a Arena,
+) -> Result<&'a Expr<'a>, SqlError> {
+    if written
+        .iter()
+        .zip(folded)
+        .all(|(written, folded)| core::ptr::eq(*written, *folded))
+    {
+        return Ok(expression);
+    }
+    struct Full;
+    impl From<crate::mem::arena::ArenaFull> for Full {
+        fn from(_: crate::mem::arena::ArenaFull) -> Self {
+            Self
+        }
+    }
+    crate::sql::ast::rewrite_expression(expression, arena, &mut |node: &'a Expr<'a>| {
+        let Expr::Call {
+            over: Some(spec), ..
+        } = node
+        else {
+            return Ok(None);
+        };
+        let Some(index) = written.iter().position(|window| *window == *spec) else {
+            return Ok(None);
+        };
+        let mut copy = *node;
+        if let Expr::Call { over, .. } = &mut copy {
+            *over = Some(folded[index]);
+        }
+        Ok(Some(&*arena.alloc(copy).map_err(|_| Full)?))
+    })
+    .map_err(|Full| arena_full())
 }
 
 /// [`fold_select_constants`] for an `UPDATE` about to change rows: its
@@ -14626,7 +14661,7 @@ pub fn validate_locking(
                 keyword
             ));
         }
-        if !statement.group_by.is_empty() {
+        if !statement.group_by.is_empty() || !statement.grouping_sets.is_empty() {
             return Err(sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "{} is not allowed with GROUP BY clause",
@@ -15122,8 +15157,7 @@ pub(crate) fn select_query_resumable<'a>(
                 return sql_fail(error);
             }
         }
-        if !statement.group_by.is_empty() || statement.having.is_some() || !grouped_aggs.is_empty()
-        {
+        if statement.groups_rows() || !grouped_aggs.is_empty() {
             let rewritten = match rewrite_grouped_windows(
                 statement,
                 storage,
@@ -15525,7 +15559,7 @@ pub(crate) fn select_query_resumable<'a>(
             return sql_fail(e);
         }
     }
-    if !agg_nodes.is_empty() || !statement.group_by.is_empty() || statement.having.is_some() {
+    if !agg_nodes.is_empty() || statement.groups_rows() {
         return grouped_select(
             storage,
             &scope,
@@ -16046,10 +16080,8 @@ pub(crate) fn constant_select_resumable<'a>(
     if let Err(error) = check_fromless_keys(statement, &resolved_columns, storage, txid, arena) {
         return sql_fail(error);
     }
-    let statement = match fold_select_constants(statement, arena, storage, txid) {
-        Ok(statement) => statement,
-        Err(e) => return sql_fail(e),
-    };
+    // Analysis checks an aggregate's keys at the arguments as written, before
+    // the planner folds them.
     let constant_type = |e: &Expr| {
         super::exec::infer_type_res(e, &resolved_columns)
             .ok()
@@ -16060,6 +16092,10 @@ pub(crate) fn constant_select_resumable<'a>(
             return sql_fail(e);
         }
     }
+    let statement = match fold_select_constants(statement, arena, storage, txid) {
+        Ok(statement) => statement,
+        Err(e) => return sql_fail(e),
+    };
     for expression in statement
         .items
         .iter()
@@ -16233,7 +16269,7 @@ pub(crate) fn constant_select_resumable<'a>(
             return sql_fail(e);
         }
     }
-    if !agg_nodes.is_empty() || statement.having.is_some() || !statement.group_by.is_empty() {
+    if !agg_nodes.is_empty() || statement.groups_rows() {
         if has_project_set(statement.items, storage, txid) {
             // The set-returning function expands after aggregation: rewrite
             // to the two-level form (aggregates in a derived table) and run
@@ -16938,9 +16974,7 @@ fn select_into_rows_mode<'a>(
             .iter()
             .any(|key| expression_needs_aggregate_resolution(key.expression, storage, txid));
     let has_srf = has_project_set(statement.items, storage, txid);
-    let analysis_scope = if aggregate_analysis
-        || (has_srf && (!statement.group_by.is_empty() || statement.having.is_some()))
-    {
+    let analysis_scope = if aggregate_analysis || (has_srf && (statement.groups_rows())) {
         statement
             .from
             .as_ref()
@@ -16986,9 +17020,7 @@ fn select_into_rows_mode<'a>(
     // ORDER BY and dedups DISTINCT) and emit each output row, honoring
     // LIMIT/OFFSET. A set-returning function expands after aggregation —
     // rewrite to the two-level form first.
-    if (!statement.group_by.is_empty() || !agg_nodes.is_empty() || statement.having.is_some())
-        && has_srf
-    {
+    if (statement.groups_rows() || !agg_nodes.is_empty()) && has_srf {
         let rewritten = rewrite_grouped_windows(
             statement,
             storage,
@@ -17009,7 +17041,7 @@ fn select_into_rows_mode<'a>(
             emit,
         );
     }
-    if !statement.group_by.is_empty() || !agg_nodes.is_empty() || statement.having.is_some() {
+    if statement.groups_rows() || !agg_nodes.is_empty() {
         let Some(from) = &statement.from else {
             // FROM-less aggregate: one virtual input row.
             let mut sub_exprs: [Option<&Expr>; 2 + MAX_PROJ] = [None; 2 + MAX_PROJ];
@@ -17455,8 +17487,7 @@ fn select_into_rows_mode<'a>(
                 )?;
             }
         }
-        if !statement.group_by.is_empty() || statement.having.is_some() || !grouped_aggs.is_empty()
-        {
+        if statement.groups_rows() || !grouped_aggs.is_empty() {
             let rewritten = rewrite_grouped_windows(
                 statement,
                 storage,

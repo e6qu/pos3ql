@@ -1817,8 +1817,9 @@ pub(crate) use describe::{
     visit_array_constructor_conversions, with_temporary_record_shapes,
 };
 pub(crate) use describe::{
-    bound_parameter_context_active, bound_parameter_type_oid, enter_routine_parameter_types,
-    routine_parameter_collation, routine_parameter_depth, with_bound_parameter_types,
+    bound_parameter_context_active, bound_parameter_statement, bound_parameter_type_oid,
+    enter_routine_parameter_types, routine_parameter_collation, routine_parameter_depth,
+    with_bound_parameter_types,
 };
 pub(crate) use describe::{
     describe_data_modification_columns, describe_returning_items, reject_scalar_expansion,
@@ -8151,12 +8152,18 @@ fn next_auto_value<'x>(
 /// as the conflict; `Keys` restricts the conflict to rows equal on one of
 /// its arbiters' keys, so a violation of a *different* unique falls through
 /// to a normal 23505, as PostgreSQL checks only its arbiter indexes.
+///
+/// PostgreSQL's executor checks the arbiter indexes in index OID order and
+/// refuses the first deferrable one it reaches (`ExecCheckIndexConstraints`),
+/// so a row an earlier arbiter finds in conflict is skipped or updated, and
+/// any other row fails. An arbiter keeps only the indexes before its first
+/// deferrable one, which it names.
 #[expect(
     clippy::large_enum_variant,
     reason = "the fixed arbiter array is bounded and cannot allocate after startup"
 )]
 pub(crate) enum Arbiter<'a> {
-    Any,
+    Any(Option<DeferrableArbiter>),
     /// `ON CONSTRAINT` naming an immediate exclusion constraint (DO NOTHING
     /// only), by position in the definition's exclusions.
     Exclusion(usize),
@@ -8166,9 +8173,70 @@ pub(crate) enum Arbiter<'a> {
 /// The most unique indexes one `ON CONFLICT` target infers.
 const MAX_KEY_ARBITERS: usize = 8;
 
+/// The first deferrable index among an arbiter's indexes in OID order: a
+/// row no earlier arbiter index finds in conflict fails there.
+#[derive(Clone, Copy)]
+pub(crate) struct DeferrableArbiter {
+    oid: i32,
+    name: SqlName,
+}
+
+impl DeferrableArbiter {
+    /// The earlier of `current` and the index `oid` named `name`.
+    fn first(current: Option<Self>, oid: i32, name: SqlName) -> Option<Self> {
+        match current {
+            Some(current) if current.oid <= oid => Some(current),
+            _ => Some(Self { oid, name }),
+        }
+    }
+
+    /// Whether the index `oid` is checked before `current`.
+    fn precedes(current: Option<Self>, oid: i32) -> bool {
+        current.is_none_or(|current| oid < current.oid)
+    }
+}
+
+/// An index's OID, ordering the arbiter checks; an index without one (never
+/// the case once admitted) orders last.
+fn arbiter_oid(identity: Option<crate::storage::RelationIdentity>) -> i32 {
+    identity.map_or(i32::MAX, crate::storage::RelationIdentity::oid)
+}
+
+/// The first deferrable unique or exclusion index of `def` in OID order,
+/// where an `ON CONFLICT` without a target stops.
+fn first_deferrable_index<Definition0: crate::storage::DefinitionBacking>(
+    storage: &Storage,
+    def: &crate::storage::TableDefinition<Definition0>,
+    txid: u32,
+) -> Option<DeferrableArbiter> {
+    let mut first = None;
+    for key in def.uniques() {
+        if key.timing.is_deferrable() {
+            first = DeferrableArbiter::first(first, arbiter_oid(key.index_identity), key.name);
+        }
+    }
+    for exclusion in def.exclusions() {
+        if exclusion.timing.is_deferrable() {
+            first = DeferrableArbiter::first(
+                first,
+                arbiter_oid(exclusion.index_identity),
+                exclusion.name,
+            );
+        }
+    }
+    for index in storage.unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid) {
+        if !index.mutable_for(txid).immediate {
+            first = DeferrableArbiter::first(first, index.relation_oid(), index.name);
+        }
+    }
+    first
+}
+
 /// One unique key an `ON CONFLICT` arbitrates on.
 #[derive(Clone, Copy)]
 struct KeyArbiter<'a> {
+    /// The index's OID, the order PostgreSQL checks arbiters in.
+    oid: i32,
     columns: [u16; crate::storage::MAX_INDEX_COLS],
     expressions: [Option<&'a Expr<'a>>; crate::storage::MAX_INDEX_COLS],
     n_columns: usize,
@@ -8182,13 +8250,44 @@ struct KeyArbiter<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct KeyArbiters<'a> {
     keys: [Option<KeyArbiter<'a>>; MAX_KEY_ARBITERS],
+    deferrable: Option<DeferrableArbiter>,
 }
 
 impl<'a> KeyArbiters<'a> {
+    const fn empty() -> Self {
+        Self {
+            keys: [None; MAX_KEY_ARBITERS],
+            deferrable: None,
+        }
+    }
+
     fn one(key: KeyArbiter<'a>) -> Self {
         let mut keys = [None; MAX_KEY_ARBITERS];
         keys[0] = Some(key);
-        Self { keys }
+        Self {
+            keys,
+            deferrable: None,
+        }
+    }
+
+    /// Only a deferrable arbiter, refused at the first row checked.
+    const fn deferrable(oid: i32, name: SqlName) -> Self {
+        Self {
+            keys: [None; MAX_KEY_ARBITERS],
+            deferrable: Some(DeferrableArbiter { oid, name }),
+        }
+    }
+
+    /// Drops the keys PostgreSQL never reaches: those after the first
+    /// deferrable arbiter.
+    fn before_deferrable(mut self) -> Self {
+        let deferrable = self.deferrable;
+        for slot in &mut self.keys {
+            if slot.is_some_and(|key| !DeferrableArbiter::precedes(deferrable, key.oid)) {
+                *slot = None;
+            }
+        }
+        self
     }
 
     fn push(&mut self, key: KeyArbiter<'a>) -> Result<(), SqlError> {
@@ -8218,11 +8317,14 @@ impl<'a> Arbiter<'a> {
         Definition1: crate::storage::DefinitionBacking,
     >(
         &self,
+        storage: &Storage,
         logical: &crate::storage::TableDefinition<Definition0>,
         physical: &crate::storage::TableDefinition<Definition1>,
+        txid: u32,
     ) -> Result<Self, SqlError> {
         Ok(match self {
-            Self::Any => Self::Any,
+            // A partition checks its own indexes, in their OID order.
+            Self::Any(_) => Self::Any(first_deferrable_index(storage, physical, txid)),
             // A partition's clone compares the same elements, its columns
             // matched by name.
             Self::Exclusion(position) => {
@@ -8244,7 +8346,8 @@ impl<'a> Arbiter<'a> {
             }
             Self::Keys(arbiters) => {
                 let mut mapped = KeyArbiters {
-                    keys: [None; MAX_KEY_ARBITERS],
+                    deferrable: arbiters.deferrable,
+                    ..KeyArbiters::empty()
                 };
                 for key in arbiters.iter() {
                     mapped.push(KeyArbiter {
@@ -8297,17 +8400,16 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
     txid: u32,
     arena: &'a Arena,
 ) -> Result<KeyArbiters<'a>, SqlError> {
-    let mut arbiters = KeyArbiters {
-        keys: [None; MAX_KEY_ARBITERS],
-    };
+    let mut arbiters = KeyArbiters::empty();
     let expression_targets = || oc.target.iter().filter(|target| target.column.is_none());
     let same = |keys: &[u16]| {
         keys.iter().all(|key| columns.contains(key)) && columns.iter().all(|key| keys.contains(key))
     };
-    let plain = |keys: &[u16], nulls_not_distinct: bool| {
+    let plain = |oid: i32, keys: &[u16], nulls_not_distinct: bool| {
         let mut held = [0u16; crate::storage::MAX_INDEX_COLS];
         held[..keys.len()].copy_from_slice(keys);
         KeyArbiter {
+            oid,
             columns: held,
             expressions: [None; crate::storage::MAX_INDEX_COLS],
             n_columns: keys.len(),
@@ -8318,20 +8420,28 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
     if expression_targets().next().is_none() {
         for (column, metadata) in def.columns().iter().enumerate() {
             if metadata.unique && same(&[column as u16]) {
-                arbiters.push(plain(&[column as u16], false))?;
+                arbiters.push(plain(
+                    arbiter_oid(def.column_index_identity(column)),
+                    &[column as u16],
+                    false,
+                ))?;
             }
         }
         for key in def.uniques() {
-            if !key.timing.is_deferrable() && same(key.columns()) {
-                arbiters.push(plain(key.columns(), key.kind.nulls_not_distinct()))?;
+            if !same(key.columns()) {
+                continue;
+            }
+            let oid = arbiter_oid(key.index_identity);
+            if key.timing.is_deferrable() {
+                // Inferred all the same: the executor refuses it.
+                arbiters.deferrable = DeferrableArbiter::first(arbiters.deferrable, oid, key.name);
+            } else {
+                arbiters.push(plain(oid, key.columns(), key.kind.nulls_not_distinct()))?;
             }
         }
     }
     let table = storage.find_visible(def.schema.as_str(), def.name.as_str(), txid);
-    for index in storage
-        .unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid)
-        .filter(|index| index.mutable_for(txid).immediate)
-    {
+    for index in storage.unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid) {
         let keys = &index.columns[..index.n_cols];
         let expressions = &index.expressions[..index.n_cols];
         let plain_keys = keys
@@ -8356,6 +8466,13 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
                 .any(|target| same_index_expression(stored.as_str(), target.expression_text))
         });
         if !covered {
+            continue;
+        }
+        if !index.mutable_for(txid).immediate {
+            if index.predicate.is_none() {
+                arbiters.deferrable =
+                    DeferrableArbiter::first(arbiters.deferrable, index.relation_oid(), index.name);
+            }
             continue;
         }
         let predicate = match (index.predicate, oc.target_where) {
@@ -8409,6 +8526,7 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
             }
         }
         arbiters.push(KeyArbiter {
+            oid: index.relation_oid(),
             columns: index.columns,
             expressions: bound,
             n_columns: index.n_cols,
@@ -8416,24 +8534,33 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
             predicate,
         })?;
     }
-    Ok(arbiters)
+    Ok(arbiters.before_deferrable())
 }
 
-/// Resolves `ON CONSTRAINT name` to the named immediate UNIQUE/PRIMARY KEY.
+/// Resolves `ON CONSTRAINT name` to the named UNIQUE/PRIMARY KEY; a
+/// deferrable one is refused at the first row the statement checks.
 /// A unique index is inferable by its definition but is not a constraint.
-fn arbiter_by_name<Definition0: crate::storage::DefinitionBacking>(
+fn arbiter_by_name<'a, Definition0: crate::storage::DefinitionBacking>(
     def: &crate::storage::TableDefinition<Definition0>,
     name: &str,
-) -> Result<Option<([u16; crate::storage::MAX_INDEX_COLS], usize, bool)>, SqlError> {
+) -> Option<KeyArbiters<'a>> {
     let mut cols = [0u16; crate::storage::MAX_INDEX_COLS];
     for uk in def.uniques() {
         if uk.name.as_str() == name {
+            let oid = arbiter_oid(uk.index_identity);
             if uk.timing.is_deferrable() {
-                return Err(deferrable_arbiter(def, uk.name));
+                return Some(KeyArbiters::deferrable(oid, uk.name));
             }
             let n = uk.n_cols;
             cols[..n].copy_from_slice(uk.columns());
-            return Ok(Some((cols, n, uk.kind.nulls_not_distinct())));
+            return Some(KeyArbiters::one(KeyArbiter {
+                oid,
+                columns: cols,
+                expressions: [None; crate::storage::MAX_INDEX_COLS],
+                n_columns: n,
+                nulls_not_distinct: uk.kind.nulls_not_distinct(),
+                predicate: None,
+            }));
         }
     }
     for (i, metadata) in def.columns().iter().enumerate() {
@@ -8443,10 +8570,17 @@ fn arbiter_by_name<Definition0: crate::storage::DefinitionBacking>(
                 .is_some_and(|stored| stored.as_str() == name)
         {
             cols[0] = i as u16;
-            return Ok(Some((cols, 1, false)));
+            return Some(KeyArbiters::one(KeyArbiter {
+                oid: arbiter_oid(def.column_index_identity(i)),
+                columns: cols,
+                expressions: [None; crate::storage::MAX_INDEX_COLS],
+                n_columns: 1,
+                nulls_not_distinct: false,
+                predicate: None,
+            }));
         }
     }
-    Ok(None)
+    None
 }
 
 /// PostgreSQL's refusal of a deferrable unique or exclusion constraint as an
@@ -8534,7 +8668,7 @@ pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking
             ));
         }
         let arbiters = inferred_arbiters(storage, def, oc, &want[..n], txid, arena)?;
-        if arbiters.iter().next().is_none() {
+        if arbiters.iter().next().is_none() && arbiters.deferrable.is_none() {
             return Err(sql_err!(
                 sqlstate::INVALID_COLUMN_REFERENCE,
                 "there is no unique or exclusion constraint matching the ON CONFLICT specification"
@@ -8549,25 +8683,22 @@ pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking
             .position(|exclusion| exclusion.name.as_str() == cname)
         {
             let exclusion = &def.exclusions()[position];
-            if exclusion.timing.is_deferrable() {
-                return Err(deferrable_arbiter(def, exclusion.name));
-            }
             if oc.update.is_some() {
                 return Err(sql_err!(
                     sqlstate::WRONG_OBJECT_TYPE,
                     "ON CONFLICT DO UPDATE not supported with exclusion constraints"
                 ));
             }
+            if exclusion.timing.is_deferrable() {
+                return Ok(Arbiter::Keys(KeyArbiters::deferrable(
+                    arbiter_oid(exclusion.index_identity),
+                    exclusion.name,
+                )));
+            }
             return Ok(Arbiter::Exclusion(position));
         }
-        if let Some((cols, n, nulls_not_distinct)) = arbiter_by_name(def, cname)? {
-            return Ok(Arbiter::Keys(KeyArbiters::one(KeyArbiter {
-                columns: cols,
-                expressions: [None; crate::storage::MAX_INDEX_COLS],
-                n_columns: n,
-                nulls_not_distinct,
-                predicate: None,
-            })));
+        if let Some(arbiters) = arbiter_by_name(def, cname) {
+            return Ok(Arbiter::Keys(arbiters));
         }
         return Err(sql_err!(
             sqlstate::UNDEFINED_OBJECT,
@@ -8582,24 +8713,20 @@ pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking
             "ON CONFLICT DO UPDATE requires inference specification or constraint name"
         ));
     }
-    // Without a target every unique and exclusion constraint arbitrates, and
-    // a deferrable one cannot.
-    if let Some(name) = def
-        .uniques()
-        .iter()
-        .filter(|key| key.timing.is_deferrable())
-        .map(|key| key.name)
-        .chain(
-            def.exclusions()
-                .iter()
-                .filter(|exclusion| exclusion.timing.is_deferrable())
-                .map(|exclusion| exclusion.name),
-        )
-        .next()
-    {
-        return Err(deferrable_arbiter(def, name));
+    // Without a target every unique and exclusion index arbitrates, up to
+    // the first deferrable one.
+    Ok(Arbiter::Any(first_deferrable_index(storage, def, txid)))
+}
+
+impl Arbiter<'_> {
+    /// The deferrable arbiter a row reaches when no earlier one conflicts.
+    fn deferrable(&self) -> Option<DeferrableArbiter> {
+        match self {
+            Self::Any(deferrable) => *deferrable,
+            Self::Exclusion(_) => None,
+            Self::Keys(arbiters) => arbiters.deferrable,
+        }
     }
-    Ok(Arbiter::Any)
 }
 
 #[derive(Clone, Copy)]
@@ -8642,9 +8769,13 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
         .alloc_slice_with(partial_count, |_| None::<PartialArbiter<'a>>)
         .map_err(|_| crate::sql::eval::arena_full())?;
     let mut next_partial = 0usize;
+    let partial_checked = |oid: i32| match arbiter {
+        Arbiter::Any(deferrable) => DeferrableArbiter::precedes(*deferrable, oid),
+        Arbiter::Exclusion(_) | Arbiter::Keys(_) => true,
+    };
     for index in storage
         .unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid)
-        .filter(|index| index.mutable_for(txid).immediate)
+        .filter(|index| index.mutable_for(txid).immediate && partial_checked(index.relation_oid()))
     {
         if index.predicate.is_none()
             && index.expressions[..index.n_cols]
@@ -8698,7 +8829,13 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
         .enumerate()
     {
         let consulted = match arbiter {
-            Arbiter::Any => !exclusion.timing.is_deferrable(),
+            Arbiter::Any(deferrable) => {
+                !exclusion.timing.is_deferrable()
+                    && DeferrableArbiter::precedes(
+                        *deferrable,
+                        arbiter_oid(exclusion.index_identity),
+                    )
+            }
             Arbiter::Exclusion(selected) => *selected == position,
             Arbiter::Keys { .. } => false,
         };
@@ -8810,6 +8947,7 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
                                 n_columns,
                                 nulls_not_distinct,
                                 predicate,
+                                ..
                             } in arbiters.iter()
                             {
                                 let hit = if let Some(predicate) = predicate
@@ -8868,17 +9006,22 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
                         }
                         Arbiter::Exclusion(_) => exclusion_hit(&other),
                         // No target (DO NOTHING): any unique violation is a conflict.
-                        Arbiter::Any => {
+                        Arbiter::Any(deferrable) => {
+                            let checked = |oid: i32| DeferrableArbiter::precedes(*deferrable, oid);
                             if exclusion_hit(&other)? {
                                 return Ok(true);
                             }
                             for (i, c) in def.columns().iter().enumerate() {
-                                if c.unique && key_hit(&[i as u16], false)? {
+                                if c.unique
+                                    && checked(arbiter_oid(def.column_index_identity(i)))
+                                    && key_hit(&[i as u16], false)?
+                                {
                                     return Ok(true);
                                 }
                             }
                             for uk in def.uniques() {
                                 if !uk.timing.is_deferrable()
+                                    && checked(arbiter_oid(uk.index_identity))
                                     && key_hit(uk.columns(), uk.kind.nulls_not_distinct())?
                                 {
                                     return Ok(true);
@@ -8886,7 +9029,10 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
                             }
                             for index in storage
                                 .unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid)
-                                .filter(|index| index.mutable_for(txid).immediate)
+                                .filter(|index| {
+                                    index.mutable_for(txid).immediate
+                                        && checked(index.relation_oid())
+                                })
                             {
                                 if index.predicate.is_none()
                                     && index.expressions[..index.n_cols]
@@ -9285,6 +9431,9 @@ where
         arena,
     )?
     else {
+        if let Some(deferrable) = arbiter.deferrable() {
+            return Err(deferrable_arbiter(def, deferrable.name));
+        }
         return Ok(ConflictOutcome::Store);
     };
     crate::sql::query::instrument::node(crate::sql::query::instrument::Role::Modify).conflicted();
@@ -91343,10 +91492,11 @@ where
             };
             let leaf_arbiter;
             let arbiter = if mapping.is_some() {
-                leaf_arbiter = match arbiter.for_physical(logical_definition, definition) {
-                    Ok(arbiter) => arbiter,
-                    Err(error) => return Ok(Err(error)),
-                };
+                leaf_arbiter =
+                    match arbiter.for_physical(storage, logical_definition, definition, txn.txid) {
+                        Ok(arbiter) => arbiter,
+                        Err(error) => return Ok(Err(error)),
+                    };
                 &leaf_arbiter
             } else {
                 arbiter
@@ -93866,12 +94016,12 @@ where
     // Resolve the ON CONFLICT arbiter once: PostgreSQL raises its inference
     // errors up front, independent of whether any row actually conflicts.
     let arbiter = match &statement.on_conflict {
-        _ if def.kind == crate::storage::TableKind::Foreign => Arbiter::Any,
+        _ if def.kind == crate::storage::TableKind::Foreign => Arbiter::Any(None),
         Some(oc) => match resolve_arbiter(storage, def, oc, txn.txid, arena) {
             Ok(a) => a,
             Err(e) => return sql_fail(e),
         },
-        None => Arbiter::Any,
+        None => Arbiter::Any(None),
     };
     let conflict_update_columns = match statement.on_conflict.and_then(|conflict| conflict.update) {
         Some(assignments) => {
@@ -106999,6 +107149,14 @@ fn alter_table_relation(
                     .iter()
                     .position(|foreign_key| foreign_key.name.as_str() == *name)
                 {
+                    if alteration.no_inherit {
+                        return sql_fail(sql_err!(
+                            sqlstate::WRONG_OBJECT_TYPE,
+                            "constraint \"{}\" of relation \"{}\" is not a not-null constraint",
+                            name,
+                            new_def.name.as_str()
+                        ));
+                    }
                     let foreign_key = &mut new_def.fkeys[index];
                     let current_deferrable = foreign_key.timing.is_deferrable();
                     let deferrable = alteration.deferrable.unwrap_or(current_deferrable);
@@ -107078,12 +107236,25 @@ fn alter_table_relation(
                         .iter()
                         .any(|exclusion| exclusion.name.as_str() == *name)
                     || named_key_columns(&new_def, name).is_some()
+                    || new_def
+                        .columns()
+                        .iter()
+                        .enumerate()
+                        .any(|(column, metadata)| {
+                            metadata.not_null.is_required()
+                                && new_def.not_null_names[column]
+                                    .is_some_and(|stored| stored.as_str() == *name)
+                        })
                 {
                     // PostgreSQL rejects a deferrability change first, then
-                    // an enforceability change, on a non-foreign-key constraint.
+                    // an enforceability change, on a non-foreign-key
+                    // constraint; an empty attribute list changes nothing.
                     let deferrability =
                         alteration.deferrable.is_some() || alteration.initially.is_some();
-                    return sql_fail(if !deferrability && alteration.enforced.is_some() {
+                    if !deferrability && alteration.enforced.is_none() {
+                        continue;
+                    }
+                    return sql_fail(if !deferrability {
                         sql_err!(
                             sqlstate::WRONG_OBJECT_TYPE,
                             "cannot alter enforceability of constraint \"{}\" of relation \"{}\"",

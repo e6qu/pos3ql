@@ -40830,6 +40830,168 @@ fn exclusion_constraints_arbitrate_on_conflict_do_nothing() {
 }
 
 #[test]
+fn on_conflict_checks_arbiters_in_index_order_up_to_a_deferrable_one() {
+    let (mut engine, mut budget) = test_engine();
+    let mut txn = TxnState::new(&mut budget, 256).unwrap();
+    let mut run = |sql: &str| run_txn_bytes(&mut engine, &mut budget, &mut txn, sql);
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    // The primary key's index comes first, then `a`'s deferrable key, then
+    // `c`'s key, as PostgreSQL numbers them.
+    run(
+        "CREATE TABLE arbiter_order (a int UNIQUE DEFERRABLE, b int PRIMARY KEY, c int UNIQUE); \
+         INSERT INTO arbiter_order VALUES (1, 1, 1)",
+    );
+    assert_eq!(
+        data_rows(&run(
+            "INSERT INTO arbiter_order VALUES (1, 1, 2) ON CONFLICT DO NOTHING RETURNING a; \
+             INSERT INTO arbiter_order SELECT 5, 5, 5 WHERE false ON CONFLICT DO NOTHING \
+               RETURNING a; \
+             SELECT count(*) FROM arbiter_order"
+        )),
+        ["1"]
+    );
+    for sql in [
+        "INSERT INTO arbiter_order VALUES (2, 2, 1) ON CONFLICT DO NOTHING",
+        "INSERT INTO arbiter_order VALUES (3, 3, 3) ON CONFLICT DO NOTHING",
+        "INSERT INTO arbiter_order VALUES (1, 1, 1) ON CONFLICT (a) DO NOTHING",
+        "INSERT INTO arbiter_order VALUES (1, 1, 1) \
+           ON CONFLICT ON CONSTRAINT arbiter_order_a_key DO NOTHING",
+    ] {
+        let failed = text(&run(sql));
+        assert!(
+            failed.contains("55000")
+                && failed.contains(
+                    "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters"
+                ),
+            "{sql}: {failed}"
+        );
+    }
+    assert_eq!(
+        data_rows(&run(
+            "INSERT INTO arbiter_order VALUES (1, 1, 1) ON CONFLICT (b) DO NOTHING RETURNING a; \
+             INSERT INTO arbiter_order SELECT 1, 1, 1 WHERE false ON CONFLICT (a) DO NOTHING \
+               RETURNING a; \
+             SELECT count(*) FROM arbiter_order"
+        )),
+        ["1"]
+    );
+}
+
+#[test]
+fn alter_constraint_reads_postgresql_attribute_lists() {
+    let (mut engine, mut budget) = test_engine();
+    let mut txn = TxnState::new(&mut budget, 256).unwrap();
+    let mut run = |sql: &str| run_txn_bytes(&mut engine, &mut budget, &mut txn, sql);
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    run("CREATE TABLE alter_attr_parent (a int PRIMARY KEY); \
+         CREATE TABLE alter_attr (a int UNIQUE DEFERRABLE, b int REFERENCES alter_attr_parent, \
+           c int NOT NULL)");
+    for (sql, sqlstate, message) in [
+        (
+            "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_a_key NOT DEFERRABLE",
+            "42809",
+            "constraint \"alter_attr_a_key\" of relation \"alter_attr\" is not a foreign key constraint",
+        ),
+        (
+            "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_c_not_null NOT DEFERRABLE",
+            "42809",
+            "constraint \"alter_attr_c_not_null\" of relation \"alter_attr\" is not a foreign key constraint",
+        ),
+        (
+            "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey DEFERRABLE NOT DEFERRABLE",
+            "42601",
+            "conflicting constraint properties",
+        ),
+        (
+            "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey NO DEFERRABLE",
+            "42601",
+            "syntax error at or near \"DEFERRABLE\"",
+        ),
+        (
+            "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey NOT VALID",
+            "0A000",
+            "constraints cannot be altered to be NOT VALID",
+        ),
+        (
+            "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey DEFERRABLE NO INHERIT",
+            "42809",
+            "constraint \"alter_attr_b_fkey\" of relation \"alter_attr\" is not a not-null constraint",
+        ),
+    ] {
+        let failed = text(&run(sql));
+        assert!(
+            failed.contains(sqlstate) && failed.contains(message),
+            "{sql}: {failed}"
+        );
+    }
+    run(
+        "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey DEFERRABLE DEFERRABLE; \
+         ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_a_key; \
+         ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey NOT DEFERRABLE",
+    );
+    assert_eq!(
+        data_rows(&run(
+            "SELECT conname || ':' || condeferrable FROM pg_constraint \
+               WHERE conrelid = 'alter_attr'::regclass ORDER BY conname"
+        )),
+        [
+            "alter_attr_a_key:true",
+            "alter_attr_b_fkey:false",
+            "alter_attr_c_not_null:false"
+        ]
+    );
+}
+
+#[test]
+fn subquery_outputs_nothing_reads_are_not_computed() {
+    let (mut engine, mut budget) = test_engine();
+    let mut txn = TxnState::new(&mut budget, 256).unwrap();
+    let mut run = |sql: &str| run_txn_bytes(&mut engine, &mut budget, &mut txn, sql);
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    run(
+        "CREATE TABLE unread_out (x int); INSERT INTO unread_out VALUES (0), (2); \
+         CREATE TABLE unread_empty (x int)",
+    );
+    for (sql, rows) in [
+        (
+            "SELECT x FROM (SELECT 10 / x AS q, x FROM unread_out OFFSET 0) s ORDER BY x",
+            &["0", "2"][..],
+        ),
+        (
+            "SELECT x FROM unread_out WHERE EXISTS (SELECT 1 FROM (SELECT 10 / unread_out.x) s) \
+             ORDER BY x",
+            &["0", "2"],
+        ),
+        (
+            "SELECT x FROM (SELECT x, sum(10 / x) FROM unread_out GROUP BY x) s ORDER BY x",
+            &["0", "2"],
+        ),
+        (
+            "SELECT x FROM (SELECT x, 10 / x FROM unread_out UNION ALL SELECT 1, 1) s \
+             ORDER BY x",
+            &["0", "1", "2"],
+        ),
+        // An implicitly grouped subquery keeps its one row.
+        (
+            "SELECT 1 FROM (SELECT count(*), sum(10 / x) FROM unread_empty) s",
+            &["1"],
+        ),
+    ] {
+        assert_eq!(data_rows(&run(sql)), rows, "{sql}");
+    }
+    for sql in [
+        "SELECT x FROM (SELECT DISTINCT x, 10 / x FROM unread_out) s",
+        "SELECT x FROM (SELECT x, 10 / x AS q FROM unread_out ORDER BY q) s",
+        "SELECT x FROM (SELECT x, 10 / x FROM unread_out UNION ALL SELECT 1, 1.5) s",
+        "SELECT s FROM (SELECT x, 10 / x FROM unread_out OFFSET 0) s",
+        "SELECT x FROM (SELECT x, 10 / x AS q FROM unread_out OFFSET 0) s WHERE q > 0",
+    ] {
+        let failed = text(&run(sql));
+        assert!(failed.contains("22012"), "{sql}: {failed}");
+    }
+}
+
+#[test]
 fn exclusion_constraint_expression_elements_survive_journal_and_checkpoint_recovery() {
     for checkpoint in [false, true] {
         let name = format!("exclusion-expression-cold-{checkpoint}");

@@ -992,7 +992,13 @@ those workflows, not every library feature.
   an otherwise untyped one is `text`. An untyped operand of a built-in
   operator takes the type PostgreSQL's operator selection picks
   (`jsonb -> $1` reads `text`); when it cannot pick one (`current_date + $1`)
-  `PREPARE` fails with `operator is not unique` (`42725`). User-defined types
+  `PREPARE` fails with `operator is not unique` (`42725`). Uses are typed in
+  PostgreSQL's analysis order (join conditions, output list, `WHERE`,
+  `HAVING`, `ORDER BY`, `GROUP BY`, `LIMIT`; an `UPDATE`'s `SET` last), and
+  the first use that fixes a type wins: `PREPARE q AS SELECT $1 FROM orders
+  WHERE id = $1` fails with `42P08` (`inconsistent types deduced for parameter
+  $1`, detail `integer versus text`), because `WHERE` types `$1` as `integer`
+  before the untyped output becomes `text`. User-defined types
   are recorded exactly: `PREPARE q(positive)` and `PREPARE q AS SELECT
   $1::mood` list `positive` and `mood`, and `EXECUTE` checks a domain's
   constraints. `EXECUTE` converts each argument with PostgreSQL's assignment
@@ -1221,7 +1227,10 @@ object kinds.
 
 ### When volatile expressions run
 
-Sorting postpones output expressions until the result order is known:
+Sorting postpones volatile output expressions until the result order is
+known, and under a `LIMIT` also output costing more than ten operators (an
+expensive function call), as PostgreSQL's planner does. An output that is
+itself a sort key is computed before the sort and reused:
 
 | Query | `nextval` calls |
 |---|---|
@@ -1229,7 +1238,13 @@ Sorting postpones output expressions until the result order is known:
 | Same with `OFFSET 1` | 2 (PostgreSQL also evaluates the skipped row) |
 | Same with `FETCH FIRST 1 ROW WITH TIES` | 2 (the next row is checked for a tie) |
 | `ORDER BY nextval(...)` | one per candidate row, reused for output |
+| `SELECT DISTINCT ON (region) region, nextval(...) ... ORDER BY region, id` | one per region |
 | Sorted subquery with `LIMIT 0` | 0 |
+
+A correlated subquery that reads a table counts as costly; one without
+`FROM` costs only its expression, so `(SELECT 10 / (o.qty - 1))` still runs
+for every row. A set-returning output list and output above window functions
+still run for every input row.
 
 Expressions evaluated before sorting can still fail on later input rows, and
 spilling a sort does not change these effects. A paged portal evaluates rows
@@ -1343,7 +1358,11 @@ rereads), and `FETCH PRIOR` right after a fetch reuses its rows. With a
 volatile output such as `nextval`, a revisited row is evaluated again, as
 PostgreSQL scans backward (`FETCH NEXT` twice then `FETCH PRIOR` returns row 1
 with the third number); the cursor saves each row's input columns, and a
-volatile filter also saves the rows it rejected. A `SCROLL` join cursor with a
+volatile filter also saves the rows it rejected. An ordered cursor saves the
+value of each `ORDER BY` expression with its row (`ORDER BY price * quantity`
+is computed once per row), so its volatile output runs only for the rows
+FETCH returns, also on revisits; a cursor ordered by a volatile expression
+sorts at `DECLARE` and returns saved rows instead. A `SCROLL` join cursor with a
 volatile output or filter returns a revisited row's first values, as
 PostgreSQL's Material node does. `MOVE` and `FETCH ABSOLUTE` take PostgreSQL's
 steps. History must fit `cursor_bytes` ([capacity](#cursor-capacity)).

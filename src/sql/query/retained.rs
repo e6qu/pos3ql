@@ -115,7 +115,9 @@ pub(crate) enum StreamSource {
     },
 }
 
-/// One ORDER BY key of a sorted locking cursor: a source column.
+/// One ORDER BY key of a sorted cursor: a value of its saved input rows,
+/// either a source column or, past the source's columns, a key expression's
+/// value saved with the row.
 #[derive(Clone, Copy)]
 pub(crate) struct RetainedOrderKey {
     column: usize,
@@ -295,9 +297,14 @@ pub(crate) struct RetainedSelect<'a> {
     revisit: crate::sql::cursor::Revisit,
     /// Row locks each fetched row takes, as PostgreSQL's LockRows node does.
     locking: &'a [crate::sql::ast::LockClause<'a>],
-    /// A locking cursor's ORDER BY: every qualifying row is saved and sorted
-    /// before the first row is locked.
+    /// A cursor's ORDER BY: every qualifying row is saved and sorted before
+    /// its first row is returned or locked.
     order: &'a [RetainedOrderKey],
+    /// The ORDER BY expressions that are not source columns. Each saved
+    /// input row carries their values after its source columns, so the sort
+    /// evaluates them once per row and a volatile output list still runs
+    /// above the sort, as PostgreSQL plans it.
+    order_expressions: &'a [&'a Expr<'a>],
     /// A scrollable cursor returns saved output rows on revisit instead of
     /// reading its input again: PostgreSQL materializes a join under a
     /// scrollable cursor, so a volatile output list is not evaluated again.
@@ -1333,7 +1340,7 @@ fn join_clauses_retained(statement: &Select<'_>, self_sorts: bool, groups_itself
         && statement.set_body.is_none()
         && (groups_itself || !statement.distinct)
         && (statement.distinct_on.is_empty() || self_sorts)
-        && (groups_itself || statement.group_by.is_empty() && statement.having.is_none())
+        && (groups_itself || !statement.groups_rows())
         && statement.grouping_sets.is_empty()
         && statement.locking.is_empty()
         && !statement.with_ties
@@ -1401,6 +1408,43 @@ fn scope_expressions_retained(
         }
     }
     Ok(true)
+}
+
+/// The grouping of `folded`, the constant-folded form of a statement
+/// admitted with `plan`: folding rebuilds an aggregate call whose arguments
+/// fold, and grouped evaluation finds each call by its address. `None`
+/// leaves the statement to the general executor.
+#[allow(clippy::type_complexity)]
+fn refolded_grouping<'a>(
+    admitted: &'a Select<'a>,
+    folded: &'a Select<'a>,
+    plan: Option<grouping::GroupingPlan<'a>>,
+    columns: &CatalogScopeCols<'_, 'a, '_, '_>,
+    catalog: &dyn super::super::eval::CatalogAccess,
+    join_hash_order: bool,
+    arena: &'a Arena,
+) -> Result<Option<(&'a Select<'a>, Option<grouping::GroupingPlan<'a>>)>, SqlError> {
+    let Some(plan) = plan else {
+        return Ok(Some((folded, None)));
+    };
+    if core::ptr::eq(admitted, folded) {
+        return Ok(Some((folded, Some(plan))));
+    }
+    Ok(
+        match grouping::admit_grouping(folded, columns, catalog, join_hash_order, arena)? {
+            Some(grouping::Grouping::Grouped {
+                statement,
+                plan: refolded,
+            }) => Some((
+                statement,
+                Some(grouping::GroupingPlan {
+                    aggregates: refolded.aggregates,
+                    needs_hash_order: plan.needs_hash_order,
+                }),
+            )),
+            _ => None,
+        },
+    )
 }
 
 /// The grouping a reader computes itself, once its scope is resolved.
@@ -2173,15 +2217,22 @@ fn literal_source_scrollable(tree: &crate::sql::ast::SetTree<'_>) -> bool {
     }
 }
 
-/// A locking cursor's ORDER BY keys when every key names a source column
-/// (directly, by output name or by position); `None` keeps the statement on
-/// the DECLARE-time path.
+/// A cursor's ORDER BY keys: each names a source column (directly, by output
+/// name or by position) or is an expression a sort can evaluate before it
+/// sorts (see [`sort::key_admitted`]); `None` keeps the statement on the
+/// DECLARE-time path.
+#[expect(
+    clippy::type_complexity,
+    reason = "the keys and the expressions whose values they read are planned together"
+)]
 fn order_keys<'a>(
     statement: &'a Select<'a>,
     scope: &QueryScope<'a>,
-    storage: &Storage,
+    columns: &CatalogScopeCols<'_, '_, '_, '_>,
+    catalog: &dyn crate::sql::eval::CatalogAccess,
     arena: &'a Arena,
-) -> Result<Option<&'a [RetainedOrderKey]>, SqlError> {
+) -> Result<Option<(&'a [RetainedOrderKey], &'a [&'a Expr<'a>])>, SqlError> {
+    let storage = columns.storage;
     let keys = arena
         .alloc_slice_with(statement.order_by.len(), |_| RetainedOrderKey {
             column: 0,
@@ -2190,6 +2241,10 @@ fn order_keys<'a>(
             collation: crate::sql::ast::Collation::None,
         })
         .map_err(|_| arena_full())?;
+    let expressions = arena
+        .alloc_slice_with(statement.order_by.len(), |_| &Expr::Null)
+        .map_err(|_| arena_full())?;
+    let mut computed = 0;
     for (key, order) in keys.iter_mut().zip(statement.order_by) {
         let mut expression =
             crate::sql::exec::resolve_order_expr_pub(order.expression, statement.items)?;
@@ -2212,11 +2267,23 @@ fn order_keys<'a>(
                 _ => return Ok(None),
             }
         }
-        let Expr::Column { qualifier, name } = expression else {
-            return Ok(None);
-        };
-        let Ok(ResolvedColumn::Table(0, column)) = scope.find_column(*qualifier, name) else {
-            return Ok(None);
+        let column = if let Expr::Column { qualifier, name } = expression {
+            let Ok(ResolvedColumn::Table(0, column)) = scope.find_column(*qualifier, name) else {
+                return Ok(None);
+            };
+            column
+        } else {
+            // A key's value follows the source's columns in its saved rows.
+            let Some(source) = scope.defs.get(0) else {
+                return Ok(None);
+            };
+            if !sort::key_admitted(expression, columns, catalog)? {
+                return Ok(None);
+            }
+            let source_width = source.n_columns;
+            expressions[computed] = expression;
+            computed += 1;
+            source_width + computed - 1
         };
         *key = RetainedOrderKey {
             column,
@@ -2225,7 +2292,7 @@ fn order_keys<'a>(
             collation: scope.expression_collation(storage, arena, expression)?,
         };
     }
-    Ok(Some(keys))
+    Ok(Some((keys, &expressions[..computed])))
 }
 
 /// PostgreSQL scans a table, function result or VALUES list backward and
@@ -2622,20 +2689,107 @@ impl<'a> RetainedSelect<'a> {
         )
     }
 
-    /// Bytes [`Self::encode_pending_input`] writes.
-    pub(crate) fn pending_input_len(&self) -> Result<usize, SqlError> {
+    /// The number of ORDER BY values a saved input carries after its source
+    /// columns: see [`Self::evaluate_order_keys`].
+    pub(crate) fn order_expressions_len(&self) -> usize {
+        self.order_expressions.len()
+    }
+
+    /// Evaluates the ORDER BY expressions over the pending row, as a sort
+    /// evaluates its keys while it reads its input.
+    pub(crate) fn evaluate_order_keys<'work>(
+        &'work self,
+        storage: &Storage,
+        txid: u32,
+        work: &'work Arena,
+        params: &[Datum<'work>],
+    ) -> Result<&'work [Datum<'work>], SqlError> {
+        let catalog = StorageCatalog {
+            storage,
+            routine_workspace: work,
+            txid,
+            invocations: None,
+            statement_arena: None,
+        };
+        let subqueries = self.first_read_values(storage, txid, work)?;
+        let hooks = EvalHooks {
+            catalog: Some(&catalog),
+            subs: subqueries.as_ref(),
+            ..super::super::eval::NO_HOOKS
+        };
+        let values = work
+            .alloc_slice_with(self.order_expressions.len(), |_| Datum::Null)
+            .map_err(|_| arena_full())?;
+        self.plan.with_row(&self.scope, work, |row| {
+            for (value, expression) in values.iter_mut().zip(self.order_expressions) {
+                *value = eval_full(expression, work, params, row, &hooks)?;
+            }
+            Ok(())
+        })?;
+        for (value, key) in values.iter().zip(
+            self.order
+                .iter()
+                .filter(|key| key.column >= self.source_width()),
+        ) {
+            storage.validate_text_collation(key.collation, value)?;
+        }
+        Ok(&*values)
+    }
+
+    fn source_width(&self) -> usize {
+        self.scope
+            .defs
+            .get(0)
+            .map_or(0, |definition| definition.n_columns)
+    }
+
+    /// Bytes [`Self::encode_pending_input`] writes with `keys`.
+    pub(crate) fn pending_input_len(&self, keys: &[Datum<'_>]) -> Result<usize, SqlError> {
         self.pending_input(|_, _, bytes| {
             let length = match bytes {
-                InputBytes::Encoded(bytes) => bytes.len(),
-                InputBytes::Values(values) => crate::sql::exec::projected_row_len(values)?,
+                InputBytes::Encoded(bytes) => {
+                    Self::without_keys(keys)?;
+                    bytes.len()
+                }
+                InputBytes::Values(values) => {
+                    crate::sql::exec::projected_row_len_by(values.len() + keys.len(), |index| {
+                        Ok(*values
+                            .get(index)
+                            .unwrap_or_else(|| &keys[index - values.len()]))
+                    })?
+                }
             };
             Ok(INPUT_HEADER + length)
         })
     }
 
+    /// A saved or literal row is saved again as it is; only a table row
+    /// carries ORDER BY values.
+    fn without_keys(keys: &[Datum<'_>]) -> Result<(), SqlError> {
+        if keys.is_empty() {
+            Ok(())
+        } else {
+            Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "only a table row saves ORDER BY values"
+            ))
+        }
+    }
+
     /// Writes the pending row as a saved input: its identity, then its
-    /// source columns in projected encoding.
-    pub(crate) fn encode_pending_input(&self, out: &mut [u8]) -> Result<(), SqlError> {
+    /// source columns and `keys`, the values of [`Self::evaluate_order_keys`],
+    /// in projected encoding.
+    pub(crate) fn encode_pending_input(
+        &self,
+        out: &mut [u8],
+        keys: &[Datum<'_>],
+    ) -> Result<(), SqlError> {
+        if keys.len() != self.order_expressions.len() {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "saved cursor input lacks its ORDER BY values"
+            ));
+        }
         self.pending_input(|rowid, version, bytes| {
             let (header, rest) = out.split_at_mut(INPUT_HEADER);
             header[..8].copy_from_slice(&rowid.unwrap_or(NO_ROWID).to_le_bytes());
@@ -2645,9 +2799,20 @@ impl<'a> RetainedSelect<'a> {
                 }),
             );
             match bytes {
-                InputBytes::Encoded(bytes) => rest.copy_from_slice(bytes),
+                InputBytes::Encoded(bytes) => {
+                    Self::without_keys(keys)?;
+                    rest.copy_from_slice(bytes);
+                }
                 InputBytes::Values(values) => {
-                    crate::sql::exec::encode_projected_into(values, rest)?;
+                    crate::sql::exec::encode_projected_by_into(
+                        values.len() + keys.len(),
+                        |index| {
+                            Ok(*values
+                                .get(index)
+                                .unwrap_or_else(|| &keys[index - values.len()]))
+                        },
+                        rest,
+                    )?;
                 }
             }
             Ok(())
@@ -3444,10 +3609,10 @@ impl<'a> RetainedSelect<'a> {
         {
             return Ok(None);
         }
-        let order = if self_sorts {
-            &[][..]
+        let (order, order_expressions) = if self_sorts {
+            (&[][..], &[][..])
         } else {
-            match order_keys(statement, &scope, storage, arena)? {
+            match order_keys(statement, &scope, &columns, &catalog, arena)? {
                 Some(order) => order,
                 None => return Ok(None),
             }
@@ -3455,10 +3620,16 @@ impl<'a> RetainedSelect<'a> {
         check_select_types(statement, &scope, storage, txid, arena, None)?;
         super::check_key_types(statement, &scope, arena, storage, txid)?;
         // A constant that calls a routine folds where routines run.
-        let statement = match super::fold_select_constants(statement, arena, storage, txid) {
+        let folded = match super::fold_select_constants(statement, arena, storage, txid) {
             Ok(statement) => statement,
             Err(error) if error.requires_routine_engine() => return Ok(None),
             Err(error) => return Err(error),
+        };
+        let Some((statement, aggregates)) = refolded_grouping(
+            statement, folded, aggregates, &columns, &catalog, false, arena,
+        )?
+        else {
+            return Ok(None);
         };
         super::require_select_routine_execute(statement, &scope, arena, storage, txid)?;
         let locking = if locks {
@@ -3800,6 +3971,7 @@ impl<'a> RetainedSelect<'a> {
             revisit,
             locking,
             order,
+            order_expressions,
             saves_scroll_output: false,
             description,
             sublinks,
@@ -3870,10 +4042,16 @@ impl<'a> RetainedSelect<'a> {
         let binding_columns = Some(&columns);
         check_select_types(statement, &scope, storage, txid, arena, None)?;
         // A constant that calls a routine folds where routines run.
-        let statement = match super::fold_select_constants(statement, arena, storage, txid) {
+        let folded = match super::fold_select_constants(statement, arena, storage, txid) {
             Ok(statement) => statement,
             Err(error) if error.requires_routine_engine() => return Ok(None),
             Err(error) => return Err(error),
+        };
+        let Some((statement, aggregates)) = refolded_grouping(
+            statement, folded, aggregates, &columns, &catalog, true, arena,
+        )?
+        else {
+            return Ok(None);
         };
         // The join reads its folded conditions.
         let from = statement.from.as_ref().unwrap_or(from);
@@ -4148,6 +4326,7 @@ impl<'a> RetainedSelect<'a> {
             revisit: crate::sql::cursor::Revisit::SavedOutput,
             locking: &[],
             order: &[],
+            order_expressions: &[],
             saves_scroll_output,
             description,
             sublinks,

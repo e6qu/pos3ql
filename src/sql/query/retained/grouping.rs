@@ -170,8 +170,7 @@ pub(super) fn admit_grouping<'a>(
     {
         return Ok(None);
     }
-    let plain =
-        aggregates.is_empty() && statement.group_by.is_empty() && statement.having.is_none();
+    let plain = aggregates.is_empty() && !statement.groups_rows();
     // DISTINCT ON keeps each first row of a retained sort.
     if plain && (!statement.distinct || !statement.distinct_on.is_empty()) {
         return Ok(Some(Grouping::Plain));

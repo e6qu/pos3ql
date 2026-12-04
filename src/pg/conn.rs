@@ -225,6 +225,9 @@ struct Portal {
     execution: PortalExecution,
     completion: crate::util::StackStr<{ crate::pg::respond::COMMAND_TAG_MAX }>,
     returned_rows: bool,
+    /// The plan Bind chose: a custom plan folds the parameter values in as
+    /// constants, a generic plan's access paths know none of them.
+    plan_choice: crate::sql::prep::PlanChoice,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,6 +605,7 @@ impl Conn {
                 execution: PortalExecution::Fresh,
                 completion: crate::util::StackStr::new(),
                 returned_rows: false,
+                plan_choice: crate::sql::prep::PlanChoice::Generic,
             });
         }
         Ok(Self {
@@ -4091,9 +4095,11 @@ impl Conn {
                 Err(error) => return self.extended_engine_error(engine, error),
             };
             // `GetCachedPlan` counts the plan Bind chooses.
-            self.sqlprep
+            let plan_choice = self
+                .sqlprep
                 .choose_plan_at(stmt_slot, self.guc.plan_cache_mode());
             let portal = &mut self.portals[slot];
+            portal.plan_choice = plan_choice;
             let plan = if n_params == 0 {
                 self.sqlprep.statement(stmt_slot).owner
             } else {
@@ -4392,65 +4398,75 @@ impl Conn {
             let stream_available = self.result_streams.free().is_some();
             let mut completion = None;
             let mut transport_failed = false;
+            let plan_choice = portal.plan_choice;
             let result = crate::sql::type_input_plans::with_owner(portal.plan, || {
-                if paged {
-                    portal.result.clear();
-                    let mut responder = Responder::for_execute(&mut portal.result, rfmt)
-                        .for_portal_page(stream_available)
-                        .respool(respool);
-                    engine.execute_extended_selected(
-                        text,
-                        &self.arena,
-                        params,
-                        param_oids,
-                        &mut self.txn,
-                        &mut self.sqlprep,
-                        &mut self.cursors,
-                        &self.guc,
-                        &mut responder,
-                        self.id,
-                        lock_timeout_expired,
-                        inputs,
-                        crate::sql::StatementTimeoutEntry::Nested,
-                    )
-                } else {
-                    let writer = match (stream_early, self.tls.as_mut(), self.stream.as_mut()) {
-                        (false, _, _) | (true, _, None) => ClientWriter::None,
-                        (true, Some(session), Some(socket)) => {
-                            ClientWriter::Tls { session, socket }
-                        }
-                        (true, None, Some(socket)) => ClientWriter::Fd(socket.as_raw_fd()),
-                    };
-                    let mut responder = Responder::for_execute(&mut self.send, rfmt)
-                        .with_output(
-                            OutputSink::new(
-                                &mut self.overflow,
-                                Some(engine.result_spool()),
-                                writer,
+                crate::sql::eval::with_plan_choice(
+                    plan_choice == crate::sql::prep::PlanChoice::Custom,
+                    params,
+                    || {
+                        if paged {
+                            portal.result.clear();
+                            let mut responder = Responder::for_execute(&mut portal.result, rfmt)
+                                .for_portal_page(stream_available)
+                                .respool(respool);
+                            engine.execute_extended_selected(
+                                text,
+                                &self.arena,
+                                params,
+                                param_oids,
+                                &mut self.txn,
+                                &mut self.sqlprep,
+                                &mut self.cursors,
+                                &self.guc,
+                                &mut responder,
+                                self.id,
+                                lock_timeout_expired,
+                                inputs,
+                                crate::sql::StatementTimeoutEntry::Nested,
                             )
-                            .guard_publication(engine.publication_required()),
-                        )
-                        .allow_promotion(stream_available)
-                        .respool(respool);
-                    let result = engine.execute_extended_selected(
-                        text,
-                        &self.arena,
-                        params,
-                        param_oids,
-                        &mut self.txn,
-                        &mut self.sqlprep,
-                        &mut self.cursors,
-                        &self.guc,
-                        &mut responder,
-                        self.id,
-                        lock_timeout_expired,
-                        inputs,
-                        crate::sql::StatementTimeoutEntry::Nested,
-                    );
-                    completion = responder.completion_tag();
-                    transport_failed = responder.transport_failed();
-                    result
-                }
+                        } else {
+                            let writer =
+                                match (stream_early, self.tls.as_mut(), self.stream.as_mut()) {
+                                    (false, _, _) | (true, _, None) => ClientWriter::None,
+                                    (true, Some(session), Some(socket)) => {
+                                        ClientWriter::Tls { session, socket }
+                                    }
+                                    (true, None, Some(socket)) => {
+                                        ClientWriter::Fd(socket.as_raw_fd())
+                                    }
+                                };
+                            let mut responder = Responder::for_execute(&mut self.send, rfmt)
+                                .with_output(
+                                    OutputSink::new(
+                                        &mut self.overflow,
+                                        Some(engine.result_spool()),
+                                        writer,
+                                    )
+                                    .guard_publication(engine.publication_required()),
+                                )
+                                .allow_promotion(stream_available)
+                                .respool(respool);
+                            let result = engine.execute_extended_selected(
+                                text,
+                                &self.arena,
+                                params,
+                                param_oids,
+                                &mut self.txn,
+                                &mut self.sqlprep,
+                                &mut self.cursors,
+                                &self.guc,
+                                &mut responder,
+                                self.id,
+                                lock_timeout_expired,
+                                inputs,
+                                crate::sql::StatementTimeoutEntry::Nested,
+                            );
+                            completion = responder.completion_tag();
+                            transport_failed = responder.transport_failed();
+                            result
+                        }
+                    },
+                )
             });
             if transport_failed {
                 if engine.take_pending_copy().is_some()

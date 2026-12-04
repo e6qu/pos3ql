@@ -1341,6 +1341,28 @@ fn operator_cost(e: &Expr, columns: &dyn ColTypeResolver, storage: &Storage, txi
 /// and AND/OR/IS NULL cost nothing. Used for the sort/limit projection
 /// postponement decision (threshold empirically pinned against PostgreSQL 18.4:
 /// items costing more than 10 operators are projected above the Sort + Limit).
+/// Whether `make_sort_input_target` counts output as volatile, given the
+/// runtime analysis's `volatile`: PostgreSQL's `contain_volatile_functions`
+/// looks inside a subquery, which is volatile only when it calls a volatile
+/// function.
+pub(super) fn volatile_output(e: &Expr<'_>, volatile: bool, storage: &Storage, txid: u32) -> bool {
+    volatile
+        && (!e.contains_subquery() || super::expression_contains_volatile(e, storage, txid, false))
+}
+
+/// Whether `make_sort_input_target` runs a costly output item after the
+/// sort: only under a `LIMIT`, when it costs more than 10 operators.
+pub(super) fn sorted_expensive(
+    statement: &crate::sql::ast::Select<'_>,
+    e: &Expr<'_>,
+    scope: &QueryScope<'_>,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+) -> bool {
+    statement.limit.is_some() && postpone_cost(e, scope, storage, txid, arena) > 20.0
+}
+
 pub(super) fn postpone_cost(
     e: &Expr<'_>,
     scope: &QueryScope<'_>,
@@ -1721,6 +1743,20 @@ fn expression_cost(
         {
             expression_cost(operand, columns, storage, txid, arena, use_) + 2.0
         }
+        // A scalar subquery with no FROM is a Result subplan: a tuple's
+        // cost (`cpu_tuple_cost`, 8 half-operators) and its output's.
+        Subquery(select) if use_ == CostUse::Projection && fromless_result(select) => {
+            8.0 + select
+                .items
+                .iter()
+                .map(|item| match item {
+                    crate::sql::ast::SelectItem::Expr { expression, .. } => {
+                        expression_cost(expression, columns, storage, txid, arena, use_)
+                    }
+                    _ => 0.0,
+                })
+                .sum::<f64>()
+        }
         Subquery(_)
         | RowSubquery { .. }
         | Exists(_)
@@ -1729,6 +1765,21 @@ fn expression_cost(
         | QuantifiedSubquery { .. } => 1000.0,
         RecursiveState { .. } => 0.0,
     }
+}
+
+/// Whether a subquery is planned as a bare Result node: one row of
+/// expressions, with nothing to scan, filter, group, sort or limit.
+fn fromless_result(select: &crate::sql::ast::Select<'_>) -> bool {
+    select.from.is_none()
+        && select.with.is_empty()
+        && select.set_body.is_none()
+        && select.where_clause.is_none()
+        && !select.groups_rows()
+        && !select.distinct
+        && select.order_by.is_empty()
+        && select.limit.is_none()
+        && select.offset.is_none()
+        && select.windows.is_empty()
 }
 
 /// PostgreSQL's parser converts a string literal cast to a catalog

@@ -12,6 +12,7 @@ mod alter_type_rebuild;
 mod array_element_comparisons;
 mod assignment_and_name_diagnostics;
 mod bound_definition_renames;
+mod bound_definitions_recovery;
 mod builtin_aggregate_resolution;
 mod builtin_argument_binding;
 mod builtin_routine_changes;
@@ -26250,6 +26251,71 @@ fn catalog_snapshot_rows_follow_isolation_while_object_names_remain_current() {
             "SELECT relname FROM pg_class WHERE relname IN ('orders', 'sales', 'private_orders') ORDER BY relname",
         );
         assert_eq!(data_rows(&fresh), ["sales"]);
+    }
+}
+
+/// A listing's indexes, comment, dependency rows and columns all come from
+/// the snapshot that listed the table, so a repeatable-read transaction
+/// keeps reading the objects it listed while another session changes them;
+/// read committed reads each statement's catalog. PostgreSQL 18 gives these
+/// rows for the same statements run in order.
+#[test]
+fn catalog_snapshot_indexes_comments_and_dependency_rows_follow_the_listing() {
+    let listing = "SELECT string_agg(x.relname, ',' ORDER BY x.relname), \
+                   obj_description(c.oid, 'pg_class'), \
+                   (SELECT count(*) FROM pg_depend d WHERE d.refobjid = c.oid \
+                      AND d.classid = 'pg_rewrite'::regclass), \
+                   (SELECT string_agg(a.attname, ',' ORDER BY a.attnum) FROM pg_attribute a \
+                      WHERE a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped) \
+                   FROM pg_class c LEFT JOIN pg_index i ON i.indrelid = c.oid \
+                   LEFT JOIN pg_class x ON x.oid = i.indexrelid \
+                   WHERE c.relname = 'orders' GROUP BY c.oid";
+    for (isolation, expected) in [
+        ("REPEATABLE READ", "orders_id|old|1|id,note"),
+        ("READ COMMITTED", "orders_note|new|3|id,note,extra"),
+    ] {
+        let (mut engine, mut budget) = test_engine();
+        let setup = run_with(
+            &mut engine,
+            &mut budget,
+            "CREATE TABLE orders(id integer, note text); CREATE INDEX orders_id ON orders(id); \
+             COMMENT ON TABLE orders IS 'old'; CREATE VIEW orders_view AS SELECT id FROM orders",
+        );
+        assert!(!String::from_utf8_lossy(&setup).contains("ERROR"));
+        let mut transaction = TxnState::new(&mut budget, 64).unwrap();
+        let guc = GucState::new();
+        let started = run_session_transaction(
+            &mut engine,
+            &mut budget,
+            &mut transaction,
+            &guc,
+            &format!("BEGIN ISOLATION LEVEL {isolation}; {listing}"),
+        );
+        assert_eq!(data_rows(&started), ["orders_id|old|1|id,note"]);
+        let changed = run_with(
+            &mut engine,
+            &mut budget,
+            "DROP INDEX orders_id; CREATE INDEX orders_note ON orders(note); \
+             COMMENT ON TABLE orders IS 'new'; \
+             CREATE VIEW orders_view2 AS SELECT id, note FROM orders; \
+             ALTER TABLE orders ADD COLUMN extra int",
+        );
+        assert!(
+            !String::from_utf8_lossy(&changed).contains("ERROR"),
+            "{}",
+            String::from_utf8_lossy(&changed)
+        );
+        for _ in 0..2 {
+            let listed =
+                run_session_transaction(&mut engine, &mut budget, &mut transaction, &guc, listing);
+            assert_eq!(
+                data_rows(&listed),
+                [expected],
+                "{isolation}: {}",
+                String::from_utf8_lossy(&listed)
+            );
+        }
+        run_session_transaction(&mut engine, &mut budget, &mut transaction, &guc, "COMMIT");
     }
 }
 
@@ -83452,7 +83518,7 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
     cursor
         .open(&engine.storage, table, reader_txid, &arena)
         .unwrap();
-    let selected = cursor.relation_read();
+    let selected = cursor.selected_relation();
     let read = |cursor: &mut RowCursor, engine: &Engine| {
         let row = cursor
             .next(CursorScratch::Statement, &arena, &arena, None)
@@ -83479,7 +83545,7 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
     reader.success(&mut engine, "ROLLBACK TO SAVEPOINT count_reads", false);
     let statistics = engine
         .storage
-        .relation_transaction_statistics(reader_txid, table);
+        .relation_transaction_statistics(reader_txid, selected);
     assert_eq!((statistics.seq_scan, statistics.seq_tup_read), (1, 1));
 
     writer.success(&mut engine, "DROP TABLE owned_rows", false);
@@ -83509,7 +83575,9 @@ fn retained_reader_catalog_and_backup_own_old_files_through_reclamation() {
     assert_eq!(read(&mut cursor, &engine), 2);
     cursor.close();
     reader.success(&mut engine, "RELEASE SAVEPOINT count_reads; COMMIT", false);
-    let statistics = engine.storage.relation_cumulative_statistics(table);
+    let statistics = engine
+        .storage
+        .relation_cumulative_statistics(engine.storage.select_relation(table));
     assert_eq!((statistics.seq_scan, statistics.seq_tup_read), (0, 0));
 
     // Complete the reader-triggered pass first. The backup still owns the files.
@@ -97535,6 +97603,7 @@ fn type_reference_moves_sequence_programs_require_session_execution() {
             &[],
             &[],
             |_| Ok(()),
+            Ok,
         )
         .unwrap();
         assert_eq!(
@@ -97559,6 +97628,7 @@ fn type_reference_moves_sequence_programs_require_session_execution() {
             &[],
             &[],
             |_| Ok(()),
+            Ok,
         )
         .unwrap();
         assert_eq!(
@@ -97577,6 +97647,7 @@ fn type_reference_moves_sequence_programs_require_session_execution() {
             &[],
             &[],
             |_| Ok(()),
+            Ok,
         )
         .unwrap();
         assert_eq!(

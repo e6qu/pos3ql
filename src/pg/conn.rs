@@ -7932,7 +7932,11 @@ mod tests {
                 assert_eq!(
                     engine
                         .publication_storage_for_tests()
-                        .relation_cumulative_statistics(probe)
+                        .relation_cumulative_statistics(
+                            engine
+                                .publication_storage_for_tests()
+                                .select_relation(probe),
+                        )
                         .n_tup_ins,
                     0
                 );
@@ -7958,7 +7962,11 @@ mod tests {
                     assert_eq!(
                         engine
                             .publication_storage_for_tests()
-                            .relation_cumulative_statistics(probe)
+                            .relation_cumulative_statistics(
+                                engine
+                                    .publication_storage_for_tests()
+                                    .select_relation(probe),
+                            )
                             .n_tup_ins,
                         1,
                         "completed statistics reset must not run again"
@@ -8002,7 +8010,11 @@ mod tests {
                 assert_eq!(
                     engine
                         .publication_storage_for_tests()
-                        .relation_cumulative_statistics(probe)
+                        .relation_cumulative_statistics(
+                            engine
+                                .publication_storage_for_tests()
+                                .select_relation(probe),
+                        )
                         .n_tup_ins,
                     1
                 );

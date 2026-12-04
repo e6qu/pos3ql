@@ -193,7 +193,7 @@ fn bind_expression<const N: usize>(
     let positions = super::string_parameter_positions(tokens, prefix.len(), arena)?;
     let select = crate::sql::parser::parse_query_with_string_parameters(query, arena, positions)?;
     let oids = arena
-        .alloc_slice_with(count, |_| oid::TEXT)
+        .alloc_slice_with(count, |_| oid::UNKNOWN)
         .map_err(|_| crate::sql::query::arena_full_pub())?;
     let statement = Stmt::Select(*select);
     let _ = crate::sql::param_types::infer(storage, &statement, txid, arena, oids);

@@ -444,9 +444,9 @@ pub(crate) fn describe_data_modification_columns<'a>(
     clippy::too_many_arguments,
     reason = "description explicitly selects SQL identities or protocol types"
 )]
-pub(crate) fn describe_returning_items<'q, 'storage: 'q>(
+pub(crate) fn describe_returning_items<'q, 'storage: 'q, B: crate::storage::DefinitionBacking>(
     returning: crate::sql::ast::Returning<'q>,
-    definition: Option<&TableDef>,
+    definition: Option<&crate::storage::TableDefinition<B>>,
     target_alias: Option<&'q str>,
     storage: Option<&'storage crate::storage::Storage>,
     txid: u32,
@@ -5118,7 +5118,9 @@ pub(crate) fn visit_array_constructor_conversions(
             if let Expr::Str(text) = item
                 && matches!(target.to_coltype(), ColType::Enum(_))
             {
-                columns.validate_enum_input_literal(text, target_oid)?;
+                columns
+                    .validate_enum_input_literal(text, target_oid)
+                    .map_err(|error| crate::sql::error_position::at_subject(error, text))?;
             }
             if let Expr::Str(text) = item {
                 columns
@@ -6353,7 +6355,9 @@ fn infer_type_unpositioned(
                     && (matches!(target, ColType::Enum(_))
                         || matches!(target, ColType::Array(element) if matches!(element.to_coltype(), ColType::Enum(_))))
                 {
-                    columns.validate_enum_input_literal(text, target_oid)?;
+                    columns
+                        .validate_enum_input_literal(text, target_oid)
+                        .map_err(|error| crate::sql::error_position::at_subject(error, text))?;
                 }
                 if let Expr::Str(text) = operand {
                     columns

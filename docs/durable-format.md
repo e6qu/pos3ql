@@ -18,8 +18,8 @@ old prefix's objects as disposable. Application schema changes follow
 
 | Object | Identity | Read | Write | Notes |
 |---|---|---:|---:|---|
-| Checkpoint manifest | `pos3ql-manifest-v51` | yes | yes | Only accepted manifest; every other header is rejected before its references are used. |
-| Journal record | Version `36` at header byte 17; bytes 18–23 are zero | yes | yes | Other versions are rejected even when the checksum is valid. |
+| Checkpoint manifest | `pos3ql-manifest-v52` | yes | yes | Only accepted manifest; every other header is rejected before its references are used. |
+| Journal record | Version `37` at header byte 17; bytes 18–23 are zero | yes | yes | Other versions are rejected even when the checksum is valid. |
 | Immutable block | Header bytes 5–7: `02 00 00` | yes | yes | Identity is SHA-256 of `pos3ql:block:v1\0`, the one-byte block type, then payload; the LSN is provenance, excluded from identity. |
 | Empty checkpoint root | `pos3ql-empty-manifest-v1` | yes | yes | Fences an as-yet unpublished manifest root. |
 | Commit head | `pos3ql-commit-head-v1` | yes | yes | Names the immutable commit chain and the publishing process's writer token. |
@@ -115,7 +115,7 @@ Other payload rules:
   another partition. Other bits are rejected. Recovery and restored prepared
   transactions keep the move flag, so a statement that waited for the row
   fails with PostgreSQL's `40001` instead of skipping it.
-- **Table definition payload** is version 29: version byte, ten-byte catalog
+- **Table definition payload** is version 30: version byte, ten-byte catalog
   position, name, then the definition. Other versions are rejected.
   - Each column's NOT NULL inheritance byte: bit 0 inheritable, bit 1
     PostgreSQL's `attislocal`, bit 2 added `NOT VALID` and not yet validated
@@ -126,10 +126,13 @@ Other payload rules:
   - Each CHECK constraint's inheritance byte: bit 0 `NO INHERIT`, bit 1 only
     inherited (`conislocal` false); other bits are rejected. The manifest's
     `chk2` line carries the same byte.
-  - After the fill-factor byte, the `autovacuum_enabled` storage option: a flags
-    byte (0 unset; otherwise bit 0 set, bit 1 the value, bit 2 written before
-    `fillfactor`) and the one-byte-length written spelling. A value that
-    disagrees with its spelling is rejected.
+  - After the typed-table membership, the storage parameters (`reloptions`):
+    a one-byte count, then for each, in `pg_class.reloptions` order, the
+    parameter's one-byte code, a list byte (0 the table, 1 its TOAST table),
+    and the one-byte-length value as written (at most 32 bytes). Recovery
+    checks each value as `CREATE TABLE` does; an unknown code, a parameter a
+    TOAST table lacks, a repeated parameter or an invalid value is rejected.
+    The manifest's table line carries the same bytes in hexadecimal.
   - After its validation code, each foreign key stores four one-byte
     `tgenabled` codes (`O`, `R`, `A`, `D`) for its delete-action,
     update-action, insert-check and update-check RI triggers; a one-byte count
@@ -534,7 +537,8 @@ a composite's field count. A row records only its values, not how a value was
 stored: pos3ql keeps no compressed or out-of-line forms. Journal version `36`,
 manifest `pos3ql-manifest-v51` and immutable block format `02 00 00`
 removed the form record that earlier rows carried after a length word with bit
-31 set; earlier versions are rejected.
+31 set; earlier versions are rejected. Journal version `37` and manifest
+`pos3ql-manifest-v52` carry every heap storage parameter as written.
 
 ### Saved SQL and values
 

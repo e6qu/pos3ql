@@ -985,7 +985,14 @@ impl TargetHashPlan {
         let full = |_| arena_full();
         #[cfg(test)]
         TARGET_HASH_BUILDS.with(|builds| builds.set(builds.get() + 1));
-        storage.record_relation_scan(txid, slot, None, 0, crate::sql::datetime::now_micros())?;
+        let selected = storage.select_relation(slot);
+        storage.record_relation_scan(
+            txid,
+            selected,
+            None,
+            0,
+            crate::sql::datetime::now_micros(),
+        )?;
         let count = storage.visible_row_count(slot, txid)?;
         if count >= u32::MAX as usize {
             return Err(arena_full());
@@ -1022,7 +1029,7 @@ impl TargetHashPlan {
             let row = ordered[index].expect("row snapshot");
             let rowid = row.rowid();
             let home = row.read()?;
-            storage.record_relation_tuple_read(txid, slot, None)?;
+            storage.record_relation_tuple_read(txid, selected, None)?;
             rowids[index] = rowid;
             let mark = arena.mark();
             let hash = (|| -> Result<Option<u64>, SqlError> {

@@ -29,16 +29,15 @@ use crate::sql::ast::{
     OperatorFamilyMemberIdentity, OperatorIdentity, OperatorOperands, PartitionBound,
     PartitionClause, PartitionStrategy, PolicyCommand, PolicyExpression, PolicyIdentity,
     PolicyPermissiveness, PolicyRole, PublicationDescendants, PublicationOperations,
-    PublicationTarget, RelationPersistence, RelationStorageOptionNames, RelationStorageOptions,
-    RoleOptions, RoutineArgument, RoutineArgumentMode, RoutineArgumentType, RoutineCreateKind,
-    RoutineIdentity, RoutineParallel, RoutineResultColumn, RoutineTargetKind, RuleAction,
-    RuleEvent, RuleMode, SchemaAuthorization, SchemaName, SourcePosition, StatisticsExpression,
-    StatisticsKey, StatisticsKeys, StatisticsKinds, StatisticsName, StatisticsTarget,
-    SubscriptionBehavior, SubscriptionConnect, SubscriptionOptions, SubscriptionOrigin,
-    SubscriptionSlotName, SubscriptionSlotPlan, SubscriptionStreaming,
-    SubscriptionSynchronousCommit, TableAccessMethod, TableMembership, TablespaceOptionNames,
-    TablespaceOptions, TextSearchConfigurationSource, TextSearchObjectKind, TextSearchOption,
-    TransformFunction, TriggerEvent, TriggerIdentity, TriggerKind, TriggerTiming,
+    PublicationTarget, RelationPersistence, RelationStorageOptions, RoleOptions, RoutineArgument,
+    RoutineArgumentMode, RoutineArgumentType, RoutineCreateKind, RoutineIdentity, RoutineParallel,
+    RoutineResultColumn, RoutineTargetKind, RuleAction, RuleEvent, RuleMode, SchemaAuthorization,
+    SchemaName, SourcePosition, StatisticsExpression, StatisticsKey, StatisticsKeys,
+    StatisticsKinds, StatisticsName, StatisticsTarget, SubscriptionBehavior, SubscriptionConnect,
+    SubscriptionOptions, SubscriptionOrigin, SubscriptionSlotName, SubscriptionSlotPlan,
+    SubscriptionStreaming, SubscriptionSynchronousCommit, TableAccessMethod, TableMembership,
+    TablespaceOptionNames, TablespaceOptions, TextSearchConfigurationSource, TextSearchObjectKind,
+    TextSearchOption, TransformFunction, TriggerEvent, TriggerIdentity, TriggerKind, TriggerTiming,
     TriggerTransitionTables, ViewSecurity, ViewSecurityBarrier,
 };
 use crate::sql::eval::sqlstate;
@@ -4886,7 +4885,7 @@ impl<'a> Parser<'a> {
                 };
             } else if self.eat_ident("with")? {
                 self.expect_op("(")?;
-                storage_options = self.relation_storage_options()?;
+                storage_options = self.written_reloptions()?;
                 self.expect_op(")")?;
             } else if self.eat_ident("tablespace")? {
                 tablespace = Some(self.col_ident("tablespace name")?);
@@ -5410,25 +5409,33 @@ impl<'a> Parser<'a> {
                 ),
             });
         }
+        // `ALTER TABLE` subcommands: PostgreSQL's grammar takes them after
+        // `ALTER SEQUENCE` and refuses every one but `SET LOGGED` and
+        // `SET UNLOGGED` when it runs.
+        let table_command = match self.peeked {
+            Tok::Ident(
+                "add" | "drop" | "alter" | "enable" | "disable" | "reset" | "cluster" | "replica"
+                | "inherit" | "of" | "not" | "validate" | "force" | "attach" | "detach" | "options",
+            ) => true,
+            Tok::Ident("no") => matches!(self.lookahead(1)?, Tok::Ident("inherit" | "force")),
+            Tok::Ident("set") => !matches!(self.lookahead(1)?, Tok::Ident("schema")),
+            _ => false,
+        };
+        if table_command {
+            let actions = self.alter_view_table_actions(name, if_exists)?;
+            let action = match actions {
+                [crate::sql::ast::AlterAction::SetPersistence(persistence)] => {
+                    crate::sql::ast::AlterSequenceAction::SetPersistence(*persistence)
+                }
+                _ => crate::sql::ast::AlterSequenceAction::TableActions(actions),
+            };
+            return Ok(Stmt::AlterSequence {
+                name,
+                if_exists,
+                action,
+            });
+        }
         if self.eat_ident("set")? {
-            if self.eat_ident("logged")? {
-                return Ok(Stmt::AlterSequence {
-                    name,
-                    if_exists,
-                    action: crate::sql::ast::AlterSequenceAction::SetPersistence(
-                        RelationPersistence::Permanent,
-                    ),
-                });
-            }
-            if self.eat_ident("unlogged")? {
-                return Ok(Stmt::AlterSequence {
-                    name,
-                    if_exists,
-                    action: crate::sql::ast::AlterSequenceAction::SetPersistence(
-                        RelationPersistence::Unlogged,
-                    ),
-                });
-            }
             self.expect_ident("schema")?;
             return Ok(Stmt::AlterSequence {
                 name,
@@ -6440,7 +6447,7 @@ impl<'a> Parser<'a> {
             near: None,
             detail,
         };
-        let Some(value) = parse_int_option(text) else {
+        let Some(value) = crate::storage::reloptions::parse_int_option(text) else {
             return Err(error(
                 format_args!("invalid value for integer option \"{name}\": {text}"),
                 None,
@@ -6461,99 +6468,91 @@ impl<'a> Parser<'a> {
     }
 
     /// PostgreSQL's `def_arg` for a storage parameter, as the text
-    /// `defGetString` gives it.
-    fn reloption_value(&mut self) -> Result<&'a str, ParseError> {
-        let text = match self.peeked {
-            Tok::Num(text) | Tok::Str(text) | Tok::Ident(text) | Tok::QuotedIdent(text) => text,
-            Tok::Op("-") => {
-                let Tok::Num(text) = self.lookahead(1)? else {
-                    return Err(self.syntax_error_here());
-                };
+    /// `defGetString` gives it: an integer constant that fits `int4`
+    /// normalized (`070` is `70`), a signed one negated, any other number as
+    /// written, a string's contents, and a name as folded.
+    pub(super) fn reloption_value(&mut self) -> Result<&'a str, ParseError> {
+        let sign = match self.peeked {
+            Tok::Op(sign @ ("-" | "+")) if matches!(self.lookahead(1)?, Tok::Num(_)) => {
                 self.advance()?;
-                let text = self
-                    .arena
-                    .alloc_str_display(format_args!("-{text}"))
-                    .map_err(|_| self.arena_full("statement too large for SQL arena"))?;
-                self.advance()?;
-                return Ok(text);
+                Some(sign)
             }
+            _ => None,
+        };
+        let text = match self.peeked {
+            Tok::Num(text) => {
+                self.advance()?;
+                let integral = super::is_base_prefixed(text) || !text.contains(['.', 'e', 'E']);
+                let constant = integral
+                    .then(|| crate::sql::eval::parse_int_literal(text))
+                    .flatten()
+                    .and_then(|value| i32::try_from(value).ok());
+                let written = match (constant, sign) {
+                    (Some(value), Some("-")) => self
+                        .arena
+                        .alloc_str_display(format_args!("{}", -i64::from(value))),
+                    (Some(value), _) => self.arena.alloc_str_display(format_args!("{value}")),
+                    (None, Some("-")) => self.arena.alloc_str_display(format_args!("-{text}")),
+                    (None, _) => Ok(text),
+                };
+                return written.map_err(|_| self.arena_full("statement too large for SQL arena"));
+            }
+            Tok::Str(text) | Tok::QuotedIdent(text) => text,
+            Tok::Ident(first) => {
+                self.advance()?;
+                // A qualified name is a type name, written with its dots.
+                if self.peeked != Tok::Op(".") {
+                    return Ok(keyword_type_name(first).unwrap_or(first));
+                }
+                let mut name =
+                    crate::util::StackStr::<{ super::PARSE_MESSAGE_BYTES }>::from_str(first);
+                while self.eat_op(".")? {
+                    let part = self.any_ident("type name")?;
+                    let _ = core::fmt::Write::write_fmt(&mut name, format_args!(".{part}"));
+                }
+                return self
+                    .arena
+                    .alloc_str(name.as_str())
+                    .map_err(|_| self.arena_full("statement too large for SQL arena"));
+            }
+            Tok::Op(operator) if !matches!(operator, "," | ")" | "(" | ".") => operator,
             _ => return Err(self.syntax_error_here()),
         };
         self.advance()?;
         Ok(text)
     }
 
-    pub(super) fn relation_storage_options(
-        &mut self,
-    ) -> Result<RelationStorageOptions, ParseError> {
-        let mut options = RelationStorageOptions::DEFAULT;
-        if self.peeked == Tok::Op(")") {
-            return Ok(options);
-        }
+    /// A `WITH (...)`, `SET (...)` or `RESET (...)` list of storage
+    /// parameters, before its `)`: `[namespace.]name [= value]`, checked when
+    /// the statement runs.
+    pub(super) fn written_reloptions(&mut self) -> Result<RelationStorageOptions<'a>, ParseError> {
+        let mut written = crate::mem::arena::ArenaList::new(self.arena);
         loop {
-            let option = self.any_ident("table storage parameter")?;
-            if option.eq_ignore_ascii_case("fillfactor") {
-                self.expect_op("=")?;
-                if options.fillfactor.is_some() {
-                    return Err(Self::duplicate_reloption(self.peek_at, "fillfactor"));
-                }
-                let value = self.integer_reloption("fillfactor", 10, 100)?;
-                options.fillfactor = Some(value as u8);
-            } else if option.eq_ignore_ascii_case("autovacuum_enabled") {
-                if options.autovacuum_enabled.is_some() {
-                    return Err(Self::duplicate_reloption(
-                        self.peek_at,
-                        "autovacuum_enabled",
-                    ));
-                }
-                options.autovacuum_enabled = Some(self.reloption_bool(option)?);
-                options.autovacuum_first = options.fillfactor.is_none();
+            let first = self.any_ident("storage parameter")?;
+            let (namespace, name) = if self.eat_op(".")? {
+                (Some(first), self.any_ident("storage parameter")?)
             } else {
-                return Err(ParseError {
-                    at: self.peek_at,
-                    message: stack_format!(
-                        super::PARSE_MESSAGE_BYTES,
-                        "unrecognized parameter \"{}\"",
-                        option
-                    ),
-                    sqlstate: sqlstate::INVALID_PARAMETER_VALUE,
-                    cursor: None,
-                    hint: None,
-                    near: None,
-                    detail: None,
-                });
-            }
+                (None, first)
+            };
+            let value = if self.eat_op("=")? {
+                Some(self.reloption_value()?)
+            } else {
+                None
+            };
+            written
+                .push(crate::sql::ast::WrittenReloption {
+                    namespace,
+                    name,
+                    value,
+                })
+                .map_err(|_| self.arena_full("statement too large for SQL arena"))?;
             if !self.eat_op(",")? {
                 break;
             }
         }
-        Ok(options)
-    }
-
-    /// `RESET (...)` names. PostgreSQL ignores a name the relation does
-    /// not have.
-    pub(super) fn relation_storage_option_names(
-        &mut self,
-    ) -> Result<RelationStorageOptionNames, ParseError> {
-        let mut names = RelationStorageOptionNames::EMPTY;
-        loop {
-            let option = self.any_ident("table storage parameter")?;
-            if option.eq_ignore_ascii_case("fillfactor") {
-                names.fillfactor = true;
-            } else if option.eq_ignore_ascii_case("autovacuum_enabled") {
-                names.autovacuum_enabled = true;
-            } else if option.eq_ignore_ascii_case("security_invoker") {
-                names.security_invoker = true;
-            } else if option.eq_ignore_ascii_case("security_barrier") {
-                names.security_barrier = true;
-            } else if option.eq_ignore_ascii_case("check_option") {
-                names.check_option = true;
-            }
-            if !self.eat_op(",")? {
-                break;
-            }
-        }
-        Ok(names)
+        Ok(RelationStorageOptions {
+            written: written.as_slice(),
+        })
     }
 
     /// CREATE VIEW name AS <select> ("create [or replace] view" consumed).
@@ -8541,6 +8540,14 @@ impl<'a> Parser<'a> {
             } else {
                 TableAccessMethod::Unspecified
             };
+            let storage_options = if self.eat_ident("with")? {
+                self.expect_op("(")?;
+                let options = self.written_reloptions()?;
+                self.expect_op(")")?;
+                options
+            } else {
+                RelationStorageOptions::DEFAULT
+            };
             let tablespace = if self.eat_ident("tablespace")? {
                 Some(self.col_ident("tablespace name")?)
             } else {
@@ -8561,7 +8568,7 @@ impl<'a> Parser<'a> {
                 on_commit: crate::sql::ast::OnCommitAction::PreserveRows,
                 access_method,
                 tablespace,
-                storage_options: RelationStorageOptions::DEFAULT,
+                storage_options,
                 if_not_exists,
             };
             if foreign {
@@ -8622,7 +8629,7 @@ impl<'a> Parser<'a> {
             loop {
                 if self.eat_ident("with")? {
                     self.expect_op("(")?;
-                    storage_options = self.relation_storage_options()?;
+                    storage_options = self.written_reloptions()?;
                     self.expect_op(")")?;
                 } else if self.eat_ident("using")? {
                     let method = self.any_ident("table access method")?;
@@ -8857,7 +8864,7 @@ impl<'a> Parser<'a> {
         loop {
             if self.eat_ident("with")? {
                 self.expect_op("(")?;
-                storage_options = self.relation_storage_options()?;
+                storage_options = self.written_reloptions()?;
                 self.expect_op(")")?;
             } else if self.eat_ident("using")? {
                 let method = self.any_ident("table access method")?;
@@ -10002,88 +10009,23 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// PostgreSQL's `parse_int` for an option without units: `strtol` with base
-/// 0 (decimal, `0x` hexadecimal or `0` octal), or a decimal fraction or
-/// exponent rounded half to even, surrounded by optional whitespace.
-fn parse_int_option(text: &str) -> Option<i32> {
-    let is_space = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n' | b'\r' | b'\x0B' | b'\x0C');
-    let bytes = text.as_bytes();
-    let mut at = bytes
-        .iter()
-        .position(|byte| !is_space(*byte))
-        .unwrap_or(bytes.len());
-    let start = at;
-    let negative = match bytes.get(at) {
-        Some(b'-') => {
-            at += 1;
-            true
-        }
-        Some(b'+') => {
-            at += 1;
-            false
-        }
-        _ => false,
-    };
-    let (radix, digits_at) = match (bytes.get(at), bytes.get(at + 1), bytes.get(at + 2)) {
-        (Some(b'0'), Some(b'x' | b'X'), Some(digit)) if digit.is_ascii_hexdigit() => (16, at + 2),
-        (Some(b'0'), _, _) => (8, at),
-        _ => (10, at),
-    };
-    let mut end = digits_at;
-    let mut value: i128 = 0;
-    let mut overflow = false;
-    while let Some(digit) = bytes
-        .get(end)
-        .and_then(|byte| char::from(*byte).to_digit(radix))
-    {
-        value = value * i128::from(radix) + i128::from(digit);
-        overflow |= value > i128::from(i64::MAX);
-        end += 1;
-    }
-    let mut rounded = if negative { -value } else { value };
-    if matches!(bytes.get(end), Some(b'.' | b'e' | b'E')) || overflow {
-        // strtod: digits, an optional fraction and an optional exponent.
-        let mut float_end = at;
-        while bytes.get(float_end).is_some_and(u8::is_ascii_digit) {
-            float_end += 1;
-        }
-        let integer_digits = float_end - at;
-        if bytes.get(float_end) == Some(&b'.') {
-            float_end += 1;
-            while bytes.get(float_end).is_some_and(u8::is_ascii_digit) {
-                float_end += 1;
-            }
-        }
-        if float_end - at == usize::from(integer_digits == 0) {
-            return None;
-        }
-        if matches!(bytes.get(float_end), Some(b'e' | b'E')) {
-            let mut exponent = float_end + 1;
-            if matches!(bytes.get(exponent), Some(b'+' | b'-')) {
-                exponent += 1;
-            }
-            if bytes.get(exponent).is_some_and(u8::is_ascii_digit) {
-                while bytes.get(exponent).is_some_and(u8::is_ascii_digit) {
-                    exponent += 1;
-                }
-                float_end = exponent;
-            }
-        }
-        let parsed: f64 = text[start..float_end].parse().ok()?;
-        if !parsed.is_finite() {
-            return None;
-        }
-        let parsed = parsed.round_ties_even();
-        if parsed.abs() > 1e30 {
-            return None;
-        }
-        rounded = parsed as i128;
-        end = float_end;
-    } else if end == digits_at && radix != 8 {
-        return None;
-    }
-    if !bytes[end..].iter().all(|byte| is_space(*byte)) {
-        return None;
-    }
-    i32::try_from(rounded).ok()
+/// The name `TypeNameToString` gives a type spelled by a keyword, as a
+/// storage parameter value written as a type name reads.
+fn keyword_type_name(word: &str) -> Option<&'static str> {
+    Some(match word {
+        "int" | "integer" => "pg_catalog.int4",
+        "smallint" => "pg_catalog.int2",
+        "bigint" => "pg_catalog.int8",
+        "real" => "pg_catalog.float4",
+        "float" => "pg_catalog.float8",
+        "dec" | "decimal" | "numeric" => "pg_catalog.numeric",
+        "boolean" => "pg_catalog.bool",
+        "char" | "character" | "nchar" => "pg_catalog.bpchar",
+        "varchar" => "pg_catalog.varchar",
+        "bit" => "pg_catalog.bit",
+        "time" => "pg_catalog.time",
+        "timestamp" => "pg_catalog.timestamp",
+        "interval" => "pg_catalog.interval",
+        _ => return None,
+    })
 }

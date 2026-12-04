@@ -3247,6 +3247,10 @@ pub(crate) fn dispatch<'a>(
                         None => -1,
                     },
                 };
+                // The invalid type, as a dropped column's `atttypid`.
+                if o == 0 {
+                    return Ok(Datum::Text("-"));
+                }
                 let modifier = eval_full(args[1], arena, params, row, hooks)?;
                 // A NULL modifier means "no modifier", not a NULL result. An
                 // explicit -1 still marks the modifier as given, which makes

@@ -2343,7 +2343,18 @@ fn create_table_kind(
             }
         }
     };
-    def.storage_options = crate::storage::TableStorageOptions::created(statement.storage_options);
+    def.storage_options = match crate::storage::TableStorageOptions::created(
+        statement.storage_options.written,
+        def.partition.is_partitioned(),
+        def.has_toast
+            || def
+                .columns()
+                .iter()
+                .any(|column| column.ctype.typlen() == -1),
+    ) {
+        Ok(options) => options,
+        Err(error) => return sql_fail(error),
+    };
     def.tablespace = match resolve_relation_tablespace(storage, statement.tablespace, txn.txid) {
         Ok(tablespace) => tablespace,
         Err(error) => return sql_fail(error),
@@ -54971,6 +54982,11 @@ pub(crate) fn validate_routine_body(
                         &arguments[..argument_count],
                         body_inputs,
                         |parser| super::type_inputs::validate_restored(parser, storage, txn.txid),
+                        |statement| {
+                            super::query::expand_outer_table_stars(
+                                statement, storage, txn.txid, arena,
+                            )
+                        },
                     )
                 })?;
                 // A SQL-standard body is part of the statement, so PostgreSQL
@@ -54982,9 +54998,23 @@ pub(crate) fn validate_routine_body(
                         .iter()
                         .any(|argument| argument.polymorphic_type().is_some())
                 {
-                    crate::sql::error_position::with_analysis_in(body_text, || {
-                        super::query::analyse_routine_program(&program, storage, txn.txid, arena)
-                    })?;
+                    // A `RETURN` expression is analysed in the query written
+                    // around it; its errors point into the statement's copy.
+                    let copy = [crate::sql::error_position::SourceCopy {
+                        address: program.source.as_ptr() as usize
+                            + (program.source.len() - body_text.len()),
+                        len: body_text.len(),
+                        at: 0,
+                    }];
+                    crate::sql::error_position::with_analysis_of_parsed(
+                        body_text,
+                        Some(&copy),
+                        || {
+                            super::query::analyse_routine_program(
+                                &program, storage, txn.txid, arena,
+                            )
+                        },
+                    )?;
                 }
                 if let super::query::RoutineResultContract::Returns(declared) = sql_result {
                     check_created_sql_routine_result(
@@ -55093,6 +55123,11 @@ pub(crate) fn validate_routine_body(
                         &arguments[..argument_count],
                         body_inputs,
                         |parser| super::type_inputs::validate_restored(parser, storage, txn.txid),
+                        |statement| {
+                            super::query::expand_outer_table_stars(
+                                statement, storage, txn.txid, arena,
+                            )
+                        },
                     )
                 })?;
                 if let super::query::RoutineResultContract::Returns(declared) = sql_result {
@@ -55213,6 +55248,11 @@ pub(crate) fn validate_routine_body(
                         &arguments[..argument_count],
                         body_inputs,
                         |parser| super::type_inputs::validate_restored(parser, storage, txn.txid),
+                        |statement| {
+                            super::query::expand_outer_table_stars(
+                                statement, storage, txn.txid, arena,
+                            )
+                        },
                     )
                 })?;
                 if let super::query::RoutineResultContract::Returns(declared) = sql_result {
@@ -55275,7 +55315,7 @@ pub(crate) fn create_routine(
         name,
         arguments,
         argument_count,
-        parameters,
+        mut parameters,
         kind,
         result_columns,
         result_column_count,
@@ -55300,6 +55340,45 @@ pub(crate) fn create_routine(
         mut dependencies,
         creation_path,
     } = validated;
+    // An SQL-standard body keeps the enum members its literals named when it
+    // was created, as PostgreSQL's parsed body keeps their identities.
+    let bound_body;
+    let (body_text, body_inputs) = if body_kind == crate::storage::RoutineBodyKind::String {
+        (body_text, body_inputs)
+    } else {
+        bound_body = match super::enum_values::bind_routine_body::<ROUTINE_SQL_MAX>(
+            body_kind,
+            body_text,
+            routine.name.name,
+            &arguments[..argument_count],
+            storage,
+            txn.txid,
+            &mut dependencies,
+            arena,
+        ) {
+            Ok(bound) => bound,
+            Err(error) => return sql_fail(error),
+        };
+        let kind = match body_kind.bound_sql_kind() {
+            Ok(kind) => kind,
+            Err(error) => return sql_fail(error),
+        };
+        let inputs = match super::type_inputs::rebase(
+            body_text,
+            bound_body.as_str(),
+            kind,
+            body_inputs,
+            |name| {
+                Ok(super::query::captured_type_oid(name, dependencies.view())
+                    .or_else(|| super::type_inputs::target_oid(storage, txn.txid, name)))
+            },
+            arena,
+        ) {
+            Ok(inputs) => inputs,
+            Err(error) => return sql_fail(error),
+        };
+        (bound_body.as_str(), inputs)
+    };
     let input_sources = match arena.alloc_slice_with(routine.arguments.len() + 1, |_| {
         crate::storage::StoredInputSource {
             section: crate::storage::StoredInputSection::RoutineBody,
@@ -55320,19 +55399,64 @@ pub(crate) fn create_routine(
         },
     };
     for (index, argument) in routine.arguments.iter().enumerate() {
-        let text = argument.mode.default_text().unwrap_or("");
-        let inputs = if text.is_empty() {
-            &[][..]
-        } else {
-            match super::type_inputs::bindings_for_active_source(text, arena) {
-                Ok(Some(inputs)) => inputs,
-                Ok(None) => &[],
+        let Some(text) = argument.mode.default_text() else {
+            input_sources[index + 1] = crate::storage::StoredInputSource {
+                section: crate::storage::StoredInputSection::ParameterDefault(index as u16),
+                sql: "",
+                bindings: &[],
+            };
+            continue;
+        };
+        let inputs = match super::type_inputs::bindings_for_active_source(text, arena) {
+            Ok(Some(inputs)) => inputs,
+            Ok(None) => &[],
+            Err(error) => return sql_fail(error),
+        };
+        // A default keeps the enum members its literals named, as
+        // PostgreSQL's stored default expression does.
+        let parameter = &mut parameters[index];
+        let bound =
+            match storage
+                .routine_type_oid(parameter.ctype, parameter.user_type, txn.txid)
+                .ok_or_else(|| {
+                    sql_err!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "routine parameter type does not exist"
+                    )
+                })
+                .and_then(|target| {
+                    super::enum_values::bind_routine_default::<
+                        { crate::storage::ROUTINE_DEFAULT_MAX },
+                    >(text, target, storage, txn.txid, &mut dependencies, arena)
+                }) {
+                Ok(bound) => bound,
                 Err(error) => return sql_fail(error),
-            }
+            };
+        parameter.mode = parameter.mode.with_default(bound);
+        let Some(stored) = parameters[index].mode.default_sql() else {
+            continue;
+        };
+        let stored = match arena.alloc_str(stored) {
+            Ok(stored) => stored,
+            Err(_) => return sql_fail(arena_full()),
+        };
+        let inputs = match super::type_inputs::rebase(
+            text,
+            stored,
+            super::parser::StoredSqlKind::Expression,
+            inputs,
+            |name| {
+                Ok(super::query::captured_type_oid(name, dependencies.view())
+                    .or_else(|| super::type_inputs::target_oid(storage, txn.txid, name)))
+            },
+            arena,
+        ) {
+            Ok(inputs) => inputs,
+            Err(error) => return sql_fail(error),
         };
         input_sources[index + 1] = crate::storage::StoredInputSource {
             section: crate::storage::StoredInputSection::ParameterDefault(index as u16),
-            sql: text,
+            sql: stored,
             bindings: inputs,
         };
     }
@@ -59008,9 +59132,7 @@ fn alter_action_support(action: &AlterAction<'_>) -> (&'static str, bool, bool, 
             false,
             false,
         ),
-        AlterAction::SetStorageOptions(_) | AlterAction::SetViewOptions { .. } => {
-            ("SET", true, true, false)
-        }
+        AlterAction::SetStorageOptions(_) => ("SET", true, true, false),
         AlterAction::ResetStorageOptions(_) => ("RESET", true, true, false),
         AlterAction::SetInheritance { inherit, .. } => (
             if *inherit { "INHERIT" } else { "NO INHERIT" },
@@ -59035,14 +59157,6 @@ fn alter_action_support(action: &AlterAction<'_>) -> (&'static str, bool, bool, 
         AlterAction::AttachPartition { .. } => ("ATTACH PARTITION", false, false, false),
         AlterAction::DetachPartition { .. } => ("DETACH PARTITION", false, false, false),
     }
-}
-
-fn unrecognized_relation_parameter(name: &str) -> SqlError {
-    sql_err!(
-        sqlstate::INVALID_PARAMETER_VALUE,
-        "unrecognized parameter \"{}\"",
-        name
-    )
 }
 
 /// A NOT NULL constraint CREATE TABLE declares on a column or the table.
@@ -59314,16 +59428,6 @@ fn reset_access_method(definition: &TableDefBuilder) -> crate::storage::TableAcc
     }
 }
 
-/// The first view option of a `SET (...)` list, which a table or
-/// materialized view does not have.
-fn first_view_option_name(options: &[crate::sql::ast::ViewOption]) -> &'static str {
-    match options.first().map(|option| option.name()) {
-        Some(crate::sql::ast::ViewOptionName::SecurityInvoker) => "security_invoker",
-        Some(crate::sql::ast::ViewOptionName::SecurityBarrier) => "security_barrier",
-        Some(crate::sql::ast::ViewOptionName::CheckOption) | None => "check_option",
-    }
-}
-
 /// Rejects, before any of them runs, the first subcommand PostgreSQL does
 /// not perform on a relation of `kind`.
 pub(crate) fn require_alter_actions_supported(
@@ -59331,6 +59435,7 @@ pub(crate) fn require_alter_actions_supported(
     kind: AlterRelationKind,
     relation: &str,
 ) -> Result<(), SqlError> {
+    let mut persistence_changes = 0usize;
     for action in actions {
         let (name, view, materialized_view, foreign_table) = alter_action_support(action);
         let supported = match kind {
@@ -59367,8 +59472,22 @@ pub(crate) fn require_alter_actions_supported(
                 relation
             ));
         }
+        if matches!(action, AlterAction::SetPersistence(_)) {
+            persistence_changes += 1;
+            if persistence_changes > 1 {
+                return Err(persistence_set_twice());
+            }
+        }
     }
     Ok(())
+}
+
+/// `ATPrepCmd`: one statement changes a relation's persistence at most once.
+fn persistence_set_twice() -> SqlError {
+    sql_err!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "cannot change persistence setting twice"
+    )
 }
 
 /// Runs `ALTER TABLE` subcommands PostgreSQL permits on a view, after
@@ -59414,15 +59533,23 @@ pub(crate) fn alter_view_table_actions(
                 ));
             }
             // Resetting a parameter a view lacks changes nothing.
-            AlterAction::ResetStorageOptions(names) => {
+            AlterAction::ResetStorageOptions(written) => {
+                if let Err(error) = crate::storage::reloptions::check_reset_values(written.written)
+                {
+                    return sql_fail(error);
+                }
                 let mut options = [ViewOptionName::SecurityInvoker; 3];
                 let mut count = 0;
-                for (named, option) in [
-                    (names.security_invoker, ViewOptionName::SecurityInvoker),
-                    (names.security_barrier, ViewOptionName::SecurityBarrier),
-                    (names.check_option, ViewOptionName::CheckOption),
+                for (name, option) in [
+                    ("security_invoker", ViewOptionName::SecurityInvoker),
+                    ("security_barrier", ViewOptionName::SecurityBarrier),
+                    ("check_option", ViewOptionName::CheckOption),
                 ] {
-                    if named {
+                    if written
+                        .written
+                        .iter()
+                        .any(|entry| entry.namespace.is_none() && entry.name == name)
+                    {
                         options[count] = option;
                         count += 1;
                     }
@@ -59435,14 +59562,16 @@ pub(crate) fn alter_view_table_actions(
                     Err(_) => return sql_fail(super::query::arena_full_pub()),
                 }
             }
-            AlterAction::SetViewOptions { options, storage } if storage.is_empty() => {
-                AlterViewAction::SetOptions(options)
-            }
-            AlterAction::SetStorageOptions(storage)
-            | AlterAction::SetViewOptions { storage, .. } => {
-                return sql_fail(unrecognized_relation_parameter(
-                    storage.first_name().unwrap_or("fillfactor"),
-                ));
+            AlterAction::SetStorageOptions(written) => {
+                let (options, count) =
+                    match crate::storage::reloptions::view_options(written.written) {
+                        Ok(options) => options,
+                        Err(error) => return sql_fail(error.into_sql()),
+                    };
+                match arena.alloc_slice_copy(&options[..count]) {
+                    Ok(options) => AlterViewAction::SetOptions(options),
+                    Err(_) => return sql_fail(super::query::arena_full_pub()),
+                }
             }
             // Identity subcommands reach their columns, which on a view are
             // never NOT NULL and never identities.
@@ -63129,6 +63258,7 @@ fn create_table_as_rows<'a>(
     written: &[(&'a str, &'a crate::sql::ast::MaterializedCte<'a>)],
 ) -> Result<&'a [&'a [u8]], SqlError> {
     let (sel, _) = crate::sql::parser::parse_query_with_parameters(sql, variables, arena)?;
+    let sel = super::query::expand_outer_query_stars(sel, storage, txid, arena)?;
     let live_sequence = crate::sql::sequence::SeqEval::new(storage, seq_session, txid);
     let (sel, _maintenance) = match materialized {
         Some((path, dependencies)) => (
@@ -63419,7 +63549,6 @@ pub(crate) fn create_table_as<'a>(
         Ok(tablespace) => tablespace,
         Err(error) => return sql_fail(error),
     };
-    def.storage_options = crate::storage::TableStorageOptions::created(storage_options);
     def.n_columns = n_cols;
     for i in 0..n_cols {
         let Some((ctype, user_type)) = catalog_column_type(storage, txn.txid, columns[i].type_oid)
@@ -63474,6 +63603,16 @@ pub(crate) fn create_table_as<'a>(
     if let Err(error) = def.attributes.initialize(def.n_columns) {
         return sql_fail(error);
     }
+    def.storage_options = match crate::storage::TableStorageOptions::created(
+        storage_options.written,
+        false,
+        def.columns()
+            .iter()
+            .any(|column| column.ctype.typlen() == -1),
+    ) {
+        Ok(options) => options,
+        Err(error) => return sql_fail(error),
+    };
     // CREATE TABLE AS runs its query before the table exists: its catalog
     // reads see the catalog as the statement began, as PostgreSQL's snapshot
     // does. A materialized view, like PostgreSQL's, is created first.
@@ -63802,7 +63941,9 @@ pub fn refresh_materialized_view(
     };
     let _owner = super::eval::funcs::system::enter_current_user(owner);
     let path = storage.compute_path(matview.creation_path.as_str(), owner.as_str(), txn.txid);
-    let select = match crate::sql::parser::parse_query(sql, arena) {
+    let select = match crate::sql::parser::parse_query(sql, arena)
+        .and_then(|select| super::query::expand_outer_query_stars(select, storage, txn.txid, arena))
+    {
         Ok(select) => select,
         Err(error) => return sql_fail(error),
     };
@@ -64756,17 +64897,18 @@ pub fn alter_sequence(
         if_exists,
         action,
     } = command;
-    let slot = match resolve_sequence(storage, name, txn.txid) {
+    let options = matches!(action, crate::sql::ast::AlterSequenceAction::Options(_));
+    let slot = match alter_sequence_target(storage, name, options, txn.txid) {
         Ok(Some(slot)) => slot,
         Ok(None) if if_exists => {
             responder.notice(
                 crate::sql::eval::sqlstate::SUCCESSFUL_COMPLETION,
-                stack_format!(128, "sequence \"{}\" does not exist, skipping", name.name).as_str(),
+                stack_format!(128, "relation \"{}\" does not exist, skipping", name.name).as_str(),
             )?;
             responder.command_complete("ALTER SEQUENCE")?;
             return sql_ok();
         }
-        Ok(None) => return sql_fail(undefined_kind("sequence", name.name)),
+        Ok(None) => return sql_fail(undefined_kind("relation", name.name)),
         Err(e) => return sql_fail(e),
     };
     if let Err(error) = storage.require_owner(
@@ -64779,6 +64921,35 @@ pub fn alter_sequence(
     ) {
         return sql_fail(error);
     }
+    // `ATSimplePermissions`: a sequence takes only a persistence action.
+    let action = match action {
+        crate::sql::ast::AlterSequenceAction::TableActions(actions) => {
+            let mut persistence = None;
+            for table_action in actions {
+                match table_action {
+                    AlterAction::SetPersistence(_) if persistence.is_some() => {
+                        return sql_fail(persistence_set_twice());
+                    }
+                    AlterAction::SetPersistence(chosen) => persistence = Some(*chosen),
+                    _ => {
+                        return sql_fail(crate::sql::eval::with_detail(
+                            sql_err!(
+                                sqlstate::WRONG_OBJECT_TYPE,
+                                "ALTER action {} cannot be performed on relation \"{}\"",
+                                alter_action_support(table_action).0,
+                                name.name
+                            ),
+                            format_args!("This operation is not supported for sequences."),
+                        ));
+                    }
+                }
+            }
+            crate::sql::ast::AlterSequenceAction::SetPersistence(
+                persistence.expect("the parser keeps at least one subcommand"),
+            )
+        }
+        action => action,
+    };
     let prior = storage.sequence_for(slot, txn.txid);
     let base = SeqSpec {
         data_type: prior.data_type,
@@ -64854,6 +65025,9 @@ pub fn alter_sequence(
         }
         crate::sql::ast::AlterSequenceAction::SetPersistence(_) => {
             (prior.schema, prior.name, None, false, false)
+        }
+        crate::sql::ast::AlterSequenceAction::TableActions(_) => {
+            unreachable!("table subcommands were checked above")
         }
     };
     let (spec, restart) = match options {
@@ -71151,6 +71325,17 @@ pub fn alter_type(
                 storage.rollback_enum_alter(prior);
                 return sql_fail(e);
             }
+            if let Err(error) = respell_routine_enum_member(
+                storage,
+                wal,
+                txn,
+                current.creation(),
+                member_index,
+                to,
+                arena,
+            ) {
+                return sql_fail(error);
+            }
         }
         A::AddAttribute(_)
         | A::DropAttribute { .. }
@@ -71165,6 +71350,139 @@ pub fn alter_type(
     }
     responder.command_complete("ALTER TYPE")?;
     sql_ok()
+}
+
+/// `ALTER TYPE ... RENAME VALUE`: the SQL-standard routine bodies whose
+/// literals are bound to the member spell its new label, so they keep
+/// naming the member, as PostgreSQL's parsed bodies keep its identity.
+fn respell_routine_enum_member(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    creation: crate::storage::TypeCreation,
+    member: usize,
+    label: &str,
+    arena: &Arena,
+) -> Result<(), SqlError> {
+    for slot in 0..storage.routine_count() {
+        let routine = storage.routine(slot);
+        if routine.database != storage.current_database_oid() || !routine.visible_to(txn.txid) {
+            continue;
+        }
+        let routine = storage.routine_for(slot, txn.txid);
+        let mut dependencies = storage.snapshot_routine_dependencies_for(slot, txn.txid, arena)?;
+        let rename = |text: &str| {
+            super::enum_values::rename_bound_member::<ROUTINE_SQL_MAX>(
+                text,
+                dependencies.view(),
+                creation,
+                member,
+                label,
+                arena,
+            )
+        };
+        let body = if routine.body_kind == crate::storage::RoutineBodyKind::String {
+            None
+        } else {
+            rename(routine.body.as_str())?
+        };
+        let mut parameters = routine.parameters;
+        let mut renamed = body.is_some();
+        for parameter in &mut parameters[..routine.parameter_count] {
+            let Some(default) = parameter.mode.default_sql() else {
+                continue;
+            };
+            let Some(respelled) = rename(default)? else {
+                continue;
+            };
+            let respelled =
+                StackStr::<{ crate::storage::ROUTINE_DEFAULT_MAX }>::from_str(respelled.as_str());
+            if respelled.is_truncated() {
+                return Err(sql_err!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "routine parameter default exceeds {} bytes",
+                    crate::storage::ROUTINE_DEFAULT_MAX
+                ));
+            }
+            parameter.mode = parameter.mode.with_default(respelled);
+            renamed = true;
+        }
+        if !renamed {
+            continue;
+        }
+        let original = routine;
+        let definition = crate::storage::RoutineDefinition {
+            arguments: routine.arguments,
+            argument_count: routine.argument_count,
+            parameters,
+            parameter_count: routine.parameter_count,
+            kind: routine.kind,
+            result_columns: routine.result_columns,
+            result_column_count: routine.result_column_count,
+            language: routine.language,
+            attributes: routine.attributes,
+            configs: routine.configs,
+            config_count: routine.config_count,
+            body_kind: routine.body_kind,
+            body: body.unwrap_or(routine.body),
+            creation_path: routine.creation_path,
+        };
+        let inputs = storage.relocate_stored_type_inputs(
+            dependencies.type_inputs(),
+            |section| match section {
+                crate::storage::StoredInputSection::RoutineBody => Some((
+                    original.body.as_str(),
+                    definition.body.as_str(),
+                    definition.body_kind.bound_sql_kind().ok()?,
+                )),
+                crate::storage::StoredInputSection::ParameterDefault(index) => Some((
+                    original
+                        .parameters
+                        .get(usize::from(index))?
+                        .mode
+                        .default_sql()?,
+                    definition
+                        .parameters
+                        .get(usize::from(index))?
+                        .mode
+                        .default_sql()?,
+                    super::parser::StoredSqlKind::Expression,
+                )),
+                _ => None,
+            },
+            dependencies.view(),
+            arena,
+        )?;
+        dependencies.set_type_inputs(inputs);
+        let prior = storage.replace_routine(
+            storage.prepare_routine_edit(slot, txn.txid)?,
+            definition,
+            crate::storage::RoutineDependencies::Replace(dependencies.view()),
+            txn.txid,
+        )?;
+        let definition = storage.routine_for(slot, txn.txid);
+        let lsn = storage.bump_lsn();
+        let staged = {
+            let dependencies = storage.routine_dependencies_for(slot, txn.txid);
+            wal.stage_reserved(
+                txn.txid,
+                lsn,
+                &WalOp::CreateRoutine {
+                    identity: storage.routine_position(slot),
+                    definition: &definition,
+                    dependencies: crate::wal::WalStoredQueryDependencies::Captured(
+                        dependencies.view(),
+                    ),
+                },
+            )
+        };
+        if let Err(error) = staged {
+            storage.finish_routine_change(prior, crate::storage::CatalogDdlDecision::Rollback);
+            return Err(error);
+        }
+        txn.record_routine_change(storage, prior)?;
+    }
+    Ok(())
 }
 
 fn alter_composite_type(
@@ -73137,6 +73455,56 @@ fn compute_add_value_sort(
 /// Resolves a name to a live sequence slot. A relation that exists but is not a
 /// sequence is a type error (42809); a missing relation is `Ok(None)` so the
 /// caller can apply IF EXISTS.
+/// `ALTER SEQUENCE`'s target, `None` when no relation has the name. An
+/// option change opens another kind of relation as a sequence and fails
+/// there; every other action finds it is not a sequence.
+fn alter_sequence_target(
+    storage: &Storage,
+    name: &QualName,
+    options: bool,
+    txid: u32,
+) -> Result<Option<usize>, SqlError> {
+    use crate::storage::StoredRelKind;
+    if let Some(slot) = storage.sequence_on_path(name.schema, name.name, txid) {
+        return Ok(Some(slot));
+    }
+    let Some((schema, kind)) = storage.classify_relation(name.schema, name.name, txid) else {
+        return Ok(None);
+    };
+    if !options {
+        return Err(sql_err!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"{}\" is not a sequence",
+            name.name
+        ));
+    }
+    let kinds = match kind {
+        StoredRelKind::Table => {
+            let partitioned = storage
+                .find_visible(schema.as_str(), name.name, txid)
+                .is_some_and(|slot| storage.table_def(slot, txid).partition.is_partitioned());
+            if partitioned {
+                "partitioned tables"
+            } else {
+                "tables"
+            }
+        }
+        StoredRelKind::View => "views",
+        StoredRelKind::Matview => "materialized views",
+        StoredRelKind::Index => "indexes",
+        StoredRelKind::ForeignTable => "foreign tables",
+        StoredRelKind::Sequence => "sequences",
+    };
+    Err(crate::sql::eval::with_detail(
+        sql_err!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "cannot open relation \"{}\"",
+            name.name
+        ),
+        format_args!("This operation is not supported for {kinds}."),
+    ))
+}
+
 fn resolve_sequence(
     storage: &Storage,
     name: &QualName,
@@ -76246,8 +76614,8 @@ pub(crate) fn index_build_counts_table(storage: &Storage, table: usize, txid: u3
     storage
         .table_def(table, txid)
         .storage_options
-        .autovacuum_enabled
-        .is_none_or(|(enabled, _)| enabled)
+        .autovacuum_enabled()
+        .is_none_or(|enabled| enabled)
 }
 
 /// Visits each row an index build reads: its row identifier, values and
@@ -76331,8 +76699,9 @@ fn for_each_index_build_row(
 /// updated, deleted or rolled-back row's tuple in place until a vacuum, and
 /// a vacuum lets later rows reuse its line pointers).
 fn heap_layout_known(storage: &Storage, table_index: usize, txid: u32, rows: Option<u64>) -> bool {
-    let committed = storage.relation_cumulative_statistics(table_index);
-    let pending = storage.relation_transaction_statistics(txid, table_index);
+    let relation = storage.select_relation(table_index);
+    let committed = storage.relation_cumulative_statistics(relation);
+    let pending = storage.relation_transaction_statistics(txid, relation);
     committed.n_tup_upd == 0
         && committed.n_tup_del == 0
         && committed.n_dead_tup == 0
@@ -84691,6 +85060,7 @@ fn copy_out_rows(
     }
     begin_copy_out(&fmt, &names[..n], responder).map_err(&mut wire)?;
     let sel = crate::sql::parser::parse_query(sql, arena)?;
+    let sel = super::query::expand_outer_query_stars(sel, storage, txid, arena)?;
     let sel = super::query::expand_ctes_exec(sel, storage, txid, arena, params, &[])?;
     let fmt = &fmt;
     let mut count = 0u64;
@@ -86316,7 +86686,9 @@ fn describe_joined_returning<'a>(
         super::query::expand_from_schema(from, storage, txid, arena)
     };
     let from = scope_from(&[])?;
-    let scope = super::query::QueryScope::resolve_schema(storage, from, txid, arena, None)?;
+    let mut scope = super::query::QueryScope::resolve_schema(storage, from, txid, arena, None)?;
+    // `old` and `new` name the target's images in every nested query too.
+    scope.set_target_aliases(&[returning.old_name(), returning.new_name()], arena)?;
     let output_alias = |item: &SelectItem<'a>| {
         let mut alias = None;
         let mut conflicting = false;
@@ -87675,9 +88047,10 @@ fn merge_target<'a>(
     };
     let mut k = 0usize;
     for &leaf in leaves {
+        let selected = storage.select_relation(leaf);
         if let Err(error) = storage.record_relation_scan(
             txn.txid,
-            leaf,
+            selected,
             None,
             0,
             crate::sql::datetime::now_micros(),
@@ -87688,7 +88061,7 @@ fn merge_target<'a>(
             if let Some(home) = storage.visible_row_home(leaf, rowid, state, txn.txid)?
                 && k < ids.len()
             {
-                storage.record_relation_tuple_read(txn.txid, leaf, None)?;
+                storage.record_relation_tuple_read(txn.txid, selected, None)?;
                 ids[k] = rowid;
                 tables[k] = leaf;
                 selected_rows[k] = Some(PhysicalRow::local(leaf, rowid, home.snapshot()));
@@ -91823,11 +92196,11 @@ pub(crate) fn instead_of_view_dml<'a>(
                 crate::sql::exec::DescriptionTarget::Wire,
             )
         } else {
-            super::query::describe_catalog_items_as(
-                returning.items,
-                Some(crate::storage::RelationDefinition::from_definition(&def)),
+            describe_returning_items(
+                returning,
+                Some(&def),
                 alias,
-                storage,
+                Some(storage),
                 txn.txid,
                 arena,
                 &mut description,
@@ -104780,10 +105153,20 @@ fn alter_table_relation(
                     new_def.columns[column].identity_always = *always;
                 }
                 AlterAction::SetStorageOptions(options) => {
-                    new_def.storage_options.set(*options);
+                    new_def.storage_options = match new_def.storage_options.set(
+                        options.written,
+                        new_def.partition.is_partitioned(),
+                        new_def.has_toast,
+                    ) {
+                        Ok(options) => options,
+                        Err(error) => return sql_fail(error),
+                    };
                 }
                 AlterAction::ResetStorageOptions(options) => {
-                    new_def.storage_options.reset(*options);
+                    new_def.storage_options = match new_def.storage_options.reset(options.written) {
+                        Ok(options) => options,
+                        Err(error) => return sql_fail(error),
+                    };
                 }
                 AlterAction::AlterIdentitySequence { column, options } => {
                     let Some(column) = new_def.column_index(column) else {
@@ -105071,11 +105454,6 @@ fn alter_table_relation(
             }
             AlterAction::SetStorageOptions(_) | AlterAction::ResetStorageOptions(_) => {
                 unreachable!("storage options are handled by the metadata-only path")
-            }
-            AlterAction::SetViewOptions { options, .. } => {
-                return sql_fail(unrecognized_relation_parameter(first_view_option_name(
-                    options,
-                )));
             }
             AlterAction::SetInheritance { .. } => {
                 return sql_fail(sql_err!(
@@ -109313,7 +109691,14 @@ fn collect_join_candidates<'a, Definition0: crate::storage::DefinitionBacking>(
     for &leaf in leaves {
         let physical = (*storage.table_def(leaf, txid)).clone();
         storage.record_serializable_read(txid, leaf);
-        storage.record_relation_scan(txid, leaf, None, 0, crate::sql::datetime::now_micros())?;
+        let selected = storage.select_relation(leaf);
+        storage.record_relation_scan(
+            txid,
+            selected,
+            None,
+            0,
+            crate::sql::datetime::now_micros(),
+        )?;
         images.capture_layout(leaf, def, &physical, capture, arena, storage, txid)?;
         let capture_bytes = capture.needs_bytes(storage, table_index, leaf, txid);
         storage.for_each_row_state(
@@ -109322,7 +109707,7 @@ fn collect_join_candidates<'a, Definition0: crate::storage::DefinitionBacking>(
                 let Some(home) = storage.visible_row_home(leaf, rowid, state, txid)? else {
                     return Ok(core::ops::ControlFlow::Continue(()));
                 };
-                storage.record_relation_tuple_read(txid, leaf, None)?;
+                storage.record_relation_tuple_read(txid, selected, None)?;
                 let snapshot = home.snapshot();
                 if capture_bytes {
                     let bytes = storage.row_bytes(leaf, rowid, home, arena)?;
@@ -109800,10 +110185,11 @@ pub(super) fn collect_matches<'a>(
         let statistics = access
             .map(|access| access.statistics(storage))
             .transpose()?;
+        let selected = storage.select_relation(leaf);
         if access.is_none_or(|access| access.scan_executed()) {
             storage.record_relation_scan(
                 txid,
-                leaf,
+                selected,
                 statistics.as_ref(),
                 access.map_or(0, |access| access.index_entries()),
                 crate::sql::datetime::now_micros(),
@@ -109834,7 +110220,7 @@ pub(super) fn collect_matches<'a>(
             if reached_all && let Some(pages) = pages {
                 pages.reach(rowid);
             }
-            storage.record_relation_tuple_read(txid, leaf, statistics.as_ref())?;
+            storage.record_relation_tuple_read(txid, selected, statistics.as_ref())?;
             let snapshot = loc.snapshot();
             if let Some(image) = row_matches(
                 storage,
@@ -110490,7 +110876,14 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
             continue;
         }
         storage.record_serializable_read(txid, leaf);
-        storage.record_relation_scan(txid, leaf, None, 0, crate::sql::datetime::now_micros())?;
+        let selected = storage.select_relation(leaf);
+        storage.record_relation_scan(
+            txid,
+            selected,
+            None,
+            0,
+            crate::sql::datetime::now_micros(),
+        )?;
         let layout = images.capture_layout(leaf, def, &physical, capture, arena, storage, txid)?;
         let capture_bytes = capture.needs_bytes(storage, table_index, leaf, txid);
         storage.for_each_row_state(
@@ -110500,7 +110893,7 @@ fn collect_join_matches<'a, Definition0: crate::storage::DefinitionBacking>(
                 let Some(loc) = storage.visible_row_home(leaf, rowid, state, txid)? else {
                     return Ok(ControlFlow::Continue(()));
                 };
-                storage.record_relation_tuple_read(txid, leaf, None)?;
+                storage.record_relation_tuple_read(txid, selected, None)?;
                 // Consume-in-place, as in row_matches: the joined-row probe reads
                 // this row's values only while it runs.
                 let snapshot = loc.snapshot();
@@ -110878,12 +111271,19 @@ fn collect_planned_join<'a, Definition0: crate::storage::DefinitionBacking>(
     for (member, &leaf) in leaves.iter().enumerate() {
         let physical = (*storage.table_def(leaf, txid)).clone();
         storage.record_serializable_read(txid, leaf);
-        storage.record_relation_scan(txid, leaf, None, 0, crate::sql::datetime::now_micros())?;
+        let selected = storage.select_relation(leaf);
+        storage.record_relation_scan(
+            txid,
+            selected,
+            None,
+            0,
+            crate::sql::datetime::now_micros(),
+        )?;
         let layout = images.capture_layout(leaf, def, &physical, capture, arena, storage, txid)?;
         let capture_bytes = capture.needs_bytes(storage, table_index, leaf, txid);
         let counts = &mut target_scan[member];
         for_each_physical_row(storage, leaf, txid, arena, &mut |rowid, home| {
-            storage.record_relation_tuple_read(txid, leaf, None)?;
+            storage.record_relation_tuple_read(txid, selected, None)?;
             let snapshot = home.snapshot();
             let row_mark = arena.mark();
             let bytes = storage.row_bytes(leaf, rowid, home, arena)?;
@@ -110956,15 +111356,10 @@ fn collect_planned_join<'a, Definition0: crate::storage::DefinitionBacking>(
     let mut source_scan = MergeScanCounts::default();
     let mut sources = 0usize;
     storage.record_serializable_read(txid, source_slot);
-    storage.record_relation_scan(
-        txid,
-        source_slot,
-        None,
-        0,
-        crate::sql::datetime::now_micros(),
-    )?;
+    let selected = storage.select_relation(source_slot);
+    storage.record_relation_scan(txid, selected, None, 0, crate::sql::datetime::now_micros())?;
     for_each_physical_row(storage, source_slot, txid, arena, &mut |rowid, home| {
-        storage.record_relation_tuple_read(txid, source_slot, None)?;
+        storage.record_relation_tuple_read(txid, selected, None)?;
         let mark = arena.mark();
         let bytes = storage.row_bytes(source_slot, rowid, home, arena)?;
         let mut values = [Datum::Null; MAX_COLUMNS];
@@ -111416,7 +111811,14 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
             continue;
         }
         storage.record_serializable_read(txid, leaf);
-        storage.record_relation_scan(txid, leaf, None, 0, crate::sql::datetime::now_micros())?;
+        let selected = storage.select_relation(leaf);
+        storage.record_relation_scan(
+            txid,
+            selected,
+            None,
+            0,
+            crate::sql::datetime::now_micros(),
+        )?;
         let layout = images.capture_layout(leaf, def, &physical, capture, arena, storage, txid)?;
         let capture_bytes = capture.needs_bytes(storage, table_index, leaf, txid);
         storage.for_each_row_state(
@@ -111426,7 +111828,7 @@ fn collect_join_matches_with_transition<'a, Definition0: crate::storage::Definit
                 let Some(loc) = storage.visible_row_home(leaf, rowid, state, txid)? else {
                     return Ok(ControlFlow::Continue(()));
                 };
-                storage.record_relation_tuple_read(txid, leaf, None)?;
+                storage.record_relation_tuple_read(txid, selected, None)?;
                 let snapshot = loc.snapshot();
                 let mut joined = None;
                 let found = storage.with_row_bytes(leaf, rowid, loc, |bytes| {

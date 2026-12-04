@@ -134,6 +134,7 @@ impl SqlSource {
                     ),
                     None => type_inputs::validate_restored(parser, storage, transaction),
                 },
+                |statement| query::expand_outer_table_stars(statement, storage, transaction, arena),
             )
         })?;
         let checking = crate::sql::error_context::SqlFunctionFrame {
@@ -1451,6 +1452,7 @@ pub(crate) fn check_inlined_polymorphic_result<'a>(
         _ => return Ok(()),
     };
     let program = query::RoutineFunctionProgram {
+        source: body,
         preceding: &[],
         result: query::RoutineFunctionResult::Query(
             arena.alloc(query).map_err(|_| query::arena_full_pub())?,

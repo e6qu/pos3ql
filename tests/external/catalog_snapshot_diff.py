@@ -634,6 +634,37 @@ def schema_routine_reports(reader, writer, isolation, prefix, record, record_out
             writer.execute(pg_sql.SQL("DROP ROLE IF EXISTS {}").format(pg_sql.Identifier(role)))
 
 
+def statistics_view_reports(reader, writer, isolation, prefix, record):
+    """Statistics views list the statement's catalog rows: a table dropped
+    or renamed after the snapshot keeps its listed row and name."""
+    writer.execute("CREATE TABLE catalog_stat_dropped_diff(id integer PRIMARY KEY)")
+    writer.execute("CREATE TABLE catalog_stat_kept_diff(id integer)")
+    views = (
+        ("tables", "SELECT relname FROM pg_stat_user_tables WHERE relname LIKE 'catalog_stat_%%' ORDER BY relname"),
+        ("all_tables", "SELECT relname, idx_scan IS NULL FROM pg_stat_all_tables WHERE relname LIKE 'catalog_stat_%%' ORDER BY relname"),
+        ("xact_tables", "SELECT relname FROM pg_stat_xact_user_tables WHERE relname LIKE 'catalog_stat_%%' ORDER BY relname"),
+        ("indexes", "SELECT relname, indexrelname FROM pg_stat_user_indexes WHERE relname LIKE 'catalog_stat_%%' ORDER BY indexrelname"),
+        ("io_tables", "SELECT relname, idx_blks_read IS NULL FROM pg_statio_user_tables WHERE relname LIKE 'catalog_stat_%%' ORDER BY relname"),
+        ("io_indexes", "SELECT relname, indexrelname FROM pg_statio_user_indexes WHERE relname LIKE 'catalog_stat_%%' ORDER BY indexrelname"),
+    )
+    reader.execute(f"BEGIN ISOLATION LEVEL {isolation}")
+    try:
+        for name, query in views:
+            record(reader, f"{prefix}.statistics_views.before.{name}", query)
+        writer.execute("DROP TABLE catalog_stat_dropped_diff")
+        writer.execute("ALTER TABLE catalog_stat_kept_diff RENAME TO catalog_stat_renamed_diff")
+        for name, query in views:
+            record(reader, f"{prefix}.statistics_views.after.{name}", query)
+        reader.execute("COMMIT")
+        for name, query in views:
+            record(reader, f"{prefix}.statistics_views.fresh.{name}", query)
+    finally:
+        reader.execute("ROLLBACK")
+        writer.execute("DROP TABLE IF EXISTS catalog_stat_dropped_diff")
+        writer.execute("DROP TABLE IF EXISTS catalog_stat_kept_diff")
+        writer.execute("DROP TABLE IF EXISTS catalog_stat_renamed_diff")
+
+
 def transcript(reader, writer, host, port, user, report_database):
     observed = []
 
@@ -675,6 +706,7 @@ def transcript(reader, writer, host, port, user, report_database):
         schema_sequence_argument_reports(writer, prefix, record, record_outcome)
         schema_composite_lookup_reports(reader, writer, prefix, record)
         schema_sequence_oid_permission_reports(writer, prefix, record, record_outcome)
+        statistics_view_reports(reader, writer, isolation, prefix, record)
         for relation in ("views", "sequences", "view_table_usage", "view_column_usage"):
             record(writer, f"{prefix}.information_types.{relation}",
                    f"SELECT * FROM information_schema.{relation} LIMIT 0")

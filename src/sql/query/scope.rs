@@ -1489,7 +1489,7 @@ impl<'d> QueryScope<'d> {
         });
     }
 
-    pub(super) fn set_target_aliases(
+    pub(crate) fn set_target_aliases(
         &mut self,
         names: &[&'d str],
         arena: &'d Arena,

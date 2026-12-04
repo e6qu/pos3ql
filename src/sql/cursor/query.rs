@@ -441,6 +441,7 @@ impl CursorQuery {
         image: crate::sql::type_inputs::InputImage,
         owner: crate::sql::type_input_plans::Owner,
         validate: impl FnOnce(&crate::sql::parser::Parser<'_>) -> Result<(), SqlError>,
+        analyse: impl for<'x> FnOnce(&'x Stmt<'x>, &'x Arena) -> Result<&'x Stmt<'x>, SqlError>,
     ) -> Result<(), SqlError> {
         // The opening statement stays at the arena's tail.
         self.run_owner = None;
@@ -470,6 +471,7 @@ impl CursorQuery {
             inputs,
             validate,
         )?;
+        let statement = analyse(statement, &self.arena)?;
         // Every cursor opened here is declared, by `DECLARE` or a
         // procedural `OPEN`, and plans for the fraction of its rows
         // `cursor_tuple_fraction` sets as it opens.
@@ -921,6 +923,7 @@ mod tests {
                     crate::sql::type_inputs::InputImage::Admitted,
                     crate::sql::type_input_plans::Owner::Unlocated,
                     |_| Ok(()),
+                    |statement, _| Ok(statement),
                 )
                 .unwrap();
             query.arena.alloc_slice_with(512, |_| 0xccu8).unwrap();
@@ -971,6 +974,7 @@ mod tests {
                 crate::sql::type_inputs::InputImage::Admitted,
                 crate::sql::type_input_plans::Owner::Unlocated,
                 |_| Ok(()),
+                |statement, _| Ok(statement),
             )
         })
         .unwrap();
@@ -1005,6 +1009,7 @@ mod tests {
                 crate::sql::type_inputs::InputImage::Admitted,
                 crate::sql::type_input_plans::Owner::Unlocated,
                 |_| Ok(()),
+                |statement, _| Ok(statement),
             )
         })
         .unwrap();
@@ -1032,6 +1037,7 @@ mod tests {
                     crate::sql::type_inputs::InputImage::Admitted,
                     crate::sql::type_input_plans::Owner::Unlocated,
                     |_| Ok(()),
+                    |statement, _| Ok(statement),
                 )
             })
         })
@@ -1115,6 +1121,7 @@ mod tests {
                 crate::sql::type_inputs::InputImage::Admitted,
                 crate::sql::type_input_plans::Owner::Unlocated,
                 |_| Ok(()),
+                |statement, _| Ok(statement),
             )
         })
         .unwrap();
@@ -1179,6 +1186,7 @@ mod tests {
                 crate::sql::type_inputs::InputImage::Admitted,
                 crate::sql::type_input_plans::Owner::Unlocated,
                 |_| Ok(()),
+                |statement, _| Ok(statement),
             )
         })
         .unwrap();
@@ -1256,6 +1264,7 @@ mod tests {
                     crate::sql::type_inputs::InputImage::Admitted,
                     crate::sql::type_input_plans::Owner::Unlocated,
                     |_| Ok(()),
+                    |statement, _| Ok(statement),
                 )
                 .unwrap();
             query
@@ -1323,7 +1332,8 @@ mod tests {
                     &[],
                     crate::sql::type_inputs::InputImage::Admitted,
                     crate::sql::type_input_plans::Owner::Unlocated,
-                    |_| Ok(())
+                    |_| Ok(()),
+                    |statement, _| Ok(statement),
                 )
                 .unwrap_err()
                 .sqlstate,
@@ -1339,6 +1349,7 @@ mod tests {
                 crate::sql::type_inputs::InputImage::Admitted,
                 crate::sql::type_input_plans::Owner::Unlocated,
                 |_| Ok(()),
+                |statement, _| Ok(statement),
             )
         })
         .unwrap_err();
@@ -1353,6 +1364,7 @@ mod tests {
                 crate::sql::type_inputs::InputImage::Admitted,
                 crate::sql::type_input_plans::Owner::Unlocated,
                 |_| Ok(()),
+                |statement, _| Ok(statement),
             )
         })
         .unwrap_err();
@@ -1367,6 +1379,7 @@ mod tests {
                 crate::sql::type_inputs::InputImage::Admitted,
                 crate::sql::type_input_plans::Owner::Unlocated,
                 |_| Ok(()),
+                |statement, _| Ok(statement),
             )
         })
         .unwrap();
@@ -1487,6 +1500,7 @@ mod tests {
                         crate::sql::type_inputs::InputImage::Admitted,
                         crate::sql::type_input_plans::Owner::Unlocated,
                         |_| Ok(()),
+                        |statement, _| Ok(statement),
                     )
                     .unwrap();
                 drop(scope);
@@ -1534,6 +1548,7 @@ mod tests {
                         crate::sql::type_inputs::InputImage::Admitted,
                         crate::sql::type_input_plans::Owner::Unlocated,
                         |_| Ok(()),
+                        |statement, _| Ok(statement),
                     )
                     .unwrap();
                 query

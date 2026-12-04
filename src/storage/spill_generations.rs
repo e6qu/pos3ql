@@ -2154,6 +2154,15 @@ impl SpillGenerationImage {
         self.table_slot
     }
 
+    /// The table these files belong to.
+    pub(super) fn selected_relation(&self) -> super::SelectedRelation {
+        super::SelectedRelation {
+            table: self.table_slot,
+            database: self.database,
+            created_at: self.created_at,
+        }
+    }
+
     fn metadata(&self) -> SpillGenerationMetadata {
         SpillGenerationMetadata {
             persistence: self.persistence,

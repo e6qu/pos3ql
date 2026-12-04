@@ -2132,10 +2132,8 @@ mod tests {
                 .relation_transactions
                 .push(RelationTransactionStatistics::new(
                     8,
-                    table,
+                    storage.select_relation(table),
                     1,
-                    storage.tables[table].database(),
-                    storage.tables[table].identity().created_at,
                 ))
                 .unwrap();
         }

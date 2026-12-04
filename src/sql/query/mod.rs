@@ -9282,6 +9282,13 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
         super::catalog::user_type_oid(self.storage, self.txid, type_name)
     }
 
+    fn information_schema_row_type_oid(&self, type_name: &str) -> Option<i32> {
+        super::catalog::information_schema_row_type_oid(
+            type_name,
+            self.storage.information_schema_on_path(),
+        )
+    }
+
     fn declared_user_type_oid(
         &self,
         ctype: ColType,

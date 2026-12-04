@@ -17572,6 +17572,24 @@ fn analyze_gathers_range_histograms_and_distinct_statistics() {
         "{}",
         String::from_utf8_lossy(&output)
     );
+    // With fewer than two non-empty ranges PostgreSQL stores no histogram
+    // values: both histograms read NULL beside the empty fraction.
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "CREATE TABLE re (r int4range, m int4multirange); \
+         INSERT INTO re VALUES ('[1,3)', '{[1,3)}'), ('empty', '{}'), (NULL, NULL); \
+         ANALYZE re; \
+         SELECT attname, range_empty_frac, range_length_histogram IS NULL, \
+                range_bounds_histogram IS NULL \
+           FROM pg_stats WHERE tablename = 're' ORDER BY attname",
+    );
+    assert_eq!(
+        data_rows(&output),
+        ["m|0.5|t|t", "r|0.5|t|t"],
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
 }
 
 #[test]

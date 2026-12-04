@@ -184,7 +184,11 @@ Other payload rules:
   length and its value distribution: format byte 1, a correlation flag and
   `float4`, the most-common-value and histogram counts, the most-common
   frequencies, one offset per value and the values as one-column row
-  encodings (empty when ANALYZE computed none). The checkpoint manifest's
+  encodings (empty when ANALYZE computed none). Flag bit 1 appends array or
+  `tsvector` element statistics; flag bit 2 (never with bit 1) appends a
+  range column's: the empty fraction (`float4`), the bounds-histogram and
+  length counts (two bytes each), the lengths (`float8`), one offset per
+  bounds range and the ranges as one-column row encodings. The checkpoint manifest's
   `stats` line adds the image's distribution bytes; each `cstat` and `cdist`
   line names the index stamp before the attribute, and a `cdist` line after
   each `cstat` holds the distribution in hexadecimal. Earlier markers are

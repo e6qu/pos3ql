@@ -99,7 +99,8 @@ mod restored_key_names;
 pub(crate) use constraint_identities::MAX_CONSTRAINT_CREATION;
 pub(crate) use constraint_identities::{
     AttributeIdentities, ConstraintDeclarationOrder, ConstraintIdentity, DeclaredKey,
-    ForeignKeyTrigger, validate_constraint_identities, validate_constraint_lifetimes,
+    ForeignKeyTrigger, InheritedIndex, validate_constraint_identities,
+    validate_constraint_lifetimes,
 };
 pub(crate) use key_name_admission::{GeneratedNameClass, RelationNameSources};
 mod column_maps;
@@ -40280,7 +40281,8 @@ impl Storage {
     }
 
     /// The statistics `compute_scalar_stats` (or, for a type without a
-    /// default ordering, a distinct-value count) gathers from `sampled`
+    /// default ordering, `compute_distinct_stats`, `compute_range_stats` or
+    /// `compute_tsvector_stats`) gathers from `sampled`
     /// values of type `ctype` under `collation`, `value_at(row)` reading
     /// each, of a relation of `total_rows` rows; the encoded distribution
     /// lies in `arena`. A `computed` value (an index expression's) has the
@@ -40299,32 +40301,6 @@ impl Storage {
         value_at: &mut dyn FnMut(usize) -> Result<Datum<'w>, SqlError>,
         arena: &'w crate::mem::arena::Arena,
     ) -> Result<(ColumnStatistics, &'w [u8]), SqlError> {
-        const REGISTERS: usize = 64;
-
-        fn add_distinct(registers: &mut [u8; REGISTERS], hash: u64) {
-            let index = (hash as usize) & (REGISTERS - 1);
-            let tail = hash >> REGISTERS.trailing_zeros();
-            let rank = tail.leading_zeros().saturating_add(1).min(63) as u8;
-            registers[index] = registers[index].max(rank);
-        }
-
-        fn distinct_estimate(registers: &[u8; REGISTERS]) -> u64 {
-            let mut inverse_sum = 0.0f64;
-            let mut zeros = 0usize;
-            for &register in registers {
-                inverse_sum += 2.0f64.powi(-i32::from(register));
-                zeros += usize::from(register == 0);
-            }
-            let count = REGISTERS as f64;
-            let raw = 0.709 * count * count / inverse_sum;
-            let corrected = if raw <= 2.5 * count && zeros > 0 {
-                count * (count / zeros as f64).ln()
-            } else {
-                raw
-            };
-            corrected.round().max(0.0) as u64
-        }
-
         let arena_full = crate::sql::eval::arena_full;
         let layout = ctype.physical_layout();
         let varlena = layout.length < 0;
@@ -40340,19 +40316,12 @@ impl Storage {
         let mut null_count = 0usize;
         let mut toowide_count = 0usize;
         let mut total_width = 0.0f64;
-        let mut registers = [0u8; REGISTERS];
         for row in 0..sampled {
             crate::sql::query::check_timeout()?;
             let value = value_at(row)?;
             if value.is_null() {
                 null_count += 1;
                 continue;
-            }
-            if !scalar {
-                add_distinct(
-                    &mut registers,
-                    hash_key_catalog(self, txid, core::slice::from_ref(&value), &[0])?,
-                );
             }
             if varlena {
                 // A composite's fields, and an array's composite elements,
@@ -40434,6 +40403,7 @@ impl Storage {
                     computed.mcv,
                     computed.histogram,
                     elements.as_ref(),
+                    None,
                 );
                 let bytes = arena
                     .alloc_slice_with(length, |_| 0u8)
@@ -40443,6 +40413,7 @@ impl Storage {
                     computed.mcv,
                     computed.histogram,
                     elements.as_ref(),
+                    None,
                     bytes,
                 );
                 distribution = bytes;
@@ -40464,6 +40435,7 @@ impl Storage {
             }
         } else {
             let null_fraction = (null_count as f64 / sampled as f64) as f32;
+            let mut distinct_mcv: &[(Datum<'w>, f32)] = &[];
             let (distinct_values, distinct_fraction) = if matches!(
                 ctype,
                 ColType::Range(_) | ColType::Multirange(_) | ColType::TsVector
@@ -40475,16 +40447,40 @@ impl Storage {
                 // `compute_trivial_stats` records no distinct count.
                 (0, 0.0)
             } else {
-                let distinct_values = distinct_estimate(&registers).min(nonnull_count as u64);
-                (
-                    distinct_values,
-                    if distinct_values.saturating_mul(10) > total_rows {
-                        (distinct_values as f64 / total_rows as f64).min(1.0) as f32
-                    } else {
-                        0.0
+                // `compute_distinct_stats`, for equality without ordering.
+                let values = arena
+                    .alloc_slice_with(count, |index| items[index].0)
+                    .map_err(|_| arena_full())?;
+                let computed = statistics::distinct::compute(
+                    values,
+                    null_count,
+                    toowide_count,
+                    sampled,
+                    total_rows as f64,
+                    target,
+                    &mut |left, right| {
+                        Ok(crate::sql::eval::compare_datums_collated(
+                            self, txid, collation, left, right,
+                        )?
+                        .is_eq())
                     },
-                )
+                    arena,
+                )?;
+                distinct_mcv = computed.mcv;
+                if computed.distinct < 0.0 {
+                    (0, -computed.distinct)
+                } else {
+                    (computed.distinct as u64, 0.0)
+                }
             };
+            if !distinct_mcv.is_empty() {
+                let length = statistics::distribution::encoded_len(distinct_mcv, &[], None, None);
+                let bytes = arena
+                    .alloc_slice_with(length, |_| 0u8)
+                    .map_err(|_| arena_full())?;
+                statistics::distribution::encode(None, distinct_mcv, &[], None, None, bytes);
+                distribution = bytes;
+            }
             // `compute_tsvector_stats`: the most common lexemes.
             if ctype == ColType::TsVector
                 && let Some(set) = statistics::elements::compute_lexemes(
@@ -40494,11 +40490,23 @@ impl Storage {
                     arena,
                 )?
             {
-                let length = statistics::distribution::encoded_len(&[], &[], Some(&set));
+                let length = statistics::distribution::encoded_len(&[], &[], Some(&set), None);
                 let bytes = arena
                     .alloc_slice_with(length, |_| 0u8)
                     .map_err(|_| arena_full())?;
-                statistics::distribution::encode(None, &[], &[], Some(&set), bytes);
+                statistics::distribution::encode(None, &[], &[], Some(&set), None, bytes);
+                distribution = bytes;
+            }
+            // `compute_range_stats`: the bounds and length histograms.
+            if matches!(ctype, ColType::Range(_) | ColType::Multirange(_))
+                && let Some(set) =
+                    statistics::ranges::compute(&mut |row| value_at(row), sampled, target, arena)?
+            {
+                let length = statistics::distribution::encoded_len(&[], &[], None, Some(&set));
+                let bytes = arena
+                    .alloc_slice_with(length, |_| 0u8)
+                    .map_err(|_| arena_full())?;
+                statistics::distribution::encode(None, &[], &[], None, Some(&set), bytes);
                 distribution = bytes;
             }
             ColumnStatistics {

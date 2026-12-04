@@ -2546,7 +2546,24 @@ fn create_table_kind(
             return sql_fail(error);
         }
     }
-    let declared = constraint_declaration_order(&def, statement);
+    let inherited_uniques = def.partition.attachment.map_or(0, |attachment| {
+        storage
+            .table_def(usize::from(attachment.parent), txn.txid)
+            .n_uniques
+    });
+    let mut declared = constraint_declaration_order(&def, statement, inherited_uniques);
+    if let Some(attachment) = def.partition.attachment
+        && let Err(error) = inherit_parent_indexes(
+            storage,
+            txn.txid,
+            usize::from(attachment.parent),
+            &def,
+            &mut declared,
+            arena,
+        )
+    {
+        return sql_fail(error);
+    }
     let created_slot =
         match storage.create_declared_table_in(def.clone(), txn.txid, Some(&declared)) {
             Ok(slot) => {
@@ -2652,6 +2669,7 @@ fn create_table_kind(
             usize::from(attachment.parent),
             created_slot,
             PartitionJoin::Create,
+            Some(&declared),
             arena,
         )
     {
@@ -40744,7 +40762,7 @@ fn execute_trigger_step<'a>(
         ));
     }
     let context_arena = context.arena;
-    let run = || {
+    let mut run = || {
         execute_trigger_step_in(
             context,
             definition,
@@ -40813,7 +40831,15 @@ fn execute_trigger_step<'a>(
             })
         });
     }
-    in_statement_query(procedural_statement_query(statement, invocation), run)
+    let text = procedural_statement_query(statement, invocation);
+    in_statement_query(text, || {
+        // Parse analysis rejects a `$n` no parameter answers before the
+        // statement reads a row.
+        if let Some(text) = text {
+            super::parser::reject_parameters_beyond(text, invocation.positionals, context_arena)?;
+        }
+        run()
+    })
 }
 
 /// Whether PostgreSQL raises `error` planning the query `text` (`select`
@@ -59341,12 +59367,97 @@ fn apply_declared_not_nulls(
     Ok(())
 }
 
+/// The indexes a new partition takes from `parent`, in the parent's index
+/// OID order: the key and exclusion constraints `def` copied from it, and its
+/// partitioned indexes, which `ensure_partition_indexes` copies once the
+/// table exists.
+fn inherit_parent_indexes(
+    storage: &Storage,
+    txid: u32,
+    parent: usize,
+    def: &TableDefBuilder,
+    order: &mut crate::storage::ConstraintDeclarationOrder,
+    arena: &Arena,
+) -> Result<(), SqlError> {
+    use crate::storage::{DeclaredKey, InheritedIndex};
+    let mark = arena.mark();
+    let result = (|| {
+        let parent_def = storage.table_def(parent, txid);
+        // A foreign partition takes no index copies.
+        let copies = if def.kind == crate::storage::TableKind::Foreign {
+            &[][..]
+        } else {
+            partitioned_index_slots(storage, parent, txid, arena)?
+        };
+        let items = arena
+            .alloc_slice_with(
+                parent_def.n_columns
+                    + parent_def.n_uniques
+                    + parent_def.n_exclusions
+                    + copies.len(),
+                |_| (i32::MAX, InheritedIndex::Copy),
+            )
+            .map_err(|_| arena_full())?;
+        let mut count = 0;
+        let mut add = |oid: i32, index: InheritedIndex| {
+            items[count] = (oid, index);
+            count += 1;
+        };
+        for (column, metadata) in parent_def.columns().iter().enumerate() {
+            if (metadata.primary || metadata.unique)
+                && let Some(identity) = parent_def.column_index_identity(column)
+                && let Some(own) = def.column_index(metadata.name.as_str())
+            {
+                add(
+                    identity.oid(),
+                    InheritedIndex::Key(DeclaredKey::Column(own as u16)),
+                );
+            }
+        }
+        for (position, key) in parent_def.uniques().iter().enumerate() {
+            if let Some(identity) = key.index_identity {
+                add(
+                    identity.oid(),
+                    InheritedIndex::Key(DeclaredKey::Unique(position as u16)),
+                );
+            }
+        }
+        for (position, exclusion) in parent_def.exclusions().iter().enumerate() {
+            if let Some(identity) = exclusion.index_identity {
+                add(
+                    identity.oid(),
+                    InheritedIndex::Key(DeclaredKey::Exclusion(position as u16)),
+                );
+            }
+        }
+        for slot in copies {
+            add(
+                storage
+                    .index_visible_to(*slot, txid)
+                    .map_or(i32::MAX, |index| index.relation_oid()),
+                InheritedIndex::Copy,
+            );
+        }
+        let items = &mut items[..count];
+        items.sort_unstable_by_key(|(oid, _)| *oid);
+        for (_, index) in items.iter() {
+            order.inherit(*index)?;
+        }
+        Ok(())
+    })();
+    // SAFETY: the order copied what it keeps; the slot lists end here.
+    unsafe { arena.rewind_to(mark) };
+    result
+}
+
 /// The order `statement` declared `def`'s NOT NULL, key and exclusion
 /// constraints in. A key `def` copied from `LIKE` is not named and keeps the
-/// definition's own order.
+/// definition's own order; the first `inherited_uniques` keys of a new
+/// partition are its parent's, never declared.
 fn constraint_declaration_order(
     def: &TableDefBuilder,
     statement: &crate::sql::ast::CreateTable<'_>,
+    inherited_uniques: usize,
 ) -> crate::storage::ConstraintDeclarationOrder {
     use crate::sql::ast::TableConstraint;
     use crate::storage::DeclaredKey;
@@ -59358,11 +59469,12 @@ fn constraint_declaration_order(
     });
     // Each declared key with where it was written; a compact column key is
     // written at its column.
-    let mut keys = [(usize::MAX, DeclaredKey::Column(0)); crate::storage::MAX_COLUMNS * 2];
+    let mut keys = [((usize::MAX, 0), DeclaredKey::Column(0)); crate::storage::MAX_COLUMNS * 2];
     let mut count = 0;
     let mut push = |position: crate::sql::ast::SourcePosition, key| {
         if count < keys.len() {
-            keys[count] = (position.get().unwrap_or(usize::MAX), key);
+            // Declaration order breaks ties, so the sort needs no buffer.
+            keys[count] = ((position.get().unwrap_or(usize::MAX), count), key);
             count += 1;
         }
     };
@@ -59374,6 +59486,9 @@ fn constraint_declaration_order(
         }
     }
     let mut used_uniques = [false; crate::storage::MAX_UNIQUES];
+    for used in used_uniques.iter_mut().take(inherited_uniques) {
+        *used = true;
+    }
     let declared_exclusions = statement
         .constraints
         .iter()
@@ -59431,7 +59546,7 @@ fn constraint_declaration_order(
             None => {}
         }
     }
-    keys[..count].sort_by_key(|(position, _)| *position);
+    keys[..count].sort_unstable_by_key(|(position, _)| *position);
     for (_, key) in &keys[..count] {
         order.declare_key(*key);
     }
@@ -77116,7 +77231,16 @@ fn ensure_partition_index_children(
                 .attachment
                 .is_some_and(|attachment| usize::from(attachment.parent) == table);
         if attached {
-            ensure_partition_index(storage, wal, txn, parent_index, partition, matching, arena)?;
+            ensure_partition_index(
+                storage,
+                wal,
+                txn,
+                parent_index,
+                partition,
+                matching,
+                None,
+                arena,
+            )?;
         }
     }
     refresh_partitioned_index_validity(storage, wal, txn, parent_index)
@@ -77134,11 +77258,20 @@ fn ensure_partition_index(
     parent_index: usize,
     partition: usize,
     matching: PartitionIndexMatch,
+    stamp: Option<crate::storage::RelationIdentity>,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     let mark = arena.mark();
-    let result =
-        ensure_partition_index_in(storage, wal, txn, parent_index, partition, matching, arena);
+    let result = ensure_partition_index_in(
+        storage,
+        wal,
+        txn,
+        parent_index,
+        partition,
+        matching,
+        stamp,
+        arena,
+    );
     // SAFETY: catalog, journal and undo state copy what they keep; parsed
     // expressions, names and slot lists of this partition end here, so a
     // large partition tree runs in a fixed statement arena.
@@ -77146,6 +77279,12 @@ fn ensure_partition_index(
     result
 }
 
+/// `stamp`, when given, is the creation stamp a new partition reserved for
+/// this copy before its own keys.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a partition index copy takes its parent, its partition and its stamp"
+)]
 fn ensure_partition_index_in(
     storage: &Storage,
     wal: &Wal,
@@ -77153,6 +77292,7 @@ fn ensure_partition_index_in(
     parent_index: usize,
     partition: usize,
     matching: PartitionIndexMatch,
+    stamp: Option<crate::storage::RelationIdentity>,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     use crate::storage::IndexDef;
@@ -77207,7 +77347,7 @@ fn ensure_partition_index_in(
         &parent.include_columns[..parent.n_include_cols],
     )?;
     let copy = IndexDef {
-        created_at: 0,
+        created_at: stamp.map_or(0, crate::storage::RelationIdentity::created_at),
         schema: table.schema,
         name: parent.name,
         pending_name: None,
@@ -77413,6 +77553,7 @@ fn ensure_partition_indexes(
     parent: usize,
     partition: usize,
     join: PartitionJoin,
+    copy_stamps: Option<&crate::storage::ConstraintDeclarationOrder>,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     let parent_indexes = partitioned_index_slots(storage, parent, txn.txid, arena)?;
@@ -77451,7 +77592,7 @@ fn ensure_partition_indexes(
             ),
         });
     }
-    for &index in parent_indexes {
+    for (copy, &index) in parent_indexes.iter().enumerate() {
         ensure_partition_index(
             storage,
             wal,
@@ -77462,6 +77603,7 @@ fn ensure_partition_indexes(
                 PartitionJoin::Create => PartitionIndexMatch::Copy,
                 PartitionJoin::Attach => PartitionIndexMatch::ValidEquivalent,
             },
+            copy_stamps.and_then(|stamps| stamps.copy_stamp(copy)),
             arena,
         )?;
     }
@@ -104016,6 +104158,7 @@ fn alter_partition_attachment(
             parent,
             child,
             PartitionJoin::Attach,
+            None,
             arena,
         )
     {

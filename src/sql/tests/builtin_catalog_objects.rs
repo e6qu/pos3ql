@@ -294,9 +294,46 @@ fn created_partitions_copy_parent_plain_unique_indexes() {
         ),
         ["pp1|pp", "pp1_a_idx|pp_a_idx", "pp1_u|NULL"]
     );
+    // The partition builds its parent's indexes before its own keys, so a
+    // duplicate names the copy, as in PostgreSQL.
+    let output = run_with(&mut engine, &mut budget, "INSERT INTO pp VALUES (1), (1)");
+    assert!(
+        String::from_utf8_lossy(&output).contains("unique constraint \"pp1_a_idx\""),
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
     rows(
         &mut engine,
         &mut budget,
         "ALTER TABLE pp1 DROP CONSTRAINT pp1_u",
+    );
+    // A partition's own key equivalent to an inherited one is a second
+    // constraint, not merged into the clone.
+    rows(
+        &mut engine,
+        &mut budget,
+        "CREATE TABLE qq (a int UNIQUE, b int) PARTITION BY RANGE (a); \
+         CREATE TABLE qq1 PARTITION OF qq (UNIQUE (a)) FOR VALUES FROM (0) TO (10); \
+         CREATE TABLE rr (a int, b int, UNIQUE (a, b)) PARTITION BY RANGE (a); \
+         CREATE TABLE rr1 PARTITION OF rr (PRIMARY KEY (a, b)) FOR VALUES FROM (0) TO (10)",
+    );
+    assert_eq!(
+        rows(
+            &mut engine,
+            &mut budget,
+            "SELECT conname, conparentid <> 0 FROM pg_constraint \
+             WHERE conrelid = 'qq1'::regclass AND contype = 'u' ORDER BY 1"
+        ),
+        ["qq1_a_key|t", "qq1_a_key1|f"]
+    );
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "INSERT INTO rr VALUES (1, 1), (1, 1)",
+    );
+    assert!(
+        String::from_utf8_lossy(&output).contains("unique constraint \"rr1_a_b_key\""),
+        "{}",
+        String::from_utf8_lossy(&output)
     );
 }

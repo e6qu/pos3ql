@@ -17535,6 +17535,45 @@ fn extended_statistics_mcv_includes_null_combinations_and_empty_analyze_has_no_d
     assert_eq!(data_rows(&output), ["0", "t"]);
 }
 
+/// PostgreSQL 18.6's `pg_stats` for the same table: `compute_range_stats`
+/// for range and multirange columns, `compute_distinct_stats` for `cid`.
+#[test]
+fn analyze_gathers_range_histograms_and_distinct_statistics() {
+    let (mut engine, mut budget) = test_engine();
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "CREATE TABLE rs (r int4range, m int4multirange, n numrange, c cid); \
+         INSERT INTO rs SELECT int4range(g, g + g % 4), \
+                int4multirange(int4range(g, g + 2), int4range(g + 5, NULL)), \
+                numrange(g / 4.0, g, '[]'), (g % 3)::text::cid \
+           FROM generate_series(1, 12) g; \
+         INSERT INTO rs VALUES (NULL, '{}', 'empty', '7'); \
+         ALTER TABLE rs ALTER r SET STATISTICS 4, ALTER m SET STATISTICS 4, \
+           ALTER n SET STATISTICS 4, ALTER c SET STATISTICS 2; \
+         ANALYZE rs; \
+         SELECT attname, null_frac, n_distinct, most_common_vals, \
+                most_common_freqs, range_empty_frac, range_length_histogram, \
+                range_bounds_histogram \
+           FROM pg_stats WHERE tablename = 'rs' ORDER BY attname",
+    );
+    assert_eq!(
+        data_rows(&output),
+        [
+            "c|0|-0.30769232|{1,2}|{0.30769232,0.30769232}|NULL|NULL|NULL",
+            "m|0|-1|NULL|NULL|0.07692308|{Infinity,Infinity,Infinity,Infinity,Infinity}\
+             |{\"[1,)\",\"[3,)\",\"[6,)\",\"[9,)\",\"[12,)\"}",
+            "n|0|-1|NULL|NULL|0.07692308|{0.75,2.25,4.5,6.75,9}\
+             |{\"[0.25000000000000000000,1]\",\"[0.75000000000000000000,3]\",\
+             \"[1.5000000000000000,6]\",\"[2.2500000000000000,9]\",\"[3.0000000000000000,12]\"}",
+            "r|0.07692308|-0.9230769|NULL|NULL|0.25|{1,1,2,3,3}\
+             |{\"[1,2)\",\"[3,6)\",\"[6,8)\",\"[9,10)\",\"[11,14)\"}",
+        ],
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+}
+
 #[test]
 fn extended_statistics_views_preserve_mcv_shape_and_independent_frequencies() {
     let (mut engine, mut budget) = test_engine();
@@ -97702,6 +97741,7 @@ fn type_reference_moves_sequence_programs_require_session_execution() {
             &arena,
             query::RoutineResultContract::Returns("integer"),
             false,
+            true,
             "f",
             &[],
             &[],
@@ -97727,6 +97767,7 @@ fn type_reference_moves_sequence_programs_require_session_execution() {
             &arena,
             query::RoutineResultContract::Returns("integer"),
             false,
+            true,
             "f",
             &[],
             &[],
@@ -97746,6 +97787,7 @@ fn type_reference_moves_sequence_programs_require_session_execution() {
             &arena,
             query::RoutineResultContract::Returns("integer"),
             false,
+            true,
             "f",
             &[],
             &[],

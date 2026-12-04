@@ -210,7 +210,7 @@ fn read_only_information_schema_never_silently_creates_in_a_later_schema() {
 }
 
 #[test]
-fn unsupported_virtual_relation_oids_never_bind_a_later_user_relation() {
+fn information_schema_relations_shadow_a_later_user_relation() {
     let config = test_config("virtual-search-path-relation-oids");
     let mut budget = test_engine_budget(&config, 1 << 29);
     let mut engine = Engine::new(&config, &mut budget).unwrap();
@@ -225,21 +225,30 @@ fn unsupported_virtual_relation_oids_never_bind_a_later_user_relation() {
     assert_eq!(data_rows(&session.success(&mut engine,
         "SELECT pg_table_is_visible('path_user.tables'::regclass),pg_table_is_visible('path_user.columns'::regclass); \
          SELECT to_regclass('information_schema.no_such_relation') IS NULL", true)), ["f|f", "t"]);
-    for statement in [
-        "SELECT 'tables'::regclass",
-        "SELECT to_regclass('tables')",
-        "SELECT 'information_schema.tables'::regclass",
-        "SELECT to_regclass('information_schema.tables')",
-        "SELECT has_table_privilege('information_schema.tables','SELECT')",
+    // The earlier schema's view shadows the user table, as in PostgreSQL.
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "SELECT 'tables'::regclass, to_regclass('tables'), \
+                    'information_schema.tables'::regclass, \
+                    to_regclass('information_schema.tables'), \
+                    has_table_privilege('information_schema.tables','SELECT'); \
+             SELECT 'tables'::regclass = 'information_schema.tables'::regclass, \
+                    pg_get_serial_sequence('tables','table_name') IS NULL",
+            true
+        )),
+        ["tables|tables|tables|tables|t", "t|t"]
+    );
+    let output = session.execute(
+        &mut engine,
         "SELECT pg_get_serial_sequence('tables','id')",
-    ] {
-        let output = session.execute(&mut engine, statement, true);
-        assert_eq!(error_sqlstates(&output), ["0A000"]);
-        assert!(
-            String::from_utf8_lossy(&output)
-                .contains("relation OIDs for information_schema views are not supported")
-        );
-    }
+        true,
+    );
+    assert_eq!(error_sqlstates(&output), ["42703"]);
+    assert!(
+        String::from_utf8_lossy(&output)
+            .contains("column \"id\" of relation \"tables\" does not exist")
+    );
     assert_eq!(
         error_sqlstates(&session.execute(
             &mut engine,

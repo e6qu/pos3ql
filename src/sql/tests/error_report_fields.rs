@@ -1402,3 +1402,51 @@ fn routine_kinds_hints_and_sql_function_context_follow_postgresql() {
         );
     });
 }
+
+/// A `$n` above a routine's parameters fails parse analysis at its `$`: a
+/// SQL function's at `CREATE` (with no `SQL function` context line once the
+/// cursor points into the statement), a PL/pgSQL statement's before it reads
+/// a row. A literal inside a cast `ARRAY[...]` converts where it is written.
+#[test]
+fn parameters_beyond_a_routine_and_array_literals_are_positioned() {
+    with_engine("routine-parameter-positions", |engine, budget| {
+        assert_reports(
+            engine,
+            budget,
+            &[
+                (
+                    "CREATE FUNCTION g2(integer) RETURNS integer LANGUAGE sql AS 'SELECT $1 + $2'",
+                    &["E|C=42P02|M=there is no parameter $2|P=74"],
+                ),
+                (
+                    "CREATE FUNCTION g4(integer) RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT $2; END",
+                    &["E|C=42P02|M=there is no parameter $2|P=78"],
+                ),
+                (
+                    "CREATE PROCEDURE g5(integer) LANGUAGE sql AS 'SELECT 1 WHERE $5 > 0'",
+                    &["E|C=42P02|M=there is no parameter $5|P=62"],
+                ),
+                (
+                    "CREATE FUNCTION g6(anyelement) RETURNS integer LANGUAGE sql AS 'SELECT $2'",
+                    &[],
+                ),
+                ("CREATE TABLE pt(a integer)", &[]),
+                (
+                    "CREATE FUNCTION pp(integer) RETURNS void LANGUAGE plpgsql \
+                     AS $$BEGIN UPDATE pt SET a = $3; END$$",
+                    &[],
+                ),
+                (
+                    "SELECT pp(1)",
+                    &[
+                        "E|C=42P02|M=there is no parameter $3|W=PL/pgSQL function pp(integer) line 1 at SQL statement|p=19|q=UPDATE pt SET a = $3",
+                    ],
+                ),
+                (
+                    "SELECT ARRAY['', 'a']::tsquery[]",
+                    &["N|C=00000|M=text-search query doesn't contain lexemes: \"\"|P=14"],
+                ),
+            ],
+        );
+    });
+}

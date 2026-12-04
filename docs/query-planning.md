@@ -586,8 +586,12 @@ common values, histogram bounds, correlation and `n_distinct`) from the sample
 PostgreSQL reads (`690`); a table larger than 300 rows per unit of the
 statistics target is sampled at random, so its figures vary between runs, as
 in PostgreSQL. `pg_stats` shows them as an `anyarray` of the column's type.
-Range, multirange and `tsvector` columns count every value distinct, and a
-type without equality leaves `n_distinct` unknown. Array columns keep most
+Range and multirange columns count every value distinct and keep the bounds
+and length histograms and the empty fraction (`compute_range_stats`; a
+multirange counts as the range that covers it); a type with equality but no
+ordering (`cid`) keeps most common values and the Haas–Stokes `n_distinct`
+(`compute_distinct_stats`); `tsvector` columns count every value distinct,
+and a type without equality leaves `n_distinct` unknown. Array columns keep most
 common elements and the distinct-element histogram (`compute_array_stats`,
 `903`); `tsvector` columns keep most common lexemes (`904`). When more elements
 pass the cutoff than the target allows, PostgreSQL keeps them in its

@@ -424,6 +424,10 @@ pub struct Parser<'a> {
     max_param: u32,
     /// The first `$n` written and the byte offset of its `$`.
     first_param: Option<(u32, usize)>,
+    /// A SQL function's parameter count, when its body is analysed, and the
+    /// first `$n` above it with the byte offset of its `$`.
+    parameter_limit: Option<u32>,
+    first_undefined_param: Option<(u32, usize)>,
     // Source positions of string tokens considered by stored enum inference.
     // Grammar literals keep their syntax and leave their parameter slot unused.
     string_parameters: &'a [usize],
@@ -945,6 +949,42 @@ pub(crate) fn reject_query_parameters<'a>(
     }
 }
 
+/// PostgreSQL's 42P02 for the first `$n` above `count` in the statement
+/// `sql`, which a PL/pgSQL routine with `count` parameters runs, positioned
+/// at the `$`. A statement that does not parse here reports nothing.
+pub(crate) fn reject_parameters_beyond(
+    sql: &str,
+    count: u32,
+    arena: &Arena,
+) -> Result<(), super::eval::SqlError> {
+    let bytes = sql.as_bytes();
+    if !bytes
+        .windows(2)
+        .any(|pair| pair[0] == b'$' && pair[1].is_ascii_digit())
+    {
+        return Ok(());
+    }
+    let mark = arena.mark();
+    let undefined = Parser::new(sql, arena).ok().and_then(|mut parser| {
+        parser.limit_parameters(count);
+        parser.next_stmt().ok()?;
+        parser.take_undefined_parameter()
+    });
+    // SAFETY: nothing allocated since `mark` outlives this function.
+    unsafe { arena.rewind_to(mark) };
+    match undefined {
+        Some((index, at)) => Err(crate::sql::error_position::at_subject(
+            crate::sql_err!(
+                super::eval::sqlstate::UNDEFINED_PARAMETER,
+                "there is no parameter ${}",
+                index
+            ),
+            &sql[at..at + 1],
+        )),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn parse_query_with_string_parameters<'a>(
     sql: &'a str,
     arena: &'a Arena,
@@ -1427,6 +1467,8 @@ impl<'a> Parser<'a> {
             arena,
             max_param: 0,
             first_param: None,
+            parameter_limit: None,
+            first_undefined_param: None,
             string_parameters: &[],
             string_parameter_base: 0,
             previous_token: None,
@@ -1863,6 +1905,17 @@ impl<'a> Parser<'a> {
 
     pub fn max_param(&self) -> u32 {
         self.max_param
+    }
+
+    /// Records the first `$n` above `count` written from here on, which
+    /// PostgreSQL's `sql_fn_param_ref` rejects as it analyses the body.
+    pub(crate) fn limit_parameters(&mut self, count: u32) {
+        self.parameter_limit = Some(count);
+    }
+
+    /// Takes the first `$n` above the limit written since the last call.
+    pub(crate) fn take_undefined_parameter(&mut self) -> Option<(u32, usize)> {
+        self.first_undefined_param.take()
     }
 
     /// Next statement, or None at end of input. Consumes separators.

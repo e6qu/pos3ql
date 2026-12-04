@@ -806,6 +806,28 @@ pub fn cmp_upper_bounds(a: &str, b: &str, kind: RangeKind) -> Result<Ordering, S
     )
 }
 
+/// Orders two lower (or two upper) bounds as `range_cmp_bounds` does; a
+/// `None` value is unbounded.
+pub(crate) fn cmp_bound_values(
+    a_value: Option<&str>,
+    a_inclusive: bool,
+    b_value: Option<&str>,
+    b_inclusive: bool,
+    lower: bool,
+    kind: RangeKind,
+) -> Result<Ordering, SqlError> {
+    cmp_bound(a_value, a_inclusive, b_value, b_inclusive, lower, kind)
+}
+
+/// The element value of a bound's text.
+pub(crate) fn element_datum<'a>(
+    text: &str,
+    kind: RangeKind,
+    arena: &'a Arena,
+) -> Result<Datum<'a>, SqlError> {
+    elem_datum(text, kind, arena)
+}
+
 /// Compares one bound of two ranges. `None` value denotes an infinite bound;
 /// `lower` selects the direction so infinities and inclusivity ties resolve the
 /// way PostgreSQL's `range_cmp_bounds` does.

@@ -426,11 +426,11 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 **Messages, notices and positions:**
 
-- [ ] Notice and error positions: an `INSERT ... SELECT` output literal, an
-  `ARRAY[...]` cast as a whole, PL/pgSQL statements, `''::tsquery` notices,
-  `regclass` literal arguments (`nextval('nope')`), `CONSTANT` assignments,
-  lexer-folded names and `$n` beyond a routine's parameters, `PREPARE p(t1) AS
-  UPDATE t SET c = $1` assignment errors, and an unknown table in a select
+- [ ] Notice and error positions: an `INSERT ... SELECT` output literal, the
+  internal query (`QUERY:` and its caret) of a notice a PL/pgSQL statement's
+  literal raises (`PERFORM ''::tsquery`), `regclass` literal arguments
+  (`nextval('nope')`), `CONSTANT` assignments, lexer-folded names, `PREPARE
+  p(t1) AS UPDATE t SET c = $1` assignment errors, and an unknown table in a select
   list over a derived table whose `EXISTS` reads the same name. A PL/pgSQL
   `CALL` whose argument holds a subquery positions the error in the statement
   (`QUERY:` with a `LINE` caret) under the `at CALL` context.
@@ -448,6 +448,12 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   PostgreSQL makes in parse analysis (type modifiers, `COPY` options, storage
   parameters, sequence, database and large-object values, SQL/JSON result
   types) are reported there, in PostgreSQL's order.
+- [x] A `$n` above a routine's parameters fails parse analysis at its `$`:
+  a SQL function's (`42P02`, not `42P13`) at `CREATE` or, for polymorphic
+  arguments, its first call, without the `SQL function` context line once
+  positioned in the statement; a PL/pgSQL statement's before it reads a row,
+  with `QUERY:` and its caret. Each literal of a cast `ARRAY[...]` converts
+  where it is written, so its notices point at it.
 - [x] Column-not-found errors carry PostgreSQL's `Perhaps you meant` hint,
   or its out-of-reach DETAIL, searching set-operation branches (correlated
   ones described with their enclosing query), enclosing queries, `excluded`
@@ -456,8 +462,7 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `GET STACKED DIAGNOSTICS`. A set operation's `ORDER BY` is checked before
   any branch runs, so its errors match over empty tables, in subqueries and
   with external sorts over object storage.
-- [ ] PL/pgSQL: a `$n` beyond a routine's parameters in a statement that reads
-  no rows is rejected at analysis; block label versus row variable resolution
+- [ ] PL/pgSQL: block label versus row variable resolution
   compares block by block; a rule created inside a routine words a missing
   `OLD.` column as PostgreSQL does; a SQL function whose earlier statements
   are not queries or data changes type-checks its final statement as
@@ -505,16 +510,19 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `session_replication_role` keeps a conflicting row as PostgreSQL does.
   `pg_constraint` lists the system catalogs' 82 not-null
   constraints (from `generate-pg18-catalog-constraints.py`).
-- [ ] Partition key indexes: `CREATE TABLE ... PARTITION OF` now copies the
-  parent's plain unique index beside the partition's own equivalent key, as
-  PostgreSQL does (it used to attach the key's index). Remaining: PostgreSQL
-  builds the copies before the partition's own keys, so a duplicate names
-  the copy first (pos3ql names the key), and a partition's own unnamed key
-  equivalent to an inherited key constraint is kept as a second constraint
-  (`p1_a_key1`; pos3ql merges them).
-- [ ] `pg_statistic` and `pg_stats` hold range and multirange histograms and
-  distinct statistics for types without an ordering; a composite value inside
-  a statistics array is sent in binary form (as text today).
+- [x] Partition key indexes: `CREATE TABLE ... PARTITION OF` copies the
+  parent's plain unique index beside the partition's own equivalent key and,
+  as PostgreSQL's `DefineRelation` does, builds every index it takes from the
+  parent (key clones and copies, in the parent's index order) before its own
+  keys, so a duplicate names the copy. A partition's own key equivalent to an
+  inherited one stays a second constraint (`p1_a_key1`), and only the oldest
+  of equivalent keys has the parent's key as `conparentid`.
+- [x] `pg_stats` holds `compute_range_stats`' bounds and length histograms
+  and empty fraction for range and multirange columns, and
+  `compute_distinct_stats`' most common values and Haas–Stokes estimate for
+  types with equality but no ordering (`cid`); composite values inside
+  statistics arrays are sent in binary. Sampling ANALYZE takes a random
+  sample, so with more rows than the sample its figures are pos3ql's own.
 
 **Done when:** the checks compare only the public interface; no statement is
 refused for an internal figure; the items above are closed; and the client

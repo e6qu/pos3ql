@@ -1488,9 +1488,11 @@ histogram and `correlation`; a larger table's sample is random, as
 PostgreSQL's is. A target of 0 leaves a column's statistics as they are, and
 an empty table keeps its earlier statistics. `avg_width` counts values as
 stored (a compressed value at its compressed size, an out-of-line one at its
-18-byte TOAST pointer). Ranges, multiranges, `tsvector` and types without a
-default ordering keep only `null_frac`, `avg_width` and an approximate
-`n_distinct`; `most_common_elems` is not gathered. As in PostgreSQL, a rollback
+18-byte TOAST pointer). Range and multirange columns get PostgreSQL's
+`range_length_histogram`, `range_empty_frac` and `range_bounds_histogram`
+(`compute_range_stats`), and `cid`, which has equality but no ordering, its
+most common values and `n_distinct` (`compute_distinct_stats`). Array and
+`tsvector` columns keep their most common elements. As in PostgreSQL, a rollback
 can leave `reltuples` changed, and `relhasindex` can stay true after `DROP
 INDEX` until `VACUUM`.
 

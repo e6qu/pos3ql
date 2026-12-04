@@ -9898,6 +9898,47 @@ fn parent_constraint<Definition: crate::storage::DefinitionBacking>(
     let parent_slot = usize::from(attachment.parent);
     let parent = storage.table_def(parent_slot, txid);
     let child_columns = &index.columns[..index.n_cols];
+    // Of a partition's equivalent keys only the oldest is the parent's
+    // clone: PostgreSQL clones the parent's keys before the partition's own.
+    if !index.is_exclusion {
+        let same_shape = |primary: bool,
+                          columns: &[u16],
+                          timing: crate::storage::ConstraintTiming,
+                          nulls_not_distinct: bool| {
+            primary == index.is_primary
+                && columns == child_columns
+                && timing == index.timing
+                && (primary || nulls_not_distinct == index.nulls_not_distinct)
+        };
+        let older = |identity: Option<crate::storage::RelationIdentity>| {
+            identity.is_some_and(|identity| identity.oid() < index.oid)
+        };
+        let flagged = child
+            .columns()
+            .iter()
+            .enumerate()
+            .any(|(column, metadata)| {
+                (metadata.primary || metadata.unique)
+                    && same_shape(
+                        metadata.primary,
+                        &[column as u16],
+                        crate::storage::ConstraintTiming::NotDeferrable,
+                        false,
+                    )
+                    && older(child.column_index_identity(column))
+            });
+        let keyed = child.uniques().iter().any(|key| {
+            same_shape(
+                key.kind.is_primary(),
+                key.columns(),
+                key.timing,
+                key.kind.nulls_not_distinct(),
+            ) && older(key.index_identity)
+        });
+        if flagged || keyed {
+            return None;
+        }
+    }
     // Attached partitions can store the same named columns in a different order.
     let mut parent_columns = [0u16; crate::storage::MAX_INDEX_COLS];
     for (target, &column) in parent_columns.iter_mut().zip(child_columns) {
@@ -11415,12 +11456,14 @@ fn relation_oid_in_schema(
         .map(|slot| named_composite_relation_oid(storage, slot))
 }
 
-fn table_slot_by_written_name(
+pub(crate) fn serial_sequence_name<'a>(
     storage: &Storage,
     txid: u32,
-    written: &str,
-) -> Result<Option<usize>, SqlError> {
-    let parsed = crate::sql::identifiers::QualifiedObjectName::parse(written)?;
+    table: &str,
+    column: &str,
+    arena: &'a Arena,
+) -> Result<Option<&'a str>, SqlError> {
+    let parsed = crate::sql::identifiers::QualifiedObjectName::parse(table)?;
     parsed.require_database(storage.current_database_name(txid))?;
     let oid = relation_oid_for_name(
         storage,
@@ -11429,36 +11472,47 @@ fn table_slot_by_written_name(
         parsed.name.as_str(),
     )
     .oid();
-    Ok(oid.and_then(|oid| table_slot_by_oid(storage, txid, oid)))
-}
-
-pub(crate) fn serial_sequence_name<'a>(
-    storage: &Storage,
-    txid: u32,
-    table: &str,
-    column: &str,
-    arena: &'a Arena,
-) -> Result<Option<&'a str>, SqlError> {
-    let table_slot = table_slot_by_written_name(storage, txid, table)?.ok_or_else(|| {
+    let missing_column = |relation: &str| {
         sql_err!(
-            sqlstate::UNDEFINED_TABLE,
-            "relation \"{}\" does not exist",
-            table
+            sqlstate::UNDEFINED_COLUMN,
+            "column \"{}\" of relation \"{}\" does not exist",
+            column,
+            relation
         )
-    })?;
+    };
+    // A built-in relation owns no sequence, but its columns are checked.
+    if let Some(oid) = oid
+        && let Some(found) = crate::sql::catalog_metadata::ATTRIBUTE_ROWS
+            .iter()
+            .chain(information_relations::ATTRIBUTE_ROWS)
+            .filter_map(|attribute| match (attribute[0], attribute[1]) {
+                (Datum::Oid(owner), Datum::Text(name)) if owner as i32 == oid => Some(name),
+                _ => None,
+            })
+            .map(|name| identifier_spelling_matches(column, name))
+            .reduce(|found, matches| found || matches)
+    {
+        return if found {
+            Ok(None)
+        } else {
+            Err(missing_column(parsed.name.as_str()))
+        };
+    }
+    let table_slot = oid
+        .and_then(|oid| table_slot_by_oid(storage, txid, oid))
+        .ok_or_else(|| {
+            sql_err!(
+                sqlstate::UNDEFINED_TABLE,
+                "relation \"{}\" does not exist",
+                table
+            )
+        })?;
     let table_definition = storage.table_def(table_slot, txid);
     let column = table_definition
         .columns()
         .iter()
         .find(|candidate| identifier_spelling_matches(column, candidate.name.as_str()))
-        .ok_or_else(|| {
-            sql_err!(
-                sqlstate::UNDEFINED_COLUMN,
-                "column \"{}\" of relation \"{}\" does not exist",
-                column,
-                table_definition.name.as_str()
-            )
-        })?;
+        .ok_or_else(|| missing_column(table_definition.name.as_str()))?;
     let Some(sequence_slot) = storage.generated_sequence_slot(
         table_definition.schema.as_str(),
         table_definition.name.as_str(),
@@ -18930,6 +18984,14 @@ fn pg_stats<'a>(
                 }
                 None => (Datum::Null, Datum::Null, Datum::Null),
             };
+            let (range_lengths, range_empty, range_bounds) = match table_definition
+                .attributes
+                .number(column)
+                .and_then(|attribute| statistics.index_distribution(key, attribute))
+            {
+                Some(distribution) => statistics_range_slots(distribution, metadata.ctype, arena)?,
+                None => (Datum::Null, Datum::Null, Datum::Null),
+            };
             rows[count] = row(
                 &[
                     text(table_definition.schema.as_str(), arena)?,
@@ -18946,9 +19008,9 @@ fn pg_stats<'a>(
                     common_elements,
                     element_frequencies,
                     element_counts,
-                    Datum::Null,
-                    Datum::Null,
-                    Datum::Null,
+                    range_lengths,
+                    range_empty,
+                    range_bounds,
                 ],
                 arena,
             )?;
@@ -19014,9 +19076,11 @@ fn pg_stats<'a>(
                     column_statistics.distinct_values as f32
                 };
                 let mut element_slots = (Datum::Null, Datum::Null, Datum::Null);
+                let mut range_slots = (Datum::Null, Datum::Null, Datum::Null);
                 let (most_common, frequencies, histogram, correlation) =
                     match statistics.columns.distribution(*record) {
                         Some(distribution) => {
+                            range_slots = statistics_range_slots(distribution, ctype, arena)?;
                             let element = match ctype {
                                 ColType::Array(inner) => super::types::ArrElem::nested(inner),
                                 scalar => super::types::ArrElem::from_coltype(scalar),
@@ -19034,6 +19098,7 @@ fn pg_stats<'a>(
                         None => (Datum::Null, Datum::Null, Datum::Null, Datum::Null),
                     };
                 let (common_elements, element_frequencies, element_counts) = element_slots;
+                let (range_lengths, range_empty, range_bounds) = range_slots;
                 rows[count] = row(
                     &[
                         text(index.schema.as_str(), arena)?,
@@ -19050,9 +19115,9 @@ fn pg_stats<'a>(
                         common_elements,
                         element_frequencies,
                         element_counts,
-                        Datum::Null,
-                        Datum::Null,
-                        Datum::Null,
+                        range_lengths,
+                        range_empty,
+                        range_bounds,
                     ],
                     arena,
                 )?;
@@ -19142,6 +19207,50 @@ fn statistics_slots<'a>(
         .correlation()
         .map_or(Datum::Null, Datum::Float4);
     Ok((most_common, frequencies, histogram, correlation))
+}
+
+/// `pg_stats`' `range_length_histogram`, `range_empty_frac` and
+/// `range_bounds_histogram` of a range or multirange column's `distribution`
+/// (`STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM` and
+/// `STATISTIC_KIND_BOUNDS_HISTOGRAM`); a multirange's bounds are ranges. The
+/// length histogram is an empty array, not NULL, with fewer than two
+/// non-empty ranges, as PostgreSQL stores it.
+fn statistics_range_slots<'a>(
+    distribution: crate::storage::ColumnDistribution<'_>,
+    ctype: ColType,
+    arena: &'a Arena,
+) -> Result<(Datum<'a>, Datum<'a>, Datum<'a>), SqlError> {
+    use super::types::ArrElem;
+    let (ColType::Range(kind) | ColType::Multirange(kind)) = ctype else {
+        return Ok((Datum::Null, Datum::Null, Datum::Null));
+    };
+    let Some(empty_fraction) = distribution.range_empty_fraction() else {
+        return Ok((Datum::Null, Datum::Null, Datum::Null));
+    };
+    let lengths = arena
+        .alloc_slice_with(distribution.range_lengths_len(), |index| {
+            Datum::Float8(distribution.range_length(index))
+        })
+        .map_err(|_| arena_full())?;
+    let lengths = Datum::Array {
+        element: ArrElem::Float8,
+        raw: super::array::build(lengths, arena)?,
+    };
+    let bounds = if distribution.range_bounds_len() == 0 {
+        Datum::Null
+    } else {
+        let values = arena
+            .alloc_slice_with(distribution.range_bounds_len(), |_| Datum::Null)
+            .map_err(|_| arena_full())?;
+        for (index, value) in values.iter_mut().enumerate() {
+            *value = distribution.range_bound(index, ColType::Range(kind))?;
+        }
+        Datum::Array {
+            element: ArrElem::Range(kind),
+            raw: super::array::build(values, arena)?,
+        }
+    };
+    Ok((lengths, Datum::Float4(empty_fraction), bounds))
 }
 
 /// `pg_stats`' `most_common_elems`, `most_common_elem_freqs` and

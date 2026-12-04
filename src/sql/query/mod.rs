@@ -3792,6 +3792,7 @@ pub(crate) fn parse_routine_function_program<'a>(
     arena: &'a Arena,
     result: RoutineResultContract<'_>,
     unquoted: bool,
+    analysed: bool,
     routine_name: &'a str,
     parameters: &[crate::storage::RoutineArgumentDef],
     inputs: &'a [super::type_inputs::Binding<'a>],
@@ -3802,6 +3803,9 @@ pub(crate) fn parse_routine_function_program<'a>(
         .and_then(|parser| parser.with_routine_parameters(routine_name, parameters))
         .map_err(|error| super::error_position::body_parse_error(&error, body))?;
     parser.set_type_inputs(inputs);
+    if analysed {
+        parser.limit_parameters(u32::try_from(parameters.len()).unwrap_or(u32::MAX));
+    }
     let parsed = arena
         .alloc_slice_with(super::parser::statement_capacity(body), |_| None)
         .map_err(|_| arena_full())?;
@@ -3811,6 +3815,26 @@ pub(crate) fn parse_routine_function_program<'a>(
             .next_stmt()
             .map_err(|error| super::error_position::body_parse_error(&error, body))?;
         let Some(statement) = statement else { break };
+        if let Some((index, at)) = parser.take_undefined_parameter() {
+            // PostgreSQL analyses each statement in turn; at a call the
+            // cursor points into the body, the function's internal query.
+            crate::sql::error_context::blame_statement(count + 1);
+            let error = sql_err!(
+                sqlstate::UNDEFINED_PARAMETER,
+                "there is no parameter ${}",
+                index
+            );
+            let subject = &body[at..at + 1];
+            return Err(
+                if crate::sql::error_position::client_position(subject).is_some() {
+                    crate::sql::error_position::at_subject(error, subject)
+                } else {
+                    crate::sql::error_position::with_internal_source(body, || {
+                        crate::sql::error_position::at_subject(error, subject)
+                    })
+                },
+            );
+        }
         let step = if let Some(name) = routine_statement_forbidden(&statement) {
             RoutinePrelude::Forbidden(name)
         } else {
@@ -3936,11 +3960,16 @@ pub(crate) fn parse_stored_routine_function_program<'a>(
     } else {
         (body, inputs)
     };
+    // A quoted body is analysed only once its argument types are known; a
+    // SQL-standard body is analysed at CREATE.
+    let analysed = body_kind != crate::storage::RoutineBodyKind::String
+        || !matches!(result, RoutineResultContract::Deferred);
     parse_routine_function_program(
         executable,
         arena,
         result,
         body_kind == crate::storage::RoutineBodyKind::Atomic,
+        analysed,
         routine_name,
         parameters,
         inputs,

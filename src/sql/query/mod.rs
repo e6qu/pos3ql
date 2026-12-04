@@ -1050,10 +1050,12 @@ mod material_store;
 mod window;
 mod window_figures;
 mod window_store;
+pub(crate) use window::{
+    WindowNaming, frame_independent, window_clause_names, window_clauses, window_sort_keys,
+};
 use window::{
     cmp_key_rows, external_window_into, project_window_rows, rewrite_grouped_windows, window_select,
 };
-pub(crate) use window::{frame_independent, window_clauses, window_sort_keys};
 
 /// Relation count handled by compact `u64` planner proofs. Wider joins execute
 /// exactly with arena-sized state and skip these optional access-path proofs.
@@ -11310,16 +11312,22 @@ pub(super) fn postgres_sort_columns(
 }
 
 impl<'a> ResolvedSortKey<'a> {
+    /// The key's value for one row; an expression runs under the input log
+    /// ([`eval_logged`]).
     pub(super) fn value(
         self,
         projected: &[Datum<'a>],
         earlier: &[Datum<'a>],
+        arena: &'a Arena,
         evaluate: impl FnOnce(&'a Expr<'a>) -> Result<Datum<'a>, SqlError>,
     ) -> Result<Datum<'a>, SqlError> {
         match self.source {
             SortKeySource::Projection(index) => Ok(projected[index]),
             SortKeySource::EarlierKey(index) => Ok(earlier[index]),
-            SortKeySource::Expression => evaluate(self.expression),
+            SortKeySource::Expression => input_progress::call(arena, || {
+                let _inputs = input_progress::enter();
+                evaluate(self.expression)
+            }),
         }
     }
 }
@@ -17870,6 +17878,24 @@ pub(super) fn streaming_pax_columns_ordered<'a>(
 
 /// Projects one source row through the select items.
 #[expect(clippy::too_many_arguments, reason = "query pipeline plumbing")]
+/// Evaluates one output item or sort key of a row under the statement's
+/// input log, as a routine's arguments are: when a routine it calls hands
+/// its call off to the engine, the restart reuses the volatile values
+/// (`random()`) the expression computed before the call, so
+/// `SELECT f(a) + random() FROM t ORDER BY 1` computes each row once.
+pub(super) fn eval_logged<'a>(
+    expression: &'a Expr<'a>,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    row: &impl ColumnLookup<'a>,
+    hooks: &EvalHooks<'_, 'a>,
+) -> Result<Datum<'a>, SqlError> {
+    input_progress::call(arena, || {
+        let _inputs = input_progress::enter();
+        eval_full(expression, arena, params, row, hooks)
+    })
+}
+
 fn project_row<'a>(
     items: &[SelectItem<'a>],
     scope: &QueryScope,
@@ -17979,7 +18005,7 @@ fn project_row_skipping<'a>(
                         "target lists can have at most 1664 entries"
                     ));
                 }
-                out[n] = eval_full(expression, arena, params, &chained, hooks)?;
+                out[n] = eval_logged(expression, arena, params, &chained, hooks)?;
                 n += 1;
             }
         }

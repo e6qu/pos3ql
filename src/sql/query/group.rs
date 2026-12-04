@@ -1124,6 +1124,7 @@ pub(super) fn groups_for_mask<'a>(
                 let value = oe.expect("resolved").value(
                     &full[..width],
                     &full[width..width + k],
+                    arena,
                     |expression| eval_full(expression, arena, params, &schema, &project_hooks),
                 )?;
                 full[width + k] = value;

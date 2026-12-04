@@ -1991,6 +1991,7 @@ fn join_quals<'a>(
         domain_value: None,
         sublinks: Some(&registered_sublink),
         references: None,
+        windows: None,
         folded: true,
         bare: None,
     };
@@ -2127,6 +2128,7 @@ fn outer_hash_quals<'a>(
         domain_value: None,
         sublinks: Some(&registered_sublink),
         references: None,
+        windows: None,
         folded: true,
     };
     let Some(hash_cond) = deparse_qual(&context, &hash_conds[..hash_count], arena)? else {
@@ -2184,6 +2186,7 @@ fn one_time_filter(
         domain_value: None,
         sublinks: Some(&registered_sublink),
         references: None,
+        windows: None,
         folded: true,
         arena,
         dependencies: None,
@@ -2241,6 +2244,7 @@ fn scan_filters<'a>(
                     domain_value: None,
                     sublinks: Some(&registered_sublink),
                     references: None,
+                    windows: None,
                     folded: true,
                     arena,
                     dependencies: None,
@@ -2270,6 +2274,7 @@ fn scan_filters<'a>(
                 domain_value: None,
                 sublinks: Some(&registered_sublink),
                 references: None,
+                windows: None,
                 folded: true,
                 arena,
                 dependencies: None,
@@ -2522,6 +2527,7 @@ fn outer_join_quals<'a>(
         domain_value: None,
         sublinks: Some(&registered_sublink),
         references: None,
+        windows: None,
         folded: true,
         arena,
         dependencies: None,
@@ -2570,6 +2576,7 @@ fn joined_index_conditions<'a>(
         domain_value: None,
         sublinks: Some(&registered_sublink),
         references: None,
+        windows: None,
         folded: true,
         arena,
         dependencies: None,
@@ -2635,6 +2642,7 @@ fn having_filter<'a>(
         domain_value: None,
         sublinks: Some(&registered_sublink),
         references: None,
+        windows: None,
         folded: true,
         bare: None,
     };
@@ -2733,6 +2741,7 @@ fn derived_relation_filter<'a>(
         domain_value: None,
         sublinks: Some(&registered_sublink),
         references: None,
+        windows: None,
         folded: true,
         bare: None,
     };
@@ -2987,6 +2996,7 @@ fn single_relation_quals<'a>(
         domain_value: None,
         sublinks: Some(&registered_sublink),
         references: None,
+        windows: None,
         folded: true,
         // Its own columns print bare, a pulled-up subquery's relation
         // under its hidden name included.
@@ -6924,6 +6934,7 @@ fn plan_pulled_select<'a>(
             KeyLabel::Sort,
             sorted,
             unscanned,
+            true,
             arena,
         )?;
         let presorted = match model.plan.upper.sort {
@@ -6935,6 +6946,7 @@ fn plan_pulled_select<'a>(
                 KeyLabel::Sort,
                 &sorted[..usize::from(presorted)],
                 unscanned,
+                true,
                 arena,
             )?),
             _ => None,
@@ -9681,6 +9693,7 @@ fn function_call(
         domain_value: None,
         sublinks: Some(&registered_sublink),
         references: None,
+        windows: None,
         folded: true,
         arena,
         dependencies: None,
@@ -9950,15 +9963,7 @@ fn window_definition(
             if items.is_empty() {
                 return Ok(true);
             }
-            let keys = plan_keys(
-                storage,
-                txid,
-                scope,
-                statement,
-                KeyLabel::Sort,
-                items,
-                arena,
-            )?;
+            let keys = window_keys(storage, txid, scope, statement, items, arena)?;
             let Some((_, keys)) = keys.shown(verbose) else {
                 return Ok(false);
             };
@@ -10029,6 +10034,7 @@ fn window_definition(
             domain_value: None,
             sublinks: Some(&registered_sublink),
             references: None,
+            windows: None,
             folded: true,
             arena,
             dependencies: None,
@@ -10189,13 +10195,9 @@ fn window_stages<'e>(
         .map_err(|_| arena_full())?;
     let mut count = 0usize;
     let mut sorted: &[crate::sql::ast::OrderBy<'e>] = presorted;
-    let names = arena
-        .alloc_slice_with(windows.clauses.len(), |_| "")
-        .map_err(|_| arena_full())?;
-    // Unnamed windows take the names `w1`, `w2`, ... the named ones leave.
-    let mut next_name = 1usize;
+    let names = query::window_clause_names(&windows, arena)?;
     let last = windows.clauses.len().saturating_sub(1);
-    for (index, &(spec, name)) in windows.clauses.iter().enumerate() {
+    for (index, &(spec, _)) in windows.clauses.iter().enumerate() {
         let position = u16::try_from(index).map_err(|_| arena_full())?;
         let mut keys = query::window_sort_keys(spec, arena)?;
         let step = modeled.map(|modeled| (modeled.steps[index], modeled.kept[index]));
@@ -10227,15 +10229,7 @@ fn window_stages<'e>(
                     )
                 })
                 .map_err(|_| arena_full())?;
-            let shown = plan_keys(
-                storage,
-                txid,
-                scope,
-                statement,
-                KeyLabel::Sort,
-                items,
-                arena,
-            )?;
+            let shown = window_keys(storage, txid, scope, statement, items, arena)?;
             let mut sort = PlanNode {
                 name: StackStr::from_str(if presorted == 0 {
                     "Sort"
@@ -10256,15 +10250,8 @@ fn window_stages<'e>(
                 sort.width = step.sort_width as u32;
             }
             if presorted != 0 {
-                let prefix = plan_keys(
-                    storage,
-                    txid,
-                    scope,
-                    statement,
-                    KeyLabel::Sort,
-                    &items[..presorted],
-                    arena,
-                )?;
+                let prefix =
+                    window_keys(storage, txid, scope, statement, &items[..presorted], arena)?;
                 sort = sort
                     .with_qual(QualLabel::PresortedKey, presorted_text(&prefix, false))
                     .with_verbose_qual(QualLabel::PresortedKey, presorted_text(&prefix, true));
@@ -10273,23 +10260,7 @@ fn window_stages<'e>(
             count += 1;
             sorted = keys;
         }
-        let mut generated: StackStr<16>;
-        let name = match name {
-            Some(name) => name,
-            None => loop {
-                generated = StackStr::new();
-                let _ = write!(generated, "w{next_name}");
-                next_name += 1;
-                if !windows
-                    .clauses
-                    .iter()
-                    .any(|(_, held)| *held == Some(generated.as_str()))
-                {
-                    break generated.as_str();
-                }
-            },
-        };
-        names[index] = arena.alloc_str(name).map_err(|_| arena_full())?;
+        let name = names[index];
         let optimized_frame = win_nodes
             .iter()
             .zip(windows.of_node)
@@ -10869,14 +10840,14 @@ type KeyItem<'e> = (&'e Expr<'e>, Option<(bool, bool)>);
 /// expression; a column prints bare and any other expression in
 /// parentheses, followed by a sort's `DESC` and non-default `NULLS`
 /// placement. No keys when a key reads something other than stored tables.
-fn plan_keys(
+fn plan_keys<'e>(
     storage: &Storage,
     txid: u32,
     scope: Option<&QueryScope<'_>>,
-    statement: &Select<'_>,
+    statement: &'e Select<'e>,
     label: KeyLabel,
     keys: &[KeyItem<'_>],
-    arena: &Arena,
+    arena: &'e Arena,
 ) -> Result<PlanKeys, SqlError> {
     plan_keys_unscanned(
         storage,
@@ -10886,6 +10857,31 @@ fn plan_keys(
         label,
         keys,
         Relids::EMPTY,
+        true,
+        arena,
+    )
+}
+
+/// [`plan_keys`] of a window's `PARTITION BY` or `ORDER BY`, whose integer
+/// constants and names are expressions, not output positions or labels
+/// (`transformSortClause` with SQL99 rules).
+fn window_keys<'e>(
+    storage: &Storage,
+    txid: u32,
+    scope: Option<&QueryScope<'_>>,
+    statement: &'e Select<'e>,
+    keys: &[KeyItem<'_>],
+    arena: &'e Arena,
+) -> Result<PlanKeys, SqlError> {
+    plan_keys_unscanned(
+        storage,
+        txid,
+        scope,
+        statement,
+        KeyLabel::Sort,
+        keys,
+        Relids::EMPTY,
+        false,
         arena,
     )
 }
@@ -10893,15 +10889,16 @@ fn plan_keys(
 /// [`plan_keys`] of a plan that does not scan the relations of
 /// `unscanned` (a join's dummy relations), whose columns print unqualified.
 #[expect(clippy::too_many_arguments, reason = "explain key plumbing")]
-fn plan_keys_unscanned(
+fn plan_keys_unscanned<'e>(
     storage: &Storage,
     txid: u32,
     scope: Option<&QueryScope<'_>>,
-    statement: &Select<'_>,
+    statement: &'e Select<'e>,
     label: KeyLabel,
     keys: &[KeyItem<'_>],
     unscanned: Relids,
-    arena: &Arena,
+    ordinals: bool,
+    arena: &'e Arena,
 ) -> Result<PlanKeys, SqlError> {
     // A query without FROM reads no relation.
     let relations = scope.map_or(0, |scope| scope.n);
@@ -10928,6 +10925,7 @@ fn plan_keys_unscanned(
         label,
         ..PlanKeys::NONE
     };
+    let naming = query::WindowNaming::of_statement(storage, txid, scope, statement, arena)?;
     for (verbose, text) in [(false, &mut shown.plain), (true, &mut shown.verbose)] {
         let context = crate::sql::catalog::deparse::Context {
             storage,
@@ -10941,12 +10939,14 @@ fn plan_keys_unscanned(
             domain_value: None,
             sublinks: Some(&registered_sublink),
             references: None,
+            windows: naming.as_ref(),
             folded: true,
             arena,
             dependencies: None,
         };
         for (index, &(key, order)) in keys.iter().enumerate() {
             let expression = match key {
+                _ if !ordinals => key,
                 Expr::Int(position) => match usize::try_from(*position)
                     .ok()
                     .and_then(|position| statement.items.get(position.checked_sub(1)?))
@@ -12458,6 +12458,7 @@ fn conflict_resolution(
                 domain_value: None,
                 sublinks: None,
                 references: None,
+                windows: None,
                 folded: true,
             };
             deparse_qual(&context, &[condition], arena)?
@@ -13089,6 +13090,7 @@ fn plan_write<'a>(
                 domain_value: None,
                 sublinks: Some(&registered_sublink),
                 references: None,
+                windows: None,
                 folded: true,
                 arena,
                 dependencies: None,
@@ -13817,6 +13819,7 @@ fn plan_joined_write<'a, 'e>(
         domain_value: None,
         sublinks: Some(&registered_sublink),
         references: None,
+        windows: None,
         folded: true,
         arena,
         dependencies: None,
@@ -14297,6 +14300,7 @@ fn plan_merge<'a, 'e>(
         domain_value: None,
         sublinks: Some(&registered_sublink),
         references: None,
+        windows: None,
         folded: true,
         arena,
         dependencies: None,

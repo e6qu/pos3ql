@@ -312,6 +312,15 @@ impl<'a> BlockTargets<'a> {
             None => &[],
         };
         let relation_count = scope.map_or(0, |scope| scope.n);
+        let naming = if stages.iter().any(|stage| stage.name == "WindowAgg") {
+            query::WindowNaming::of_statement(storage, txid, scope, statement, arena)?
+        } else {
+            None
+        };
+        let naming = match naming {
+            Some(naming) => Some(&*arena.alloc(naming).map_err(|_| arena_full())?),
+            None => None,
+        };
         let context = Context {
             storage,
             txid,
@@ -324,6 +333,7 @@ impl<'a> BlockTargets<'a> {
             domain_value: None,
             sublinks: Some(&super::registered_sublink),
             references: None,
+            windows: naming,
             folded: true,
             arena,
             dependencies: None,
@@ -361,36 +371,46 @@ impl<'a> BlockTargets<'a> {
                 })
                 .map_err(|_| arena_full())?)
         };
-        let deparse = |expression: &Expr<'_>| -> Result<Entry<'a>, Fail> {
-            // A merged `USING` column reads its join alias variable's
-            // column (`flatten_join_alias_vars`).
-            let merged = match expression {
-                Expr::Column { qualifier, name } => scope.and_then(|scope| {
-                    match scope.find_column_unsuggested(*qualifier, name).ok()? {
-                        ResolvedColumn::Merged(merged) => scope.merged_plain_var(merged),
-                        _ => None,
-                    }
-                }),
-                _ => None,
+        let deparse_in =
+            |context: &Context<'_>, expression: &Expr<'_>| -> Result<Entry<'a>, Fail> {
+                // A merged `USING` column reads its join alias variable's
+                // column (`flatten_join_alias_vars`).
+                let merged = match expression {
+                    Expr::Column { qualifier, name } => scope.and_then(|scope| {
+                        match scope.find_column_unsuggested(*qualifier, name).ok()? {
+                            ResolvedColumn::Merged(merged) => scope.merged_plain_var(merged),
+                            _ => None,
+                        }
+                    }),
+                    _ => None,
+                };
+                let expression = match merged {
+                    Some((table, column)) => column_expression(table, column)?,
+                    None => expression,
+                };
+                let expression = crate::sql::catalog::deparse::planned(expression);
+                let text = crate::sql::catalog::deparse::deparse_expression(
+                    context,
+                    expression,
+                    Destination::Value,
+                    arena,
+                )?
+                .ok_or_else(unsupported)?;
+                Ok(Entry {
+                    text,
+                    var: matches!(expression, Expr::Column { .. } | Expr::WholeRow(_)),
+                    referenced: false,
+                    shown: crate::sql::catalog::deparse::deparse_shown(context, expression, arena)?,
+                })
             };
-            let expression = match merged {
-                Some((table, column)) => column_expression(table, column)?,
-                None => expression,
-            };
-            let expression = crate::sql::catalog::deparse::planned(expression);
-            let text = crate::sql::catalog::deparse::deparse_expression(
-                &context,
-                expression,
-                Destination::Value,
-                arena,
-            )?
-            .ok_or_else(unsupported)?;
-            Ok(Entry {
-                text,
-                var: matches!(expression, Expr::Column { .. } | Expr::WholeRow(_)),
-                referenced: false,
-                shown: crate::sql::catalog::deparse::deparse_shown(&context, expression, arena)?,
-            })
+        let deparse = |expression: &Expr<'_>| deparse_in(&context, expression);
+        // An expression the top window computes reads the functions of the
+        // windows below from its input, in parentheses.
+        let below_window =
+            |expression: &Expr<'_>| naming.is_some_and(|naming| naming.computed_below(expression));
+        let top_window_context = Context {
+            references: Some(&below_window),
+            ..context
         };
         let column_entry = |table: usize, column: usize| -> Result<Entry<'a>, Fail> {
             deparse(column_expression(table, column)?)
@@ -400,21 +420,23 @@ impl<'a> BlockTargets<'a> {
         let mut window_calls = ArenaList::new(arena);
         let mut window_clauses: &[usize] = &[];
         let mut window_count = 0usize;
-        if let Some(scope) = scope
-            && stages.iter().any(|stage| stage.name == "WindowAgg")
-        {
-            let columns = query::CatalogScopeCols {
+        if stages.iter().any(|stage| stage.name == "WindowAgg") {
+            let scoped = scope.map(|scope| query::CatalogScopeCols {
                 scope,
                 outer: None,
                 storage,
                 txid,
                 arena,
+            });
+            let columns: &dyn crate::sql::exec::ColTypeResolver = match &scoped {
+                Some(columns) => columns,
+                None => &crate::sql::exec::NoCols,
             };
             for item in statement.items {
                 if let SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) =
                     item
                 {
-                    query::collect_windows(expression, &mut window_calls, storage, txid, &columns)?;
+                    query::collect_windows(expression, &mut window_calls, storage, txid, columns)?;
                 }
             }
             for order in statement.order_by {
@@ -423,7 +445,7 @@ impl<'a> BlockTargets<'a> {
                     &mut window_calls,
                     storage,
                     txid,
-                    &columns,
+                    columns,
                 )?;
             }
             let clauses = query::window_clauses(statement, window_calls.as_slice(), arena)?;
@@ -546,10 +568,11 @@ impl<'a> BlockTargets<'a> {
         // equal expression, else a new resjunk entry.
         let keyed = |targets: &mut ArenaList<'a, Target<'a, 'a>>,
                      key: &'a Expr<'a>,
-                     by_alias: bool|
+                     by_alias: bool,
+                     ordinal: bool|
          -> Result<usize, Fail> {
             let found = match key {
-                Expr::Int(position) if *position >= 1 => {
+                Expr::Int(position) if ordinal && *position >= 1 => {
                     let position = *position as usize - 1;
                     (position < item_count).then_some(position)
                 }
@@ -599,11 +622,11 @@ impl<'a> BlockTargets<'a> {
             }
         };
         for order in statement.order_by {
-            let at = keyed(&mut targets, order.expression, true)?;
+            let at = keyed(&mut targets, order.expression, true, true)?;
             mark(&mut targets, at, &|target| target.labelled = true);
         }
         for key in statement.group_by {
-            let at = keyed(&mut targets, key, false)?;
+            let at = keyed(&mut targets, key, false, true)?;
             mark(&mut targets, at, &|target| {
                 target.labelled = true;
                 target.group = true;
@@ -615,7 +638,7 @@ impl<'a> BlockTargets<'a> {
             }
         }
         for key in statement.distinct_on {
-            let at = keyed(&mut targets, key, false)?;
+            let at = keyed(&mut targets, key, false, true)?;
             mark(&mut targets, at, &|target| target.labelled = true);
         }
         // The `WINDOW` clause's definitions, used or not, then the inline
@@ -644,7 +667,7 @@ impl<'a> BlockTargets<'a> {
                 .map(|order| order.expression)
                 .chain(spec.partition_by.iter().copied())
             {
-                let at = keyed(&mut targets, key, false)?;
+                let at = keyed(&mut targets, key, false, false)?;
                 mark(&mut targets, at, &|target| {
                     target.labelled = true;
                     target.window |= active;
@@ -1084,8 +1107,15 @@ impl<'a> BlockTargets<'a> {
                                         .referenced(arena)
                                         .is_ok_and(|read| held.text == read.text)
                             });
-                            list[at] = if target.window_clause == Some(window_count - 1) || !held {
+                            list[at] = if target.window_clause == Some(window_count - 1) {
                                 target.entry
+                            } else if !held {
+                                match target.expression {
+                                    Some(expression) if target.window_clause.is_none() => {
+                                        deparse_in(&top_window_context, expression)?
+                                    }
+                                    _ => target.entry,
+                                }
                             } else {
                                 target.entry.referenced(arena)?
                             };
@@ -1407,6 +1437,7 @@ impl<'a> RelationTargets<'a> {
                 domain_value: None,
                 sublinks: Some(&super::registered_sublink),
                 references: None,
+                windows: None,
                 folded: true,
                 arena,
                 dependencies: None,

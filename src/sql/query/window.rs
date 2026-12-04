@@ -2514,9 +2514,14 @@ pub(crate) fn project_window_rows<'a>(
                             values[index]
                         })
                     }
-                    figures::InputColumn::Expression(expression) => {
-                        eval_full(expression, arena, params, row, hooks)
-                    }
+                    // A key may read the enclosing query's columns.
+                    figures::InputColumn::Expression(expression) => eval_full(
+                        expression,
+                        arena,
+                        params,
+                        &super::Chained { inner: row, outer },
+                        hooks,
+                    ),
                     figures::InputColumn::Result(_) => Err(sql_err!(
                         sqlstate::INTERNAL_ERROR,
                         "the first window clause's sort holds no window result"
@@ -2706,17 +2711,17 @@ pub(crate) fn project_window_rows<'a>(
             .alloc_slice_with(n_order, |_| Datum::Null)
             .map_err(|_| arena_full())?;
         for (k, oe) in order_exprs.iter().enumerate().take(n_order) {
-            let value = oe
-                .expect("set")
-                .value(&projected[..np], &keys[..k], |expression| {
-                    eval_full(
-                        expression,
-                        arena,
-                        params,
-                        &super::Chained { inner: &jr, outer },
-                        &win_hooks,
-                    )
-                })?;
+            let value =
+                oe.expect("set")
+                    .value(&projected[..np], &keys[..k], arena, |expression| {
+                        eval_full(
+                            expression,
+                            arena,
+                            params,
+                            &super::Chained { inner: &jr, outer },
+                            &win_hooks,
+                        )
+                    })?;
             keys[k] = value;
         }
         sort_keys[out] = &*arena
@@ -3399,12 +3404,14 @@ pub(crate) fn external_window_into<'a>(
         let order_collations: &mut [Collation] = arena
             .alloc_slice_with(spec.order_by.len(), |_| Collation::None)
             .map_err(|_| arena_full())?;
+        // A key may read the enclosing query's columns.
         for (index, expression) in spec.partition_by.iter().enumerate() {
-            partition_collations[index] = scope.expression_collation(storage, arena, expression)?;
+            partition_collations[index] =
+                scope.enclosed_expression_collation(storage, arena, expression, outer)?;
         }
         for (index, order) in spec.order_by.iter().enumerate() {
             order_collations[index] =
-                scope.expression_collation(storage, arena, order.expression)?;
+                scope.enclosed_expression_collation(storage, arena, order.expression, outer)?;
         }
         // Sort the source rows by (PARTITION BY keys, ORDER BY keys) so every
         // partition streams back as one contiguous run segment.
@@ -3808,17 +3815,17 @@ pub(crate) fn external_window_into<'a>(
             )?;
             debug_assert_eq!(np, width);
             for (k, oe) in order_exprs.iter().enumerate().take(n_order) {
-                let value = oe
-                    .expect("set")
-                    .value(&projected[..np], &keys[..k], |expression| {
-                        eval_full(
-                            expression,
-                            arena,
-                            params,
-                            &super::Chained { inner: row, outer },
-                            &win_hooks,
-                        )
-                    })?;
+                let value =
+                    oe.expect("set")
+                        .value(&projected[..np], &keys[..k], arena, |expression| {
+                            eval_full(
+                                expression,
+                                arena,
+                                params,
+                                &super::Chained { inner: row, outer },
+                                &win_hooks,
+                            )
+                        })?;
                 keys[k] = value;
             }
             storage
@@ -4165,5 +4172,125 @@ fn flat_table_oid<'v>(
         row.table_oid(table)
     } else {
         Ok(Datum::Null)
+    }
+}
+
+/// Each window clause's printed name: its `WINDOW` name, else `w1`, `w2`,
+/// ... skipping the names the query defines.
+pub(crate) fn window_clause_names<'e>(
+    windows: &WindowClauses<'e>,
+    arena: &'e Arena,
+) -> Result<&'e [&'e str], SqlError> {
+    let names = arena
+        .alloc_slice_with(windows.clauses.len(), |_| "")
+        .map_err(|_| arena_full())?;
+    let mut next_name = 1usize;
+    for (slot, &(_, name)) in names.iter_mut().zip(windows.clauses) {
+        let mut generated: crate::util::StackStr<16>;
+        let name = match name {
+            Some(name) => name,
+            None => loop {
+                generated = crate::util::StackStr::new();
+                let _ = core::fmt::Write::write_fmt(&mut generated, format_args!("w{next_name}"));
+                next_name += 1;
+                if !windows
+                    .clauses
+                    .iter()
+                    .any(|(_, held)| *held == Some(generated.as_str()))
+                {
+                    break generated.as_str();
+                }
+            },
+        };
+        *slot = arena.alloc_str(name).map_err(|_| arena_full())?;
+    }
+    Ok(names)
+}
+
+/// EXPLAIN's names for the window functions of one query level: each
+/// prints `OVER` its clause's name wherever it appears, also inside an
+/// expression or a key above the windows.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowNaming<'e> {
+    calls: &'e [&'e Expr<'e>],
+    of_node: &'e [usize],
+    names: &'e [&'e str],
+}
+
+impl<'e> WindowNaming<'e> {
+    pub(crate) fn new(
+        calls: &'e [&'e Expr<'e>],
+        of_node: &'e [usize],
+        names: &'e [&'e str],
+    ) -> Self {
+        Self {
+            calls,
+            of_node,
+            names,
+        }
+    }
+
+    /// The naming of `statement`'s window functions, if it has any.
+    pub(crate) fn of_statement(
+        storage: &Storage,
+        txid: u32,
+        scope: Option<&QueryScope<'_>>,
+        statement: &'e Select<'e>,
+        arena: &'e Arena,
+    ) -> Result<Option<Self>, SqlError> {
+        let scoped = scope.map(|scope| super::CatalogScopeCols {
+            scope,
+            outer: None,
+            storage,
+            txid,
+            arena,
+        });
+        let columns: &dyn crate::sql::exec::ColTypeResolver = match &scoped {
+            Some(columns) => columns,
+            None => &crate::sql::exec::NoCols,
+        };
+        let mut calls = crate::mem::arena::ArenaList::new(arena);
+        for item in statement.items {
+            if let SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) = item {
+                super::collect_windows(expression, &mut calls, storage, txid, columns)?;
+            }
+        }
+        for order in statement.order_by {
+            super::collect_windows(order.expression, &mut calls, storage, txid, columns)?;
+        }
+        if calls.is_empty() {
+            return Ok(None);
+        }
+        let calls = calls.as_slice();
+        let windows = window_clauses(statement, calls, arena)?;
+        let names = window_clause_names(&windows, arena)?;
+        Ok(Some(Self::new(calls, windows.of_node, names)))
+    }
+
+    /// The clause, by evaluation order, a window function written `OVER
+    /// spec` uses.
+    pub(crate) fn clause(&self, spec: &crate::sql::ast::WindowSpec<'_>) -> Option<usize> {
+        self.calls
+            .iter()
+            .zip(self.of_node)
+            .find_map(|(call, &clause)| match call {
+                Expr::Call {
+                    over: Some(held), ..
+                } if held.base == spec.base && **held == *spec => Some(clause),
+                _ => None,
+            })
+    }
+
+    /// The name of the clause a window function written `OVER spec` uses.
+    pub(crate) fn name(&self, spec: &crate::sql::ast::WindowSpec<'_>) -> Option<&'e str> {
+        self.clause(spec).map(|clause| self.names[clause])
+    }
+
+    /// Whether `expression` is a window function a window below the top
+    /// one computes, which the top window reads as its input's column.
+    pub(crate) fn computed_below(&self, expression: &Expr<'_>) -> bool {
+        let top = self.names.len().saturating_sub(1);
+        matches!(expression, Expr::Call { over: Some(spec), .. }
+            if self.clause(spec).is_some_and(|clause| clause < top))
     }
 }

@@ -836,6 +836,104 @@ impl<'a> BlockTargets<'a> {
             *slot = Some(list.as_slice());
         }
 
+        // `make_sort_input_target`: a `Result` or `ProjectSet` above the
+        // sort computes the postponed items, and the nodes below it return
+        // the other entries and the columns the postponed items read.
+        let postpone_at = stages
+            .iter()
+            .rposition(|stage| matches!(stage.name, "Sort" | "Incremental Sort"))
+            .and_then(|sort| {
+                stages[sort + 1..]
+                    .iter()
+                    .position(|stage| {
+                        (stage.name == "Result" && stage.passthrough) || stage.name == "ProjectSet"
+                    })
+                    .map(|at| sort + 1 + at)
+            });
+        let all_targets = targets;
+        let targets = if postpone_at.is_some() {
+            let mut kept = ArenaList::new(arena);
+            let mut postponed = ArenaList::new(arena);
+            for (at, target) in all_targets.iter().enumerate() {
+                match target.expression {
+                    Some(expression)
+                        if at < item_count
+                            && super::computed_above_sort(storage, txid, statement, expression) =>
+                    {
+                        postponed.push(expression).map_err(|_| arena_full())?;
+                    }
+                    _ => kept.push(*target).map_err(|_| arena_full())?,
+                }
+            }
+            for expression in postponed.as_slice() {
+                // A window function a postponed item reads stays the
+                // window's (`PVC_INCLUDE_WINDOWFUNCS`).
+                if let Some(scope) = scope.filter(|_| window_count > 0) {
+                    let mut calls = ArenaList::new(arena);
+                    query::collect_windows(
+                        expression,
+                        &mut calls,
+                        storage,
+                        txid,
+                        &query::CatalogScopeCols {
+                            scope,
+                            outer: None,
+                            storage,
+                            txid,
+                            arena,
+                        },
+                    )?;
+                    for call in calls.as_slice() {
+                        if let Some((entry, clause)) = window_entry(call)?
+                            && !kept
+                                .as_slice()
+                                .iter()
+                                .any(|held| held.entry.text == entry.text)
+                        {
+                            kept.push(Target {
+                                expression: Some(*call),
+                                window_clause: Some(clause),
+                                ..Target::column(entry)
+                            })
+                            .map_err(|_| arena_full())?;
+                        }
+                    }
+                }
+                let mut failed = None;
+                columns_of(expression, &mut |column| {
+                    if failed.is_some() {
+                        return;
+                    }
+                    let Some((table, index)) = resolve(column) else {
+                        return;
+                    };
+                    let result = column_entry(table, index).and_then(|entry| {
+                        if kept
+                            .as_slice()
+                            .iter()
+                            .any(|held| held.entry.text == entry.text)
+                        {
+                            return Ok(());
+                        }
+                        kept.push(Target {
+                            expression: Some(column),
+                            ..Target::column(entry)
+                        })
+                        .map_err(|_| Fail::Error(arena_full()))
+                    });
+                    if let Err(error) = result {
+                        failed = Some(error);
+                    }
+                });
+                if let Some(error) = failed {
+                    return Err(error);
+                }
+            }
+            kept.as_slice()
+        } else {
+            all_targets
+        };
+
         // The scan/join target: the grouping input target under an
         // aggregate (`make_group_input_target`), the window input target
         // under windows (`make_window_input_target`), else the final one.
@@ -933,6 +1031,26 @@ impl<'a> BlockTargets<'a> {
         let mut grouped = false;
         for (index, stage) in stages.iter().enumerate() {
             let current: &[Entry<'a>] = match stage.name {
+                _ if postpone_at == Some(index) => {
+                    // An entry the sorted rows hold is read from them.
+                    let list = arena
+                        .alloc_slice_with(all_targets.len(), |_| Entry::EMPTY)
+                        .map_err(|_| arena_full())?;
+                    for (at, target) in all_targets.iter().enumerate() {
+                        list[at] = if below.iter().any(|held| {
+                            held.text == target.entry.text
+                                || target
+                                    .entry
+                                    .referenced(arena)
+                                    .is_ok_and(|read| held.text == read.text)
+                        }) {
+                            target.entry.referenced(arena)?
+                        } else {
+                            target.entry
+                        };
+                    }
+                    list
+                }
                 "Aggregate" | "HashAggregate" | "GroupAggregate" | "MixedAggregate" | "Group"
                     if aggregated && !grouped =>
                 {
@@ -955,10 +1073,18 @@ impl<'a> BlockTargets<'a> {
                         let list = arena
                             .alloc_slice_with(targets.len(), |_| Entry::EMPTY)
                             .map_err(|_| arena_full())?;
-                        // The functions of the windows below are read from
-                        // their nodes.
+                        // The functions of the windows below, and the
+                        // entries the window input holds, are read from
+                        // it; the top window computes the rest.
                         for (at, target) in targets.iter().enumerate() {
-                            list[at] = if target.window_clause == Some(window_count - 1) {
+                            let held = below.iter().any(|held| {
+                                held.text == target.entry.text
+                                    || target
+                                        .entry
+                                        .referenced(arena)
+                                        .is_ok_and(|read| held.text == read.text)
+                            });
+                            list[at] = if target.window_clause == Some(window_count - 1) || !held {
                                 target.entry
                             } else {
                                 target.entry.referenced(arena)?

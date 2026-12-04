@@ -17603,8 +17603,21 @@ fn select_into_rows_mode<'a>(
         )?;
         let start = (offset as usize).min(count);
         let n = ((count - start) as u64).min(limit) as usize;
-        for &i in &order[start..start + n] {
-            emit(proj_rows[i])?;
+        // `Limit` reads the rows `OFFSET` skips too, so they are formed.
+        for (at, &i) in order[..start + n].iter().enumerate() {
+            let row = rows.returned_row(
+                i,
+                statement,
+                &scope,
+                &hooks,
+                &outer_subs.base,
+                arena,
+                params,
+                outer,
+            )?;
+            if at >= start {
+                emit(row)?;
+            }
         }
         return Ok(());
     }

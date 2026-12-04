@@ -631,6 +631,11 @@ impl Arena {
         }
     }
 
+    /// Whether nothing was allocated at the front since `mark`.
+    pub(crate) fn at_mark(&self, mark: ArenaMark) -> bool {
+        mark.identity == self.retention_identity && mark.offset == self.offset.get()
+    }
+
     /// Recycles front allocations after `mark`. Owning-arena tail allocations
     /// stay live; a borrowed region also preserves the prefix containing its
     /// retained values until that region ends.

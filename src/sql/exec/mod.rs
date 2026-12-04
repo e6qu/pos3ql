@@ -34071,6 +34071,28 @@ fn plpgsql_element_assignment<'a>(
 
 /// The value a PL/pgSQL assignment stores: a subscripted target's
 /// assigned element, otherwise the whole expression.
+/// Stores an assignment's evaluated value in its variable. A value a query
+/// computed is converted to the variable's type inside that query, so what
+/// the conversion raises names the `PL/pgSQL assignment`.
+fn store_assigned_local<'a>(
+    context: &TriggerExecContext<'_, 'a, '_>,
+    locals: &[TriggerLocalDecl],
+    local_values: &mut [Datum<'a>],
+    assignment: TriggerLocalAssignment<'_>,
+    value: Datum<'a>,
+) -> Result<(), SqlError> {
+    let mut store = || assign_trigger_local(context, locals, local_values, assignment.name, value);
+    match crate::sql::error_context::innermost_assignment() {
+        Some(statement) if assignment.expression.contains_subquery() => in_procedural_query(
+            statement,
+            crate::sql::error_context::QueryMode::Assignment,
+            false,
+            store,
+        ),
+        _ => store(),
+    }
+}
+
 fn assigned_value<'e, 'a>(expression: &'e Expr<'a>) -> &'e Expr<'a> {
     match expression {
         Expr::Call {
@@ -41607,13 +41629,7 @@ fn execute_trigger_step_in<'a>(
                         {
                             check_multi_assignment(context.responder, width, fields.len())?;
                         }
-                        assign_trigger_local(
-                            context,
-                            locals,
-                            local_values,
-                            assignment.name,
-                            assigned,
-                        )?;
+                        store_assigned_local(context, locals, local_values, assignment, assigned)?;
                     } else if assignment.name.label.is_none()
                         && TriggerStatusVariable::parse(assignment.name.name.as_str()).is_some()
                     {
@@ -41636,28 +41652,7 @@ fn execute_trigger_step_in<'a>(
                             RecordNullAssignment::DropStructure,
                         )?;
                     } else {
-                        let mut store = || {
-                            assign_trigger_local(
-                                context,
-                                locals,
-                                local_values,
-                                assignment.name,
-                                assigned,
-                            )
-                        };
-                        match crate::sql::error_context::innermost_assignment() {
-                            // A query's value is converted to the target's
-                            // type inside the query.
-                            Some(statement) if assignment.expression.contains_subquery() => {
-                                in_procedural_query(
-                                    statement,
-                                    crate::sql::error_context::QueryMode::Assignment,
-                                    false,
-                                    store,
-                                )?
-                            }
-                            _ => store()?,
-                        }
+                        store_assigned_local(context, locals, local_values, assignment, assigned)?;
                     }
 
                     Ok(None)

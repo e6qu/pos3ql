@@ -4124,14 +4124,14 @@ fn external_project_set_into<'a>(
     } else {
         stages.sort
     };
+    if limit == 0 {
+        return Ok(0);
+    }
     let no_rowids = [None; 0];
     let mut produced = 0u64;
     let mut emitted = 0u64;
     let mut boundary_len = 0usize;
-    while limit > 0 {
-        let Some(context) = reader.context() else {
-            break;
-        };
+    while let Some(context) = reader.context() {
         sorted_rows.row();
         let crate::sql::external::ExternalRunContext {
             row,

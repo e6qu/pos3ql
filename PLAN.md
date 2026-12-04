@@ -426,11 +426,18 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   row, so a scrollable cursor runs its volatile output again whenever FETCH
   revisits a row and only for the rows it returns, as PostgreSQL's plan above
   the sort does (1074).
-- [ ] A cursor ordered by a volatile expression (`ORDER BY random()`) still
-  sorts its rows at DECLARE and returns saved output on revisit. A cursor
-  over a sorted set-returning select list expands every row at its first
-  FETCH, where PostgreSQL's `ProjectSet` above the sort expands the rows each
-  FETCH returns.
+- [x] A cursor ordered by a volatile expression (`ORDER BY random()`) sorts
+  its rows at the first FETCH, evaluating the key once per input row, and
+  runs volatile output only for the rows FETCH returns, again on revisit
+  (1076).
+- [ ] A cursor sort key that calls both a routine handing off its call and a
+  volatile builtin (`ORDER BY f(a) + random()`) raises `0A000` (`expression
+  restart requires owned volatile values`): the key's evaluation must run
+  under the input log so the restart after the hand-off reuses `random()`'s
+  value.
+- [ ] A cursor over a sorted set-returning select list expands every row at
+  its first FETCH, where PostgreSQL's `ProjectSet` above the sort expands the
+  rows each FETCH returns.
 - [ ] A row-locking cursor over a join locks each row as FETCH returns it;
   today the first FETCH locks every joined row.
 - [ ] A `WITH` query that one reader of a materialized `INSERT ... SELECT`

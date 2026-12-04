@@ -429,14 +429,12 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 **Messages, notices and positions:**
 
-- [ ] Notice and error positions: an `INSERT ... SELECT` output literal, an
-  `ARRAY[...]` cast as a whole, PL/pgSQL statements, `''::tsquery` notices,
-  `regclass` literal arguments (`nextval('nope')`), `CONSTANT` assignments,
-  lexer-folded names and `$n` beyond a routine's parameters, `PREPARE p(t1) AS
-  UPDATE t SET c = $1` assignment errors, and an unknown table in a select
-  list over a derived table whose `EXISTS` reads the same name. A PL/pgSQL
-  `CALL` whose argument holds a subquery positions the error in the statement
-  (`QUERY:` with a `LINE` caret) under the `at CALL` context.
+- [ ] Notice and error positions: an `INSERT ... SELECT` output literal, the
+  internal query (`QUERY:` and its caret) of a notice a PL/pgSQL statement's
+  literal raises (`PERFORM ''::tsquery`), `regclass` literal arguments
+  (`nextval('nope')`), `CONSTANT` assignments, lexer-folded names, `PREPARE
+  p(t1) AS UPDATE t SET c = $1` assignment errors, and an unknown table in a
+  select list over a derived table whose `EXISTS` reads the same name.
 - [ ] A literal conversion's notice precedes folding errors (`UPDATE t SET a =
   1/0 WHERE ''::tsquery IS NOT NULL` omits the notice today); an untyped
   literal compared with a column (`WHERE q = ''`) converts once at analysis
@@ -451,6 +449,14 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   PostgreSQL makes in parse analysis (type modifiers, `COPY` options, storage
   parameters, sequence, database and large-object values, SQL/JSON result
   types) are reported there, in PostgreSQL's order.
+- [x] A `$n` above a routine's parameters fails parse analysis at its `$`:
+  a SQL function's (`42P02`, not `42P13`) at `CREATE` or, for polymorphic
+  arguments, its first call, without the `SQL function` context line once
+  positioned in the statement; a PL/pgSQL statement's before it reads a row,
+  with `QUERY:` and its caret. Each literal of a cast `ARRAY[...]` converts
+  where it is written, so its notices point at it. A PL/pgSQL `CALL` whose
+  argument holds a subquery fails with `0A000` positioned in the statement,
+  under the `at CALL` context, before the subquery reads a name or a row.
 - [x] Column-not-found errors carry PostgreSQL's `Perhaps you meant` hint,
   or its out-of-reach DETAIL, searching set-operation branches (correlated
   ones described with their enclosing query), enclosing queries, `excluded`
@@ -459,8 +465,7 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `GET STACKED DIAGNOSTICS`. A set operation's `ORDER BY` is checked before
   any branch runs, so its errors match over empty tables, in subqueries and
   with external sorts over object storage.
-- [ ] PL/pgSQL: a `$n` beyond a routine's parameters in a statement that reads
-  no rows is rejected at analysis; block label versus row variable resolution
+- [ ] PL/pgSQL: block label versus row variable resolution
   compares block by block; a rule created inside a routine words a missing
   `OLD.` column as PostgreSQL does; a SQL function whose earlier statements
   are not queries or data changes type-checks its final statement as
@@ -476,20 +481,51 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 - [x] `pg_prepared_statements` lists protocol statements: SQL `PREPARE` and
   protocol Parse share one namespace, as in PostgreSQL.
-- [ ] `pg_type` lists `information_schema`'s view row types (needs the pinned
-  reference image).
-- [ ] Shipped `pg_description` text of built-in conversions and collations;
-  built-in `pg_conversion` rows.
-- [ ] `pg_rewrite` lists built-in views' rules (145 `_RETURN` rules,
-  `pg_settings_u`, `pg_settings_n`) and has `ev_qual` and `ev_action`.
-- [ ] `pg_trigger` lists the internal `PK_ConstraintTrigger_*` and
-  `Unique_ConstraintTrigger_*` rows; `pg_constraint` lists the system
-  catalogs' not-null constraints.
-- [ ] A new partition's equivalent `UNIQUE` or `PRIMARY KEY` constraint is
-  attached to the parent's plain unique index instead of building a copy.
-- [ ] `pg_statistic` and `pg_stats` hold range and multirange histograms and
-  distinct statistics for types without an ordering; a composite value inside
-  a statistics array is sent in binary form (as text today).
+- [x] `information_schema`'s 65 views and 4 tables are `pg_class` relations
+  with PostgreSQL's OIDs and ACLs, their columns (system columns included, as
+  for `pg_catalog`'s tables) in `pg_attribute`, their row and array types in
+  `pg_type` and their 65 `_RETURN` rules in `pg_rewrite`, all generated from
+  the pinned image by `generate-pg18-information-schema-relations.py`;
+  `pg_views`, `pg_get_viewdef`, `regclass`, `regtype` and descriptions cover
+  them. `information_schema_catalog_name` and the four `sql_*` tables read
+  PostgreSQL's rows (`COLLATING SEQUENCE` names the database-default
+  collation); the 22 views pos3ql does not read are refused (listed under
+  [Implement refused features](#implement-refused-features)).
+- [x] Built-in `pg_conversion` rows (128, from `generate-pg18-conversions.py`)
+  with their shipped `pg_description` text, as are the built-in collations';
+  `DROP CONVERSION` of one fails with PostgreSQL's `2BP01` and `ALTER
+  CONVERSION` is refused (`0A000`). pos3ql has no `pg_c_utf8` or `unicode`
+  collation, so their descriptions are not listed.
+- [x] `pg_rewrite` lists `pg_catalog`'s 82 rules (80 `_RETURN` rules,
+  `pg_settings_u`, `pg_settings_n`, from `generate-pg18-rewrite-rules.py`) and
+  has `ev_qual` and `ev_action` in pos3ql's catalog node form (`<>` for no
+  condition, comparable as text like every `pg_node_tree`); `pg_get_ruledef`,
+  object descriptions, identities and addresses cover them, and
+  `pg_get_viewdef(view, true)` prints a system view's pretty text. A wrap
+  column other than 0 or 1 is refused for system views. `DROP RULE "_RETURN"`
+  gives PostgreSQL's `2BP01`, rules on system catalogs its `42501`; other rule
+  changes on system views are refused (`0A000`).
+- [x] `pg_trigger` lists the internal `PK_ConstraintTrigger_*` and
+  `Unique_ConstraintTrigger_*` rows of deferrable key and exclusion
+  constraints, with `pg_get_triggerdef`, descriptions and identities.
+  `ALTER TABLE ... ENABLE|DISABLE [REPLICA|ALWAYS] TRIGGER` sets their
+  `tgenabled`, and a recheck trigger that does not fire under
+  `session_replication_role` keeps a conflicting row as PostgreSQL does.
+  `pg_constraint` lists the system catalogs' 82 not-null
+  constraints (from `generate-pg18-catalog-constraints.py`).
+- [x] Partition key indexes: `CREATE TABLE ... PARTITION OF` copies the
+  parent's plain unique index beside the partition's own equivalent key and,
+  as PostgreSQL's `DefineRelation` does, builds every index it takes from the
+  parent (key clones and copies, in the parent's index order) before its own
+  keys, so a duplicate names the copy. A partition's own key equivalent to an
+  inherited one stays a second constraint (`p1_a_key1`), and only the oldest
+  of equivalent keys has the parent's key as `conparentid`.
+- [x] `pg_stats` holds `compute_range_stats`' bounds and length histograms
+  and empty fraction for range and multirange columns, and
+  `compute_distinct_stats`' most common values and Haas–Stokes estimate for
+  types with equality but no ordering (`cid`); composite values inside
+  statistics arrays are sent in binary. Sampling ANALYZE takes a random
+  sample, so with more rows than the sample its figures are pos3ql's own.
 
 **Done when:** the checks compare only the public interface; no statement is
 refused for an internal figure; the items above are closed; and the client
@@ -1080,6 +1116,21 @@ describes current behavior.
 - [ ] `COPY` to or from a server file or program, `COPY ... FREEZE`, and
   `ENCODING` other than UTF8: implement, or record each as an architecture
   boundary in the compatibility guide.
+- [ ] Built-in objects that PostgreSQL lets a superuser change: `ALTER
+  CONVERSION` of a built-in conversion (rename, owner, schema), and `CREATE
+  RULE`, `ALTER RULE ... RENAME` and `DROP RULE` (`pg_settings_u`,
+  `pg_settings_n`) on system views. These need a durable record of changed
+  built-in rows; `0A000` today. `pg_class` and the other system catalogs
+  refuse rules as PostgreSQL does (`42501`), and a view's `_RETURN` rule gives
+  `2BP01`.
+- [ ] information_schema views pos3ql lists in the catalogs but does not read
+  (`0A000`): `attributes`, `character_sets`,
+  `check_constraint_routine_usage`, `column_column_usage`,
+  `data_type_privileges`, `element_types`, `role_udt_grants`,
+  `routine_column_usage`, `routine_routine_usage`, `routine_sequence_usage`,
+  `routine_table_usage`, `transforms`, `triggered_update_columns`, `triggers`,
+  `udt_privileges`, `user_defined_types`, `view_routine_usage` and the five
+  `_pg_foreign_*`/`_pg_user_mappings` views.
 - [ ] `ANALYZE VERBOSE` and `VACUUM VERBOSE` reports (pos3ql's own figures in
   PostgreSQL's message layout). Maintenance option validation and table
   selection are covered by `1013` and `1015`.

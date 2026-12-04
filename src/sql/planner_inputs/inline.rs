@@ -2303,9 +2303,15 @@ fn count_parameters(
             .checked_sub(1)
             .and_then(|index| uses.get_mut(index as usize))
             .ok_or_else(|| {
-                sql_err!(
-                    sqlstate::DATA_EXCEPTION,
-                    "SQL function parameter is outside its declared signature"
+                // Parse analysis of the body rejects a `$n` no parameter
+                // answers (polymorphic arguments defer it from `CREATE`).
+                crate::sql::error_position::at_expression(
+                    sql_err!(
+                        sqlstate::UNDEFINED_PARAMETER,
+                        "there is no parameter ${}",
+                        index
+                    ),
+                    expression,
                 )
             })?;
         *slot = slot.checked_add(1).ok_or_else(|| {
@@ -3237,7 +3243,7 @@ mod tests {
             }
             let mut uses = [0];
             let error = count_parameters(&Expr::Param(2), &mut uses, 0).unwrap_err();
-            assert_eq!(error.sqlstate.as_str(), sqlstate::DATA_EXCEPTION);
+            assert_eq!(error.sqlstate.as_str(), sqlstate::UNDEFINED_PARAMETER);
             let packed = array_argument_facts(
                 &[ArgumentFacts {
                     type_oid: oid::INT4,

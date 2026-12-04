@@ -61,8 +61,8 @@ those workflows, not every library feature.
   `pg_catalog` type exactly, pseudo-types (`cstring`, `"any"`) and catalog row
   types included. User-defined types carry the routines and storage traits
   PostgreSQL derives for them (a domain's `domain_recv` and its base type's
-  send routine, an array's `array_subscript_handler`). Of `information_schema`'s
-  types only its domains and their arrays are listed, not its views' row types.
+  send routine, an array's `array_subscript_handler`). `information_schema`'s
+  domains, and its views' and tables' row types, are listed with their arrays.
 - `DROP TABLE`, `VIEW`, `MATERIALIZED VIEW`, `FOREIGN TABLE`, `SEQUENCE`,
   `FUNCTION`, `PROCEDURE`, `ROUTINE`, `TYPE`, `DOMAIN`, `SCHEMA`, `OPERATOR`,
   `COLLATION`, `SERVER`, `FOREIGN DATA WRAPPER` and `TEXT SEARCH` objects
@@ -87,9 +87,29 @@ those workflows, not every library feature.
   dictionary with `CASCADE` drops the configurations that map it
   (`drop cascades to text search configuration tc`). A partition key column
   or an inherited column cannot be dropped alone (`42P16`).
-- `information_schema` views can be queried, but their relation OIDs cannot:
-  `'information_schema.columns'::regclass` and `to_regclass(...)` fail with
-  `0A000` (`relation OIDs for information_schema views are not supported`).
+- `information_schema`'s 65 views and 4 tables are listed in `pg_class`,
+  `pg_attribute`, `pg_type`, `pg_rewrite` and `pg_views` with PostgreSQL
+  18.6's OIDs, ACLs and view text, so `'information_schema.columns'::regclass`
+  gives `13381` and `pg_get_viewdef` prints the shipped definition. The four
+  tables hold PostgreSQL's rows, except that `sql_implementation_info`'s
+  `COLLATING SEQUENCE` names pos3ql's database-default collation
+  (`database_collation_locale`), as initdb records its locale there. Reading
+  `attributes`, `character_sets`, `check_constraint_routine_usage`,
+  `column_column_usage`, `data_type_privileges`, `element_types`,
+  `role_udt_grants`, `routine_column_usage`, `routine_routine_usage`,
+  `routine_sequence_usage`, `routine_table_usage`, `transforms`,
+  `triggered_update_columns`, `triggers`, `udt_privileges`,
+  `user_defined_types`, `view_routine_usage` or the `_pg_foreign_*` and
+  `_pg_user_mappings` views fails with `0A000` (`reading information_schema
+  relation "triggers" is not implemented`).
+- Built-in conversions and the rules of system views cannot be changed:
+  `ALTER CONVERSION utf8_to_iso_8859_1 RENAME TO u` and `DROP RULE
+  pg_settings_u ON pg_settings` fail with `0A000`, as do `CREATE RULE` and
+  `ALTER RULE` on a system view; PostgreSQL lets a superuser do these. As in
+  PostgreSQL, a rule on a system catalog fails with `42501` (`permission
+  denied: "pg_class" is a system catalog`) and `DROP RULE "_RETURN" ON
+  pg_settings` with `2BP01` (`cannot drop rule _RETURN on view pg_settings
+  because view pg_settings requires it`).
 - Fully qualified catalog columns work, as in
   `SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class`.
 - `pg_ndistinct`, `pg_dependencies`, and `pg_mcv_list` reject client text and
@@ -347,7 +367,13 @@ those workflows, not every library feature.
   emits) also stops the foreign keys' `RI_ConstraintTrigger_*` checks on a
   referencing table or actions on a referenced one; other roles get `42501`
   (`permission denied: "RI_ConstraintTrigger_c_..." is a system trigger`),
-  and `USER` leaves them alone. A view's
+  and `USER` leaves them alone. The same holds for the internal
+  `PK_ConstraintTrigger_*` and `Unique_ConstraintTrigger_*` triggers of
+  deferrable keys and exclusion constraints: while one does not fire, a row
+  that conflicts with an existing one is kept instead of being rechecked, so
+  `ALTER TABLE k DISABLE TRIGGER ALL` lets `INSERT INTO k VALUES (1), (1)`
+  commit two equal keys, as in PostgreSQL. A partitioned table's change
+  leaves its partitions' triggers as they were. A view's
   `INSTEAD OF` trigger that does not fire leaves the row unwritten without an
   error.
 - Writing through an automatically updatable view into a view below it that
@@ -629,7 +655,9 @@ those workflows, not every library feature.
   naming a table read again in a nested query `t_1` and printing the current
   names of renamed tables, functions, types and enum values; a shape the
   deparser does not cover fails with `0A000` (`deparsing the query of view
-  "v" is not supported`). In a
+  "v" is not supported`). A system view prints PostgreSQL 18.6's own plain
+  and pretty text; its pretty text with a wrap column other than 0 or 1
+  fails with `0A000`. In a
   `BEGIN ATOMIC` body only a `SELECT` of expressions without `FROM` is
   deparsed; other statements print as written. A `FROM` function returning
   `record` with a column definition list is accepted only for the
@@ -1460,9 +1488,11 @@ histogram and `correlation`; a larger table's sample is random, as
 PostgreSQL's is. A target of 0 leaves a column's statistics as they are, and
 an empty table keeps its earlier statistics. `avg_width` counts values as
 stored (a compressed value at its compressed size, an out-of-line one at its
-18-byte TOAST pointer). Ranges, multiranges, `tsvector` and types without a
-default ordering keep only `null_frac`, `avg_width` and an approximate
-`n_distinct`; `most_common_elems` is not gathered. As in PostgreSQL, a rollback
+18-byte TOAST pointer). Range and multirange columns get PostgreSQL's
+`range_length_histogram`, `range_empty_frac` and `range_bounds_histogram`
+(`compute_range_stats`), and `cid`, which has equality but no ordering, its
+most common values and `n_distinct` (`compute_distinct_stats`). Array and
+`tsvector` columns keep their most common elements. As in PostgreSQL, a rollback
 can leave `reltuples` changed, and `relhasindex` can stay true after `DROP
 INDEX` until `VACUUM`.
 

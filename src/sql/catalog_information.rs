@@ -1111,3 +1111,81 @@ pub(super) fn view_usage<'a>(
         ViewUsage::Columns => "view_column_usage",
     })
 }
+
+/// `information_schema.information_schema_catalog_name`: the current
+/// database.
+pub(super) fn catalog_name<'a>(
+    storage: &Storage,
+    transaction: u32,
+    arena: &'a Arena,
+) -> Result<SynthTable<'a>, SqlError> {
+    let database = storage.current_database_name(transaction);
+    let mut output = Output::new(arena);
+    output.push(&[text(database.as_str(), arena)?])?;
+    output.finish("information_schema_catalog_name", true)
+}
+
+/// One of the four tables of SQL conformance data initdb loads into
+/// information_schema (`sql_features`, `sql_implementation_info`,
+/// `sql_parts`, `sql_sizing`), with PostgreSQL 18.6's rows. Their
+/// `cardinal_number` columns hold integers; every other column is text.
+/// `COLLATING SEQUENCE` names the database-default collation, as initdb
+/// records its locale there.
+pub(super) fn conformance_table<'a>(
+    storage: &Storage,
+    name: &str,
+    arena: &'a Arena,
+) -> Result<SynthTable<'a>, SqlError> {
+    use super::information_relations as relations;
+    fn add<'a, const N: usize>(
+        output: &mut Output<'a>,
+        rows: &[[Option<&str>; N]],
+        integers: &[usize],
+        arena: &'a Arena,
+    ) -> Result<(), SqlError> {
+        let mut values = [Datum::Null; N];
+        for row in rows {
+            for (column, (value, field)) in values.iter_mut().zip(row).enumerate() {
+                *value = match field {
+                    None => Datum::Null,
+                    Some(field) if integers.contains(&column) => {
+                        Datum::Int4(field.parse().map_err(|_| {
+                            sql_err!(
+                                sqlstate::INTERNAL_ERROR,
+                                "invalid information_schema cardinal number {}",
+                                field
+                            )
+                        })?)
+                    }
+                    Some(field) => text(field, arena)?,
+                };
+            }
+            output.push(&values)?;
+        }
+        Ok(())
+    }
+    let mut output = Output::new(arena);
+    match name {
+        "sql_features" => add(&mut output, relations::SQL_FEATURES, &[], arena)?,
+        "sql_implementation_info" => {
+            let collation = storage.default_collation_name()?;
+            for row in relations::SQL_IMPLEMENTATION_INFO {
+                let mut row = *row;
+                if row[0] == Some("10004") {
+                    row[3] = Some(collation);
+                }
+                add(&mut output, &[row], &[2], arena)?;
+            }
+        }
+        "sql_parts" => add(&mut output, relations::SQL_PARTS, &[], arena)?,
+        "sql_sizing" => add(&mut output, relations::SQL_SIZING, &[0, 2], arena)?,
+        _ => {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "{} is not an information_schema table",
+                name
+            ));
+        }
+    }
+    output.finish(name, true)
+}

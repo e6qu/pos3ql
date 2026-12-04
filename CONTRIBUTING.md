@@ -144,10 +144,27 @@ python3 tools/generate-pg18-routine-descriptions.py --mode write \
   --output src/sql/catalog_routine_descriptions.rs
 
 # Shipped pg_description text of built-in schemas, languages, access methods,
-# types, operators, text search objects and the plpgsql extension.
+# types, operators, text search objects, collations, conversions and the
+# plpgsql extension.
 python3 tools/generate-pg18-object-descriptions.py --mode write \
   --dsn 'host=127.0.0.1 port=5432 user=postgres dbname=template1' \
   --output src/sql/catalog_object_descriptions.rs
+
+# Built-in pg_conversion rows (--mode check compares).
+python3 tools/generate-pg18-conversions.py --mode write \
+  --dsn 'host=127.0.0.1 port=5432 user=postgres dbname=template1' \
+  --output src/sql/catalog_conversions.rs
+
+# The system catalogs' not-null pg_constraint rows (--mode check compares).
+python3 tools/generate-pg18-catalog-constraints.py --mode write \
+  --dsn 'host=127.0.0.1 port=5432 user=postgres dbname=template1' \
+  --output src/sql/catalog_system_constraints.rs
+
+# pg_catalog's pg_rewrite rules and the pretty text of the system views
+# (--mode check compares).
+python3 tools/generate-pg18-rewrite-rules.py --mode write \
+  --dsn 'host=127.0.0.1 port=5432 user=postgres dbname=template1' \
+  --output src/sql/catalog_rewrite_rules.rs
 
 # Built-in pg_amop and pg_amproc rows and pg_opclass's physical order.
 python3 tools/generate-pg18-access-method-members.py --psql psql \

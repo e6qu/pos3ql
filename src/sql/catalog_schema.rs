@@ -476,6 +476,8 @@ pub(super) fn definition(name: &str, information_schema: bool) -> Option<SynthDe
             ("ev_type", ColType::Char),
             ("ev_enabled", ColType::Char),
             ("is_instead", ColType::Bool),
+            ("ev_qual", ColType::PgNodeTree),
+            ("ev_action", ColType::PgNodeTree),
         ],
         (false, "pg_available_extensions") => &[
             ("name", ColType::Name),
@@ -1640,6 +1642,36 @@ pub(super) fn definition(name: &str, information_schema: bool) -> Option<SynthDe
             ("character_set_name", ColType::Name),
         ],
         (true, "enabled_roles") => &[("role_name", ColType::Name)],
+        (true, "information_schema_catalog_name") => &[("catalog_name", ColType::Name)],
+        (true, "sql_features") => &[
+            ("feature_id", ColType::Varchar),
+            ("feature_name", ColType::Varchar),
+            ("sub_feature_id", ColType::Varchar),
+            ("sub_feature_name", ColType::Varchar),
+            ("is_supported", ColType::Varchar),
+            ("is_verified_by", ColType::Varchar),
+            ("comments", ColType::Varchar),
+        ],
+        (true, "sql_implementation_info") => &[
+            ("implementation_info_id", ColType::Varchar),
+            ("implementation_info_name", ColType::Varchar),
+            ("integer_value", ColType::Int4),
+            ("character_value", ColType::Varchar),
+            ("comments", ColType::Varchar),
+        ],
+        (true, "sql_parts") => &[
+            ("feature_id", ColType::Varchar),
+            ("feature_name", ColType::Varchar),
+            ("is_supported", ColType::Varchar),
+            ("is_verified_by", ColType::Varchar),
+            ("comments", ColType::Varchar),
+        ],
+        (true, "sql_sizing") => &[
+            ("sizing_id", ColType::Int4),
+            ("sizing_name", ColType::Varchar),
+            ("supported_value", ColType::Int4),
+            ("comments", ColType::Varchar),
+        ],
         (true, "administrable_role_authorizations" | "applicable_roles") => &[
             ("grantee", ColType::Name),
             ("role_name", ColType::Name),
@@ -1805,6 +1837,11 @@ mod tests {
             "enabled_roles",
             "administrable_role_authorizations",
             "applicable_roles",
+            "information_schema_catalog_name",
+            "sql_features",
+            "sql_implementation_info",
+            "sql_parts",
+            "sql_sizing",
         ] {
             assert!(super::super::is_catalog_relation(
                 Some("information_schema"),

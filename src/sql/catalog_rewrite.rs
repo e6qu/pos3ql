@@ -10,9 +10,42 @@ use crate::storage::{CatalogRowImage, RuleDef};
 use crate::{sql_err, util::StackStr};
 use core::{fmt::Write, num::NonZeroU32};
 
-const PUBLIC_COLUMNS: usize = 7;
-const VIEW_DEFINITION: usize = 7;
-const RULE_BODY: usize = 8;
+const PUBLIC_COLUMNS: usize = 9;
+const VIEW_DEFINITION: usize = 9;
+const RULE_BODY: usize = 10;
+/// Every column of a retained rule row: the public ones, then the bodies.
+const RETAINED_COLUMNS: usize = 11;
+
+/// `ev_qual` or `ev_action` source, which catalog reads bind as a condition
+/// expression or an action query list (empty for `NOTHING`); no condition is
+/// PostgreSQL's empty node.
+fn rule_node<'a>(
+    source: Option<&dyn core::fmt::Display>,
+    arena: &'a Arena,
+) -> Result<Datum<'a>, SqlError> {
+    let Some(source) = source else {
+        return super::text(crate::sql::catalog_node::EMPTY, arena);
+    };
+    arena
+        .alloc_str_display(format_args!("{source}"))
+        .map(Datum::Text)
+        .map_err(|_| arena_full())
+}
+
+/// The actions of a rule, each ending its statement as a query list does.
+struct ActionList<'s, I: Iterator<Item = &'s str> + Clone>(I);
+
+impl<'s, I: Iterator<Item = &'s str> + Clone> core::fmt::Display for ActionList<'s, I> {
+    fn fmt(&self, output: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for (index, action) in self.0.clone().enumerate() {
+            if index != 0 {
+                output.write_str("; ")?;
+            }
+            output.write_str(action)?;
+        }
+        Ok(())
+    }
+}
 pub(super) const PRIVATE_COLUMNS: &[(&str, crate::sql::types::ColType)] = &[
     ("_pos3ql_view_definition", crate::sql::types::ColType::Text),
     (
@@ -29,25 +62,37 @@ fn rule_row<'a>(
     arena: &'a Arena,
 ) -> Result<&'a [Datum<'a>], SqlError> {
     let definition = rule.definition_for(transaction);
+    let view_query = match definition.target {
+        crate::storage::RuleTarget::View(slot) if definition.name.as_str() == "_RETURN" => {
+            Some(storage.snapshot_view_query(usize::from(slot), transaction, arena)?)
+        }
+        _ => None,
+    };
+    let condition = definition.condition_sql();
+    let qual = rule_node(
+        condition
+            .as_ref()
+            .map(|condition| condition as &dyn core::fmt::Display),
+        arena,
+    )?;
+    let actions = ActionList(definition.action_sql());
+    let action = match &view_query {
+        Some(query) => rule_node(Some(&query.sql.as_str()), arena)?,
+        // `NOTHING` is one action PostgreSQL stores as a query doing nothing.
+        None => rule_node(Some(&actions), arena)?,
+    };
     let relation = match definition.target {
         crate::storage::RuleTarget::Table(slot) => {
             super::user_table_oid(storage, usize::from(slot))
         }
         crate::storage::RuleTarget::View(slot) => super::view_oid(storage, usize::from(slot)),
     };
-    let view = if bodies && definition.name.as_str() == "_RETURN" {
-        match definition.target {
-            crate::storage::RuleTarget::View(slot) => {
-                let query = storage.snapshot_view_query(usize::from(slot), transaction, arena)?;
-                arena
-                    .alloc_str_display(format_args!("{};", query.sql.as_str()))
-                    .map(Datum::Text)
-                    .map_err(|_| arena_full())?
-            }
-            crate::storage::RuleTarget::Table(_) => Datum::Null,
-        }
-    } else {
-        Datum::Null
+    let view = match &view_query {
+        Some(query) if bodies => arena
+            .alloc_str_display(format_args!("{};", query.sql.as_str()))
+            .map(Datum::Text)
+            .map_err(|_| arena_full())?,
+        _ => Datum::Null,
     };
     let body = if bodies {
         let values = arena
@@ -78,10 +123,16 @@ fn rule_row<'a>(
                 definition.mode,
                 crate::storage::RewriteMode::Instead
             )),
+            qual,
+            action,
             Datum::Oid(2618),
             view,
             body,
-        ][..if bodies { 9 } else { PUBLIC_COLUMNS }],
+        ][..if bodies {
+            RETAINED_COLUMNS
+        } else {
+            PUBLIC_COLUMNS
+        }],
         arena,
     )
 }
@@ -115,10 +166,56 @@ fn matview_rule_row<'a>(
             Datum::Char(crate::storage::RewriteEvent::Select.catalog_code()),
             Datum::Char(b'O'),
             Datum::Bool(true),
+            rule_node(None, arena)?,
+            rule_node(Some(&matview.sql.as_str()), arena)?,
             Datum::Oid(2618),
             Datum::Null,
             body,
-        ][..if bodies { 9 } else { PUBLIC_COLUMNS }],
+        ][..if bodies {
+            RETAINED_COLUMNS
+        } else {
+            PUBLIC_COLUMNS
+        }],
+        arena,
+    )
+}
+
+/// A rule PostgreSQL creates on a `pg_catalog` or `information_schema`
+/// relation.
+fn builtin_rule_row<'a>(
+    rule: &super::BuiltinRule,
+    arena: &'a Arena,
+) -> Result<&'a [Datum<'a>], SqlError> {
+    let action = match (rule.name, rule.action) {
+        ("_RETURN", _) => {
+            let query = super::builtin_view_query(rule.relation).ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "built-in view {} has no query",
+                    rule.relation
+                )
+            })?;
+            rule_node(Some(&query), arena)?
+        }
+        (_, action) => rule_node(Some(&action.unwrap_or("")), arena)?,
+    };
+    super::row(
+        &[
+            Datum::Oid(rule.oid as u32),
+            super::text(rule.name, arena)?,
+            Datum::Oid(rule.relation as u32),
+            Datum::Char(rule.event),
+            Datum::Char(b'O'),
+            Datum::Bool(rule.instead),
+            rule_node(
+                rule.condition
+                    .as_ref()
+                    .map(|condition| condition as &dyn core::fmt::Display),
+                arena,
+            )?,
+            action,
+            Datum::Oid(2618),
+        ],
         arena,
     )
 }
@@ -133,15 +230,24 @@ pub(super) fn current<'a>(
     let hidden = if bodies { PRIVATE_COLUMNS } else { &[] };
     let (definition, hidden_columns) =
         super::materialize_with_hidden(super::schema::require("pg_rewrite", false), hidden, arena)?;
+    // The built-in rules never change, so history keeps only created ones.
+    let builtins: &[super::BuiltinRule] = if bodies { &[] } else { super::builtin_rules() };
     let rules = storage.rules_visible_to(transaction).count();
     let output = super::catalog_rows(
         arena,
-        rules + storage.matviews_visible_to(transaction).count(),
+        builtins.len() + rules + storage.matviews_visible_to(transaction).count(),
     )?;
-    for (target, (_, rule)) in output.iter_mut().zip(storage.rules_visible_to(transaction)) {
+    for (target, rule) in output.iter_mut().zip(builtins) {
+        *target = builtin_rule_row(rule, arena)?;
+    }
+    let output_rules = &mut output[builtins.len()..];
+    for (target, (_, rule)) in output_rules
+        .iter_mut()
+        .zip(storage.rules_visible_to(transaction))
+    {
         *target = rule_row(storage, rule, transaction, bodies, arena)?;
     }
-    for (target, (_, matview)) in output[rules..]
+    for (target, (_, matview)) in output_rules[rules..]
         .iter_mut()
         .zip(storage.matviews_visible_to(transaction))
     {
@@ -178,16 +284,24 @@ pub(super) fn selected<'a>(
     )?;
     let (definition, hidden_columns) =
         super::materialize_with_hidden(super::schema::require("pg_rewrite", false), &[], arena)?;
-    let rows = arena
-        .alloc_slice_with(retained.rows.len(), |at| {
-            &retained.rows[at][..PUBLIC_COLUMNS]
-        })
-        .map_err(|_| arena_full())?;
-    Ok(SynthTable {
-        def: definition,
-        rows,
-        hidden_columns,
-    })
+    let builtins = super::builtin_rules();
+    let rows = super::catalog_rows(arena, builtins.len() + retained.rows.len())?;
+    for (target, rule) in rows.iter_mut().zip(builtins) {
+        *target = builtin_rule_row(rule, arena)?;
+    }
+    for (target, retained) in rows[builtins.len()..].iter_mut().zip(retained.rows) {
+        *target = &retained[..PUBLIC_COLUMNS];
+    }
+    super::expressions::current(
+        storage,
+        transaction,
+        SynthTable {
+            def: definition,
+            rows,
+            hidden_columns,
+        },
+        arena,
+    )
 }
 
 fn selected_rule<'a>(
@@ -252,7 +366,7 @@ fn selected_rule<'a>(
     if rows.next().is_some() {
         return Ok(None);
     }
-    if chosen.bytes.get(..2) != Some(9u16.to_le_bytes().as_slice()) {
+    if chosen.bytes.get(..2) != Some((RETAINED_COLUMNS as u16).to_le_bytes().as_slice()) {
         return Err(sql_err!(
             sqlstate::INTERNAL_ERROR,
             "retained rewrite body has an invalid shape"
@@ -260,17 +374,16 @@ fn selected_rule<'a>(
     }
     let mut failed = None;
     let values = arena
-        .alloc_slice_with(9, |at| match crate::sql::exec::decode_projected_col_record(
-            chosen.bytes,
-            at,
-            arena,
-        ) {
-            Ok(value) => value,
-            Err(error) => {
-                failed = Some(error);
-                Datum::Null
-            }
-        })
+        .alloc_slice_with(
+            RETAINED_COLUMNS,
+            |at| match crate::sql::exec::decode_projected_col_record(chosen.bytes, at, arena) {
+                Ok(value) => value,
+                Err(error) => {
+                    failed = Some(error);
+                    Datum::Null
+                }
+            },
+        )
         .map_err(|_| arena_full())?;
     if let Some(error) = failed {
         return Err(error);
@@ -337,6 +450,73 @@ pub(super) fn view_definition<'a>(
     }
 }
 
+/// `pg_get_ruledef` of a rule PostgreSQL creates on a built-in relation,
+/// which pretty output names without its schema when the search path finds
+/// it.
+fn builtin_rule_definition<'a>(
+    storage: &Storage,
+    transaction: u32,
+    rule: &super::BuiltinRule,
+    pretty: bool,
+    arena: &'a Arena,
+) -> Result<&'a str, SqlError> {
+    let (namespace, relation) = super::builtin_relation_name(rule.relation).ok_or_else(|| {
+        sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "cache lookup failed for relation {}",
+            rule.relation
+        )
+    })?;
+    let unqualified = pretty
+        && super::relation_oid_for_name(storage, transaction, None, relation)
+            .matches_oid(rule.relation);
+    let schema = crate::stack_format!(64, "{namespace}.");
+    let schema = if unqualified { "" } else { schema.as_str() };
+    if let (Some(definition), Some(pretty_definition)) = (rule.definition, rule.pretty_definition) {
+        if !pretty {
+            return Ok(definition);
+        }
+        if unqualified {
+            return Ok(pretty_definition);
+        }
+        let target = crate::stack_format!(128, " TO {relation}");
+        let (prefix, rest) = pretty_definition
+            .split_once(target.as_str())
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "built-in rule {} has no target",
+                    rule.name
+                )
+            })?;
+        return arena
+            .alloc_str_display(format_args!("{prefix} TO {schema}{relation}{rest}"))
+            .map_err(|_| arena_full());
+    }
+    let query = super::view_def_text_pretty(
+        storage,
+        transaction,
+        rule.relation,
+        super::deparse::ViewLayout {
+            pretty,
+            wrap_column: 0,
+        },
+        arena,
+    )?
+    .ok_or_else(|| {
+        sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "built-in view {} has no query",
+            rule.relation
+        )
+    })?;
+    arena
+        .alloc_str_display(format_args!(
+            "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO {schema}{relation} DO INSTEAD {query}"
+        ))
+        .map_err(|_| arena_full())
+}
+
 pub(super) fn rule_definition<'a>(
     storage: &Storage,
     transaction: u32,
@@ -344,6 +524,9 @@ pub(super) fn rule_definition<'a>(
     pretty: bool,
     arena: &'a Arena,
 ) -> Result<Option<&'a str>, SqlError> {
+    if let Some(rule) = super::builtin_rule(oid) {
+        return builtin_rule_definition(storage, transaction, rule, pretty, arena).map(Some);
+    }
     let Some(values) = selected_rule(storage, transaction, oid, arena)? else {
         return Ok(None);
     };

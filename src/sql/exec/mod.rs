@@ -2546,7 +2546,24 @@ fn create_table_kind(
             return sql_fail(error);
         }
     }
-    let declared = constraint_declaration_order(&def, statement);
+    let inherited_uniques = def.partition.attachment.map_or(0, |attachment| {
+        storage
+            .table_def(usize::from(attachment.parent), txn.txid)
+            .n_uniques
+    });
+    let mut declared = constraint_declaration_order(&def, statement, inherited_uniques);
+    if let Some(attachment) = def.partition.attachment
+        && let Err(error) = inherit_parent_indexes(
+            storage,
+            txn.txid,
+            usize::from(attachment.parent),
+            &def,
+            &mut declared,
+            arena,
+        )
+    {
+        return sql_fail(error);
+    }
     let created_slot =
         match storage.create_declared_table_in(def.clone(), txn.txid, Some(&declared)) {
             Ok(slot) => {
@@ -2652,6 +2669,7 @@ fn create_table_kind(
             usize::from(attachment.parent),
             created_slot,
             PartitionJoin::Create,
+            Some(&declared),
             arena,
         )
     {
@@ -7594,6 +7612,7 @@ fn copy_like_constraints(
                     ));
                 }
                 let mut exclusion = remap_exclusion(def, &source, source_exclusion)?;
+                exclusion.recheck = crate::storage::TriggerEnabled::Origin;
                 exclusion.name =
                     ddl::auto_exclusion_name(storage, def, &exclusion, txid, None, arena)?;
                 def.exclusions[def.n_exclusions] = exclusion;
@@ -40453,6 +40472,33 @@ fn prepare_static_plpgsql_statement<'a>(
                 "PL/pgSQL statement has no original input source"
             )
         })?;
+    // Parse analysis of a CALL argument rejects a subquery before it reads a
+    // name or a row.
+    // The statement's own text, which its query frame names, positions it.
+    let call_subquery = |statement: &Stmt<'_>| match statement {
+        Stmt::Call { arguments, .. } => arguments
+            .iter()
+            .any(|argument| argument.first_subquery().is_some()),
+        _ => false,
+    };
+    if let TriggerStatement::Call { statement, .. } = statement
+        && call_subquery(statement)
+        && let (Stmt::Call { arguments, .. }, copies) =
+            super::parser::parse_positioned_statement(site.text, context.arena)?
+        && let Some(subquery) = arguments
+            .iter()
+            .find_map(|argument| argument.first_subquery())
+    {
+        let error = sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot use subquery in CALL argument"
+        );
+        return Err(crate::sql::error_position::with_internal_parsed_source(
+            site.text,
+            copies,
+            || crate::sql::error_position::at_node(error, subquery),
+        ));
+    }
     let PlpgsqlExecHost::Routine {
         engine,
         guc,
@@ -40720,7 +40766,7 @@ fn execute_trigger_step<'a>(
         ));
     }
     let context_arena = context.arena;
-    let run = || {
+    let mut run = || {
         execute_trigger_step_in(
             context,
             definition,
@@ -40789,7 +40835,15 @@ fn execute_trigger_step<'a>(
             })
         });
     }
-    in_statement_query(procedural_statement_query(statement, invocation), run)
+    let text = procedural_statement_query(statement, invocation);
+    in_statement_query(text, || {
+        // Parse analysis rejects a `$n` no parameter answers before the
+        // statement reads a row.
+        if let Some(text) = text {
+            super::parser::reject_parameters_beyond(text, invocation.positionals, context_arena)?;
+        }
+        run()
+    })
 }
 
 /// Whether PostgreSQL raises `error` planning the query `text` (`select`
@@ -51668,12 +51722,22 @@ pub fn alter_conversion(
     action: crate::sql::ast::AlterConversionAction<'_>,
     responder: &mut Responder<'_>,
 ) -> Outcome {
-    let Some(slot) = storage.conversion_slot_on_path(name.schema, name.name, txn.txid) else {
-        return sql_fail(sql_err!(
-            sqlstate::UNDEFINED_OBJECT,
-            "conversion \"{}\" does not exist",
-            name.name
-        ));
+    let slot = match storage.conversion_on_path(name.schema, name.name, txn.txid) {
+        Some(crate::storage::ConversionRef::Created(slot)) => slot,
+        Some(crate::storage::ConversionRef::Builtin(builtin)) => {
+            return sql_fail(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "built-in conversion {} cannot be changed",
+                builtin.name
+            ));
+        }
+        None => {
+            return sql_fail(sql_err!(
+                sqlstate::UNDEFINED_OBJECT,
+                "conversion \"{}\" does not exist",
+                name.name
+            ));
+        }
     };
     let mut definition = storage.conversion(slot).definition_for(txn.txid);
     if let Err(error) = require_definition_owner(storage, txn.txid, definition.owner, "conversion")
@@ -52142,7 +52206,15 @@ pub fn drop_conversion(
     _cascade: bool,
     responder: &mut Responder<'_>,
 ) -> Outcome {
-    let Some(slot) = storage.conversion_slot_on_path(name.schema, name.name, txn.txid) else {
+    let found = storage.conversion_on_path(name.schema, name.name, txn.txid);
+    if let Some(crate::storage::ConversionRef::Builtin(builtin)) = found {
+        return sql_fail(sql_err!(
+            sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop conversion {} because it is required by the database system",
+            builtin.name
+        ));
+    }
+    let Some(crate::storage::ConversionRef::Created(slot)) = found else {
         if if_exists {
             responder.notice(
                 sqlstate::SUCCESSFUL_COMPLETION,
@@ -59299,12 +59371,97 @@ fn apply_declared_not_nulls(
     Ok(())
 }
 
+/// The indexes a new partition takes from `parent`, in the parent's index
+/// OID order: the key and exclusion constraints `def` copied from it, and its
+/// partitioned indexes, which `ensure_partition_indexes` copies once the
+/// table exists.
+fn inherit_parent_indexes(
+    storage: &Storage,
+    txid: u32,
+    parent: usize,
+    def: &TableDefBuilder,
+    order: &mut crate::storage::ConstraintDeclarationOrder,
+    arena: &Arena,
+) -> Result<(), SqlError> {
+    use crate::storage::{DeclaredKey, InheritedIndex};
+    let mark = arena.mark();
+    let result = (|| {
+        let parent_def = storage.table_def(parent, txid);
+        // A foreign partition takes no index copies.
+        let copies = if def.kind == crate::storage::TableKind::Foreign {
+            &[][..]
+        } else {
+            partitioned_index_slots(storage, parent, txid, arena)?
+        };
+        let items = arena
+            .alloc_slice_with(
+                parent_def.n_columns
+                    + parent_def.n_uniques
+                    + parent_def.n_exclusions
+                    + copies.len(),
+                |_| (i32::MAX, InheritedIndex::Copy),
+            )
+            .map_err(|_| arena_full())?;
+        let mut count = 0;
+        let mut add = |oid: i32, index: InheritedIndex| {
+            items[count] = (oid, index);
+            count += 1;
+        };
+        for (column, metadata) in parent_def.columns().iter().enumerate() {
+            if (metadata.primary || metadata.unique)
+                && let Some(identity) = parent_def.column_index_identity(column)
+                && let Some(own) = def.column_index(metadata.name.as_str())
+            {
+                add(
+                    identity.oid(),
+                    InheritedIndex::Key(DeclaredKey::Column(own as u16)),
+                );
+            }
+        }
+        for (position, key) in parent_def.uniques().iter().enumerate() {
+            if let Some(identity) = key.index_identity {
+                add(
+                    identity.oid(),
+                    InheritedIndex::Key(DeclaredKey::Unique(position as u16)),
+                );
+            }
+        }
+        for (position, exclusion) in parent_def.exclusions().iter().enumerate() {
+            if let Some(identity) = exclusion.index_identity {
+                add(
+                    identity.oid(),
+                    InheritedIndex::Key(DeclaredKey::Exclusion(position as u16)),
+                );
+            }
+        }
+        for slot in copies {
+            add(
+                storage
+                    .index_visible_to(*slot, txid)
+                    .map_or(i32::MAX, |index| index.relation_oid()),
+                InheritedIndex::Copy,
+            );
+        }
+        let items = &mut items[..count];
+        items.sort_unstable_by_key(|(oid, _)| *oid);
+        for (_, index) in items.iter() {
+            order.inherit(*index)?;
+        }
+        Ok(())
+    })();
+    // SAFETY: the order copied what it keeps; the slot lists end here.
+    unsafe { arena.rewind_to(mark) };
+    result
+}
+
 /// The order `statement` declared `def`'s NOT NULL, key and exclusion
 /// constraints in. A key `def` copied from `LIKE` is not named and keeps the
-/// definition's own order.
+/// definition's own order; the first `inherited_uniques` keys of a new
+/// partition are its parent's, never declared.
 fn constraint_declaration_order(
     def: &TableDefBuilder,
     statement: &crate::sql::ast::CreateTable<'_>,
+    inherited_uniques: usize,
 ) -> crate::storage::ConstraintDeclarationOrder {
     use crate::sql::ast::TableConstraint;
     use crate::storage::DeclaredKey;
@@ -59316,11 +59473,12 @@ fn constraint_declaration_order(
     });
     // Each declared key with where it was written; a compact column key is
     // written at its column.
-    let mut keys = [(usize::MAX, DeclaredKey::Column(0)); crate::storage::MAX_COLUMNS * 2];
+    let mut keys = [((usize::MAX, 0), DeclaredKey::Column(0)); crate::storage::MAX_COLUMNS * 2];
     let mut count = 0;
     let mut push = |position: crate::sql::ast::SourcePosition, key| {
         if count < keys.len() {
-            keys[count] = (position.get().unwrap_or(usize::MAX), key);
+            // Declaration order breaks ties, so the sort needs no buffer.
+            keys[count] = ((position.get().unwrap_or(usize::MAX), count), key);
             count += 1;
         }
     };
@@ -59332,6 +59490,9 @@ fn constraint_declaration_order(
         }
     }
     let mut used_uniques = [false; crate::storage::MAX_UNIQUES];
+    for used in used_uniques.iter_mut().take(inherited_uniques) {
+        *used = true;
+    }
     let declared_exclusions = statement
         .constraints
         .iter()
@@ -59389,7 +59550,7 @@ fn constraint_declaration_order(
             None => {}
         }
     }
-    keys[..count].sort_by_key(|(position, _)| *position);
+    keys[..count].sort_unstable_by_key(|(position, _)| *position);
     for (_, key) in &keys[..count] {
         order.declare_key(*key);
     }
@@ -60477,6 +60638,68 @@ fn publish_rewritten_view(
     Ok(())
 }
 
+/// `DROP RULE` on a system relation, with PostgreSQL's checks in its order:
+/// a missing rule, then ownership, then a view's `_RETURN` rule, which the
+/// view requires. pos3ql's built-in rules are fixed, so dropping
+/// `pg_settings_u` or `pg_settings_n` is refused.
+fn drop_builtin_rule(
+    storage: &Storage,
+    txid: u32,
+    name: &str,
+    table: crate::sql::ast::QualName<'_>,
+    if_exists: bool,
+    arena: &Arena,
+    responder: &mut Responder,
+) -> Outcome {
+    let relation =
+        crate::sql::catalog::relation_oid_for_name(storage, txid, table.schema, table.name).oid();
+    let rule = relation.and_then(|relation| {
+        crate::sql::catalog::builtin_rules()
+            .iter()
+            .find(|rule| rule.relation == relation && rule.name == name)
+    });
+    let (Some(relation), Some(rule)) = (relation, rule) else {
+        if if_exists {
+            responder.notice(
+                sqlstate::SUCCESSFUL_COMPLETION,
+                stack_format!(
+                    128,
+                    "rule \"{}\" for relation \"{}\" does not exist, skipping",
+                    name,
+                    table.name
+                )
+                .as_str(),
+            )?;
+            responder.command_complete("DROP RULE")?;
+            return sql_ok();
+        }
+        return sql_fail(sql_err!(
+            sqlstate::UNDEFINED_OBJECT,
+            "rule \"{}\" for relation \"{}\" does not exist",
+            name,
+            table.name
+        ));
+    };
+    if let Err(error) = require_definition_owner(
+        storage,
+        txid,
+        storage.role_oid(usize::from(crate::storage::BOOTSTRAP_ROLE)),
+        stack_format!(128, "relation {}", table.name).as_str(),
+    ) {
+        return sql_fail(error);
+    }
+    if rule.name == "_RETURN" {
+        return sql_fail(return_rule_required(
+            storage, txid, rule.oid, relation, arena,
+        ));
+    }
+    sql_fail(sql_err!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "dropping built-in rule \"{}\" is not supported",
+        rule.name
+    ))
+}
+
 fn rule_target(
     storage: &Storage,
     name: crate::sql::ast::QualName<'_>,
@@ -60499,10 +60722,28 @@ fn rule_target(
                     "relation slot is out of range"
                 )
             }),
-        Some(crate::storage::ResolvedRelation::Catalog) => Err(sql_err!(
-            sqlstate::INSUFFICIENT_PRIVILEGE,
-            "permission denied: system catalog rewrite rules are fixed"
-        )),
+        // PostgreSQL forbids rules on its system catalogs; it allows them on
+        // system views, whose rules pos3ql keeps fixed.
+        Some(crate::storage::ResolvedRelation::Catalog) => {
+            let catalog_table =
+                crate::sql::catalog::relation_oid_for_name(storage, txid, name.schema, name.name)
+                    .oid()
+                    .and_then(crate::sql::catalog::catalog_relation_by_oid)
+                    .is_some_and(|relation| relation.kind == "r");
+            Err(if catalog_table {
+                sql_err!(
+                    sqlstate::INSUFFICIENT_PRIVILEGE,
+                    "permission denied: \"{}\" is a system catalog",
+                    name.name
+                )
+            } else {
+                sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "changing the rules of system view \"{}\" is not supported",
+                    name.name
+                )
+            })
+        }
         None => Err(sql_err!(
             sqlstate::UNDEFINED_TABLE,
             "relation \"{}\" does not exist",
@@ -61957,6 +62198,11 @@ pub fn drop_rule(
         if_exists,
         cascade: _,
     } = rule;
+    if let Some(crate::storage::ResolvedRelation::Catalog) =
+        storage.resolve_relation(table.schema, table.name, txn.txid)
+    {
+        return drop_builtin_rule(storage, txn.txid, name, table, if_exists, arena, responder);
+    }
     let target = match rule_target(storage, table, txn.txid) {
         Ok(target) => target,
         Err(error) => return sql_fail(error),
@@ -62361,27 +62607,33 @@ pub fn comment(
             )
         }
         CommentTarget::Conversion(conversion_name) => {
-            let Some(slot) =
-                storage.conversion_slot_on_path(conversion_name.schema, conversion_name.name, txid)
-            else {
-                return sql_fail(sql_err!(
-                    sqlstate::UNDEFINED_OBJECT,
-                    "conversion \"{}\" does not exist",
-                    conversion_name.name
-                ));
+            let (schema, name, owner) = match storage.conversion_on_path(
+                conversion_name.schema,
+                conversion_name.name,
+                txid,
+            ) {
+                Some(crate::storage::ConversionRef::Created(slot)) => {
+                    let definition = storage.conversion(slot).definition_for(txid);
+                    (definition.schema, definition.name, definition.owner)
+                }
+                Some(crate::storage::ConversionRef::Builtin(builtin)) => {
+                    match (SqlName::parse("pg_catalog"), SqlName::parse(builtin.name)) {
+                        (Ok(schema), Ok(name)) => (schema, name, 10),
+                        (Err(error), _) | (_, Err(error)) => return sql_fail(error),
+                    }
+                }
+                None => {
+                    return sql_fail(sql_err!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "conversion \"{}\" does not exist",
+                        conversion_name.name
+                    ));
+                }
             };
-            let definition = storage.conversion(slot).definition_for(txid);
-            if let Err(error) =
-                require_definition_owner(storage, txid, definition.owner, "conversion")
-            {
+            if let Err(error) = require_definition_owner(storage, txid, owner, "conversion") {
                 return sql_fail(error);
             }
-            (
-                CommentClass::Conversion,
-                definition.schema,
-                definition.name,
-                0u32,
-            )
+            (CommentClass::Conversion, schema, name, 0u32)
         }
         CommentTarget::TextSearch {
             kind,
@@ -76808,6 +77060,10 @@ enum PartitionIndexMatch {
     /// `ATTACH PARTITION` (PostgreSQL's `AttachPartitionEnsureIndexes`):
     /// only a valid unattached equivalent index.
     ValidEquivalent,
+    /// `CREATE TABLE ... PARTITION OF`: PostgreSQL copies the parent's
+    /// indexes before it builds the partition's own constraints, so none of
+    /// those stands in for a copy.
+    Copy,
 }
 
 /// PostgreSQL's unique-index partition-key rule for a partitioned table:
@@ -76894,7 +77150,16 @@ fn ensure_partition_index_children(
                 .attachment
                 .is_some_and(|attachment| usize::from(attachment.parent) == table);
         if attached {
-            ensure_partition_index(storage, wal, txn, parent_index, partition, matching, arena)?;
+            ensure_partition_index(
+                storage,
+                wal,
+                txn,
+                parent_index,
+                partition,
+                matching,
+                None,
+                arena,
+            )?;
         }
     }
     refresh_partitioned_index_validity(storage, wal, txn, parent_index)
@@ -76905,6 +77170,10 @@ fn ensure_partition_index_children(
 /// index of `partition` to `parent_index`, or build a copy (recursing into a
 /// partitioned partition). A copy is built and checked like any new index, so
 /// a unique copy rejects duplicate rows already in the partition.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a partition index step takes its parent, its partition and its stamp"
+)]
 fn ensure_partition_index(
     storage: &Storage,
     wal: &Wal,
@@ -76912,11 +77181,20 @@ fn ensure_partition_index(
     parent_index: usize,
     partition: usize,
     matching: PartitionIndexMatch,
+    stamp: Option<crate::storage::RelationIdentity>,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     let mark = arena.mark();
-    let result =
-        ensure_partition_index_in(storage, wal, txn, parent_index, partition, matching, arena);
+    let result = ensure_partition_index_in(
+        storage,
+        wal,
+        txn,
+        parent_index,
+        partition,
+        matching,
+        stamp,
+        arena,
+    );
     // SAFETY: catalog, journal and undo state copy what they keep; parsed
     // expressions, names and slot lists of this partition end here, so a
     // large partition tree runs in a fixed statement arena.
@@ -76924,6 +77202,12 @@ fn ensure_partition_index(
     result
 }
 
+/// `stamp`, when given, is the creation stamp a new partition reserved for
+/// this copy before its own keys.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a partition index copy takes its parent, its partition and its stamp"
+)]
 fn ensure_partition_index_in(
     storage: &Storage,
     wal: &Wal,
@@ -76931,6 +77215,7 @@ fn ensure_partition_index_in(
     parent_index: usize,
     partition: usize,
     matching: PartitionIndexMatch,
+    stamp: Option<crate::storage::RelationIdentity>,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     use crate::storage::IndexDef;
@@ -76985,7 +77270,7 @@ fn ensure_partition_index_in(
         &parent.include_columns[..parent.n_include_cols],
     )?;
     let copy = IndexDef {
-        created_at: 0,
+        created_at: stamp.map_or(0, crate::storage::RelationIdentity::created_at),
         schema: table.schema,
         name: parent.name,
         pending_name: None,
@@ -77028,7 +77313,8 @@ fn ensure_partition_index_in(
         };
         let candidate = candidate.definition_for(txn.txid);
         let definition = candidate.mutable_for(txn.txid);
-        if definition.parent.is_none()
+        if matching != PartitionIndexMatch::Copy
+            && definition.parent.is_none()
             && definition.kind.live()
             && (matching == PartitionIndexMatch::AnyEquivalent || definition.kind.valid())
             && parent_constraint
@@ -77049,7 +77335,8 @@ fn ensure_partition_index_in(
     )?;
     for (position, key) in keys.iter().enumerate() {
         let oid = key.definition.relation_oid();
-        if !key.exclusion
+        if matching != PartitionIndexMatch::Copy
+            && !key.exclusion
             && storage
                 .indexes_for(table.schema.as_str(), table.name.as_str(), txn.txid)
                 .all(|index| index.created_at != key.definition.created_at)
@@ -77182,6 +77469,10 @@ enum PartitionJoin {
 /// Gives a partition just created or attached under `parent` a copy of each
 /// of the parent's partitioned indexes. A foreign partition takes no index
 /// copies and is refused when the parent has a unique one.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a partition takes its parent's indexes with their creation stamps"
+)]
 fn ensure_partition_indexes(
     storage: &Storage,
     wal: &Wal,
@@ -77189,6 +77480,7 @@ fn ensure_partition_indexes(
     parent: usize,
     partition: usize,
     join: PartitionJoin,
+    copy_stamps: Option<&crate::storage::ConstraintDeclarationOrder>,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     let parent_indexes = partitioned_index_slots(storage, parent, txn.txid, arena)?;
@@ -77227,14 +77519,18 @@ fn ensure_partition_indexes(
             ),
         });
     }
-    for &index in parent_indexes {
+    for (copy, &index) in parent_indexes.iter().enumerate() {
         ensure_partition_index(
             storage,
             wal,
             txn,
             index,
             partition,
-            PartitionIndexMatch::ValidEquivalent,
+            match join {
+                PartitionJoin::Create => PartitionIndexMatch::Copy,
+                PartitionJoin::Attach => PartitionIndexMatch::ValidEquivalent,
+            },
+            copy_stamps.and_then(|stamps| stamps.copy_stamp(copy)),
             arena,
         )?;
     }
@@ -101741,12 +102037,15 @@ fn alter_table_trigger_enabled(
     sql_ok()
 }
 
-/// Sets the firing mode of the foreign key RI triggers on `table` that
-/// `target` selects: `ALL` or one `RI_ConstraintTrigger_*` name, never
-/// `USER`. A referencing table owns its check triggers and a referenced table
-/// its action triggers; both live in the referencing table's definition.
-/// Only superusers may change these system triggers. Returns whether any
-/// trigger matched.
+/// Sets the firing mode of the system triggers on `table` that `target`
+/// selects: `ALL` or one `RI_ConstraintTrigger_*`, `PK_ConstraintTrigger_*`
+/// or `Unique_ConstraintTrigger_*` name, never `USER`. A referencing table
+/// owns its foreign keys' check triggers and a referenced table their action
+/// triggers; both live in the referencing table's definition. A deferrable
+/// key's recheck trigger belongs to its own table and, as in PostgreSQL, a
+/// partitioned table's change does not reach its partitions' keys. Only
+/// superusers may change these system triggers. Returns whether any trigger
+/// matched.
 fn alter_foreign_key_trigger_modes(
     storage: &Storage,
     wal: &Wal,
@@ -101780,6 +102079,16 @@ fn alter_foreign_key_trigger_modes(
             continue;
         }
         let definition = storage.table_def(child, txn.txid);
+        if child == table {
+            for trigger in definition.deferrable_key_triggers() {
+                let name = trigger.name();
+                if selected(name.as_str())
+                    && first.is_none_or(|first| name.as_str() < first.as_str())
+                {
+                    first = Some(SqlName::parse(name.as_str()).expect("trigger name fits"));
+                }
+            }
+        }
         for foreign_key in definition.fkeys() {
             let parent = storage.find_visible(
                 foreign_key.parent_schema.as_str(),
@@ -101824,6 +102133,31 @@ fn alter_foreign_key_trigger_modes(
         let (edit_target, definition) = storage.select_table_definition(child, txn.txid);
         let mut next = TableDefBuilder::from_definition(&definition);
         let mut changed = false;
+        if child == table {
+            let n_uniques = next.n_uniques;
+            let n_exclusions = next.n_exclusions;
+            let keys = next.uniques[..n_uniques].iter_mut().map(|key| {
+                (
+                    key.timing,
+                    key.kind.is_primary(),
+                    key.identity,
+                    &mut key.recheck,
+                )
+            });
+            let exclusions = next.exclusions[..n_exclusions]
+                .iter_mut()
+                .map(|key| (key.timing, false, key.identity, &mut key.recheck));
+            for (timing, primary, identity, recheck) in keys.chain(exclusions) {
+                let Some(constraint) = identity.filter(|_| timing.is_deferrable()) else {
+                    continue;
+                };
+                let name = crate::storage::DeferrableKeyTrigger::name_of(constraint, primary);
+                if selected(name.as_str()) && *recheck != mode {
+                    *recheck = mode;
+                    changed = true;
+                }
+            }
+        }
         for foreign_key in &mut next.fkeys[..next.n_fkeys] {
             let parent = storage.find_visible(
                 foreign_key.parent_schema.as_str(),
@@ -102223,6 +102557,8 @@ fn inherit_partition_constraints<Definition0: crate::storage::DefinitionBacking>
         let mut inherited = *constraint;
         inherited.identity = None;
         inherited.index_identity = None;
+        // A new key has its own recheck trigger, enabled `ORIGIN`.
+        inherited.recheck = crate::storage::TriggerEnabled::Origin;
         inherited.columns = columns;
         inherited.name = auto_key_name(
             storage,
@@ -102404,6 +102740,7 @@ fn inherit_partition_constraints<Definition0: crate::storage::DefinitionBacking>
         }
         inherited.identity = None;
         inherited.index_identity = None;
+        inherited.recheck = crate::storage::TriggerEnabled::Origin;
         inherited.name = ddl::auto_exclusion_name(
             storage,
             child,
@@ -103603,6 +103940,7 @@ fn alter_partition_attachment(
             parent,
             child,
             PartitionJoin::Attach,
+            None,
             arena,
         )
     {

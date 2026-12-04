@@ -350,8 +350,8 @@ when deferred), as PostgreSQL's after-trigger queue does. A row's foreign key
 events take their places among its `AFTER` triggers by the names of
 PostgreSQL's `RI_ConstraintTrigger_c_<oid>`/`_a_<oid>` triggers, and a
 possible conflict of a deferrable unique or exclusion key queues its recheck
-as `PK_ConstraintTrigger_<oid>` or `Unique_ConstraintTrigger_<oid>` (the
-constraint's OID). A referencing check reads the row's current version; a
+as `PK_ConstraintTrigger_<oid>` or `Unique_ConstraintTrigger_<oid>`, the
+key's internal `pg_trigger` row. A referencing check reads the row's current version; a
 referenced check carries the old key, and `NO ACTION` passes when another row
 provides that key again.
 

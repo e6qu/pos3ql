@@ -277,10 +277,13 @@ impl Frame for SqlFunctionValidationFrame<'_> {
         true
     }
 
-    fn write_line(&self, out: &mut dyn Write, positioned: bool) -> fmt::Result {
-        if positioned {
-            return Ok(());
-        }
+    /// `sql_function_parse_error_callback` adds no line when it moves the
+    /// error's cursor into the `CREATE` statement.
+    fn omitted_when_positioned(&self) -> bool {
+        true
+    }
+
+    fn write_line(&self, out: &mut dyn Write, _positioned: bool) -> fmt::Result {
         write!(out, "SQL function \"{}\"", self.name)
     }
 }

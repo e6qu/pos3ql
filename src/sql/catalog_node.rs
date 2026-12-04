@@ -7,8 +7,15 @@ pub struct CatalogNode<'a> {
 
 pub(crate) const HEADER: &str = "pos3ql-catalog-expression-v1\n";
 
+/// PostgreSQL's text of an empty node tree, such as the `ev_qual` of a rule
+/// without a condition.
+pub(crate) const EMPTY: &str = "<>";
+
 impl<'a> CatalogNode<'a> {
     pub(crate) fn from_encoded(encoded: &'a str) -> Option<Self> {
+        if encoded == EMPTY {
+            return Some(Self { encoded });
+        }
         let body = encoded.strip_prefix(HEADER)?;
         let (kind, rest) = body.split_once('\n')?;
         let kind = match (kind.strip_prefix("assignment "), kind.strip_prefix("list ")) {
@@ -67,6 +74,8 @@ impl<'a> CatalogNode<'a> {
         self.encoded
     }
 
+    pub(crate) const EMPTY: Self = Self { encoded: EMPTY };
+
     pub(crate) const NULL: Self = Self {
         encoded: "pos3ql-catalog-expression-v1\nexpression\n0\n\nNULL",
     };
@@ -95,6 +104,7 @@ mod tests {
         crate::mem::guard::forbid_alloc(|| {
             for encoded in [
                 CatalogNode::NULL.as_str(),
+                CatalogNode::EMPTY.as_str(),
                 "pos3ql-catalog-expression-v1\nlist\n2\n0,1,1\n3,4,2\n\na, b",
                 "pos3ql-catalog-expression-v1\npartition\n0\n\nDEFAULT",
                 "pos3ql-catalog-expression-v1\nquery\n0\n\nSELECT 1",

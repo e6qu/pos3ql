@@ -99,7 +99,8 @@ mod restored_key_names;
 pub(crate) use constraint_identities::MAX_CONSTRAINT_CREATION;
 pub(crate) use constraint_identities::{
     AttributeIdentities, ConstraintDeclarationOrder, ConstraintIdentity, DeclaredKey,
-    ForeignKeyTrigger, validate_constraint_identities, validate_constraint_lifetimes,
+    ForeignKeyTrigger, InheritedIndex, validate_constraint_identities,
+    validate_constraint_lifetimes,
 };
 pub(crate) use key_name_admission::{GeneratedNameClass, RelationNameSources};
 mod column_maps;
@@ -1988,6 +1989,40 @@ impl InlineKeyName {
     };
 }
 
+/// The internal recheck trigger of a deferrable key constraint.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DeferrableKeyTrigger {
+    pub(crate) constraint: ConstraintIdentity,
+    pub(crate) index: i32,
+    pub(crate) primary: bool,
+    pub(crate) timing: ConstraintTiming,
+    pub(crate) enabled: TriggerEnabled,
+}
+
+impl DeferrableKeyTrigger {
+    pub(crate) fn oid(self) -> i32 {
+        self.constraint.deferrable_key_trigger_oid()
+    }
+
+    /// `PK_ConstraintTrigger_<oid>` or `Unique_ConstraintTrigger_<oid>`.
+    pub(crate) fn name(self) -> crate::util::StackStr<64> {
+        Self::name_of(self.constraint, self.primary)
+    }
+
+    /// The trigger name of the deferrable key `constraint`.
+    pub(crate) fn name_of(
+        constraint: ConstraintIdentity,
+        primary: bool,
+    ) -> crate::util::StackStr<64> {
+        crate::stack_format!(
+            64,
+            "{}_ConstraintTrigger_{}",
+            if primary { "PK" } else { "Unique" },
+            constraint.deferrable_key_trigger_oid()
+        )
+    }
+}
+
 /// Named, multi-column, deferred or NULLS NOT DISTINCT key constraint.
 #[derive(Debug, Clone, Copy)]
 pub struct UniqueKey {
@@ -1998,6 +2033,9 @@ pub struct UniqueKey {
     pub n_cols: usize,
     pub kind: UniqueKeyKind,
     pub timing: ConstraintTiming,
+    /// `tgenabled` of a deferrable key's recheck trigger; `Origin` for a
+    /// key that is not deferrable, which has none.
+    pub(crate) recheck: TriggerEnabled,
 }
 
 impl UniqueKey {
@@ -2009,6 +2047,7 @@ impl UniqueKey {
         n_cols: 0,
         kind: UniqueKeyKind::UniqueNullsDistinct,
         timing: ConstraintTiming::NotDeferrable,
+        recheck: TriggerEnabled::Origin,
     };
 
     pub fn columns(&self) -> &[u16] {
@@ -2132,6 +2171,8 @@ pub struct ExclusionConstraint {
     expression_text: StackStr<EXCLUSION_EXPRESSIONS_MAX>,
     pub predicate: Option<StackStr<EXCLUSION_PREDICATE_MAX>>,
     pub timing: ConstraintTiming,
+    /// `tgenabled` of a deferrable constraint's recheck trigger.
+    pub(crate) recheck: TriggerEnabled,
 }
 
 impl ExclusionConstraint {
@@ -2147,6 +2188,7 @@ impl ExclusionConstraint {
         expression_text: StackStr::new(),
         predicate: None,
         timing: ConstraintTiming::NotDeferrable,
+        recheck: TriggerEnabled::Origin,
     };
 
     pub const fn len(&self) -> usize {
@@ -3142,6 +3184,31 @@ impl<B: DefinitionBacking> TableDefinition<B> {
 
     pub fn uniques(&self) -> &[UniqueKey] {
         &self.uniques.as_ref()[..self.n_uniques]
+    }
+
+    /// The internal `unique_key_recheck` triggers PostgreSQL creates for
+    /// each deferrable PRIMARY KEY, UNIQUE and exclusion constraint.
+    pub(crate) fn deferrable_key_triggers(&self) -> impl Iterator<Item = DeferrableKeyTrigger> {
+        let keys = self.uniques().iter().filter_map(|key| {
+            Some(DeferrableKeyTrigger {
+                constraint: key.identity?,
+                index: key.index_identity?.oid(),
+                primary: key.kind.is_primary(),
+                timing: key.timing,
+                enabled: key.recheck,
+            })
+        });
+        let exclusions = self.exclusions().iter().filter_map(|key| {
+            Some(DeferrableKeyTrigger {
+                constraint: key.identity?,
+                index: key.index_identity?.oid(),
+                primary: false,
+                timing: key.timing,
+                enabled: key.recheck,
+            })
+        });
+        keys.chain(exclusions)
+            .filter(|trigger| trigger.timing.is_deferrable())
     }
 
     pub fn checks(&self) -> &[CheckConstraint] {
@@ -5078,6 +5145,14 @@ impl TextSearchDef {
             .filter(|pending| pending.txid == txid)
             .map_or(self.definition, |pending| pending.definition)
     }
+}
+
+/// A conversion a name resolves to: a built-in one in `pg_catalog`, which
+/// pos3ql cannot change, or the slot of a created one.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ConversionRef {
+    Builtin(&'static crate::sql::catalog::BuiltinConversion),
+    Created(usize),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -7209,7 +7284,7 @@ impl RuleDefinition {
         self.condition.map(|span| self.text(span))
     }
 
-    pub(crate) fn action_sql(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn action_sql(&self) -> impl Iterator<Item = &str> + Clone {
         self.actions[..usize::from(self.action_count)]
             .iter()
             .map(|span| self.text(*span))
@@ -12630,6 +12705,13 @@ impl TriggerEnabled {
             matches!(self, Self::Origin | Self::Always)
         }
     }
+}
+
+/// The stored `tgenabled` code of a key's recheck trigger: any mode for a
+/// deferrable key, only `O` for a key that has no recheck trigger.
+pub(crate) fn recheck_trigger_mode(timing: ConstraintTiming, code: u8) -> Option<TriggerEnabled> {
+    let mode = TriggerEnabled::from_code(code)?;
+    (timing.is_deferrable() || mode == TriggerEnabled::Origin).then_some(mode)
 }
 
 /// Separates an unchanged ALTER from a changed definition whose previous
@@ -26060,6 +26142,20 @@ impl Storage {
         debug_assert!(self.collation.is_none());
         self.collation = Some(CollationRuntime::new(config, budget)?);
         Ok(())
+    }
+
+    /// The configured database-default collation, which the initial
+    /// databases take as `datcollate` (PostgreSQL's initdb locale).
+    pub(crate) fn default_collation_name(&self) -> Result<&str, SqlError> {
+        self.collation
+            .as_ref()
+            .map(|runtime| runtime.name.as_str())
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "the database-default collation is not configured"
+                )
+            })
     }
 
     /// Loads PostgreSQL control and SQL files before the allocator freezes.
@@ -40185,7 +40281,8 @@ impl Storage {
     }
 
     /// The statistics `compute_scalar_stats` (or, for a type without a
-    /// default ordering, a distinct-value count) gathers from `sampled`
+    /// default ordering, `compute_distinct_stats`, `compute_range_stats` or
+    /// `compute_tsvector_stats`) gathers from `sampled`
     /// values of type `ctype` under `collation`, `value_at(row)` reading
     /// each, of a relation of `total_rows` rows; the encoded distribution
     /// lies in `arena`. A `computed` value (an index expression's) has the
@@ -40204,32 +40301,6 @@ impl Storage {
         value_at: &mut dyn FnMut(usize) -> Result<Datum<'w>, SqlError>,
         arena: &'w crate::mem::arena::Arena,
     ) -> Result<(ColumnStatistics, &'w [u8]), SqlError> {
-        const REGISTERS: usize = 64;
-
-        fn add_distinct(registers: &mut [u8; REGISTERS], hash: u64) {
-            let index = (hash as usize) & (REGISTERS - 1);
-            let tail = hash >> REGISTERS.trailing_zeros();
-            let rank = tail.leading_zeros().saturating_add(1).min(63) as u8;
-            registers[index] = registers[index].max(rank);
-        }
-
-        fn distinct_estimate(registers: &[u8; REGISTERS]) -> u64 {
-            let mut inverse_sum = 0.0f64;
-            let mut zeros = 0usize;
-            for &register in registers {
-                inverse_sum += 2.0f64.powi(-i32::from(register));
-                zeros += usize::from(register == 0);
-            }
-            let count = REGISTERS as f64;
-            let raw = 0.709 * count * count / inverse_sum;
-            let corrected = if raw <= 2.5 * count && zeros > 0 {
-                count * (count / zeros as f64).ln()
-            } else {
-                raw
-            };
-            corrected.round().max(0.0) as u64
-        }
-
         let arena_full = crate::sql::eval::arena_full;
         let layout = ctype.physical_layout();
         let varlena = layout.length < 0;
@@ -40245,19 +40316,12 @@ impl Storage {
         let mut null_count = 0usize;
         let mut toowide_count = 0usize;
         let mut total_width = 0.0f64;
-        let mut registers = [0u8; REGISTERS];
         for row in 0..sampled {
             crate::sql::query::check_timeout()?;
             let value = value_at(row)?;
             if value.is_null() {
                 null_count += 1;
                 continue;
-            }
-            if !scalar {
-                add_distinct(
-                    &mut registers,
-                    hash_key_catalog(self, txid, core::slice::from_ref(&value), &[0])?,
-                );
             }
             if varlena {
                 // A composite's fields, and an array's composite elements,
@@ -40339,6 +40403,7 @@ impl Storage {
                     computed.mcv,
                     computed.histogram,
                     elements.as_ref(),
+                    None,
                 );
                 let bytes = arena
                     .alloc_slice_with(length, |_| 0u8)
@@ -40348,6 +40413,7 @@ impl Storage {
                     computed.mcv,
                     computed.histogram,
                     elements.as_ref(),
+                    None,
                     bytes,
                 );
                 distribution = bytes;
@@ -40369,6 +40435,7 @@ impl Storage {
             }
         } else {
             let null_fraction = (null_count as f64 / sampled as f64) as f32;
+            let mut distinct_mcv: &[(Datum<'w>, f32)] = &[];
             let (distinct_values, distinct_fraction) = if matches!(
                 ctype,
                 ColType::Range(_) | ColType::Multirange(_) | ColType::TsVector
@@ -40380,16 +40447,40 @@ impl Storage {
                 // `compute_trivial_stats` records no distinct count.
                 (0, 0.0)
             } else {
-                let distinct_values = distinct_estimate(&registers).min(nonnull_count as u64);
-                (
-                    distinct_values,
-                    if distinct_values.saturating_mul(10) > total_rows {
-                        (distinct_values as f64 / total_rows as f64).min(1.0) as f32
-                    } else {
-                        0.0
+                // `compute_distinct_stats`, for equality without ordering.
+                let values = arena
+                    .alloc_slice_with(count, |index| items[index].0)
+                    .map_err(|_| arena_full())?;
+                let computed = statistics::distinct::compute(
+                    values,
+                    null_count,
+                    toowide_count,
+                    sampled,
+                    total_rows as f64,
+                    target,
+                    &mut |left, right| {
+                        Ok(crate::sql::eval::compare_datums_collated(
+                            self, txid, collation, left, right,
+                        )?
+                        .is_eq())
                     },
-                )
+                    arena,
+                )?;
+                distinct_mcv = computed.mcv;
+                if computed.distinct < 0.0 {
+                    (0, -computed.distinct)
+                } else {
+                    (computed.distinct as u64, 0.0)
+                }
             };
+            if !distinct_mcv.is_empty() {
+                let length = statistics::distribution::encoded_len(distinct_mcv, &[], None, None);
+                let bytes = arena
+                    .alloc_slice_with(length, |_| 0u8)
+                    .map_err(|_| arena_full())?;
+                statistics::distribution::encode(None, distinct_mcv, &[], None, None, bytes);
+                distribution = bytes;
+            }
             // `compute_tsvector_stats`: the most common lexemes.
             if ctype == ColType::TsVector
                 && let Some(set) = statistics::elements::compute_lexemes(
@@ -40399,11 +40490,23 @@ impl Storage {
                     arena,
                 )?
             {
-                let length = statistics::distribution::encoded_len(&[], &[], Some(&set));
+                let length = statistics::distribution::encoded_len(&[], &[], Some(&set), None);
                 let bytes = arena
                     .alloc_slice_with(length, |_| 0u8)
                     .map_err(|_| arena_full())?;
-                statistics::distribution::encode(None, &[], &[], Some(&set), bytes);
+                statistics::distribution::encode(None, &[], &[], Some(&set), None, bytes);
+                distribution = bytes;
+            }
+            // `compute_range_stats`: the bounds and length histograms.
+            if matches!(ctype, ColType::Range(_) | ColType::Multirange(_))
+                && let Some(set) =
+                    statistics::ranges::compute(&mut |row| value_at(row), sampled, target, arena)?
+            {
+                let length = statistics::distribution::encoded_len(&[], &[], None, Some(&set));
+                let bytes = arena
+                    .alloc_slice_with(length, |_| 0u8)
+                    .map_err(|_| arena_full())?;
+                statistics::distribution::encode(None, &[], &[], None, Some(&set), bytes);
                 distribution = bytes;
             }
             ColumnStatistics {
@@ -59324,21 +59427,32 @@ impl Storage {
             })
     }
 
-    pub(crate) fn conversion_slot_on_path(
+    /// The conversion `name` resolves to: in `schema`, else the first schema
+    /// on the search path holding one, where `pg_catalog` holds the
+    /// built-ins.
+    pub(crate) fn conversion_on_path(
         &self,
         schema: Option<&str>,
         name: &str,
         txid: u32,
-    ) -> Option<usize> {
+    ) -> Option<ConversionRef> {
+        let builtin =
+            || crate::sql::catalog::builtin_conversion_named(name).map(ConversionRef::Builtin);
         match schema {
-            Some(schema) => self.conversion_slot(schema, name, txid),
+            Some("pg_catalog") => builtin(),
+            Some(schema) => self
+                .conversion_slot(schema, name, txid)
+                .map(ConversionRef::Created),
             None => self.path().entries().iter().find_map(|entry| match entry {
-                PathEntry::Schema(slot) => self.conversion_slot(
-                    self.schema_def_for(*slot as usize, txid).name.as_str(),
-                    name,
-                    txid,
-                ),
-                PathEntry::Catalog | PathEntry::InformationSchema | PathEntry::Toast => None,
+                PathEntry::Schema(slot) => self
+                    .conversion_slot(
+                        self.schema_def_for(*slot as usize, txid).name.as_str(),
+                        name,
+                        txid,
+                    )
+                    .map(ConversionRef::Created),
+                PathEntry::Catalog => builtin(),
+                PathEntry::InformationSchema | PathEntry::Toast => None,
             }),
         }
     }

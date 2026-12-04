@@ -11290,61 +11290,69 @@ fn execute_array_constructor<'a>(
             Some(nested) => execute_array_constructor(nested, arena, params, row, hooks)?,
             None => eval_full(input.expression, arena, params, row, hooks)?,
         };
-        let value = match input.cast {
-            Some(cast) => {
-                let _site = input
-                    .site
-                    .map(super::query::input_progress::enter_array_element);
-                hooks
-                    .catalog
-                    .expect("selected cast has a catalog")
-                    .execute_bound_cast(
-                        cast,
-                        value,
-                        plan.target_type_mod,
-                        coercion_input_collation(input.expression, row, hooks.catalog)?,
-                        arena,
-                        hooks.sequences,
-                    )?
-            }
-            None => value,
-        };
-        *target = if plan.multidimensional {
-            if input.cast.is_some() {
-                value
-            } else if input.named_conversion {
-                hooks
-                    .catalog
-                    .expect("named array conversion has a catalog")
-                    .cast_user_type(
-                        plan.named_type
-                            .expect("named array conversion has its declared name"),
-                        value,
-                        plan.coercion,
-                        arena,
-                        hooks.sequences,
-                    )?
-                    .ok_or_else(|| {
-                        sql_err!(
-                            sqlstate::INTERNAL_ERROR,
-                            "array type has no catalog conversion"
-                        )
-                    })?
-            } else if element.is_catalog_reference() {
-                reg_array_cast(value, element, hooks.catalog, arena)?
+        // A literal element's input function runs on the literal, which
+        // positions its notices and errors.
+        let convert = || -> Result<Datum<'a>, SqlError> {
+            let value = match input.cast {
+                Some(cast) => {
+                    let _site = input
+                        .site
+                        .map(super::query::input_progress::enter_array_element);
+                    hooks
+                        .catalog
+                        .expect("selected cast has a catalog")
+                        .execute_bound_cast(
+                            cast,
+                            value,
+                            plan.target_type_mod,
+                            coercion_input_collation(input.expression, row, hooks.catalog)?,
+                            arena,
+                            hooks.sequences,
+                        )?
+                }
+                None => value,
+            };
+            Ok(if plan.multidimensional {
+                if input.cast.is_some() {
+                    value
+                } else if input.named_conversion {
+                    hooks
+                        .catalog
+                        .expect("named array conversion has a catalog")
+                        .cast_user_type(
+                            plan.named_type
+                                .expect("named array conversion has its declared name"),
+                            value,
+                            plan.coercion,
+                            arena,
+                            hooks.sequences,
+                        )?
+                        .ok_or_else(|| {
+                            sql_err!(
+                                sqlstate::INTERNAL_ERROR,
+                                "array type has no catalog conversion"
+                            )
+                        })?
+                } else if element.is_catalog_reference() {
+                    reg_array_cast(value, element, hooks.catalog, arena)?
+                } else {
+                    cast_to(value, ColType::Array(element), arena)?
+                }
             } else {
-                cast_to(value, ColType::Array(element), arena)?
-            }
-        } else {
-            coerce_array_constructor_element(
-                value,
-                input.named_conversion,
-                element,
-                plan.named_type,
-                plan.coercion,
-                arena,
-                hooks,
-            )?
+                coerce_array_constructor_element(
+                    value,
+                    input.named_conversion,
+                    element,
+                    plan.named_type,
+                    plan.coercion,
+                    arena,
+                    hooks,
+                )?
+            })
+        };
+        *target = match input.expression {
+            Expr::Str(text) if input.nested.is_none() => with_input_subject(text, convert)?,
+            _ => convert()?,
         };
     }
     if plan.multidimensional {

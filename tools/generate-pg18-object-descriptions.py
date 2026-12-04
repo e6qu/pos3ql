@@ -6,9 +6,9 @@ usage: generate-pg18-object-descriptions.py --dsn DSN --mode write|check
        --output src/sql/catalog_object_descriptions.rs
 
 Queries a PostgreSQL 18.6 reference server (database template1) for the
-descriptions of schemas, languages, access methods, types and operators whose
-OIDs initdb assigns from the catalog data files (below 10000, the same on every
-platform), plus the plpgsql extension and language that initdb creates, keyed
+descriptions of schemas, languages, access methods, types, operators, collations
+and conversions whose OIDs initdb assigns from the catalog data files (below
+10000, the same on every platform), plus the plpgsql extension and language that initdb creates, keyed
 by the OID the pinned CI image gives them. Built-in text search objects are keyed by name instead: initdb numbers
 the snowball ones after importing the platform's collations. It writes both
 lists sorted together with the SHA-256 digests of the extraction SQL and its
@@ -33,7 +33,8 @@ version = psql("SHOW server_version").strip()
 if not version.startswith("18.6"):
     sys.exit(f"reference server is {version}, not PostgreSQL 18.6")
 
-classes = ("pg_namespace", "pg_language", "pg_am", "pg_type", "pg_operator")
+classes = ("pg_namespace", "pg_language", "pg_am", "pg_type", "pg_operator", "pg_collation",
+           "pg_conversion")
 text_search = (("pg_ts_parser", "prsname", "prsnamespace"),
                ("pg_ts_template", "tmplname", "tmplnamespace"),
                ("pg_ts_dict", "dictname", "dictnamespace"),

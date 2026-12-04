@@ -2195,6 +2195,25 @@ pub(super) fn attach_constraints(
         || def.uniques[..def.n_uniques]
             .iter()
             .any(|k| k.kind.is_primary());
+    // A new partition's keys cloned from its parent stay apart from its own
+    // (PostgreSQL clones them first); its own keys still merge with each
+    // other, as `transformIndexConstraints` does.
+    let partition = merge_equivalent && def.partition.attachment.is_some();
+    let inherited_uniques = if partition { def.n_uniques } else { 0 };
+    let mut inherited_flags = crate::storage::ColumnSet::EMPTY;
+    if partition {
+        for (column, metadata) in def.columns().iter().enumerate() {
+            if metadata.unique || metadata.primary {
+                inherited_flags.insert(column);
+            }
+        }
+        // The clones take their names before the partition's own keys; the
+        // names copied with the parent's definition are the parent's.
+        def.inline_key_names
+            .fill(crate::storage::InlineKeyName::EMPTY);
+        def.n_inline_key_names = 0;
+        storage.prepare_inline_key_names(def, txid, exclude)?;
+    }
     for con in constraints {
         if def.kind == crate::storage::TableKind::Foreign {
             reject_foreign_table_constraint(con)?;
@@ -2317,12 +2336,14 @@ pub(super) fn attach_constraints(
                 let (indices, n) = resolve_cols(def, columns)?;
                 reject_virtual_columns(def, &indices[..n], "unique constraints")?;
                 let stored_timing = storage_timing(*timing);
+                let inherited_flag = n == 1 && inherited_flags.contains(indices[0] as usize);
                 let equivalent_flag = n == 1
+                    && !inherited_flag
                     && !*nulls_not_distinct
                     && !stored_timing.is_deferrable()
                     && (def.columns[indices[0] as usize].unique
                         || def.columns[indices[0] as usize].primary);
-                let equivalent_key = def.uniques().iter().any(|key| {
+                let equivalent_key = def.uniques()[inherited_uniques..].iter().any(|key| {
                     !key.kind.is_primary()
                         && key.kind.nulls_not_distinct() == *nulls_not_distinct
                         && key.timing == stored_timing
@@ -2333,6 +2354,7 @@ pub(super) fn attach_constraints(
                 }
                 if n == 1
                     && name.is_none()
+                    && !inherited_flag
                     && !stored_timing.is_deferrable()
                     && !*nulls_not_distinct
                 {

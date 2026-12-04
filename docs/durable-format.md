@@ -184,7 +184,11 @@ Other payload rules:
   length and its value distribution: format byte 1, a correlation flag and
   `float4`, the most-common-value and histogram counts, the most-common
   frequencies, one offset per value and the values as one-column row
-  encodings (empty when ANALYZE computed none). The checkpoint manifest's
+  encodings (empty when ANALYZE computed none). Flag bit 1 appends array or
+  `tsvector` element statistics; flag bit 2 (never with bit 1) appends a
+  range column's: the empty fraction (`float4`), the bounds-histogram and
+  length counts (two bytes each), the lengths (`float8`), one offset per
+  bounds range and the ranges as one-column row encodings. The checkpoint manifest's
   `stats` line adds the image's distribution bytes; each `cstat` and `cdist`
   line names the index stamp before the attribute, and a `cdist` line after
   each `cstat` holds the distribution in hexadecimal. Earlier markers are
@@ -233,8 +237,8 @@ inserts a missing writer.
 | `implicit_index POSITION CREATED_AT` | Constraint-created index identities, including the current TOAST index. |
 | `inline_key_name ATTRIBUTE HEX_NAME` | One per active inline primary or unique key. |
 | `constraint_identity POSITION CREATED_AT` | Table constraint identities in the [canonical order](#constraints-and-keys). |
-| `ukey` | Starts with the unique-key mode tag. |
-| `excl4` | Timing, method and element count, then per element `c COLUMN` or `e HEX_EXPRESSION` followed by the operator OID and the journal's fifteen key-option bytes in hex, then the hexadecimal name and predicate (`-` for none). Other element tags and over-long expression text are rejected. |
+| `ukey2` | The unique-key mode tag, timing, the recheck trigger's `tgenabled` byte (`O` unless the key is deferrable), the key-column count, the positions and the hexadecimal name. `ukey` lines are rejected. |
+| `excl5` | Timing, method, the recheck trigger's `tgenabled` byte (as for `ukey2`; `excl4` lines are rejected) and element count, then per element `c COLUMN` or `e HEX_EXPRESSION` followed by the operator OID and the journal's fifteen key-option bytes in hex, then the hexadecimal name and predicate (`-` for none). Other element tags and over-long expression text are rejected. |
 | `dom8`, `enm3`, `cmp2` | Domain, enum and composite types; written before the required `types_end`. Later type records or a missing/duplicate `types_end` are rejected. |
 | `nsp` | Creation stamp, database-owner flag (`0`/`1`), hexadecimal name. Stamp zero is an initial public schema. |
 | `pub` | Creation stamp after the owner, before the flags. |
@@ -432,7 +436,7 @@ the saved counter, or shared by distinct tables or domains in one database.
 | Rule | Format |
 |---|---|
 | Per-kind capacity | 64 table constraints per kind, 64 domain checks; journal counts are bytes; the 65th returns `54000` |
-| Unique-key mode | Tag `0` NULLs distinct, `1` primary key, `2` `NULLS NOT DISTINCT`; other tags rejected. Stored as tag, key-column count and timing as three bytes before positions |
+| Unique-key mode | Tag `0` NULLs distinct, `1` primary key, `2` `NULLS NOT DISTINCT`; other tags rejected. Stored as tag, key-column count, timing and the recheck trigger's `tgenabled` byte as four bytes before positions; an exclusion stores the same byte after its method. A key that is not deferrable has no recheck trigger and must store `O` |
 | Constraint-created indexes | Own stamp; stored beside stable attribute numbers within the 512-byte column metadata bound |
 | Inline key names | Chosen once at admission (63-byte limit, no split UTF-8, collision suffix); stored as two-byte attribute number plus bounded name per key |
 | NOT NULL names | Stored for columns and domains; renaming `orders` keeps `orders_id_not_null` |
@@ -551,7 +555,7 @@ removed the form record that earlier rows carried after a length word with bit
 | `TIP3` | Checked literal map: four-byte identity, four-byte count, 44-byte records (two eight-byte source offsets, type OID, type modifier, input kind, collation flag, collation code, eight-byte value length) each followed by its value, whose arrays carry the eight-byte element descriptor. Ordered by span and kind. `TIP1` and `TIP2` rejected. |
 | `STI1` | Groups `TIP3` maps by owner fragment: eight-byte header (identity, section count); each section has a two-byte kind, two-byte parameter/attribute number and eight-byte length. Nonempty images charge `table_metadata_bytes`. |
 | Record values | Tags `19`/`202` use one-byte counts and name lengths; wide tags `51`/`204` use two bytes; `202`/`204` add a four-byte type stamp. Record array elements use the same tags inside `AR01`. |
-| `pg_rewrite` images | Nine typed fields: six public, `tableoid`, private view definition text, private text array (condition, then actions). |
+| `pg_rewrite` images | Eleven typed fields: the eight public ones (`ev_qual` and `ev_action` as their source text), `tableoid`, private view definition text, private text array (condition, then actions). Nine-field images are rejected. |
 
 Saved input images keep the typed result of domain checks, so description,
 execution and recovery do not rerun user-defined checks.

@@ -73062,7 +73062,12 @@ fn reindex_rebuilds_named_index_and_table_cache() {
         &mut budget,
         "REINDEX INDEX absent_reindex_index",
     );
-    assert!(String::from_utf8_lossy(&missing).contains("42704"));
+    // `ReindexIndex` looks the name up as any relation.
+    assert!(
+        String::from_utf8_lossy(&missing)
+            .contains("relation \"absent_reindex_index\" does not exist")
+    );
+    assert!(String::from_utf8_lossy(&missing).contains("42P01"));
 }
 
 #[test]

@@ -20157,6 +20157,7 @@ impl Engine {
     fn update_pg_settings(
         &mut self,
         update: &ast::Update<'_>,
+        level: StatementLevel,
         arena: &Arena,
         params: &[Datum],
         txn: &mut TxnState,
@@ -20170,8 +20171,9 @@ impl Engine {
             Err(error) => return Ok(Err(error)),
         };
         responder.begin_command_completion_capture();
-        let outcome =
-            self.execute_select(select, arena, params, txn, sqlprep, cursors, guc, responder)?;
+        let outcome = self.execute_select(
+            select, level, arena, params, txn, sqlprep, cursors, guc, responder,
+        )?;
         if outcome.is_err() {
             return Ok(outcome);
         }
@@ -20189,6 +20191,7 @@ impl Engine {
     fn execute_select(
         &mut self,
         statement: &ast::Select<'_>,
+        level: StatementLevel,
         arena: &Arena,
         params: &[Datum],
         txn: &mut TxnState,
@@ -20202,6 +20205,7 @@ impl Engine {
             // for a routine call rolls their row changes back.
             return self.execute_modification_resumable(
                 &Stmt::Select(*statement),
+                level,
                 arena,
                 params,
                 txn,
@@ -20744,10 +20748,16 @@ impl Engine {
         Ok(Ok(Some(emitted)))
     }
 
+    /// Runs a write on the resumable executor. Only a top-level write keeps
+    /// its progress in its transaction across a wait. A nested one (a
+    /// routine body's `EXPLAIN ANALYZE`, a SQL function's `WITH` write)
+    /// belongs to the statement or body that owns the wait: it reads
+    /// synchronously, and a lock wait undoes it for that owner to run again.
     #[allow(clippy::too_many_arguments)]
     fn execute_modification_resumable(
         &mut self,
         statement: &Stmt<'_>,
+        level: StatementLevel,
         arena: &Arena,
         params: &[Datum],
         txn: &mut TxnState,
@@ -20756,8 +20766,15 @@ impl Engine {
         guc: &GucState,
         responder: &mut Responder,
     ) -> Result<Result<(), SqlError>, WireFull> {
+        let nested = level == StatementLevel::Nested;
+        // The rows' read reopening and effects toggle the nested write's own
+        // scope, never the enclosing statement's.
+        let _nested_reads = nested.then(|| self.atomic_block_read_scope()).flatten();
+        let nested_effects = nested.then(|| self.deferred_block_read_scope()).flatten();
+        let _nested_effects =
+            nested.then(|| query::enter_statement_read_effect_scope(nested_effects.as_ref()));
         let mut after_steps = false;
-        if let Some(completion) = txn.pending_write_completion.as_ref() {
+        if !nested && let Some(completion) = txn.pending_write_completion.as_ref() {
             let step = completion.step();
             let resumed =
                 exec::resume_write_completion(self, txn, arena, sqlprep, cursors, guc, responder)?;
@@ -20779,15 +20796,25 @@ impl Engine {
         }
         // A write that waited inside its rows continues with the progress
         // its transaction kept.
+        let retained = if nested {
+            None
+        } else {
+            txn.take_retained_write()
+        };
         let exec::RetainedWrite {
             mut progress,
             invocations,
             mut replay,
-        } = match txn.take_retained_write() {
+        } = match retained {
             Some(write) => write,
-            None => match sequence::begin_replay_cursor()
-                .and_then(|replay| Ok((replay, exec::RowProgress::retained(&self.shared.storage)?)))
-            {
+            None => match sequence::begin_replay_cursor().and_then(|replay| {
+                let progress = if nested {
+                    exec::RowProgress::new(&self.shared.storage)?
+                } else {
+                    exec::RowProgress::retained(&self.shared.storage)?
+                };
+                Ok((replay, progress))
+            }) {
                 Ok((replay, progress)) => exec::RetainedWrite {
                     progress,
                     invocations: query::RoutineInvocationState::new(
@@ -20941,7 +20968,7 @@ impl Engine {
                     },
                     command: txn.command_id(),
                     depth: txn.trigger_depth(),
-                    retained: true,
+                    retained: !nested,
                     statement_end: completion_handoff,
                     step: rule_steps,
                 });
@@ -21040,6 +21067,12 @@ impl Engine {
                 let resumed = exec::resume_write_completion(
                     self, txn, arena, sqlprep, cursors, guc, responder,
                 )?;
+                let resumed = match resumed {
+                    Err(wait) if nested && exec::is_wait(&wait) => {
+                        return Ok(self.undo_waiting_nested_write(txn, &progress, wait));
+                    }
+                    resumed => resumed,
+                };
                 if !step {
                     return Ok(resumed);
                 }
@@ -21074,6 +21107,9 @@ impl Engine {
             let Err(error) = outcome else {
                 return Ok(outcome);
             };
+            if nested && exec::is_wait(&error) {
+                return Ok(self.undo_waiting_nested_write(txn, &progress, error));
+            }
             if exec::is_wait(&error) {
                 return self.retain_waiting_write(
                     txn,
@@ -21146,6 +21182,9 @@ impl Engine {
                 guc,
                 responder,
             )? {
+                if nested && exec::is_wait(&error) {
+                    return Ok(self.undo_waiting_nested_write(txn, &progress, error));
+                }
                 if exec::is_wait(&error) {
                     return self.retain_waiting_write(
                         txn,
@@ -21162,6 +21201,24 @@ impl Engine {
                 return Ok(Err(error));
             }
         }
+    }
+
+    /// A nested write that waits keeps nothing: its changes and unfinished
+    /// AFTER work roll back to its first start, and the statement or routine
+    /// body that owns the wait runs it again.
+    fn undo_waiting_nested_write(
+        &mut self,
+        txn: &mut TxnState,
+        progress: &exec::RowProgress,
+        wait: SqlError,
+    ) -> Result<(), SqlError> {
+        // The unfinished AFTER work began inside the write.
+        drop(txn.pending_write_completion.take());
+        if let Some((start, _)) = progress.first_start() {
+            self.rollback_waiting_statement(txn, start);
+        }
+        self.dml_scratch.clear();
+        Err(wait)
     }
 
     /// A storage or lock wait of a top-level write. A write that changed rows
@@ -23144,6 +23201,7 @@ impl Engine {
     pub(crate) fn execute_explained_statement(
         &mut self,
         statement: &Stmt<'_>,
+        level: StatementLevel,
         arena: &Arena,
         params: &[Datum],
         txn: &mut TxnState,
@@ -23185,6 +23243,7 @@ impl Engine {
                 let select = select.expect("a SELECT is selected");
                 self.execute_modification_resumable(
                     &Stmt::Select(*select),
+                    level,
                     arena,
                     params,
                     txn,
@@ -23199,7 +23258,7 @@ impl Engine {
             | Stmt::Delete(_)
             | Stmt::Merge(_)
             | Stmt::With { .. } => self.execute_modification_resumable(
-                statement, arena, params, txn, sqlprep, cursors, guc, responder,
+                statement, level, arena, params, txn, sqlprep, cursors, guc, responder,
             ),
             Stmt::CreateTableAs {
                 execute: Some(execute),
@@ -26244,6 +26303,7 @@ impl Engine {
                         responder.begin_discard_query_output(options.serialize);
                         let ran = self.execute_explained_statement(
                             statement,
+                            statement_level(reset_workspace),
                             arena,
                             params,
                             txn,
@@ -26535,6 +26595,7 @@ impl Engine {
                                 } else {
                                     self.execute_explained_statement(
                                         executed,
+                                        statement_level(reset_workspace),
                                         arena,
                                         execution_params,
                                         txn,
@@ -26641,7 +26702,15 @@ impl Engine {
                 }
             }
             Stmt::With { .. } if reset_workspace => self.execute_modification_resumable(
-                statement, arena, params, txn, sqlprep, cursors, guc, responder,
+                statement,
+                StatementLevel::TopLevel,
+                arena,
+                params,
+                txn,
+                sqlprep,
+                cursors,
+                guc,
+                responder,
             ),
             Stmt::With { ctes, statement } => self.execute_with_data_modification(
                 ctes,
@@ -26657,11 +26726,23 @@ impl Engine {
                 None,
             ),
             Stmt::Select(select) => {
-                self.execute_select(select, arena, params, txn, sqlprep, cursors, guc, responder)
+                let level = statement_level(reset_workspace);
+                self.execute_select(
+                    select, level, arena, params, txn, sqlprep, cursors, guc, responder,
+                )
             }
             Stmt::SetQuery(q) => match query::set_query_select(q, arena) {
-                Ok(select) => self
-                    .execute_select(select, arena, params, txn, sqlprep, cursors, guc, responder),
+                Ok(select) => self.execute_select(
+                    select,
+                    statement_level(reset_workspace),
+                    arena,
+                    params,
+                    txn,
+                    sqlprep,
+                    cursors,
+                    guc,
+                    responder,
+                ),
                 Err(error) => Ok(Err(error)),
             },
             Stmt::CreateTable(c) => exec::create_table(
@@ -28110,14 +28191,31 @@ impl Engine {
             Stmt::Delete(delete) if is_pg_settings(delete.table) => Ok(Err(
                 query::function_view_write_error("pg_settings", query::ViewWrite::Delete),
             )),
-            Stmt::Update(update) if is_pg_settings(update.table) => self
-                .update_pg_settings(update, arena, params, txn, sqlprep, cursors, guc, responder),
+            Stmt::Update(update) if is_pg_settings(update.table) => self.update_pg_settings(
+                update,
+                statement_level(reset_workspace),
+                arena,
+                params,
+                txn,
+                sqlprep,
+                cursors,
+                guc,
+                responder,
+            ),
             Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) | Stmt::Merge(_)
                 if reset_workspace =>
             {
                 debug_assert!(capture.is_none());
                 self.execute_modification_resumable(
-                    statement, arena, params, txn, sqlprep, cursors, guc, responder,
+                    statement,
+                    StatementLevel::TopLevel,
+                    arena,
+                    params,
+                    txn,
+                    sqlprep,
+                    cursors,
+                    guc,
+                    responder,
                 )
             }
             Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_) => {

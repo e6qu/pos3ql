@@ -1052,3 +1052,106 @@ fn cold_result_stream(name: &str, request: ColdRequest) {
     drop((other, engine, objects));
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);
 }
+
+/// A PL/pgSQL function whose `FOR ... IN EXECUTE` loop runs `EXPLAIN
+/// ANALYZE` of writes to cold tables: the body waits on each uncached block
+/// its writes read and resumes where it stopped.
+#[test]
+fn explain_analyze_writes_in_a_function_loop_resume_on_cold_reads() {
+    let name = "result-stream-function-writes";
+    let mut config = test_config(name);
+    config.object_store_on = true;
+    config.object_store_sim = true;
+    config.object_store_bucket = format!("{name}-{}", std::process::id());
+    config.wal_upload = true;
+    config.wal_upload_sync = true;
+    config.object_store_get_slots = 4;
+    config.object_store_hedge_after_ms = 0;
+    config.block_cache_bytes = 0;
+    config.disk_cache_bytes = 0;
+    config.memtable_bytes = 256 << 10;
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+    let _namespace = crate::object_store::sim::open_namespace(&config.object_store_bucket, 229);
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    for setup in [
+        "CREATE TABLE wh(id int, v text)",
+        "INSERT INTO wh SELECT g, 'x' || g FROM generate_series(1, 1000) g",
+        "CREATE TABLE wk(id int PRIMARY KEY, v text, w int)",
+        "CREATE INDEX wk_w ON wk(w)",
+        "INSERT INTO wk SELECT g, 'y', g FROM generate_series(1, 2000) g",
+    ] {
+        session.success(&mut engine, setup, false);
+    }
+    session.success(
+        &mut engine,
+        "CREATE FUNCTION buffers(query text) RETURNS SETOF text LANGUAGE plpgsql AS $$ \
+         DECLARE line text; \
+         BEGIN \
+           FOR line IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) ' \
+             || query LOOP \
+           END LOOP; \
+           FOR line IN EXECUTE 'EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) ' \
+             || query LOOP \
+             RETURN NEXT line; \
+           END LOOP; \
+         END $$",
+        false,
+    );
+    assert!(engine.checkpoint().unwrap());
+    drop((session, engine));
+    std::fs::remove_dir_all(&config.data_dir).unwrap();
+    // The writes commit to the local WAL: the simulated store's uploads
+    // allocate.
+    config.wal_upload = false;
+    config.wal_upload_sync = false;
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut network = config.clone();
+    let objects = HttpObjectServer::start(&mut network);
+    replace_uncached_blocks(&mut engine, &network);
+    let mut conn = Conn::new(&config, &mut budget).unwrap();
+    let (mut client, server) = socket_pair();
+    conn.open(server, 1).unwrap();
+    conn.enter_ready_for_tests(&engine);
+
+    for (write, target) in [
+        ("INSERT INTO wh VALUES (5000, ''a'')", "Insert on wh"),
+        (
+            "INSERT INTO wh SELECT g, ''z'' FROM generate_series(1, 1000) g",
+            "Insert on wh",
+        ),
+        (
+            "INSERT INTO wk SELECT g + 3000, ''y'', g FROM generate_series(1, 2) g \
+             ON CONFLICT DO NOTHING",
+            "Insert on wk",
+        ),
+    ] {
+        let request = query(&format!("SELECT buffers('{write}')"));
+        let (response, _) = drive_until(
+            &mut engine,
+            &mut conn,
+            &mut client,
+            &request,
+            b'Z',
+            &objects,
+        );
+        let response = messages(&response);
+        let error = response.iter().find(|message| message.0 == b'E');
+        assert!(
+            error.is_none(),
+            "{write}: {}",
+            String::from_utf8_lossy(error.map_or(&[][..], |message| message.1))
+        );
+        let first = response.iter().find(|message| message.0 == b'D').unwrap();
+        assert!(
+            fields(first.1)[0].starts_with(target.as_bytes()),
+            "{write}: {}",
+            String::from_utf8_lossy(fields(first.1)[0])
+        );
+    }
+    drop(conn.close());
+    drop((engine, objects));
+    crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+}

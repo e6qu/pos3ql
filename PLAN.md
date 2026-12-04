@@ -334,6 +334,14 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [x] `EXPLAIN ANALYZE` of a write rules rewrite into several queries counts
   its `RETURNING` rows at the query returning them (the original for a `DO
   ALSO` rule, the rule's action for `DO INSTEAD`), not as zero.
+- [x] `EXPLAIN ANALYZE` of a write inside a routine body (for example a
+  PL/pgSQL `FOR line IN EXECUTE 'EXPLAIN (ANALYZE) INSERT ...'` loop), and a
+  SQL function's data-modifying `WITH`, run as nested statements: their
+  reads never wait on object storage, and a lock wait undoes the write for
+  the enclosing statement or body to run again. They no longer keep their
+  progress in the transaction as a top-level write does, which made the
+  next call fail with `pending routine call storage is inactive` once a
+  read missed the cache (fixture 939 in the forced-spill differential).
 - [x] A join's scan tests the error-safe conjuncts of its relation that read
   InitPlans or hashed SubPlans, from `WHERE` and from an inner join's `ON`,
   where `EXPLAIN` prints them, so `EXPLAIN ANALYZE` counts the rows they

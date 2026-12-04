@@ -338,6 +338,7 @@ fn for_each_materialized_projection<'a>(
             let value = expression.expect("resolved").value(
                 &projected[..width],
                 &keys[..key],
+                arena,
                 |expression| eval_full(expression, arena, params, &chained_row, use_hooks),
             )?;
             keys[key] = value;
@@ -1668,7 +1669,7 @@ pub(crate) fn finalize_projected_row<'a>(
                     }
                     SelectItem::Expr { expression, .. } => {
                         if d.postponed[i] {
-                            out[slot] = eval_full(expression, arena, params, row, hooks)?;
+                            out[slot] = super::eval_logged(expression, arena, params, row, hooks)?;
                         }
                         slot += 1;
                     }

@@ -2711,17 +2711,17 @@ pub(crate) fn project_window_rows<'a>(
             .alloc_slice_with(n_order, |_| Datum::Null)
             .map_err(|_| arena_full())?;
         for (k, oe) in order_exprs.iter().enumerate().take(n_order) {
-            let value = oe
-                .expect("set")
-                .value(&projected[..np], &keys[..k], |expression| {
-                    eval_full(
-                        expression,
-                        arena,
-                        params,
-                        &super::Chained { inner: &jr, outer },
-                        &win_hooks,
-                    )
-                })?;
+            let value =
+                oe.expect("set")
+                    .value(&projected[..np], &keys[..k], arena, |expression| {
+                        eval_full(
+                            expression,
+                            arena,
+                            params,
+                            &super::Chained { inner: &jr, outer },
+                            &win_hooks,
+                        )
+                    })?;
             keys[k] = value;
         }
         sort_keys[out] = &*arena
@@ -3815,17 +3815,17 @@ pub(crate) fn external_window_into<'a>(
             )?;
             debug_assert_eq!(np, width);
             for (k, oe) in order_exprs.iter().enumerate().take(n_order) {
-                let value = oe
-                    .expect("set")
-                    .value(&projected[..np], &keys[..k], |expression| {
-                        eval_full(
-                            expression,
-                            arena,
-                            params,
-                            &super::Chained { inner: row, outer },
-                            &win_hooks,
-                        )
-                    })?;
+                let value =
+                    oe.expect("set")
+                        .value(&projected[..np], &keys[..k], arena, |expression| {
+                            eval_full(
+                                expression,
+                                arena,
+                                params,
+                                &super::Chained { inner: row, outer },
+                                &win_hooks,
+                            )
+                        })?;
                 keys[k] = value;
             }
             storage

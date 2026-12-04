@@ -243,6 +243,35 @@ pub(crate) fn bindings_for_active_source<'a>(
     if selected_start < start || selected_end > end {
         return Ok(None);
     }
+    let converted = active_converted_bindings(text, arena)?;
+    let bindings = if converted.is_empty() {
+        bindings
+    } else {
+        // A definition the statement stores keeps the constants its
+        // analysis made, beside the inputs the statement was admitted with.
+        let merged = arena
+            .alloc_slice_with(bindings.len() + converted.len(), |index| {
+                bindings
+                    .get(index)
+                    .copied()
+                    .unwrap_or(converted[index - bindings.len()])
+            })
+            .map_err(|_| super::query::arena_full_pub())?;
+        let mut count = bindings.len();
+        for index in bindings.len()..merged.len() {
+            let candidate = merged[index];
+            if !merged[..bindings.len()]
+                .iter()
+                .any(|binding| binding.start < candidate.end && candidate.start < binding.end)
+            {
+                merged[count] = candidate;
+                count += 1;
+            }
+        }
+        let merged = &mut merged[..count];
+        merged.sort_unstable_by_key(|binding| (binding.start, binding.end, binding.kind));
+        &*merged
+    };
     let selected = bindings_for_source(text, bindings, source_slice, arena)?;
     let output = arena
         .alloc_slice_with(selected.len(), |_| Binding {
@@ -278,17 +307,145 @@ pub(crate) enum LiteralTarget {
 }
 
 pub(crate) struct LiteralTargets<'a> {
+    /// The statement source whose spans `literals` and `candidates` give.
+    pub text: &'a str,
     pub literals: &'a [(&'a Expr<'a>, super::parser::NamespaceSource)],
+    pub candidates: &'a [Candidate<'a>],
     pub targets: &'a [core::cell::Cell<LiteralTarget>],
+    /// The encoded value analysis made of each literal it converted to its
+    /// `Type` target, which binding uses rather than converting it again.
+    pub values: &'a [core::cell::Cell<Option<&'a [u8]>>],
+    /// Holds the encoded values.
+    pub arena: &'a Arena,
+}
+
+impl<'a> LiteralTargets<'a> {
+    /// A recorder for `literals`, with every literal unseen.
+    pub(crate) fn new(
+        text: &'a str,
+        literals: &'a [(&'a Expr<'a>, super::parser::NamespaceSource)],
+        candidates: &'a [Candidate<'a>],
+        arena: &'a Arena,
+    ) -> Result<Self, SqlError> {
+        let targets = arena
+            .alloc_slice_with(literals.len(), |_| LiteralTarget::Unseen)
+            .map_err(|_| super::query::arena_full_pub())?;
+        let values = arena
+            .alloc_slice_with(literals.len(), |_| None)
+            .map_err(|_| super::query::arena_full_pub())?;
+        Ok(Self {
+            text,
+            literals,
+            candidates,
+            targets: core::cell::Cell::from_mut(targets).as_slice_of_cells(),
+            values: core::cell::Cell::from_mut(values).as_slice_of_cells(),
+            arena,
+        })
+    }
+}
+
+impl<'a> LiteralTargets<'a> {
+    /// The cast candidate whose operand is `literal`.
+    pub(crate) fn cast_of(&self, literal: &Expr<'_>) -> Option<&Candidate<'a>> {
+        self.candidates.iter().find(|candidate| {
+            matches!(candidate.expression, Expr::Cast { operand, .. }
+                if core::ptr::eq(*operand, literal))
+        })
+    }
+
+    /// A binding for each literal analysis converted and kept the value of,
+    /// in the spans of `text`: an explicit cast binds its whole cast.
+    /// PostgreSQL's analysed definition holds these constants, so restoring
+    /// the definition from them never runs the input function again.
+    pub(crate) fn converted_bindings<'b>(&self, arena: &'b Arena) -> Result<&'b [Binding<'b>], SqlError> {
+        let empty = Binding {
+            kind: InputKind::ExplicitCast,
+            start: 0,
+            end: 0,
+            type_oid: 0,
+            type_mod: -1,
+            collation: None,
+            encoded: &[],
+        };
+        let output = arena
+            .alloc_slice_with(self.literals.len(), |_| empty)
+            .map_err(|_| super::query::arena_full_pub())?;
+        let mut count = 0;
+        for (index, (literal, span)) in self.literals.iter().enumerate() {
+            let (LiteralTarget::Type(type_oid), Some(encoded)) =
+                (self.targets[index].get(), self.values[index].get())
+            else {
+                continue;
+            };
+            let encoded = arena
+                .alloc_slice_copy(encoded)
+                .map_err(|_| super::query::arena_full_pub())?;
+            output[count] = match self.cast_of(literal) {
+                // `interval` input reads the cast's modifier, which the
+                // conversion analysis made did not pass.
+                Some(cast)
+                    if cast.kind == InputKind::ExplicitCast
+                        && (type_oid != super::types::oid::INTERVAL || cast.type_mod == -1) =>
+                {
+                    Binding {
+                        kind: cast.kind,
+                        start: cast.start,
+                        end: cast.end,
+                        type_oid,
+                        type_mod: cast.type_mod,
+                        collation: None,
+                        encoded,
+                    }
+                }
+                Some(_) => continue,
+                None => Binding {
+                    kind: InputKind::ImplicitLiteral,
+                    start: span.start,
+                    end: span.end,
+                    type_oid,
+                    type_mod: -1,
+                    collation: None,
+                    encoded,
+                },
+            };
+            count += 1;
+        }
+        Ok(&output[..count])
+    }
+
+    /// The value analysis recorded for the literal `text` converted to
+    /// `target`.
+    pub(crate) fn recorded_value(&self, text: &str, target: i32) -> Option<&'a [u8]> {
+        let index = self.literals.iter().position(|(literal, _)| {
+            matches!(literal, Expr::Str(source)
+                if source.len() == text.len() && core::ptr::eq(source.as_ptr(), text.as_ptr()))
+        })?;
+        (self.targets[index].get() == LiteralTarget::Type(target))
+            .then(|| self.values[index].get())
+            .flatten()
+    }
+}
+
+/// How analysis converts a literal: see [`literal_recording`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LiteralRecording {
+    /// No recorder tracks the literal; its conversion is only checked.
+    Unrecorded,
+    /// Analysis already converted it to this target and kept the value.
+    Converted,
+    /// The conversion runs now and its value is recorded with
+    /// [`record_literal_value`].
+    Record,
 }
 
 thread_local! {
     static LITERAL_TARGETS: core::cell::Cell<*const ()> = const { core::cell::Cell::new(core::ptr::null()) };
 }
 
-/// Records, while `analyze` runs, the target of each literal in `targets`.
+/// Records, while `analyze` runs, the target of each literal in `targets`;
+/// with none, no literal is recorded.
 pub(crate) fn record_literal_targets<R>(
-    targets: &LiteralTargets<'_>,
+    targets: Option<&LiteralTargets<'_>>,
     analyze: impl FnOnce() -> R,
 ) -> R {
     struct Restore(*const ());
@@ -297,34 +454,104 @@ pub(crate) fn record_literal_targets<R>(
             LITERAL_TARGETS.with(|active| active.set(self.0));
         }
     }
-    let _restore = Restore(
-        LITERAL_TARGETS
-            .with(|active| active.replace((targets as *const LiteralTargets<'_>).cast())),
-    );
+    let _restore = Restore(LITERAL_TARGETS.with(|active| {
+        active.replace(targets.map_or(core::ptr::null(), |targets| {
+            (targets as *const LiteralTargets<'_>).cast()
+        }))
+    }));
     analyze()
 }
 
-/// Notes that analysis converts the literal `text` to the built-in `target`.
-pub(crate) fn note_literal_target(text: &str, target: i32) {
+/// Runs `inspect` on the active recorder and the index of the literal
+/// `text` in it, when one tracks that literal of the statement it analyses.
+fn with_recorded_literal<R>(
+    text: &str,
+    inspect: impl FnOnce(&LiteralTargets<'_>, usize) -> R,
+) -> Option<R> {
     let active = LITERAL_TARGETS.with(core::cell::Cell::get);
     if active.is_null() {
-        return;
+        return None;
     }
     // SAFETY: `record_literal_targets` keeps the recorder borrowed until it
     // restores the previous pointer.
     let targets = unsafe { &*active.cast::<LiteralTargets<'_>>() };
-    let Some(index) = targets.literals.iter().position(|(literal, _)| {
+    // The literals are the parsed statement's own nodes, so a literal is the
+    // one whose text is this very slice of it.
+    let index = targets.literals.iter().position(|(literal, _)| {
         matches!(literal, Expr::Str(source)
             if source.len() == text.len() && core::ptr::eq(source.as_ptr(), text.as_ptr()))
-    }) else {
-        return;
-    };
-    let cell = &targets.targets[index];
-    cell.set(match cell.get() {
-        LiteralTarget::Unseen => LiteralTarget::Type(target),
-        LiteralTarget::Type(prior) if prior == target => LiteralTarget::Type(target),
-        _ => LiteralTarget::Conflicting,
+    })?;
+    Some(inspect(targets, index))
+}
+
+/// The [`LiteralTargets::converted_bindings`] of the active recorder, when
+/// it records the statement whose source is `text`.
+fn active_converted_bindings<'b>(
+    text: &str,
+    arena: &'b Arena,
+) -> Result<&'b [Binding<'b>], SqlError> {
+    let active = LITERAL_TARGETS.with(core::cell::Cell::get);
+    if active.is_null() {
+        return Ok(&[]);
+    }
+    // SAFETY: as in `with_recorded_literal`.
+    let targets = unsafe { &*active.cast::<LiteralTargets<'_>>() };
+    if !core::ptr::eq(targets.text, text) {
+        return Ok(&[]);
+    }
+    targets.converted_bindings(arena)
+}
+
+/// Notes that analysis converts the literal `text` to the built-in `target`.
+pub(crate) fn note_literal_target(text: &str, target: i32) {
+    with_recorded_literal(text, |targets, index| {
+        let cell = &targets.targets[index];
+        cell.set(match cell.get() {
+            LiteralTarget::Unseen => LiteralTarget::Type(target),
+            LiteralTarget::Type(prior) if prior == target => LiteralTarget::Type(target),
+            _ => LiteralTarget::Conflicting,
+        });
     });
+}
+
+/// Whether analysis converting the literal `text` to the built-in `target`
+/// runs its input function and records the value, or already did: as
+/// PostgreSQL's parse analysis makes one constant of each literal, a literal
+/// two analysis steps reach converts once.
+pub(crate) fn literal_recording(text: &str, target: i32) -> LiteralRecording {
+    with_recorded_literal(text, |targets, index| {
+        match (targets.targets[index].get(), targets.values[index].get()) {
+            (LiteralTarget::Type(prior), Some(_)) if prior == target => {
+                LiteralRecording::Converted
+            }
+            _ => LiteralRecording::Record,
+        }
+    })
+    .unwrap_or(LiteralRecording::Unrecorded)
+}
+
+/// Records `value`, analysis's conversion of the literal `text` to the
+/// built-in `target`, for binding; `None` is an input analysis cannot run.
+pub(crate) fn record_literal_value(
+    text: &str,
+    target: i32,
+    value: Option<Datum<'_>>,
+) -> Result<(), SqlError> {
+    note_literal_target(text, target);
+    let Some(value) = value.filter(|_| is_builtin_oid(target)) else {
+        return Ok(());
+    };
+    with_recorded_literal(text, |targets, index| {
+        if targets.targets[index].get() != LiteralTarget::Type(target)
+            || targets.values[index].get().is_some()
+        {
+            return Ok(());
+        }
+        let encoded = encode_converted_value(value, target, targets.arena)?;
+        targets.values[index].set(Some(encoded));
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -560,6 +787,11 @@ pub(crate) fn validate_restored_candidates(
         }
     }
     for (candidate, binding) in parser.restored_type_inputs() {
+        // A converted value keeps the built-in type its analysis gave it,
+        // however its definition spells that type later.
+        if is_converted_value(binding.encoded) && is_builtin_oid(binding.type_oid) {
+            continue;
+        }
         if resolve(candidate)? != Some(binding.type_oid) {
             return Err(sql_err!(
                 sqlstate::DATA_EXCEPTION,
@@ -601,6 +833,62 @@ fn invalid() -> SqlError {
 /// holds scalar values of built-in types.
 pub(crate) fn checked_input_value(encoded: &[u8]) -> bool {
     matches!(encoded.get(2), Some(0 | 200))
+}
+
+/// Marks a built-in type's value that analysis converted from a literal,
+/// held in the row encoding that storage validates rather than as a
+/// projected value. Stored definitions keep such values, so reading them
+/// never runs the input function again.
+const CONVERTED_TAG: u8 = 255;
+
+/// Whether `encoded` is a value analysis converted, see [`converted_value`].
+pub(crate) fn is_converted_value(encoded: &[u8]) -> bool {
+    encoded.get(..3) == Some(&[1, 0, CONVERTED_TAG])
+}
+
+/// Encodes `value`, analysis's conversion of a literal to a built-in type,
+/// in `arena`'s persistent tail: analysis rewinds its scratch, and the value
+/// lives until the statement resets its arena.
+pub(crate) fn encode_converted_value<'a>(
+    value: Datum<'_>,
+    type_oid: i32,
+    arena: &'a Arena,
+) -> Result<&'a [u8], SqlError> {
+    let length = crate::storage::rowenc::encoded_len(&[value])
+        .checked_add(3)
+        .ok_or_else(full)?;
+    let encoded = arena
+        .retention_owner()
+        .alloc_persistent_slice_with(length, |_| 0u8)
+        .map_err(|_| super::query::arena_full_pub())?;
+    encoded[..3].copy_from_slice(&[1, 0, CONVERTED_TAG]);
+    crate::storage::rowenc::encode(&[value], &mut encoded[3..]);
+    // The type's row decoding must read back what its value encoded.
+    converted_value(encoded, type_oid)?;
+    Ok(encoded)
+}
+
+/// Decodes a converted value of the built-in `type_oid`, checking every
+/// byte: stored definitions hold these values.
+pub(crate) fn converted_value(encoded: &[u8], type_oid: i32) -> Result<Datum<'_>, SqlError> {
+    let ctype = super::types::ColType::from_oid(type_oid)
+        .filter(|_| is_builtin_oid(type_oid))
+        .ok_or_else(invalid)?;
+    if !is_converted_value(encoded) {
+        return Err(invalid());
+    }
+    let row = &encoded[3..];
+    if row.get(..3) != Some(&[1, 0, 0]) {
+        return Err(invalid());
+    }
+    let length =
+        crate::storage::rowenc::encoded_value_len(&row[3..], ctype).map_err(|_| invalid())?;
+    if length.checked_add(3) != Some(row.len()) {
+        return Err(invalid());
+    }
+    let mut value = [Datum::Null];
+    crate::storage::rowenc::decode(row, &[ctype], &mut value).map_err(|_| invalid())?;
+    Ok(value[0])
 }
 
 // The current input boundary binds serialized arrays. Validate the existing
@@ -655,6 +943,9 @@ fn validate_value(encoded: &[u8]) -> Result<(), SqlError> {
 fn validate_binding(binding: Binding<'_>, owner: Owner) -> Result<(), SqlError> {
     if binding.start >= binding.end || binding.type_oid <= 0 {
         return Err(invalid());
+    }
+    if is_converted_value(binding.encoded) {
+        return converted_value(binding.encoded, binding.type_oid).map(|_| ());
     }
     if owner == Owner::Session && is_builtin_oid(binding.type_oid) {
         // The session encoded this one projected value itself.
@@ -1122,9 +1413,12 @@ pub(crate) fn rebase<'a>(
                 else {
                     return Err(invalid());
                 };
-                let target = if prior.target == next.target {
+                let target = if prior.target == next.target
+                    || (is_converted_value(binding.encoded) && is_builtin_oid(binding.type_oid))
+                {
                     // An unchanged written name belongs to the captured type,
-                    // even after that name has been renamed or reused.
+                    // even after that name has been renamed or reused; a
+                    // converted value keeps the built-in type analysis gave it.
                     Some(binding.type_oid)
                 } else {
                     match next.target {

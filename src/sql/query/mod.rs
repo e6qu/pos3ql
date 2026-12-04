@@ -262,7 +262,6 @@ pub(crate) fn parse_stored_query<'a>(
     dependencies: crate::storage::StoredQueryDependencyView<'_>,
     arena: &'a Arena,
 ) -> Result<&'a Select<'a>, SqlError> {
-    super::eval::note_stored_definition(sql)?;
     let bindings =
         rebase_stored_query_inputs(input_source, sql, dependencies, storage, txid, arena)?;
     let select = super::parser::parse_query_with_type_inputs(sql, bindings, arena, |parser| {
@@ -318,7 +317,6 @@ pub(crate) fn parse_stored_expression<'a>(
     dependencies: crate::storage::StoredQueryDependencyView<'_>,
     arena: &'a Arena,
 ) -> Result<&'a Expr<'a>, SqlError> {
-    super::eval::note_stored_definition(sql)?;
     let inputs = match dependencies.type_inputs() {
         Some(inputs) => inputs.detached_bindings(section, arena)?,
         None => &[],
@@ -380,7 +378,6 @@ pub(crate) fn parse_stored_rule_expression<'a>(
 ) -> Result<&'a Expr<'a>, SqlError> {
     let inputs = rule_type_inputs(definition, fragment, dependencies, arena)?;
     let source = arena.alloc_str(fragment).map_err(|_| arena_full())?;
-    super::eval::note_stored_definition(source)?;
     super::parser::parse_expression_with_type_inputs(source, inputs, arena, |parser| {
         validate_stored_type_inputs(parser, storage, txid, dependencies)
     })
@@ -396,7 +393,6 @@ pub(crate) fn parse_stored_rule_statement<'a>(
 ) -> Result<&'a Stmt<'a>, SqlError> {
     let inputs = rule_type_inputs(definition, fragment, dependencies, arena)?;
     let source = arena.alloc_str(fragment).map_err(|_| arena_full())?;
-    super::eval::note_stored_definition(source)?;
     let mut parser = super::parser::Parser::new(source, arena)
         .map_err(|error| super::parse_error_to_sql(&error))?;
     parser.set_type_inputs(inputs);
@@ -10773,10 +10769,17 @@ pub(super) fn convert_literal<'a>(
     {
         return Ok(());
     }
+    let recording = super::type_inputs::literal_recording(literal, target.oid());
+    if recording == super::type_inputs::LiteralRecording::Converted {
+        return Ok(());
+    }
     // The input function runs on the literal, raising its notices here.
     match crate::sql::eval::with_input_subject(literal, || {
         crate::sql::eval::cast_to(Datum::Text(literal), target, arena)
     }) {
+        Ok(value) if recording == super::type_inputs::LiteralRecording::Record => {
+            super::type_inputs::record_literal_value(literal, target.oid(), Some(value))
+        }
         Ok(_) => Ok(()),
         Err(error) if error.sqlstate == sqlstate::FEATURE_NOT_SUPPORTED => Ok(()),
         Err(error) => Err(crate::sql::error_position::at_subject(error, literal)),

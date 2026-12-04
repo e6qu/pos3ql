@@ -67,6 +67,9 @@ struct RequestInputOwner {
     source: super::type_inputs::Source,
     text_len: usize,
     progress: RequestInputProgress,
+    /// The bytes are the statement's session input map, made by its parse
+    /// analysis once admission ended, not admission's array inputs.
+    bound: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -636,7 +639,7 @@ impl SqlPreparedPool {
         let Some(owner) = &self.request_owner else {
             return Ok(None);
         };
-        if owner.source != source {
+        if owner.source != source || owner.bound {
             return Ok(None);
         }
         if self.request.readable().get(..owner.text_len) != Some(text.as_bytes()) {
@@ -689,6 +692,55 @@ impl SqlPreparedPool {
             source,
             text_len: text.len(),
             progress,
+            bound: false,
+        });
+        Ok(())
+    }
+
+    /// The session input map [`Self::save_request_bound_inputs`] kept for the
+    /// running request's statement `source`, whose text is `text`: a statement
+    /// that runs again after a wait keeps the constants its analysis made.
+    pub(crate) fn request_bound_inputs(
+        &self,
+        source: super::type_inputs::Source,
+        text: &str,
+    ) -> Option<&[u8]> {
+        let owner = self.request_owner.as_ref()?;
+        (owner.bound
+            && owner.source == source
+            && self.request.readable().get(..owner.text_len) == Some(text.as_bytes()))
+        .then(|| &self.request.readable()[owner.text_len..])
+    }
+
+    /// Keeps `inputs`, the session input map of the running request's
+    /// statement `source`, until the request ends.
+    pub(crate) fn save_request_bound_inputs(
+        &mut self,
+        source: super::type_inputs::Source,
+        text: &str,
+        inputs: &[u8],
+        progress: RequestInputProgress,
+    ) -> Result<(), SqlError> {
+        if text
+            .len()
+            .checked_add(inputs.len())
+            .is_none_or(|bytes| bytes > self.request.capacity())
+        {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "active SQL source and bound inputs exceed prepared_bytes"
+            ));
+        }
+        self.request.clear();
+        assert!(
+            self.request.append(text.as_bytes()) && self.request.append(inputs),
+            "capacity checked above"
+        );
+        self.request_owner = Some(RequestInputOwner {
+            source,
+            text_len: text.len(),
+            progress,
+            bound: true,
         });
         Ok(())
     }

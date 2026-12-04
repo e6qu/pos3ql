@@ -33,6 +33,35 @@ enum ParameterSource {
 
 std::thread_local! {
     static PARAMETERS: core::cell::Cell<Option<Parameters>> = const { core::cell::Cell::new(None) };
+    static ASSIGNMENT_TARGET: core::cell::Cell<Option<(usize, i32)>> =
+        const { core::cell::Cell::new(None) };
+}
+
+/// Runs `assign`, a PL/pgSQL assignment of `expression`, a literal, to a
+/// variable of the built-in type `target`: analysis of the expression's
+/// site converts the literal to that type, as PostgreSQL's analysis of the
+/// assignment does.
+pub(crate) fn with_assignment_target<R>(
+    expression: &Expr<'_>,
+    target: Option<i32>,
+    assign: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<(usize, i32)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ASSIGNMENT_TARGET.with(|slot| slot.set(self.0));
+        }
+    }
+    let current = target.map(|target| (core::ptr::from_ref(expression) as usize, target));
+    let _restore = Restore(ASSIGNMENT_TARGET.with(|slot| slot.replace(current)));
+    assign()
+}
+
+/// The type the assignment whose expression site is `key` stores into.
+fn assignment_target(key: usize) -> Option<i32> {
+    ASSIGNMENT_TARGET
+        .with(core::cell::Cell::get)
+        .and_then(|(site, target)| (site == key).then_some(target))
 }
 
 struct ParameterScope {
@@ -175,11 +204,14 @@ impl<'a> Candidate<'a> {
 
 pub(crate) struct CapturedPlannerInputs<'a> {
     candidates: &'a [Candidate<'a>],
+    /// The literals a PL/pgSQL statement's analysis converted, which its
+    /// plan keeps so that later executions restore their constants.
+    pub(super) converted: &'a [type_inputs::Binding<'a>],
 }
 
 impl CapturedPlannerInputs<'_> {
     pub(super) fn is_empty(&self) -> bool {
-        self.candidates.is_empty()
+        self.candidates.is_empty() && self.converted.is_empty()
     }
 }
 
@@ -220,6 +252,7 @@ pub(crate) fn capture_planner_inputs<'a, 'source>(
     captured?;
     Ok(CapturedPlannerInputs {
         candidates: candidates.as_slice(),
+        converted: &[],
     })
 }
 
@@ -867,10 +900,45 @@ impl Engine {
             Parser::new(site.text, arena).map_err(|error| super::parse_error_to_sql(&error))?;
         parser.set_type_inputs(bindings);
         let mut candidates = ArenaList::new_persistent(arena);
-        if site.kind == super::plpgsql_inputs::Kind::Expression {
-            let expression = parser
-                .expression(0)
-                .map_err(|error| super::parse_error_to_sql(&error))?;
+        let mut statements = ArenaList::new(arena);
+        let expression = if site.kind == super::plpgsql_inputs::Kind::Expression {
+            Some(
+                parser
+                    .expression(0)
+                    .map_err(|error| super::parse_error_to_sql(&error))?,
+            )
+        } else {
+            while let Some(statement) = parser
+                .next_stmt()
+                .map_err(|error| super::parse_error_to_sql(&error))?
+            {
+                statements
+                    .push(statement)
+                    .map_err(|_| super::eval::arena_full())?;
+            }
+            None
+        };
+        // PostgreSQL's analysis of the statement converts each literal once,
+        // into the constant its cached plan keeps.
+        let literals = type_inputs::LiteralTargets::new(
+            site.text,
+            parser.string_literals(),
+            parser.type_input_candidates(),
+            arena,
+        )?;
+        type_inputs::record_literal_targets(Some(&literals), || -> Result<(), SqlError> {
+        if let Some(expression) = expression {
+            if let (Expr::Str(text), Some(target)) = (expression, assignment_target(site.key)) {
+                // The conversion's failure points at the literal.
+                super::catalog::validate_literal_input(
+                    &self.shared.storage,
+                    transaction,
+                    text,
+                    target,
+                    arena,
+                )
+                .map_err(|error| super::error_position::at_subject(error, text))?;
+            }
             let expression = match relations {
                 Some(relations) => query::bind_materialized_expression(
                     expression,
@@ -909,10 +977,7 @@ impl Engine {
             unsafe { arena.rewind_to(mark) };
             captured?;
         } else {
-            while let Some(statement) = parser
-                .next_stmt()
-                .map_err(|error| super::parse_error_to_sql(&error))?
-            {
+            for statement in statements.as_slice().iter().copied() {
                 let statement = arena
                     .alloc(statement)
                     .map_err(|_| query::arena_full_pub())?;
@@ -947,9 +1012,14 @@ impl Engine {
                 }
             }
         }
+        Ok(())
+        })?;
+        let converted = literals.converted_bindings(arena)?;
+
         type_inputs::validate_restored(&parser, &self.shared.storage, transaction)?;
         Ok(CapturedPlannerInputs {
             candidates: candidates.as_slice(),
+            converted,
         })
     }
 
@@ -1260,6 +1330,7 @@ impl Engine {
                 source: key.source,
                 text: body,
                 candidates,
+                converted: &[],
                 captured: None,
                 wait: super::type_inputs::InputWait::Statement,
             },

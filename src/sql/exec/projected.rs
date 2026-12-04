@@ -37,7 +37,7 @@ pub(crate) fn encode_projected_persistent_pub<'a>(
         .map_err(|_| {
             sql_err!(
                 sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                "mutable routine arguments exceed statement memory"
+                "persistent statement values exceed the statement arena"
             )
         })?;
     encode_projected_into(values, out)?;

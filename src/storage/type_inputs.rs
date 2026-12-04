@@ -663,7 +663,10 @@ impl super::Storage {
                 .routine_result_for_oid(binding.type_oid, transaction)
                 .ok_or_else(invalid)?;
             validate_representation(binding, target.ctype)?;
-            if binding.encoded[2] == 0 {
+            // A converted built-in value names no catalog object.
+            if binding.encoded[2] == 0
+                || crate::sql::type_inputs::is_converted_value(binding.encoded)
+            {
                 return Ok(());
             }
             let descriptor = super::CachedArrayElement::from_bytes(

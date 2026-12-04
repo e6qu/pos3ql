@@ -389,7 +389,6 @@ pub(crate) struct AttemptMark {
     output: OutputMark,
     eval_messages: usize,
     folded_notices: usize,
-    converted_literals: usize,
 }
 
 impl AttemptMark {
@@ -1047,7 +1046,6 @@ impl<'b> Responder<'b> {
             output: self.mark(),
             eval_messages: crate::sql::eval::eval_message_mark(),
             folded_notices: crate::sql::eval::folded_notice_mark(),
-            converted_literals: crate::sql::eval::converted_literal_mark(),
         }
     }
 
@@ -1057,7 +1055,6 @@ impl<'b> Responder<'b> {
         self.truncate_to(mark.output)?;
         crate::sql::eval::truncate_eval_messages(mark.eval_messages);
         crate::sql::eval::truncate_folded_notices(mark.folded_notices);
-        crate::sql::eval::truncate_converted_literals(mark.converted_literals);
         Ok(())
     }
 
@@ -1132,7 +1129,7 @@ impl<'b> Responder<'b> {
     /// Sends the notices and warnings builtin evaluation queued, ahead of the
     /// message that follows them. Cursor capture leaves them for the client
     /// responder.
-    fn send_eval_messages(&mut self) -> Result<(), WireFull> {
+    pub(crate) fn send_eval_messages(&mut self) -> Result<(), WireFull> {
         if !matches!(self.cursor_rows, CursorRowOutput::Wire) {
             return Ok(());
         }

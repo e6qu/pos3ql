@@ -38991,6 +38991,28 @@ fn trigger_record_path_assignment<'a>(
     }))
 }
 
+/// The built-in type a PL/pgSQL assignment stores its literal as: the
+/// declared type of a plain variable `assignment` names, when the
+/// assignment's whole expression is a literal. PostgreSQL's analysis of the
+/// assignment converts that literal into the constant its plan keeps.
+fn assigned_literal_target(
+    context: &TriggerExecContext<'_, '_, '_>,
+    locals: &[TriggerLocalDecl],
+    assignment: TriggerLocalAssignment<'_>,
+) -> Option<i32> {
+    if !matches!(assignment.expression, Expr::Str(_)) || !assignment.path.is_empty() {
+        return None;
+    }
+    let local = locals[trigger_local_index(locals, assignment.name).ok()?];
+    if local.record_shape.is_some() || local.user_type.is_some() || local.alias.is_some() {
+        return None;
+    }
+    context
+        .storage()
+        .routine_type_oid(local.ctype, local.user_type, context.txn.txid)
+        .filter(|oid| super::type_inputs::is_builtin_oid(*oid))
+}
+
 fn assign_trigger_local<'a>(
     context: &TriggerExecContext<'_, 'a, '_>,
     locals: &[TriggerLocalDecl],
@@ -41551,7 +41573,8 @@ fn execute_trigger_step_in<'a>(
                 // a later run raises every error running it.
                 let written = assignment.expression;
                 let kept = expression_plan_kept(context, &invocation, written)?;
-                let outcome = (|| {
+                let target = assigned_literal_target(context, locals, assignment);
+                let outcome = super::planner_inputs::with_assignment_target(written, target, || {
                     let assignment = match trigger_record_path_assignment(
                         context, definition, locals, assignment,
                     )? {
@@ -41805,7 +41828,7 @@ fn execute_trigger_step_in<'a>(
                     }
 
                     Ok(None)
-                })();
+                });
                 if outcome.is_ok() {
                     keep_expression_plan(context, &invocation, written)?;
                 }

@@ -665,12 +665,21 @@ pub(crate) struct TypeInputSyntax<'a> {
 /// prepared.
 fn bound_literal_value<'a>(
     binding: super::type_inputs::Binding<'a>,
-) -> crate::sql::ast::BoundLiteralValue<'a> {
+    arena: &'a Arena,
+) -> Result<crate::sql::ast::BoundLiteralValue<'a>, super::eval::SqlError> {
     if super::type_inputs::checked_input_value(binding.encoded) {
-        crate::sql::ast::BoundLiteralValue::CheckedArrayInput(binding.encoded)
-    } else {
-        crate::sql::ast::BoundLiteralValue::Folded(binding.encoded)
+        return Ok(crate::sql::ast::BoundLiteralValue::CheckedArrayInput(
+            binding.encoded,
+        ));
     }
+    if super::type_inputs::is_converted_value(binding.encoded) {
+        // Analysis converted it when the definition was made.
+        let value = super::type_inputs::converted_value(binding.encoded, binding.type_oid)?;
+        return Ok(crate::sql::ast::BoundLiteralValue::Folded(
+            super::exec::encode_projected_pub(&[value], arena)?,
+        ));
+    }
+    Ok(crate::sql::ast::BoundLiteralValue::Folded(binding.encoded))
 }
 
 pub(crate) fn type_input_sources<'a>(
@@ -1780,7 +1789,8 @@ impl<'a> Parser<'a> {
                     .map_err(|_| self.arena_full("type input source map exceeds SQL arena"))?;
             }
             return self.arena_expr(Expr::BoundLiteral {
-                value: bound_literal_value(binding),
+                value: bound_literal_value(binding, self.arena)
+                    .map_err(|error| self.bound_input_error(&error))?,
                 type_oid: binding.type_oid,
                 type_mod: binding.type_mod,
                 collation: binding.collation,
@@ -11199,7 +11209,8 @@ impl<'a> Parser<'a> {
                     let bound = self
                         .arena
                         .alloc(Expr::BoundLiteral {
-                            value: bound_literal_value(binding),
+                            value: bound_literal_value(binding, self.arena)
+                                .map_err(|error| self.bound_input_error(&error))?,
                             type_oid: binding.type_oid,
                             type_mod: if length_coercion {
                                 -1
@@ -11733,6 +11744,24 @@ impl<'a> Parser<'a> {
     }
 
     /// Statement-arena exhaustion is a resource limit, not a syntax error.
+    /// A bound input that cannot be restored, with its own error.
+    fn bound_input_error(&self, error: &super::eval::SqlError) -> ParseError {
+        ParseError {
+            at: self.peek_at,
+            message: stack_format!(PARSE_MESSAGE_BYTES, "{}", error.message.as_str()),
+            // Restoring a value fails only on memory or a damaged image.
+            sqlstate: if error.sqlstate == sqlstate::PROGRAM_LIMIT_EXCEEDED {
+                sqlstate::PROGRAM_LIMIT_EXCEEDED
+            } else {
+                sqlstate::DATA_EXCEPTION
+            },
+            cursor: None,
+            hint: None,
+            near: None,
+            detail: None,
+        }
+    }
+
     fn arena_full(&self, message: &'static str) -> ParseError {
         ParseError {
             at: self.peek_at,

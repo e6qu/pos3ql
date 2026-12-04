@@ -1009,7 +1009,7 @@ pub(crate) fn coerce_argument<'a>(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "sql-fixture-suite")))]
 mod tests {
     use super::*;
 

@@ -942,7 +942,7 @@ fn hexadecimal_float(bytes: &[u8], start: usize) -> Option<(f64, usize)> {
     Some((value, end))
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(feature = "sql-fixture-suite")))]
 mod tests {
     use super::*;
 

@@ -975,6 +975,33 @@ impl<'storage, 'v, 'callback> Walker<'storage, 'v, 'callback> {
         Ok(())
     }
 
+    /// Converts a `MERGE` action's `WHEN` condition after checking it
+    /// reads only what its action sees, as PostgreSQL's analysis does.
+    fn merge_condition<'a>(
+        &mut self,
+        statement: &'a Stmt<'a>,
+        when: ast::MergeWhen<'a>,
+        columns: &dyn ColTypeResolver,
+        row: &dyn ColumnLookup<'a>,
+        outer: Option<&dyn ColumnLookup<'a>>,
+    ) -> Result<(), SqlError>
+    where
+        'storage: 'a,
+    {
+        let (Stmt::Merge(merge), Some(condition)) = (statement, when.condition()) else {
+            return Ok(());
+        };
+        super::dependencies::check_merge_condition(
+            merge,
+            when,
+            self.storage,
+            self.txid,
+            self.arena,
+            outer.map(|outer| outer as &dyn ColumnLookup<'_>),
+        )?;
+        self.expression(condition, columns, row)
+    }
+
     fn expression<'a>(
         &mut self,
         expression: &Expr<'a>,
@@ -1905,11 +1932,8 @@ impl<'storage, 'v, 'callback> Walker<'storage, 'v, 'callback> {
                         .nth(groups_done)
                         .map_or(whens.len(), |(index, _)| index + 1);
                     groups_done += 1;
-                    for condition in whens[conditions_done.min(when)..when]
-                        .iter()
-                        .filter_map(|when| when.condition())
-                    {
-                        self.expression(condition, &columns, &row)?;
+                    for when in &whens[conditions_done.min(when)..when] {
+                        self.merge_condition(statement, *when, &columns, &row, outer)?;
                     }
                     conditions_done = conditions_done.max(when);
                 }
@@ -1944,11 +1968,8 @@ impl<'storage, 'v, 'callback> Walker<'storage, 'v, 'callback> {
                 Ok(())
             },
         )?;
-        for condition in whens[conditions_done.min(whens.len())..]
-            .iter()
-            .filter_map(|when| when.condition())
-        {
-            self.expression(condition, &columns, &row)?;
+        for when in &whens[conditions_done.min(whens.len())..] {
+            self.merge_condition(statement, *when, &columns, &row, outer)?;
         }
         let filter = match statement {
             Stmt::Update(update) => update.where_clause,

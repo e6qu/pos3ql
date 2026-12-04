@@ -1002,6 +1002,9 @@ impl CursorPool {
             super::type_inputs::InputImage::Admitted,
             owner,
             |parser| super::type_inputs::validate_restored(parser, storage, txid),
+            |statement, arena| {
+                super::query::expand_outer_table_stars(statement, storage, txid, arena)
+            },
         )
     }
 
@@ -2178,6 +2181,7 @@ mod ownership_tests {
                     crate::sql::type_inputs::InputImage::Admitted,
                     owner,
                     |_| Ok(()),
+                    |statement, _| Ok(statement),
                 )
                 .unwrap();
             assert!(pool.opening_query_bound(at));

@@ -5118,7 +5118,9 @@ pub(crate) fn visit_array_constructor_conversions(
             if let Expr::Str(text) = item
                 && matches!(target.to_coltype(), ColType::Enum(_))
             {
-                columns.validate_enum_input_literal(text, target_oid)?;
+                columns
+                    .validate_enum_input_literal(text, target_oid)
+                    .map_err(|error| crate::sql::error_position::at_subject(error, text))?;
             }
             if let Expr::Str(text) = item {
                 columns
@@ -6353,7 +6355,9 @@ fn infer_type_unpositioned(
                     && (matches!(target, ColType::Enum(_))
                         || matches!(target, ColType::Array(element) if matches!(element.to_coltype(), ColType::Enum(_))))
                 {
-                    columns.validate_enum_input_literal(text, target_oid)?;
+                    columns
+                        .validate_enum_input_literal(text, target_oid)
+                        .map_err(|error| crate::sql::error_position::at_subject(error, text))?;
                 }
                 if let Expr::Str(text) = operand {
                     columns

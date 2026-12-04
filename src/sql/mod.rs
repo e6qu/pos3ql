@@ -13381,9 +13381,18 @@ impl Engine {
             }
             Err(error) => return Ok(Err(parse_error_to_sql(&error))),
         }
+        let statement = match arena
+            .alloc(statement)
+            .map_err(|_| query::arena_full_pub())
+            .and_then(|statement| {
+                query::expand_outer_table_stars(statement, &self.shared.storage, txn.txid, arena)
+            }) {
+            Ok(statement) => statement,
+            Err(error) => return Ok(Err(error)),
+        };
         if let Err(error) = query::capture_contextual_type_inputs(
             &parser,
-            &statement,
+            statement,
             &self.shared.storage,
             txn.txid,
             arena,
@@ -13454,7 +13463,7 @@ impl Engine {
                 return Ok(Err(error));
             }
             (
-                statement,
+                *statement,
                 parser.source_copies(),
                 parser.string_literals(),
                 parser.type_input_candidates(),
@@ -25441,14 +25450,22 @@ impl Engine {
             Ok(lease) => lease,
             Err(error) => return Ok(Err(error)),
         };
+        // A nested query's `name.*` naming an enclosing query's FROM item
+        // expands under the statement's search path and snapshot, as
+        // PostgreSQL's parse analysis expands it.
+        let expanded =
+            query::expand_outer_table_stars(statement, &self.shared.storage, txn.txid, arena);
+        let statement = *expanded.as_ref().unwrap_or(&statement);
         // Built under the statement's session context and snapshot, before
         // it runs; the execution arena is only their scratch space.
-        let prebuilt = query::prebuild_statement_catalog_images(
-            statement,
-            &self.shared.storage,
-            txn.txid,
-            &self.work,
-        );
+        let prebuilt = expanded.and_then(|_| {
+            query::prebuild_statement_catalog_images(
+                statement,
+                &self.shared.storage,
+                txn.txid,
+                &self.work,
+            )
+        });
         let touched_before = txn.touched().len();
         let result = if let Err(error) = prebuilt {
             Ok(Err(error))

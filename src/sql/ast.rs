@@ -4146,7 +4146,7 @@ pub struct CreateTable<'a> {
     pub tablespace: Option<&'a str>,
     /// Heap storage options. They are parsed as a closed state rather than
     /// accepted as inert catalog text.
-    pub storage_options: RelationStorageOptions,
+    pub storage_options: RelationStorageOptions<'a>,
     pub if_not_exists: bool,
 }
 
@@ -4157,56 +4157,30 @@ pub enum TableMembership<'a> {
     OfType(QualName<'a>),
 }
 
+/// One storage parameter as written: `[namespace.]name [= value]`, the value
+/// as PostgreSQL's `defGetString` gives it (an integer constant normalized, a
+/// keyword or unquoted name folded, anything else as written). Which names
+/// and values a relation accepts is checked when the statement runs, in the
+/// order written, as PostgreSQL validates them against the relation's kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RelationStorageOptions {
-    pub fillfactor: Option<u8>,
-    /// `autovacuum_enabled` and its value as written.
-    pub autovacuum_enabled: Option<(bool, crate::storage::ReloptionSpelling)>,
-    /// Both options were written, `autovacuum_enabled` first.
-    pub autovacuum_first: bool,
+pub struct WrittenReloption<'a> {
+    pub namespace: Option<&'a str>,
+    pub name: &'a str,
+    pub value: Option<&'a str>,
 }
 
-impl RelationStorageOptions {
-    pub const DEFAULT: Self = Self {
-        fillfactor: None,
-        autovacuum_enabled: None,
-        autovacuum_first: false,
-    };
+/// A `WITH (...)`, `SET (...)` or `RESET (...)` list of storage parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelationStorageOptions<'a> {
+    pub written: &'a [WrittenReloption<'a>],
+}
+
+impl RelationStorageOptions<'_> {
+    pub const DEFAULT: Self = Self { written: &[] };
 
     pub const fn is_empty(self) -> bool {
-        self.fillfactor.is_none() && self.autovacuum_enabled.is_none()
+        self.written.is_empty()
     }
-
-    /// The first option written, which a relation without heap options
-    /// reports as unrecognized.
-    pub const fn first_name(self) -> Option<&'static str> {
-        match (self.fillfactor.is_some(), self.autovacuum_enabled.is_some()) {
-            (true, true) if !self.autovacuum_first => Some("fillfactor"),
-            (_, true) => Some("autovacuum_enabled"),
-            (true, false) => Some("fillfactor"),
-            (false, false) => None,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RelationStorageOptionNames {
-    pub fillfactor: bool,
-    pub autovacuum_enabled: bool,
-    /// View options; resetting one a relation lacks changes nothing.
-    pub security_invoker: bool,
-    pub security_barrier: bool,
-    pub check_option: bool,
-}
-
-impl RelationStorageOptionNames {
-    pub const EMPTY: Self = Self {
-        fillfactor: false,
-        autovacuum_enabled: false,
-        security_invoker: false,
-        security_barrier: false,
-        check_option: false,
-    };
 }
 
 /// Parsed access-method spelling; only an executable variant can reach a
@@ -4230,7 +4204,7 @@ pub enum TableAccessMethod<'a> {
 pub struct TableAsOptions<'a> {
     pub access_method: TableAccessMethod<'a>,
     pub tablespace: Option<&'a str>,
-    pub storage_options: RelationStorageOptions,
+    pub storage_options: RelationStorageOptions<'a>,
     pub on_commit: OnCommitAction,
 }
 
@@ -5902,14 +5876,10 @@ pub enum AlterAction<'a> {
     },
     SetRowLevelSecurity(RowLevelSecurityAlteration),
     SetPersistence(RelationPersistence),
-    SetStorageOptions(RelationStorageOptions),
-    /// `SET (...)` naming view options, with any table storage parameters
-    /// written beside them; each relation kind rejects the ones it lacks.
-    SetViewOptions {
-        options: &'a [ViewOption],
-        storage: RelationStorageOptions,
-    },
-    ResetStorageOptions(RelationStorageOptionNames),
+    /// `SET (...)`: table storage parameters or view options, which each
+    /// relation kind checks against the ones it has.
+    SetStorageOptions(RelationStorageOptions<'a>),
+    ResetStorageOptions(RelationStorageOptions<'a>),
     SetInheritance {
         parent: QualName<'a>,
         inherit: bool,

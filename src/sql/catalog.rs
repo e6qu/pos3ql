@@ -21627,27 +21627,7 @@ fn pg_class<'a>(
             },
         );
         let relation_owner = storage.role_oid(storage.object_owner(relation_object, txid));
-        let mut entries = [Datum::Null; 2];
-        let mut count = 0usize;
-        let mut failed = None;
-        table_def.storage_options.for_each_reloption(|entry| {
-            match text(stack_format!(48, "{entry}").as_str(), arena) {
-                Ok(value) => entries[count] = value,
-                Err(error) => failed = Some(error),
-            }
-            count += 1;
-        });
-        if let Some(error) = failed {
-            return Err(error);
-        }
-        let reloptions = if count == 0 {
-            Datum::Null
-        } else {
-            Datum::Array {
-                element: super::types::ArrElem::Text,
-                raw: super::array::build(&entries[..count], arena)?,
-            }
-        };
+        let reloptions = heap_reloptions(&table_def.storage_options, false, arena)?;
         out[n] = row(
             &[
                 Datum::Int4(toid),
@@ -21734,6 +21714,8 @@ fn pg_class<'a>(
         }
         let table_oid = user_table_oid(storage, slot);
         let toast_name = crate::stack_format!(64, "pg_toast_{}", table_oid);
+        let toast_reloptions =
+            heap_reloptions(&storage.table_def(slot, txid).storage_options, true, arena)?;
         let owner = storage.role_oid(storage.object_owner(
             crate::storage::AccessObject {
                 class: crate::storage::AccessClass::Table,
@@ -21775,7 +21757,7 @@ fn pg_class<'a>(
                 Datum::Int4(0),
                 Datum::Int4(0),
                 Datum::Int4(0),
-                Datum::Null,
+                toast_reloptions,
                 Datum::Bool(true),
                 Datum::Null,
             ],
@@ -32169,4 +32151,34 @@ pub(crate) fn write_identifier(out: &mut impl core::fmt::Write, name: &str) {
         let _ = out.write_char(character);
     }
     let _ = out.write_char('"');
+}
+
+/// `pg_class.reloptions` of a table, or with `toast` of its TOAST table: each
+/// storage parameter as written, or NULL when none is set.
+fn heap_reloptions<'a>(
+    options: &crate::storage::TableStorageOptions,
+    toast: bool,
+    arena: &'a Arena,
+) -> Result<Datum<'a>, SqlError> {
+    let mut entries = [Datum::Null; crate::storage::reloptions::HEAP_OPTION_COUNT];
+    let mut count = 0usize;
+    let mut failed = None;
+    options.for_each_reloption(toast, |entry| {
+        match text(stack_format!(96, "{entry}").as_str(), arena) {
+            Ok(value) => entries[count] = value,
+            Err(error) => failed = Some(error),
+        }
+        count += 1;
+    });
+    if let Some(error) = failed {
+        return Err(error);
+    }
+    Ok(if count == 0 {
+        Datum::Null
+    } else {
+        Datum::Array {
+            element: super::types::ArrElem::Text,
+            raw: super::array::build(&entries[..count], arena)?,
+        }
+    })
 }

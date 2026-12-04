@@ -424,6 +424,9 @@ impl ParameterInference<'_> {
                 let type_oid = self.cast_type_oid(type_name, txid);
                 if let Some(type_oid) = type_oid {
                     assign(operand, type_oid, oids);
+                    if let Expr::Array(items) = operand {
+                        assign_array_elements(items, type_oid, &assign, oids);
+                    }
                 }
             }
             Expr::BoundDefault {
@@ -893,6 +896,26 @@ fn references_parameter(text: &str, arena: &Arena, parameter: usize) -> bool {
             }
             Ok(crate::sql::lexer::Tok::Eof) | Err(_) => return false,
             Ok(_) => {}
+        }
+    }
+}
+
+/// `ARRAY[$1, ARRAY[$2]]::t[]` converts each element, nested ones included,
+/// to `t`.
+fn assign_array_elements(
+    items: &[&Expr<'_>],
+    array_oid: i32,
+    assign: &dyn Fn(&Expr<'_>, i32, &mut [i32]),
+    oids: &mut [i32],
+) {
+    let Some(types::ColType::Array(element)) = types::ColType::from_oid(array_oid) else {
+        return;
+    };
+    let element_oid = element.to_coltype().oid();
+    for item in items {
+        match item {
+            Expr::Array(inner) => assign_array_elements(inner, array_oid, assign, oids),
+            _ => assign(item, element_oid, oids),
         }
     }
 }

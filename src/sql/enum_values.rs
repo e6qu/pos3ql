@@ -287,6 +287,89 @@ fn write_gap<const N: usize>(output: &mut crate::util::StackStr<N>, gap: &str) {
     });
 }
 
+/// The binding of a literal `label` that analysis typed as `oid`: the
+/// dependency on its enum type, added when missing, and the member it names,
+/// with the type's name for the cast a bound literal is written with.
+fn enum_binding(
+    oid: i32,
+    label: &str,
+    storage: &Storage,
+    txid: u32,
+    dependencies: &mut crate::storage::StoredQueryDependencies,
+    legacy: bool,
+) -> Result<
+    Option<(
+        usize,
+        usize,
+        crate::storage::SqlName,
+        crate::storage::SqlName,
+    )>,
+    SqlError,
+> {
+    use crate::storage::{DependencyClass, StoredQueryDependency};
+    let Some((crate::storage::NamedTypeKind::Enum, creation, false)) =
+        crate::storage::NamedTypeKind::from_oid(oid)
+    else {
+        return Ok(None);
+    };
+    let result = storage
+        .routine_result_for_oid(oid, txid)
+        .ok_or_else(|| sql_err!(sqlstate::UNDEFINED_OBJECT, "enum type does not exist"))?;
+    let reference =
+        crate::storage::TypeReference::from_bound_name(result.user_type.ok_or_else(|| {
+            sql_err!(
+                sqlstate::UNDEFINED_OBJECT,
+                "enum type has no source identity"
+            )
+        })?)?;
+    let slot = usize::from(reference.catalog_slot());
+    let definition = storage
+        .read_enum_definition(crate::storage::TypeDefinitionTarget::Bound(reference), txid)?
+        .ok_or_else(|| sql_err!(sqlstate::UNDEFINED_OBJECT, "enum type does not exist"))?;
+    let member = definition
+        .members()
+        .position(|member| {
+            if legacy {
+                member.legacy_label.is_some_and(|old| old.as_str() == label)
+            } else {
+                member.label.as_str() == label
+            }
+        })
+        .ok_or_else(|| invalid_input(storage, txid, definition.creation(), label))?;
+    if !legacy {
+        super::exec::ensure_enum_value_is_safe(storage, creation, label, txid)?;
+    }
+    let existing = dependencies.view().entries().iter().position(|dependency| {
+        dependency.class == DependencyClass::Enum
+            && dependency.identity == crate::storage::StoredDependencyIdentity::Type(reference)
+    });
+    let dependency = match existing {
+        Some(index) => index,
+        None => {
+            let index = dependencies.view().entries().len();
+            dependencies.push(StoredQueryDependency {
+                class: DependencyClass::Enum,
+                slot: slot as u16,
+                identity: crate::storage::StoredDependencyIdentity::Type(reference),
+                referenced_columns: crate::storage::ColumnSet::EMPTY,
+                written_columns: crate::storage::ColumnSet::EMPTY,
+                schema: definition.schema,
+                name: definition.name,
+                referenced_schema: definition.schema,
+                referenced_name: definition.name,
+            })?;
+            index
+        }
+    };
+    let referenced = dependencies.view().entries()[dependency];
+    Ok(Some((
+        dependency,
+        member,
+        referenced.referenced_schema,
+        referenced.referenced_name,
+    )))
+}
+
 pub(crate) fn bind_query<const N: usize>(
     source: &str,
     storage: &Storage,
@@ -297,7 +380,6 @@ pub(crate) fn bind_query<const N: usize>(
     arena: &Arena,
 ) -> Result<crate::util::StackStr<N>, SqlError> {
     use super::lexer::Tok;
-    use crate::storage::{DependencyClass, StoredQueryDependency};
     use core::fmt::Write;
     let tokens = query_tokens(source, arena)?;
     let count = tokens
@@ -345,74 +427,8 @@ pub(crate) fn bind_query<const N: usize>(
         if let Tok::Str(label) = token.token {
             let oid = oids[parameter];
             parameter += 1;
-            if let Some((crate::storage::NamedTypeKind::Enum, creation, false)) =
-                crate::storage::NamedTypeKind::from_oid(oid)
-            {
-                let result = storage.routine_result_for_oid(oid, txid).ok_or_else(|| {
-                    sql_err!(sqlstate::UNDEFINED_OBJECT, "enum type does not exist")
-                })?;
-                let reference = crate::storage::TypeReference::from_bound_name(
-                    result.user_type.ok_or_else(|| {
-                        sql_err!(
-                            sqlstate::UNDEFINED_OBJECT,
-                            "enum type has no source identity"
-                        )
-                    })?,
-                )?;
-                let slot = usize::from(reference.catalog_slot());
-                let definition = storage
-                    .read_enum_definition(
-                        crate::storage::TypeDefinitionTarget::Bound(reference),
-                        txid,
-                    )?
-                    .ok_or_else(|| {
-                        sql_err!(sqlstate::UNDEFINED_OBJECT, "enum type does not exist")
-                    })?;
-                let member = definition
-                    .members()
-                    .position(|member| {
-                        if legacy {
-                            member.legacy_label.is_some_and(|old| old.as_str() == label)
-                        } else {
-                            member.label.as_str() == label
-                        }
-                    })
-                    .ok_or_else(|| invalid_input(storage, txid, definition.creation(), label))?;
-                if !legacy {
-                    super::exec::ensure_enum_value_is_safe(storage, creation, label, txid)?;
-                }
-                let dependency = dependencies.view().entries().iter().position(|dependency| {
-                    dependency.class == DependencyClass::Enum
-                        && dependency.identity
-                            == crate::storage::StoredDependencyIdentity::Type(reference)
-                });
-                let dependency = match dependency {
-                    Some(index) => index,
-                    None => {
-                        let index = dependencies.view().entries().len();
-                        dependencies.push(StoredQueryDependency {
-                            class: DependencyClass::Enum,
-                            slot: slot as u16,
-                            identity: crate::storage::StoredDependencyIdentity::Type(reference),
-                            referenced_columns: crate::storage::ColumnSet::EMPTY,
-                            written_columns: crate::storage::ColumnSet::EMPTY,
-                            schema: definition.schema,
-                            name: definition.name,
-                            referenced_schema: definition.schema,
-                            referenced_name: definition.name,
-                        })?;
-                        index
-                    }
-                };
-                any_binding = true;
-                let referenced = dependencies.view().entries()[dependency];
-                binding = Some((
-                    dependency,
-                    member,
-                    referenced.referenced_schema,
-                    referenced.referenced_name,
-                ));
-            }
+            binding = enum_binding(oid, label, storage, txid, dependencies, legacy)?;
+            any_binding |= binding.is_some();
         }
         if let Some((dependency, member, _, _)) = binding {
             let _ = write!(output, "/*p3e:{dependency}:{member}*/");
@@ -470,6 +486,276 @@ pub(crate) fn bind_query<const N: usize>(
         dependencies.set_type_inputs(root);
     }
     Ok(output)
+}
+
+/// An SQL-standard routine body with each enum literal bound to the member
+/// it names, as stored view queries bind theirs: a `/*p3e:dependency:member*/`
+/// marker before the literal, which names the enum through a dependency
+/// added to `dependencies`. Renaming the member respells the literal
+/// ([`rename_bound_member`]). Comments become spaces, so only this
+/// writer's markers appear in a stored body.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn bind_routine_body<const N: usize>(
+    body_kind: crate::storage::RoutineBodyKind,
+    body: &str,
+    routine_name: &str,
+    arguments: &[crate::storage::RoutineArgumentDef],
+    storage: &Storage,
+    txid: u32,
+    dependencies: &mut crate::storage::StoredQueryDependencies,
+    arena: &Arena,
+) -> Result<crate::util::StackStr<N>, SqlError> {
+    use super::lexer::Tok;
+    let tokens = query_tokens(body, arena)?;
+    let count = tokens
+        .iter()
+        .filter(|token| matches!(token.token, Tok::Str(_)))
+        .count();
+    let mut oids: &mut [i32] = &mut [];
+    if count != 0 && storage.has_visible_enums(txid) {
+        let prefix = match body_kind {
+            crate::storage::RoutineBodyKind::Return => "SELECT ",
+            crate::storage::RoutineBodyKind::Atomic => "",
+            crate::storage::RoutineBodyKind::String => {
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "a string routine body has no bound literals"
+                ));
+            }
+        };
+        let positions = string_parameter_positions(tokens, prefix.len(), arena)?;
+        let text = arena
+            .alloc_str_display(format_args!("{prefix}{body}"))
+            .map_err(|_| super::query::arena_full_pub())?;
+        let name = arena
+            .alloc_str(routine_name)
+            .map_err(|_| super::query::arena_full_pub())?;
+        let statements = super::parser::parse_routine_body_with_string_parameters(
+            text, arena, positions, name, arguments,
+        )?;
+        oids = arena
+            .alloc_slice_with(arguments.len() + count, |index| {
+                arguments
+                    .get(index)
+                    .map_or(super::types::oid::UNKNOWN, |argument| {
+                        storage
+                            .routine_type_oid(argument.ctype, argument.user_type, txid)
+                            .unwrap_or(super::types::oid::UNKNOWN)
+                    })
+            })
+            .map_err(|_| super::query::arena_full_pub())?;
+        let catalog = super::query::storage_catalog(storage, arena, txid);
+        let _formal = super::exec::enter_routine_parameter_types(
+            arguments,
+            Some(&catalog),
+            crate::sql::ast::Collation::None,
+        )?;
+        for statement in statements {
+            let _ = super::param_types::infer(storage, statement, txid, arena, oids);
+        }
+    }
+    write_bound_literals(
+        body,
+        tokens,
+        oids,
+        arguments.len(),
+        storage,
+        txid,
+        dependencies,
+    )
+}
+
+/// A routine parameter's `DEFAULT` expression, bound as
+/// [`bind_routine_body`] binds a body: the expression is converted to the
+/// parameter's type `target_oid`, which types a bare literal.
+pub(crate) fn bind_routine_default<const N: usize>(
+    default: &str,
+    target_oid: i32,
+    storage: &Storage,
+    txid: u32,
+    dependencies: &mut crate::storage::StoredQueryDependencies,
+    arena: &Arena,
+) -> Result<crate::util::StackStr<N>, SqlError> {
+    use super::lexer::Tok;
+    let tokens = query_tokens(default, arena)?;
+    let count = tokens
+        .iter()
+        .filter(|token| matches!(token.token, Tok::Str(_)))
+        .count();
+    let mut oids: &mut [i32] = &mut [];
+    if count != 0 && storage.has_visible_enums(txid) {
+        const PREFIX: &str = "SELECT ";
+        let positions = string_parameter_positions(tokens, PREFIX.len(), arena)?;
+        let text = arena
+            .alloc_str_display(format_args!("{PREFIX}{default}"))
+            .map_err(|_| super::query::arena_full_pub())?;
+        let select = super::parser::parse_query_with_string_parameters(text, arena, positions)?;
+        oids = arena
+            .alloc_slice_with(count, |_| super::types::oid::UNKNOWN)
+            .map_err(|_| super::query::arena_full_pub())?;
+        if let [
+            super::ast::SelectItem::Expr {
+                expression: super::ast::Expr::Param(index),
+                ..
+            },
+        ] = select.items
+            && let Some(slot) = (*index as usize)
+                .checked_sub(1)
+                .and_then(|at| oids.get_mut(at))
+        {
+            *slot = target_oid;
+        }
+        let _ = super::param_types::infer(
+            storage,
+            &super::ast::Stmt::Select(*select),
+            txid,
+            arena,
+            oids,
+        );
+    }
+    write_bound_literals(default, tokens, oids, 0, storage, txid, dependencies)
+}
+
+/// `source` with a `/*p3e:dependency:member*/` marker before each literal
+/// that `oids`, indexed from `first` in the literals' order, types as an
+/// enum; other comments become spaces.
+fn write_bound_literals<const N: usize>(
+    source: &str,
+    tokens: &[QueryToken<'_>],
+    oids: &[i32],
+    first: usize,
+    storage: &Storage,
+    txid: u32,
+    dependencies: &mut crate::storage::StoredQueryDependencies,
+) -> Result<crate::util::StackStr<N>, SqlError> {
+    use super::lexer::Tok;
+    use core::fmt::Write;
+    let mut output = crate::util::StackStr::<N>::new();
+    let mut parameter = first;
+    let mut previous = 0;
+    for token in tokens {
+        write_gap(&mut output, &source[previous..token.start]);
+        previous = token.end;
+        let mut binding = None;
+        if let Tok::Str(label) = token.token {
+            if let Some(&oid) = oids.get(parameter) {
+                binding = enum_binding(oid, label, storage, txid, dependencies, false).map_err(
+                    |error| {
+                        super::error_position::at_subject(error, &source[token.start..token.end])
+                    },
+                )?;
+            }
+            parameter += 1;
+        }
+        if let Some((dependency, member, _, _)) = binding {
+            let _ = write!(output, "/*p3e:{dependency}:{member}*/");
+        }
+        // The literal keeps its context, which types the respelled member as
+        // it typed the original; a written cast would not follow the type's
+        // renames.
+        let _ = output.write_str(&source[token.start..token.end]);
+    }
+    write_gap(&mut output, &source[previous..]);
+    if output.is_truncated() {
+        return Err(sql_err!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "routine definition exceeds {} bytes",
+            N
+        ));
+    }
+    Ok(output)
+}
+
+/// A bound routine body or parameter default, `body`, with each literal
+/// bound to member `member` of the enum `creation` respelled as `label`;
+/// `None` when it binds no such literal.
+/// Calls `each` with the dependency index each bound literal's
+/// `/*p3e:dependency:member*/` marker in `source` names.
+pub(crate) fn bound_dependencies(
+    source: &str,
+    arena: &Arena,
+    each: &mut dyn FnMut(usize),
+) -> Result<(), SqlError> {
+    let mut previous = 0;
+    for token in query_tokens(source, arena)? {
+        if let Some(dependency) = source[previous..token.start]
+            .trim()
+            .strip_prefix("/*p3e:")
+            .and_then(|binding| binding.split_once(':'))
+            .and_then(|(dependency, _)| dependency.parse::<usize>().ok())
+        {
+            each(dependency);
+        }
+        previous = token.end;
+    }
+    Ok(())
+}
+
+pub(crate) fn rename_bound_member<const N: usize>(
+    body: &str,
+    dependencies: crate::storage::StoredQueryDependencyView<'_>,
+    creation: crate::storage::TypeCreation,
+    member: usize,
+    label: &str,
+    arena: &Arena,
+) -> Result<Option<crate::util::StackStr<N>>, SqlError> {
+    use core::fmt::Write;
+    let tokens = query_tokens(body, arena)?;
+    let mut output = crate::util::StackStr::<N>::new();
+    let mut changed = false;
+    let mut previous = 0;
+    for token in tokens {
+        let gap = &body[previous..token.start];
+        let _ = output.write_str(gap);
+        previous = token.end;
+        let bound = gap
+            .trim()
+            .strip_prefix("/*p3e:")
+            .and_then(|gap| gap.strip_suffix("*/"))
+            .and_then(|binding| binding.split_once(':'))
+            .and_then(|(dependency, bound)| {
+                Some((
+                    dependency.parse::<usize>().ok()?,
+                    bound.parse::<usize>().ok()?,
+                ))
+            });
+        let renamed =
+            matches!(token.token, super::lexer::Tok::Str(_))
+                && bound.is_some_and(|(dependency, bound)| {
+                    bound == member
+                    && dependencies.entries().get(dependency).is_some_and(|dependency| {
+                        dependency.class == crate::storage::DependencyClass::Enum
+                            && matches!(
+                                dependency.identity,
+                                crate::storage::StoredDependencyIdentity::Type(reference)
+                                    if reference.kind() == crate::storage::NamedTypeKind::Enum
+                                        && reference.creation() == creation
+                            )
+                    })
+                });
+        if renamed {
+            changed = true;
+            let _ = output.write_str("E'");
+            for character in label.chars() {
+                if matches!(character, '\'' | '\\') {
+                    let _ = output.write_char(character);
+                }
+                let _ = output.write_char(character);
+            }
+            let _ = output.write_char('\'');
+        } else {
+            let _ = output.write_str(&body[token.start..token.end]);
+        }
+    }
+    let _ = output.write_str(&body[previous..]);
+    if output.is_truncated() {
+        return Err(sql_err!(
+            sqlstate::PROGRAM_LIMIT_EXCEEDED,
+            "routine definition exceeds {} bytes",
+            N
+        ));
+    }
+    Ok(changed.then_some(output))
 }
 
 pub(crate) fn resolve_query<const N: usize>(

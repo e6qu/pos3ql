@@ -3086,6 +3086,7 @@ mod tests {
                     crate::sql::type_inputs::InputImage::Admitted,
                     crate::sql::type_input_plans::Owner::Cursor(1),
                     |_| Ok(()),
+                    |statement, _| Ok(statement),
                 )
                 .unwrap();
             query
@@ -3154,6 +3155,7 @@ mod tests {
                     crate::sql::type_inputs::InputImage::Admitted,
                     crate::sql::type_input_plans::Owner::Cursor(1),
                     |_| Ok(()),
+                    |statement, _| Ok(statement),
                 )
                 .unwrap();
             moved

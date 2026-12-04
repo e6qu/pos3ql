@@ -239,7 +239,7 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `ORDER BY` checks its row count and that each row exists, and an aggregate
   whose result depends on input order (`string_agg(x, ',')` without its own
   `ORDER BY`) is rewritten in the fixture with one.
-- [ ] `EXPLAIN` fixtures (200 of the 716 exact fixtures run `EXPLAIN`) check
+- [ ] `EXPLAIN` fixtures (222 of the 729 exact fixtures run `EXPLAIN`) check
   option validation, errors, and that the output has PostgreSQL's format: the
   text layout, and the node and field names of `FORMAT JSON`, `XML` and
   `YAML`. Plan shape, costs, rows, `BUFFERS`, memory and sort figures are not
@@ -360,6 +360,19 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   keys with their types' hash functions.
 - [x] `EXPLAIN (ANALYZE, BUFFERS)` of a write that compresses a value works,
   counting the row as pos3ql forms it.
+- [x] A subquery in `RETURNING` reads the old and new row images, through a
+  rule-rewritten view write too (fixture 1036). A subquery's `t.*` naming an
+  enclosing query's FROM item expands to that item's columns as outer
+  references, in every statement that holds a query, so
+  `SELECT (SELECT t.*) FROM t` over a two-column `t` gives `42601` (1040).
+  An enum label in a SQL-standard routine body or a parameter default is
+  stored bound to its member, so renaming the value, the type or its schema
+  keeps calls working and `pg_get_functiondef` shows the new label;
+  `pg_depend` lists a routine's default and body dependencies apart (1037).
+  Every heap storage parameter, `toast.` ones included, is checked as
+  PostgreSQL 18 checks it and listed in `reloptions` as written and in the
+  order written (`fillfactor='070'`), surviving journal replay and
+  checkpoints; view options keep their order (1038, 1039).
 - [ ] A btree entry over 2,704 bytes that fits only if PostgreSQL compresses a
   value whose compression pos3ql does not model (`an entry of index ... is
   not supported`) is decided without the model, once the index size error
@@ -440,22 +453,6 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   parameters, sequence, database and large-object values, SQL/JSON result
   types) are reported there, in PostgreSQL's order.
 - [ ] Column-not-found errors carry the `Perhaps you meant` hint.
-- [ ] Wrong error codes: a subquery reading `old` or `new` in `RETURNING` of
-  a view write rewritten by a `DO INSTEAD` rule (`UPDATE v ... RETURNING
-  (SELECT old.v)` reports `42P01`; the `INSTEAD OF` trigger form works); a
-  subquery's `t.*` naming an enclosing query's item
-  (`SELECT (SELECT t.*) FROM t` reports `42P01`; PostgreSQL expands it, so a
-  two-column `t` gives `42601`): query scopes have no link to the enclosing
-  scope, so the star expansion cannot list an outer item's columns; renaming
-  an enum value spelled in a SQL-standard body (`RETURN 'a'::e`, `BEGIN
-  ATOMIC`) keeps the call working and `pg_get_functiondef` shows the new label
-  (`22P02` today): the body needs the bound-label form stored view queries
-  use; heap storage parameters beyond `fillfactor` and `autovacuum_enabled`
-  (`toast_tuple_target`, `parallel_workers`, the `autovacuum_*` and `vacuum_*`
-  families, `log_autovacuum_min_duration`, `user_catalog_table` and the
-  `toast.` namespace) are accepted, bound-checked and listed in `reloptions`
-  in the order written (`22023` `unrecognized parameter` today): the table
-  definition, its journal and checkpoint images keep only those two options.
 - [ ] PL/pgSQL: a `$n` beyond a routine's parameters in a statement that reads
   no rows is rejected at analysis; block label versus row variable resolution
   compares block by block; a rule created inside a routine words a missing
@@ -483,8 +480,6 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   catalogs' not-null constraints.
 - [ ] A new partition's equivalent `UNIQUE` or `PRIMARY KEY` constraint is
   attached to the parent's plain unique index instead of building a copy.
-- [ ] `fillfactor` prints as written (`'070'`); view `reloptions` list in the
-  order set, with an explicit `security_invoker=false`.
 - [ ] `pg_statistic` and `pg_stats` hold range and multirange histograms and
   distinct statistics for types without an ordering; a composite value inside
   a statistics array is sent in binary form (as text today).

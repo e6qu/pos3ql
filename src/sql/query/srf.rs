@@ -6642,6 +6642,7 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                 |parser| {
                     super::validate_stored_type_inputs(parser, storage, txid, dependencies.view())
                 },
+                |statement| super::expand_outer_table_stars(statement, storage, txid, arena),
             )?;
             super::super::exec::check_called_sql_routine_result(
                 storage,

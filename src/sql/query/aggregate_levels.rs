@@ -322,6 +322,7 @@ pub(crate) fn check_data_modification_aggregates<'a>(
     txid: u32,
     arena: &'a Arena,
     target: &'a FromClause<'a>,
+    images: [&'a str; 2],
     clauses: &[(Option<&'static str>, &'a Expr<'a>)],
 ) -> Result<(), SqlError> {
     let analysis = Analysis {
@@ -345,13 +346,32 @@ pub(crate) fn check_data_modification_aggregates<'a>(
             }
             Err(_) => Columns::Unresolved,
         };
-        let level = Level {
-            columns,
-            clause: Clause::Target,
-            depth: 0,
-            parent: None,
+        // `RETURNING` also reads the target's `old` and `new` images.
+        let returning_scope;
+        let returning_columns = match columns {
+            Columns::Rows(_)
+                if clauses
+                    .iter()
+                    .any(|(clause, _)| *clause == Some("RETURNING")) =>
+            {
+                let mut resolved = QueryScope::resolve_schema(storage, target, txid, arena, None)?;
+                resolved.set_target_aliases(&images, arena)?;
+                returning_scope = resolved;
+                Columns::Rows(&returning_scope)
+            }
+            columns => columns,
         };
         for &(clause, expression) in clauses {
+            let level = Level {
+                columns: if clause == Some("RETURNING") {
+                    returning_columns
+                } else {
+                    columns
+                },
+                clause: Clause::Target,
+                depth: 0,
+                parent: None,
+            };
             let clause = clause.map_or(Clause::Where, Clause::DataModification);
             let mut reach = Reach::default();
             if let Err(Failure(error)) =

@@ -4125,7 +4125,8 @@ pub(crate) fn subquery_expression_type<'a>(
                 })?
         }
         _ => {
-            return super::subquery_result_type(expression, None, storage, txid, arena)
+            let types = super::scope::OuterColumnTypes(outer);
+            return super::subquery_result_type(expression, Some(&types), storage, txid, arena)
                 .map(|result| result.map(|result| result.type_oid));
         }
     };

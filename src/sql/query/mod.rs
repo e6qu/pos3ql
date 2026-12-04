@@ -10052,7 +10052,12 @@ pub(crate) fn analyse_select<'a>(
         return analyse_set_tree(body, storage, txid, arena, outer);
     }
     let Some(from) = select.from.as_ref() else {
-        return Ok(());
+        return match outer {
+            None => analyse_fromless_select(select, storage, txid, arena),
+            // A level without FROM reads only its enclosing queries' columns.
+            Some(row) => level_expressions(select)
+                .try_for_each(|expression| analyse_sublinks(expression, storage, txid, arena, row)),
+        };
     };
     for table in core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table)) {
         if let Some(subquery) = table.subquery
@@ -10085,21 +10090,28 @@ pub(crate) fn analyse_select<'a>(
             analyse_sublinks(condition, storage, txid, arena, &row)?;
         }
     }
-    let items = select.items.iter().filter_map(|item| match item {
-        SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
-            Some(*expression)
-        }
-        SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => None,
-    });
-    for expression in items
+    for expression in level_expressions(select) {
+        analyse_sublinks(expression, storage, txid, arena, &row)?;
+    }
+    Ok(())
+}
+
+/// A query level's output list, `WHERE`, `GROUP BY`, `HAVING` and `ORDER BY`
+/// expressions, in the order PostgreSQL's analysis reaches their sublinks.
+fn level_expressions<'a>(select: &'a Select<'a>) -> impl Iterator<Item = &'a Expr<'a>> {
+    select
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
+                Some(*expression)
+            }
+            SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => None,
+        })
         .chain(select.where_clause)
         .chain(select.group_by.iter().copied())
         .chain(select.having)
         .chain(select.order_by.iter().map(|key| key.expression))
-    {
-        analyse_sublinks(expression, storage, txid, arena, &row)?;
-    }
-    Ok(())
 }
 
 /// [`analyse_select`] for the condition of a stored `UPDATE` or `DELETE`,
@@ -15673,13 +15685,11 @@ pub(crate) fn select_query_resumable<'a>(
                 } else {
                     srf::ProjectSet::single()
                 };
-                for k in 1..=project_set.count {
+                // The rows `OFFSET` skips are projected too, as PostgreSQL's
+                // `Limit` discards them only after its input formed them.
+                for k in 1..=project_set.calls() {
                     if emitted >= limit {
                         break;
-                    }
-                    if skipped < offset {
-                        skipped += 1;
-                        continue;
                     }
                     let srf_hooks;
                     let use_hooks: &EvalHooks = if srf_call.is_some() || project_set.any {
@@ -15703,6 +15713,13 @@ pub(crate) fn select_query_resumable<'a>(
                         &mut projected,
                         None,
                     )?;
+                    if !project_set.returns_row(k) {
+                        break;
+                    }
+                    if skipped < offset {
+                        skipped += 1;
+                        continue;
+                    }
                     match emit_data_row(storage, txid, arena, responder, &projected[..n]) {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => return Err(error),
@@ -15890,10 +15907,11 @@ pub(crate) fn first_aggregate<'a>(
     Ok(nodes.as_slice().first().map(|(_, aggregate)| *aggregate))
 }
 
-/// Parse analysis of a FROM-less `SELECT` without running it: its `WHERE`
-/// type and its keys, as `PREPARE` checks them. Constant folding errors
+/// Parse analysis of a FROM-less `SELECT` without running it: its literal
+/// operands and subqueries, its `WHERE` type and its keys, as `PREPARE`
+/// checks them. Constant folding errors
 /// (`1/0`) wait for the planning of each execution.
-pub(crate) fn analyse_fromless_select<'a>(
+fn analyse_fromless_select<'a>(
     statement: &'a Select<'a>,
     storage: &Storage,
     txid: u32,
@@ -15911,21 +15929,33 @@ pub(crate) fn analyse_fromless_select<'a>(
         txid,
         arena,
     };
-    // Analysis converts the literal operands of the target list, then of
-    // the condition.
+    // Analysis converts the literal operands of each output, then of the
+    // condition, analysing each one's subqueries as it reaches them.
     let infer = |other: &'a Expr<'a>| {
         super::exec::infer_type_res(other, &columns)
             .ok()
             .and_then(|(oid, _)| ColType::from_oid(oid))
     };
+    let row = super::eval::NoColumns;
     for item in statement.items {
-        if let SelectItem::Expr { expression, .. } = item {
+        if let SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) = item {
             check_literal_operands_typed(expression, &infer, storage, txid, arena)?;
+            analyse_sublinks(expression, storage, txid, arena, &row)?;
         }
     }
     if let Some(condition) = statement.where_clause {
         check_literal_operands_typed(condition, &infer, storage, txid, arena)?;
         check_condition_type("WHERE", condition, &columns, storage, txid, arena)?;
+        analyse_sublinks(condition, storage, txid, arena, &row)?;
+    }
+    for expression in statement
+        .group_by
+        .iter()
+        .copied()
+        .chain(statement.having)
+        .chain(statement.order_by.iter().map(|key| key.expression))
+    {
+        analyse_sublinks(expression, storage, txid, arena, &row)?;
     }
     check_fromless_keys(statement, &columns, storage, txid, arena)
 }
@@ -16499,7 +16529,7 @@ pub(crate) fn constant_select_resumable<'a>(
         Ok(e) => e,
         Err(_) => return sql_fail(arena_full()),
     };
-    for k in 1..=project_set.count {
+    for k in 1..=project_set.calls() {
         let khooks = if srf_call.is_some() || project_set.any {
             EvalHooks {
                 srf_index: Some(k),
@@ -16553,6 +16583,9 @@ pub(crate) fn constant_select_resumable<'a>(
                     }
                 }
             };
+        }
+        if !project_set.returns_row(k) {
+            break;
         }
         encoded[n_rows] = match super::exec::encode_projected_pub(&values[..width + n_order], arena)
         {
@@ -17324,7 +17357,7 @@ fn select_into_rows_mode<'a>(
         let project_set =
             prepare_fromless_projection(statement, storage, txid, arena, params, &cols, &hooks)?;
         let mut produced = 0u64;
-        for k in 1..=project_set.count {
+        for k in 1..=project_set.calls() {
             let khooks = if srf_call.is_some() || project_set.any {
                 EvalHooks {
                     srf_index: Some(k),
@@ -17357,6 +17390,9 @@ fn select_into_rows_mode<'a>(
                         ));
                     }
                 }
+            }
+            if !project_set.returns_row(k) {
+                break;
             }
             if produced >= offset {
                 stages.limit.row();
@@ -17580,8 +17616,21 @@ fn select_into_rows_mode<'a>(
         )?;
         let start = (offset as usize).min(count);
         let n = ((count - start) as u64).min(limit) as usize;
-        for &i in &order[start..start + n] {
-            emit(proj_rows[i])?;
+        // `Limit` reads the rows `OFFSET` skips too, so they are formed.
+        for (at, &i) in order[..start + n].iter().enumerate() {
+            let row = rows.returned_row(
+                i,
+                statement,
+                &scope,
+                &hooks,
+                &outer_subs.base,
+                arena,
+                params,
+                outer,
+            )?;
+            if at >= start {
+                emit(row)?;
+            }
         }
         return Ok(());
     }
@@ -17726,7 +17775,7 @@ fn select_into_rows_mode<'a>(
             }
             produced = produced.saturating_add(1);
         } else {
-            for k in 1..=project_set.count {
+            for k in 1..=project_set.calls() {
                 let srf_hooks = EvalHooks {
                     srf_index: Some(k),
                     project_sets: Some(project_set.values),
@@ -17742,6 +17791,9 @@ fn select_into_rows_mode<'a>(
                     &mut projected,
                     outer,
                 )?;
+                if !project_set.returns_row(k) {
+                    break;
+                }
                 if produced >= offset {
                     stages.limit.row();
                     emit(&projected[..n])?;

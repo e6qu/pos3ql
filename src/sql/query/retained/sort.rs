@@ -76,10 +76,13 @@ pub(super) fn sorts(statement: &Select<'_>) -> bool {
 }
 
 /// Whether `expression` can run before a sort, once per input row, the same
-/// way it would run after it: non-volatile, and needing no routine hand-off.
-/// A cast that cannot run here clears `safe_casts`.
+/// way it would run after it: needing no routine hand-off, and non-volatile
+/// unless it is a sort key, which PostgreSQL's sort evaluates once per input
+/// row as it reads them (`ORDER BY random()`). A cast that cannot run here
+/// clears `safe_casts`.
 fn runs_before_sort(
     expression: &Expr<'_>,
+    key: bool,
     columns: &CatalogScopeCols<'_, '_, '_, '_>,
     catalog: &dyn crate::sql::eval::CatalogAccess,
     safe_casts: &mut bool,
@@ -90,15 +93,16 @@ fn runs_before_sort(
         retained_expression(expression, catalog, Some((storage, columns.txid)))
             && retained_scalar_calls(expression, columns)?
             && !crate::sql::eval::routine_input_handoff_kept_subqueries(expression, Some(catalog))
-            && !super::predicate_safety::expression_properties(
-                expression,
-                columns,
-                storage,
-                columns.txid,
-                super::predicate_safety::AnalysisStage::RuntimeProjection,
-                columns.arena,
-            )?
-            .volatile,
+            && (key
+                || !super::predicate_safety::expression_properties(
+                    expression,
+                    columns,
+                    storage,
+                    columns.txid,
+                    super::predicate_safety::AnalysisStage::RuntimeProjection,
+                    columns.arena,
+                )?
+                .volatile),
     )
 }
 
@@ -110,7 +114,7 @@ pub(super) fn key_admitted(
     catalog: &dyn crate::sql::eval::CatalogAccess,
 ) -> Result<bool, SqlError> {
     let mut safe_casts = true;
-    Ok(runs_before_sort(expression, columns, catalog, &mut safe_casts)? && safe_casts)
+    Ok(runs_before_sort(expression, true, columns, catalog, &mut safe_casts)? && safe_casts)
 }
 
 /// Whether output item `expression`, which is no sort key, runs after the
@@ -164,8 +168,8 @@ pub(super) fn sort_admitted(
         return Ok(false);
     }
     let mut safe_casts = true;
-    let mut before_sort = |expression: &Expr<'_>| -> Result<bool, SqlError> {
-        runs_before_sort(expression, columns, catalog, &mut safe_casts)
+    let mut before_sort = |expression: &Expr<'_>, key: bool| -> Result<bool, SqlError> {
+        runs_before_sort(expression, key, columns, catalog, &mut safe_casts)
     };
     let keys = statement
         .order_by
@@ -195,7 +199,7 @@ pub(super) fn sort_admitted(
         } else {
             expression
         };
-        if !before_sort(expression)? {
+        if !before_sort(expression, true)? {
             return Ok(false);
         }
         if n_keys == MAX_PROJ {
@@ -205,7 +209,7 @@ pub(super) fn sort_admitted(
         n_keys += 1;
     }
     if let Some(predicate) = statement.where_clause
-        && !before_sort(predicate)?
+        && !before_sort(predicate, false)?
     {
         return Ok(false);
     }
@@ -223,7 +227,7 @@ pub(super) fn sort_admitted(
         if !keyed && postponed_item(statement, expression, columns)? {
             continue;
         }
-        if !before_sort(expression)? {
+        if !before_sort(expression, keyed)? {
             return Ok(false);
         }
     }

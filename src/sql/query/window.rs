@@ -25,7 +25,7 @@ use super::group::InputFilter;
 use super::subquery::correlated_scan_conjuncts;
 use super::{
     AggState, GroupedRewrite, Outcome, QueryScope, arena_full, collect_grouped_aggs,
-    collect_grouped_sublinks, instrument, pax_column_demand, project_row, record_star_width,
+    collect_grouped_sublinks, instrument, pax_column_demand, record_star_width,
     rewrite_grouped_expr, scan_source_recycling_with_pax_columns, sql_fail, sql_ok, window_row,
 };
 
@@ -2199,6 +2199,208 @@ fn window_figures<'a>(
         .map(|measured| &*measured)
 }
 
+/// Select-list items a window query forms as each row is returned rather
+/// than for every row its windows compute. PostgreSQL's `WindowAgg`
+/// projects each row it returns, so with no sort above the windows every
+/// item but an `ORDER BY` key waits until `Limit` reads its row; under a
+/// sort, `make_sort_input_target` postpones past it the items that call a
+/// volatile function or, under a `LIMIT`, are expensive. A `DISTINCT` or
+/// set-returning list is formed whole first.
+#[derive(Clone, Copy)]
+pub(crate) struct DeferredItems {
+    items: [bool; MAX_PROJ],
+    /// Each deferred item's output slot.
+    slots: [usize; MAX_PROJ],
+    any: bool,
+}
+
+impl DeferredItems {
+    #[expect(clippy::too_many_arguments, reason = "window plan context")]
+    fn plan<'a>(
+        storage: &Storage,
+        txid: u32,
+        statement: &'a Select<'a>,
+        scope: &QueryScope<'a>,
+        win_nodes: &[&'a Expr<'a>],
+        order_exprs: &[Option<super::ResolvedSortKey<'a>>],
+        outer: Option<&dyn ColumnLookup<'a>>,
+        arena: &'a Arena,
+    ) -> Result<Self, SqlError> {
+        let mut deferred = Self {
+            items: [false; MAX_PROJ],
+            slots: [0; MAX_PROJ],
+            any: false,
+        };
+        if statement.distinct
+            || statement.items.len() > MAX_PROJ
+            || super::has_project_set(statement.items, storage, txid)
+        {
+            return Ok(deferred);
+        }
+        let sorted_above =
+            presorted_order_prefix(statement, win_nodes, arena)? < statement.order_by.len();
+        let mut slot = 0usize;
+        for (index, item) in statement.items.iter().enumerate() {
+            let expression = match item {
+                SelectItem::Wildcard(_) => {
+                    slot += scope.star_columns();
+                    continue;
+                }
+                SelectItem::TableWildcard(qualifier) => {
+                    slot += scope.qualified_star_columns(qualifier)?;
+                    continue;
+                }
+                SelectItem::RecordStar(base) => {
+                    slot += record_star_width(base, Some(scope), outer, storage, txid, arena)?;
+                    continue;
+                }
+                SelectItem::Expr { expression, .. } => expression,
+            };
+            let ordered_by = order_exprs
+                .iter()
+                .any(|key| key.is_some_and(|key| *key.expression == **expression));
+            let deferred_item = !ordered_by
+                && (!sorted_above
+                    || super::plan::volatile_output(
+                        expression,
+                        super::expression_contains_volatile(expression, storage, txid, false),
+                        storage,
+                        txid,
+                    )
+                    || super::plan::sorted_expensive(
+                        statement, expression, scope, storage, txid, arena,
+                    ));
+            if deferred_item {
+                deferred.items[index] = true;
+                deferred.slots[index] = slot;
+                deferred.any = true;
+            }
+            slot += 1;
+        }
+        Ok(deferred)
+    }
+
+    /// The items the window rows are projected without.
+    fn skipped(&self) -> Option<&[bool; MAX_PROJ]> {
+        self.any.then_some(&self.items)
+    }
+
+    /// Forms the deferred items of a returned row into `out`, over its
+    /// source row and window values (`hooks`).
+    #[expect(clippy::too_many_arguments, reason = "window row context")]
+    fn finish<'a: 'o, 'o>(
+        &self,
+        statement: &'a Select<'a>,
+        row: &super::scan::JoinRow<'_, 'a, '_>,
+        base: &SubqueryValues<'_, 'a>,
+        hooks: &EvalHooks<'_, 'a>,
+        arena: &'a Arena,
+        params: &[Datum<'a>],
+        outer: Option<&dyn ColumnLookup<'a>>,
+        out: &mut [Datum<'o>],
+    ) -> Result<(), SqlError> {
+        let _row_binding = super::subquery::bind_correlated_row(base, row, outer);
+        let chained = super::Chained { inner: row, outer };
+        for (index, item) in statement.items.iter().enumerate() {
+            if let (true, SelectItem::Expr { expression, .. }) = (self.items[index], item) {
+                out[self.slots[index]] = eval_full(expression, arena, params, &chained, hooks)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The hooks a window row's select list is evaluated with: its window
+/// values, and no grouping.
+fn window_hooks<'h, 'a>(
+    hooks: &EvalHooks<'h, 'a>,
+    win_ptrs: &'h [*const Expr<'h>],
+    values: &'h [Datum<'a>],
+) -> EvalHooks<'h, 'a> {
+    EvalHooks {
+        group: None,
+        aggs: None,
+        windows: Some((win_ptrs, values)),
+        ..*hooks
+    }
+}
+
+/// Value `index` of a source row in flat form: each table's stored columns
+/// at `offs`, `total` in all, then each table's OID.
+fn flat_value<'a>(
+    scope: &QueryScope<'a>,
+    offs: &[usize],
+    total: usize,
+    row: &super::scan::JoinRow<'_, 'a, '_>,
+    index: usize,
+) -> Result<Datum<'a>, SqlError> {
+    if index >= total {
+        return flat_table_oid(scope, row, index - total);
+    }
+    for (t, offset) in offs.iter().enumerate().take(scope.n) {
+        if index < offset + scope.stored_width(t) {
+            let values = row.table_values(t).expect("bound");
+            return Ok(if values.is_empty() {
+                Datum::Null
+            } else {
+                values[index - offset]
+            });
+        }
+    }
+    Err(sql_err!(
+        sqlstate::INTERNAL_ERROR,
+        "flat window column is out of scope"
+    ))
+}
+
+/// Forms the deferred items of a row read from the spilled output run into
+/// `out`, from the source row and window values it carries at `sources_at`.
+#[expect(clippy::too_many_arguments, reason = "window row context")]
+fn finish_deferred_run_row<'a: 'o, 'o>(
+    deferred: &DeferredItems,
+    encoded: &[u8],
+    sources_at: usize,
+    total: usize,
+    offs: &'a [usize],
+    win_ptrs: &'a [*const Expr<'a>],
+    statement: &'a Select<'a>,
+    scope: &QueryScope<'a>,
+    hooks: &EvalHooks<'_, 'a>,
+    base: &SubqueryValues<'_, 'a>,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    outer: Option<&dyn ColumnLookup<'a>>,
+    out: &mut [Datum<'o>],
+) -> Result<(), SqlError> {
+    let flat_len = total + scope.n;
+    let encoded = arena.alloc_slice_copy(encoded).map_err(|_| arena_full())?;
+    let decode = |column: usize| {
+        crate::sql::exec::decode_projected_col_record(encoded, sources_at + column, arena)
+    };
+    let flat = arena
+        .alloc_slice_with(flat_len, |_| Datum::Null)
+        .map_err(|_| arena_full())?;
+    for (column, value) in flat.iter_mut().enumerate() {
+        *value = decode(column)?;
+    }
+    let values = arena
+        .alloc_slice_with(win_ptrs.len(), |_| Datum::Null)
+        .map_err(|_| arena_full())?;
+    for (window, value) in values.iter_mut().enumerate() {
+        *value = decode(flat_len + window)?;
+    }
+    deferred.finish(
+        statement,
+        &window_row(scope, flat, offs),
+        base,
+        &window_hooks(hooks, win_ptrs, values),
+        arena,
+        params,
+        outer,
+        out,
+    )
+}
+
 /// Materializes the post-WHERE source rows, computes each window function, and
 /// projects every row with the window values in scope. Returns the (unsorted)
 /// projected rows and their ORDER BY sort keys. Shared by the streaming
@@ -2456,6 +2658,16 @@ pub(crate) fn project_window_rows<'a>(
         order_exprs[k] = Some(key);
     }
 
+    let deferred = DeferredItems::plan(
+        storage,
+        txid,
+        statement,
+        scope,
+        win_nodes,
+        order_exprs,
+        outer,
+        arena,
+    )?;
     // Project each row (with the window hook) and compute its sort keys.
     let proj_rows: &mut [&[Datum]] = arena
         .alloc_slice_with(count, |_| empty)
@@ -2474,22 +2686,11 @@ pub(crate) fn project_window_rows<'a>(
         // Correlated subqueries in the select list / ORDER BY re-evaluate per
         // output row (their outer references resolve to this window row).
         let _row_binding = super::subquery::bind_correlated_row(base, &jr, outer);
-        let subs = hooks.subs;
-        let win_hooks = EvalHooks {
-            group: None,
-            aggs: None,
-            subs,
-            subquery_executor: hooks.subquery_executor,
-            windows: Some((win_ptrs, &wv[..win_nodes.len()])),
-            catalog: hooks.catalog,
-            srf_index: hooks.srf_index,
-            project_sets: hooks.project_sets,
-            sequences: hooks.sequences,
-            merge_action: hooks.merge_action,
-        };
+        let win_hooks = window_hooks(hooks, win_ptrs, &wv[..win_nodes.len()]);
         let mut projected = [Datum::Null; MAX_PROJ];
-        let np = project_row(
+        let np = super::project_row_skipping(
             statement.items,
+            deferred.skipped(),
             scope,
             &jr,
             arena,
@@ -2529,12 +2730,25 @@ pub(crate) fn project_window_rows<'a>(
     let tuple_columns = arena
         .alloc_slice_copy(&tuple_columns[..tuple_count])
         .map_err(|_| arena_full())?;
+    let deferred = if deferred.any {
+        Some(DeferredRows {
+            items: arena.alloc(deferred).map_err(|_| arena_full())?,
+            sources: rows,
+            offs,
+            row_order,
+            win_vals,
+            win_ptrs,
+        })
+    } else {
+        None
+    };
     Ok(Some(WindowRows {
         rows: proj_rows,
         sort_keys,
         collations,
         tuple_columns,
         sole_computed: super::sole_item_computed(statement.items),
+        deferred,
     }))
 }
 
@@ -2557,9 +2771,64 @@ pub(crate) struct WindowRows<'a> {
     tuple_columns: &'a [usize],
     /// The sort's one column is computed, not read from a stored row.
     sole_computed: bool,
+    /// The items each returned row forms as it is read.
+    deferred: Option<DeferredRows<'a>>,
+}
+
+/// What a window row's deferred items are formed from: its source row and
+/// window values, by the row's position in projection order.
+#[derive(Clone, Copy)]
+struct DeferredRows<'a> {
+    items: &'a DeferredItems,
+    sources: &'a [&'a [Datum<'a>]],
+    offs: &'a [usize],
+    /// Each projected row's source row.
+    row_order: &'a [usize],
+    win_vals: &'a [&'a [Datum<'a>]],
+    win_ptrs: &'a [*const Expr<'a>],
 }
 
 impl<'a> WindowRows<'a> {
+    /// Projected row `index` as it is returned, with its deferred items
+    /// formed now (see [`DeferredItems`]).
+    #[expect(clippy::too_many_arguments, reason = "window row context")]
+    pub(crate) fn returned_row(
+        &self,
+        index: usize,
+        statement: &'a Select<'a>,
+        scope: &QueryScope<'a>,
+        hooks: &EvalHooks<'_, 'a>,
+        base: &SubqueryValues<'_, 'a>,
+        arena: &'a Arena,
+        params: &[Datum<'a>],
+        outer: Option<&dyn ColumnLookup<'a>>,
+    ) -> Result<&'a [Datum<'a>], SqlError> {
+        let Some(deferred) = self.deferred else {
+            return Ok(self.rows[index]);
+        };
+        let source = deferred.row_order[index];
+        let values = arena
+            .alloc_slice_with(deferred.win_vals.len(), |window| {
+                deferred.win_vals[window][source]
+            })
+            .map_err(|_| arena_full())?;
+        let row = arena
+            .alloc_slice_copy(self.rows[index])
+            .map_err(|_| arena_full())?;
+        let window_row = window_row(scope, deferred.sources[source], deferred.offs);
+        deferred.items.finish(
+            statement,
+            &window_row,
+            base,
+            &window_hooks(hooks, deferred.win_ptrs, values),
+            arena,
+            params,
+            outer,
+            row,
+        )?;
+        Ok(row)
+    }
+
     /// SELECT DISTINCT: dedups on the projected values under SQL equality,
     /// each survivor keeping its sort keys.
     pub(crate) fn distinct(
@@ -2603,12 +2872,22 @@ impl<'a> WindowRows<'a> {
         let sort_keys = arena
             .alloc_slice_with(unique, |k| self.sort_keys[index[k]])
             .map_err(|_| arena_full())?;
+        let deferred = match self.deferred {
+            Some(deferred) => Some(DeferredRows {
+                row_order: arena
+                    .alloc_slice_with(unique, |k| deferred.row_order[index[k]])
+                    .map_err(|_| arena_full())?,
+                ..deferred
+            }),
+            None => None,
+        };
         Ok(Self {
             rows,
             sort_keys,
             collations: self.collations,
             tuple_columns: self.tuple_columns,
             sole_computed: self.sole_computed,
+            deferred,
         })
     }
 
@@ -3080,6 +3359,16 @@ pub(crate) fn external_window_into<'a>(
     let win_ptrs: &[*const Expr] = arena
         .alloc_slice_with(win_nodes.len(), |i| win_nodes[i] as *const Expr)
         .map_err(|_| arena_full())?;
+    let deferred = DeferredItems::plan(
+        storage,
+        txid,
+        statement,
+        scope,
+        win_nodes,
+        order_exprs,
+        outer,
+        arena,
+    )?;
 
     // Every window function's value for every source row lands in one run,
     // keyed by (row position, window index), so the projection pass re-reads
@@ -3180,12 +3469,6 @@ pub(crate) fn external_window_into<'a>(
                         eval_full(ob.expression, arena, params, row, hooks)?;
                 }
                 let row_position = position;
-                let oids = arena
-                    .alloc_slice_with(scope.n, |_| Datum::Null)
-                    .map_err(|_| arena_full())?;
-                for (t, oid) in oids.iter_mut().enumerate() {
-                    *oid = flat_table_oid(scope, row, t)?;
-                }
                 storage
                     .with_block_store(|blocks| {
                         spec_sorter.push_projected_by(
@@ -3195,23 +3478,8 @@ pub(crate) fn external_window_into<'a>(
                             |index| {
                                 if index < n_keys {
                                     Ok(key_vals[index])
-                                } else if index < n_keys + total {
-                                    let flat = index - n_keys;
-                                    for (t, offset) in offs.iter().enumerate().take(scope.n) {
-                                        let nc = scope.stored_width(t);
-                                        if flat < offset + nc {
-                                            let vals = row.table_values(t).expect("bound");
-                                            let value = if vals.is_empty() {
-                                                Datum::Null
-                                            } else {
-                                                vals[flat - offset]
-                                            };
-                                            return Ok(value);
-                                        }
-                                    }
-                                    unreachable!("flat window column is in scope")
                                 } else if index < n_keys + total + scope.n {
-                                    Ok(oids[index - n_keys - total])
+                                    flat_value(scope, offs, total, row, index - n_keys)
                                 } else {
                                     Ok(Datum::Int8(row_position))
                                 }
@@ -3461,6 +3729,14 @@ pub(crate) fn external_window_into<'a>(
     let keys: &mut [Datum] = arena
         .alloc_slice_with(n_order, |_| Datum::Null)
         .map_err(|_| arena_full())?;
+    // A row whose items are formed as it is returned carries its source row
+    // and window values after its ranks.
+    let sources_at = width + n_order + chain.len();
+    let deferred_sources = if deferred.any {
+        total + scope.n + win_count
+    } else {
+        0
+    };
     let mut position = 0i64;
     let rescan = instrument::suspend();
     filter.start_pass();
@@ -3517,22 +3793,11 @@ pub(crate) fn external_window_into<'a>(
                     .expect("spill-attached block store")?;
             }
             let _row_binding = super::subquery::bind_correlated_row(base, row, outer);
-            let subs = hooks.subs;
-            let win_hooks = EvalHooks {
-                group: None,
-                aggs: None,
-                subs,
-                subquery_executor: hooks.subquery_executor,
-                windows: Some((win_ptrs, &wv[..win_count])),
-                catalog: hooks.catalog,
-                srf_index: hooks.srf_index,
-                project_sets: hooks.project_sets,
-                sequences: hooks.sequences,
-                merge_action: hooks.merge_action,
-            };
+            let win_hooks = window_hooks(hooks, win_ptrs, &wv[..win_count]);
             let mut projected = [Datum::Null; MAX_PROJ];
-            let np = project_row(
+            let np = super::project_row_skipping(
                 statement.items,
+                deferred.skipped(),
                 scope,
                 row,
                 arena,
@@ -3561,16 +3826,20 @@ pub(crate) fn external_window_into<'a>(
                     out_sorter.push_projected_by(
                         storage,
                         blocks,
-                        width + n_order + chain.len(),
+                        sources_at + deferred_sources,
                         |index| {
                             Ok(if index < width {
                                 projected[index]
                             } else if index < width + n_order {
                                 keys[index - width]
-                            } else {
+                            } else if index < sources_at {
                                 Datum::Int8(
                                     ranks[chain[chain.len() - 1 - (index - width - n_order)]],
                                 )
+                            } else if index < sources_at + total + scope.n {
+                                flat_value(scope, offs, total, row, index - sources_at)?
+                            } else {
+                                wv[index - sources_at - total - scope.n]
                             })
                         },
                         &mut out_compare,
@@ -3636,6 +3905,30 @@ pub(crate) fn external_window_into<'a>(
                 false
             } else if skipped < offset {
                 below_limit.row();
+                // `Limit` reads the rows `OFFSET` skips too, so they are formed.
+                if deferred.any {
+                    let mark = arena.mark();
+                    let mut output = [Datum::Null; MAX_PROJ];
+                    let formed = finish_deferred_run_row(
+                        &deferred,
+                        row,
+                        sources_at,
+                        total,
+                        offs,
+                        win_ptrs,
+                        statement,
+                        scope,
+                        hooks,
+                        base,
+                        arena,
+                        params,
+                        outer,
+                        &mut output[..width],
+                    );
+                    // SAFETY: a skipped row's values are discarded.
+                    unsafe { arena.rewind_to(mark) };
+                    formed?;
+                }
                 skipped += 1;
                 true
             } else {
@@ -3644,6 +3937,24 @@ pub(crate) fn external_window_into<'a>(
                 let mut output = [Datum::Null; MAX_PROJ];
                 for (column, value) in output.iter_mut().enumerate().take(width) {
                     *value = crate::sql::exec::decode_projected_col_record(row, column, arena)?;
+                }
+                if deferred.any {
+                    finish_deferred_run_row(
+                        &deferred,
+                        row,
+                        sources_at,
+                        total,
+                        offs,
+                        win_ptrs,
+                        statement,
+                        scope,
+                        hooks,
+                        base,
+                        arena,
+                        params,
+                        outer,
+                        &mut output[..width],
+                    )?;
                 }
                 if !emit(&output[..width])? {
                     false
@@ -3768,7 +4079,6 @@ pub(crate) fn window_select<'a>(
     } else {
         rows
     };
-    let proj_rows = rows.rows;
     let order = match rows.ordered(
         storage,
         txid,
@@ -3797,15 +4107,26 @@ pub(crate) fn window_select<'a>(
             break;
         }
         below_limit.row();
-        if skipped < offset {
+        // `Limit` reads the rows `OFFSET` skips too, so they are formed.
+        let mark = arena.mark();
+        let row = match rows.returned_row(i, statement, scope, hooks, base, arena, params, None) {
+            Ok(row) => row,
+            Err(e) => return sql_fail(e),
+        };
+        let sent = if skipped < offset {
             skipped += 1;
-            continue;
-        }
-        stages.limit.row();
-        match super::emit_data_row(storage, txid, arena, responder, proj_rows[i]) {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => return sql_fail(error),
-            Err(wire) => return Err(wire),
+            None
+        } else {
+            stages.limit.row();
+            Some(super::emit_data_row(storage, txid, arena, responder, row))
+        };
+        // SAFETY: the row was written to the wire; nothing formed for it is kept.
+        unsafe { arena.rewind_to(mark) };
+        match sent {
+            None => continue,
+            Some(Ok(Ok(()))) => {}
+            Some(Ok(Err(error))) => return sql_fail(error),
+            Some(Err(wire)) => return Err(wire),
         }
         emitted += 1;
     }

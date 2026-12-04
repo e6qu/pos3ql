@@ -3252,10 +3252,26 @@ fn parse_fixes_parameter_types_and_reports_undeterminable_ones() {
         "{text}"
     );
     message(&mut conn, &mut engine, wire::FMSG_SYNC, &[], false);
+    // A bare parameter output is reached untyped; `WHERE` then fixes it as
+    // bigint, and resolving the output list's unknowns to text conflicts,
+    // as PostgreSQL 18.6 reports at Parse.
+    let mut payload =
+        b"inconsistent\0SELECT $1::parse_mood, $2 FROM parse_typed WHERE id = $2\0".to_vec();
+    payload.extend_from_slice(&0u16.to_be_bytes());
+    let response = message(&mut conn, &mut engine, wire::FMSG_PARSE, &payload, true);
+    let fields = message_fields(&response, wire::MSG_ERROR_RESPONSE).expect("Parse fails");
+    assert_eq!(field(&fields, b'C'), Some("42P08"));
+    assert_eq!(
+        field(&fields, b'M'),
+        Some("inconsistent types deduced for parameter $2")
+    );
+    assert_eq!(field(&fields, b'D'), Some("bigint versus text"));
+    assert_eq!(field(&fields, b'P'), Some("24"));
+    message(&mut conn, &mut engine, wire::FMSG_SYNC, &[], false);
     parse(
         &mut conn,
         &mut engine,
-        "SELECT $1::parse_mood, $2 FROM parse_typed WHERE id = $2",
+        "SELECT $1::parse_mood FROM parse_typed WHERE id = $2",
         &[],
     );
     query(

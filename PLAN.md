@@ -403,8 +403,16 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   correlated subquery that scans a table counts as costly, one with no `FROM`
   costs its expression. An output item that is a sort key keeps its sorted
   value (1074).
-- [ ] The rest of `make_sort_input_target`: a set-returning select list and
-  a list above window functions still run for every input row.
+- [x] The rest of `make_sort_input_target`: a set-returning select list
+  expands in a `ProjectSet` above the sort and `DISTINCT ON` unless a sort
+  key returns a set, so `LIMIT` (and `WITH TIES`) stops the expansion, in
+  memory and over external runs; each row's last call, which finds every set
+  done, still evaluates the other outputs, as `ExecProjectSRF` does, also
+  without a sort. A window query forms each output row as it is read, and a
+  sort above the windows postpones volatile and costly output past it.
+  `EXPLAIN` places the `ProjectSet` or `Result` above the sort and
+  `DISTINCT ON`, `ProjectSet` counts only the rows it returns, and `VERBOSE`
+  prints which node computes each output (1075).
 - [ ] `WITH` queries: a query PostgreSQL runs once runs whole at its first
   read, and a recursive one read by a join runs an iteration at a time, so
   rows PostgreSQL never computes are evaluated (and can error); a reader past
@@ -418,8 +426,18 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   row, so a scrollable cursor runs its volatile output again whenever FETCH
   revisits a row and only for the rows it returns, as PostgreSQL's plan above
   the sort does (1074).
-- [ ] A cursor ordered by a volatile expression (`ORDER BY random()`) still
-  sorts its rows at DECLARE and returns saved output on revisit.
+- [x] A cursor ordered by a volatile expression (`ORDER BY random()`) sorts
+  its rows at the first FETCH, evaluating the key once per input row, and
+  runs volatile output only for the rows FETCH returns, again on revisit
+  (1076).
+- [ ] A cursor sort key that calls both a routine handing off its call and a
+  volatile builtin (`ORDER BY f(a) + random()`) raises `0A000` (`expression
+  restart requires owned volatile values`): the key's evaluation must run
+  under the input log so the restart after the hand-off reuses `random()`'s
+  value.
+- [ ] A cursor over a sorted set-returning select list expands every row at
+  its first FETCH, where PostgreSQL's `ProjectSet` above the sort expands the
+  rows each FETCH returns.
 - [ ] A row-locking cursor over a join locks each row as FETCH returns it;
   today the first FETCH locks every joined row.
 - [ ] A `WITH` query that one reader of a materialized `INSERT ... SELECT`
@@ -427,9 +445,9 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   sort or a join over it) runs its calls as the source materializes; in
   PostgreSQL the first reader's rows see the rows inserted before them:
   with `f` counting `t`'s rows, `WITH c AS (SELECT f() AS n FROM s) INSERT
-  INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c` gives every `n`
-  the same count. The later reader needs the source's rows to stream rather
-  than materialize.
+  INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c` inserts 0, 1, 2
+  and 3 where pos3ql inserts four zeros. The later reader needs the source's
+  rows to stream rather than materialize.
 - [x] Constant folding of aggregate arguments, filters and orderings, window
   specifications, `FROM` subqueries, `MERGE` into a view, join conditions
   inside a parenthesized join and custom plan parameters: folding raises an
@@ -442,9 +460,10 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   coerces each `VALUES` row. Common types for set operations, `VALUES`,
   `CASE`, `COALESCE`, `ARRAY` and `IN` take the first use's type, and a
   later use of another type raises `42P08` with PostgreSQL's detail (1073).
-- [ ] A `PREPARE` whose parameter is typed inside an `EXISTS` subquery that
-  an earlier use contradicts (`$1 = 'x' AND EXISTS (... a = $1)`) is accepted
-  until Parse-time analysis types subqueries.
+- [x] A `PREPARE` or Parse whose parameter is typed inside a subquery that an
+  earlier use contradicts (`SELECT $1 = 'x', EXISTS (... a = $1)`) raises
+  `42P08` as PostgreSQL does, also in a query without `FROM`; Parse positions
+  the conflict.
 - [x] `ON CONFLICT DO NOTHING` without a target checks its arbiters in index
   order, so a deferrable constraint no longer raises `55000` for a row an
   earlier arbiter skips; `ALTER CONSTRAINT` reads its attribute lists (1070).

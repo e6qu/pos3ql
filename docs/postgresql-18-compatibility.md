@@ -1243,8 +1243,23 @@ itself a sort key is computed before the sort and reused:
 
 A correlated subquery that reads a table counts as costly; one without
 `FROM` costs only its expression, so `(SELECT 10 / (o.qty - 1))` still runs
-for every row. A set-returning output list and output above window functions
-still run for every input row.
+for every row.
+
+A set-returning output list expands after the sort, unless a sort key returns
+a set, so `SELECT id, generate_series(1, qty) FROM orders ORDER BY id LIMIT 2`
+expands only the rows the limit reads. As in PostgreSQL, each row's other
+outputs run once more after its last set value (a `RAISE NOTICE` in them
+appears one extra time per row). A query with window functions computes each
+output row as it is read, so `LIMIT 2` over `SELECT id, nextval(...), sum(qty)
+OVER () FROM orders` takes two numbers; with an `ORDER BY` the windows do not
+already follow, volatile output waits until after that sort.
+
+A cursor ordered by a volatile expression (`ORDER BY random()`) sorts its rows
+at the first `FETCH` and runs volatile output only for the rows each `FETCH`
+returns, again when it revisits a row. A cursor key that mixes a routine call
+with a volatile builtin (`ORDER BY f(id) + random()`) still fails with
+`0A000`, and a cursor over a sorted set-returning output list still expands
+every row at its first `FETCH`.
 
 Expressions evaluated before sorting can still fail on later input rows, and
 spilling a sort does not change these effects. A paged portal evaluates rows

@@ -4,6 +4,9 @@
 # exact-error fixtures also compare primary messages.
 #
 # Usage: tests/external/differential.sh [--keep]
+#
+# POS3QL_DIFF_ONLY selects corpus and exact-diagnostics fixtures by name or
+# number prefix, separated by spaces (default all).
 
 set -u
 cd "$(dirname "$0")/../.." || exit
@@ -134,6 +137,20 @@ if ! [[ "$EXACT_SHARD" =~ ^[0-9]+$ && "$EXACT_SHARDS" =~ ^[1-9][0-9]*$ ]] \
   exit 1
 fi
 want_auxiliary() { [[ "$DIFF_AUXILIARY" == all || "$DIFF_AUXILIARY" == "$1" ]]; }
+DIFF_ONLY=${POS3QL_DIFF_ONLY:-}
+if ! [[ "$DIFF_ONLY" =~ ^[A-Za-z0-9_\ ]*$ ]]; then
+  printf '%s\n' 'FAIL: POS3QL_DIFF_ONLY must be fixture names or number prefixes separated by spaces'
+  exit 1
+fi
+# Whether fixture $1 is one POS3QL_DIFF_ONLY selects.
+fixture_selected() {
+  [[ -z "$DIFF_ONLY" ]] && return 0
+  local only
+  for only in $DIFF_ONLY; do
+    [[ "$1" == "$only" || "$1" == "${only}_"* ]] && return 0
+  done
+  return 1
+}
 
 corpus_file_count=0
 for corpus_file in "$EXT"/differential/*.sql; do
@@ -450,6 +467,10 @@ if [[ "$CORPUS_SHARD_MODE" != none ]]; then
       continue
     fi
     name=$(basename "$f" .sql)
+    if ! fixture_selected "$name"; then
+      corpus_ordinal=$((corpus_ordinal + 1))
+      continue
+    fi
     run_corpus "$PG_PORT" "$name.pg" "$f" sqlstate || exit 1
     run_corpus "$P3_PORT" "$name.p3" "$f" sqlstate || exit 1
     if diff -u "$WORK/$name.pg" "$WORK/$name.p3" > "$WORK/$name.diff"; then
@@ -498,6 +519,7 @@ for f in $EXT/differential_exact/*.sql; do
   exact_ordinal=$((exact_ordinal + 1))
   (( (exact_ordinal - 1) % EXACT_SHARDS == EXACT_SHARD )) || continue
   name=$(basename "$f" .sql)
+  fixture_selected "$name" || continue
   run_corpus "$PG_PORT" "$name.pg" "$f" verbose || exit 1
   run_corpus "$P3_PORT" "$name.p3" "$f" verbose || exit 1
   if diff -u "$WORK/$name.pg" "$WORK/$name.p3" > "$WORK/$name.diff"; then

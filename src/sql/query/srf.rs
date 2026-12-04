@@ -839,6 +839,8 @@ pub(super) struct ProjectSet<'a> {
     pub count: usize,
     pub values: &'a [ProjectSetValue<'a>],
     pub any: bool,
+    /// The `ProjectSet` node that counts the rows the calls return.
+    node: super::instrument::Node,
 }
 
 impl ProjectSet<'_> {
@@ -847,6 +849,7 @@ impl ProjectSet<'_> {
             count: 0,
             values: &[],
             any: false,
+            node: super::instrument::Node::NONE,
         }
     }
 
@@ -855,7 +858,28 @@ impl ProjectSet<'_> {
             count: 1,
             values: &[],
             any: false,
+            node: super::instrument::Node::NONE,
         }
+    }
+
+    /// The calls PostgreSQL's `ExecProjectSRF` makes for one input row read
+    /// to its end: one per output row, then, when the list returns sets, one
+    /// that finds every set-returning function done. That last call still
+    /// evaluates the other outputs (their calls and errors happen) and
+    /// returns no row, so call `count + 1` is evaluated and discarded.
+    pub(super) const fn calls(&self) -> usize {
+        if self.any { self.count + 1 } else { self.count }
+    }
+
+    /// Whether call `call` (1-based) returns a row. Ask once per call: a
+    /// returned row counts toward the `ProjectSet` node, as PostgreSQL's
+    /// counts the rows it returns, not those `Limit` never asks for.
+    pub(super) fn returns_row(&self, call: usize) -> bool {
+        let returns = call <= self.count;
+        if returns {
+            self.node.row();
+        }
+        returns
     }
 }
 
@@ -1609,10 +1633,12 @@ pub(super) fn prepare_project_set<'a, R: ColumnLookup<'a>>(
         .alloc_slice_copy(&materialized[..materialized_count])
         .map_err(|_| arena_full())?;
     let count = if any { max } else { 1 };
-    // The rows this input row expands to, as PostgreSQL's `ProjectSet`
-    // returns them.
-    super::instrument::node(super::instrument::Role::ProjectSet).rows(count as u64);
-    Ok(ProjectSet { count, values, any })
+    Ok(ProjectSet {
+        count,
+        values,
+        any,
+        node: super::instrument::node(super::instrument::Role::ProjectSet),
+    })
 }
 
 /// Bind one builtin set-returning call's inputs before counting or emitting rows.

@@ -306,7 +306,7 @@ fn for_each_materialized_projection<'a>(
     } else {
         super::srf::ProjectSet::single()
     };
-    for expansion in 1..=project_set.count {
+    for expansion in 1..=project_set.calls() {
         let srf_hooks;
         let use_hooks: &EvalHooks = if project_set.any || has_srf {
             srf_hooks = EvalHooks {
@@ -330,6 +330,9 @@ fn for_each_materialized_projection<'a>(
             projected,
             outer,
         )?;
+        if !project_set.returns_row(expansion) {
+            break;
+        }
         let chained_row = Chained { inner: row, outer };
         for (key, expression) in order_exprs.iter().take(n_keys).enumerate() {
             let value = expression.expect("resolved").value(
@@ -1490,9 +1493,11 @@ impl<'a> ColumnLookup<'a> for ScopePrefix<'_, '_> {
 
 /// `postponed` marks output deferred until after sorting. Encoded rows append
 /// raw source columns and source-presence flags starting at `raw_at`, after
-/// the values of the sort `keys`.
+/// the values of the sort `keys`. With `srf`, the postponed output includes
+/// the set-returning items, which a `ProjectSet` above the sort expands.
 pub(crate) struct PostponedProjection<'a> {
     postponed: [bool; MAX_PROJ],
+    srf: bool,
     raw_at: usize,
     keys: &'a [&'a Expr<'a>],
 }
@@ -1500,6 +1505,7 @@ pub(crate) struct PostponedProjection<'a> {
 impl<'a> PostponedProjection<'a> {
     fn new(
         postponed: [bool; MAX_PROJ],
+        srf: bool,
         width: usize,
         order_exprs: &[Option<super::ResolvedSortKey<'a>>],
         arena: &'a Arena,
@@ -1511,20 +1517,108 @@ impl<'a> PostponedProjection<'a> {
             .map_err(|_| arena_full())?;
         Ok(Self {
             postponed,
+            srf,
             raw_at: width + order_exprs.len(),
             keys,
         })
     }
+
+    /// Whether a `ProjectSet` above the sort expands the rows.
+    pub(crate) fn expands(&self) -> bool {
+        self.srf
+    }
+}
+
+/// Runs `run` over a sorted row's saved source columns, with hooks that read
+/// each sort key the row carries from it rather than evaluating it again,
+/// as PostgreSQL's `setrefs` makes a post-sort projection reference the sort
+/// input's columns. A postponed correlated subquery runs over the same row.
+#[expect(clippy::too_many_arguments, reason = "query pipeline plumbing")]
+fn with_sorted_row<'a, R>(
+    bytes: &'a [u8],
+    width: usize,
+    d: &PostponedProjection<'a>,
+    scope: &QueryScope<'a>,
+    arena: &'a Arena,
+    hooks: &EvalHooks<'_, 'a>,
+    base: &SubqueryValues<'_, 'a>,
+    outer: Option<&dyn ColumnLookup<'a>>,
+    run: impl FnOnce(&Chained<'_, 'a>, &EvalHooks<'_, 'a>) -> Result<R, SqlError>,
+) -> Result<R, SqlError> {
+    let raw_row = EncodedRawRow {
+        scope,
+        bytes,
+        raw_at: d.raw_at,
+        arena,
+    };
+    let _row_binding = super::subquery::bind_correlated_row(base, &raw_row, outer);
+    let row = Chained {
+        inner: &raw_row,
+        outer,
+    };
+    let mut key_values = [Datum::Null; MAX_PROJ];
+    for (index, value) in key_values.iter_mut().enumerate().take(d.keys.len()) {
+        *value = crate::sql::exec::decode_projected_col_record(bytes, width + index, arena)?;
+    }
+    if hooks.group.is_none() && !d.keys.is_empty() {
+        let keyed = EvalHooks {
+            group: Some((
+                d.keys,
+                &key_values[..d.keys.len()],
+                crate::sql::ast::GroupingSet::EMPTY,
+            )),
+            ..*hooks
+        };
+        run(&row, &keyed)
+    } else {
+        run(&row, hooks)
+    }
+}
+
+/// The set-returning calls of a sorted row's postponed output, run once as
+/// the `ProjectSet` above the sort reads the row; one call without them.
+#[expect(clippy::too_many_arguments, reason = "query pipeline plumbing")]
+pub(crate) fn postponed_project_set<'a>(
+    bytes: &'a [u8],
+    width: usize,
+    deferred: Option<&PostponedProjection<'a>>,
+    statement: &'a Select<'a>,
+    scope: &QueryScope<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    hooks: &EvalHooks<'_, 'a>,
+    base: &SubqueryValues<'_, 'a>,
+    outer: Option<&dyn ColumnLookup<'a>>,
+) -> Result<super::srf::ProjectSet<'a>, SqlError> {
+    let Some(d) = deferred.filter(|d| d.srf) else {
+        return Ok(super::srf::ProjectSet::single());
+    };
+    with_sorted_row(
+        bytes,
+        width,
+        d,
+        scope,
+        arena,
+        hooks,
+        base,
+        outer,
+        |row, hooks| prepare_project_set(statement.items, storage, txid, arena, params, row, hooks),
+    )
 }
 
 /// Fills `out` with an encoded row's visible columns, evaluating any postponed
-/// projection items from the row's appended raw source columns. OFFSET rows
-/// and WITH TIES' first non-tied lookahead are evaluated too; later rows are not.
+/// projection items from the row's appended raw source columns, as call
+/// `call` of the row's postponed set-returning output `set` (see
+/// [`postponed_project_set`]). OFFSET rows and WITH TIES' first non-tied
+/// lookahead are evaluated too; later rows are not.
 #[expect(clippy::too_many_arguments, reason = "query pipeline plumbing")]
 pub(crate) fn finalize_projected_row<'a>(
     bytes: &'a [u8],
     width: usize,
     deferred: Option<&PostponedProjection<'a>>,
+    set: (&super::srf::ProjectSet<'a>, usize),
     statement: &'a Select<'a>,
     scope: &QueryScope<'a>,
     storage: &Storage,
@@ -1538,61 +1632,51 @@ pub(crate) fn finalize_projected_row<'a>(
 ) -> Result<(), SqlError> {
     decode_formed_output(bytes, width, arena, out)?;
     let Some(d) = deferred else { return Ok(()) };
-    let raw_row = EncodedRawRow {
-        scope,
+    let (set, call) = set;
+    with_sorted_row(
         bytes,
-        raw_at: d.raw_at,
+        width,
+        d,
+        scope,
         arena,
-    };
-    // A postponed correlated subquery runs over the sorted row's saved
-    // source columns.
-    let _row_binding = super::subquery::bind_correlated_row(base, &raw_row, outer);
-    let row = Chained {
-        inner: &raw_row,
+        hooks,
+        base,
         outer,
-    };
-    // A postponed item reads a sort key it contains from the sorted row
-    // rather than evaluating it again, as PostgreSQL's `setrefs` makes a
-    // post-sort projection reference the sort input's columns.
-    let mut key_values = [Datum::Null; MAX_PROJ];
-    for (index, value) in key_values.iter_mut().enumerate().take(d.keys.len()) {
-        *value = crate::sql::exec::decode_projected_col_record(bytes, width + index, arena)?;
-    }
-    let keyed;
-    let hooks = if hooks.group.is_none() && !d.keys.is_empty() {
-        keyed = EvalHooks {
-            group: Some((
-                d.keys,
-                &key_values[..d.keys.len()],
-                crate::sql::ast::GroupingSet::EMPTY,
-            )),
-            ..*hooks
-        };
-        &keyed
-    } else {
-        hooks
-    };
-    // `postponed` is indexed by item; wildcards (never postponed) advance the
-    // output slot by their column count.
-    let mut slot = 0usize;
-    for (i, item) in statement.items.iter().enumerate() {
-        match item {
-            SelectItem::Wildcard(_) => slot += scope.star_columns(),
-            SelectItem::TableWildcard(q) => {
-                slot += scope.qualified_star_columns(q)?;
-            }
-            SelectItem::RecordStar(base) => {
-                slot += record_star_width(base, Some(scope), outer, storage, txid, arena)?;
-            }
-            SelectItem::Expr { expression, .. } => {
-                if d.postponed[i] {
-                    out[slot] = eval_full(expression, arena, params, &row, hooks)?;
+        |row, hooks| {
+            let call_hooks;
+            let hooks = if set.any {
+                call_hooks = EvalHooks {
+                    srf_index: Some(call),
+                    project_sets: Some(set.values),
+                    ..*hooks
+                };
+                &call_hooks
+            } else {
+                hooks
+            };
+            // `postponed` is indexed by item; wildcards (never postponed) advance
+            // the output slot by their column count.
+            let mut slot = 0usize;
+            for (i, item) in statement.items.iter().enumerate() {
+                match item {
+                    SelectItem::Wildcard(_) => slot += scope.star_columns(),
+                    SelectItem::TableWildcard(q) => {
+                        slot += scope.qualified_star_columns(q)?;
+                    }
+                    SelectItem::RecordStar(base) => {
+                        slot += record_star_width(base, Some(scope), outer, storage, txid, arena)?;
+                    }
+                    SelectItem::Expr { expression, .. } => {
+                        if d.postponed[i] {
+                            out[slot] = eval_full(expression, arena, params, row, hooks)?;
+                        }
+                        slot += 1;
+                    }
                 }
-                slot += 1;
             }
-        }
-    }
-    Ok(())
+            Ok(())
+        },
+    )
 }
 
 /// Materialized rows, visible width, postponed-projection plan, and the hidden
@@ -1636,6 +1720,8 @@ pub(super) struct MaterializationPlan<'a> {
     postponed: [bool; MAX_PROJ],
     any_postponed: bool,
     has_srf: bool,
+    /// Set-returning outputs run after the sort, a `ProjectSet` above it.
+    postponed_srf: bool,
 }
 
 fn projected_collations<'a>(
@@ -2057,14 +2143,22 @@ pub(super) fn prepare_materialization<'a>(
         };
     }
 
-    let has_srf = has_project_set(statement.items, storage, txid);
+    let listed_srf = has_project_set(statement.items, storage, txid);
     // `make_sort_input_target`: an output with no sort-group reference (not
     // an `ORDER BY` or `DISTINCT ON` key) may run after the sort, and after
-    // `DISTINCT ON` keeps each first row.
-    let defer_allowed = n_order > 0
-        && (!statement.distinct || n_on > 0)
-        && !has_srf
-        && statement.items.len() <= MAX_PROJ;
+    // `DISTINCT ON` keeps each first row. Set-returning outputs run there,
+    // in a `ProjectSet` above the sort, unless a sort key returns a set too.
+    let defer_allowed =
+        n_order > 0 && (!statement.distinct || n_on > 0) && statement.items.len() <= MAX_PROJ;
+    let postponed_srf = defer_allowed
+        && listed_srf
+        && !order_exprs[..n_keys].iter().any(|key| {
+            key.is_some_and(|key| {
+                super::srf::expression_has_project_set(key.expression, storage, txid)
+            })
+        });
+    // Without postponed sets, set-returning outputs expand before the sort.
+    let has_srf = listed_srf && !postponed_srf;
     let mut postponed = [false; MAX_PROJ];
     let mut any_postponed = false;
     let mut raw_needed = false;
@@ -2089,6 +2183,10 @@ pub(super) fn prepare_materialization<'a>(
             if ordered_by {
                 continue;
             }
+            let returns_set = super::srf::expression_has_project_set(expression, storage, txid);
+            if returns_set && !postponed_srf {
+                continue;
+            }
             let properties = super::predicate_safety::expression_properties(
                 expression,
                 &columns,
@@ -2097,7 +2195,8 @@ pub(super) fn prepare_materialization<'a>(
                 super::predicate_safety::AnalysisStage::RuntimeProjection,
                 arena,
             )?;
-            if super::plan::volatile_output(expression, properties.volatile, storage, txid)
+            if returns_set
+                || super::plan::volatile_output(expression, properties.volatile, storage, txid)
                 || super::plan::sorted_expensive(statement, expression, scope, storage, txid, arena)
             {
                 postponed[index] = true;
@@ -2172,6 +2271,7 @@ pub(super) fn prepare_materialization<'a>(
         postponed,
         any_postponed,
         has_srf,
+        postponed_srf,
     })
 }
 
@@ -2266,6 +2366,9 @@ pub(crate) fn materialized_rows<'a>(
     planned: &PlannedJoin<'a>,
 ) -> Result<MaterializedSelect<'a>, SqlError> {
     let plan = prepare_materialization(storage, txid, statement, scope, correlated, outer, arena)?;
+    // A limit counts the rows a postponed `ProjectSet` returns, so it cannot
+    // bound the sort below it.
+    let rank_window = rank_window.filter(|_| !plan.postponed_srf);
     let visible_collations = projected_collations(storage, txid, arena, statement, scope, outer)?;
     let pax_columns = materialization_pax_columns(statement, scope, from, &plan);
     let MaterializationPlan {
@@ -2284,6 +2387,7 @@ pub(crate) fn materialized_rows<'a>(
         postponed,
         any_postponed,
         has_srf,
+        postponed_srf,
     } = plan;
     let ordered_candidates = if !statement.distinct
         && statement.distinct_on.is_empty()
@@ -2291,6 +2395,7 @@ pub(crate) fn materialized_rows<'a>(
         && n_keys == n_order
         && correlated.is_empty()
         && !has_srf
+        && !postponed_srf
         && scope.n == 1
         && from.joins.is_empty()
         && from.base.sample.is_none()
@@ -2954,7 +3059,15 @@ pub(crate) fn materialized_rows<'a>(
     };
 
     let deferred = any_postponed
-        .then(|| PostponedProjection::new(postponed, width, &order_exprs[..n_keys], arena))
+        .then(|| {
+            PostponedProjection::new(
+                postponed,
+                postponed_srf,
+                width,
+                &order_exprs[..n_keys],
+                arena,
+            )
+        })
         .transpose()?;
     Ok((rows, width, deferred, identities_at))
 }
@@ -3346,6 +3459,7 @@ pub(crate) fn external_materialized_into<'a>(
         && plan.n_keys == plan.n_order
         && correlated.is_empty()
         && !plan.has_srf
+        && !plan.postponed_srf
         && scope.n == 1
         && from.joins.is_empty()
         && from.base.sample.is_none()
@@ -3720,6 +3834,7 @@ pub(crate) fn external_materialized_into<'a>(
     }
     // A limit directly over the sort bounds it, as in the in-memory path.
     if statement.limit.is_some()
+        && !plan.postponed_srf
         && limit != u64::MAX
         && !statement.with_ties
         && statement.locking.is_empty()
@@ -3752,6 +3867,7 @@ pub(crate) fn external_materialized_into<'a>(
         .then(|| {
             PostponedProjection::new(
                 plan.postponed,
+                plan.postponed_srf,
                 plan.width,
                 &plan.order_exprs[..plan.n_keys],
                 arena,
@@ -3788,6 +3904,27 @@ pub(crate) fn external_materialized_into<'a>(
     storage
         .with_block_store(|blocks| reader.start(blocks, run))
         .expect("spill-attached block store")?;
+    if let Some(d) = deferred.as_ref().filter(|d| d.expands()) {
+        return external_project_set_into(
+            storage,
+            &mut reader,
+            txid,
+            statement,
+            scope,
+            &plan,
+            d,
+            arena,
+            params,
+            hooks,
+            base,
+            outer,
+            limit,
+            offset,
+            &stages,
+            sorted_rows,
+            emit,
+        );
+    }
     loop {
         let mut staged_len = 0usize;
         source_rowids.fill(None);
@@ -3871,6 +4008,7 @@ pub(crate) fn external_materialized_into<'a>(
                                     encoded,
                                     plan.width,
                                     deferred.as_ref(),
+                                    (&super::srf::ProjectSet::single(), 1),
                                     statement,
                                     scope,
                                     storage,
@@ -3948,6 +4086,167 @@ pub(crate) fn external_materialized_into<'a>(
                 return Ok(emitted);
             }
             emitted += 1;
+        }
+        storage
+            .with_block_store(|blocks| reader.advance(blocks))
+            .expect("spill-attached block store")?;
+    }
+    Ok(emitted)
+}
+
+/// Reads an external sort run through the `ProjectSet` above it, which
+/// expands each sorted row's postponed set-returning output (see
+/// [`materialized_rows_into`]). Each output row is staged in reader-owned
+/// memory before the arena work that formed it is rewound; a sorted row's
+/// calls are rewound too once the emitter retained nothing above them.
+#[expect(clippy::too_many_arguments, reason = "query pipeline plumbing")]
+fn external_project_set_into<'a>(
+    storage: &Storage,
+    reader: &mut crate::sql::external::ExternalRunReader,
+    txid: u32,
+    statement: &'a Select<'a>,
+    scope: &QueryScope<'a>,
+    plan: &MaterializationPlan<'a>,
+    d: &PostponedProjection<'a>,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    hooks: &EvalHooks<'_, 'a>,
+    base: &SubqueryValues<'_, 'a>,
+    outer: Option<&dyn ColumnLookup<'a>>,
+    limit: u64,
+    offset: u64,
+    stages: &instrument::Stages,
+    sorted_rows: instrument::Node,
+    emit: &mut ExternalRowEmitter<'_>,
+) -> Result<u64, SqlError> {
+    let kept_rows = if stages.unique.measured() {
+        stages.unique
+    } else {
+        stages.sort
+    };
+    if limit == 0 {
+        return Ok(0);
+    }
+    let no_rowids = [None; 0];
+    let mut produced = 0u64;
+    let mut emitted = 0u64;
+    let mut boundary_len = 0usize;
+    while let Some(context) = reader.context() {
+        sorted_rows.row();
+        let crate::sql::external::ExternalRunContext {
+            row,
+            previous,
+            boundary,
+            output: staged,
+        } = context;
+        let duplicate = match previous {
+            Some(prior) if plan.n_on > 0 => distinct_on_keys_equal(
+                storage,
+                txid,
+                &plan.key_collations[..plan.n_keys],
+                row,
+                prior,
+                plan.width,
+                plan.n_order,
+                plan.n_on,
+            )?,
+            _ => false,
+        };
+        if !duplicate {
+            kept_rows.row();
+            let row_mark = arena.mark();
+            let sorted = arena.alloc_slice_copy(row).map_err(|_| arena_full())?;
+            let set = postponed_project_set(
+                sorted,
+                plan.width,
+                Some(d),
+                statement,
+                scope,
+                storage,
+                txid,
+                arena,
+                params,
+                hooks,
+                base,
+                outer,
+            )?;
+            let mut retained = false;
+            for call in 1..=set.calls() {
+                let returns = set.returns_row(call);
+                let mark = arena.mark();
+                let mut out = [Datum::Null; MAX_PROJ];
+                let encoded = finalize_projected_row(
+                    sorted,
+                    plan.width,
+                    Some(d),
+                    (&set, call),
+                    statement,
+                    scope,
+                    storage,
+                    txid,
+                    arena,
+                    params,
+                    hooks,
+                    base,
+                    outer,
+                    &mut out,
+                )
+                .and_then(|()| {
+                    if returns {
+                        crate::sql::exec::encode_projected_into(&out[..plan.width], staged)
+                    } else {
+                        Ok(0)
+                    }
+                });
+                // SAFETY: the row's values were copied into reader-owned
+                // staging; nothing allocated after `mark` is published.
+                unsafe { arena.rewind_to(mark) };
+                let encoded = encoded?;
+                if !returns {
+                    break;
+                }
+                if produced < offset {
+                    produced += 1;
+                    continue;
+                }
+                if emitted >= limit {
+                    // `WITH TIES` reads one row past the limit.
+                    let tied = boundary_len > 0
+                        && order_keys_equal_collated(
+                            storage,
+                            txid,
+                            &plan.key_collations[..plan.n_order],
+                            &boundary[..boundary_len],
+                            sorted,
+                            plan.width,
+                            plan.n_order,
+                        )?;
+                    if !tied {
+                        return Ok(emitted);
+                    }
+                }
+                produced += 1;
+                stages.limit.row();
+                let before = arena.mark();
+                let mut output = [Datum::Null; MAX_PROJ];
+                decode_formed_output(&staged[..encoded], plan.width, arena, &mut output)?;
+                if !emit(&output[..plan.width], &no_rowids)? {
+                    return Ok(emitted);
+                }
+                emitted += 1;
+                retained |= !arena.at_mark(before);
+                if emitted == limit {
+                    if !statement.with_ties {
+                        return Ok(emitted);
+                    }
+                    keep_boundary(boundary, sorted)?;
+                    boundary_len = sorted.len();
+                }
+            }
+            if !retained {
+                // SAFETY: no value formed since `row_mark` outlives this row.
+                unsafe { arena.rewind_to(row_mark) };
+            }
         }
         storage
             .with_block_store(|blocks| reader.advance(blocks))
@@ -4343,9 +4642,22 @@ pub(crate) fn materialized_rows_into<'a>(
             };
             let lookahead = emitted >= limit && !tied(boundary, row)?;
             let mut out = [Datum::Null; MAX_PROJ];
+            // Row locking refuses set-returning output.
             finalize_projected_row(
-                row, width, deferred, statement, scope, storage, txid, arena, params, hooks, base,
-                outer, &mut out,
+                row,
+                width,
+                deferred,
+                (&super::srf::ProjectSet::single(), 1),
+                statement,
+                scope,
+                storage,
+                txid,
+                arena,
+                params,
+                hooks,
+                base,
+                outer,
+                &mut out,
             )?;
             if lookahead {
                 break;
@@ -4362,6 +4674,96 @@ pub(crate) fn materialized_rows_into<'a>(
             }
             if emitted == limit {
                 boundary = Some(row);
+            }
+        }
+        return Ok(emitted);
+    }
+    if let Some(d) = deferred.filter(|d| d.expands()) {
+        // A `ProjectSet` above the sort: `Limit` counts and ties its rows,
+        // pulling each only while it needs one, and reads a sorted row's
+        // calls in turn, the last of which returns no row.
+        if limit == 0 {
+            return Ok(0);
+        }
+        let mut produced = 0u64;
+        let kept_rows = if stages.unique.measured() {
+            stages.unique
+        } else {
+            stages.sort
+        };
+        let mut boundary: Option<&[u8]> = None;
+        for &row in rows {
+            kept_rows.row();
+            let set = postponed_project_set(
+                row,
+                width,
+                Some(d),
+                statement,
+                scope,
+                storage,
+                txid,
+                arena,
+                params,
+                hooks,
+                base,
+                outer,
+            )?;
+            for call in 1..=set.calls() {
+                let mut out = [Datum::Null; MAX_PROJ];
+                finalize_projected_row(
+                    row,
+                    width,
+                    Some(d),
+                    (&set, call),
+                    statement,
+                    scope,
+                    storage,
+                    txid,
+                    arena,
+                    params,
+                    hooks,
+                    base,
+                    outer,
+                    &mut out,
+                )?;
+                if !set.returns_row(call) {
+                    break;
+                }
+                if produced < offset {
+                    produced += 1;
+                    continue;
+                }
+                if emitted >= limit {
+                    // `WITH TIES` reads one row past the limit.
+                    let tied = match boundary {
+                        Some(boundary) => order_keys_equal_collated(
+                            storage,
+                            txid,
+                            &order_collations[..statement.order_by.len()],
+                            boundary,
+                            row,
+                            width,
+                            statement.order_by.len(),
+                        )?,
+                        None => false,
+                    };
+                    if !tied {
+                        return Ok(emitted);
+                    }
+                }
+                produced += 1;
+                stages.limit.row();
+                let keep_emitting = emit(&out[..width])?;
+                emitted += 1;
+                if !keep_emitting {
+                    return Ok(emitted);
+                }
+                if emitted == limit {
+                    if !statement.with_ties {
+                        return Ok(emitted);
+                    }
+                    boundary = Some(row);
+                }
             }
         }
         return Ok(emitted);
@@ -4393,8 +4795,20 @@ pub(crate) fn materialized_rows_into<'a>(
     for (index, row) in rows.iter().take(projection_window).enumerate() {
         let mut out = [Datum::Null; MAX_PROJ];
         finalize_projected_row(
-            row, width, deferred, statement, scope, storage, txid, arena, params, hooks, base,
-            outer, &mut out,
+            row,
+            width,
+            deferred,
+            (&super::srf::ProjectSet::single(), 1),
+            statement,
+            scope,
+            storage,
+            txid,
+            arena,
+            params,
+            hooks,
+            base,
+            outer,
+            &mut out,
         )?;
         below_limit.row();
         if (index as u64) >= offset && index < window {

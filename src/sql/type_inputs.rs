@@ -357,7 +357,10 @@ impl<'a> LiteralTargets<'a> {
     /// in the spans of `text`: an explicit cast binds its whole cast.
     /// PostgreSQL's analysed definition holds these constants, so restoring
     /// the definition from them never runs the input function again.
-    pub(crate) fn converted_bindings<'b>(&self, arena: &'b Arena) -> Result<&'b [Binding<'b>], SqlError> {
+    pub(crate) fn converted_bindings<'b>(
+        &self,
+        arena: &'b Arena,
+    ) -> Result<&'b [Binding<'b>], SqlError> {
         let empty = Binding {
             kind: InputKind::ExplicitCast,
             start: 0,
@@ -521,9 +524,7 @@ pub(crate) fn note_literal_target(text: &str, target: i32) {
 pub(crate) fn literal_recording(text: &str, target: i32) -> LiteralRecording {
     with_recorded_literal(text, |targets, index| {
         match (targets.targets[index].get(), targets.values[index].get()) {
-            (LiteralTarget::Type(prior), Some(_)) if prior == target => {
-                LiteralRecording::Converted
-            }
+            (LiteralTarget::Type(prior), Some(_)) if prior == target => LiteralRecording::Converted,
             _ => LiteralRecording::Record,
         }
     })

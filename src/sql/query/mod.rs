@@ -17876,8 +17876,6 @@ pub(super) fn streaming_pax_columns_ordered<'a>(
     pax_column_demand(scope, from, &expressions[..count])
 }
 
-/// Projects one source row through the select items.
-#[expect(clippy::too_many_arguments, reason = "query pipeline plumbing")]
 /// Evaluates one output item or sort key of a row under the statement's
 /// input log, as a routine's arguments are: when a routine it calls hands
 /// its call off to the engine, the restart reuses the volatile values
@@ -17896,6 +17894,8 @@ pub(super) fn eval_logged<'a>(
     })
 }
 
+/// Projects one source row through the select items.
+#[expect(clippy::too_many_arguments, reason = "query pipeline plumbing")]
 fn project_row<'a>(
     items: &[SelectItem<'a>],
     scope: &QueryScope,

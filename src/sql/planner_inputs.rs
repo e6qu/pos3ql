@@ -927,92 +927,92 @@ impl Engine {
             arena,
         )?;
         type_inputs::record_literal_targets(Some(&literals), || -> Result<(), SqlError> {
-        if let Some(expression) = expression {
-            if let (Expr::Str(text), Some(target)) = (expression, assignment_target(site.key)) {
-                // The conversion's failure points at the literal.
-                super::catalog::validate_literal_input(
-                    &self.shared.storage,
-                    transaction,
-                    text,
-                    target,
-                    arena,
-                )
-                .map_err(|error| super::error_position::at_subject(error, text))?;
-            }
-            let expression = match relations {
-                Some(relations) => query::bind_materialized_expression(
-                    expression,
-                    relations,
-                    &self.shared.storage,
-                    transaction,
-                    arena,
-                )?,
-                None => expression,
-            };
-            let expression = query::bind_expression_wildcards(
-                expression,
-                &self.shared.storage,
-                transaction,
-                arena,
-                row,
-            )?;
-            let mark = arena.mark();
-            let captured = query::visit_planner_expression(
-                expression,
-                &self.shared.storage,
-                transaction,
-                arena,
-                row,
-                &mut |expression, columns, _assignment| {
-                    capture_expression_into(
-                        expression,
-                        columns,
+            if let Some(expression) = expression {
+                if let (Expr::Str(text), Some(target)) = (expression, assignment_target(site.key)) {
+                    // The conversion's failure points at the literal.
+                    super::catalog::validate_literal_input(
                         &self.shared.storage,
                         transaction,
+                        text,
+                        target,
                         arena,
-                        &mut candidates,
                     )
-                },
-            );
-            unsafe { arena.rewind_to(mark) };
-            captured?;
-        } else {
-            for statement in statements.as_slice().iter().copied() {
-                let statement = arena
-                    .alloc(statement)
-                    .map_err(|_| query::arena_full_pub())?;
-                let statement = match relations {
-                    Some(relations) => query::bind_materialized_statement(
-                        statement,
+                    .map_err(|error| super::error_position::at_subject(error, text))?;
+                }
+                let expression = match relations {
+                    Some(relations) => query::bind_materialized_expression(
+                        expression,
                         relations,
                         &self.shared.storage,
                         transaction,
                         arena,
                     )?,
-                    None => statement,
+                    None => expression,
                 };
-                let statement = query::bind_variable_wildcards(
-                    statement,
+                let expression = query::bind_expression_wildcards(
+                    expression,
                     &self.shared.storage,
                     transaction,
                     arena,
                     row,
                 )?;
-                let captured = capture_planner_inputs(
-                    statement,
-                    Some(row),
+                let mark = arena.mark();
+                let captured = query::visit_planner_expression(
+                    expression,
                     &self.shared.storage,
                     transaction,
                     arena,
-                )?;
-                for candidate in captured.candidates {
-                    candidates
-                        .push(*candidate)
-                        .map_err(|_| super::eval::arena_full())?;
+                    row,
+                    &mut |expression, columns, _assignment| {
+                        capture_expression_into(
+                            expression,
+                            columns,
+                            &self.shared.storage,
+                            transaction,
+                            arena,
+                            &mut candidates,
+                        )
+                    },
+                );
+                unsafe { arena.rewind_to(mark) };
+                captured?;
+            } else {
+                for statement in statements.as_slice().iter().copied() {
+                    let statement = arena
+                        .alloc(statement)
+                        .map_err(|_| query::arena_full_pub())?;
+                    let statement = match relations {
+                        Some(relations) => query::bind_materialized_statement(
+                            statement,
+                            relations,
+                            &self.shared.storage,
+                            transaction,
+                            arena,
+                        )?,
+                        None => statement,
+                    };
+                    let statement = query::bind_variable_wildcards(
+                        statement,
+                        &self.shared.storage,
+                        transaction,
+                        arena,
+                        row,
+                    )?;
+                    let captured = capture_planner_inputs(
+                        statement,
+                        Some(row),
+                        &self.shared.storage,
+                        transaction,
+                        arena,
+                    )?;
+                    for candidate in captured.candidates {
+                        candidates
+                            .push(*candidate)
+                            .map_err(|_| super::eval::arena_full())?;
+                    }
                 }
             }
-        }
-        Ok(())
+            Ok(())
         })?;
         let converted = literals.converted_bindings(arena)?;
 

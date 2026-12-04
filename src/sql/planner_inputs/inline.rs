@@ -3169,6 +3169,7 @@ mod tests {
                 .unwrap();
             let captured = super::super::CapturedPlannerInputs {
                 candidates: candidates.as_slice(),
+                converted: &[],
             };
             // DML schema visitors release their front scratch after callbacks.
             // The captured graph keeps persistent facts and checked handles

@@ -17294,13 +17294,7 @@ impl Engine {
         if let Some(analysed) = analysed_statement(statement) {
             type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
             let inputs = self.analyze_statement_literals(
-                text,
-                source,
-                analysed,
-                &parser,
-                bindings,
-                arena,
-                txn,
+                text, source, analysed, &parser, bindings, arena, txn,
             )?;
             return Ok(Some(inputs));
         }
@@ -17385,9 +17379,8 @@ impl Engine {
             .ok_or_else(|| sql_err!(sqlstate::INTERNAL_ERROR, "a statement's query is empty"))?;
         let statement = &*arena.alloc(statement).map_err(|_| eval::arena_full())?;
         type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
-        let inner = self.analyze_statement_literals(
-            text, query, statement, &parser, inner, arena, txn,
-        )?;
+        let inner =
+            self.analyze_statement_literals(text, query, statement, &parser, inner, arena, txn)?;
         let inner = type_inputs::InputImage::Prepared.decode(inner, arena)?;
         // The query's map in the statement's spans, beside the statement's
         // other admitted inputs.
@@ -22876,20 +22869,17 @@ impl Engine {
                 // A prepared plan restores the constants its first analysis
                 // converted.
                 let restored = match prior {
-                    Some(type_input_plans::Lookup::Ready(_, ref image)) => match image.bindings(arena) {
-                        Ok(bindings) => bindings,
-                        Err(error) => return Ok(Err(error)),
-                    },
+                    Some(type_input_plans::Lookup::Ready(_, ref image)) => {
+                        match image.bindings(arena) {
+                            Ok(bindings) => bindings,
+                            Err(error) => return Ok(Err(error)),
+                        }
+                    }
                     _ => &[],
                 };
-                let captured = match self.capture_plpgsql_planner_inputs(
-                    site,
-                    row,
-                    relations,
-                    restored,
-                    arena,
-                    txn.txid,
-                ) {
+                let captured = match self
+                    .capture_plpgsql_planner_inputs(site, row, relations, restored, arena, txn.txid)
+                {
                     Ok(captured) => captured,
                     Err(error) => return Ok(Err(error)),
                 };
@@ -23380,9 +23370,10 @@ impl Engine {
                                 };
                                 let ordered = arena
                                     .alloc_slice_with(bindings.len() + converted.len(), |index| {
-                                        bindings.get(index).copied().unwrap_or_else(|| {
-                                            converted[index - bindings.len()]
-                                        })
+                                        bindings
+                                            .get(index)
+                                            .copied()
+                                            .unwrap_or_else(|| converted[index - bindings.len()])
                                     })
                                     .map_err(|_| eval::arena_full())?;
                                 ordered.sort_unstable_by_key(|binding| {

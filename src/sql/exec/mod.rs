@@ -41568,118 +41568,123 @@ fn execute_trigger_step_in<'a>(
                 };
                 Ok(Some(TriggerFlow::Return(result)))
             }),
-            TriggerStatement::LocalAssign(assignment) => execute_trigger_statement(|| {
-                // PostgreSQL keeps an assignment's plan once it is planned;
-                // a later run raises every error running it.
-                let written = assignment.expression;
-                let kept = expression_plan_kept(context, &invocation, written)?;
-                let target = assigned_literal_target(context, locals, assignment);
-                let outcome = super::planner_inputs::with_assignment_target(written, target, || {
-                    let assignment = match trigger_record_path_assignment(
-                        context, definition, locals, assignment,
-                    )? {
-                        Some(assignment) => assignment,
-                        None => plpgsql_field_path_assignment(
-                            context,
-                            locals,
-                            &local_values[..locals.len()],
-                            assignment,
-                        )?,
-                    };
-                    if let Some(record) =
-                        trigger_record_field_target(locals, definition, assignment.name)
-                    {
-                        assign_trigger_record_column(
-                            context,
-                            definition,
-                            records,
-                            locals,
-                            local_values,
-                            status.found,
-                            invocation,
-                            record,
-                            assignment,
-                            retained_parent.then_some(&mut status.pending_query),
-                        )?;
-                        return Ok(None);
-                    }
-                    let transition = records.transition(definition);
-                    let scope = TriggerLocalScope {
-                        locals,
-                        values: &local_values[..locals.len()],
-                        found: status.found,
-                        invocation,
-                        transition: &transition,
-                    };
-                    let folded = assignment_folds_to_constant(
-                        assigned_value(assignment.expression),
-                        context.storage(),
-                        context.txn.txid,
-                    );
-                    let (expression, foldable) =
-                        plpgsql_element_assignment(context, assignment, locals, &scope)?;
-                    let folded = folded && foldable;
-                    let assignment = TriggerLocalAssignment {
-                        expression,
-                        ..assignment
-                    };
-                    if folded
-                        && let Some(statement) = crate::sql::error_context::innermost_assignment()
-                        && (locals.iter().any(|local| assignment.name.names(local))
-                            || assignment.name.record().is_some_and(|record| {
-                                locals.iter().any(|local| record.names(local))
-                            }))
-                    {
-                        // PostgreSQL folds a constant's conversion to the target's
-                        // (or a subscripted target's element) type while planning
-                        // the assignment, so the failure has the assignment's
-                        // context and points at a literal.
-                        // A subscripted target converts its element while the
-                        // expression runs; a plain one when the value is stored.
-                        let value = if core::ptr::eq(
-                            assigned_value(assignment.expression),
-                            assignment.expression,
-                        ) {
-                            eval_procedural_expression(
-                                context,
-                                assignment.expression,
-                                &scope,
-                                retained_parent.then_some(&mut status.pending_query),
-                            )?
-                        } else {
-                            // The element's constant fails its conversion where it
-                            // is written.
-                            let literal = match assigned_value(assignment.expression) {
-                                Expr::Str(literal)
-                                | Expr::BoundLiteral {
-                                    source: Expr::Str(literal),
-                                    ..
-                                } => Some(*literal),
-                                _ => None,
+            TriggerStatement::LocalAssign(assignment) => {
+                execute_trigger_statement(|| {
+                    // PostgreSQL keeps an assignment's plan once it is planned;
+                    // a later run raises every error running it.
+                    let written = assignment.expression;
+                    let kept = expression_plan_kept(context, &invocation, written)?;
+                    let target = assigned_literal_target(context, locals, assignment);
+                    let outcome =
+                        super::planner_inputs::with_assignment_target(written, target, || {
+                            let assignment = match trigger_record_path_assignment(
+                                context, definition, locals, assignment,
+                            )? {
+                                Some(assignment) => assignment,
+                                None => plpgsql_field_path_assignment(
+                                    context,
+                                    locals,
+                                    &local_values[..locals.len()],
+                                    assignment,
+                                )?,
                             };
-                            in_procedural_query(
-                                statement,
-                                crate::sql::error_context::QueryMode::Assignment,
-                                false,
-                                || {
-                                    let mut element = || {
-                                        eval_procedural_expression(
-                                            context,
-                                            assignment.expression,
-                                            &scope,
-                                            retained_parent.then_some(&mut status.pending_query),
-                                        )
+                            if let Some(record) =
+                                trigger_record_field_target(locals, definition, assignment.name)
+                            {
+                                assign_trigger_record_column(
+                                    context,
+                                    definition,
+                                    records,
+                                    locals,
+                                    local_values,
+                                    status.found,
+                                    invocation,
+                                    record,
+                                    assignment,
+                                    retained_parent.then_some(&mut status.pending_query),
+                                )?;
+                                return Ok(None);
+                            }
+                            let transition = records.transition(definition);
+                            let scope = TriggerLocalScope {
+                                locals,
+                                values: &local_values[..locals.len()],
+                                found: status.found,
+                                invocation,
+                                transition: &transition,
+                            };
+                            let folded = assignment_folds_to_constant(
+                                assigned_value(assignment.expression),
+                                context.storage(),
+                                context.txn.txid,
+                            );
+                            let (expression, foldable) =
+                                plpgsql_element_assignment(context, assignment, locals, &scope)?;
+                            let folded = folded && foldable;
+                            let assignment = TriggerLocalAssignment {
+                                expression,
+                                ..assignment
+                            };
+                            if folded
+                                && let Some(statement) =
+                                    crate::sql::error_context::innermost_assignment()
+                                && (locals.iter().any(|local| assignment.name.names(local))
+                                    || assignment.name.record().is_some_and(|record| {
+                                        locals.iter().any(|local| record.names(local))
+                                    }))
+                            {
+                                // PostgreSQL folds a constant's conversion to the target's
+                                // (or a subscripted target's element) type while planning
+                                // the assignment, so the failure has the assignment's
+                                // context and points at a literal.
+                                // A subscripted target converts its element while the
+                                // expression runs; a plain one when the value is stored.
+                                let value = if core::ptr::eq(
+                                    assigned_value(assignment.expression),
+                                    assignment.expression,
+                                ) {
+                                    eval_procedural_expression(
+                                        context,
+                                        assignment.expression,
+                                        &scope,
+                                        retained_parent.then_some(&mut status.pending_query),
+                                    )?
+                                } else {
+                                    // The element's constant fails its conversion where it
+                                    // is written.
+                                    let literal = match assigned_value(assignment.expression) {
+                                        Expr::Str(literal)
+                                        | Expr::BoundLiteral {
+                                            source: Expr::Str(literal),
+                                            ..
+                                        } => Some(*literal),
+                                        _ => None,
                                     };
-                                    // The element's input function runs on the
-                                    // literal.
-                                    match literal {
-                                        Some(literal) => {
-                                            super::eval::with_input_subject(literal, element)
-                                        }
-                                        None => element(),
-                                    }
-                                    .map_err(|error| {
-                                        match literal {
+                                    in_procedural_query(
+                                        statement,
+                                        crate::sql::error_context::QueryMode::Assignment,
+                                        false,
+                                        || {
+                                            let mut element = || {
+                                                eval_procedural_expression(
+                                                    context,
+                                                    assignment.expression,
+                                                    &scope,
+                                                    retained_parent
+                                                        .then_some(&mut status.pending_query),
+                                                )
+                                            };
+                                            // The element's input function runs on the
+                                            // literal.
+                                            match literal {
+                                                Some(literal) => super::eval::with_input_subject(
+                                                    literal, element,
+                                                ),
+                                                None => element(),
+                                            }
+                                            .map_err(
+                                                |error| {
+                                                    match literal {
                                             // Storing through the subscripts runs
                                             // with the assignment, after planning.
                                             _ if matches!(
@@ -41712,29 +41717,30 @@ fn execute_trigger_step_in<'a>(
                                             }
                                             _ => error,
                                         }
-                                    })
-                                },
-                            )?
-                        };
-                        let assigned = value;
-                        in_procedural_query(
-                            statement,
-                            crate::sql::error_context::QueryMode::Assignment,
-                            false,
-                            || {
-                                let mut store = || {
-                                    assign_trigger_local(
-                                        context,
-                                        locals,
-                                        local_values,
-                                        assignment.name,
-                                        assigned,
-                                    )
+                                                },
+                                            )
+                                        },
+                                    )?
                                 };
-                                // An assigned literal's input function runs on
-                                // the literal, a subscripted target's element
-                                // included.
-                                match assigned_value(assignment.expression) {
+                                let assigned = value;
+                                in_procedural_query(
+                                    statement,
+                                    crate::sql::error_context::QueryMode::Assignment,
+                                    false,
+                                    || {
+                                        let mut store = || {
+                                            assign_trigger_local(
+                                                context,
+                                                locals,
+                                                local_values,
+                                                assignment.name,
+                                                assigned,
+                                            )
+                                        };
+                                        // An assigned literal's input function runs on
+                                        // the literal, a subscripted target's element
+                                        // included.
+                                        match assigned_value(assignment.expression) {
                                     Expr::Str(literal)
                                     | Expr::BoundLiteral {
                                         source: Expr::Str(literal),
@@ -41779,61 +41785,76 @@ fn execute_trigger_step_in<'a>(
                                         _ => error,
                                     }
                                 })
-                            },
-                        )?;
-                        return Ok(None);
-                    }
-                    let value = eval_procedural_expression(
-                        context,
-                        assignment.expression,
-                        &scope,
-                        retained_parent.then_some(&mut status.pending_query),
-                    )?;
-                    let assigned = value;
-                    if locals.iter().any(|local| assignment.name.names(local)) {
-                        if let Datum::Record(fields) | Datum::Composite { fields, .. } = value
-                            && let Ok(index) = trigger_local_index(locals, assignment.name)
-                            && let Some(width) = declared_record_width(
-                                locals[index],
-                                context.storage(),
-                                context.txn.txid,
-                            )
-                        {
-                            check_multi_assignment(context.responder, width, fields.len())?;
-                        }
-                        store_assigned_local(context, locals, local_values, assignment, assigned)?;
-                    } else if assignment.name.label.is_none()
-                        && TriggerStatusVariable::parse(assignment.name.name.as_str()).is_some()
-                    {
-                        status.found = match cast_to(value, ColType::Bool, context.arena)? {
-                            Datum::Bool(value) => Some(value),
-                            Datum::Null => None,
-                            _ => unreachable!("boolean cast preserves its datum kind"),
-                        };
-                    } else if assignment.name.label.is_none()
-                        && definition.n_columns > 0
-                        && let Some(record) =
-                            TriggerRecordName::parse(assignment.name.name.as_str())
-                    {
-                        assign_trigger_record(
-                            context,
-                            definition,
-                            records,
-                            record,
-                            value,
-                            RecordNullAssignment::DropStructure,
-                        )?;
-                    } else {
-                        store_assigned_local(context, locals, local_values, assignment, assigned)?;
-                    }
+                                    },
+                                )?;
+                                return Ok(None);
+                            }
+                            let value = eval_procedural_expression(
+                                context,
+                                assignment.expression,
+                                &scope,
+                                retained_parent.then_some(&mut status.pending_query),
+                            )?;
+                            let assigned = value;
+                            if locals.iter().any(|local| assignment.name.names(local)) {
+                                if let Datum::Record(fields) | Datum::Composite { fields, .. } =
+                                    value
+                                    && let Ok(index) = trigger_local_index(locals, assignment.name)
+                                    && let Some(width) = declared_record_width(
+                                        locals[index],
+                                        context.storage(),
+                                        context.txn.txid,
+                                    )
+                                {
+                                    check_multi_assignment(context.responder, width, fields.len())?;
+                                }
+                                store_assigned_local(
+                                    context,
+                                    locals,
+                                    local_values,
+                                    assignment,
+                                    assigned,
+                                )?;
+                            } else if assignment.name.label.is_none()
+                                && TriggerStatusVariable::parse(assignment.name.name.as_str())
+                                    .is_some()
+                            {
+                                status.found = match cast_to(value, ColType::Bool, context.arena)? {
+                                    Datum::Bool(value) => Some(value),
+                                    Datum::Null => None,
+                                    _ => unreachable!("boolean cast preserves its datum kind"),
+                                };
+                            } else if assignment.name.label.is_none()
+                                && definition.n_columns > 0
+                                && let Some(record) =
+                                    TriggerRecordName::parse(assignment.name.name.as_str())
+                            {
+                                assign_trigger_record(
+                                    context,
+                                    definition,
+                                    records,
+                                    record,
+                                    value,
+                                    RecordNullAssignment::DropStructure,
+                                )?;
+                            } else {
+                                store_assigned_local(
+                                    context,
+                                    locals,
+                                    local_values,
+                                    assignment,
+                                    assigned,
+                                )?;
+                            }
 
-                    Ok(None)
-                });
-                if outcome.is_ok() {
-                    keep_expression_plan(context, &invocation, written)?;
-                }
-                outcome
-            }),
+                            Ok(None)
+                        });
+                    if outcome.is_ok() {
+                        keep_expression_plan(context, &invocation, written)?;
+                    }
+                    outcome
+                })
+            }
             TriggerStatement::CursorOpen(statement) => execute_trigger_statement(|| {
                 let changed = [CursorOutputSlot::Local(trigger_local_index(
                     locals,

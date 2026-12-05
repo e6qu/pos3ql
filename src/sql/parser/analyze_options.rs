@@ -41,7 +41,10 @@ impl WrittenMaintenanceOptions {
                 analyze: !is_vacuum,
                 ..VacuumOptions::DEFAULT
             },
-            analyze: AnalyzeOptions { skip_locked: false },
+            analyze: AnalyzeOptions {
+                skip_locked: false,
+                verbose: false,
+            },
             verbose: false,
             ring_size: false,
             parallel_workers: false,
@@ -110,16 +113,20 @@ impl WrittenMaintenanceOptions {
                 }
             }
         }
-        // VERBOSE reports PostgreSQL's page scans with their timing and
-        // buffer usage, which this engine does not reproduce.
-        if self.verbose {
-            return unsupported(if is_vacuum {
-                "VACUUM option VERBOSE is not supported"
-            } else {
-                "ANALYZE option VERBOSE is not supported"
-            });
-        }
         Ok(self)
+    }
+
+    pub(super) const fn verbose(&self) -> bool {
+        self.verbose
+    }
+
+    /// `FREEZE` and `DISABLE_PAGE_SKIPPING` make a vacuum aggressive.
+    pub(super) const fn aggressive(&self) -> bool {
+        self.freeze || self.disable_page_skipping
+    }
+
+    pub(super) const fn process_toast(&self) -> bool {
+        self.process_toast
     }
 
     /// Notes one option, keeping the first error.

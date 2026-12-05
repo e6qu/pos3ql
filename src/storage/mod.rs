@@ -138,7 +138,7 @@ pub(crate) use oid_bands::{FIRST_NORMAL_OBJECT_ID, OidBand};
 mod relation_identities;
 pub(crate) use relation_identities::{MAX_RELATION_GENERATION, RelationIdentity};
 mod relation_row_types;
-pub(crate) use relation_row_types::RowTypeRelation;
+pub(crate) use relation_row_types::{RowTypeDefinition, RowTypeRelation};
 mod definition_dependencies;
 mod publication_generations;
 pub(crate) use publication_generations::IndexGenerationChange;
@@ -50650,6 +50650,27 @@ impl Storage {
                 && RelationIdentity::parse(definition.created_at)
                     .is_some_and(|identity| identity.oid() == oid))
             .then(|| definition.names_for(txid))
+        })
+    }
+
+    /// The row type identity of the visible composite type whose relation
+    /// OID is `oid`.
+    pub(crate) fn composite_creation_by_relation_oid(
+        &self,
+        oid: i32,
+        txid: u32,
+    ) -> Option<type_identities::TypeCreation> {
+        let catalog = self
+            .type_catalog
+            .lock()
+            .expect("type catalog lock poisoned");
+        catalog.composites.iter().find_map(|definition| {
+            (definition.database == current_database()
+                && definition.visible_to(txid)
+                && RelationIdentity::parse(definition.created_at)
+                    .is_some_and(|identity| identity.oid() == oid))
+            .then(|| type_identities::TypeCreation::parse(definition.created_at))
+            .flatten()
         })
     }
 

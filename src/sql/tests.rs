@@ -55044,14 +55044,35 @@ fn vacuum_and_analyze() {
         let text = String::from_utf8_lossy(&run_with(&mut e, &mut b, command)).to_string();
         assert!(text.contains(sqlstate), "{command}: {text}");
     }
+    for (cmd, report) in [
+        (
+            "VACUUM FREEZE VERBOSE vt",
+            "aggressively vacuuming \"postgres.public.vt\"",
+        ),
+        (
+            "VACUUM (VERBOSE) vt",
+            "finished vacuuming \"postgres.public.vt\": index scans: 0",
+        ),
+        ("ANALYZE (VERBOSE) vt", "analyzing \"public.vt\""),
+        (
+            "ANALYZE VERBOSE vt",
+            "finished analyzing table \"postgres.public.vt\"",
+        ),
+    ] {
+        let text = String::from_utf8_lossy(&run_with(&mut e, &mut b, cmd)).to_string();
+        assert!(
+            text.contains(report) && !text.contains("0A000"),
+            "{cmd}: {text}"
+        );
+    }
     for cmd in [
-        "VACUUM FREEZE VERBOSE vt",
-        "VACUUM (VERBOSE) vt",
         "VACUUM (ONLY_DATABASE_STATS)",
         "VACUUM (ONLY_DATABASE_STATS, PROCESS_MAIN false, PROCESS_TOAST false)",
         "VACUUM (ONLY_DATABASE_STATS, INDEX_CLEANUP off, TRUNCATE off, PARALLEL 2)",
-        "ANALYZE (VERBOSE) vt",
-        "ANALYZE VERBOSE vt",
+        // The built-in catalogs have no figures to report.
+        "VACUUM VERBOSE",
+        "ANALYZE VERBOSE",
+        "VACUUM VERBOSE pg_class",
     ] {
         let text = String::from_utf8_lossy(&run_with(&mut e, &mut b, cmd)).to_string();
         assert!(text.contains("0A000"), "{cmd}: {text}");

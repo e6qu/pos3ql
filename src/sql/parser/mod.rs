@@ -6134,13 +6134,19 @@ impl<'a> Parser<'a> {
                 targets,
                 options: crate::sql::ast::VacuumOptions {
                     skip_locked: written.analyze.skip_locked,
+                    verbose: written.verbose(),
+                    aggressive: written.aggressive(),
+                    process_toast: written.process_toast(),
                     ..written.vacuum
                 },
             }
         } else {
             Stmt::Analyze {
                 targets,
-                options: written.analyze,
+                options: crate::sql::ast::AnalyzeOptions {
+                    verbose: written.verbose(),
+                    ..written.analyze
+                },
             }
         })
     }

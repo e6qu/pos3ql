@@ -592,8 +592,17 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   index; `VACUUM` and `ANALYZE` skip non-tables with PostgreSQL's warning;
   comments on built-in relations are kept. Trigger type checks follow the
   relation's (`0A000`). Fixture 1114.
-- [ ] `LIKE` of a view or composite type (`0A000` today; PostgreSQL copies
-  their columns).
+- [x] `LIKE` of a view or composite type copies their columns' names,
+  types, typmods and collations; `INCLUDING DEFAULTS` copies a view column's
+  default and `INCLUDING COMMENTS` both kinds' column comments. `COMMENT ON
+  COLUMN` names a composite type's attribute, whose comment is listed against
+  the type's relation and goes with the attribute and the type. `ALTER
+  TYPE`'s attribute actions name a relation as PostgreSQL's do (`relation "t"
+  does not exist`, `"t" is not a composite type`), and `RENAME ATTRIBUTE`
+  also renames a table's or view's column. Fixture 1116.
+- [ ] Renaming an index's column (`ALTER TABLE i RENAME COLUMN`, `ALTER TYPE
+  i RENAME ATTRIBUTE`): `0A000` today, since pos3ql names an index's columns
+  after their keys.
 - [x] `CLUSTER` reads PostgreSQL's option list (`CLUSTER (VERBOSE) t`) and
   `CLUSTER index ON table`; `USING` takes an unqualified index name and a
   missing one is `index "i" for table "t" does not exist`. A partitioned table
@@ -1278,10 +1287,15 @@ describes current behavior.
   `routine_table_usage`, `transforms`, `triggered_update_columns`, `triggers`,
   `udt_privileges`, `user_defined_types`, `view_routine_usage` and the five
   `_pg_foreign_*`/`_pg_user_mappings` views.
-- [ ] `ANALYZE VERBOSE` and `VACUUM VERBOSE` reports (pos3ql's own figures in
-  PostgreSQL's message layout, as `CLUSTER VERBOSE` and `REINDEX (VERBOSE)`
-  give them). Maintenance option validation and table
-  selection are covered by `1013` and `1015`.
+- [x] `ANALYZE VERBOSE` and `VACUUM VERBOSE` report each table, its TOAST
+  table and its inheritance tree in PostgreSQL's order and layout with
+  pos3ql's own figures; `VACUUM` vacuums and then analyzes one table at a
+  time, as PostgreSQL does, and warns that `VACUUM ONLY` of a partitioned
+  table has no effect. Fixture 1116; option validation and table selection
+  are covered by `1013` and `1015`.
+- [ ] `VERBOSE` reports of a built-in or TOAST relation and of a
+  database-wide `VACUUM` or `ANALYZE` (`0A000` today: pos3ql derives the
+  built-in catalogs when read and has no figures to report for them).
 
 **Logical replication and postgres_fdw**
 

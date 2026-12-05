@@ -50,7 +50,26 @@ CLUSTER_SCAN = re.compile(
 )
 
 
+# The reports of VACUUM VERBOSE and ANALYZE VERBOSE, whose figures (and the
+# lines PostgreSQL prints only for some figures) are each server's own.
+FIGURE_REPORT = re.compile(
+    r'^(?:finished (?:vacuuming|analyzing table) "|"[^"]*": scanned [0-9]+ of )'
+)
+FIGURE_ONLY_LINE = re.compile(r"^(?:new relfrozenxid|new relminmxid|tuples missed): ")
+VACUUM_START = re.compile(r'^(?:aggressively )?vacuuming "')
+# A TOAST table is named after its table's OID, which is each server's own.
+TOAST_NAME = re.compile(r"(pg_toast\.pg_toast_)[0-9]+")
+# A figure outside the quoted names the report is about.
+FIGURE = re.compile(r'("[^"]*")|[0-9]+(?:\.[0-9]+)?')
+
+
 def mask_figures(text):
+    if FIGURE_REPORT.match(text):
+        lines = [line for line in text.split("\n") if not FIGURE_ONLY_LINE.match(line)]
+        return FIGURE.sub(lambda match: TOAST_NAME.sub(r"\1<oid>", match[1]) if match[1]
+                          else "<n>", "\n".join(lines))
+    if VACUUM_START.match(text):
+        return TOAST_NAME.sub(r"\1<oid>", text)
     return CLUSTER_SCAN.sub(r"\1<scan>", USAGE.sub("CPU: <usage>", text))
 
 

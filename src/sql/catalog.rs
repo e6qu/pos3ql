@@ -11445,6 +11445,27 @@ pub(crate) fn visit_reindexed_index_names(
     );
 }
 
+/// The names of table `table`'s live indexes, as `VACUUM` opens them.
+pub(crate) fn visit_table_index_names(
+    storage: &Storage,
+    txid: u32,
+    table: usize,
+    mut visit: impl FnMut(&str),
+) {
+    visit_indexes(
+        storage,
+        txid,
+        None,
+        TableSelection::Table(table),
+        ExplicitIndexes::Scanned,
+        |index| {
+            if index.kind.live() && !index.kind.is_partitioned() {
+                visit(index.name.as_str());
+            }
+        },
+    );
+}
+
 /// Each leaf partition's index under partitioned index `parent`, with its
 /// table: `CLUSTER`'s `get_tables_to_cluster_partitioned`.
 pub(crate) fn visit_leaf_partition_indexes(
@@ -15303,6 +15324,13 @@ fn pg_description<'a>(
             crate::storage::CommentClass::Schema => {
                 (namespace_oid(storage, name, txid), PG_NAMESPACE_OID)
             }
+            // A composite type's attribute comment belongs to its relation.
+            crate::storage::CommentClass::Type if subid != 0 => {
+                match relation_oid_for_name(storage, txid, Some(schema), name).oid() {
+                    Some(oid) => (oid, PG_CLASS_OID),
+                    None => continue,
+                }
+            }
             crate::storage::CommentClass::Type => match type_oid_of(storage, schema, name, txid) {
                 Some(oid) => (oid, PG_TYPE_OID),
                 None => continue,
@@ -16174,6 +16202,7 @@ fn visit_comments_for_object(
                 | crate::storage::CommentClass::Tablespace => continue,
                 crate::storage::CommentClass::Relation => "pg_class",
                 crate::storage::CommentClass::Schema => "pg_namespace",
+                crate::storage::CommentClass::Type if csub != 0 => "pg_class",
                 crate::storage::CommentClass::Type => "pg_type",
                 crate::storage::CommentClass::Extension => "pg_extension",
                 crate::storage::CommentClass::Trigger => "pg_trigger",
@@ -16211,6 +16240,7 @@ fn visit_comments_for_object(
             "pg_type" => {
                 class == crate::storage::CommentClass::Type
                     && subid == 0
+                    && csub == 0
                     && type_oid_of(storage, schema, name, txid) == signed_oid
             }
             "pg_tablespace" => {
@@ -16485,6 +16515,12 @@ fn visit_comments_for_object(
                 class == crate::storage::CommentClass::Relation
                     && csub as i32 == subid
                     && relation_oid_of(storage, txid, schema, name) == signed_oid
+                    // A composite type's attribute comment.
+                    || class == crate::storage::CommentClass::Type
+                        && csub != 0
+                        && csub as i32 == subid
+                        && relation_oid_for_name(storage, txid, Some(schema), name).oid()
+                            == signed_oid
             }
             _ => false,
         };

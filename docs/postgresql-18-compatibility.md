@@ -123,8 +123,12 @@ those workflows, not every library feature.
   example `cannot insert into view "pg_tables"` with `Views that do not
   select from a single table or view are not automatically updatable.`.
   Comments on built-in relations (`COMMENT ON TABLE pg_am IS '...'`) work.
-- `LIKE` of a view or composite type fails with `0A000`; PostgreSQL copies
-  their columns.
+- `LIKE` of a view or composite type copies their columns, as PostgreSQL
+  does: names, types and collations, never `NOT NULL`. `INCLUDING DEFAULTS`
+  also copies a view column's default (`ALTER VIEW v ALTER COLUMN d SET
+  DEFAULT 42`), and `INCLUDING COMMENTS` the column comments. Renaming an
+  index's column (`ALTER TABLE i RENAME COLUMN`) fails with `0A000`, because
+  pos3ql names an index's columns after their keys.
 - A TOAST table, such as `pg_toast.pg_toast_1255` for `pg_proc`, can be named
   and read, and is listed in `pg_class` with its index. It is always empty,
   because pos3ql keeps long values its own way (see
@@ -896,8 +900,8 @@ those workflows, not every library feature.
   `PROCESS_MAIN false` skips vacuuming the main table. Ordinary vacuum
   counters record lazy vacuums. `VACUUM (ONLY_DATABASE_STATS)` returns
   `0A000` because it requires PostgreSQL's database-level frozen
-  transaction IDs. `VACUUM VERBOSE` and `ANALYZE VERBOSE` return `0A000`
-  for PostgreSQL's physical-page reports.
+  transaction IDs. `VACUUM VERBOSE` and `ANALYZE VERBOSE` report each
+  table as PostgreSQL does (see below).
 - `DROP ROLE` of a role that still owns objects or holds privileges fails
   with `2BP01` and PostgreSQL's `DETAIL` list (`owner of table t`,
   `privileges for function upper(text)`, `privileges for column b of table
@@ -1557,9 +1561,7 @@ lock not available` (`55P03`) and completes. A named table's partitions and a
 database-wide `ANALYZE`'s tables are skipped without a warning, as in
 PostgreSQL. `BUFFER_USAGE_LIMIT` is checked as PostgreSQL checks it (0, or
 128 kB through 16 GB) and has no other effect: it sizes PostgreSQL's
-shared-buffer ring, which pos3ql does not have. `ANALYZE VERBOSE` fails with
-`0A000`, since its report of sampled pages, timing and buffer usage is not
-reproduced.
+shared-buffer ring, which pos3ql does not have.
 
 Background maintenance runs between client messages and while idle, yields to
 queries while it waits for storage, and never removes data active readers,
@@ -1823,7 +1825,19 @@ ordinary index. `CLUSTER` on a partitioned table clusters each leaf
 partition on its own index, as PostgreSQL does, and marks that index
 clustered. It warns about and passes over a leaf the user cannot maintain.
 
-`CLUSTER VERBOSE` and `REINDEX (VERBOSE)` report in PostgreSQL's layout.
+`VACUUM VERBOSE`, `ANALYZE VERBOSE`, `CLUSTER VERBOSE` and `REINDEX
+(VERBOSE)` report in PostgreSQL's layout. `VACUUM (VERBOSE, ANALYZE) t`
+vacuums and then analyzes one table at a time, as PostgreSQL does, and sends
+`vacuuming "db.public.t"`, `finished vacuuming "db.public.t": index scans: 0`
+with its page, row, cutoff and usage lines, the same for the table's TOAST
+table, and then `analyzing "public.t"`, its `scanned ... pages` line and
+`finished analyzing table "db.public.t"`. A table with inheritance children
+is analyzed alone and then with its tree. The figures are pos3ql's own: pages
+are those PostgreSQL would pack the rows into, the TOAST table is empty, no
+buffers or WAL records are counted per table, and a vacuum leaves no dead
+rows behind. A `VERBOSE` report of a built-in catalog, a TOAST table named
+directly or a database-wide command fails with `0A000`, because pos3ql
+derives the built-in catalogs when read and has no figures for them.
 For example, `REINDEX (VERBOSE) TABLE orders` sends
 `INFO: index "orders_pkey" was reindexed` with the DETAIL
 `CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s`. These figures are

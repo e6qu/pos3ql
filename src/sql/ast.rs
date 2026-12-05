@@ -482,6 +482,12 @@ pub struct VacuumOptions {
     pub index_cleanup: IndexCleanup,
     /// Update only the database-wide statistics, vacuuming no table.
     pub only_database_stats: bool,
+    /// `VERBOSE`: report each relation as it is processed.
+    pub verbose: bool,
+    /// `FREEZE` or `DISABLE_PAGE_SKIPPING`: the vacuum is aggressive.
+    pub aggressive: bool,
+    /// `PROCESS_TOAST`: vacuum each table's TOAST table too.
+    pub process_toast: bool,
 }
 
 impl VacuumOptions {
@@ -492,6 +498,9 @@ impl VacuumOptions {
         process_main: true,
         index_cleanup: IndexCleanup::Auto,
         only_database_stats: false,
+        verbose: false,
+        aggressive: false,
+        process_toast: true,
     };
 }
 
@@ -511,6 +520,8 @@ pub enum IndexCleanup {
 pub struct AnalyzeOptions {
     /// Skip a relation whose lock is not immediately available.
     pub skip_locked: bool,
+    /// `VERBOSE`: report each relation as it is analyzed.
+    pub verbose: bool,
 }
 
 /// EXPLAIN's output representation.

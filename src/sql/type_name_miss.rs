@@ -51,7 +51,7 @@ impl<'a> TypeNameMiss<'a> {
         txid: u32,
         written: &'a str,
     ) -> Self {
-        Self::of_written(written, |schema| type_schema_exists(storage, txid, schema))
+        Self::of_written(written, |schema| storage.namespace_exists(schema, txid))
     }
 
     /// [`Self::of_qualified`] against the catalog `storage` shows `txid`.
@@ -62,7 +62,7 @@ impl<'a> TypeNameMiss<'a> {
         name: &'a str,
     ) -> Self {
         Self::of_qualified(schema, name, |schema| {
-            type_schema_exists(storage, txid, schema)
+            storage.namespace_exists(schema, txid)
         })
     }
 
@@ -133,20 +133,6 @@ impl<'a> TypeNameMiss<'a> {
             }
         }
     }
-}
-
-/// Whether the schema written before a type name exists, as PostgreSQL's
-/// `LookupExplicitNamespace` decides: `pg_temp` names the session's
-/// temporary schema only once it has one.
-pub(crate) fn type_schema_exists(
-    storage: &crate::storage::Storage,
-    txid: u32,
-    schema: &str,
-) -> bool {
-    if schema == "pg_temp" {
-        return crate::sql::catalog::current_temporary_namespace_oid(storage, txid) != 0;
-    }
-    crate::sql::catalog::schema_oid_by_name(storage, txid, schema).is_some()
 }
 
 /// Whether `error` reports a type name that resolved to no type, so the

@@ -447,7 +447,7 @@ impl Storage {
                     && (policy.created_at == created_at
                         || policy.ddl_state.pending_drop_txid() != Some(transaction)
                             && policy.table == table
-                            && policy.name == spec.name)
+                            && policy.definition.name == spec.definition.name)
             })
         {
             return Err(sql_err!(
@@ -471,7 +471,6 @@ impl Storage {
         owners.catalog.definitions[slot] = PolicyDef {
             database: current_database(),
             created_at,
-            name: spec.name,
             table,
             command: spec.command,
             permissive: spec.permissive,

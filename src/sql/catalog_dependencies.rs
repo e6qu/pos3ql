@@ -2,7 +2,8 @@
 //!
 //! The same edges answer catalog queries and drive the dependency report of
 //! `DROP`, so a dependency PostgreSQL records is described and dropped the same
-//! way wherever pos3ql meets it. Built-in (pinned) objects have no rows.
+//! way wherever pos3ql meets it. Built-in (pinned) objects have no rows;
+//! `pg_depend` lists initdb's rows for its later objects beside these.
 
 use super::*;
 

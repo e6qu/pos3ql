@@ -2953,11 +2953,11 @@ fn failed_policy_edits_preserve_roles_definitions_and_pending_capacity() {
         .create_table(make_def("policy_target", &[]))
         .unwrap();
     let definition = PolicyDefinition {
+        name: SqlName::parse("bounded_policy").unwrap(),
         using: Some(StackStr::from_str("true")),
         with_check: None,
     };
     let spec = PolicySpec {
-        name: SqlName::parse("bounded_policy").unwrap(),
         table,
         command: PolicyCommandKind::All,
         permissive: true,
@@ -2967,6 +2967,7 @@ fn failed_policy_edits_preserve_roles_definitions_and_pending_capacity() {
     let empty = StoredQueryDependencies::EMPTY;
     let oversized = oversized_test_dependencies(&storage, table);
     let changed = PolicyDefinition {
+        name: SqlName::parse("bounded_policy").unwrap(),
         using: Some(StackStr::from_str("false")),
         with_check: None,
     };
@@ -9438,11 +9439,12 @@ fn policy_catalog_is_synchronized_and_startup_bounded() {
                 catalog.definitions[worker] = PolicyDef {
                     database: current_database(),
                     created_at: storage.catalog_sequence.next().unwrap(),
-                    name: SqlName::parse(stack_format!(63, "policy_{worker}").as_str()).unwrap(),
                     table: target as u16,
                     command: PolicyCommandKind::Select,
                     permissive: true,
                     definition: PolicyDefinition {
+                        name: SqlName::parse(stack_format!(63, "policy_{worker}").as_str())
+                            .unwrap(),
                         using: None,
                         with_check: None,
                     },
@@ -9478,11 +9480,11 @@ fn policy_catalog_is_synchronized_and_startup_bounded() {
         storage
             .create_policy(
                 PolicySpec {
-                    name: SqlName::parse("policy_full").unwrap(),
                     table: target,
                     command: PolicyCommandKind::Select,
                     permissive: true,
                     definition: PolicyDefinition {
+                        name: SqlName::parse("policy_full").unwrap(),
                         using: None,
                         with_check: None,
                     },
@@ -9499,7 +9501,7 @@ fn policy_catalog_is_synchronized_and_startup_bounded() {
     storage.drop_policy(0, 9);
     storage.commit_policy_drop(0);
     assert_eq!(storage.policy(0).created_at, 0);
-    assert_eq!(storage.policy(0).name, SqlName::EMPTY);
+    assert_eq!(storage.policy(0).definition.name, SqlName::EMPTY);
     assert_eq!(storage.policy(0).table, u16::MAX);
     assert_eq!(storage.policy(0).ddl_state, CatalogDdlState::Absent);
     assert_eq!(&*storage.policy_roles(0, 0), &[PUBLIC_ROLE]);
@@ -9511,15 +9513,18 @@ fn policy_catalog_is_synchronized_and_startup_bounded() {
             .expect("policy catalog lock poisoned");
         catalog.definitions[0] = PolicyDef {
             created_at: 99,
-            name: SqlName::parse("pending_policy").unwrap(),
             table: target as u16,
+            definition: PolicyDefinition {
+                name: SqlName::parse("pending_policy").unwrap(),
+                ..PolicyDef::EMPTY.definition
+            },
             ddl_state: CatalogDdlState::PendingCreate { txid: 10 },
             ..PolicyDef::EMPTY
         };
     }
     storage.rollback_policy_create(0);
     assert_eq!(storage.policy(0).created_at, 0);
-    assert_eq!(storage.policy(0).name, SqlName::EMPTY);
+    assert_eq!(storage.policy(0).definition.name, SqlName::EMPTY);
     assert_eq!(storage.policy(0).table, u16::MAX);
     assert_eq!(storage.policy(0).ddl_state, CatalogDdlState::Absent);
     assert_eq!(&*storage.policy_roles(0, 0), &[PUBLIC_ROLE]);

@@ -423,7 +423,16 @@ pub(crate) fn describe_data_modification_columns<'a>(
             description_target,
         );
     }
-    let table_index = crate::sql::exec::resolve_dml_table(storage, &target, txid)?;
+    let table_index = crate::sql::exec::write_target_table(
+        storage,
+        &target,
+        txid,
+        match statement {
+            Stmt::Insert(_) => crate::sql::exec::WriteStatement::Insert,
+            Stmt::Update(_) => crate::sql::exec::WriteStatement::Update,
+            _ => crate::sql::exec::WriteStatement::Delete,
+        },
+    )?;
     storage.with_retained_table_definition(table_index, txid, |definition| {
         crate::sql::exec::describe_returning_items(
             returning,
@@ -5013,6 +5022,7 @@ fn builtin_binary_type_named(
         }
         _ => (lo, ro),
     };
+    concatenation_candidate(operator, lo, ro)?;
     builtin_binary_type(operator, lo, ro).map_err(|error| {
         let user = |oid: i32| builtin_type_name_fixed(oid).is_none();
         if error.sqlstate != sqlstate::UNDEFINED_FUNCTION
@@ -5036,6 +5046,42 @@ fn builtin_binary_type_named(
             _ => error,
         }
     })
+}
+
+/// Resolves `||` between two typed built-in scalars as PostgreSQL's operator
+/// candidate selection does, before any row runs: `text || "char"` fits
+/// `textcat` and `textanycat` equally well and is ambiguous (`42725`), and
+/// `integer || integer` fits none (`42883`). Arrays have their own branch.
+fn concatenation_candidate(
+    operator: &crate::sql::ast::BinaryOp,
+    lo: i32,
+    ro: i32,
+) -> Result<(), SqlError> {
+    let scalar = |type_oid: i32| {
+        type_oid != oid::UNKNOWN
+            && builtin_type_name_fixed(type_oid).is_some()
+            && !crate::sql::catalog::is_polymorphic_pseudo_type(type_oid)
+            && coltype_of_oid(type_oid).is_some_and(|ctype| !matches!(ctype, ColType::Array(_)))
+    };
+    if !matches!(operator, crate::sql::ast::BinaryOp::Concat) || !scalar(lo) || !scalar(ro) {
+        return Ok(());
+    }
+    let named = |type_oid| builtin_type_name_fixed(type_oid).expect("built-in type");
+    match crate::sql::catalog::builtin_operator_choice("||", Some(lo), Some(ro)) {
+        crate::sql::catalog::BuiltinOperatorChoice::Unique(_) => Ok(()),
+        crate::sql::catalog::BuiltinOperatorChoice::NotUnique => Err(sql_err!(
+            sqlstate::AMBIGUOUS_FUNCTION,
+            "operator is not unique: {} || {}",
+            named(lo).as_str(),
+            named(ro).as_str()
+        )),
+        crate::sql::catalog::BuiltinOperatorChoice::Missing => Err(sql_err!(
+            sqlstate::UNDEFINED_FUNCTION,
+            "operator does not exist: {} || {}",
+            named(lo).as_str(),
+            named(ro).as_str()
+        )),
+    }
 }
 
 fn operator_undefined(l: ColType, operator: &str, r: ColType) -> SqlError {

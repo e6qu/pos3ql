@@ -131,6 +131,23 @@ struct ReindexBatch {
     next_table: usize,
     selected_index: Option<i32>,
     tablespace: Option<u16>,
+    /// How `VERBOSE` reports each table's batch, measured from its start.
+    report: ReindexReport,
+    usage: super::exec::resource_usage::ResourceUsage,
+}
+
+/// What a concurrent `REINDEX ... (VERBOSE)` reports for each batch, as
+/// `ReindexRelationConcurrently` does for the relation it was given.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReindexReport {
+    Silent,
+    /// Each index with its usage: `REINDEX INDEX`.
+    Index,
+    /// Each index, then the table with its usage.
+    Table,
+    /// Each index, then the user table's TOAST table with its usage:
+    /// `REINDEX TABLE` of the TOAST table itself.
+    ToastTable,
 }
 
 impl Command {
@@ -190,6 +207,10 @@ impl Command {
         })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a concurrent REINDEX retains its whole selection and options"
+    )]
     pub(crate) fn capture_reindex(
         storage: &Storage,
         transaction: u32,
@@ -198,7 +219,9 @@ impl Command {
         next_table: usize,
         selected_index: Option<i32>,
         tablespace: Option<u16>,
+        report: ReindexReport,
     ) -> Result<Self, SqlError> {
+        let usage = super::exec::resource_usage::ResourceUsage::start();
         let (source_origin, source) = type_inputs::inspect_active_source(|origin, text| {
             storage
                 .retain_index_command_source(text)
@@ -234,6 +257,8 @@ impl Command {
                 next_table,
                 selected_index,
                 tablespace,
+                report,
+                usage,
             }),
             source_origin,
             source,
@@ -587,6 +612,65 @@ impl super::Engine {
         }
     }
 
+    /// `ReindexRelationConcurrently`'s `VERBOSE` report for the table batch
+    /// just finished: each index, then the table with its usage, or for a
+    /// selected index the index with its usage.
+    fn report_reindexed_batch(
+        &self,
+        batch: &ReindexBatch,
+        txid: u32,
+        responder: &mut crate::pg::respond::Responder,
+    ) -> Result<(), crate::pg::wire::WireFull> {
+        let finished = &batch.replacements[batch.active_start..];
+        let Some(first) = finished.first() else {
+            return Ok(());
+        };
+        let usage = || {
+            crate::sql::eval::stash_diagnostic(
+                Some(crate::sql::eval::DiagnosticText::copy(
+                    crate::stack_format!(160, "{}.", batch.usage.show().as_str()).as_str(),
+                )),
+                None,
+            );
+        };
+        for replacement in finished {
+            let Some(index) = self.storage.index_visible_to(replacement.new_slot, txid) else {
+                continue;
+            };
+            if batch.report == ReindexReport::Index {
+                usage();
+            }
+            responder.info(
+                sqlstate::SUCCESSFUL_COMPLETION,
+                crate::stack_format!(
+                    192,
+                    "index \"{}.{}\" was reindexed",
+                    index.schema.as_str(),
+                    index.name_for(txid).as_str()
+                )
+                .as_str(),
+            )?;
+        }
+        let table = match batch.report {
+            ReindexReport::Silent | ReindexReport::Index => return Ok(()),
+            ReindexReport::Table => {
+                let table = self.storage.table_def(first.table, txid);
+                crate::stack_format!(160, "{}.{}", table.schema.as_str(), table.name.as_str())
+            }
+            ReindexReport::ToastTable => crate::stack_format!(
+                160,
+                "pg_toast.pg_toast_{}",
+                super::catalog::user_table_oid(&self.storage, first.table)
+            ),
+        };
+        usage();
+        responder.info(
+            sqlstate::SUCCESSFUL_COMPLETION,
+            crate::stack_format!(192, "table \"{}\" was reindexed", table.as_str()).as_str(),
+        )?;
+        Ok(())
+    }
+
     fn advance_reindex_command(
         &mut self,
         command: &mut Command,
@@ -599,7 +683,13 @@ impl super::Engine {
         }
         command.table = None;
         let batch = command.reindex.as_mut().expect("REINDEX continuation");
+        if batch.report != ReindexReport::Silent {
+            self.report_reindexed_batch(batch, txn.txid, responder)?;
+        }
+        // Reported: a continuation retried after a wait has nothing to repeat.
+        batch.active_start = batch.replacements.len();
         while batch.next_table < batch.tables.len() {
+            batch.usage = super::exec::resource_usage::ResourceUsage::start();
             let selected = batch.tables[batch.next_table];
             if !self.storage.table_slot_visible_to(selected.slot, txn.txid)
                 || self.storage.table(selected.slot).created_at() != selected.created_at
@@ -615,6 +705,7 @@ impl super::Engine {
                 selected.slot,
                 batch.selected_index,
                 batch.tablespace,
+                false,
                 arena,
                 responder,
             )? {

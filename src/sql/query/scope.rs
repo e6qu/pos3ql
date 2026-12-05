@@ -3400,14 +3400,23 @@ impl<'d> QueryScope<'d> {
                 })
         });
         let Some(slot) = slot else {
-            let error = match tref.schema {
-                Some(s) => sql_err!(
+            let error = match (
+                tref.schema,
+                super::super::catalog::named_relation(storage, txid, tref.schema, tref.table),
+            ) {
+                (_, Some(relation))
+                    if relation.kind.is_index()
+                        || relation.kind == super::super::catalog::RelationKind::CompositeType =>
+                {
+                    relation.open_error(tref.table)
+                }
+                (Some(s), _) => sql_err!(
                     sqlstate::UNDEFINED_TABLE,
                     "relation \"{}.{}\" does not exist",
                     s,
                     tref.table
                 ),
-                None => sql_err!(
+                (None, _) => sql_err!(
                     sqlstate::UNDEFINED_TABLE,
                     "relation \"{}\" does not exist",
                     tref.table

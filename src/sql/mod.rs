@@ -5,6 +5,7 @@ pub mod acl;
 pub mod array;
 pub mod ast;
 pub mod catalog;
+mod catalog_builtin_relations;
 mod catalog_image;
 mod catalog_metadata;
 pub mod catalog_node;
@@ -842,6 +843,87 @@ fn warn_maintenance_skipped(
         )
         .as_str(),
     )
+}
+
+/// What a maintenance command does with a relation it names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaintenanceVerb {
+    Vacuum,
+    Analyze,
+}
+
+/// The named targets a `VACUUM` or `ANALYZE` processes. As PostgreSQL's
+/// `expand_vacuum_rel` and `vacuum_rel` do, it skips with a warning a
+/// relation it cannot process. The built-in catalogs and TOAST tables are
+/// derived when read, so vacuuming them does nothing; their statistics, which
+/// PostgreSQL gathers, are not supported.
+fn maintainable_targets<'t>(
+    storage: &crate::storage::Storage,
+    targets: &[ast::MaintenanceTarget<'t>],
+    txid: u32,
+    verb: MaintenanceVerb,
+    analyze: bool,
+    responder: &mut Responder,
+) -> Result<Result<([ast::MaintenanceTarget<'t>; 64], usize), SqlError>, WireFull> {
+    use crate::sql::catalog::RelationKind as Kind;
+    let mut kept = [ast::MaintenanceTarget {
+        table: ast::QualName::bare(""),
+        columns: &[],
+        inheritance: ast::RelationInheritance::Descendants,
+    }; 64];
+    let mut count = 0usize;
+    for target in targets {
+        let relation = crate::sql::catalog::named_relation(
+            storage,
+            txid,
+            target.table.schema,
+            target.table.name,
+        );
+        if let Some(relation) = relation {
+            let table = matches!(
+                relation.kind,
+                Kind::Table | Kind::PartitionedTable | Kind::MaterializedView
+            ) || (verb == MaintenanceVerb::Analyze
+                && relation.kind == Kind::ForeignTable)
+                || (verb == MaintenanceVerb::Vacuum && relation.kind == Kind::Toast);
+            if !table {
+                responder.warning(
+                    sqlstate::WARNING,
+                    stack_format!(
+                        200,
+                        "skipping \"{}\" --- cannot {} non-tables or special system tables",
+                        target.table.name,
+                        match verb {
+                            MaintenanceVerb::Vacuum => "vacuum",
+                            MaintenanceVerb::Analyze => "analyze",
+                        }
+                    )
+                    .as_str(),
+                )?;
+                continue;
+            }
+            if relation.oid < crate::storage::FIRST_NORMAL_OBJECT_ID || relation.kind == Kind::Toast
+            {
+                if analyze {
+                    return Ok(Err(sql_err!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "analyzing built-in relation \"{}\" is not supported",
+                        target.table.name
+                    )));
+                }
+                continue;
+            }
+        }
+        let Some(slot) = kept.get_mut(count) else {
+            return Ok(Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "too many relations in a maintenance command"
+            )));
+        };
+        *slot = *target;
+        count += 1;
+    }
+    Ok(Ok((kept, count)))
 }
 
 /// How ANALYZE holds its relations' locks: all taken before it runs, or,
@@ -11875,7 +11957,7 @@ impl Engine {
         txid: u32,
     ) -> Result<(), SqlError> {
         for target in targets {
-            let root = exec::resolve_dml_table(&self.shared.storage, &target.table, txid)?;
+            let root = exec::resolve_utility_table(&self.shared.storage, &target.table, txid)?;
             for slot in 0..self.shared.storage.table_count() {
                 if !self.shared.storage.table_slot_visible_to(slot, txid)
                     || !self
@@ -11952,7 +12034,7 @@ impl Engine {
             return Ok(());
         }
         for target in targets {
-            let root = exec::resolve_dml_table(&self.shared.storage, &target.table, txid)?;
+            let root = exec::resolve_utility_table(&self.shared.storage, &target.table, txid)?;
             for slot in 0..self.shared.storage.table_count() {
                 if self.shared.storage.table_slot_visible_to(slot, txid)
                     && self
@@ -12098,7 +12180,7 @@ impl Engine {
             return Ok(total_rows);
         }
         for target in targets {
-            let root = exec::resolve_dml_table(&self.shared.storage, &target.table, txn.txid)?;
+            let root = exec::resolve_utility_table(&self.shared.storage, &target.table, txn.txid)?;
             let _maintenance = exec::MaintenancePath::enter(&self.shared.storage, txn.txid)?;
             for slot in 0..self.shared.storage.table_count() {
                 if !self.shared.storage.table_slot_visible_to(slot, txn.txid)
@@ -12260,7 +12342,7 @@ impl Engine {
             return Ok(());
         }
         for target in targets {
-            let root = exec::resolve_dml_table(&self.shared.storage, &target.table, txid)?;
+            let root = exec::resolve_utility_table(&self.shared.storage, &target.table, txid)?;
             for slot in 0..self.shared.storage.table_count() {
                 if slot == root
                     || (target.inheritance == ast::RelationInheritance::Descendants
@@ -12414,6 +12496,22 @@ impl Engine {
         } else {
             MaintenanceLocking::Held
         };
+        let (named, named_count) = match maintainable_targets(
+            &self.shared.storage,
+            targets,
+            txn.txid,
+            MaintenanceVerb::Vacuum,
+            options.analyze,
+            responder,
+        )? {
+            Ok(named) => named,
+            Err(error) => return Ok(Err(error)),
+        };
+        if !targets.is_empty() && named_count == 0 {
+            responder.command_complete("VACUUM")?;
+            return Ok(Ok(()));
+        }
+        let targets = &named[..named_count];
         let (kept, kept_count) = match self
             .lockable_maintenance_targets(targets, txn.txid, locking, mode, "vacuum", responder)?
         {
@@ -12475,6 +12573,22 @@ impl Engine {
         } else {
             MaintenanceLocking::Held
         };
+        let (named, named_count) = match maintainable_targets(
+            &self.shared.storage,
+            targets,
+            txn.txid,
+            MaintenanceVerb::Analyze,
+            true,
+            responder,
+        )? {
+            Ok(named) => named,
+            Err(error) => return Ok(Err(error)),
+        };
+        if !targets.is_empty() && named_count == 0 {
+            responder.command_complete("ANALYZE")?;
+            return Ok(Ok(()));
+        }
+        let targets = &named[..named_count];
         let (kept, kept_count) = match self.lockable_maintenance_targets(
             targets,
             txn.txid,
@@ -12536,11 +12650,11 @@ impl Engine {
         let mut kept_count = 0usize;
         for target in targets {
             if locking == MaintenanceLocking::SkipUnavailable {
-                let root = match exec::resolve_dml_table(&self.shared.storage, &target.table, txid)
-                {
-                    Ok(root) => root,
-                    Err(error) => return Ok(Err(error)),
-                };
+                let root =
+                    match exec::resolve_utility_table(&self.shared.storage, &target.table, txid) {
+                        Ok(root) => root,
+                        Err(error) => return Ok(Err(error)),
+                    };
                 if self.maintenance_permitted(root, txid) {
                     let mark = self.shared.storage.lock_mark();
                     let probe = self.shared.storage.lock_table(
@@ -12567,11 +12681,11 @@ impl Engine {
             let mut locked = 0usize;
             for index in 0..kept_count {
                 let target = kept[index];
-                let root = match exec::resolve_dml_table(&self.shared.storage, &target.table, txid)
-                {
-                    Ok(root) => root,
-                    Err(error) => return Ok(Err(error)),
-                };
+                let root =
+                    match exec::resolve_utility_table(&self.shared.storage, &target.table, txid) {
+                        Ok(root) => root,
+                        Err(error) => return Ok(Err(error)),
+                    };
                 if self.maintenance_permitted(root, txid) {
                     match self.maintenance_lock_available(root, txid, locking, mode) {
                         Ok(true) => {}
@@ -12925,7 +13039,8 @@ impl Engine {
         }
         let mut slots = [usize::MAX; parser::MAX_LOCK_TABLES];
         for (index, table) in tables.iter().enumerate() {
-            slots[index] = match exec::resolve_dml_table(&self.shared.storage, table, txn.txid) {
+            slots[index] = match exec::resolve_utility_table(&self.shared.storage, table, txn.txid)
+            {
                 Ok(slot) => slot,
                 Err(error) => return Ok(Err(error)),
             };
@@ -27915,6 +28030,7 @@ impl Engine {
                     name,
                     if_exists: *if_exists,
                     action: *action,
+                    tag: "ALTER SEQUENCE",
                 },
                 guc.seq_session(),
                 arena,
@@ -28073,14 +28189,18 @@ impl Engine {
                 name,
                 if_exists,
                 action,
-            } => exec::alter_index(
+            } => exec::alter_index_statement(
                 &self.shared.storage,
                 &self.shared.wal,
                 txn,
-                name,
-                *if_exists,
-                *action,
+                &mut self.dml_scratch,
+                exec::AlterIndexCommand {
+                    name,
+                    if_exists: *if_exists,
+                    action: *action,
+                },
                 arena,
+                guc.seq_session(),
                 responder,
             ),
             Stmt::AlterIndexesTablespace {
@@ -36144,7 +36264,6 @@ fn apply_wal_op(
             storage.replay_set_policy(
                 identity,
                 crate::storage::RecoveredPolicySpec {
-                    name: crate::storage::SqlName::parse(name)?,
                     table: table_slot,
                     command: crate::storage::PolicyCommandKind::from_code(command).ok_or_else(
                         || {
@@ -36156,6 +36275,7 @@ fn apply_wal_op(
                     )?,
                     permissive,
                     definition: crate::storage::PolicyDefinition {
+                        name: crate::storage::SqlName::parse(name)?,
                         using: using.map(crate::storage::policy_expression).transpose()?,
                         with_check: with_check
                             .map(crate::storage::policy_expression)
@@ -36192,7 +36312,7 @@ fn apply_wal_op(
                 || !policy.visible_to(0)
                 || policy.created_at != identity.created_at()
                 || usize::from(policy.table) != table_slot
-                || policy.name.as_str() != name
+                || policy.definition.name.as_str() != name
             {
                 return Err(sql_err!(
                     sqlstate::DATA_EXCEPTION,

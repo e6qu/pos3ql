@@ -15343,10 +15343,12 @@ fn concat<'a>(
         };
         return array_concat(coerce(l, l_unknown)?, coerce(r, r_unknown)?, arena);
     }
+    // `textanycat` and `anytextcat` take a side that converts implicitly to
+    // text: text, varchar, name, bpchar or "char".
     if !l_unknown
         && !r_unknown
-        && !matches!(l, Datum::Text(_) | Datum::Bpchar(_))
-        && !matches!(r, Datum::Text(_) | Datum::Bpchar(_))
+        && !matches!(l, Datum::Text(_) | Datum::Bpchar(_) | Datum::Char(_))
+        && !matches!(r, Datum::Text(_) | Datum::Bpchar(_) | Datum::Char(_))
     {
         return Err(sql_err!(
             sqlstate::UNDEFINED_FUNCTION,

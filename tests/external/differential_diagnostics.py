@@ -39,6 +39,21 @@ CATALOG_NAME_KEY = (
 )
 
 
+# A maintenance command's VERBOSE report shows resource usage (`pg_rusage_show`)
+# and CLUSTER's chosen scan. Both are the server's own figures and plan, so
+# they are masked on both sides; the rest of each report is compared.
+USAGE = re.compile(
+    r"CPU: user: [0-9]+\.[0-9]{2} s, system: [0-9]+\.[0-9]{2} s, elapsed: [0-9]+\.[0-9]{2} s"
+)
+CLUSTER_SCAN = re.compile(
+    r'^(clustering "[^"]*" using )(?:index scan on "[^"]*"|sequential scan and sort)$'
+)
+
+
+def mask_figures(text):
+    return CLUSTER_SCAN.sub(r"\1<scan>", USAGE.sub("CPU: <usage>", text))
+
+
 def mask_server_oids(message, name, text):
     if name == "detail" and message == CATALOG_NAME_KEY[0]:
         masked, count = CATALOG_NAME_KEY[1].subn(r"\1<relation oid>\2", text)
@@ -77,18 +92,18 @@ def normalize_diagnostics(stderr, diagnostics, copy_positions, *, input_diagnost
         record = {key: value for key, value in current.items()
                   if key not in ("message", "fields")}
         if diagnostics == "verbose":
-            record["message"] = "\n".join(current["message"])
+            record["message"] = mask_figures("\n".join(current["message"]))
             # A COPY line names the input line, column and value an error is about.
             copy_context = [line for line in current["fields"].get("context", [])
                             if line.startswith("COPY ")]
             if copy_context:
                 record["copy_context"] = copy_context
         elif diagnostics == "full":
-            record["message"] = "\n".join(current["message"])
+            record["message"] = mask_figures("\n".join(current["message"]))
             for name in FULL_FIELDS:
                 if name in current["fields"]:
-                    record[name] = mask_server_oids(
-                        record["message"], name, "\n".join(current["fields"][name]))
+                    record[name] = mask_figures(mask_server_oids(
+                        record["message"], name, "\n".join(current["fields"][name])))
         result.append(record)
 
     lines = stderr.split("\n")

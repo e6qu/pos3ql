@@ -3490,6 +3490,15 @@ impl<'a> Parser<'a> {
                 self.qual_name("policy table")?
             },
         };
+        if self.eat_ident("rename")? {
+            self.expect_ident("to")?;
+            return Ok(Stmt::AlterPolicy(crate::sql::ast::AlterPolicy {
+                identity,
+                action: crate::sql::ast::AlterPolicyAction::Rename(
+                    self.col_ident("new policy name")?,
+                ),
+            }));
+        }
         let roles = if self.eat_ident("to")? {
             Some(self.policy_roles()?)
         } else {
@@ -3508,9 +3517,11 @@ impl<'a> Parser<'a> {
         };
         Ok(Stmt::AlterPolicy(crate::sql::ast::AlterPolicy {
             identity,
-            roles,
-            using,
-            with_check,
+            action: crate::sql::ast::AlterPolicyAction::Change {
+                roles,
+                using,
+                with_check,
+            },
         }))
     }
 
@@ -3595,22 +3606,22 @@ impl<'a> Parser<'a> {
         }
         self.expect_ident("on")?;
         let table = self.qual_name("trigger table")?;
-        let referenced_table = if self.eat_ident("from")? {
+        // Only `CREATE CONSTRAINT TRIGGER`'s grammar has `FROM` and the
+        // deferrability clauses; on a plain trigger they are syntax errors.
+        let referenced_table = if constraint && self.eat_ident("from")? {
             Some(self.qual_name("referenced table")?)
         } else {
             None
         };
-        let mut timing_clause = false;
-        let constraint_timing = if self.eat_ident("not")? {
-            timing_clause = true;
+        let constraint_timing = if !constraint {
+            ConstraintTiming::NotDeferrable
+        } else if self.eat_ident("not")? {
             self.expect_ident("deferrable")?;
             ConstraintTiming::NotDeferrable
         } else {
             let deferrable = self.eat_ident("deferrable")?;
-            timing_clause |= deferrable;
             let mut initially_written = false;
             let initially = if self.eat_ident("initially")? {
-                timing_clause = true;
                 initially_written = true;
                 if self.eat_ident("deferred")? {
                     ConstraintMode::Deferred
@@ -3627,11 +3638,6 @@ impl<'a> Parser<'a> {
                 ConstraintTiming::NotDeferrable
             }
         };
-        if !constraint && (referenced_table.is_some() || timing_clause) {
-            return Err(
-                self.err_here("FROM and deferrability clauses require CREATE CONSTRAINT TRIGGER")
-            );
-        }
         let transition_tables = if self.eat_ident("referencing")? {
             let mut old = None;
             let mut new = None;
@@ -3675,24 +3681,8 @@ impl<'a> Parser<'a> {
         } else {
             crate::sql::ast::TriggerLevel::Statement
         };
-        if matches!(level, crate::sql::ast::TriggerLevel::Row)
-            && events[..event_count].contains(&TriggerEvent::Truncate)
-        {
-            return Err(self.err_here("TRUNCATE triggers must be FOR EACH STATEMENT"));
-        }
-        if matches!(timing, TriggerTiming::InsteadOf) {
-            if !matches!(level, crate::sql::ast::TriggerLevel::Row) {
-                return Err(self.err_here("INSTEAD OF triggers must be FOR EACH ROW"));
-            }
-            if events[..event_count].contains(&TriggerEvent::Truncate) {
-                return Err(self.err_here("INSTEAD OF triggers cannot have TRUNCATE events"));
-            }
-            if !update_columns.is_empty() {
-                return Err(self.err_here("INSTEAD OF triggers cannot have column lists"));
-            }
-        }
-        // Transition tables are checked once the relation is known, in
-        // PostgreSQL's CreateTrigger order.
+        // The trigger's type and transition tables are checked once the
+        // relation is known, in PostgreSQL's CreateTrigger order.
         // The condition stays a slice of the statement, so its analysis
         // errors carry their position.
         let when = self
@@ -3706,9 +3696,6 @@ impl<'a> Parser<'a> {
                 Ok(text)
             })
             .transpose()?;
-        if when.is_some() && matches!(timing, TriggerTiming::InsteadOf) {
-            return Err(self.err_here("INSTEAD OF triggers cannot have WHEN conditions"));
-        }
         self.expect_ident("execute")?;
         if !self.eat_ident("function")? && !self.eat_ident("procedure")? {
             return Err(self.syntax_error_here());

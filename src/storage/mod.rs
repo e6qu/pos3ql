@@ -12868,8 +12868,11 @@ pub(crate) fn policy_expression(source: &str) -> Result<StackStr<POLICY_EXPRESSI
     Ok(value)
 }
 
+/// A policy's name and expressions: what `ALTER POLICY` changes, versioned
+/// until its transaction commits.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PolicyDefinition {
+    pub(crate) name: SqlName,
     pub(crate) using: Option<StackStr<POLICY_EXPRESSION_MAX>>,
     pub(crate) with_check: Option<StackStr<POLICY_EXPRESSION_MAX>>,
 }
@@ -12886,7 +12889,6 @@ pub(crate) struct PendingPolicyDefinition {
 pub(crate) struct PolicyDef {
     pub(crate) database: DatabaseOid,
     pub(crate) created_at: u64,
-    pub(crate) name: SqlName,
     pub(crate) table: u16,
     pub(crate) command: PolicyCommandKind,
     pub(crate) permissive: bool,
@@ -12900,11 +12902,11 @@ impl PolicyDef {
     pub(crate) const EMPTY: Self = Self {
         database: DatabaseOid::POSTGRES,
         created_at: 0,
-        name: SqlName::EMPTY,
         table: u16::MAX,
         command: PolicyCommandKind::All,
         permissive: true,
         definition: PolicyDefinition {
+            name: SqlName::EMPTY,
             using: None,
             with_check: None,
         },
@@ -12922,11 +12924,15 @@ impl PolicyDef {
             .filter(|pending| pending.txid == txid)
             .map_or(self.definition, |pending| pending.definition)
     }
+
+    /// The name `txid` sees: a pending `ALTER POLICY ... RENAME` within it.
+    pub(crate) fn name_for(&self, txid: u32) -> SqlName {
+        self.definition_for(txid).name
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct PolicySpec<'a> {
-    pub(crate) name: SqlName,
     pub(crate) table: usize,
     pub(crate) command: PolicyCommandKind,
     pub(crate) permissive: bool,
@@ -12936,7 +12942,6 @@ pub(crate) struct PolicySpec<'a> {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RecoveredPolicySpec {
-    pub(crate) name: SqlName,
     pub(crate) table: usize,
     pub(crate) command: PolicyCommandKind,
     pub(crate) permissive: bool,
@@ -17256,6 +17261,8 @@ impl PathContext {
             {
                 Some("information_schema")
             }
+            // Name resolution found a TOAST table there.
+            Some("pg_toast") => Some("pg_toast"),
             Some(_) => None,
             None => self.entries().iter().find_map(|entry| match entry {
                 PathEntry::Catalog if crate::sql::catalog::is_catalog_relation(None, name) => {
@@ -17269,10 +17276,17 @@ impl PathContext {
                 {
                     Some("information_schema")
                 }
+                PathEntry::Toast if toast_name_shape(name) => Some("pg_toast"),
                 _ => None,
             }),
         }
     }
+}
+
+/// Whether `name` has a TOAST table's form, `pg_toast_` and its owner's OID.
+fn toast_name_shape(name: &str) -> bool {
+    name.strip_prefix("pg_toast_")
+        .is_some_and(|owner| !owner.is_empty() && owner.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 thread_local! {
@@ -17531,6 +17545,14 @@ pub(crate) struct IndexReplacement {
     pub new_slot: usize,
     pub new_created_at: u64,
     pub table: usize,
+}
+
+/// A table's rows counted under one snapshot.
+struct RelationCount {
+    rows: u64,
+    row_bytes: u64,
+    pages: u64,
+    generation: u64,
 }
 
 /// One command's hold on a specific table lifetime across internal commits.
@@ -26798,11 +26820,23 @@ impl Storage {
             })
     }
 
-    /// Whether `name` is a namespace `txid` sees, including the built-in
-    /// `pg_catalog`, `information_schema` and `pg_toast`.
+    /// Whether a written schema qualifier names a namespace `txid` sees, as
+    /// PostgreSQL's `LookupExplicitNamespace` decides: the built-in
+    /// `pg_catalog`, `information_schema` and `pg_toast`, `pg_temp` once the
+    /// session has its temporary schema, and a session's `pg_temp_N`.
     pub(crate) fn namespace_exists(&self, name: &str, txid: u32) -> bool {
-        matches!(name, "pg_catalog" | "information_schema" | "pg_toast")
-            || self.find_schema_visible(name, txid).is_some()
+        let temporary = |connection: i32| {
+            self.find_temporary_namespace(txid, |namespace| namespace.connection_id() == connection)
+                .is_some()
+        };
+        match name {
+            "pg_catalog" | "information_schema" | "pg_toast" => true,
+            "pg_temp" => temporary(self.current_connection_id()),
+            _ => match name.strip_prefix("pg_temp_").map(str::parse::<i32>) {
+                Some(Ok(connection)) => temporary(connection),
+                _ => self.find_schema_visible(name, txid).is_some(),
+            },
+        }
     }
 
     pub fn schema_def(&self, slot: usize) -> SchemaDef {
@@ -37314,6 +37348,10 @@ impl Storage {
         if qualifier.is_some() && crate::sql::catalog::is_catalog_relation(qualifier, name) {
             return Some(ResolvedRelation::Catalog);
         }
+        if qualifier == Some("pg_toast") {
+            return crate::sql::catalog::toast_relation_named(self, txid, name)
+                .map(|_| ResolvedRelation::Catalog);
+        }
         if let Some(schema) = qualifier {
             if schema == "pg_temp" {
                 return self
@@ -37343,7 +37381,11 @@ impl Storage {
                         return Some(ResolvedRelation::Catalog);
                     }
                 }
-                PathEntry::Toast => {}
+                PathEntry::Toast => {
+                    if crate::sql::catalog::toast_relation_named(self, txid, name).is_some() {
+                        return Some(ResolvedRelation::Catalog);
+                    }
+                }
                 PathEntry::Schema(slot) => {
                     let schema_name = self.schema_def_for(*slot as usize, txid).name;
                     if let Some(found) = self.relation_in(schema_name.as_str(), name, txid) {
@@ -39617,6 +39659,40 @@ impl Storage {
         txid: u32,
         arena: &Arena,
     ) -> Result<(), SqlError> {
+        let count = self.count_relation(table_slot, txid, arena)?;
+        let mut statistics = self.table_statistics(table_slot, 0);
+        statistics.valid = true;
+        statistics.rows = count.rows;
+        // VACUUM leaves every page all-visible.
+        statistics.pages = count.pages;
+        statistics.all_visible_pages = count.pages;
+        statistics.average_row_width = count
+            .row_bytes
+            .checked_div(count.rows)
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32;
+        statistics.analyzed_generation = count.generation;
+        self.write_relation_counts(table_slot, statistics, true)
+    }
+
+    /// The rows `txid` sees in `table_slot` and the heap pages PostgreSQL
+    /// would pack them into: `CLUSTER VERBOSE`'s figures.
+    pub(crate) fn relation_rows_and_pages(
+        &self,
+        table_slot: usize,
+        txid: u32,
+        arena: &Arena,
+    ) -> Result<(u64, u64), SqlError> {
+        let count = self.count_relation(table_slot, txid, arena)?;
+        Ok((count.rows, count.pages))
+    }
+
+    fn count_relation(
+        &self,
+        table_slot: usize,
+        txid: u32,
+        arena: &Arena,
+    ) -> Result<RelationCount, SqlError> {
         let _snapshot = self.analyze_snapshot();
         let definition = self.table_def(table_slot, txid);
         let mut schema = [ColType::Bool; MAX_COLUMNS];
@@ -39665,18 +39741,12 @@ impl Storage {
         })?;
         let generation = scan.publication_generation(self, table_slot)?;
         drop(scan);
-        let mut statistics = self.table_statistics(table_slot, 0);
-        statistics.valid = true;
-        statistics.rows = rows;
-        // VACUUM leaves every page all-visible.
-        statistics.pages = packing.pages();
-        statistics.all_visible_pages = packing.pages();
-        statistics.average_row_width = row_bytes
-            .checked_div(rows)
-            .unwrap_or(0)
-            .min(u64::from(u32::MAX)) as u32;
-        statistics.analyzed_generation = generation;
-        self.write_relation_counts(table_slot, statistics, true)
+        Ok(RelationCount {
+            rows,
+            row_bytes,
+            pages: packing.pages(),
+            generation,
+        })
     }
 
     /// Rebuilds statistics from current committed data and all own changes,
@@ -52871,7 +52941,7 @@ impl Storage {
 
     pub(crate) fn policy_slot_on(&self, table: usize, name: &str, txid: u32) -> Option<usize> {
         self.policies_for_table(table, txid)
-            .find_map(|(slot, policy)| (policy.name.as_str() == name).then_some(slot))
+            .find_map(|(slot, policy)| (policy.name_for(txid).as_str() == name).then_some(slot))
     }
 
     pub(crate) fn create_policy(
@@ -52919,12 +52989,12 @@ impl Storage {
             policy.database == current_database()
                 && policy.visible_to(txid)
                 && policy.table == table
-                && policy.name == spec.name
+                && policy.name_for(txid) == spec.definition.name
         }) {
             return Err(sql_err!(
                 sqlstate::DUPLICATE_OBJECT,
                 "policy \"{}\" for table already exists",
-                spec.name.as_str()
+                spec.definition.name.as_str()
             ));
         }
         let Some(slot) = catalog
@@ -52957,7 +53027,6 @@ impl Storage {
         owners.catalog.definitions[slot] = PolicyDef {
             database: current_database(),
             created_at,
-            name: spec.name,
             table,
             command: spec.command,
             permissive: spec.permissive,
@@ -53025,7 +53094,11 @@ impl Storage {
         let prior = current.pending_definition;
         if let Some(pending) = prior.filter(|pending| pending.txid != txid) {
             drop(owners);
-            return Err(self.catalog_ddl_wait_error(txid, pending.txid, selected.name.as_str()));
+            return Err(self.catalog_ddl_wait_error(
+                txid,
+                pending.txid,
+                selected.definition.name.as_str(),
+            ));
         }
         let previous = prior.map(|pending| pending.dependency_slot);
         let dependency_slot = owners.allocate_query_image(
@@ -53261,8 +53334,7 @@ impl Storage {
                 || current.created_at != identity.created_at()
                 || current.ddl_state != CatalogDdlState::Present
                 || current.pending_definition.is_some()
-                || current.table != table
-                || current.name != spec.name))
+                || current.table != table))
             || catalog
                 .definitions
                 .iter()
@@ -53272,7 +53344,8 @@ impl Storage {
                         && policy.database == current_database()
                         && policy.ddl_state != CatalogDdlState::Absent
                         && (policy.created_at == identity.created_at()
-                            || (policy.table == table && policy.name == spec.name))
+                            || (policy.table == table
+                                && policy.definition.name == spec.definition.name))
                 })
         {
             return Err(sql_err!(
@@ -53295,7 +53368,6 @@ impl Storage {
         owners.catalog.definitions[slot] = PolicyDef {
             database: current_database(),
             created_at,
-            name: spec.name,
             table,
             command: spec.command,
             permissive: spec.permissive,
@@ -59389,7 +59461,7 @@ impl Storage {
     /// collation: a missing schema first, then the qualified name.
     pub(crate) fn collation_miss(&self, schema: Option<&str>, name: &str, txid: u32) -> SqlError {
         match schema {
-            Some(schema) if !crate::sql::type_name_miss::type_schema_exists(self, txid, schema) => {
+            Some(schema) if !self.namespace_exists(schema, txid) => {
                 sql_err!(
                     sqlstate::INVALID_SCHEMA_NAME,
                     "schema \"{}\" does not exist",

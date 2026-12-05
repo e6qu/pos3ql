@@ -1498,6 +1498,87 @@ fn concurrent_reindex_replaces_backing_indexes_and_publishes_before_sync() {
 }
 
 #[test]
+fn reindex_table_of_a_user_toast_table_rebuilds_its_index_and_reports_verbose() {
+    let config = config("reindex-user-toast", crate::config::TransactionMode::Mvcc);
+    let mut budget = crate::sql::test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = Conn::new(&config, &mut budget).unwrap();
+    session.id = 1;
+    session.enter_ready_for_tests(&engine);
+    query(
+        &mut session,
+        &mut engine,
+        "CREATE TABLE toast_owner(id integer, value text); INSERT INTO toast_owner VALUES(1,'x')",
+    );
+    let toast = first_row(&query(
+        &mut session,
+        &mut engine,
+        "SELECT reltoastrelid::regclass::text FROM pg_class WHERE relname='toast_owner'",
+    ));
+    let toast_index = || {
+        format!(
+            "SELECT i.indexrelid FROM pg_index i WHERE i.indrelid='{toast}'::regclass AND i.indisvalid"
+        )
+    };
+    let before = first_row(&query(&mut session, &mut engine, &toast_index()));
+    let index_name = format!("{}_index", toast.trim_start_matches("pg_toast."));
+    let blocking = query(
+        &mut session,
+        &mut engine,
+        &format!("REINDEX (VERBOSE) TABLE {toast}"),
+    );
+    let text = String::from_utf8_lossy(&blocking);
+    assert!(
+        text.contains(&format!("index \"{index_name}\" was reindexed")),
+        "{text}"
+    );
+    assert!(text.contains("CPU: user: "), "{text}");
+    assert_eq!(
+        first_row(&query(&mut session, &mut engine, &toast_index())),
+        before
+    );
+    let concurrent = query(
+        &mut session,
+        &mut engine,
+        &format!("REINDEX (VERBOSE) TABLE CONCURRENTLY {toast}"),
+    );
+    let text = String::from_utf8_lossy(&concurrent);
+    assert!(
+        text.contains(&format!("index \"pg_toast.{index_name}\" was reindexed")),
+        "{text}"
+    );
+    // `ReindexRelationConcurrently` names the relation it was given.
+    assert!(
+        text.contains(&format!("table \"{toast}\" was reindexed")),
+        "{text}"
+    );
+    // A concurrent rebuild replaces the index with a new one of the same name.
+    assert_ne!(
+        first_row(&query(&mut session, &mut engine, &toast_index())),
+        before
+    );
+    for (sql, moved) in [
+        (
+            format!("REINDEX (TABLESPACE pg_default) TABLE {toast}"),
+            index_name.clone(),
+        ),
+        (
+            format!("REINDEX (TABLESPACE pg_default) TABLE CONCURRENTLY {toast}"),
+            toast.trim_start_matches("pg_toast.").to_owned(),
+        ),
+    ] {
+        let mut payload = sql.into_bytes();
+        payload.push(0);
+        let response = message(&mut session, &mut engine, wire::FMSG_QUERY, &payload, true);
+        let text = String::from_utf8_lossy(&response);
+        assert!(
+            text.contains(&format!("cannot move system relation \"{moved}\"")),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn reindex_tablespace_moves_user_indexes_and_preserves_toast_placement() {
     for mode in [
         crate::config::TransactionMode::Mvcc,

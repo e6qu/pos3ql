@@ -101,7 +101,8 @@ def delayed_writer_probe():
                 sql_while_control_waits("SELECT 42", ["42"])
                 assert request("GET", "/livez")[0] == 200
                 assert request("GET", "/capacity")[0] == 200
-                assert observed.read_text(encoding="ascii") == "1", "waiting checks must share the probe"
+                count = observed.read_text(encoding="ascii")
+                assert count == "1", f"waiting checks must share the probe; it ran {count!r} times"
             finally:
                 gate.unlink(missing_ok=True)
             status, body = read_response(held)

@@ -43,8 +43,8 @@ impl ViewWrite {
 
 /// Why PostgreSQL's `view_query_is_auto_updatable` rejects a view, in the
 /// order it checks them.
-#[derive(Clone, Copy)]
-pub(super) enum NotAutoUpdatable {
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum NotAutoUpdatable {
     Distinct,
     GroupBy,
     Having,
@@ -95,7 +95,7 @@ impl NotAutoUpdatable {
     }
 
     /// PostgreSQL's `rewriteTargetView` and `DefineView` errors.
-    fn error(self, write: ViewWrite, view: &str) -> SqlError {
+    pub(crate) fn error(self, write: ViewWrite, view: &str) -> SqlError {
         let detail = self.detail();
         let (state, hint) = match write {
             ViewWrite::Insert => (

@@ -1706,6 +1706,21 @@ pub(super) fn definition(name: &str, information_schema: bool) -> Option<SynthDe
     })
 }
 
+/// A TOAST table's columns. pos3ql never moves a value out of line, so every
+/// TOAST table is empty.
+pub(super) fn toast_definition(name: &str) -> SynthDef<'_> {
+    SynthDef {
+        schema: "pg_toast",
+        name,
+        columns: &[
+            ("chunk_id", ColType::Oid),
+            ("chunk_seq", ColType::Int4),
+            ("chunk_data", ColType::Bytea),
+        ],
+        relation: None,
+    }
+}
+
 pub(super) fn require(name: &str, information_schema: bool) -> SynthDef<'_> {
     definition(name, information_schema).expect("implemented catalog has a schema")
 }

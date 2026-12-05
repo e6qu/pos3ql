@@ -556,6 +556,13 @@ jobs:
           print('PostgreSQL type input/output identifiers and names match generated metadata')
           PY
 
+      - name: Verify generated PostgreSQL built-in relations
+        if: matrix.run_core == '1'
+        run: |
+          python3 tools/generate-pg18-builtin-relations.py \
+            --dsn "host=127.0.0.1 port=5432 user=postgres dbname=postgres" \
+            --mode check --output src/sql/catalog_builtin_relations.rs
+
       - name: Install SQL extension oracle fixtures
         if: matrix.run_fast == '1'
         run: |

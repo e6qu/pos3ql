@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 12 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 10 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -546,16 +546,65 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [ ] The `$n` context at a call of a polymorphic SQL function or one created
   with `check_function_bodies = off` lacks PostgreSQL's `QUERY:`, caret and
   `SQL function "f" during inlining` (or `statement 1`) line.
-- [ ] `"char"` concatenation: `text || "char"`, `"char" || text`, `varchar
-  || "char"` and `"char" || name` are ambiguous (`42725`) in PostgreSQL and
-  `"char" || "char"` too; pos3ql concatenates them (or gives `42883`).
-  Typed `||` over an empty table (`SELECT a || a FROM ee`, `a int`) is
-  checked only when a row runs.
-- [ ] `pg_temp` before the session's temporary schema exists: `DROP RULE IF
-  EXISTS rr ON pg_temp.nope_t` skips with `schema "pg_temp" does not exist`.
-- [ ] `ALTER POLICY ... RENAME TO` (a syntax error today), and `pg_toast`
-  relations, which a rule or trigger names (`CREATE RULE` on
-  `pg_toast.pg_toast_1255` is `42809` in PostgreSQL, `42P01` here).
+- [x] Typed `||` resolves through PostgreSQL's operator candidate selection
+  before any row runs: `text || "char"`, `"char" || text`, `varchar ||
+  "char"`, `"char" || name` and `"char" || "char"` are ambiguous (`42725`),
+  `integer || integer` is missing (`42883`) over an empty table too, and
+  `"char" || 1` concatenates through `textanycat`. Fixture 1113.
+- [x] A utility statement's relation lookup follows `RangeVarGetRelid`: a
+  qualifier naming no schema is `3F000` for `CREATE INDEX`, `COMMENT`,
+  `ALTER TABLE|INDEX|SEQUENCE|VIEW|MATERIALIZED VIEW|FOREIGN TABLE`,
+  `TRUNCATE`, `VACUUM`, `ANALYZE`, `LOCK`, `GRANT`, `REFRESH`, `COPY`,
+  `CREATE STATISTICS`, `LIKE`, `INHERITS` and `PARTITION OF` (a query or
+  data change keeps `42P01`); `DROP ... IF EXISTS` skips with the schema's
+  notice; `pg_temp` names the session's temporary schema only once it has
+  one, for routines and types too; `ALTER INDEX` reports a missing index as a
+  relation; `CREATE TABLE` and `LIKE` position their errors. A plain
+  `CREATE TRIGGER` with `FROM` or a deferrability clause is a syntax error.
+  Fixture 1113.
+- [x] `ALTER POLICY ... RENAME TO`: the name is part of the policy's
+  versioned definition, so a rename commits, rolls back, prepares and
+  recovers with the transaction; a taken name is checked before a missing
+  policy. Fixture 1113.
+- [x] `pg_toast` relations: the built-in catalogs' 39 TOAST tables and 163
+  built-in indexes are `pg_class`, `pg_attribute`, `pg_index` and
+  `pg_constraint` rows with initdb's `pg_depend` rows, `pg_get_indexdef`,
+  `relisshared`, `reltablespace` and `reltoastrelid`, all generated from the
+  pinned image by `generate-pg18-builtin-relations.py`. A `pg_toast` name
+  resolves, a table's own TOAST table included; a TOAST table reads as empty,
+  since pos3ql keeps long values its own way. Fixture 1114.
+- [x] Statements name the kind of relation they meet, as PostgreSQL does:
+  `cannot open relation` for an index or composite type read as a table;
+  `CheckValidResultRel` for writes (`cannot change sequence`, `TOAST
+  relation`, `materialized view`, `cannot execute MERGE on relation`); a
+  system view's write refusal from `view_query_is_auto_updatable`
+  (generated per view); `42501` for system catalogs, their indexes and every
+  TOAST relation in `DROP`, `ALTER TABLE|INDEX|SEQUENCE`, `TRUNCATE`,
+  `CREATE INDEX|STATISTICS|POLICY|RULE|TRIGGER` and `ALTER ... INHERIT`; each
+  statement's wrong-kind error (`DROP` with its hint, `ALTER action ...
+  cannot be performed`, `is a composite type`, `cannot create index on`,
+  `cannot define statistics for`, `cannot have triggers|rules`, `invalid in
+  LIKE clause`, `inherited relation ... is not a table`, `is not a table or
+  materialized view`, `cannot copy from view|non-table relation`); `ALTER
+  TABLE` and `ALTER INDEX ... RENAME` rename an index, sequence, view or
+  materialized view, `ALTER TABLE ... OWNER` on an index warns; `REINDEX`
+  of a built-in catalog or TOAST table succeeds and notes a table with no
+  index; `VACUUM` and `ANALYZE` skip non-tables with PostgreSQL's warning;
+  comments on built-in relations are kept. Trigger type checks follow the
+  relation's (`0A000`). Fixture 1114.
+- [ ] `LIKE` of a view or composite type (`0A000` today; PostgreSQL copies
+  their columns).
+- [x] `CLUSTER` reads PostgreSQL's option list (`CLUSTER (VERBOSE) t`) and
+  `CLUSTER index ON table`; `USING` takes an unqualified index name and a
+  missing one is `index "i" for table "t" does not exist`. A partitioned table
+  clusters each leaf partition, warning about a leaf the user cannot
+  maintain; `ALTER TABLE ... CLUSTER ON` a partitioned index and an invalid
+  index give PostgreSQL's errors. `CLUSTER VERBOSE` and `REINDEX (VERBOSE)`
+  report each table and index in PostgreSQL's layout with pos3ql's own usage
+  figures. `REINDEX TABLE` of a user table's TOAST table rebuilds its index;
+  of a built-in relation with `TABLESPACE` it is `cannot move system
+  relation`. `REINDEX SCHEMA CONCURRENTLY` reports no table without indexes.
+  Fixture 1115.
 - [x] `DROP` messages: casts, operator classes and families, extensions,
   policies, triggers, rules, indexes and `DROP OWNED` describe dependents
   through the `pg_depend` walk, and `pg_event_trigger_dropped_objects` lists
@@ -1213,8 +1262,12 @@ describes current behavior.
 - [ ] Built-in objects that PostgreSQL lets a superuser change: `ALTER
   CONVERSION` of a built-in conversion (rename, owner, schema), and `CREATE
   RULE`, `ALTER RULE ... RENAME` and `DROP RULE` (`pg_settings_u`,
-  `pg_settings_n`) on system views. These need a durable record of changed
-  built-in rows; `0A000` today. `pg_class` and the other system catalogs
+  `pg_settings_n`) on system views; rows of system catalogs (`INSERT`,
+  `UPDATE`, `DELETE`, `MERGE`, `COPY FROM`) and of the three automatically
+  updatable system views; `DROP`, `ALTER ... RENAME|OWNER` and `LIKE` or
+  `INHERITS` of a system view or other built-in relation; `CLUSTER ... USING`
+  a built-in index; `ANALYZE` of a built-in relation (its statistics). These
+  need a durable record of changed built-in rows; `0A000` today. `pg_class` and the other system catalogs
   refuse rules as PostgreSQL does (`42501`), and a view's `_RETURN` rule gives
   `2BP01`.
 - [ ] information_schema views pos3ql lists in the catalogs but does not read
@@ -1226,7 +1279,8 @@ describes current behavior.
   `udt_privileges`, `user_defined_types`, `view_routine_usage` and the five
   `_pg_foreign_*`/`_pg_user_mappings` views.
 - [ ] `ANALYZE VERBOSE` and `VACUUM VERBOSE` reports (pos3ql's own figures in
-  PostgreSQL's message layout). Maintenance option validation and table
+  PostgreSQL's message layout, as `CLUSTER VERBOSE` and `REINDEX (VERBOSE)`
+  give them). Maintenance option validation and table
   selection are covered by `1013` and `1015`.
 
 **Logical replication and postgres_fdw**

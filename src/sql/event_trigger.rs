@@ -2321,11 +2321,12 @@ fn primary_object(
         ObjectRef::Policy(slot) => {
             let policy = storage.policy(slot);
             let table = storage.table_def(usize::from(policy.table), txid);
+            let name = policy.name_for(txid);
             let mut identity = EventIdentity::new();
             write!(
                 identity,
                 "{} on {}",
-                identifier(policy.name.as_str()).as_str(),
+                identifier(name.as_str()).as_str(),
                 qualified(table.schema.as_str(), table.name.as_str())?.as_str()
             )
             .map_err(|_| graph_full())?;
@@ -2334,13 +2335,13 @@ fn primary_object(
                 crate::storage::policy_oid(&policy),
                 "policy",
                 Some(table.schema.as_str()),
-                Some(policy.name.as_str()),
+                Some(name.as_str()),
                 identity,
                 false,
             );
             object.address_names[0] = StackStr::from_str(table.schema.as_str());
             object.address_names[1] = StackStr::from_str(table.name.as_str());
-            object.address_names[2] = StackStr::from_str(policy.name.as_str());
+            object.address_names[2] = StackStr::from_str(name.as_str());
             object.address_name_count = 3;
             object
         }
@@ -2632,7 +2633,7 @@ pub(crate) fn catalog_object_address(
             }
         };
         if let Some(schema) = schema
-            && !crate::sql::type_name_miss::type_schema_exists(storage, txid, schema)
+            && !storage.namespace_exists(schema, txid)
         {
             return Err(sql_err!(
                 sqlstate::INVALID_SCHEMA_NAME,

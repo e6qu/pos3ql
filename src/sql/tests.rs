@@ -39168,7 +39168,8 @@ fn catalog_indexes_and_constraints_for_psql_d() {
         &mut e,
         &mut b,
         &mut t,
-        "SELECT conname FROM pg_constraint WHERE contype = 'u' ORDER BY conname",
+        "SELECT conname FROM pg_constraint \
+         WHERE contype = 'u' AND connamespace <> 'pg_catalog'::regnamespace ORDER BY conname",
     ));
     assert_eq!(uq, ["child_email_key"], "unique constraints: {uq:?}");
 

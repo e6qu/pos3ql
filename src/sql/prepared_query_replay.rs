@@ -366,6 +366,7 @@ pub(super) fn stage_query_record(
             let command =
                 PolicyCommandKind::from_code(*command).ok_or_else(|| invalid("policy command"))?;
             let definition = PolicyDefinition {
+                name: SqlName::parse(name)?,
                 using: using.map(policy_expression).transpose()?,
                 with_check: with_check.map(policy_expression).transpose()?,
             };
@@ -408,7 +409,6 @@ pub(super) fn stage_query_record(
                     || !current.visible_to(txid)
                     || current.created_at != identity.created_at()
                     || usize::from(current.table) != table
-                    || current.name.as_str() != *name
                     || current.command != command
                     || current.permissive != *permissive
                 {
@@ -427,7 +427,6 @@ pub(super) fn stage_query_record(
                 let slot = storage.restore_prepared_policy(
                     *identity,
                     PolicySpec {
-                        name: SqlName::parse(name)?,
                         table,
                         command,
                         permissive: *permissive,
@@ -458,7 +457,7 @@ pub(super) fn stage_query_record(
                 || !current.visible_to(txid)
                 || current.created_at != identity.created_at()
                 || usize::from(current.table) != table
-                || current.name.as_str() != *name
+                || current.name_for(txid).as_str() != *name
             {
                 return Err(invalid("policy lifetime"));
             }

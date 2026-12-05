@@ -5371,7 +5371,7 @@ def test_constraint_trigger_savepoint_and_partition_clone_over_raw_wire():
     )
     clone_rows = simple_query(
         s,
-        "SELECT c.relname || ':' || t.tgenabled FROM pg_trigger t "
+        "SELECT c.relname || ':' || t.tgenabled::text FROM pg_trigger t "
         "JOIN pg_class c ON c.oid = t.tgrelid WHERE t.tgname = 'wire_clone_after' "
         "ORDER BY c.relname",
     )

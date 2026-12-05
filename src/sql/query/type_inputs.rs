@@ -975,6 +975,33 @@ impl<'storage, 'v, 'callback> Walker<'storage, 'v, 'callback> {
         Ok(())
     }
 
+    /// Converts a `MERGE` action's `WHEN` condition after checking it
+    /// reads only what its action sees, as PostgreSQL's analysis does.
+    fn merge_condition<'a>(
+        &mut self,
+        statement: &'a Stmt<'a>,
+        when: ast::MergeWhen<'a>,
+        columns: &dyn ColTypeResolver,
+        row: &dyn ColumnLookup<'a>,
+        outer: Option<&dyn ColumnLookup<'a>>,
+    ) -> Result<(), SqlError>
+    where
+        'storage: 'a,
+    {
+        let (Stmt::Merge(merge), Some(condition)) = (statement, when.condition()) else {
+            return Ok(());
+        };
+        super::dependencies::check_merge_condition(
+            merge,
+            when,
+            self.storage,
+            self.txid,
+            self.arena,
+            outer.map(|outer| outer as &dyn ColumnLookup<'_>),
+        )?;
+        self.expression(condition, columns, row)
+    }
+
     fn expression<'a>(
         &mut self,
         expression: &Expr<'a>,
@@ -1879,6 +1906,14 @@ impl<'storage, 'v, 'callback> Walker<'storage, 'v, 'callback> {
             }
             _ => {}
         }
+        // PostgreSQL analyses each MERGE WHEN clause's condition before its
+        // action, so their literals convert (and raise notices) in that order.
+        let whens = match statement {
+            Stmt::Merge(merge) => merge.whens,
+            _ => &[],
+        };
+        let mut conditions_done = 0usize;
+        let mut groups_done = 0usize;
         super::dependencies::visit_resolved_dml_assignment_inputs(
             statement,
             storage,
@@ -1888,6 +1923,20 @@ impl<'storage, 'v, 'callback> Walker<'storage, 'v, 'callback> {
             &scope,
             true,
             &mut |group, assignment_columns| {
+                if !whens.is_empty() {
+                    // Each group is the next WHEN action that has inputs.
+                    let when = whens
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, when)| merge_action_has_inputs(when.action()))
+                        .nth(groups_done)
+                        .map_or(whens.len(), |(index, _)| index + 1);
+                    groups_done += 1;
+                    for when in &whens[conditions_done.min(when)..when] {
+                        self.merge_condition(statement, *when, &columns, &row, outer)?;
+                    }
+                    conditions_done = conditions_done.max(when);
+                }
                 let row = MetadataOnly {
                     row: &row,
                     columns: assignment_columns,
@@ -1919,6 +1968,9 @@ impl<'storage, 'v, 'callback> Walker<'storage, 'v, 'callback> {
                 Ok(())
             },
         )?;
+        for when in &whens[conditions_done.min(whens.len())..] {
+            self.merge_condition(statement, *when, &columns, &row, outer)?;
+        }
         let filter = match statement {
             Stmt::Update(update) => update.where_clause,
             Stmt::Delete(delete) => delete.where_clause,
@@ -2024,5 +2076,14 @@ impl<'a> ColumnLookup<'a> for RemoteCtid<'_> {
     fn column_type_oid(&self, qualifier: Option<&str>, name: &str) -> Option<i32> {
         self.reads(qualifier, name)
             .then_some(crate::sql::types::oid::TID)
+    }
+}
+
+/// Whether a MERGE action has assignments or values that analysis converts.
+fn merge_action_has_inputs(action: ast::MergeActionRef<'_>) -> bool {
+    match action {
+        ast::MergeActionRef::Update(assignments) => !assignments.is_empty(),
+        ast::MergeActionRef::Insert { values, .. } => !values.is_empty(),
+        ast::MergeActionRef::Delete | ast::MergeActionRef::DoNothing => false,
     }
 }

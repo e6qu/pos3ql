@@ -56,6 +56,46 @@ fn assert_reports(engine: &mut Engine, budget: &mut Budget, cases: &[(&str, &[&s
 }
 
 #[test]
+fn literal_conversion_notices_are_raised_once_where_written() {
+    with_engine("literal-conversion-notices", |engine, budget| {
+        run_with(
+            engine,
+            budget,
+            "CREATE TABLE nq (q tsquery, a int); INSERT INTO nq VALUES ('a', 1), ('b', 2); \
+             CREATE VIEW nv AS SELECT ''::tsquery AS q",
+        );
+        let notice = "N|C=00000|M=text-search query doesn't contain lexemes: \"\"";
+        let at = |position: &str| format!("{notice}|{position}");
+        let where_once = at("P=28");
+        let insert_select = at("P=27");
+        let before_fold = at("P=29");
+        let procedural =
+            at("W=PL/pgSQL function inline_code_block line 1 at PERFORM|p=8|q=SELECT ''::tsquery");
+        assert_reports(
+            engine,
+            budget,
+            &[
+                // Converted once at analysis, not per row.
+                ("SELECT a FROM nq WHERE q = '' ORDER BY a", &[&where_once]),
+                (
+                    "INSERT INTO nq (q) SELECT '' FROM generate_series(1, 2)",
+                    &[&insert_select],
+                ),
+                // The notice precedes the folding error.
+                (
+                    "UPDATE nq SET a = 1/0 WHERE ''::tsquery IS NOT NULL",
+                    &[&before_fold, "E|C=22012|M=division by zero"],
+                ),
+                // A stored view's constant was converted when it was made.
+                ("SELECT * FROM nv", &[]),
+                // A PL/pgSQL statement's literal is positioned in its query.
+                ("DO $$ BEGIN PERFORM ''::tsquery; END $$", &[&procedural]),
+            ],
+        );
+    });
+}
+
+#[test]
 fn constraint_violations_report_postgresql_detail_and_objects() {
     with_engine("constraint-violation-fields", |engine, budget| {
         run_with(
@@ -1400,5 +1440,202 @@ fn routine_kinds_hints_and_sql_function_context_follow_postgresql() {
                 ),
             ],
         );
+    });
+}
+
+/// A `$n` above a routine's parameters fails parse analysis at its `$`: a
+/// SQL function's at `CREATE` (with no `SQL function` context line once the
+/// cursor points into the statement), a PL/pgSQL statement's before it reads
+/// a row. A literal inside a cast `ARRAY[...]` converts where it is written.
+#[test]
+fn parameters_beyond_a_routine_and_array_literals_are_positioned() {
+    with_engine("routine-parameter-positions", |engine, budget| {
+        assert_reports(
+            engine,
+            budget,
+            &[
+                (
+                    "CREATE FUNCTION g2(integer) RETURNS integer LANGUAGE sql AS 'SELECT $1 + $2'",
+                    &["E|C=42P02|M=there is no parameter $2|P=74"],
+                ),
+                (
+                    "CREATE FUNCTION g4(integer) RETURNS integer LANGUAGE sql BEGIN ATOMIC SELECT $2; END",
+                    &["E|C=42P02|M=there is no parameter $2|P=78"],
+                ),
+                (
+                    "CREATE PROCEDURE g5(integer) LANGUAGE sql AS 'SELECT 1 WHERE $5 > 0'",
+                    &["E|C=42P02|M=there is no parameter $5|P=62"],
+                ),
+                (
+                    "CREATE FUNCTION g6(anyelement) RETURNS integer LANGUAGE sql AS 'SELECT $2'",
+                    &[],
+                ),
+                ("CREATE TABLE pt(a integer)", &[]),
+                (
+                    "CREATE FUNCTION pp(integer) RETURNS void LANGUAGE plpgsql \
+                     AS $$BEGIN UPDATE pt SET a = $3; END$$",
+                    &[],
+                ),
+                (
+                    "SELECT pp(1)",
+                    &[
+                        "E|C=42P02|M=there is no parameter $3|W=PL/pgSQL function pp(integer) line 1 at SQL statement|p=19|q=UPDATE pt SET a = $3",
+                    ],
+                ),
+                (
+                    "CREATE PROCEDURE cpp(x integer) LANGUAGE plpgsql AS $$BEGIN END$$",
+                    &[],
+                ),
+                (
+                    "DO $$BEGIN CALL cpp((SELECT nope FROM pg_class LIMIT 1)); END$$",
+                    &[
+                        "E|C=0A000|M=cannot use subquery in CALL argument|W=PL/pgSQL function inline_code_block line 1 at CALL|p=10|q=CALL cpp((SELECT nope FROM pg_class LIMIT 1))",
+                    ],
+                ),
+                (
+                    "DO $$BEGIN CALL cpp((SELECT 1/0)); END$$",
+                    &[
+                        "E|C=0A000|M=cannot use subquery in CALL argument|W=PL/pgSQL function inline_code_block line 1 at CALL|p=10|q=CALL cpp((SELECT 1/0))",
+                    ],
+                ),
+                (
+                    "SELECT ARRAY['', 'a']::tsquery[]",
+                    &["N|C=00000|M=text-search query doesn't contain lexemes: \"\"|P=14"],
+                ),
+            ],
+        );
+    });
+}
+
+/// `DROP RULE|TRIGGER|POLICY` look their object up on whatever relation is
+/// named, as PostgreSQL's `get_object_address` does: a missing schema is
+/// `3F000`, a missing relation `42P01`, and `IF EXISTS` skips each with
+/// `owningrel_does_not_exist_skipping`'s notice, naming the relation as
+/// written. A system view's rules keep their names.
+#[test]
+fn owning_relations_of_dropped_rules_triggers_and_policies_follow_postgresql() {
+    with_engine("owning-relation-lookups", |engine, budget| {
+        run_with(
+            engine,
+            budget,
+            "CREATE TABLE rt (a int); CREATE VIEW rv AS SELECT a FROM rt",
+        );
+        let mut cases: Vec<(String, Vec<String>)> = Vec::new();
+        for (kind, object) in [
+            ("RULE", "rule"),
+            ("TRIGGER", "trigger"),
+            ("POLICY", "policy"),
+        ] {
+            let skip = |relation: &str| {
+                vec![format!(
+                    "N|C=00000|M={object} \"x\" for relation \"{relation}\" does not exist, skipping"
+                )]
+            };
+            cases.extend([
+                (
+                    format!("DROP {kind} IF EXISTS x ON nope_s.nope_t"),
+                    vec!["N|C=00000|M=schema \"nope_s\" does not exist, skipping".to_owned()],
+                ),
+                (
+                    format!("DROP {kind} IF EXISTS x ON public.nope_t"),
+                    vec![
+                        "N|C=00000|M=relation \"public.nope_t\" does not exist, skipping"
+                            .to_owned(),
+                    ],
+                ),
+                (
+                    format!("DROP {kind} IF EXISTS x ON nope_t"),
+                    vec!["N|C=00000|M=relation \"nope_t\" does not exist, skipping".to_owned()],
+                ),
+                (
+                    format!("DROP {kind} x ON nope_s.nope_t"),
+                    vec!["E|C=3F000|M=schema \"nope_s\" does not exist".to_owned()],
+                ),
+                (
+                    format!("DROP {kind} x ON public.nope_t"),
+                    vec!["E|C=42P01|M=relation \"public.nope_t\" does not exist".to_owned()],
+                ),
+                (
+                    format!("DROP {kind} IF EXISTS x ON public.rt"),
+                    skip("public.rt"),
+                ),
+                (
+                    format!("DROP {kind} IF EXISTS x ON pg_catalog.pg_class"),
+                    skip("pg_catalog.pg_class"),
+                ),
+            ]);
+        }
+        cases.extend([
+            (
+                "DROP POLICY IF EXISTS x ON rv".to_owned(),
+                vec![
+                    "N|C=00000|M=policy \"x\" for relation \"rv\" does not exist, skipping"
+                        .to_owned(),
+                ],
+            ),
+            (
+                "DROP POLICY x ON rv".to_owned(),
+                vec!["E|C=42704|M=policy \"x\" for table \"rv\" does not exist".to_owned()],
+            ),
+            (
+                "DROP TRIGGER x ON pg_class".to_owned(),
+                vec!["E|C=42704|M=trigger \"x\" for table \"pg_class\" does not exist".to_owned()],
+            ),
+            (
+                "DROP RULE IF EXISTS x ON pg_catalog.nope_t".to_owned(),
+                vec![
+                    "N|C=00000|M=relation \"pg_catalog.nope_t\" does not exist, skipping"
+                        .to_owned(),
+                ],
+            ),
+            (
+                "CREATE TRIGGER x AFTER INSERT ON nope_s.nope_t FOR EACH ROW \
+                 EXECUTE FUNCTION suppress_redundant_updates_trigger()"
+                    .to_owned(),
+                vec!["E|C=3F000|M=schema \"nope_s\" does not exist".to_owned()],
+            ),
+            (
+                "CREATE TRIGGER x AFTER INSERT ON pg_class FOR EACH ROW \
+                 EXECUTE FUNCTION suppress_redundant_updates_trigger()"
+                    .to_owned(),
+                vec!["E|C=42501|M=permission denied: \"pg_class\" is a system catalog".to_owned()],
+            ),
+            (
+                "CREATE POLICY x ON rv".to_owned(),
+                vec!["E|C=42809|M=\"rv\" is not a table".to_owned()],
+            ),
+            (
+                "CREATE POLICY x ON pg_class".to_owned(),
+                vec!["E|C=42501|M=permission denied: \"pg_class\" is a system catalog".to_owned()],
+            ),
+            (
+                "ALTER RULE x ON pg_settings RENAME TO y".to_owned(),
+                vec![
+                    "E|C=42704|M=rule \"x\" for relation \"pg_settings\" does not exist".to_owned(),
+                ],
+            ),
+            (
+                "ALTER RULE pg_settings_u ON pg_settings RENAME TO pg_settings_n".to_owned(),
+                vec![
+                    "E|C=42710|M=rule \"pg_settings_n\" for relation \"pg_settings\" already exists"
+                        .to_owned(),
+                ],
+            ),
+            (
+                "ALTER RULE \"_RETURN\" ON information_schema.tables RENAME TO y".to_owned(),
+                vec!["E|C=42P17|M=renaming an ON SELECT rule is not allowed".to_owned()],
+            ),
+            (
+                "ALTER RULE pg_settings_u ON pg_settings RENAME TO y".to_owned(),
+                vec![
+                    "E|C=0A000|M=changing the rules of system view \"pg_settings\" is not supported"
+                        .to_owned(),
+                ],
+            ),
+        ]);
+        for (sql, expected) in &cases {
+            let output = run_with(engine, budget, sql);
+            assert_eq!(&reports(&output), expected, "{sql}");
+        }
     });
 }

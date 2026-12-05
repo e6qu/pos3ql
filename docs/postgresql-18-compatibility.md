@@ -61,8 +61,8 @@ those workflows, not every library feature.
   `pg_catalog` type exactly, pseudo-types (`cstring`, `"any"`) and catalog row
   types included. User-defined types carry the routines and storage traits
   PostgreSQL derives for them (a domain's `domain_recv` and its base type's
-  send routine, an array's `array_subscript_handler`). Of `information_schema`'s
-  types only its domains and their arrays are listed, not its views' row types.
+  send routine, an array's `array_subscript_handler`). `information_schema`'s
+  domains, and its views' and tables' row types, are listed with their arrays.
 - `DROP TABLE`, `VIEW`, `MATERIALIZED VIEW`, `FOREIGN TABLE`, `SEQUENCE`,
   `FUNCTION`, `PROCEDURE`, `ROUTINE`, `TYPE`, `DOMAIN`, `SCHEMA`, `OPERATOR`,
   `COLLATION`, `SERVER`, `FOREIGN DATA WRAPPER` and `TEXT SEARCH` objects
@@ -87,9 +87,29 @@ those workflows, not every library feature.
   dictionary with `CASCADE` drops the configurations that map it
   (`drop cascades to text search configuration tc`). A partition key column
   or an inherited column cannot be dropped alone (`42P16`).
-- `information_schema` views can be queried, but their relation OIDs cannot:
-  `'information_schema.columns'::regclass` and `to_regclass(...)` fail with
-  `0A000` (`relation OIDs for information_schema views are not supported`).
+- `information_schema`'s 65 views and 4 tables are listed in `pg_class`,
+  `pg_attribute`, `pg_type`, `pg_rewrite` and `pg_views` with PostgreSQL
+  18.6's OIDs, ACLs and view text, so `'information_schema.columns'::regclass`
+  gives `13381` and `pg_get_viewdef` prints the shipped definition. The four
+  tables hold PostgreSQL's rows, except that `sql_implementation_info`'s
+  `COLLATING SEQUENCE` names pos3ql's database-default collation
+  (`database_collation_locale`), as initdb records its locale there. Reading
+  `attributes`, `character_sets`, `check_constraint_routine_usage`,
+  `column_column_usage`, `data_type_privileges`, `element_types`,
+  `role_udt_grants`, `routine_column_usage`, `routine_routine_usage`,
+  `routine_sequence_usage`, `routine_table_usage`, `transforms`,
+  `triggered_update_columns`, `triggers`, `udt_privileges`,
+  `user_defined_types`, `view_routine_usage` or the `_pg_foreign_*` and
+  `_pg_user_mappings` views fails with `0A000` (`reading information_schema
+  relation "triggers" is not implemented`).
+- Built-in conversions and the rules of system views cannot be changed:
+  `ALTER CONVERSION utf8_to_iso_8859_1 RENAME TO u` and `DROP RULE
+  pg_settings_u ON pg_settings` fail with `0A000`, as do `CREATE RULE` and
+  `ALTER RULE` on a system view; PostgreSQL lets a superuser do these. As in
+  PostgreSQL, a rule on a system catalog fails with `42501` (`permission
+  denied: "pg_class" is a system catalog`) and `DROP RULE "_RETURN" ON
+  pg_settings` with `2BP01` (`cannot drop rule _RETURN on view pg_settings
+  because view pg_settings requires it`).
 - Fully qualified catalog columns work, as in
   `SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class`.
 - `pg_ndistinct`, `pg_dependencies`, and `pg_mcv_list` reject client text and
@@ -347,7 +367,13 @@ those workflows, not every library feature.
   emits) also stops the foreign keys' `RI_ConstraintTrigger_*` checks on a
   referencing table or actions on a referenced one; other roles get `42501`
   (`permission denied: "RI_ConstraintTrigger_c_..." is a system trigger`),
-  and `USER` leaves them alone. A view's
+  and `USER` leaves them alone. The same holds for the internal
+  `PK_ConstraintTrigger_*` and `Unique_ConstraintTrigger_*` triggers of
+  deferrable keys and exclusion constraints: while one does not fire, a row
+  that conflicts with an existing one is kept instead of being rechecked, so
+  `ALTER TABLE k DISABLE TRIGGER ALL` lets `INSERT INTO k VALUES (1), (1)`
+  commit two equal keys, as in PostgreSQL. A partitioned table's change
+  leaves its partitions' triggers as they were. A view's
   `INSTEAD OF` trigger that does not fire leaves the row unwritten without an
   error.
 - Writing through an automatically updatable view into a view below it that
@@ -629,7 +655,9 @@ those workflows, not every library feature.
   naming a table read again in a nested query `t_1` and printing the current
   names of renamed tables, functions, types and enum values; a shape the
   deparser does not cover fails with `0A000` (`deparsing the query of view
-  "v" is not supported`). In a
+  "v" is not supported`). A system view prints PostgreSQL 18.6's own plain
+  and pretty text; its pretty text with a wrap column other than 0 or 1
+  fails with `0A000`. In a
   `BEGIN ATOMIC` body only a `SELECT` of expressions without `FROM` is
   deparsed; other statements print as written. A `FROM` function returning
   `record` with a column definition list is accepted only for the
@@ -964,7 +992,13 @@ those workflows, not every library feature.
   an otherwise untyped one is `text`. An untyped operand of a built-in
   operator takes the type PostgreSQL's operator selection picks
   (`jsonb -> $1` reads `text`); when it cannot pick one (`current_date + $1`)
-  `PREPARE` fails with `operator is not unique` (`42725`). User-defined types
+  `PREPARE` fails with `operator is not unique` (`42725`). Uses are typed in
+  PostgreSQL's analysis order (join conditions, output list, `WHERE`,
+  `HAVING`, `ORDER BY`, `GROUP BY`, `LIMIT`; an `UPDATE`'s `SET` last), and
+  the first use that fixes a type wins: `PREPARE q AS SELECT $1 FROM orders
+  WHERE id = $1` fails with `42P08` (`inconsistent types deduced for parameter
+  $1`, detail `integer versus text`), because `WHERE` types `$1` as `integer`
+  before the untyped output becomes `text`. User-defined types
   are recorded exactly: `PREPARE q(positive)` and `PREPARE q AS SELECT
   $1::mood` list `positive` and `mood`, and `EXECUTE` checks a domain's
   constraints. `EXECUTE` converts each argument with PostgreSQL's assignment
@@ -1193,7 +1227,10 @@ object kinds.
 
 ### When volatile expressions run
 
-Sorting postpones output expressions until the result order is known:
+Sorting postpones volatile output expressions until the result order is
+known, and under a `LIMIT` also output costing more than ten operators (an
+expensive function call), as PostgreSQL's planner does. An output that is
+itself a sort key is computed before the sort and reused:
 
 | Query | `nextval` calls |
 |---|---|
@@ -1201,7 +1238,28 @@ Sorting postpones output expressions until the result order is known:
 | Same with `OFFSET 1` | 2 (PostgreSQL also evaluates the skipped row) |
 | Same with `FETCH FIRST 1 ROW WITH TIES` | 2 (the next row is checked for a tie) |
 | `ORDER BY nextval(...)` | one per candidate row, reused for output |
+| `SELECT DISTINCT ON (region) region, nextval(...) ... ORDER BY region, id` | one per region |
 | Sorted subquery with `LIMIT 0` | 0 |
+
+A correlated subquery that reads a table counts as costly; one without
+`FROM` costs only its expression, so `(SELECT 10 / (o.qty - 1))` still runs
+for every row.
+
+A set-returning output list expands after the sort, unless a sort key returns
+a set, so `SELECT id, generate_series(1, qty) FROM orders ORDER BY id LIMIT 2`
+expands only the rows the limit reads. As in PostgreSQL, each row's other
+outputs run once more after its last set value (a `RAISE NOTICE` in them
+appears one extra time per row). A query with window functions computes each
+output row as it is read, so `LIMIT 2` over `SELECT id, nextval(...), sum(qty)
+OVER () FROM orders` takes two numbers; with an `ORDER BY` the windows do not
+already follow, volatile output waits until after that sort.
+
+A cursor ordered by a volatile expression (`ORDER BY random()`) sorts its rows
+at the first `FETCH` and runs volatile output only for the rows each `FETCH`
+returns, again when it revisits a row. A cursor key that mixes a routine call
+with a volatile builtin (`ORDER BY f(id) + random()`) still fails with
+`0A000`, and a cursor over a sorted set-returning output list still expands
+every row at its first `FETCH`.
 
 Expressions evaluated before sorting can still fail on later input rows, and
 spilling a sort does not change these effects. A paged portal evaluates rows
@@ -1315,7 +1373,11 @@ rereads), and `FETCH PRIOR` right after a fetch reuses its rows. With a
 volatile output such as `nextval`, a revisited row is evaluated again, as
 PostgreSQL scans backward (`FETCH NEXT` twice then `FETCH PRIOR` returns row 1
 with the third number); the cursor saves each row's input columns, and a
-volatile filter also saves the rows it rejected. A `SCROLL` join cursor with a
+volatile filter also saves the rows it rejected. An ordered cursor saves the
+value of each `ORDER BY` expression with its row (`ORDER BY price * quantity`
+is computed once per row), so its volatile output runs only for the rows
+FETCH returns, also on revisits; a cursor ordered by a volatile expression
+sorts at `DECLARE` and returns saved rows instead. A `SCROLL` join cursor with a
 volatile output or filter returns a revisited row's first values, as
 PostgreSQL's Material node does. `MOVE` and `FETCH ABSOLUTE` take PostgreSQL's
 steps. History must fit `cursor_bytes` ([capacity](#cursor-capacity)).
@@ -1460,9 +1522,11 @@ histogram and `correlation`; a larger table's sample is random, as
 PostgreSQL's is. A target of 0 leaves a column's statistics as they are, and
 an empty table keeps its earlier statistics. `avg_width` counts values as
 stored (a compressed value at its compressed size, an out-of-line one at its
-18-byte TOAST pointer). Ranges, multiranges, `tsvector` and types without a
-default ordering keep only `null_frac`, `avg_width` and an approximate
-`n_distinct`; `most_common_elems` is not gathered. As in PostgreSQL, a rollback
+18-byte TOAST pointer). Range and multirange columns get PostgreSQL's
+`range_length_histogram`, `range_empty_frac` and `range_bounds_histogram`
+(`compute_range_stats`), and `cid`, which has equality but no ordering, its
+most common values and `n_distinct` (`compute_distinct_stats`). Array and
+`tsvector` columns keep their most common elements. As in PostgreSQL, a rollback
 can leave `reltuples` changed, and `relhasindex` can stay true after `DROP
 INDEX` until `VACUUM`.
 
@@ -1631,9 +1695,17 @@ What pos3ql keeps from PostgreSQL's behavior is what a client can observe:
   fails if the row still exceeds a page. A column set to `lz4`, whose
   compressed size pos3ql does not compute, is never refused.
 - A btree entry over 2,704 bytes fails with `index row size ... exceeds btree
-  version 4 maximum 2704` (`989`), also decided from the entry's value. An
-  entry that fits only if PostgreSQL compresses a value whose compression
-  pos3ql does not model fails with `0A000`.
+  version 4 maximum 2704` (`54000`, `989`), also decided from the entry's
+  value. This limit is pos3ql's own: it compresses a value with pglz, as
+  PostgreSQL's `index_form_tuple` does, only for types whose stored bytes it
+  forms as PostgreSQL does (text, `bytea`, `json`, `xml`, `tsvector` and the
+  geometric types). Any other value, a long array or `jsonb` document for
+  example, counts at its full size, so such an entry fails even where
+  PostgreSQL's compression would make it fit. The error's DETAIL (`Index
+  row references tuple (0,3) in relation "t".`) names the row by pos3ql's
+  position: the row's place in a sequential scan, counted from `(0,1)`
+  with 65,535 rows to a block, which is PostgreSQL's position for a table
+  whose small rows were only ever inserted.
 
 ### What `pg_column_size` reports
 
@@ -1718,9 +1790,14 @@ operator class, and under btree `DESC` and `NULLS FIRST/LAST`; the elements'
 expressions together hold at most 256 bytes of stored text (`54000` beyond).
 Operator class options on an element fail with `0A000`. A build sorts rows by
 the equality elements and sweeps one range-overlap element in O(n log n)
-comparisons, naming the first conflicting row in heap order (`746`, `792`,
-`797`); for a GiST constraint without such elements PostgreSQL names the
-partner its index scan finds first. `CLUSTER` and `REPLICA IDENTITY
+comparisons, naming the first conflicting row in a sequential scan's order
+and its first partner in that order (`746`, `792`, `797`). Which row
+PostgreSQL names depends on its heap order and, for a GiST constraint
+without such elements, on the order its index scan finds the partner, so
+where several rows conflict the DETAIL can name another pair. A unique index
+build over several duplicated keys likewise names the first duplicate
+pos3ql's sort compares, whatever the table's size or
+`maintenance_work_mem`. `CLUSTER` and `REPLICA IDENTITY
 USING INDEX` accept a primary key or unique constraint's index as well as an
 ordinary index.
 

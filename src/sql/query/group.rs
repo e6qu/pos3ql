@@ -1102,9 +1102,11 @@ pub(super) fn groups_for_mask<'a>(
         let group_rows = arena
             .alloc_slice_with(project_set.count, |_| empty)
             .map_err(|_| arena_full())?;
-        for (offset, output) in group_rows.iter_mut().enumerate() {
+        // The last call finds every set done: it evaluates the other outputs
+        // and returns no row.
+        for call in 1..=project_set.calls() {
             let project_hooks = EvalHooks {
-                srf_index: Some(offset + 1),
+                srf_index: Some(call),
                 project_sets: Some(project_set.values),
                 ..group_hooks
             };
@@ -1115,6 +1117,9 @@ pub(super) fn groups_for_mask<'a>(
                 };
                 full[n] = eval_full(expression, arena, params, &schema, &project_hooks)?;
             }
+            if !project_set.returns_row(call) {
+                break;
+            }
             for (k, oe) in order_exprs.iter().take(n_order).enumerate() {
                 let value = oe.expect("resolved").value(
                     &full[..width],
@@ -1123,7 +1128,8 @@ pub(super) fn groups_for_mask<'a>(
                 )?;
                 full[width + k] = value;
             }
-            *output = crate::sql::exec::encode_projected_pub(&full[..width + n_order], arena)?;
+            group_rows[call - 1] =
+                crate::sql::exec::encode_projected_pub(&full[..width + n_order], arena)?;
         }
         per_group[g] = group_rows;
         output_count = output_count.checked_add(group_rows.len()).ok_or_else(|| {

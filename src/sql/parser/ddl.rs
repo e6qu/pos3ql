@@ -9834,6 +9834,57 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// `ALTER CONSTRAINT name ConstraintAttributeSpec`, after the name: the
+    /// attributes it changes, an empty list changing none. `NOT VALID` is
+    /// refused at the list's start, as PostgreSQL's grammar does.
+    pub(super) fn alter_constraint_attributes(
+        &mut self,
+    ) -> Result<crate::sql::ast::ConstraintAlteration, ParseError> {
+        let (bits, at) = self.constraint_attribute_bits()?;
+        let has = |bit: u8| bits & bit != 0;
+        if has(CAS_NOT_VALID) {
+            let mut error = ParseError::new(at, "constraints cannot be altered to be NOT VALID");
+            error.sqlstate = sqlstate::FEATURE_NOT_SUPPORTED;
+            error.cursor = Some(at);
+            return Err(error);
+        }
+        let alteration = crate::sql::ast::ForeignKeyConstraintAlteration {
+            deferrable: if has(CAS_DEFERRABLE) || has(CAS_INITIALLY_DEFERRED) {
+                Some(true)
+            } else if has(CAS_NOT_DEFERRABLE) {
+                Some(false)
+            } else {
+                None
+            },
+            initially: if has(CAS_INITIALLY_DEFERRED) {
+                Some(ConstraintMode::Deferred)
+            } else if has(CAS_INITIALLY_IMMEDIATE) {
+                Some(ConstraintMode::Immediate)
+            } else {
+                None
+            },
+            enforced: if has(CAS_NOT_ENFORCED) {
+                Some(false)
+            } else if has(CAS_ENFORCED) {
+                Some(true)
+            } else {
+                None
+            },
+            no_inherit: has(CAS_NO_INHERIT),
+        };
+        Ok(
+            if alteration.no_inherit
+                && alteration.deferrable.is_none()
+                && alteration.initially.is_none()
+                && alteration.enforced.is_none()
+            {
+                crate::sql::ast::ConstraintAlteration::NotNullInheritance { inherit: false }
+            } else {
+                crate::sql::ast::ConstraintAlteration::ForeignKey(alteration)
+            },
+        )
+    }
+
     /// PostgreSQL's `ConstraintAttributeSpec`: the attribute keywords after a
     /// table constraint, checked for conflicts as the grammar does. Returns
     /// the `CAS_*` bits and where the list starts.
@@ -9866,9 +9917,8 @@ impl<'a> Parser<'a> {
                     self.expect_ident("immediate")?;
                     CAS_INITIALLY_IMMEDIATE
                 }
-            } else if self.peeked == Tok::Ident("no") && self.lookahead(1)? == Tok::Ident("inherit")
-            {
-                self.expect_ident("no")?;
+            } else if self.eat_ident("no")? {
+                // `NO` starts only `NO INHERIT` here, as in the grammar.
                 self.expect_ident("inherit")?;
                 CAS_NO_INHERIT
             } else if self.eat_ident("enforced")? {

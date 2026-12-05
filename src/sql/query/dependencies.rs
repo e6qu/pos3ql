@@ -1983,16 +1983,7 @@ pub(crate) fn validate_dml_assignment_casts(
                     let reach = |expression: &Expr<'_>| {
                         hidden.map_or(Ok(()), |hidden| reject_whole_row_of(expression, hidden))
                     };
-                    if let Some(condition) = when.condition() {
-                        reach(condition)?;
-                        crate::sql::exec::infer_routine_argument_oid(
-                            condition,
-                            &DependencyTypes {
-                                merge_condition: true,
-                                ..*visible
-                            },
-                        )?;
-                    }
+                    check_merge_condition(merge, *when, storage, txid, arena, outer_row)?;
                     match when.action() {
                         crate::sql::ast::MergeActionRef::Update(assignments) => {
                             for (name, expression) in assignments {
@@ -2043,6 +2034,105 @@ pub(crate) fn validate_dml_assignment_casts(
         Ok(())
     })();
     // Validation returns no arena-backed values or catalog owners.
+    unsafe { arena.rewind_to(mark) };
+    result
+}
+
+/// Checks a `MERGE` action's `WHEN` condition against the relations that
+/// action reads, as PostgreSQL's analysis does before it converts the
+/// condition's constants: a `NOT MATCHED [BY TARGET]` condition reads only
+/// the source, a `NOT MATCHED BY SOURCE` one only the target, and none reads
+/// a system column but `tableoid`.
+pub(super) fn check_merge_condition<'a>(
+    merge: &crate::sql::ast::Merge<'a>,
+    when: crate::sql::ast::MergeWhen<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'_>>,
+) -> Result<(), SqlError> {
+    let Some(condition) = when.condition() else {
+        return Ok(());
+    };
+    let mark = arena.mark();
+    let result = (|| {
+        let source_from = arena
+            .alloc(FromClause {
+                base: merge.source,
+                joins: &[],
+            })
+            .map_err(|_| arena_full())?;
+        let (scope, joined) = dml_join_scope(
+            storage,
+            merge.target,
+            merge.target_alias,
+            Some(&*source_from),
+            txid,
+            arena,
+            outer,
+        )?;
+        let target = scope.defs.get(0).expect("MERGE target resolved");
+        let source = scope.defs.get(1).expect("MERGE source resolved");
+        let source_ref = joined.joins[0].table;
+        let (hidden, visible_scope) = match when.kind() {
+            crate::sql::ast::MergeMatchKind::Matched => (None, None),
+            crate::sql::ast::MergeMatchKind::NotMatchedBySource => {
+                let (target_scope, _) = dml_join_scope(
+                    storage,
+                    merge.target,
+                    merge.target_alias,
+                    None,
+                    txid,
+                    arena,
+                    outer,
+                )?;
+                (
+                    Some((source_ref.alias.unwrap_or(source_ref.table), source)),
+                    Some(target_scope),
+                )
+            }
+            crate::sql::ast::MergeMatchKind::NotMatchedByTarget => {
+                let source_from = arena
+                    .alloc(FromClause {
+                        base: source_ref,
+                        joins: &[],
+                    })
+                    .map_err(|_| arena_full())?;
+                let source_scope =
+                    super::QueryScope::resolve_schema(storage, source_from, txid, arena, outer)?;
+                (
+                    Some((merge.target_alias.unwrap_or(merge.target.name), target)),
+                    Some(source_scope),
+                )
+            }
+        };
+        if let Some((hidden, _)) = hidden {
+            reject_whole_row_of(condition, hidden)?;
+        }
+        let catalog = super::storage_catalog(storage, arena, txid);
+        let transition = outer.map(|row| crate::sql::eval::RuntimeColumnTypes {
+            row,
+            catalog: Some(&catalog),
+        });
+        crate::sql::exec::infer_routine_argument_oid(
+            condition,
+            &DependencyTypes {
+                scope: Some(visible_scope.as_ref().unwrap_or(&scope)),
+                excluded: None,
+                transition: transition
+                    .as_ref()
+                    .map(|columns| columns as &dyn ColTypeResolver),
+                storage,
+                txid,
+                returning_output: None,
+                hidden,
+                merge_condition: true,
+                arena,
+            },
+        )
+        .map(|_| ())
+    })();
+    // The check returns no arena-backed values.
     unsafe { arena.rewind_to(mark) };
     result
 }

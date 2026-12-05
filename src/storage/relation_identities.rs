@@ -231,9 +231,16 @@ impl Storage {
         super::constraint_identities::for_each_key_in_creation_order(
             definition,
             declared,
-            |_, identity| {
-                if identity.is_none() {
-                    *identity = Some(next()?);
+            |item| {
+                match item {
+                    super::constraint_identities::CreationItem::Key(_, identity) => {
+                        if identity.is_none() {
+                            *identity = Some(next()?);
+                        }
+                    }
+                    super::constraint_identities::CreationItem::IndexCopy(stamp) => {
+                        stamp.set(Some(next()?));
+                    }
                 }
                 Ok(())
             },

@@ -2,9 +2,11 @@
 
 pub(crate) mod btree_layout;
 mod columns;
+pub(crate) mod distinct;
 pub(crate) mod distribution;
 pub(crate) mod elements;
 pub(crate) mod heap_layout;
+pub(crate) mod ranges;
 pub(crate) mod scalar;
 pub(crate) use columns::{AnalyzedColumn, ColumnImages, INHERITED};
 

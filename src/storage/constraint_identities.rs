@@ -84,6 +84,12 @@ impl ConstraintIdentity {
         super::OidBand::AttributeDefault.oid(self.created_at())
     }
 
+    /// The `pg_trigger` OID of the recheck trigger of a deferrable key
+    /// constraint identified by this stamp.
+    pub(crate) fn deferrable_key_trigger_oid(self) -> i32 {
+        super::OidBand::DeferrableKeyTrigger.oid(self.created_at())
+    }
+
     pub(crate) fn foreign_key_trigger_oid(self, trigger: ForeignKeyTrigger) -> i32 {
         super::OidBand::ForeignKeyTrigger.oid(self.created_at() * 4 + trigger.ordinal() as u64)
     }
@@ -417,18 +423,44 @@ pub(crate) enum DeclaredKey {
 
 const MAX_DECLARED_KEYS: usize = super::MAX_COLUMNS + super::MAX_UNIQUES + super::MAX_EXCLUSIONS;
 
+/// An index a new partition takes from its parent. PostgreSQL's
+/// `DefineRelation` clones the parent's indexes, in the parent's index OID
+/// order, before the partition's own keys are built, so a row violating both
+/// names the clone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InheritedIndex {
+    /// A key or exclusion constraint the definition copied from the parent.
+    Key(DeclaredKey),
+    /// A copy of one of the parent's partitioned indexes, built after the
+    /// table; its stamp is reserved here, in this order.
+    Copy,
+}
+
+/// One step of a new table's key creation order.
+pub(super) enum CreationItem<'a> {
+    Key(
+        &'a mut Option<ConstraintIdentity>,
+        &'a mut Option<super::RelationIdentity>,
+    ),
+    IndexCopy(&'a core::cell::Cell<Option<super::RelationIdentity>>),
+}
+
 /// The order CREATE TABLE declared its NOT NULL, key and exclusion
 /// constraints in, by which PostgreSQL names and numbers them: NOT NULL
 /// constraints declared on a column or the table, as written, then a table
 /// primary key's other columns; the primary key, then the other keys and
 /// exclusion constraints as written.
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 pub(crate) struct ConstraintDeclarationOrder {
     declared_not_null: super::ColumnSet,
     not_null_order: [u16; super::MAX_COLUMNS],
     not_null_count: usize,
     keys: [DeclaredKey; MAX_DECLARED_KEYS],
     count: usize,
+    inherited: [InheritedIndex; MAX_DECLARED_KEYS],
+    inherited_count: usize,
+    /// The stamps reserved for the `InheritedIndex::Copy` entries, in order.
+    copy_stamps: [core::cell::Cell<Option<super::RelationIdentity>>; MAX_DECLARED_KEYS],
 }
 
 impl ConstraintDeclarationOrder {
@@ -439,7 +471,30 @@ impl ConstraintDeclarationOrder {
             not_null_count: 0,
             keys: [DeclaredKey::Column(0); MAX_DECLARED_KEYS],
             count: 0,
+            inherited: [InheritedIndex::Copy; MAX_DECLARED_KEYS],
+            inherited_count: 0,
+            copy_stamps: [const { core::cell::Cell::new(None) }; MAX_DECLARED_KEYS],
         }
+    }
+
+    /// Appends the next index a new partition takes from its parent; these
+    /// precede every declared key.
+    pub(crate) fn inherit(&mut self, index: InheritedIndex) -> Result<(), SqlError> {
+        if self.inherited_count == MAX_DECLARED_KEYS {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "a partition can take at most {} indexes from its parent",
+                MAX_DECLARED_KEYS
+            ));
+        }
+        self.inherited[self.inherited_count] = index;
+        self.inherited_count += 1;
+        Ok(())
+    }
+
+    /// The index stamp reserved for the parent's `copy`th copied index.
+    pub(crate) fn copy_stamp(&self, copy: usize) -> Option<super::RelationIdentity> {
+        self.copy_stamps.get(copy).and_then(core::cell::Cell::get)
     }
 
     /// Column `column` is NOT NULL by a declaration of the statement (`NOT
@@ -471,16 +526,14 @@ impl ConstraintDeclarationOrder {
     }
 }
 
-/// `definition`'s key and exclusion identities, primary key first and then
-/// in `declared` order, each with its constraint and index identity; keys
-/// `declared` does not name follow in the definition's own order.
+/// `definition`'s key and exclusion identities, each with its constraint
+/// and index identity: the indexes a new partition takes from its parent
+/// (copies included), then the primary key, then the keys in `declared`
+/// order; keys `declared` does not name follow in the definition's own order.
 pub(super) fn for_each_key_in_creation_order(
     definition: &mut super::TableDefBuilder,
     declared: Option<&ConstraintDeclarationOrder>,
-    mut visit: impl FnMut(
-        &mut Option<ConstraintIdentity>,
-        &mut Option<super::RelationIdentity>,
-    ) -> Result<(), SqlError>,
+    mut visit: impl FnMut(CreationItem<'_>) -> Result<(), SqlError>,
 ) -> Result<(), SqlError> {
     let attributes = usize::from(definition.attributes.count);
     let attribute_of = |definition: &super::TableDefBuilder, column: usize| {
@@ -489,14 +542,32 @@ pub(super) fn for_each_key_in_creation_order(
                 == super::column_attributes::AttributeSlot::Live(column as u16)
         })
     };
-    let mut order = [DeclaredKey::Column(0); MAX_DECLARED_KEYS];
+    // Each step is a key, or (`None`) the next inherited index copy.
+    let mut order = [None::<DeclaredKey>; 2 * MAX_DECLARED_KEYS];
     let mut count = 0;
-    let mut push = |key: DeclaredKey| {
-        if !order[..count].contains(&key) && count < MAX_DECLARED_KEYS {
+    let mut push = |key: Option<DeclaredKey>| {
+        if (key.is_none() || !order[..count].contains(&key)) && count < order.len() {
             order[count] = key;
             count += 1;
         }
     };
+    let inherited_valid = |definition: &super::TableDefBuilder, key: DeclaredKey| match key {
+        DeclaredKey::Column(column) => definition
+            .columns()
+            .get(usize::from(column))
+            .is_some_and(|column| column.primary || column.unique),
+        DeclaredKey::Unique(index) => usize::from(index) < definition.n_uniques,
+        DeclaredKey::Exclusion(index) => usize::from(index) < definition.n_exclusions,
+    };
+    for &index in declared.map_or(&[][..], |declared| {
+        &declared.inherited[..declared.inherited_count]
+    }) {
+        match index {
+            InheritedIndex::Key(key) if inherited_valid(definition, key) => push(Some(key)),
+            InheritedIndex::Key(_) => {}
+            InheritedIndex::Copy => push(None),
+        }
+    }
     let compact = |definition: &super::TableDefBuilder, column: usize, primary: bool| {
         let column = &definition.columns[column];
         if primary {
@@ -510,12 +581,12 @@ pub(super) fn for_each_key_in_creation_order(
             definition.attributes.slots[attribute]
             && compact(definition, usize::from(column), true)
         {
-            push(DeclaredKey::Column(column));
+            push(Some(DeclaredKey::Column(column)));
         }
     }
     for (index, key) in definition.uniques().iter().enumerate() {
         if key.kind.is_primary() {
-            push(DeclaredKey::Unique(index as u16));
+            push(Some(DeclaredKey::Unique(index as u16)));
         }
     }
     let valid = |definition: &super::TableDefBuilder, key: DeclaredKey| match key {
@@ -528,7 +599,7 @@ pub(super) fn for_each_key_in_creation_order(
     };
     for &key in declared.map_or(&[][..], ConstraintDeclarationOrder::keys) {
         if valid(definition, key) {
-            push(key);
+            push(Some(key));
         }
     }
     for attribute in 0..attributes {
@@ -536,32 +607,46 @@ pub(super) fn for_each_key_in_creation_order(
             definition.attributes.slots[attribute]
             && compact(definition, usize::from(column), false)
         {
-            push(DeclaredKey::Column(column));
+            push(Some(DeclaredKey::Column(column)));
         }
     }
     for index in 0..definition.n_uniques {
-        push(DeclaredKey::Unique(index as u16));
+        push(Some(DeclaredKey::Unique(index as u16)));
     }
     for index in 0..definition.n_exclusions {
-        push(DeclaredKey::Exclusion(index as u16));
+        push(Some(DeclaredKey::Exclusion(index as u16)));
     }
+    let mut copies = 0;
     for &key in &order[..count] {
         match key {
-            DeclaredKey::Column(column) => {
+            None => {
+                let stamp = declared
+                    .and_then(|declared| declared.copy_stamps.get(copies))
+                    .expect("an inherited copy has a stamp slot");
+                copies += 1;
+                visit(CreationItem::IndexCopy(stamp))?;
+            }
+            Some(DeclaredKey::Column(column)) => {
                 let attribute = attribute_of(definition, usize::from(column))
                     .expect("a compact key's column is live");
-                visit(
+                visit(CreationItem::Key(
                     &mut definition.inline_constraint_identities[attribute],
                     &mut definition.inline_index_identities[attribute],
-                )?;
+                ))?;
             }
-            DeclaredKey::Unique(index) => {
+            Some(DeclaredKey::Unique(index)) => {
                 let key = &mut definition.uniques[usize::from(index)];
-                visit(&mut key.identity, &mut key.index_identity)?;
+                visit(CreationItem::Key(
+                    &mut key.identity,
+                    &mut key.index_identity,
+                ))?;
             }
-            DeclaredKey::Exclusion(index) => {
+            Some(DeclaredKey::Exclusion(index)) => {
                 let exclusion = &mut definition.exclusions[usize::from(index)];
-                visit(&mut exclusion.identity, &mut exclusion.index_identity)?;
+                visit(CreationItem::Key(
+                    &mut exclusion.identity,
+                    &mut exclusion.index_identity,
+                ))?;
             }
         }
     }
@@ -685,7 +770,10 @@ impl Storage {
         };
         let partition = creating && definition.partition.attachment.is_some();
         if partition {
-            for_each_key_in_creation_order(definition, declared, |identity, _| reserve(identity))?;
+            for_each_key_in_creation_order(definition, declared, |item| match item {
+                CreationItem::Key(identity, _) => reserve(identity),
+                CreationItem::IndexCopy(_) => Ok(()),
+            })?;
             for key in &mut definition.fkeys[..definition.n_fkeys] {
                 // Trigger stamps belong to the identity they were taken with.
                 if key.identity.is_none() {
@@ -730,7 +818,10 @@ impl Storage {
             }
         }
         if !partition {
-            for_each_key_in_creation_order(definition, declared, |identity, _| reserve(identity))?;
+            for_each_key_in_creation_order(definition, declared, |item| match item {
+                CreationItem::Key(identity, _) => reserve(identity),
+                CreationItem::IndexCopy(_) => Ok(()),
+            })?;
             for key in &mut definition.fkeys[..definition.n_fkeys] {
                 // Trigger stamps belong to the identity they were taken with.
                 if key.identity.is_none() {

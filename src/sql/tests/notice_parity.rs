@@ -463,6 +463,66 @@ fn planner_folds_each_constant_once() {
 }
 
 #[test]
+fn planner_folds_aggregate_window_and_custom_plan_constants_once() {
+    with_engine("notice-aggregate-window-folding", |engine, budget| {
+        for sql in [
+            "CREATE TABLE folded_empty (a int)",
+            "CREATE TABLE folded_rows (a int)",
+            "INSERT INTO folded_rows VALUES (1), (2), (3)",
+        ] {
+            run_with(engine, budget, sql);
+        }
+        let empty = "NOTICE 00000 text-search query doesn't contain lexemes: \"\"";
+        for table in ["folded_empty", "folded_rows"] {
+            for clause in [
+                "sum(length(''::tsquery::text))",
+                "count(*) FILTER (WHERE length(''::tsquery::text) = 1)",
+                "array_agg(a ORDER BY length(''::tsquery::text))",
+            ] {
+                let sql = format!("SELECT {clause} FROM {table}");
+                assert_eq!(notices(engine, budget, &sql).len(), 1, "{sql}");
+            }
+            for window in [
+                "OVER (ORDER BY length(''::tsquery::text))",
+                "OVER (PARTITION BY length(''::tsquery::text))",
+                "OVER (ROWS BETWEEN length(''::tsquery::text) PRECEDING AND CURRENT ROW)",
+                "OVER w FROM {table} WINDOW w AS (ORDER BY length(''::tsquery::text))",
+            ] {
+                let sql = if window.contains("{table}") {
+                    format!("SELECT sum(a) {}", window.replace("{table}", table))
+                } else {
+                    format!("SELECT sum(a) {window} FROM {table}")
+                };
+                let found = notices(engine, budget, &sql);
+                assert!(
+                    found.len() == 1 && found[0].starts_with(empty),
+                    "{sql}: {found:?}"
+                );
+            }
+        }
+        // A custom plan folds its parameter values as constants.
+        let custom = notices(
+            engine,
+            budget,
+            "PREPARE folded_custom(text) AS \
+               SELECT length($1::tsquery::text) FROM folded_empty; \
+             EXECUTE folded_custom('')",
+        );
+        assert_eq!(custom.len(), 1, "{custom:?}");
+        assert!(custom[0].starts_with("NOTICE"), "{custom:?}");
+        assert_eq!(
+            notices(
+                engine,
+                budget,
+                "PREPARE folded_divide(int) AS SELECT sum(1 / $1) FROM folded_empty; \
+                 EXECUTE folded_divide(0)"
+            ),
+            ["ERROR 22012 division by zero"]
+        );
+    });
+}
+
+#[test]
 fn index_answered_queries_return_rows_at_their_first_position() {
     with_engine("index-answered-row-order", |engine, budget| {
         for sql in [

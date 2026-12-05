@@ -386,7 +386,10 @@ psql() {
                         self.assertNotIn("-a", rows)
                         self.assertNotIn("-q", rows)
                         self.assertIn("VERBOSITY=verbose", rows)
-                        self.assertEqual(rows[-2:], ["-f", input_path])
+                        # The script each server runs adds the unlimited
+                        # rows of limited queries (none here).
+                        derived = pathlib.Path(input_path).parent / "sources/input.sql"
+                        self.assertEqual(rows[-2:], ["-f", str(derived)])
                         record = json.loads(records)
                         self.assertEqual(record["line"], 8)
                         self.assertEqual(record["sqlstate"], "23505")

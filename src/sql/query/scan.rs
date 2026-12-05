@@ -8107,8 +8107,8 @@ impl DepthNodes {
 
 /// What `EXPLAIN ANALYZE` counts of the path PostgreSQL chose for a scan
 /// of one relation: the rows its index conditions reach (a bitmap index
-/// scan's rows), the heap pages a bitmap heap scan reads and the rows an
-/// index-only scan fetches from pages not all-visible. Execution may read
+/// scan's rows), which a bitmap heap scan and an index-only scan fetch from
+/// the table (`Heap Blocks`, `Heap Fetches`). Execution may read
 /// more rows than the path does; rows its index conditions exclude are
 /// neither returned nor counted as filtered.
 #[derive(Clone, Copy)]
@@ -8123,12 +8123,6 @@ struct ChosenScanCounts {
     kind: super::index_paths::ScanKind,
     scan: instrument::Node,
     bitmap: instrument::Node,
-    /// `(row identity, heap page)` sorted by identity, when pages count.
-    pages: *const [(u64, u64)],
-    /// One bit per heap page a bitmap heap scan read.
-    seen: *mut [u64],
-    /// Pages before this one are all-visible.
-    visible_pages: u64,
 }
 
 /// What the leaf of one scan of a single relation counts and stops by: the
@@ -8172,7 +8166,6 @@ impl ScanLeaf {
 /// reads for it.
 fn chosen_path_reaches<'a>(
     counts: Option<ChosenScanCounts>,
-    rowid: Option<u64>,
     passed: bool,
     arena: &'a Arena,
     params: &[Datum<'a>],
@@ -8212,36 +8205,10 @@ fn chosen_path_reaches<'a>(
     match counts.kind {
         ScanKind::Bitmap => {
             counts.bitmap.row();
-            counts.bitmap.index_entry();
+            counts.scan.bitmap_heap_row();
         }
-        ScanKind::Index | ScanKind::IndexOnly => counts.scan.index_entry(),
-        ScanKind::Seq => counts.scan.examined(),
-    }
-    // SAFETY: the page table lives in the scan's arena for the scope.
-    let pages = unsafe { &*counts.pages };
-    if let Some(rowid) = rowid
-        && let Ok(at) = pages.binary_search_by_key(&rowid, |&(row, _)| row)
-    {
-        let page = pages[at].1;
-        match counts.kind {
-            ScanKind::Bitmap => {
-                // SAFETY: as above; nothing else borrows the page bits.
-                let seen = unsafe { &mut *counts.seen };
-                let word = (page / 64) as usize;
-                if word < seen.len() && seen[word] & (1 << (page % 64)) == 0 {
-                    seen[word] |= 1 << (page % 64);
-                    counts.scan.heap_block();
-                    counts.scan.heap_page(page);
-                }
-            }
-            ScanKind::IndexOnly => {
-                if page >= counts.visible_pages {
-                    counts.scan.heap_fetch();
-                    counts.scan.heap_page(page);
-                }
-            }
-            ScanKind::Index | ScanKind::Seq => counts.scan.heap_page(page),
-        }
+        ScanKind::IndexOnly => counts.scan.heap_fetch(),
+        ScanKind::Index | ScanKind::Seq => {}
     }
     Ok(true)
 }
@@ -8279,7 +8246,6 @@ fn bitmap_tree_reaches<'a>(
             }
             if reached {
                 nodes[at].row();
-                nodes[at].index_entry();
             }
             Ok((reached, at + 1))
         }
@@ -8635,7 +8601,6 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
         };
         if chosen_path_reaches(
             member.counts,
-            Some(rowid),
             passed,
             self.arena,
             self.params,
@@ -8757,7 +8722,6 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
             }
             if chosen_path_reaches(
                 member.counts,
-                Some(member.rows[at]),
                 false,
                 self.arena,
                 self.params,
@@ -8792,7 +8756,6 @@ impl<'s, 'h, 'a> TreeScan<'s, 'h, 'a> {
         };
         chosen_path_reaches(
             member.counts,
-            Some(rowid),
             true,
             self.arena,
             self.params,
@@ -8982,7 +8945,7 @@ fn compare_tree_keys(
 }
 
 /// The counts the chosen `path` of member `leaf` keeps while its rows are
-/// read: its index conditions, bitmap and heap pages.
+/// read: its index conditions and bitmap.
 fn member_scan_counts<'a>(
     storage: &Storage,
     txid: u32,
@@ -9015,15 +8978,14 @@ fn member_scan_counts<'a>(
             },
         )
         .map_err(|_| arena_full())?;
-    chosen_scan_counts(storage, txid, leaf, path, node, bitmap, tree_nodes, arena)
+    Ok(chosen_scan_counts(
+        storage, txid, leaf, path, node, bitmap, tree_nodes,
+    ))
 }
 
 /// The counts `path`'s scan of the table in `slot` keeps while its rows are
 /// read, counting into `scan`, the single bitmap index scan `bitmap` and a
-/// bitmap tree's `tree_nodes`: the heap pages its rows lie on when a bitmap
-/// heap scan or an index-only scan needs them or `BUFFERS` counts them, and
-/// each node's page model.
-#[allow(clippy::too_many_arguments)]
+/// bitmap tree's `tree_nodes`.
 fn chosen_scan_counts<'a>(
     storage: &Storage,
     txid: u32,
@@ -9032,66 +8994,18 @@ fn chosen_scan_counts<'a>(
     scan: instrument::Node,
     bitmap: instrument::Node,
     tree_nodes: &'a [instrument::Node],
-    arena: &'a Arena,
-) -> Result<ChosenScanCounts, SqlError> {
-    use super::index_paths::{BitmapPlanKind, ScanKind};
+) -> ChosenScanCounts {
+    use super::index_paths::ScanKind;
     let tree: &[super::index_paths::BitmapPlanNode<'a>] = if path.bitmap.len() > 1 {
         path.bitmap
     } else {
         &[]
     };
-    let buffers = instrument::buffers_counted();
-    let (pages, page_count, visible_pages) =
-        if buffers || matches!(path.kind, ScanKind::Bitmap | ScanKind::IndexOnly) {
-            let (pages, page_count) = instrument::heap_pages(storage, slot, txid, arena)?;
-            (
-                pages,
-                page_count,
-                instrument::all_visible_pages(storage, slot, txid),
-            )
-        } else {
-            (&[][..], 0, 0)
-        };
-    if buffers {
-        let model = instrument::PageModel {
-            local: storage.table_def(slot, txid).persistence
-                == crate::storage::RelationPersistence::Temporary,
-            relation_pages: page_count,
-            rows: pages.len() as u64,
-            index: None,
-            sequential: false,
-            visibility_map: false,
-        };
-        let index = |node: &super::index_paths::BitmapPlanNode<'_>| match node.kind {
-            BitmapPlanKind::Index { pages, .. } => Some(pages),
-            BitmapPlanKind::And | BitmapPlanKind::Or => None,
-        };
-        scan.page_model(instrument::PageModel {
-            index: matches!(path.kind, ScanKind::Index | ScanKind::IndexOnly)
-                .then_some(path.index_pages),
-            sequential: path.kind == ScanKind::Seq,
-            visibility_map: path.kind == ScanKind::IndexOnly && visible_pages > 0,
-            ..model
-        });
-        if let Some(only) = path.bitmap.first().filter(|_| tree.is_empty()) {
-            bitmap.page_model(instrument::PageModel {
-                index: index(only),
-                ..model
-            });
-        }
-        for (node, plan) in tree_nodes.iter().zip(tree) {
-            if let Some(pages) = index(plan) {
-                node.page_model(instrument::PageModel {
-                    index: Some(pages),
-                    ..model
-                });
-            }
-        }
+    if path.kind == ScanKind::Bitmap && scan.measured() {
+        let pages = super::index_paths::relation_size(storage, slot, txid).pages;
+        scan.bitmap_heap_scan(pages.ceil() as u64);
     }
-    let seen = arena
-        .alloc_slice_with(page_count.div_ceil(64) as usize, |_| 0u64)
-        .map_err(|_| arena_full())?;
-    Ok(ChosenScanCounts {
+    ChosenScanCounts {
         conditions: core::ptr::slice_from_raw_parts(
             path.conditions.as_ptr().cast(),
             path.conditions.len(),
@@ -9105,10 +9019,7 @@ fn chosen_scan_counts<'a>(
         kind: path.kind,
         scan,
         bitmap,
-        pages: pages as *const [(u64, u64)],
-        seen: seen as *mut [u64],
-        visible_pages,
-    })
+    }
 }
 
 /// Orders `rows`, in row identity order, as the index scan of `path` reads
@@ -9301,76 +9212,6 @@ pub(crate) fn index_key_order<'a>(
         return Err(error);
     }
     Ok(order)
-}
-
-/// The heap page of each visible row of the table in `slot`, sorted by row
-/// identity, each page's free space and the packing past the last row: the
-/// map lives in `arena`'s persistent tail.
-pub(super) fn heap_pages_of_rows<'a>(
-    storage: &Storage,
-    slot: usize,
-    txid: u32,
-    arena: &'a Arena,
-) -> Result<instrument::HeapLayout<'a>, SqlError> {
-    let definition = storage.table_def(slot, txid);
-    let mut schema = [ColType::Bool; MAX_COLUMNS];
-    let n_columns = definition.schema(&mut schema);
-    drop(definition);
-    let schema = &schema[..n_columns];
-    let count = storage.visible_row_count(slot, txid)?;
-    let pages = arena
-        .alloc_persistent_slice_with(count, |_| (0u64, 0u64))
-        .map_err(|_| arena_full())?;
-    // A page holds at least one row.
-    let free = arena
-        .alloc_persistent_slice_with(count, |_| 0u16)
-        .map_err(|_| arena_full())?;
-    let mut packing = crate::storage::heap_layout::HeapPacking::new();
-    let mut filled = 0usize;
-    let mut place = |rowid: u64, values: &[Datum<'_>]| -> Result<(), SqlError> {
-        let page = packing.add(crate::storage::heap_layout::tuple_length(values, schema));
-        if filled < pages.len() {
-            pages[filled] = (rowid, page);
-            free[page as usize] = u16::try_from(packing.free()).unwrap_or(u16::MAX);
-            filled += 1;
-        }
-        Ok(())
-    };
-    let scan = storage.captured_row_scan_in(slot, txid, arena)?;
-    // A sequential scan's order: saved rows, then resident rows.
-    scan.for_each_spilled_row_batch(arena, true, None, &mut |batch| {
-        for row in batch {
-            let mut values = [Datum::Null; MAX_COLUMNS];
-            let values = match row.representation {
-                crate::storage::SpilledRowRepresentation::Encoded(bytes) => {
-                    rowenc::decode(bytes, schema, &mut values)?;
-                    &values[..n_columns]
-                }
-                crate::storage::SpilledRowRepresentation::Values(
-                    &crate::storage::SpilledValues { values, .. },
-                ) => values,
-            };
-            place(row.rowid, values)?;
-        }
-        Ok(core::ops::ControlFlow::Continue(()))
-    })?;
-    let _ = scan.for_each_resident_physically(arena, &mut |rowid, home| {
-        storage.with_row_bytes(slot, rowid, home, |bytes| {
-            let mut values = [Datum::Null; MAX_COLUMNS];
-            rowenc::decode(bytes, schema, &mut values)?;
-            place(rowid, &values[..n_columns])
-        })?;
-        Ok(core::ops::ControlFlow::Continue(()))
-    })?;
-    drop(scan);
-    let pages = &mut pages[..filled];
-    pages.sort_unstable_by_key(|&(rowid, _)| rowid);
-    let used = packing.pages() as usize;
-    Ok(instrument::HeapLayout {
-        rows: pages,
-        free: &mut free[..used],
-        packing,
-    })
 }
 
 /// Counts a complete joined row the scan's `WHERE` checked at its leaf: the
@@ -10809,14 +10650,12 @@ fn scan_source_mode<'a>(
                 decode_buffers,
                 arena,
             )?;
-            let rowid = if scope.n == 1 { bound_rowids[0] } else { None };
             if let Some(w) = where_clause {
                 let chained_row = Chained { inner: &row, outer };
                 if !where_passes(w, arena, params, &chained_row, hooks)? {
                     if scope.n != 1
                         || chosen_path_reaches(
                             leaf.counts.get(),
-                            rowid,
                             false,
                             arena,
                             params,
@@ -10831,15 +10670,7 @@ fn scan_source_mode<'a>(
             }
             if scope.n == 1 {
                 let chained_row = Chained { inner: &row, outer };
-                chosen_path_reaches(
-                    leaf.counts.get(),
-                    rowid,
-                    true,
-                    arena,
-                    params,
-                    &chained_row,
-                    hooks,
-                )?;
+                chosen_path_reaches(leaf.counts.get(), true, arena, params, &chained_row, hooks)?;
             }
             count_leaf(depth_nodes, true);
             let keep = f(&row)?;
@@ -11820,8 +11651,7 @@ fn scan_source_mode<'a>(
                             } else {
                                 &[]
                             },
-                            arena,
-                        )?)
+                        ))
                     }
                     _ => None,
                 });

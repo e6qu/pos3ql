@@ -13,7 +13,7 @@
 use super::object_reads::{replace_uncached_blocks, reply};
 use super::*;
 use crate::sql::query::PathScan;
-use crate::sql::query::index_paths::{IndexPages, ScanKind, ScanPath, SortKind};
+use crate::sql::query::index_paths::{ScanKind, ScanPath, SortKind};
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +30,6 @@ fn path(kind: ScanKind) -> ScanPath<'static> {
         kind,
         index_oid: 0,
         index_name: crate::util::StackStr::new(),
-        index_pages: IndexPages::NONE,
         keys: &[],
         conditions: &[],
         predicate: &[],

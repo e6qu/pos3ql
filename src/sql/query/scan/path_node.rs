@@ -107,7 +107,7 @@ impl<'a> PathScan<'a> {
         arena: &'a Arena,
         hooks: &EvalHooks<'_, 'a>,
     ) -> Result<Self, SqlError> {
-        use super::super::index_paths::{IndexPages, ScanKind, ScanPath, SortKind};
+        use super::super::index_paths::{ScanKind, ScanPath, SortKind};
 
         Self::new(
             storage,
@@ -118,7 +118,6 @@ impl<'a> PathScan<'a> {
                 kind: ScanKind::Seq,
                 index_oid: 0,
                 index_name: crate::util::StackStr::new(),
-                index_pages: IndexPages::NONE,
                 keys: &[],
                 conditions: &[],
                 predicate: &[],
@@ -238,8 +237,7 @@ impl<'a> PathScan<'a> {
                 scan_node,
                 bitmap_node,
                 tree_nodes,
-                arena,
-            )?;
+            );
             (scan_node, bitmap_node, tree_nodes, Some(counts))
         } else {
             (
@@ -390,11 +388,6 @@ impl<'a> PathScan<'a> {
                 self.rows = Rows::Empty;
                 self.state = State::Done;
                 return Ok(());
-            }
-            if let Some(counts) = self.counts {
-                // SAFETY: the page bits are the node's own, in its arena;
-                // nothing else borrows them between rows.
-                unsafe { &mut *counts.seen }.fill(0);
             }
             self.loops = Some(ExecutionLoops(
                 self.scan_node.start(),
@@ -659,17 +652,16 @@ impl<'a> PathScan<'a> {
     ) -> Result<bool, SqlError> {
         let row = self.row();
         let chained = Chained { inner: &row, outer };
-        let rowid = self.rowid[0];
         if let Some(filter) = self.filter
             && !where_passes(filter, arena, params, &chained, hooks)?
         {
-            if chosen_path_reaches(self.counts, rowid, false, arena, params, &chained, hooks)? {
+            if chosen_path_reaches(self.counts, false, arena, params, &chained, hooks)? {
                 self.scan_node.filtered();
                 self.removed.set(self.removed.get() + 1);
             }
             return Ok(false);
         }
-        chosen_path_reaches(self.counts, rowid, true, arena, params, &chained, hooks)?;
+        chosen_path_reaches(self.counts, true, arena, params, &chained, hooks)?;
         self.scan_node.row();
         Ok(true)
     }

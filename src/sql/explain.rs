@@ -4036,7 +4036,7 @@ fn has_aggregate(
     txid: u32,
     columns: &dyn crate::sql::exec::ColTypeResolver,
 ) -> Result<bool, SqlError> {
-    if !statement.group_by.is_empty() || statement.having.is_some() {
+    if statement.groups_rows() {
         return Ok(true);
     }
     for item in statement.items {
@@ -7591,7 +7591,7 @@ fn plan_pulled_select<'a>(
     if aggregate {
         // PostgreSQL's `cost_agg` over the chosen scan of one relation.
         let exact = match chosen_path {
-            Some(path) if statement.group_by.is_empty() && statement.having.is_none() => {
+            Some(path) if !statement.groups_rows() => {
                 plain_aggregate_cost(storage, txid, statement, columns, &path, arena)?
             }
             _ => None,
@@ -7922,22 +7922,21 @@ fn plan_pulled_select<'a>(
             )?;
         }
     }
-    if query::has_set_returning_items(statement.items, storage, txid) {
-        add_stage(
-            &mut stages,
-            &mut stage_count,
-            PlanNode {
-                name: StackStr::from_str("ProjectSet"),
-                key: key(Role::ProjectSet),
-                total_cost,
-                rows: estimated_rows as f64,
-                width,
-                object_requests,
-                cache_blocks,
-                ..PlanNode::EMPTY
-            },
-        )?;
+    let postponed_set = postpones_set_returning(storage, txid, statement);
+    let project_set = PlanNode {
+        name: StackStr::from_str("ProjectSet"),
+        key: key(Role::ProjectSet),
+        total_cost,
+        rows: estimated_rows as f64,
+        width,
+        object_requests,
+        cache_blocks,
+        ..PlanNode::EMPTY
+    };
+    if query::has_set_returning_items(statement.items, storage, txid) && !postponed_set {
+        add_stage(&mut stages, &mut stage_count, project_set)?;
     }
+    let mut postponed_list = false;
     // PostgreSQL sorts a FROM-less query only by its keys that are not
     // constants.
     let sorted_keys = if fromless {
@@ -8123,23 +8122,7 @@ fn plan_pulled_select<'a>(
                 .with_verbose_qual(QualLabel::PresortedKey, presorted_text(&prefix, true));
         }
         add_stage(&mut stages, &mut stage_count, node)?;
-        if postpones_select_list(storage, txid, statement) {
-            add_stage(
-                &mut stages,
-                &mut stage_count,
-                PlanNode {
-                    name: StackStr::from_str("Result"),
-                    key: key(Role::SortedProjection),
-                    total_cost,
-                    rows: estimated_rows as f64,
-                    width,
-                    object_requests,
-                    cache_blocks,
-                    passthrough: true,
-                    ..PlanNode::EMPTY
-                },
-            )?;
-        }
+        postponed_list = postpones_select_list(storage, txid, statement) && !postponed_set;
     }
     let distinct_items = || -> Result<bool, SqlError> {
         if !statement.distinct_on.is_empty() {
@@ -8247,6 +8230,27 @@ fn plan_pulled_select<'a>(
                 ..PlanNode::EMPTY
             }
             .with_distinct_hash(groups_estimate.unwrap_or(estimated_rows) as f64, width),
+        )?;
+    }
+    // A `ProjectSet` above the sort (and `DISTINCT ON`) expands the sorted
+    // rows; a `Result` there computes a postponed select list.
+    if postponed_set {
+        add_stage(&mut stages, &mut stage_count, project_set)?;
+    } else if postponed_list {
+        add_stage(
+            &mut stages,
+            &mut stage_count,
+            PlanNode {
+                name: StackStr::from_str("Result"),
+                key: key(Role::SortedProjection),
+                total_cost,
+                rows: estimated_rows as f64,
+                width,
+                object_requests,
+                cache_blocks,
+                passthrough: true,
+                ..PlanNode::EMPTY
+            },
         )?;
     }
     // A locking clause locks each row below the limit, as PostgreSQL's
@@ -9802,47 +9806,87 @@ fn presorted_text(keys: &PlanKeys, verbose: bool) -> Option<StackStr<512>> {
     (!text.is_truncated()).then_some(text)
 }
 
-/// The expression an `ORDER BY` key sorts by: an output position or name
-/// stands for its select-list expression.
 /// PostgreSQL's `make_sort_input_target`: whether the query evaluates its
-/// select list after its sort, from a `Result` above it, because a column
-/// that is not a sort key calls a volatile function, or, under a `LIMIT`,
-/// is expensive (a user routine or a correlated subplan).
+/// select list after its sort (and `DISTINCT ON`), from a `Result` above it,
+/// because an item that is not a sort key is postponed (see
+/// [`postponed_item`]).
 fn postpones_select_list(storage: &Storage, txid: u32, statement: &Select<'_>) -> bool {
-    if statement.distinct || !statement.distinct_on.is_empty() {
+    if statement.distinct && statement.distinct_on.is_empty() {
         return false;
     }
     statement.items.iter().any(|item| {
-        let SelectItem::Expr { expression, .. } = item else {
-            return false;
-        };
-        let sorted = statement
-            .order_by
-            .iter()
-            .any(|key| order_key_expression(statement, key.expression) == *expression);
-        if sorted {
-            return false;
-        }
-        if query::expression_contains_volatile(expression, storage, txid, false) {
-            return true;
-        }
-        let mut subplan = false;
-        visit_sublinks(expression, &mut |node| {
-            subplan |= sublink_query(node)
-                .and_then(|select| registered_sublink(core::ptr::from_ref(select).cast()))
-                .is_some_and(|plan| {
-                    matches!(
-                        plan,
-                        crate::sql::catalog::deparse::SublinkPlan::SubPlan(_)
-                            | crate::sql::catalog::deparse::SublinkPlan::HashedSubPlan(_)
-                    )
-                });
-        });
-        statement.limit.is_some()
-            && (subplan || query::expression_calls_user_routine(expression, storage, txid))
+        matches!(item, SelectItem::Expr { expression, .. }
+            if postponed_item(storage, txid, statement, expression))
     })
 }
 
+/// Whether `make_sort_input_target` postpones select-list `expression` past
+/// the sort: it is not a sort key and calls a volatile function or, under a
+/// `LIMIT`, is expensive (a user routine or a correlated subplan).
+fn postponed_item(
+    storage: &Storage,
+    txid: u32,
+    statement: &Select<'_>,
+    expression: &Expr<'_>,
+) -> bool {
+    let sorted = statement
+        .order_by
+        .iter()
+        .any(|key| order_key_expression(statement, key.expression) == expression);
+    if sorted {
+        return false;
+    }
+    if query::expression_contains_volatile(expression, storage, txid, false) {
+        return true;
+    }
+    let mut subplan = false;
+    visit_sublinks(expression, &mut |node| {
+        subplan |= sublink_query(node)
+            .and_then(|select| registered_sublink(core::ptr::from_ref(select).cast()))
+            .is_some_and(|plan| {
+                matches!(
+                    plan,
+                    crate::sql::catalog::deparse::SublinkPlan::SubPlan(_)
+                        | crate::sql::catalog::deparse::SublinkPlan::HashedSubPlan(_)
+                )
+            });
+    });
+    statement.limit.is_some()
+        && (subplan || query::expression_calls_user_routine(expression, storage, txid))
+}
+
+/// Whether the node above the sort computes select-list `expression`: a
+/// postponed item, or under a postponed `ProjectSet` a set-returning one.
+pub(super) fn computed_above_sort(
+    storage: &Storage,
+    txid: u32,
+    statement: &Select<'_>,
+    expression: &Expr<'_>,
+) -> bool {
+    postponed_item(storage, txid, statement, expression)
+        || (query::expression_has_project_set(expression, storage, txid)
+            && postpones_set_returning(storage, txid, statement))
+}
+
+/// PostgreSQL's `make_sort_input_target`: whether a sorted query expands its
+/// set-returning select list in a `ProjectSet` above the sort (and above a
+/// `DISTINCT ON`), because no sort key returns a set.
+fn postpones_set_returning(storage: &Storage, txid: u32, statement: &Select<'_>) -> bool {
+    !statement.order_by.is_empty()
+        && statement.from.is_some()
+        && (!statement.distinct || !statement.distinct_on.is_empty())
+        && query::has_set_returning_items(statement.items, storage, txid)
+        && !statement.order_by.iter().any(|key| {
+            query::expression_has_project_set(
+                order_key_expression(statement, key.expression),
+                storage,
+                txid,
+            )
+        })
+}
+
+/// The expression an `ORDER BY` key sorts by: an output position or name
+/// stands for its select-list expression.
 fn order_key_expression<'e>(statement: &Select<'e>, key: &'e Expr<'e>) -> &'e Expr<'e> {
     let item = match key {
         Expr::Int(position) => usize::try_from(*position)

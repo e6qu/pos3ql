@@ -350,8 +350,8 @@ when deferred), as PostgreSQL's after-trigger queue does. A row's foreign key
 events take their places among its `AFTER` triggers by the names of
 PostgreSQL's `RI_ConstraintTrigger_c_<oid>`/`_a_<oid>` triggers, and a
 possible conflict of a deferrable unique or exclusion key queues its recheck
-as `PK_ConstraintTrigger_<oid>` or `Unique_ConstraintTrigger_<oid>` (the
-constraint's OID). A referencing check reads the row's current version; a
+as `PK_ConstraintTrigger_<oid>` or `Unique_ConstraintTrigger_<oid>`, the
+key's internal `pg_trigger` row. A referencing check reads the row's current version; a
 referenced check carries the old key, and `NO ACTION` passes when another row
 provides that key again.
 
@@ -1191,7 +1191,7 @@ row-work memory.
 | `routine_input_slots` | Plan-control records per backend (starter: 128), also bounding watched plans. Values lease actual bytes from `table_metadata_bytes` |
 | `max_ddl_per_transaction` | DDL event controls per transaction; actual-length records use `table_metadata_bytes` |
 | `cursor_query_bytes` | Per-cursor query state, including the declared type IDs a `WITH HOLD` cursor keeps after commit |
-| `cursor_bytes` | Per-cursor typed output rows, sharing their bytes and `floor(cursor_bytes / 6)` row positions with the saved input rows a scrollable cursor evaluates again or an ordered row-locking cursor sorts |
+| `cursor_bytes` | Per-cursor typed output rows, sharing their bytes and `floor(cursor_bytes / 6)` row positions with the saved input rows (with their `ORDER BY` values) a scrollable cursor evaluates again or an ordered cursor sorts |
 | `conn_send_buffer_bytes` | Reserved twice per connection: the send buffer and the private output reserve that holds a result's closing messages. The largest single backend message must fit it |
 | `result_stream_bytes`, `result_stream_slots` | `result_stream_slots` result streams per connection of `result_stream_bytes` each; both required (starter: 256 KiB, minimum 64 KiB, and 2 slots, at least 1); zero bytes disables streams. The estimate counts every resident row of the table, so a table with many uncheckpointed rows spools instead |
 | Held notifications | 64 KiB per connection for notifications that arrive while a result is in progress; a listener further behind is closed rather than sent a truncated stream |

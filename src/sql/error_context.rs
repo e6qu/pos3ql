@@ -277,10 +277,13 @@ impl Frame for SqlFunctionValidationFrame<'_> {
         true
     }
 
-    fn write_line(&self, out: &mut dyn Write, positioned: bool) -> fmt::Result {
-        if positioned {
-            return Ok(());
-        }
+    /// `sql_function_parse_error_callback` adds no line when it moves the
+    /// error's cursor into the `CREATE` statement.
+    fn omitted_when_positioned(&self) -> bool {
+        true
+    }
+
+    fn write_line(&self, out: &mut dyn Write, _positioned: bool) -> fmt::Result {
         write!(out, "SQL function \"{}\"", self.name)
     }
 }
@@ -576,6 +579,12 @@ pub(crate) fn without_recording<R>(probe: impl FnOnce() -> R) -> R {
 
 fn probing() -> bool {
     PROBES.with(Cell::get) != 0
+}
+
+/// The innermost active frame's identity, which changes as a routine or
+/// trigger body's frame becomes active.
+pub(crate) fn frame_mark() -> usize {
+    HEAD.with(Cell::get).addr()
 }
 
 /// Runs `run` with `frame` active.
@@ -959,6 +968,20 @@ impl fmt::Display for Live {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_frames(out, false, None).map(|_| ())
     }
+}
+
+/// Writes the active frames' context, as a notice raised now reports it,
+/// after `out`'s text. `position` is the notice's cursor in a routine's
+/// query, which the first frame that runs a query claims as its internal
+/// query; the returned query is borrowed from that frame, so the caller
+/// copies it before the frame ends.
+pub(crate) fn write_live<'f>(
+    out: &mut dyn Write,
+    position: Option<usize>,
+) -> Result<Option<(&'f str, usize)>, fmt::Error> {
+    let internal = write_frames(out, false, position)?;
+    // The frame owning the query is active while the notice is raised.
+    Ok(internal.query.map(|(query, at)| (unsafe { &*query }, at)))
 }
 
 /// The assignment statement the innermost frame is running.

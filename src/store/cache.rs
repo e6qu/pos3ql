@@ -37,37 +37,58 @@ pub(crate) struct CacheStats {
     pub(crate) insertions: u64,
 }
 
-std::thread_local! {
-    /// The RAM misses this thread's reads took, which `EXPLAIN (BUFFERS)`
-    /// compares around each page a scan reaches to tell reads from hits.
-    static THREAD_MISSES: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+/// The block reads a thread made: `hits` the RAM cache served, `reads`
+/// fetched from the local disk cache or object storage. `EXPLAIN (ANALYZE,
+/// BUFFERS)` reports their change while each plan node runs.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct ThreadBlocks {
+    pub(crate) hits: u64,
+    pub(crate) reads: u64,
 }
 
-/// This thread's RAM miss count, which moves with the engine between SQL threads
-/// (see `crate::sql::thread_carry`).
+std::thread_local! {
+    static THREAD_BLOCKS: core::cell::Cell<ThreadBlocks> =
+        const { core::cell::Cell::new(ThreadBlocks { hits: 0, reads: 0 }) };
+}
+
+/// This thread's block read counts, which move with the engine between SQL
+/// threads (see `crate::sql::thread_carry`).
 #[derive(Clone, Copy)]
-pub(crate) struct ThreadCarry(u64);
+pub(crate) struct ThreadCarry(ThreadBlocks);
 
 /// The values a thread that never ran SQL holds: a new connection's.
 pub(crate) fn fresh_thread_carry() -> ThreadCarry {
-    ThreadCarry(0)
+    ThreadCarry(ThreadBlocks::default())
 }
 
 pub(crate) fn take_thread_carry() -> ThreadCarry {
-    ThreadCarry(THREAD_MISSES.with(core::cell::Cell::get))
+    ThreadCarry(THREAD_BLOCKS.with(core::cell::Cell::get))
 }
 
-pub(crate) fn put_thread_carry(ThreadCarry(misses): ThreadCarry) {
-    THREAD_MISSES.with(|cell| cell.set(misses));
+pub(crate) fn put_thread_carry(ThreadCarry(blocks): ThreadCarry) {
+    THREAD_BLOCKS.with(|cell| cell.set(blocks));
 }
 
-/// The RAM misses the calling thread's block reads have taken so far.
-pub(crate) fn thread_misses() -> u64 {
-    THREAD_MISSES.with(core::cell::Cell::get)
+/// The block reads the calling thread has made so far.
+pub(crate) fn thread_blocks() -> ThreadBlocks {
+    THREAD_BLOCKS.with(core::cell::Cell::get)
 }
 
-fn count_thread_miss() {
-    THREAD_MISSES.with(|misses| misses.set(misses.get().wrapping_add(1)));
+fn count_thread_hit() {
+    THREAD_BLOCKS.with(|blocks| {
+        let mut held = blocks.get();
+        held.hits = held.hits.wrapping_add(1);
+        blocks.set(held);
+    });
+}
+
+/// Counts a block read the RAM cache did not serve.
+pub(super) fn count_thread_read() {
+    THREAD_BLOCKS.with(|blocks| {
+        let mut held = blocks.get();
+        held.reads = held.reads.wrapping_add(1);
+        blocks.set(held);
+    });
 }
 
 pub(crate) struct BlockCache<S: BlockStore> {
@@ -248,10 +269,11 @@ impl<S: BlockStore> BlockStore for BlockCache<S> {
     fn get(&mut self, id: &BlockId, into: &mut [u8]) -> Result<(usize, BlockType), StoreError> {
         if let Some(block) = self.get_cached(id, into)? {
             self.inner.release_read(id);
+            count_thread_hit();
             return Ok(block);
         }
         self.stats.misses += 1;
-        count_thread_miss();
+        count_thread_read();
         let (len, block_type) = self.inner.get(id, into)?;
         // Admitted from the caller's buffer, which now holds exactly the block
         // the store returned and verified.
@@ -272,7 +294,7 @@ impl<S: BlockStore> BlockStore for BlockCache<S> {
             return self.get(expected, into);
         }
         self.stats.misses += 1;
-        count_thread_miss();
+        count_thread_read();
         let (len, block_type) = self
             .inner
             .get_packed(container, offset, length, expected, into, scratch)?;
@@ -299,6 +321,7 @@ impl<S: BlockStore> BlockStore for BlockCache<S> {
         let Some((len, block_type)) = self.inner.take_prefetch(id, into)? else {
             return Ok(None);
         };
+        count_thread_read();
         self.admit(*id, block_type, &into[..len]);
         Ok(Some((len, block_type)))
     }

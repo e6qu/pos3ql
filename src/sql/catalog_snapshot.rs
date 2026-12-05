@@ -786,12 +786,14 @@ mod key_definitions {
             let supported = super::super::catalog::CATALOG_RELATIONS.contains(&relation.name);
             arena.reset();
             let result = forbid_alloc(|| {
-                let catalog = super::super::catalog::synthesize(
+                // The rows history records: built-in rows are never
+                // restored, and a rule keeps its private body columns.
+                let catalog = super::super::catalog::synthesize_current(
                     &storage,
                     Some("pg_catalog"),
                     relation.name,
                     0,
-                    CatalogScan::Sequential,
+                    super::super::catalog::Materialization::History(TableSelection::All),
                     &arena,
                 )?;
                 let indexed = KeyedRows::from_catalog(&catalog, relation.key, &arena)?;

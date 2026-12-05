@@ -17,8 +17,8 @@ EXPLAIN SELECT count(*) FROM ga871 JOIN gb871 ON ga871.k = gb871.k;
 SELECT count(*) FROM ga871 JOIN gb871 ON ga871.k = gb871.k;
 EXPLAIN SELECT sum(ga871.id), max(gb871.w), count(gc871.k) FROM ga871 JOIN gb871 ON ga871.k = gb871.k LEFT JOIN gc871 ON gb871.v = gc871.v;
 SELECT sum(ga871.id), max(gb871.w), count(gc871.k) FROM ga871 JOIN gb871 ON ga871.k = gb871.k LEFT JOIN gc871 ON gb871.v = gc871.v;
-EXPLAIN SELECT string_agg(ga871.id::text, ',') FROM ga871 JOIN gb871 ON ga871.id = gb871.k WHERE gb871.v < 3;
-SELECT string_agg(ga871.id::text, ',') FROM ga871 JOIN gb871 ON ga871.id = gb871.k WHERE gb871.v < 3;
+EXPLAIN SELECT string_agg(ga871.id::text, ',' ORDER BY ga871.id) FROM ga871 JOIN gb871 ON ga871.id = gb871.k WHERE gb871.v < 3;
+SELECT string_agg(ga871.id::text, ',' ORDER BY ga871.id) FROM ga871 JOIN gb871 ON ga871.id = gb871.k WHERE gb871.v < 3;
 EXPLAIN SELECT avg(ga871.v + gb871.v) FROM ga871 JOIN gb871 ON ga871.id = gb871.k AND ga871.v = gb871.v;
 SELECT avg(ga871.v + gb871.v) FROM ga871 JOIN gb871 ON ga871.id = gb871.k AND ga871.v = gb871.v;
 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)

@@ -35,5 +35,5 @@ SELECT ga878.id, count(*) FROM ga878 JOIN gb878 ON ga878.k = gb878.k GROUP BY ga
 EXPLAIN SELECT gb878.k, avg(ga878.v) FROM ga878 JOIN gb878 ON ga878.k = gb878.k WHERE ga878.id < 50 GROUP BY gb878.k;
 SELECT gb878.k, avg(ga878.v) FROM ga878 JOIN gb878 ON ga878.k = gb878.k WHERE ga878.id < 50 GROUP BY gb878.k;
 SELECT ga878.k, count(*) FROM ga878 JOIN gb878 ON ga878.k = gb878.k GROUP BY ga878.k HAVING count(*) > 70 ORDER BY 1;
-EXPLAIN SELECT ga878.v, string_agg(gb878.t, ',') FROM ga878 JOIN gb878 ON ga878.k = gb878.k WHERE ga878.id < 20 GROUP BY ga878.v;
-SELECT ga878.v, string_agg(gb878.t, ',') FROM ga878 JOIN gb878 ON ga878.k = gb878.k WHERE ga878.id < 20 GROUP BY ga878.v;
+EXPLAIN SELECT ga878.v, string_agg(gb878.t, ',' ORDER BY gb878.t) FROM ga878 JOIN gb878 ON ga878.k = gb878.k WHERE ga878.id < 20 GROUP BY ga878.v;
+SELECT ga878.v, string_agg(gb878.t, ',' ORDER BY gb878.t) FROM ga878 JOIN gb878 ON ga878.k = gb878.k WHERE ga878.id < 20 GROUP BY ga878.v;

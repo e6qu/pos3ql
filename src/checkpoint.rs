@@ -6186,7 +6186,7 @@ impl Checkpointer {
                             ))
                         })?;
                 }
-                Some("ukey") => {
+                Some("ukey2") => {
                     let Some((_, _, def, _)) = pending_def.as_mut() else {
                         return Err(CheckpointSetupError::Corrupt("ukey outside table"));
                     };
@@ -6195,6 +6195,7 @@ impl Checkpointer {
                     }
                     let kind: u8 = parse_field(words.next(), "ukey kind")?;
                     let timing: u8 = parse_field(words.next(), "ukey timing")?;
+                    let recheck: u8 = parse_field(words.next(), "ukey recheck")?;
                     let n_cols: usize = parse_field(words.next(), "ukey ncols")?;
                     if n_cols == 0 || n_cols > crate::storage::MAX_INDEX_COLS {
                         return Err(CheckpointSetupError::Corrupt("bad ukey ncols"));
@@ -6204,6 +6205,8 @@ impl Checkpointer {
                         .ok_or(CheckpointSetupError::Corrupt("bad ukey kind"))?;
                     uk.timing = crate::storage::ConstraintTiming::from_code(timing)
                         .ok_or(CheckpointSetupError::Corrupt("bad ukey timing"))?;
+                    uk.recheck = crate::storage::recheck_trigger_mode(uk.timing, recheck)
+                        .ok_or(CheckpointSetupError::Corrupt("bad ukey recheck"))?;
                     uk.n_cols = n_cols;
                     for c in uk.columns.iter_mut().take(n_cols) {
                         *c = parse_field(words.next(), "ukey col")?;
@@ -6397,7 +6400,7 @@ impl Checkpointer {
                     def.fkey_clones[i] = clone;
                     def.n_fkey_clones += 1;
                 }
-                Some("excl4") => {
+                Some("excl5") => {
                     let Some((_, _, def, _)) = pending_def.as_mut() else {
                         return Err(CheckpointSetupError::Corrupt("excl outside table"));
                     };
@@ -6406,6 +6409,7 @@ impl Checkpointer {
                     }
                     let timing: u8 = parse_field(words.next(), "excl timing")?;
                     let method: u8 = parse_field(words.next(), "excl method")?;
+                    let recheck: u8 = parse_field(words.next(), "excl recheck")?;
                     let n_cols: usize = parse_field(words.next(), "excl ncols")?;
                     if n_cols == 0 || n_cols > crate::storage::MAX_INDEX_COLS {
                         return Err(CheckpointSetupError::Corrupt("bad excl ncols"));
@@ -6415,6 +6419,9 @@ impl Checkpointer {
                         .ok_or(CheckpointSetupError::Corrupt("bad excl timing"))?;
                     exclusion.method = crate::sql::ast::IndexAccessMethod::from_code(method)
                         .ok_or(CheckpointSetupError::Corrupt("bad excl method"))?;
+                    exclusion.recheck =
+                        crate::storage::recheck_trigger_mode(exclusion.timing, recheck)
+                            .ok_or(CheckpointSetupError::Corrupt("bad excl recheck"))?;
                     for _ in 0..n_cols {
                         // `c COLUMN` or `e HEX_EXPRESSION`, then the operator.
                         let expression;
@@ -11537,7 +11544,7 @@ impl Checkpointer {
                 }
             }
             // Constraint lines (hex-encoded names/text tolerate spaces):
-            // `ukey <kind> <timing> <ncols> <c0..cN> <hex-name>`
+            // `ukey2 <kind> <timing> <recheck> <ncols> <c0..cN> <hex-name>`
             for uk in definition.uniques() {
                 use core::fmt::Write;
                 let mut columns = StackStr::<64>::new();
@@ -11551,9 +11558,10 @@ impl Checkpointer {
                 write_manifest(
                     &mut self.manifest_output,
                     format_args!(
-                        "ukey {} {} {} {}{}",
+                        "ukey2 {} {} {} {} {}{}",
                         uk.kind.code(),
                         uk.timing.code(),
+                        uk.recheck.code(),
                         uk.n_cols,
                         columns.as_str(),
                         hex_name.as_str()
@@ -11729,9 +11737,10 @@ impl Checkpointer {
                 write_manifest(
                     &mut self.manifest_output,
                     format_args!(
-                        "excl4 {} {} {} {}{} {}",
+                        "excl5 {} {} {} {} {}{} {}",
                         exclusion.timing.code(),
                         exclusion.method.code(),
+                        exclusion.recheck.code(),
                         exclusion.len(),
                         elements.as_str(),
                         hex_name.as_str(),

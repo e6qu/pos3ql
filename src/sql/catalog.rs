@@ -118,10 +118,169 @@ mod routines;
 
 #[path = "catalog_builtin_properties.rs"]
 mod builtin_properties;
+#[path = "catalog_conversions.rs"]
+mod conversions;
+#[path = "catalog_rewrite_rules.rs"]
+mod rewrite_rules;
+#[path = "catalog_system_constraints.rs"]
+mod system_constraints;
+
+pub(crate) use rewrite_rules::BuiltinRule;
+
+/// The rules PostgreSQL creates on `pg_catalog`'s relations, in OID order.
+pub(crate) fn builtin_rules() -> &'static [BuiltinRule] {
+    rewrite_rules::BUILTIN_RULES
+}
+
+/// The built-in rule numbered `oid`.
+pub(crate) fn builtin_rule(oid: i32) -> Option<&'static BuiltinRule> {
+    let rules = rewrite_rules::BUILTIN_RULES;
+    rules
+        .binary_search_by_key(&oid, |rule| rule.oid)
+        .ok()
+        .map(|index| &rules[index])
+}
+
+/// The query of the built-in view `relation`, without the leading space
+/// and final semicolon `pg_get_viewdef` prints.
+pub(crate) fn builtin_view_query(relation: i32) -> Option<&'static str> {
+    builtin_view_definition(relation).map(|sql| sql.trim_start().trim_end_matches(';'))
+}
+
+/// `pg_get_viewdef(view)` of the built-in view `relation`.
+fn builtin_view_definition(relation: i32) -> Option<&'static str> {
+    if let Some(view) = information_schema_relation_by_oid(relation) {
+        return view.definition;
+    }
+    let name = catalog_relation_name(relation)?;
+    view_definitions::DEFINITIONS
+        .iter()
+        .find_map(|(candidate, sql)| (*candidate == name).then_some(*sql))
+}
+
+#[path = "catalog_information_relations.rs"]
+mod information_relations;
+
+pub(crate) use information_relations::InformationSchemaRelation;
+
+/// information_schema's views and tables, in OID order.
+pub(crate) fn information_schema_relations() -> &'static [InformationSchemaRelation] {
+    information_relations::RELATIONS
+}
+
+/// The information_schema view or table `name`.
+pub(crate) fn information_schema_relation(
+    name: &str,
+) -> Option<&'static InformationSchemaRelation> {
+    information_relations::RELATIONS
+        .iter()
+        .find(|relation| relation.name == name)
+}
+
+/// The information_schema view or table numbered `oid`.
+pub(crate) fn information_schema_relation_by_oid(
+    oid: i32,
+) -> Option<&'static InformationSchemaRelation> {
+    let rows = information_relations::RELATIONS;
+    rows.binary_search_by_key(&oid, |relation| relation.oid)
+        .ok()
+        .map(|index| &rows[index])
+}
+
+/// The information_schema relation whose row type (`false`) or row type's
+/// array (`true`) is `oid`.
+pub(crate) fn information_schema_row_type(
+    oid: i32,
+) -> Option<(&'static InformationSchemaRelation, bool)> {
+    information_relations::RELATIONS
+        .iter()
+        .find_map(|relation| {
+            (relation.row_type_oid == oid)
+                .then_some((relation, false))
+                .or((relation.array_type_oid == oid).then_some((relation, true)))
+        })
+}
+
+/// The row type, or its array, of the information_schema relation a type
+/// name spells (`information_schema.tables`, `tables[]` or `_tables`); an
+/// unqualified name only while information_schema is on the search path.
+pub(crate) fn information_schema_row_type_oid(
+    written: &str,
+    unqualified_visible: bool,
+) -> Option<i32> {
+    let (base, array) = written
+        .strip_suffix("[]")
+        .map_or((written, false), |base| (base, true));
+    let name = match base.split_once('.') {
+        Some(("information_schema", name)) => name,
+        Some(_) => return None,
+        None if unqualified_visible => base,
+        None => return None,
+    };
+    if let Some(relation) = information_schema_relation(name) {
+        return Some(if array {
+            relation.array_type_oid
+        } else {
+            relation.row_type_oid
+        });
+    }
+    // The array type's own `pg_type` name.
+    let relation = name
+        .strip_prefix('_')
+        .filter(|_| !array)
+        .and_then(information_schema_relation)?;
+    Some(relation.array_type_oid)
+}
+
+/// The schema and name of the built-in relation `oid` of `pg_catalog` or
+/// `information_schema`.
+pub(crate) fn builtin_relation_name(oid: i32) -> Option<(&'static str, &'static str)> {
+    catalog_relation_name(oid)
+        .map(|name| ("pg_catalog", name))
+        .or_else(|| {
+            information_schema_relation_by_oid(oid)
+                .map(|relation| ("information_schema", relation.name))
+        })
+}
 #[path = "catalog_type_io.rs"]
 mod type_io;
 #[path = "catalog_type_rows.rs"]
 mod type_rows;
+
+pub(crate) use conversions::BuiltinConversion;
+
+/// The not-null constraint `oid` of a system catalog: its name, catalog
+/// and column number.
+pub(crate) fn system_not_null_constraint(oid: i32) -> Option<(&'static str, i32, i16)> {
+    let rows = system_constraints::SYSTEM_NOT_NULL_CONSTRAINTS;
+    rows.binary_search_by_key(&oid, |&(candidate, ..)| candidate)
+        .ok()
+        .map(|index| (rows[index].1, rows[index].2, rows[index].3))
+}
+
+/// The not-null constraint `name` of the system catalog `relation`.
+pub(crate) fn system_not_null_constraint_oid(relation: i32, name: &str) -> Option<i32> {
+    system_constraints::SYSTEM_NOT_NULL_CONSTRAINTS
+        .iter()
+        .find_map(|&(oid, candidate, owner, _)| {
+            (owner == relation && candidate == name).then_some(oid)
+        })
+}
+
+/// The built-in conversion `pg_catalog.name`.
+pub(crate) fn builtin_conversion_named(name: &str) -> Option<&'static BuiltinConversion> {
+    conversions::BUILTIN_CONVERSIONS
+        .iter()
+        .find(|conversion| conversion.name == name)
+}
+
+/// The built-in conversion numbered `oid`.
+pub(crate) fn builtin_conversion_by_oid(oid: i32) -> Option<&'static BuiltinConversion> {
+    let rows = conversions::BUILTIN_CONVERSIONS;
+    rows.binary_search_by_key(&oid, |conversion| conversion.oid)
+        .ok()
+        .map(|index| &rows[index])
+}
 
 /// Every pg_catalog `pg_type` row of PostgreSQL 18.6, in OID order.
 pub(crate) fn builtin_type_rows() -> &'static [type_rows::BuiltinTypeRow] {
@@ -321,6 +480,20 @@ mod access_method_members;
 #[path = "catalog_object_descriptions.rs"]
 mod object_descriptions;
 
+/// The shipped descriptions of built-in objects pos3ql has: PostgreSQL's
+/// `pg_c_utf8` and ICU `unicode` collations are not among its collations.
+fn shipped_object_descriptions() -> impl Iterator<Item = (i32, i32, &'static str)> {
+    object_descriptions::OBJECT_DESCRIPTIONS
+        .iter()
+        .copied()
+        .filter(|&(class, object, _)| {
+            class != PG_COLLATION_OID
+                || crate::sql::ast::Collation::BUILTIN
+                    .into_iter()
+                    .any(|collation| collation.oid() == object)
+        })
+}
+
 /// The `pg_description` text PostgreSQL 18.6 ships for a built-in object of
 /// catalog `classoid` (any catalog when `None`; the lowest catalog OID wins, as
 /// one-argument `obj_description` reads the first matching row).
@@ -341,7 +514,7 @@ pub(crate) fn builtin_object_description(
     if let Some(description) = builtin_routine_description(oid) {
         consider(PG_PROC_OID, description);
     }
-    for &(class, object, description) in object_descriptions::OBJECT_DESCRIPTIONS {
+    for (class, object, description) in shipped_object_descriptions() {
         if object == oid {
             consider(class, description);
         }
@@ -376,9 +549,8 @@ pub(crate) fn comment_target_has_shipped_description(
     use crate::storage::CommentClass;
     let shipped = |classoid: i32, oid: Option<i32>| {
         oid.is_some_and(|oid| {
-            object_descriptions::OBJECT_DESCRIPTIONS
-                .iter()
-                .any(|&(class, object, _)| class == classoid && object == oid)
+            shipped_object_descriptions()
+                .any(|(class, object, _)| class == classoid && object == oid)
         })
     };
     let text_search = |classoid: i32| {
@@ -400,6 +572,20 @@ pub(crate) fn comment_target_has_shipped_description(
         CommentClass::TextSearchTemplate => text_search(PG_TS_TEMPLATE_OID),
         CommentClass::TextSearchDictionary => text_search(PG_TS_DICT_OID),
         CommentClass::TextSearchConfiguration => text_search(PG_TS_CONFIG_OID),
+        CommentClass::Collation => {
+            schema == "pg_catalog"
+                && shipped(
+                    PG_COLLATION_OID,
+                    crate::sql::ast::Collation::BUILTIN
+                        .into_iter()
+                        .find(|collation| collation.name() == name)
+                        .map(crate::sql::ast::Collation::oid),
+                )
+        }
+        CommentClass::Conversion => shipped(
+            PG_CONVERSION_OID,
+            conversion_oid(storage, schema, name, txid),
+        ),
         _ => false,
     }
 }
@@ -5034,14 +5220,13 @@ pub(crate) fn validate_literal_input(
     if target.oid() == target_oid {
         super::type_inputs::note_literal_target(text, target_oid);
     }
-    // A probe: the evaluation that converts the literal raises its notices.
-    super::eval::probe_constants(|| {
-        arena
-            .with_remaining_region(|scratch| {
-                convert_literal_input(storage, txid, text, target, scratch).map(|_| ())
-            })
-            .map_err(|_| super::query::arena_full_pub())?
-    })
+    // The conversion raises the literal's notices here, at analysis; an
+    // evaluation converting the literal again raises none.
+    arena
+        .with_remaining_region(|scratch| {
+            convert_literal_input(storage, txid, text, target, scratch).map(|_| ())
+        })
+        .map_err(|_| super::query::arena_full_pub())?
 }
 
 /// Runs the built-in `target`'s input function on the literal `text`, as
@@ -6948,11 +7133,39 @@ pub(crate) fn catalog_relation(
     Some(relation)
 }
 
-fn catalog_relation_oid(name: &str) -> Option<i32> {
+pub(crate) fn catalog_relation_oid(name: &str) -> Option<i32> {
     catalog_relation(name).map(|relation| relation.oid)
 }
 
-pub(super) fn catalog_relation_name(oid: i32) -> Option<&'static str> {
+/// The system catalog or system view of `pg_catalog` numbered `oid`.
+pub(crate) fn catalog_relation_by_oid(
+    oid: i32,
+) -> Option<crate::sql::catalog_metadata::CatalogRelation> {
+    crate::sql::catalog_metadata::RELATIONS
+        .iter()
+        .copied()
+        .find(|relation| relation.oid == oid)
+}
+
+/// The name of column `attnum` of the `pg_catalog` or `information_schema`
+/// relation `relation`.
+pub(crate) fn catalog_attribute_name(relation: i32, attnum: i16) -> Option<&'static str> {
+    crate::sql::catalog_metadata::ATTRIBUTE_ROWS
+        .iter()
+        .chain(information_relations::ATTRIBUTE_ROWS)
+        .find_map(
+            |attribute| match (attribute[0], attribute[1], attribute[4]) {
+                (Datum::Oid(owner), Datum::Text(name), Datum::Int2(number))
+                    if owner as i32 == relation && number == attnum =>
+                {
+                    Some(name)
+                }
+                _ => None,
+            },
+        )
+}
+
+pub(crate) fn catalog_relation_name(oid: i32) -> Option<&'static str> {
     crate::sql::catalog_metadata::RELATIONS
         .iter()
         .find_map(|relation| (relation.oid == oid).then_some(relation.name))
@@ -6961,51 +7174,7 @@ pub(super) fn catalog_relation_name(oid: i32) -> Option<&'static str> {
 pub fn is_catalog_relation(qualifier: Option<&str>, name: &str) -> bool {
     match qualifier {
         Some("pg_catalog") => true,
-        Some("information_schema") => matches!(
-            name,
-            "tables"
-                | "columns"
-                | "column_options"
-                | "foreign_data_wrapper_options"
-                | "foreign_data_wrappers"
-                | "foreign_server_options"
-                | "foreign_servers"
-                | "foreign_table_options"
-                | "foreign_tables"
-                | "schemata"
-                | "table_constraints"
-                | "key_column_usage"
-                | "constraint_column_usage"
-                | "constraint_table_usage"
-                | "referential_constraints"
-                | "table_privileges"
-                | "role_table_grants"
-                | "sequences"
-                | "usage_privileges"
-                | "role_usage_grants"
-                | "domains"
-                | "domain_constraints"
-                | "check_constraints"
-                | "column_domain_usage"
-                | "column_udt_usage"
-                | "domain_udt_usage"
-                | "collations"
-                | "collation_character_set_applicability"
-                | "applicable_roles"
-                | "administrable_role_authorizations"
-                | "enabled_roles"
-                | "column_privileges"
-                | "role_column_grants"
-                | "views"
-                | "view_table_usage"
-                | "view_column_usage"
-                | "routines"
-                | "parameters"
-                | "routine_privileges"
-                | "role_routine_grants"
-                | "user_mapping_options"
-                | "user_mappings"
-        ),
+        Some("information_schema") => information_schema_relation(name).is_some(),
         Some(_) => false,
         None => catalog_relation(name).is_some(),
     }
@@ -7124,6 +7293,13 @@ pub(crate) fn synthesize_definition<'a>(
 ) -> Result<SynthTable<'a>, SqlError> {
     let information_schema = qualifier == Some("information_schema");
     let specification = schema::definition(name, information_schema).ok_or_else(|| {
+        if information_schema && information_schema_relation(name).is_some() {
+            return sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "reading information_schema relation \"{}\" is not implemented",
+                name
+            );
+        }
         if !information_schema && catalog_relation(name).is_some() {
             return sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
@@ -7630,7 +7806,7 @@ pub(crate) fn synthesize_current<'a>(
         (false, "pg_tables") => views::tables(storage, txid, views::Read::Current, arena),
         (false, "pg_indexes") => views::indexes(storage, txid, views::Read::Current, arena),
         (false, "pg_am") => pg_am(storage, txid, arena),
-        (false, "pg_constraint") => pg_constraint(storage, txid, purpose.tables(), arena),
+        (false, "pg_constraint") => pg_constraint(storage, txid, purpose, arena),
         (false, "pg_index") => pg_index(storage, txid, purpose.tables(), arena),
         (false, "pg_stats") => pg_stats(storage, txid, arena),
         (false, "pg_policy") => pg_policy(storage, txid, arena),
@@ -7843,6 +8019,12 @@ pub(crate) fn synthesize_current<'a>(
             arena,
         ),
         (true, "views") => information::views(storage, txid, views::Read::Current, arena),
+        (true, "information_schema_catalog_name") => {
+            information::catalog_name(storage, txid, arena)
+        }
+        (true, "sql_features" | "sql_implementation_info" | "sql_parts" | "sql_sizing") => {
+            information::conformance_table(storage, name, arena)
+        }
         (true, "routines") => routines::routines(storage, txid, views::Read::Current, arena),
         (true, "parameters") => routines::parameters(storage, txid, views::Read::Current, arena),
         (true, "routine_privileges") => privileges::routines(
@@ -9746,6 +9928,47 @@ fn parent_constraint<Definition: crate::storage::DefinitionBacking>(
     let parent_slot = usize::from(attachment.parent);
     let parent = storage.table_def(parent_slot, txid);
     let child_columns = &index.columns[..index.n_cols];
+    // Of a partition's equivalent keys only the oldest is the parent's
+    // clone: PostgreSQL clones the parent's keys before the partition's own.
+    if !index.is_exclusion {
+        let same_shape = |primary: bool,
+                          columns: &[u16],
+                          timing: crate::storage::ConstraintTiming,
+                          nulls_not_distinct: bool| {
+            primary == index.is_primary
+                && columns == child_columns
+                && timing == index.timing
+                && (primary || nulls_not_distinct == index.nulls_not_distinct)
+        };
+        let older = |identity: Option<crate::storage::RelationIdentity>| {
+            identity.is_some_and(|identity| identity.oid() < index.oid)
+        };
+        let flagged = child
+            .columns()
+            .iter()
+            .enumerate()
+            .any(|(column, metadata)| {
+                (metadata.primary || metadata.unique)
+                    && same_shape(
+                        metadata.primary,
+                        &[column as u16],
+                        crate::storage::ConstraintTiming::NotDeferrable,
+                        false,
+                    )
+                    && older(child.column_index_identity(column))
+            });
+        let keyed = child.uniques().iter().any(|key| {
+            same_shape(
+                key.kind.is_primary(),
+                key.columns(),
+                key.timing,
+                key.kind.nulls_not_distinct(),
+            ) && older(key.index_identity)
+        });
+        if flagged || keyed {
+            return None;
+        }
+    }
     // Attached partitions can store the same named columns in a different order.
     let mut parent_columns = [0u16; crate::storage::MAX_INDEX_COLS];
     for (target, &column) in parent_columns.iter_mut().zip(child_columns) {
@@ -10812,7 +11035,7 @@ pub(crate) fn index_maintenance_target(
     schema: Option<&str>,
     name: &str,
 ) -> Result<Option<IndexMaintenanceTarget>, SqlError> {
-    let Some(oid) = relation_oid_for_name(storage, txid, schema, name).require_supported()? else {
+    let Some(oid) = relation_oid_for_name(storage, txid, schema, name).oid() else {
         return Ok(None);
     };
     let mut found = None;
@@ -11083,8 +11306,8 @@ pub fn relname_text<'a>(
             .map(Some)
             .map_err(|_| arena_full())
     };
-    if let Some(name) = catalog_relation_name(oid) {
-        return reference("pg_catalog", name);
+    if let Some((schema, name)) = builtin_relation_name(oid) {
+        return reference(schema, name);
     }
     if let Some(slot) = table_slot_by_oid(storage, txid, oid) {
         let table = storage.table_def(slot, txid);
@@ -11134,13 +11357,13 @@ pub fn reloid_of_name(storage: &Storage, txid: u32, name: &str) -> Result<Option
             {
                 storage.require_schema_usage(schema.as_str(), txid)?;
             }
-            relation_oid_for_name(
+            Ok(relation_oid_for_name(
                 storage,
                 txid,
                 parsed.schema.as_ref().map(SqlName::as_str),
                 parsed.name.as_str(),
             )
-            .require_supported()
+            .oid())
         }
     }
 }
@@ -11149,7 +11372,6 @@ pub fn reloid_of_name(storage: &Storage, txid: u32, name: &str) -> Result<Option
 pub(super) enum RelationOidLookup {
     Found(i32),
     Missing,
-    UnsupportedInformationSchema,
 }
 
 impl RelationOidLookup {
@@ -11157,14 +11379,10 @@ impl RelationOidLookup {
         matches!(self, Self::Found(selected) if selected == oid)
     }
 
-    pub(super) fn require_supported(self) -> Result<Option<i32>, SqlError> {
+    pub(super) fn oid(self) -> Option<i32> {
         match self {
-            Self::Found(oid) => Ok(Some(oid)),
-            Self::Missing => Ok(None),
-            Self::UnsupportedInformationSchema => Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "relation OIDs for information_schema views are not supported"
-            )),
+            Self::Found(oid) => Some(oid),
+            Self::Missing => None,
         }
     }
 }
@@ -11178,8 +11396,10 @@ pub(super) fn relation_oid_for_name(
     let ordinary =
         |oid: Option<i32>| oid.map_or(RelationOidLookup::Missing, RelationOidLookup::Found);
     if let Some(schema) = schema {
-        if schema == "information_schema" && is_catalog_relation(Some(schema), name) {
-            return RelationOidLookup::UnsupportedInformationSchema;
+        if schema == "information_schema"
+            && let Some(relation) = information_schema_relation(name)
+        {
+            return RelationOidLookup::Found(relation.oid);
         }
         if schema == "pg_temp" {
             return ordinary(storage.temporary_schema().ok().and_then(|temporary| {
@@ -11202,8 +11422,8 @@ pub(super) fn relation_oid_for_name(
                 SqlName::parse("pg_catalog").expect("catalog name fits")
             }
             crate::storage::PathEntry::InformationSchema => {
-                if is_catalog_relation(Some("information_schema"), name) {
-                    return RelationOidLookup::UnsupportedInformationSchema;
+                if let Some(relation) = information_schema_relation(name) {
+                    return RelationOidLookup::Found(relation.oid);
                 }
                 continue;
             }
@@ -11266,23 +11486,6 @@ fn relation_oid_in_schema(
         .map(|slot| named_composite_relation_oid(storage, slot))
 }
 
-fn table_slot_by_written_name(
-    storage: &Storage,
-    txid: u32,
-    written: &str,
-) -> Result<Option<usize>, SqlError> {
-    let parsed = crate::sql::identifiers::QualifiedObjectName::parse(written)?;
-    parsed.require_database(storage.current_database_name(txid))?;
-    let oid = relation_oid_for_name(
-        storage,
-        txid,
-        parsed.schema.as_ref().map(SqlName::as_str),
-        parsed.name.as_str(),
-    )
-    .require_supported()?;
-    Ok(oid.and_then(|oid| table_slot_by_oid(storage, txid, oid)))
-}
-
 pub(crate) fn serial_sequence_name<'a>(
     storage: &Storage,
     txid: u32,
@@ -11290,26 +11493,56 @@ pub(crate) fn serial_sequence_name<'a>(
     column: &str,
     arena: &'a Arena,
 ) -> Result<Option<&'a str>, SqlError> {
-    let table_slot = table_slot_by_written_name(storage, txid, table)?.ok_or_else(|| {
+    let parsed = crate::sql::identifiers::QualifiedObjectName::parse(table)?;
+    parsed.require_database(storage.current_database_name(txid))?;
+    let oid = relation_oid_for_name(
+        storage,
+        txid,
+        parsed.schema.as_ref().map(SqlName::as_str),
+        parsed.name.as_str(),
+    )
+    .oid();
+    let missing_column = |relation: &str| {
         sql_err!(
-            sqlstate::UNDEFINED_TABLE,
-            "relation \"{}\" does not exist",
-            table
+            sqlstate::UNDEFINED_COLUMN,
+            "column \"{}\" of relation \"{}\" does not exist",
+            column,
+            relation
         )
-    })?;
+    };
+    // A built-in relation owns no sequence, but its columns are checked.
+    if let Some(oid) = oid
+        && let Some(found) = crate::sql::catalog_metadata::ATTRIBUTE_ROWS
+            .iter()
+            .chain(information_relations::ATTRIBUTE_ROWS)
+            .filter_map(|attribute| match (attribute[0], attribute[1]) {
+                (Datum::Oid(owner), Datum::Text(name)) if owner as i32 == oid => Some(name),
+                _ => None,
+            })
+            .map(|name| identifier_spelling_matches(column, name))
+            .reduce(|found, matches| found || matches)
+    {
+        return if found {
+            Ok(None)
+        } else {
+            Err(missing_column(parsed.name.as_str()))
+        };
+    }
+    let table_slot = oid
+        .and_then(|oid| table_slot_by_oid(storage, txid, oid))
+        .ok_or_else(|| {
+            sql_err!(
+                sqlstate::UNDEFINED_TABLE,
+                "relation \"{}\" does not exist",
+                table
+            )
+        })?;
     let table_definition = storage.table_def(table_slot, txid);
     let column = table_definition
         .columns()
         .iter()
         .find(|candidate| identifier_spelling_matches(column, candidate.name.as_str()))
-        .ok_or_else(|| {
-            sql_err!(
-                sqlstate::UNDEFINED_COLUMN,
-                "column \"{}\" of relation \"{}\" does not exist",
-                column,
-                table_definition.name.as_str()
-            )
-        })?;
+        .ok_or_else(|| missing_column(table_definition.name.as_str()))?;
     let Some(sequence_slot) = storage.generated_sequence_slot(
         table_definition.schema.as_str(),
         table_definition.name.as_str(),
@@ -11354,7 +11587,7 @@ pub fn relation_oid_is_visible(storage: &Storage, txid: u32, oid: i32) -> bool {
 }
 
 pub(crate) fn relation_oid_visibility(storage: &Storage, txid: u32, oid: i32) -> Option<bool> {
-    if let Some(name) = catalog_relation_name(oid) {
+    if let Some((_, name)) = builtin_relation_name(oid) {
         return Some(relation_oid_for_name(storage, txid, None, name).matches_oid(oid));
     }
     for slot in 0..storage.table_count() {
@@ -11397,7 +11630,7 @@ pub(crate) fn relation_oid_visibility(storage: &Storage, txid: u32, oid: i32) ->
 }
 
 pub(super) fn catalog_relation_oid_by_oid(oid: i32) -> bool {
-    catalog_relation_name(oid).is_some()
+    builtin_relation_name(oid).is_some()
 }
 
 pub fn type_oid_is_visible(storage: &Storage, txid: u32, oid: i32) -> bool {
@@ -11871,10 +12104,45 @@ pub(crate) fn operator_family_oid_visibility(
 }
 
 pub(crate) fn conversion_oid_visibility(storage: &Storage, txid: u32, oid: i32) -> Option<bool> {
-    let (slot, definition) = storage
-        .conversions_visible_to(txid)
-        .find(|(slot, _)| storage.conversion(*slot).oid() == oid)?;
-    Some(storage.conversion_slot_on_path(None, definition.name.as_str(), txid) == Some(slot))
+    let created;
+    let name = match builtin_conversion_by_oid(oid) {
+        Some(builtin) => builtin.name,
+        None => {
+            created = storage
+                .conversions_visible_to(txid)
+                .find(|(slot, _)| storage.conversion(*slot).oid() == oid)?
+                .1
+                .name;
+            created.as_str()
+        }
+    };
+    Some(
+        storage
+            .conversion_on_path(None, name, txid)
+            .is_some_and(|found| conversion_ref_oid(storage, found) == oid),
+    )
+}
+
+/// The OID of the conversion `schema.name`, built-in or created.
+pub(crate) fn conversion_oid(
+    storage: &Storage,
+    schema: &str,
+    name: &str,
+    txid: u32,
+) -> Option<i32> {
+    storage
+        .conversion_on_path(Some(schema), name, txid)
+        .map(|found| conversion_ref_oid(storage, found))
+}
+
+pub(crate) fn conversion_ref_oid(
+    storage: &Storage,
+    conversion: crate::storage::ConversionRef,
+) -> i32 {
+    match conversion {
+        crate::storage::ConversionRef::Builtin(builtin) => builtin.oid,
+        crate::storage::ConversionRef::Created(slot) => storage.conversion(slot).oid(),
+    }
 }
 
 pub(crate) fn statistics_oid_visibility(storage: &Storage, txid: u32, oid: i32) -> Option<bool> {
@@ -13434,6 +13702,118 @@ fn write_routine_config_value(output: &mut impl core::fmt::Write, name: &str, va
     }
 }
 
+/// `pg_get_triggerdef` of a constraint's internal trigger, from its
+/// `pg_trigger` row: always an AFTER ... FOR EACH ROW constraint trigger.
+fn internal_trigger_def_text<'a>(
+    storage: &Storage,
+    txid: u32,
+    oid: i32,
+    pretty: bool,
+    arena: &'a Arena,
+) -> Result<Option<&'a str>, SqlError> {
+    use core::fmt::Write;
+    let triggers = pg_trigger(storage, txid, TableSelection::All, arena)?;
+    let field = |name: &str| {
+        triggers
+            .def
+            .column_index(name)
+            .expect("pg_trigger column exists")
+    };
+    let integer = |value: Datum| match value {
+        Datum::Int4(value) => Ok(value),
+        Datum::Oid(value) => Ok(value as i32),
+        Datum::Int2(value) => Ok(i32::from(value)),
+        _ => Err(sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "invalid internal trigger row"
+        )),
+    };
+    let Some(values) = triggers.rows.iter().find(|values| {
+        integer(values[field("oid")]).is_ok_and(|candidate| candidate == oid)
+            && values[field("tgisinternal")] == Datum::Bool(true)
+    }) else {
+        return Ok(None);
+    };
+    let relation_name = |relation: i32, qualify: bool| -> Result<StackStr<264>, SqlError> {
+        let slot = (0..storage.table_count())
+            .find(|&slot| {
+                storage.table_slot_visible_to(slot, txid)
+                    && user_table_oid(storage, slot) == relation
+            })
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "cache lookup failed for relation {}",
+                    relation
+                )
+            })?;
+        let definition = storage.table_def(slot, txid);
+        let visible = storage.resolve_relation(None, definition.name.as_str(), txid)
+            == Some(crate::storage::ResolvedRelation::Table(slot));
+        let mut name = StackStr::<264>::new();
+        if qualify || !visible {
+            write_identifier(&mut name, definition.schema.as_str());
+            let _ = name.write_char('.');
+        }
+        write_identifier(&mut name, definition.name.as_str());
+        Ok(name)
+    };
+    let trigger_type = integer(values[field("tgtype")])?;
+    let mut output = StackStr::<1024>::new();
+    let _ = output.write_str("CREATE CONSTRAINT TRIGGER ");
+    write_identifier(&mut output, view_rows::string(values[field("tgname")])?);
+    let _ = output.write_str(" AFTER");
+    let mut events = 0;
+    for (bit, event) in [(4, "INSERT"), (8, "DELETE"), (16, "UPDATE")] {
+        if trigger_type & bit != 0 {
+            let _ = write!(output, "{}{event}", if events == 0 { " " } else { " OR " });
+            events += 1;
+        }
+    }
+    let _ = write!(
+        output,
+        " ON {} ",
+        relation_name(integer(values[field("tgrelid")])?, !pretty)?.as_str()
+    );
+    let constrained = integer(values[field("tgconstrrelid")])?;
+    if constrained != 0 {
+        let _ = write!(
+            output,
+            "FROM {} ",
+            relation_name(constrained, false)?.as_str()
+        );
+    }
+    let _ = write!(
+        output,
+        "{}DEFERRABLE INITIALLY {} FOR EACH ROW EXECUTE FUNCTION {}()",
+        if values[field("tgdeferrable")] == Datum::Bool(true) {
+            ""
+        } else {
+            "NOT "
+        },
+        if values[field("tginitdeferred")] == Datum::Bool(true) {
+            "DEFERRED"
+        } else {
+            "IMMEDIATE"
+        },
+        routine_name_by_oid(
+            storage,
+            txid,
+            integer(values[field("tgfoid")])?,
+            false,
+            arena
+        )?
+        .ok_or_else(|| sql_err!(sqlstate::INTERNAL_ERROR, "invalid internal trigger routine"))?
+    );
+    if output.is_truncated() {
+        return Err(arena_full());
+    }
+    arena
+        .alloc_str(output.as_str())
+        .map(Some)
+        .map_err(|_| arena_full())
+}
+
 pub fn trigger_def_text<'a>(
     storage: &Storage,
     txid: u32,
@@ -13471,7 +13851,7 @@ pub fn trigger_def_text<'a>(
         }
     }
     let Some((trigger, render_target)) = found else {
-        return Ok(None);
+        return internal_trigger_def_text(storage, txid, oid, pretty, arena);
     };
     let mut output = StackStr::<8192>::new();
     use core::fmt::Write;
@@ -14229,10 +14609,30 @@ pub(crate) fn view_def_text_pretty<'a>(
     layout: deparse::ViewLayout,
     arena: &'a Arena,
 ) -> Result<Option<&'a str>, SqlError> {
-    if let Some(name) = catalog_relation_name(oid) {
-        return Ok(view_definitions::DEFINITIONS
-            .iter()
-            .find_map(|(candidate, sql)| (*candidate == name).then_some(*sql)));
+    if let Some((_, name)) = builtin_relation_name(oid) {
+        let Some(sql) = builtin_view_definition(oid) else {
+            return Ok(None);
+        };
+        if !layout.pretty {
+            return Ok(Some(sql));
+        }
+        // PostgreSQL's pretty text of a built-in view, which breaks before
+        // every output column; a wider wrap column is not shipped.
+        if !(0..=1).contains(&layout.wrap_column) {
+            return Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "pg_get_viewdef of built-in view \"{}\" with wrap column {} is not supported",
+                name,
+                layout.wrap_column
+            ));
+        }
+        return Ok(Some(
+            builtin_rules()
+                .iter()
+                .find(|rule| rule.relation == oid && rule.name == "_RETURN")
+                .and_then(|rule| rule.pretty_query)
+                .unwrap_or(sql),
+        ));
     }
     for slot in 0..storage.table_count() {
         if !storage.table_slot_visible_to(slot, txid) {
@@ -14613,10 +15013,10 @@ fn pg_description<'a>(
                 (storage.collation(slot).oid(), PG_COLLATION_OID)
             }
             crate::storage::CommentClass::Conversion => {
-                let Some(slot) = storage.conversion_slot(schema, name, txid) else {
+                let Some(oid) = conversion_oid(storage, schema, name, txid) else {
                     continue;
                 };
-                (storage.conversion(slot).oid(), PG_CONVERSION_OID)
+                (oid, PG_CONVERSION_OID)
             }
             crate::storage::CommentClass::EventTrigger => {
                 let Some(slot) = storage.event_trigger_slot(name, txid) else {
@@ -14785,7 +15185,7 @@ fn pg_description<'a>(
         for &(oid, description) in routine_descriptions::ROUTINE_DESCRIPTIONS {
             ship(oid, PG_PROC_OID, description)?;
         }
-        for &(classoid, oid, description) in object_descriptions::OBJECT_DESCRIPTIONS {
+        for (classoid, oid, description) in shipped_object_descriptions() {
             ship(oid, classoid, description)?;
         }
         for (_, object) in storage.text_search_objects_visible_to(txid) {
@@ -15050,6 +15450,19 @@ pub(crate) fn user_type_name_fixed(
             let _ = rendered.write_str("information_schema.");
         }
         let _ = rendered.write_str(domain.name());
+        if array {
+            let _ = rendered.write_str("[]");
+        }
+        return Ok(Some(rendered));
+    }
+    // The row type of an information_schema relation, or its array.
+    if let Some((relation, array)) = information_schema_row_type(oid) {
+        let mut rendered = StackStr::<260>::new();
+        use core::fmt::Write as _;
+        if !storage.information_schema_on_path() {
+            let _ = rendered.write_str("information_schema.");
+        }
+        write_identifier(&mut rendered, relation.name);
         if array {
             let _ = rendered.write_str("[]");
         }
@@ -15513,9 +15926,7 @@ fn visit_comments_for_object(
             "pg_conversion" => {
                 class == crate::storage::CommentClass::Conversion
                     && subid == 0
-                    && storage
-                        .conversion_slot(schema, name, txid)
-                        .is_some_and(|slot| Some(storage.conversion(slot).oid()) == signed_oid)
+                    && conversion_oid(storage, schema, name, txid) == signed_oid
             }
             "pg_event_trigger" => {
                 class == crate::storage::CommentClass::EventTrigger
@@ -16195,6 +16606,20 @@ pub fn constraint_def_text<'a>(
     pretty: bool,
     arena: &'a Arena,
 ) -> Result<Option<&'a str>, SqlError> {
+    if let Some((_, relation, attnum)) = system_not_null_constraint(oid) {
+        let column = catalog_attribute_name(relation, attnum).ok_or_else(|| {
+            sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "system constraint column is not a catalog attribute"
+            )
+        })?;
+        let rendered = stack_format!(128, "NOT NULL {}", column);
+        return Ok(Some(alloc_rendered(
+            &rendered,
+            "constraint definition is too long",
+            arena,
+        )?));
+    }
     if let Some(check) = super::information_schema_domains::InformationSchemaDomain::ALL
         .into_iter()
         .filter_map(super::information_schema_domains::InformationSchemaDomain::check)
@@ -18589,6 +19014,14 @@ fn pg_stats<'a>(
                 }
                 None => (Datum::Null, Datum::Null, Datum::Null),
             };
+            let (range_lengths, range_empty, range_bounds) = match table_definition
+                .attributes
+                .number(column)
+                .and_then(|attribute| statistics.index_distribution(key, attribute))
+            {
+                Some(distribution) => statistics_range_slots(distribution, metadata.ctype, arena)?,
+                None => (Datum::Null, Datum::Null, Datum::Null),
+            };
             rows[count] = row(
                 &[
                     text(table_definition.schema.as_str(), arena)?,
@@ -18605,9 +19038,9 @@ fn pg_stats<'a>(
                     common_elements,
                     element_frequencies,
                     element_counts,
-                    Datum::Null,
-                    Datum::Null,
-                    Datum::Null,
+                    range_lengths,
+                    range_empty,
+                    range_bounds,
                 ],
                 arena,
             )?;
@@ -18673,9 +19106,11 @@ fn pg_stats<'a>(
                     column_statistics.distinct_values as f32
                 };
                 let mut element_slots = (Datum::Null, Datum::Null, Datum::Null);
+                let mut range_slots = (Datum::Null, Datum::Null, Datum::Null);
                 let (most_common, frequencies, histogram, correlation) =
                     match statistics.columns.distribution(*record) {
                         Some(distribution) => {
+                            range_slots = statistics_range_slots(distribution, ctype, arena)?;
                             let element = match ctype {
                                 ColType::Array(inner) => super::types::ArrElem::nested(inner),
                                 scalar => super::types::ArrElem::from_coltype(scalar),
@@ -18693,6 +19128,7 @@ fn pg_stats<'a>(
                         None => (Datum::Null, Datum::Null, Datum::Null, Datum::Null),
                     };
                 let (common_elements, element_frequencies, element_counts) = element_slots;
+                let (range_lengths, range_empty, range_bounds) = range_slots;
                 rows[count] = row(
                     &[
                         text(index.schema.as_str(), arena)?,
@@ -18709,9 +19145,9 @@ fn pg_stats<'a>(
                         common_elements,
                         element_frequencies,
                         element_counts,
-                        Datum::Null,
-                        Datum::Null,
-                        Datum::Null,
+                        range_lengths,
+                        range_empty,
+                        range_bounds,
                     ],
                     arena,
                 )?;
@@ -18801,6 +19237,54 @@ fn statistics_slots<'a>(
         .correlation()
         .map_or(Datum::Null, Datum::Float4);
     Ok((most_common, frequencies, histogram, correlation))
+}
+
+/// `pg_stats`' `range_length_histogram`, `range_empty_frac` and
+/// `range_bounds_histogram` of a range or multirange column's `distribution`
+/// (`STATISTIC_KIND_RANGE_LENGTH_HISTOGRAM` and
+/// `STATISTIC_KIND_BOUNDS_HISTOGRAM`); a multirange's bounds are ranges. With
+/// fewer than two non-empty ranges both histograms are NULL: PostgreSQL keeps
+/// the length slot for the empty fraction, but stores no values in it.
+fn statistics_range_slots<'a>(
+    distribution: crate::storage::ColumnDistribution<'_>,
+    ctype: ColType,
+    arena: &'a Arena,
+) -> Result<(Datum<'a>, Datum<'a>, Datum<'a>), SqlError> {
+    use super::types::ArrElem;
+    let (ColType::Range(kind) | ColType::Multirange(kind)) = ctype else {
+        return Ok((Datum::Null, Datum::Null, Datum::Null));
+    };
+    let Some(empty_fraction) = distribution.range_empty_fraction() else {
+        return Ok((Datum::Null, Datum::Null, Datum::Null));
+    };
+    let lengths = if distribution.range_lengths_len() == 0 {
+        Datum::Null
+    } else {
+        let lengths = arena
+            .alloc_slice_with(distribution.range_lengths_len(), |index| {
+                Datum::Float8(distribution.range_length(index))
+            })
+            .map_err(|_| arena_full())?;
+        Datum::Array {
+            element: ArrElem::Float8,
+            raw: super::array::build(lengths, arena)?,
+        }
+    };
+    let bounds = if distribution.range_bounds_len() == 0 {
+        Datum::Null
+    } else {
+        let values = arena
+            .alloc_slice_with(distribution.range_bounds_len(), |_| Datum::Null)
+            .map_err(|_| arena_full())?;
+        for (index, value) in values.iter_mut().enumerate() {
+            *value = distribution.range_bound(index, ColType::Range(kind))?;
+        }
+        Datum::Array {
+            element: ArrElem::Range(kind),
+            raw: super::array::build(values, arena)?,
+        }
+    };
+    Ok((lengths, Datum::Float4(empty_fraction), bounds))
 }
 
 /// `pg_stats`' `most_common_elems`, `most_common_elem_freqs` and
@@ -21515,7 +21999,12 @@ fn pg_class<'a>(
         Materialization::Query => crate::sql::catalog_metadata::RELATIONS,
         Materialization::History(_) => &[],
     };
+    let information_schema: &[InformationSchemaRelation] = match purpose {
+        Materialization::Query => information_schema_relations(),
+        Materialization::History(_) => &[],
+    };
     let out_capacity = catalogs.len()
+        + information_schema.len()
         + visible_tables
         + toast_relations
         + toast_indexes.len()
@@ -21562,6 +22051,55 @@ fn pg_class<'a>(
                         builtin_acl(&["postgres=arwdDxtm/postgres", "=r/postgres"], arena)?
                     }
                     _ => Datum::Null,
+                },
+                Datum::Int4(0),
+                Datum::Int4(0),
+                Datum::Int4(0),
+                Datum::Int4(0),
+                Datum::Null,
+                Datum::Bool(true),
+                Datum::Null,
+            ],
+            arena,
+        )?;
+        n += 1;
+    }
+    for relation in information_schema {
+        let view = relation.kind == b'v';
+        out[n] = row(
+            &[
+                Datum::Int4(relation.oid),
+                text(relation.name, arena)?,
+                Datum::Int4(INFORMATION_SCHEMA_NS_OID),
+                text(if view { "v" } else { "r" }, arena)?,
+                Datum::Int4(i32::from(relation.attributes)),
+                Datum::Float8(-1.0),
+                Datum::Int4(0),
+                Datum::Int4(relation.access_method),
+                Datum::Int4(10),
+                Datum::Int4(0),
+                Datum::Bool(false),
+                Datum::Bool(view),
+                Datum::Bool(false),
+                Datum::Bool(false),
+                Datum::Bool(false),
+                Datum::Bool(false),
+                Datum::Int4(0),
+                Datum::Int4(0),
+                Datum::Int4(0),
+                text("p", arena)?,
+                text(if view { "n" } else { "d" }, arena)?,
+                Datum::Int4(PG_CLASS_OID),
+                Datum::Int4(relation.row_type_oid),
+                if relation.public {
+                    builtin_initial_acl(
+                        storage,
+                        txid,
+                        &["postgres=arwdDxtm/postgres", "=r/postgres"],
+                        arena,
+                    )?
+                } else {
+                    Datum::Null
                 },
                 Datum::Int4(0),
                 Datum::Int4(0),
@@ -22424,12 +22962,60 @@ fn index_reloptions<'a>(
 fn pg_constraint<'a>(
     storage: &Storage,
     txid: u32,
-    tables: TableSelection<'_>,
+    purpose: Materialization<'_>,
     arena: &'a Arena,
 ) -> Result<SynthTable<'a>, SqlError> {
-    let values = pg_constraint_values(storage, txid, tables, arena)?;
+    let values = pg_constraint_values(storage, txid, purpose.tables(), arena)?;
     let def = schema::require("pg_constraint", false);
-    finish_with_hidden(def, schema::hidden_columns(def.name, false), values, arena)
+    // The system catalogs' constraints never change, so history keeps only
+    // the created ones.
+    let system: &[(i32, &str, i32, i16)] = match purpose {
+        Materialization::Query => system_constraints::SYSTEM_NOT_NULL_CONSTRAINTS,
+        Materialization::History(_) => &[],
+    };
+    let rows = catalog_rows(arena, system.len() + values.len())?;
+    for (target, &(oid, name, relation, attnum)) in rows.iter_mut().zip(system) {
+        let source = row(
+            &[
+                Datum::Int4(oid),
+                text(name, arena)?,
+                Datum::Int4(relation),
+                Datum::Int4(0),
+                text("n", arena)?,
+                Datum::Int4(0),
+                Datum::Int4(0),
+                Datum::Int4(0),
+                Datum::Bool(false),
+                Datum::Bool(false),
+                Datum::Bool(true),
+                Datum::Bool(true),
+                Datum::Bool(false),
+                text(" ", arena)?,
+                text(" ", arena)?,
+                Datum::Array {
+                    element: super::types::ArrElem::Int4,
+                    raw: super::array::build(&[Datum::Int4(i32::from(attnum))], arena)?,
+                },
+                Datum::Null,
+                Datum::Int4(PG_CONSTRAINT_OID),
+                Datum::Int4(PG_CATALOG_NS_OID),
+                text(" ", arena)?,
+                Datum::Bool(true),
+                Datum::Int4(0),
+                Datum::Bool(false),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+            ],
+            arena,
+        )?;
+        *target = compatible_constraint_row(def, source, arena)?;
+    }
+    rows[system.len()..].copy_from_slice(values);
+    finish_with_hidden(def, schema::hidden_columns(def.name, false), rows, arena)
 }
 
 fn pg_constraint_values<'a>(
@@ -23145,29 +23731,38 @@ fn pg_constraint_values<'a>(
         )?;
         n += 1;
     }
-    // PostgreSQL 18 column order and types:
-    // https://www.postgresql.org/docs/18/catalog-pg-constraint.html
     let compatible = arena
         .alloc_slice_with(n, |_| &[] as &[Datum])
         .map_err(|_| arena_full())?;
+    for (target, source) in compatible.iter_mut().zip(&out[..n]) {
+        *target = compatible_constraint_row(def, source, arena)?;
+    }
+    Ok(compatible)
+}
+
+/// A `pg_constraint` row in PostgreSQL 18's column order and types, then
+/// `tableoid`, from the order its sources build it in.
+/// https://www.postgresql.org/docs/18/catalog-pg-constraint.html
+fn compatible_constraint_row<'a>(
+    def: SynthDef<'_>,
+    source: &[Datum<'a>],
+    arena: &'a Arena,
+) -> Result<&'a [Datum<'a>], SqlError> {
     const SOURCE_COLUMNS: [usize; 28] = [
         0, 1, 18, 4, 8, 9, 10, 11, 2, 3, 6, 5, 7, 13, 14, 19, 20, 21, 22, 12, 15, 16, 23, 24, 25,
         26, 27, 28,
     ];
-    for (target, source) in compatible.iter_mut().zip(&out[..n]) {
-        let mut values = [Datum::Null; 29];
-        for (column, ((_, ctype), original)) in def.columns.iter().zip(SOURCE_COLUMNS).enumerate() {
-            values[column] =
-                if *ctype == ColType::PgNodeTree && matches!(source[original], Datum::Text(_)) {
-                    source[original]
-                } else {
-                    super::eval::cast_to(source[original], *ctype, arena)?
-                };
-        }
-        values[28] = super::eval::cast_to(source[17], ColType::Oid, arena)?;
-        *target = row(&values, arena)?;
+    let mut values = [Datum::Null; 29];
+    for (column, ((_, ctype), original)) in def.columns.iter().zip(SOURCE_COLUMNS).enumerate() {
+        values[column] =
+            if *ctype == ColType::PgNodeTree && matches!(source[original], Datum::Text(_)) {
+                source[original]
+            } else {
+                super::eval::cast_to(source[original], *ctype, arena)?
+            };
     }
-    Ok(compatible)
+    values[28] = super::eval::cast_to(source[17], ColType::Oid, arena)?;
+    row(&values, arena)
 }
 
 fn available_extension_requires<'a>(
@@ -24128,12 +24723,17 @@ fn pg_attribute<'a>(
         Materialization::Query => crate::sql::catalog_metadata::ATTRIBUTE_ROWS,
         Materialization::History(_) => &[],
     };
+    let information_schema_rows: &[_] = match purpose {
+        Materialization::Query => information_relations::ATTRIBUTE_ROWS,
+        Materialization::History(_) => &[],
+    };
     let builtin_attributes = builtin_rows
         .iter()
         .filter(|attributes| {
             matches!(attributes[0], Datum::Oid(oid) if catalog_relation_name(oid as i32).is_some())
         })
-        .count();
+        .count()
+        + information_schema_rows.len();
     let capacity = builtin_attributes
         .checked_add(table_attributes)
         .and_then(|count| count.checked_add(composite_attributes))
@@ -24154,6 +24754,10 @@ fn pg_attribute<'a>(
     for attributes in builtin_rows.iter().filter(|attributes| {
         matches!(attributes[0], Datum::Oid(oid) if catalog_relation_name(oid as i32).is_some())
     }) {
+        out[n] = attributes;
+        n += 1;
+    }
+    for attributes in information_schema_rows {
         out[n] = attributes;
         n += 1;
     }
@@ -25855,7 +26459,9 @@ fn pg_trigger<'a>(
         .filter(|slot| storage.table_slot_visible_to(*slot, txid))
         .map(|slot| {
             let definition = storage.table_def(slot, txid);
-            definition.fkeys().len() * 4 + definition.fkey_clones().len() * 2
+            definition.fkeys().len() * 4
+                + definition.fkey_clones().len() * 2
+                + definition.deferrable_key_triggers().count()
         })
         .sum::<usize>();
     let user_trigger_rows = storage
@@ -25883,6 +26489,43 @@ fn pg_trigger<'a>(
             continue;
         }
         let child = storage.table_def(child_slot, txid);
+        for trigger in child.deferrable_key_triggers() {
+            if count == rows.len() {
+                return Err(catalog_capacity_exceeded("pg_trigger"));
+            }
+            // AFTER INSERT OR UPDATE FOR EACH ROW, running unique_key_recheck.
+            rows[count] = row(
+                &[
+                    Datum::Int4(PG_TRIGGER_OID),
+                    Datum::Int4(trigger.oid()),
+                    Datum::Int4(user_table_oid(storage, child_slot)),
+                    Datum::Int4(0),
+                    text(trigger.name().as_str(), arena)?,
+                    Datum::Int4(1250),
+                    Datum::Int2(21),
+                    Datum::Bpchar(match trigger.enabled {
+                        crate::storage::TriggerEnabled::Origin => "O",
+                        crate::storage::TriggerEnabled::Replica => "R",
+                        crate::storage::TriggerEnabled::Always => "A",
+                        crate::storage::TriggerEnabled::Disabled => "D",
+                    }),
+                    Datum::Bool(true),
+                    Datum::Int4(0),
+                    Datum::Int4(trigger.index),
+                    Datum::Int4(trigger.constraint.oid()),
+                    Datum::Bool(true),
+                    Datum::Bool(trigger.timing.initially_deferred()),
+                    Datum::Int2(0),
+                    int2vector(&[], None, arena)?,
+                    Datum::Bytea(&[]),
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Null,
+                ],
+                arena,
+            )?;
+            count += 1;
+        }
         for foreign_key in child.fkeys() {
             let Some(parent_slot) = parents.find(
                 storage,
@@ -27759,10 +28402,34 @@ fn pg_conversion<'a>(
     arena: &'a Arena,
 ) -> Result<SynthTable<'a>, SqlError> {
     let definition = schema::require("pg_conversion", false);
+    let builtins = conversions::BUILTIN_CONVERSIONS;
     let output = arena
-        .alloc_slice_with(storage.conversion_capacity(), |_| &[] as &[Datum])
+        .alloc_slice_with(builtins.len() + storage.conversion_capacity(), |_| {
+            &[] as &[Datum]
+        })
         .map_err(|_| arena_full())?;
     let mut count = 0;
+    for conversion in builtins {
+        output[count] = row(
+            &[
+                Datum::Int4(PG_CONVERSION_OID),
+                Datum::Int4(conversion.oid),
+                text(conversion.name, arena)?,
+                Datum::Int4(PG_CATALOG_NS_OID),
+                Datum::Int4(10),
+                Datum::Int4(conversion.source),
+                Datum::Int4(conversion.destination),
+                Datum::RegObject {
+                    type_oid: super::types::oid::REGPROC,
+                    referenced_oid: conversion.routine_oid,
+                    name: conversion.routine,
+                },
+                Datum::Bool(conversion.default),
+            ],
+            arena,
+        )?;
+        count += 1;
+    }
     for (slot, conversion) in storage.conversions_visible_to(txid) {
         output[count] = row(
             &[
@@ -30260,9 +30927,13 @@ fn pg_type<'a>(
             "invalid pg_type source identity"
         )),
     };
-    let generated: &[type_rows::BuiltinTypeRow] = match purpose {
-        Materialization::Query => type_rows::BUILTIN_TYPE_ROWS,
-        Materialization::History(_) => &[],
+    // information_schema's row types and their arrays follow pg_catalog's.
+    let (generated, information_types): (&[type_rows::BuiltinTypeRow], &[_]) = match purpose {
+        Materialization::Query => (
+            type_rows::BUILTIN_TYPE_ROWS,
+            information_relations::TYPE_ROWS,
+        ),
+        Materialization::History(_) => (&[], &[]),
     };
     let mut derived_count = 0usize;
     for source in &out[..n] {
@@ -30270,14 +30941,17 @@ fn pg_type<'a>(
             derived_count += 1;
         }
     }
-    let compatible = catalog_rows(arena, generated.len() + derived_count)?;
+    let compatible = catalog_rows(
+        arena,
+        generated.len() + information_types.len() + derived_count,
+    )?;
     let regproc = |function: crate::sql::catalog_metadata::TypeIoRoutine| Datum::RegObject {
         type_oid: crate::sql::types::oid::REGPROC,
         referenced_oid: function.oid,
         name: function.name,
     };
     let mut filled = 0usize;
-    for ty in generated {
+    for ty in generated.iter().chain(information_types) {
         let routine = |oid: i32, index: usize| {
             regproc(crate::sql::catalog_metadata::TypeIoRoutine {
                 oid,

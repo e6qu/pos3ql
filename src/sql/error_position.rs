@@ -734,6 +734,27 @@ pub(crate) fn client_position(subject: &str) -> Option<usize> {
         .map(|(at, source)| character_position(source, at))
 }
 
+/// Where a notice about a slice of statement text points.
+pub(crate) enum NoticePosition {
+    /// A one-based character position in the client's statement.
+    Client(usize),
+    /// A one-based character position in a query a routine runs.
+    Internal(usize),
+}
+
+/// Where a notice about `subject` points, in the client's statement or in
+/// the routine query being analysed.
+pub(crate) fn notice_position(subject: &str) -> Option<NoticePosition> {
+    locate(subject).map(|(at, source)| {
+        let position = character_position(source, at);
+        if source.internal {
+            NoticePosition::Internal(position)
+        } else {
+            NoticePosition::Client(position)
+        }
+    })
+}
+
 /// Positions `error` where the parser recorded `position`.
 pub(crate) fn at_source_position(
     error: SqlError,
@@ -1204,13 +1225,23 @@ pub(crate) fn restore_position(error: &SqlError, position: usize) {
 /// Runs `run` with `text`, a query a routine runs, as the source its
 /// analysis errors are positioned in.
 pub(crate) fn with_internal_source<R>(text: &str, run: impl FnOnce() -> R) -> R {
+    with_internal_parsed_source(text, &[], run)
+}
+
+/// [`with_internal_source`] for `text` parsed with its node positions
+/// recorded in `copies`, so [`at_node`] can position an error at a node.
+pub(crate) fn with_internal_parsed_source<R>(
+    text: &str,
+    copies: &[SourceCopy],
+    run: impl FnOnce() -> R,
+) -> R {
     let _scope = SourceScope(
         SOURCE.with(|source| {
             source.replace(Source {
                 text: text.as_ptr(),
                 len: text.len(),
-                copies: (&[] as &[SourceCopy]).as_ptr(),
-                copies_len: 0,
+                copies: copies.as_ptr(),
+                copies_len: copies.len(),
                 offset_base: 0,
                 copies_base: 0,
                 internal: true,

@@ -159,7 +159,6 @@ pub(crate) mod postgres_memory;
 pub(crate) mod postgres_values;
 mod pullup;
 pub(crate) mod transition_memory;
-pub(crate) mod write_buffers;
 pub(crate) use cte::expand_dml_ctes_schema;
 use cte::expand_set_tree_exec;
 pub(crate) use cte::filter_view_rows;
@@ -263,6 +262,7 @@ pub(crate) fn parse_stored_query<'a>(
     dependencies: crate::storage::StoredQueryDependencyView<'_>,
     arena: &'a Arena,
 ) -> Result<&'a Select<'a>, SqlError> {
+    super::eval::note_stored_definition(sql)?;
     let bindings =
         rebase_stored_query_inputs(input_source, sql, dependencies, storage, txid, arena)?;
     let select = super::parser::parse_query_with_type_inputs(sql, bindings, arena, |parser| {
@@ -318,6 +318,7 @@ pub(crate) fn parse_stored_expression<'a>(
     dependencies: crate::storage::StoredQueryDependencyView<'_>,
     arena: &'a Arena,
 ) -> Result<&'a Expr<'a>, SqlError> {
+    super::eval::note_stored_definition(sql)?;
     let inputs = match dependencies.type_inputs() {
         Some(inputs) => inputs.detached_bindings(section, arena)?,
         None => &[],
@@ -379,6 +380,7 @@ pub(crate) fn parse_stored_rule_expression<'a>(
 ) -> Result<&'a Expr<'a>, SqlError> {
     let inputs = rule_type_inputs(definition, fragment, dependencies, arena)?;
     let source = arena.alloc_str(fragment).map_err(|_| arena_full())?;
+    super::eval::note_stored_definition(source)?;
     super::parser::parse_expression_with_type_inputs(source, inputs, arena, |parser| {
         validate_stored_type_inputs(parser, storage, txid, dependencies)
     })
@@ -394,6 +396,7 @@ pub(crate) fn parse_stored_rule_statement<'a>(
 ) -> Result<&'a Stmt<'a>, SqlError> {
     let inputs = rule_type_inputs(definition, fragment, dependencies, arena)?;
     let source = arena.alloc_str(fragment).map_err(|_| arena_full())?;
+    super::eval::note_stored_definition(source)?;
     let mut parser = super::parser::Parser::new(source, arena)
         .map_err(|error| super::parse_error_to_sql(&error))?;
     parser.set_type_inputs(inputs);
@@ -1024,7 +1027,7 @@ use group::{grouped_rows, grouped_select};
 
 mod plan;
 pub(crate) use plan::join_order;
-use plan::{postpone_cost, reorder_qual, simplify_qual, where_passes};
+use plan::{reorder_qual, simplify_qual, where_passes};
 
 mod subquery;
 #[cfg(test)]
@@ -3792,6 +3795,7 @@ pub(crate) fn parse_routine_function_program<'a>(
     arena: &'a Arena,
     result: RoutineResultContract<'_>,
     unquoted: bool,
+    analysed: bool,
     routine_name: &'a str,
     parameters: &[crate::storage::RoutineArgumentDef],
     inputs: &'a [super::type_inputs::Binding<'a>],
@@ -3802,6 +3806,9 @@ pub(crate) fn parse_routine_function_program<'a>(
         .and_then(|parser| parser.with_routine_parameters(routine_name, parameters))
         .map_err(|error| super::error_position::body_parse_error(&error, body))?;
     parser.set_type_inputs(inputs);
+    if analysed {
+        parser.limit_parameters(u32::try_from(parameters.len()).unwrap_or(u32::MAX));
+    }
     let parsed = arena
         .alloc_slice_with(super::parser::statement_capacity(body), |_| None)
         .map_err(|_| arena_full())?;
@@ -3811,6 +3818,26 @@ pub(crate) fn parse_routine_function_program<'a>(
             .next_stmt()
             .map_err(|error| super::error_position::body_parse_error(&error, body))?;
         let Some(statement) = statement else { break };
+        if let Some((index, at)) = parser.take_undefined_parameter() {
+            // PostgreSQL analyses each statement in turn; at a call the
+            // cursor points into the body, the function's internal query.
+            crate::sql::error_context::blame_statement(count + 1);
+            let error = sql_err!(
+                sqlstate::UNDEFINED_PARAMETER,
+                "there is no parameter ${}",
+                index
+            );
+            let subject = &body[at..at + 1];
+            return Err(
+                if crate::sql::error_position::client_position(subject).is_some() {
+                    crate::sql::error_position::at_subject(error, subject)
+                } else {
+                    crate::sql::error_position::with_internal_source(body, || {
+                        crate::sql::error_position::at_subject(error, subject)
+                    })
+                },
+            );
+        }
         let step = if let Some(name) = routine_statement_forbidden(&statement) {
             RoutinePrelude::Forbidden(name)
         } else {
@@ -3936,11 +3963,16 @@ pub(crate) fn parse_stored_routine_function_program<'a>(
     } else {
         (body, inputs)
     };
+    // A quoted body is analysed only once its argument types are known; a
+    // SQL-standard body is analysed at CREATE.
+    let analysed = body_kind != crate::storage::RoutineBodyKind::String
+        || !matches!(result, RoutineResultContract::Deferred);
     parse_routine_function_program(
         executable,
         arena,
         result,
         body_kind == crate::storage::RoutineBodyKind::Atomic,
+        analysed,
         routine_name,
         parameters,
         inputs,
@@ -8121,36 +8153,37 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
                 slot: slot as u16,
             },
             Some(crate::storage::ResolvedRelation::Catalog) => {
-                let name = match relation {
-                    PrivilegeRelation::Name(name) => {
-                        super::identifiers::QualifiedObjectName::parse(name)?.name
-                    }
-                    PrivilegeRelation::Oid(oid) => crate::storage::SqlName::parse(
-                        super::catalog::catalog_relation_name(oid)
-                            .expect("catalog identity was resolved"),
-                    )?,
-                };
+                let oid = privilege_relation_oid(self.storage, self.txid, relation)?;
+                let (schema, name) = super::catalog::builtin_relation_name(oid)
+                    .expect("catalog identity was resolved");
                 // PostgreSQL 18.6 system_views.sql revokes PUBLIC access to
                 // these views; initdb also protects pg_authid/pg_largeobject.
-                let public_select = !matches!(
-                    name.as_str(),
-                    "pg_authid"
-                        | "pg_largeobject"
-                        | "pg_shadow"
-                        | "pg_statistic"
-                        | "pg_statistic_ext_data"
-                        | "pg_file_settings"
-                        | "pg_hba_file_rules"
-                        | "pg_ident_file_mappings"
-                        | "pg_config"
-                        | "pg_shmem_allocations"
-                        | "pg_shmem_allocations_numa"
-                        | "pg_backend_memory_contexts"
-                        | "pg_user_mapping"
-                        | "pg_replication_origin_status"
-                        | "pg_subscription"
-                        | "pg_aios"
-                );
+                // information_schema.sql grants PUBLIC SELECT on most of its
+                // relations.
+                let public_select = if schema == "information_schema" {
+                    super::catalog::information_schema_relation_by_oid(oid)
+                        .is_some_and(|relation| relation.public)
+                } else {
+                    !matches!(
+                        name,
+                        "pg_authid"
+                            | "pg_largeobject"
+                            | "pg_shadow"
+                            | "pg_statistic"
+                            | "pg_statistic_ext_data"
+                            | "pg_file_settings"
+                            | "pg_hba_file_rules"
+                            | "pg_ident_file_mappings"
+                            | "pg_config"
+                            | "pg_shmem_allocations"
+                            | "pg_shmem_allocations_numa"
+                            | "pg_backend_memory_contexts"
+                            | "pg_user_mapping"
+                            | "pg_replication_origin_status"
+                            | "pg_subscription"
+                            | "pg_aios"
+                    )
+                };
                 let owned = self
                     .storage
                     .role_slot_by_oid(10, self.txid)
@@ -9249,6 +9282,13 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
         super::catalog::user_type_oid(self.storage, self.txid, type_name)
     }
 
+    fn information_schema_row_type_oid(&self, type_name: &str) -> Option<i32> {
+        super::catalog::information_schema_row_type_oid(
+            type_name,
+            self.storage.information_schema_on_path(),
+        )
+    }
+
     fn declared_user_type_oid(
         &self,
         ctype: ColType,
@@ -9321,7 +9361,7 @@ fn privilege_relation_oid(
         parsed.schema.as_ref().map(crate::storage::SqlName::as_str),
         parsed.name.as_str(),
     )
-    .require_supported()?
+    .oid()
     .ok_or_else(|| {
         sql_err!(
             sqlstate::UNDEFINED_TABLE,
@@ -10002,11 +10042,22 @@ pub(crate) fn analyse_select<'a>(
     arena: &'a Arena,
     outer: Option<&dyn ColumnLookup<'a>>,
 ) -> Result<(), SqlError> {
+    // `transformLimitClause` coerces OFFSET, then LIMIT, to bigint.
+    for clause in [select.offset, select.limit].into_iter().flatten() {
+        if let Expr::Str(literal) = clause {
+            convert_literal(literal, Some(ColType::Int8), arena)?;
+        }
+    }
     if let Some(body) = select.set_body {
         return analyse_set_tree(body, storage, txid, arena, outer);
     }
     let Some(from) = select.from.as_ref() else {
-        return Ok(());
+        return match outer {
+            None => analyse_fromless_select(select, storage, txid, arena),
+            // A level without FROM reads only its enclosing queries' columns.
+            Some(row) => level_expressions(select)
+                .try_for_each(|expression| analyse_sublinks(expression, storage, txid, arena, row)),
+        };
     };
     for table in core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table)) {
         if let Some(subquery) = table.subquery
@@ -10039,21 +10090,28 @@ pub(crate) fn analyse_select<'a>(
             analyse_sublinks(condition, storage, txid, arena, &row)?;
         }
     }
-    let items = select.items.iter().filter_map(|item| match item {
-        SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
-            Some(*expression)
-        }
-        SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => None,
-    });
-    for expression in items
+    for expression in level_expressions(select) {
+        analyse_sublinks(expression, storage, txid, arena, &row)?;
+    }
+    Ok(())
+}
+
+/// A query level's output list, `WHERE`, `GROUP BY`, `HAVING` and `ORDER BY`
+/// expressions, in the order PostgreSQL's analysis reaches their sublinks.
+fn level_expressions<'a>(select: &'a Select<'a>) -> impl Iterator<Item = &'a Expr<'a>> {
+    select
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) => {
+                Some(*expression)
+            }
+            SelectItem::Wildcard(_) | SelectItem::TableWildcard(_) => None,
+        })
         .chain(select.where_clause)
         .chain(select.group_by.iter().copied())
         .chain(select.having)
         .chain(select.order_by.iter().map(|key| key.expression))
-    {
-        analyse_sublinks(expression, storage, txid, arena, &row)?;
-    }
-    Ok(())
 }
 
 /// [`analyse_select`] for the condition of a stored `UPDATE` or `DELETE`,
@@ -10193,8 +10251,7 @@ fn check_rule_query_grouping(select: &Select<'_>) -> Result<(), SqlError> {
             _ => None,
         })
     };
-    let grouped = !select.group_by.is_empty()
-        || select.having.is_some()
+    let grouped = select.groups_rows()
         || items().chain(select.having).any(|expression| {
             let mut aggregate = false;
             let _ = walk_expression_tree(expression, &mut |node| {
@@ -10700,34 +10757,30 @@ pub(super) fn convert_literal<'a>(
     target: Option<ColType>,
     arena: &'a Arena,
 ) -> Result<(), SqlError> {
-    if let Some(target) = target.filter(|target| super::type_inputs::builtin_input_type(*target)) {
-        super::type_inputs::note_literal_target(literal, target.oid());
-    }
-    let Some(target) = target.filter(|target| {
-        matches!(
-            target,
-            ColType::Int2
-                | ColType::Int4
-                | ColType::Int8
-                | ColType::Float4
-                | ColType::Float8
-                | ColType::Numeric
-                | ColType::Bool
-                | ColType::Date
-                | ColType::Time
-                | ColType::Timetz
-                | ColType::Timestamp
-                | ColType::Timestamptz
-                | ColType::Interval
-                | ColType::Uuid
-                | ColType::Oid
-        )
-    }) else {
+    let Some(target) = target.filter(|target| super::type_inputs::builtin_input_type(*target))
+    else {
         return Ok(());
     };
-    crate::sql::eval::cast_to(Datum::Text(literal), target, arena)
-        .map(|_| ())
-        .map_err(|error| crate::sql::error_position::at_subject(error, literal))
+    super::type_inputs::note_literal_target(literal, target.oid());
+    // Catalog references resolve their names through the catalog, which
+    // evaluation reaches; text types convert without an input function.
+    if target.is_reg_object()
+        || matches!(
+            target,
+            ColType::Regtype | ColType::Text | ColType::Varchar | ColType::Bpchar
+        )
+        || matches!(target, ColType::Array(element) if element.is_catalog_reference())
+    {
+        return Ok(());
+    }
+    // The input function runs on the literal, raising its notices here.
+    match crate::sql::eval::with_input_subject(literal, || {
+        crate::sql::eval::cast_to(Datum::Text(literal), target, arena)
+    }) {
+        Ok(_) => Ok(()),
+        Err(error) if error.sqlstate == sqlstate::FEATURE_NOT_SUPPORTED => Ok(()),
+        Err(error) => Err(crate::sql::error_position::at_subject(error, literal)),
+    }
 }
 
 /// PostgreSQL has no equality or ordering for `json` — two documents differing
@@ -13111,9 +13164,9 @@ fn with_nested_level_columns<'a, R>(
 /// subexpressions replaced with their values (see
 /// [`super::eval::fold_constants`]), in the order PostgreSQL's planner
 /// preprocesses them: the target list with its `ORDER BY`, `GROUP BY` and
-/// `DISTINCT ON` entries, then `WHERE`, `HAVING`, `OFFSET` and `LIMIT`. A key written like a select item is that
-/// item's target entry and folds with it. Window specifications keep their
-/// constants, which only report errors.
+/// `DISTINCT ON` entries, then `WHERE`, `HAVING`, `OFFSET` and `LIMIT`. A key
+/// written like a select item is that item's target entry and folds with it.
+/// Aggregate arguments and window specifications fold too.
 pub fn fold_select_constants<'a>(
     statement: &'a Select<'a>,
     arena: &'a Arena,
@@ -13542,11 +13595,27 @@ fn fold_select_level<'a>(
     catalog: &dyn super::eval::CatalogAccess,
     columns: Option<&dyn super::exec::ColTypeResolver>,
 ) -> Result<&'a Select<'a>, SqlError> {
-    let fold = |expression: &'a Expr<'a>| match columns {
-        Some(columns) => super::eval::fold_constants_in_scope(expression, arena, catalog, columns),
-        None => super::eval::fold_constants(expression, arena, Some(catalog)),
-    };
+    // The `WINDOW` clause folds first, with the target entries its keys
+    // are; a call naming one of its windows reads the folded window.
+    let windows = arena
+        .alloc_slice_copy(statement.windows)
+        .map_err(|_| arena_full())?;
     let mut changed = false;
+    for spec in windows.iter_mut() {
+        let folded = super::eval::fold_window_constants(spec, arena, catalog, columns)?;
+        changed |= !core::ptr::eq(folded, *spec);
+        *spec = folded;
+    }
+    let windows = &*windows;
+    let fold = |expression: &'a Expr<'a>| {
+        let expression = with_folded_windows(expression, statement.windows, windows, arena)?;
+        match columns {
+            Some(columns) => {
+                super::eval::fold_constants_in_scope(expression, arena, catalog, columns)
+            }
+            None => super::eval::fold_constants(expression, arena, Some(catalog)),
+        }
+    };
     let mut rebuilt = *statement;
     let items = arena
         .alloc_slice_copy(statement.items)
@@ -13709,30 +13778,10 @@ fn fold_select_level<'a>(
             .zip(old)
             .is_none_or(|(new, old)| core::ptr::eq(new, old));
     }
-    super::eval::probe_constants(|| {
-        let catalog = storage_catalog(storage, arena, txid);
-        let mut window_constants = |spec: &crate::sql::ast::WindowSpec<'a>| {
-            for key in spec
-                .partition_by
-                .iter()
-                .copied()
-                .chain(spec.order_by.iter().map(|key| key.expression))
-            {
-                super::eval::check_constant_errors(key, arena, Some(&catalog))?;
-            }
-            Ok(())
-        };
-        for spec in statement.windows {
-            window_constants(spec)?;
-        }
-        for expression in select_window_owners(statement) {
-            for_each_inline_window(expression, &mut window_constants)?;
-        }
-        Ok(())
-    })?;
     if !changed {
         return Ok(statement);
     }
+    rebuilt.windows = windows;
     rebuilt.items = items;
     rebuilt.order_by = order_by;
     rebuilt.group_by = group_by;
@@ -13741,6 +13790,46 @@ fn fold_select_level<'a>(
         .alloc(rebuilt)
         .map(|select| &*select)
         .map_err(|_| arena_full())
+}
+
+/// `expression` with each window call whose specification is one of the
+/// `WINDOW` clause's `written` windows reading its `folded` form instead.
+fn with_folded_windows<'a>(
+    expression: &'a Expr<'a>,
+    written: &[&'a crate::sql::ast::WindowSpec<'a>],
+    folded: &[&'a crate::sql::ast::WindowSpec<'a>],
+    arena: &'a Arena,
+) -> Result<&'a Expr<'a>, SqlError> {
+    if written
+        .iter()
+        .zip(folded)
+        .all(|(written, folded)| core::ptr::eq(*written, *folded))
+    {
+        return Ok(expression);
+    }
+    struct Full;
+    impl From<crate::mem::arena::ArenaFull> for Full {
+        fn from(_: crate::mem::arena::ArenaFull) -> Self {
+            Self
+        }
+    }
+    crate::sql::ast::rewrite_expression(expression, arena, &mut |node: &'a Expr<'a>| {
+        let Expr::Call {
+            over: Some(spec), ..
+        } = node
+        else {
+            return Ok(None);
+        };
+        let Some(index) = written.iter().position(|window| *window == *spec) else {
+            return Ok(None);
+        };
+        let mut copy = *node;
+        if let Expr::Call { over, .. } = &mut copy {
+            *over = Some(folded[index]);
+        }
+        Ok(Some(&*arena.alloc(copy).map_err(|_| Full)?))
+    })
+    .map_err(|Full| arena_full())
 }
 
 /// [`fold_select_constants`] for an `UPDATE` about to change rows: its
@@ -14597,7 +14686,7 @@ pub fn validate_locking(
                 keyword
             ));
         }
-        if !statement.group_by.is_empty() {
+        if !statement.group_by.is_empty() || !statement.grouping_sets.is_empty() {
             return Err(sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "{} is not allowed with GROUP BY clause",
@@ -15093,8 +15182,7 @@ pub(crate) fn select_query_resumable<'a>(
                 return sql_fail(error);
             }
         }
-        if !statement.group_by.is_empty() || statement.having.is_some() || !grouped_aggs.is_empty()
-        {
+        if statement.groups_rows() || !grouped_aggs.is_empty() {
             let rewritten = match rewrite_grouped_windows(
                 statement,
                 storage,
@@ -15496,7 +15584,7 @@ pub(crate) fn select_query_resumable<'a>(
             return sql_fail(e);
         }
     }
-    if !agg_nodes.is_empty() || !statement.group_by.is_empty() || statement.having.is_some() {
+    if !agg_nodes.is_empty() || statement.groups_rows() {
         return grouped_select(
             storage,
             &scope,
@@ -15597,13 +15685,11 @@ pub(crate) fn select_query_resumable<'a>(
                 } else {
                     srf::ProjectSet::single()
                 };
-                for k in 1..=project_set.count {
+                // The rows `OFFSET` skips are projected too, as PostgreSQL's
+                // `Limit` discards them only after its input formed them.
+                for k in 1..=project_set.calls() {
                     if emitted >= limit {
                         break;
-                    }
-                    if skipped < offset {
-                        skipped += 1;
-                        continue;
                     }
                     let srf_hooks;
                     let use_hooks: &EvalHooks = if srf_call.is_some() || project_set.any {
@@ -15627,6 +15713,13 @@ pub(crate) fn select_query_resumable<'a>(
                         &mut projected,
                         None,
                     )?;
+                    if !project_set.returns_row(k) {
+                        break;
+                    }
+                    if skipped < offset {
+                        skipped += 1;
+                        continue;
+                    }
                     match emit_data_row(storage, txid, arena, responder, &projected[..n]) {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => return Err(error),
@@ -15814,10 +15907,11 @@ pub(crate) fn first_aggregate<'a>(
     Ok(nodes.as_slice().first().map(|(_, aggregate)| *aggregate))
 }
 
-/// Parse analysis of a FROM-less `SELECT` without running it: its `WHERE`
-/// type and its keys, as `PREPARE` checks them. Constant folding errors
+/// Parse analysis of a FROM-less `SELECT` without running it: its literal
+/// operands and subqueries, its `WHERE` type and its keys, as `PREPARE`
+/// checks them. Constant folding errors
 /// (`1/0`) wait for the planning of each execution.
-pub(crate) fn analyse_fromless_select<'a>(
+fn analyse_fromless_select<'a>(
     statement: &'a Select<'a>,
     storage: &Storage,
     txid: u32,
@@ -15835,21 +15929,33 @@ pub(crate) fn analyse_fromless_select<'a>(
         txid,
         arena,
     };
-    // Analysis converts the literal operands of the target list, then of
-    // the condition.
+    // Analysis converts the literal operands of each output, then of the
+    // condition, analysing each one's subqueries as it reaches them.
     let infer = |other: &'a Expr<'a>| {
         super::exec::infer_type_res(other, &columns)
             .ok()
             .and_then(|(oid, _)| ColType::from_oid(oid))
     };
+    let row = super::eval::NoColumns;
     for item in statement.items {
-        if let SelectItem::Expr { expression, .. } = item {
+        if let SelectItem::Expr { expression, .. } | SelectItem::RecordStar(expression) = item {
             check_literal_operands_typed(expression, &infer, storage, txid, arena)?;
+            analyse_sublinks(expression, storage, txid, arena, &row)?;
         }
     }
     if let Some(condition) = statement.where_clause {
         check_literal_operands_typed(condition, &infer, storage, txid, arena)?;
         check_condition_type("WHERE", condition, &columns, storage, txid, arena)?;
+        analyse_sublinks(condition, storage, txid, arena, &row)?;
+    }
+    for expression in statement
+        .group_by
+        .iter()
+        .copied()
+        .chain(statement.having)
+        .chain(statement.order_by.iter().map(|key| key.expression))
+    {
+        analyse_sublinks(expression, storage, txid, arena, &row)?;
     }
     check_fromless_keys(statement, &columns, storage, txid, arena)
 }
@@ -16017,10 +16123,8 @@ pub(crate) fn constant_select_resumable<'a>(
     if let Err(error) = check_fromless_keys(statement, &resolved_columns, storage, txid, arena) {
         return sql_fail(error);
     }
-    let statement = match fold_select_constants(statement, arena, storage, txid) {
-        Ok(statement) => statement,
-        Err(e) => return sql_fail(e),
-    };
+    // Analysis checks an aggregate's keys at the arguments as written, before
+    // the planner folds them.
     let constant_type = |e: &Expr| {
         super::exec::infer_type_res(e, &resolved_columns)
             .ok()
@@ -16031,6 +16135,10 @@ pub(crate) fn constant_select_resumable<'a>(
             return sql_fail(e);
         }
     }
+    let statement = match fold_select_constants(statement, arena, storage, txid) {
+        Ok(statement) => statement,
+        Err(e) => return sql_fail(e),
+    };
     for expression in statement
         .items
         .iter()
@@ -16204,7 +16312,7 @@ pub(crate) fn constant_select_resumable<'a>(
             return sql_fail(e);
         }
     }
-    if !agg_nodes.is_empty() || statement.having.is_some() || !statement.group_by.is_empty() {
+    if !agg_nodes.is_empty() || statement.groups_rows() {
         if has_project_set(statement.items, storage, txid) {
             // The set-returning function expands after aggregation: rewrite
             // to the two-level form (aggregates in a derived table) and run
@@ -16421,7 +16529,7 @@ pub(crate) fn constant_select_resumable<'a>(
         Ok(e) => e,
         Err(_) => return sql_fail(arena_full()),
     };
-    for k in 1..=project_set.count {
+    for k in 1..=project_set.calls() {
         let khooks = if srf_call.is_some() || project_set.any {
             EvalHooks {
                 srf_index: Some(k),
@@ -16475,6 +16583,9 @@ pub(crate) fn constant_select_resumable<'a>(
                     }
                 }
             };
+        }
+        if !project_set.returns_row(k) {
+            break;
         }
         encoded[n_rows] = match super::exec::encode_projected_pub(&values[..width + n_order], arena)
         {
@@ -16909,9 +17020,7 @@ fn select_into_rows_mode<'a>(
             .iter()
             .any(|key| expression_needs_aggregate_resolution(key.expression, storage, txid));
     let has_srf = has_project_set(statement.items, storage, txid);
-    let analysis_scope = if aggregate_analysis
-        || (has_srf && (!statement.group_by.is_empty() || statement.having.is_some()))
-    {
+    let analysis_scope = if aggregate_analysis || (has_srf && (statement.groups_rows())) {
         statement
             .from
             .as_ref()
@@ -16957,9 +17066,7 @@ fn select_into_rows_mode<'a>(
     // ORDER BY and dedups DISTINCT) and emit each output row, honoring
     // LIMIT/OFFSET. A set-returning function expands after aggregation —
     // rewrite to the two-level form first.
-    if (!statement.group_by.is_empty() || !agg_nodes.is_empty() || statement.having.is_some())
-        && has_srf
-    {
+    if (statement.groups_rows() || !agg_nodes.is_empty()) && has_srf {
         let rewritten = rewrite_grouped_windows(
             statement,
             storage,
@@ -16980,7 +17087,7 @@ fn select_into_rows_mode<'a>(
             emit,
         );
     }
-    if !statement.group_by.is_empty() || !agg_nodes.is_empty() || statement.having.is_some() {
+    if statement.groups_rows() || !agg_nodes.is_empty() {
         let Some(from) = &statement.from else {
             // FROM-less aggregate: one virtual input row.
             let mut sub_exprs: [Option<&Expr>; 2 + MAX_PROJ] = [None; 2 + MAX_PROJ];
@@ -17250,7 +17357,7 @@ fn select_into_rows_mode<'a>(
         let project_set =
             prepare_fromless_projection(statement, storage, txid, arena, params, &cols, &hooks)?;
         let mut produced = 0u64;
-        for k in 1..=project_set.count {
+        for k in 1..=project_set.calls() {
             let khooks = if srf_call.is_some() || project_set.any {
                 EvalHooks {
                     srf_index: Some(k),
@@ -17283,6 +17390,9 @@ fn select_into_rows_mode<'a>(
                         ));
                     }
                 }
+            }
+            if !project_set.returns_row(k) {
+                break;
             }
             if produced >= offset {
                 stages.limit.row();
@@ -17426,8 +17536,7 @@ fn select_into_rows_mode<'a>(
                 )?;
             }
         }
-        if !statement.group_by.is_empty() || statement.having.is_some() || !grouped_aggs.is_empty()
-        {
+        if statement.groups_rows() || !grouped_aggs.is_empty() {
             let rewritten = rewrite_grouped_windows(
                 statement,
                 storage,
@@ -17507,8 +17616,21 @@ fn select_into_rows_mode<'a>(
         )?;
         let start = (offset as usize).min(count);
         let n = ((count - start) as u64).min(limit) as usize;
-        for &i in &order[start..start + n] {
-            emit(proj_rows[i])?;
+        // `Limit` reads the rows `OFFSET` skips too, so they are formed.
+        for (at, &i) in order[..start + n].iter().enumerate() {
+            let row = rows.returned_row(
+                i,
+                statement,
+                &scope,
+                &hooks,
+                &outer_subs.base,
+                arena,
+                params,
+                outer,
+            )?;
+            if at >= start {
+                emit(row)?;
+            }
         }
         return Ok(());
     }
@@ -17653,7 +17775,7 @@ fn select_into_rows_mode<'a>(
             }
             produced = produced.saturating_add(1);
         } else {
-            for k in 1..=project_set.count {
+            for k in 1..=project_set.calls() {
                 let srf_hooks = EvalHooks {
                     srf_index: Some(k),
                     project_sets: Some(project_set.values),
@@ -17669,6 +17791,9 @@ fn select_into_rows_mode<'a>(
                     &mut projected,
                     outer,
                 )?;
+                if !project_set.returns_row(k) {
+                    break;
+                }
                 if produced >= offset {
                     stages.limit.row();
                     emit(&projected[..n])?;

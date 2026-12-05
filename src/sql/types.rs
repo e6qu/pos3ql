@@ -34,6 +34,8 @@ pub(crate) fn builtin_implicit_cast(actual: ColType, expected: ColType) -> bool 
         | (oid::VARCHAR, oid::BPCHAR | oid::NAME | oid::TEXT | oid::REGCLASS)
         | (oid::TEXT, oid::BPCHAR | oid::VARCHAR | oid::NAME | oid::REGCLASS)
         | (oid::NAME, oid::TEXT)
+        | (oid::PG_NODE_TREE | oid::PG_NDISTINCT | oid::PG_DEPENDENCIES | oid::PG_MCV_LIST, oid::TEXT)
+        | (oid::PG_NDISTINCT | oid::PG_DEPENDENCIES | oid::PG_MCV_LIST, oid::BYTEA)
         | (oid::BIT, oid::VARBIT)
         | (oid::VARBIT, oid::BIT)
         // Date/time and network casts accepted implicitly by PG18.

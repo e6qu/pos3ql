@@ -57,9 +57,10 @@ pub(super) struct MergeRecord<'a> {
     inner_row: &'a mut [Option<BaseRow<'a>>],
     counts: Counts<'a>,
     /// Under `EXPLAIN ANALYZE`, the inner index scan the join reads whole
-    /// but counts as far as it fetched: its node and the pages it counts,
-    /// or `None` for an inner input in order the join cannot count so.
-    in_part: Option<Option<(instrument::Node, Option<LazyPages<'a>>)>>,
+    /// but counts as far as it fetched: its node and whether it is
+    /// index-only, or `None` for an inner input in order the join cannot
+    /// count so.
+    in_part: Option<Option<(instrument::Node, bool)>>,
     /// For such a scan with a filter, the rows the filter removed before
     /// each kept row, and after the last.
     removed_before: Option<(NodeList<'a, u64>, u64)>,
@@ -146,17 +147,15 @@ impl<'a> MergeRecord<'a> {
             PathKind::Scan { rel, path } => cx.counts_lazily(usize::from(rel), path)?,
             _ => None,
         };
-        if lazily == Some(true) {
+        if lazily.is_some_and(|(filtered, _)| filtered) {
             self.removed_before = Some((space.list().map_err(store_full)?, 0));
         }
         self.in_part = Some(match cx.model.plan.path(inner).kind {
-            PathKind::Scan { rel, path } if lazily.is_some() => {
+            PathKind::Scan { rel, .. } if lazily.is_some() => {
                 let rel = usize::from(rel);
                 let _block = instrument::enter_block(block.child(scan_segment(rel)));
-                let buffers = instrument::buffers_counted();
-                let pages = cx.lazy_pages(rel, path, buffers)?;
-                let pages = (buffers || pages.visible.is_some()).then_some(pages);
-                Some((instrument::node(instrument::Role::Scan(0)), pages))
+                let index_only = lazily.is_some_and(|(_, index_only)| index_only);
+                Some((instrument::node(instrument::Role::Scan(0)), index_only))
             }
             _ => None,
         });
@@ -200,16 +199,8 @@ impl<'a> MergeRecord<'a> {
         if !inner_sort.as_slice().is_empty() {
             let _sort = nodes.sides[1].start();
             nodes.sides[1].rows(read as u64);
-        } else if let Some(Some((node, pages))) = self.in_part {
-            let inner = &self.inner;
-            count_read_in_part(
-                node,
-                pages,
-                (read, counts.inner_removed),
-                inner.order.as_slice()[..read.min(inner.len())]
-                    .iter()
-                    .map(|&row| inner.store.entries.as_slice()[row as usize * inner.width].rowid),
-            );
+        } else if let Some(Some((node, index_only))) = self.in_part {
+            count_read_in_part(node, index_only, (read, counts.inner_removed));
         }
     }
 

@@ -41,6 +41,6 @@ CREATE FUNCTION d753_f(x int) RETURNS int LANGUAGE plpgsql AS $$
 BEGIN PERFORM count(*) FROM d753 WHERE id = x; RETURN x + 100; END $$;
 :e UPDATE d753 SET n = d753_f(n) WHERE n < 40 AND id > 1400;
 WITH u AS (UPDATE d753 SET n = d753_f(n) WHERE n < 40 AND id > 1400 RETURNING id)
-  SELECT array_agg(id) FROM u;
+  SELECT array_agg(id ORDER BY id) FROM u;
 WITH u AS (DELETE FROM d753 WHERE n < 48 AND id > 1300 RETURNING id)
-  SELECT array_agg(id) FROM u;
+  SELECT array_agg(id ORDER BY id) FROM u;

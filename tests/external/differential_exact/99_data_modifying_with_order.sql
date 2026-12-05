@@ -16,7 +16,7 @@ SELECT count(*), (SELECT count(*) FROM dw86) FROM w;
 INSERT INTO dw86 VALUES (5);
 WITH a AS (UPDATE dw86 SET a = a + 1 RETURNING a),
      b AS (UPDATE dw86 SET a = a + 10 RETURNING a)
-SELECT (SELECT array_agg(a) FROM a), (SELECT array_agg(a) FROM b);
+SELECT (SELECT array_agg(a ORDER BY a) FROM a), (SELECT array_agg(a ORDER BY a) FROM b);
 SELECT * FROM dw86;
 WITH a AS (INSERT INTO dw86 VALUES (7) RETURNING a), b AS (SELECT count(*) FROM dw86)
 SELECT * FROM b;

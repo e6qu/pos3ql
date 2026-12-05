@@ -3778,3 +3778,42 @@ fn triggers_fetch_streaming_session_cursors() {
     );
     session.success(&mut engine, "ROLLBACK", true);
 }
+
+#[test]
+fn sorted_cursors_run_volatile_output_after_any_sort_key() {
+    let config = test_config("sorted-cursor-postponed-output");
+    let mut budget = test_engine_budget(&config, 1 << 29);
+    let mut engine = Engine::new(&config, &mut budget).unwrap();
+    let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+    session.success(
+        &mut engine,
+        "CREATE TABLE sorted_rows (a int, b int); \
+         INSERT INTO sorted_rows SELECT g, 10 - g FROM generate_series(1, 5) g; \
+         CREATE SEQUENCE sorted_calls",
+        true,
+    );
+    // PostgreSQL 18.7: the sort keeps each row's `a + b`; `nextval` runs
+    // above it for every row FETCH returns, revisits included.
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "BEGIN; DECLARE sorted SCROLL CURSOR FOR \
+               SELECT a, nextval('sorted_calls') FROM sorted_rows ORDER BY a + b, a; \
+             FETCH 2 FROM sorted; FETCH PRIOR FROM sorted; FETCH ABSOLUTE 2 FROM sorted; \
+             FETCH BACKWARD 1 FROM sorted; COMMIT",
+            true
+        )),
+        ["1|1", "2|2", "1|3", "2|4", "1|5"]
+    );
+    // DISTINCT ON keeps one row per key before the volatile output runs.
+    assert_eq!(
+        data_rows(&session.success(
+            &mut engine,
+            "SELECT DISTINCT ON (a % 3) a % 3, nextval('sorted_calls') \
+               FROM sorted_rows ORDER BY a % 3, a LIMIT 2; \
+             SELECT last_value FROM sorted_calls",
+            true
+        )),
+        ["0|6", "1|7", "7"]
+    );
+}

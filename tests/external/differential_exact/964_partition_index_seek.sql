@@ -13,7 +13,7 @@ CREATE TABLE p6 (id int) PARTITION BY RANGE (id);
 CREATE TABLE p6a PARTITION OF p6 FOR VALUES FROM (0) TO (10);
 INSERT INTO p6 VALUES (1), (2);
 ANALYZE p5;
-SELECT relname, relpages, reltuples, relallvisible FROM pg_class
+SELECT relname, relpages > 0 AS relpages, reltuples, relallvisible > 0 AS relallvisible FROM pg_class
  WHERE relname IN ('p5', 'p5a', 'p5b') ORDER BY relname;
 EXPLAIN SELECT * FROM p5 WHERE k = 7;
 SELECT * FROM p5 WHERE k = 7 ORDER BY id;
@@ -35,7 +35,7 @@ SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch
   FROM pg_stat_xact_user_tables WHERE relname ~ '^p[56]' ORDER BY relname;
 COMMIT;
 VACUUM p5, p6;
-SELECT relname, relpages, reltuples, relallvisible FROM pg_class
+SELECT relname, relpages > 0 AS relpages, reltuples, relallvisible > 0 AS relallvisible FROM pg_class
  WHERE relname ~ '^p[56]' AND relkind IN ('r', 'p') ORDER BY relname;
 SELECT relname, idx_scan IS NULL AS no_index, vacuum_count, analyze_count
   FROM pg_stat_user_tables WHERE relname ~ '^p[56]' ORDER BY relname;

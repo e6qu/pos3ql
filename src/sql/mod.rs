@@ -4223,7 +4223,12 @@ impl TriggerCursorRead<'_, '_> {
                     return Ok(true);
                 }
                 if read.evaluate_row(true, CursorRowSink::FilterOnly)? {
-                    read.cursors.save_pending_input(read.at)?;
+                    read.cursors.save_pending_input(
+                        read.at,
+                        read.storage,
+                        read.txid,
+                        read.arena,
+                    )?;
                 }
                 read.cursors.execution_parts(read.at).0.finish_row(false);
                 Ok(false)
@@ -4367,7 +4372,12 @@ impl TriggerCursorRead<'_, '_> {
                         None
                     };
                     if source && (passed || read.cursors.scroll_rescans(read.at)) {
-                        read.cursors.save_pending_input(read.at)?;
+                        read.cursors.save_pending_input(
+                            read.at,
+                            read.storage,
+                            read.txid,
+                            read.arena,
+                        )?;
                     }
                     read.cursors.execution_parts(read.at).0.finish_row(passed);
                     let outcome = if passed {
@@ -13172,12 +13182,6 @@ impl Engine {
                                         arena,
                                         None,
                                     )?;
-                                    query::analyse_fromless_select(
-                                        select,
-                                        &self.shared.storage,
-                                        txn.txid,
-                                        arena,
-                                    )?;
                                     Ok(count)
                                 }),
                                 Stmt::SetQuery(query) => query::describe_set_query(
@@ -13231,6 +13235,47 @@ impl Engine {
                                         None,
                                     )?;
                                     Ok(count)
+                                }
+                                // `transformCallStmt` converts the arguments'
+                                // literals to the procedure's parameter types.
+                                Stmt::Call {
+                                    name,
+                                    arguments,
+                                    argument_names,
+                                    variadic,
+                                } => {
+                                    let (slot, _) = self.select_call_procedure(
+                                        *name,
+                                        argument_names,
+                                        arguments,
+                                        *variadic,
+                                        txn.txid,
+                                        arena,
+                                    )?;
+                                    let routine = self.shared.storage.routine_for(slot, txn.txid);
+                                    let parameters = routine.parameters();
+                                    for (index, argument) in arguments.iter().enumerate() {
+                                        let parameter =
+                                            match argument_names.get(index).copied().flatten() {
+                                                Some(named) => {
+                                                    parameters.iter().find(|parameter| {
+                                                        parameter.name.as_str() == named
+                                                    })
+                                                }
+                                                None if *variadic => None,
+                                                None => parameters.get(index),
+                                            };
+                                        if let (ast::Expr::Str(literal), Some(parameter)) =
+                                            (argument, parameter)
+                                        {
+                                            query::convert_literal(
+                                                literal,
+                                                Some(parameter.ctype),
+                                                arena,
+                                            )?;
+                                        }
+                                    }
+                                    Ok(0)
                                 }
                                 _ => Err(sql_err!(
                                     sqlstate::SYNTAX_ERROR,
@@ -13631,18 +13676,18 @@ impl Engine {
             sql,
             bindings,
             || -> Result<(), SqlError> {
-                let ambiguity = param_types::infer(
-                    &self.shared.storage,
-                    statement,
-                    txn.txid,
-                    arena,
-                    parameter_oids,
-                );
-                parameter_oids[..types.len()].copy_from_slice(types);
                 error_position::with_analysis_of_parsed(sql, Some(parser.source_copies()), || {
-                    reject_unknown_parameter_fields(parser.parameter_fields(), parameter_oids)
-                })?;
-                param_types::finish_unresolved(sql, arena, parameter_oids, ambiguity)
+                    let ambiguity = param_types::infer(
+                        &self.shared.storage,
+                        statement,
+                        txn.txid,
+                        arena,
+                        parameter_oids,
+                    );
+                    parameter_oids[..types.len()].copy_from_slice(types);
+                    reject_unknown_parameter_fields(parser.parameter_fields(), parameter_oids)?;
+                    param_types::finish_unresolved(sql, arena, parameter_oids, ambiguity)
+                })
             },
         );
         if let Err(error) = inferred {
@@ -17085,16 +17130,27 @@ impl Engine {
             return Ok((type_inputs::BoundInputs::Admitted(admitted), None));
         };
         let statement = &*arena.alloc(statement).map_err(|_| eval::arena_full())?;
-        if !matches!(
-            statement,
-            Stmt::Select(_)
-                | Stmt::SetQuery(_)
-                | Stmt::With { .. }
-                | Stmt::Insert(_)
-                | Stmt::Update(_)
-                | Stmt::Delete(_)
-                | Stmt::Merge(_)
-        ) {
+        let analysable = |statement: &Stmt<'_>| {
+            matches!(
+                statement,
+                Stmt::Select(_)
+                    | Stmt::SetQuery(_)
+                    | Stmt::With { .. }
+                    | Stmt::Insert(_)
+                    | Stmt::Update(_)
+                    | Stmt::Delete(_)
+                    | Stmt::Merge(_)
+            )
+        };
+        // `transformExplainStmt` analyses the explained statement at Parse.
+        let analysed = match statement {
+            Stmt::Explain { statement, .. } if analysable(statement) => Some(*statement),
+            statement if analysable(statement) || matches!(statement, Stmt::Call { .. }) => {
+                Some(statement)
+            }
+            _ => None,
+        };
+        let Some(analysed) = analysed else {
             // PostgreSQL's `UtilityTupleDescriptor`: a cursor not yet open
             // has no descriptor.
             let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
@@ -17114,7 +17170,7 @@ impl Engine {
                 ),
             };
             return Ok((type_inputs::BoundInputs::Admitted(admitted), count));
-        }
+        };
         type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
         let mut result_columns = [ColDesc::new("", 0, 0); MAX_PROJ];
         let source_copies = parser.source_copies();
@@ -17122,7 +17178,7 @@ impl Engine {
             error_position::with_statement_source(text, source_copies, true, 0, || {
                 self.analyze_prepared(
                     text,
-                    statement,
+                    analysed,
                     PreparedSyntax {
                         source_copies,
                         literals: parser.string_literals(),
@@ -17135,6 +17191,23 @@ impl Engine {
                     &mut result_columns,
                 )
             })?;
+        if !analysable(statement) {
+            // EXPLAIN and CALL describe their own results.
+            let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
+            let described = exec::with_bound_parameter_types(parameter_oids, || {
+                self.describe_statement(statement, arena, txn, Some(cursors), guc, &mut columns)
+            })?;
+            let count = match described {
+                Described::Columns(count) => {
+                    for (target, column) in result_types.iter_mut().zip(&columns[..count]) {
+                        *target = column.type_oid;
+                    }
+                    Some(count)
+                }
+                Described::NoData | Described::MissingCursor | Described::Cursor(..) => None,
+            };
+            return Ok((type_inputs::BoundInputs::Prepared(inputs), count));
+        }
         for (target, column) in result_types.iter_mut().zip(&result_columns[..count]) {
             *target = column.type_oid;
         }
@@ -17175,6 +17248,9 @@ impl Engine {
         }
         // Parse already accepted this text, so a parse error here is reported.
         let mut parser = Parser::new(text, arena).map_err(|error| parse_error_to_sql(&error))?;
+        parser
+            .record_source_copies()
+            .map_err(|error| parse_error_to_sql(&error))?;
         parser.set_type_inputs(bound_inputs.decode(arena)?);
         let mut ambiguity = param_types::Ambiguity::default();
         if let Some(statement) = parser
@@ -17182,7 +17258,14 @@ impl Engine {
             .map_err(|error| parse_error_to_sql(&error))?
         {
             bound_inputs.validate(&parser, &self.shared.storage, txn.txid)?;
-            ambiguity = param_types::infer(&self.shared.storage, &statement, txn.txid, arena, oids);
+            // Analysis errors are positioned in the statement text.
+            ambiguity = error_position::with_statement_source(
+                text,
+                parser.source_copies(),
+                true,
+                0,
+                || param_types::infer(&self.shared.storage, &statement, txn.txid, arena, oids),
+            );
         }
         // A client's explicit (non-zero) parameter type overrides inference.
         for (i, bytes) in client_oid_bytes.as_chunks::<4>().0.iter().enumerate() {
@@ -22175,10 +22258,32 @@ impl Engine {
                     let analyse = !declaration.arguments[..declaration.argument_count]
                         .iter()
                         .any(|argument| argument.polymorphic_type().is_some());
+                    if analyse {
+                        parser.limit_parameters(
+                            u32::try_from(declaration.argument_count).unwrap_or(u32::MAX),
+                        );
+                    }
                     while let Some(statement) = parser
                         .next_stmt()
                         .map_err(|error| error_position::body_parse_error(&error, written_body))?
                     {
+                        // Analysis rejects the `$n` it reaches first before
+                        // any later clause.
+                        if let Some((index, at)) = parser.take_undefined_parameter() {
+                            let error = sql_err!(
+                                eval::sqlstate::UNDEFINED_PARAMETER,
+                                "there is no parameter ${}",
+                                index
+                            );
+                            let error = error_position::with_internal_source(body, || {
+                                error_position::at_subject(error, &body[at..at + 1])
+                            });
+                            return Err(error_position::body_analysis_error(
+                                error,
+                                body,
+                                written_body,
+                            ));
+                        }
                         query::capture_contextual_type_inputs(
                             &parser,
                             &statement,
@@ -25476,6 +25581,8 @@ impl Engine {
         if reset_workspace {
             eval::clear_eval_messages();
             eval::clear_folded_notices();
+            eval::truncate_converted_literals(0);
+            eval::clear_stored_definitions();
             eval::clear_deferred_fold_error();
             event_trigger::clear_drop_order();
         }
@@ -26130,7 +26237,7 @@ impl Engine {
                 text,
                 source_bindings,
                 || {
-                    let mut run = || {
+                    let run = || {
                         exec::with_bound_parameter_types(parameter_oids, || {
                             self.create_table_as_writing(
                                 statement,
@@ -26148,11 +26255,12 @@ impl Engine {
                             )
                         })
                     };
-                    // A generic plan's access paths know no argument's value.
+                    // A generic plan's access paths know no argument's value;
+                    // a custom plan folds the values in as constants.
                     if choice == prep::PlanChoice::Generic {
                         eval::with_generic_plan_parameters(values, run)
                     } else {
-                        run()
+                        eval::with_custom_plan_parameters(values, run)
                     }
                 },
             )
@@ -29194,7 +29302,7 @@ impl Engine {
                                     return Ok(Err(error));
                                 }
                                 let choice = sqlprep.choose_plan(name, guc.plan_cache_mode());
-                                let mut run = || {
+                                let run = || {
                                     exec::with_bound_parameter_types(parameter_oids, || {
                                         self.execute_stmt(
                                             &statement,
@@ -29211,11 +29319,12 @@ impl Engine {
                                     })
                                 };
                                 // A generic plan's access paths know no
-                                // argument's value.
+                                // argument's value; a custom plan folds
+                                // the values in as constants.
                                 if choice == prep::PlanChoice::Generic {
                                     eval::with_generic_plan_parameters(inner_params, run)
                                 } else {
-                                    run()
+                                    eval::with_custom_plan_parameters(inner_params, run)
                                 }
                             }
                             Ok(None) => Ok(Ok(())),
@@ -31354,7 +31463,7 @@ impl Engine {
                 responder,
             )?;
             if passed {
-                cursors.save_pending_input(at)?;
+                cursors.save_pending_input(at, &self.shared.storage, txid, arena)?;
             }
             cursors.execution_parts(at).0.finish_row(false);
             if txn.commit_preparing() {
@@ -31761,7 +31870,7 @@ impl Engine {
                         // The sorted input is already saved at this index.
                         cursors.finish_sorted_row(at);
                     } else if source && (passed || cursors.scroll_rescans(at)) {
-                        cursors.save_pending_input(at)?;
+                        cursors.save_pending_input(at, &self.shared.storage, txn.txid, arena)?;
                     }
                     cursors.execution_parts(at).0.finish_row(passed);
                     let outcome = if passed {

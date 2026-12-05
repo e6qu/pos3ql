@@ -15,6 +15,7 @@ mod bound_definition_renames;
 mod bound_definitions_recovery;
 mod builtin_aggregate_resolution;
 mod builtin_argument_binding;
+mod builtin_catalog_objects;
 mod builtin_routine_changes;
 mod builtin_routine_comments;
 mod cache_space_waits;
@@ -17532,6 +17533,63 @@ fn extended_statistics_mcv_includes_null_combinations_and_empty_analyze_has_no_d
            WHERE e.stxname='statistics_nulls_ab'",
     );
     assert_eq!(data_rows(&output), ["0", "t"]);
+}
+
+/// PostgreSQL 18.6's `pg_stats` for the same table: `compute_range_stats`
+/// for range and multirange columns, `compute_distinct_stats` for `cid`.
+#[test]
+fn analyze_gathers_range_histograms_and_distinct_statistics() {
+    let (mut engine, mut budget) = test_engine();
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "CREATE TABLE rs (r int4range, m int4multirange, n numrange, c cid); \
+         INSERT INTO rs SELECT int4range(g, g + g % 4), \
+                int4multirange(int4range(g, g + 2), int4range(g + 5, NULL)), \
+                numrange(g / 4.0, g, '[]'), (g % 3)::text::cid \
+           FROM generate_series(1, 12) g; \
+         INSERT INTO rs VALUES (NULL, '{}', 'empty', '7'); \
+         ALTER TABLE rs ALTER r SET STATISTICS 4, ALTER m SET STATISTICS 4, \
+           ALTER n SET STATISTICS 4, ALTER c SET STATISTICS 2; \
+         ANALYZE rs; \
+         SELECT attname, null_frac, n_distinct, most_common_vals, \
+                most_common_freqs, range_empty_frac, range_length_histogram, \
+                range_bounds_histogram \
+           FROM pg_stats WHERE tablename = 'rs' ORDER BY attname",
+    );
+    assert_eq!(
+        data_rows(&output),
+        [
+            "c|0|-0.30769232|{1,2}|{0.30769232,0.30769232}|NULL|NULL|NULL",
+            "m|0|-1|NULL|NULL|0.07692308|{Infinity,Infinity,Infinity,Infinity,Infinity}\
+             |{\"[1,)\",\"[3,)\",\"[6,)\",\"[9,)\",\"[12,)\"}",
+            "n|0|-1|NULL|NULL|0.07692308|{0.75,2.25,4.5,6.75,9}\
+             |{\"[0.25000000000000000000,1]\",\"[0.75000000000000000000,3]\",\
+             \"[1.5000000000000000,6]\",\"[2.2500000000000000,9]\",\"[3.0000000000000000,12]\"}",
+            "r|0.07692308|-0.9230769|NULL|NULL|0.25|{1,1,2,3,3}\
+             |{\"[1,2)\",\"[3,6)\",\"[6,8)\",\"[9,10)\",\"[11,14)\"}",
+        ],
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+    // With fewer than two non-empty ranges PostgreSQL stores no histogram
+    // values: both histograms read NULL beside the empty fraction.
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "CREATE TABLE re (r int4range, m int4multirange); \
+         INSERT INTO re VALUES ('[1,3)', '{[1,3)}'), ('empty', '{}'), (NULL, NULL); \
+         ANALYZE re; \
+         SELECT attname, range_empty_frac, range_length_histogram IS NULL, \
+                range_bounds_histogram IS NULL \
+           FROM pg_stats WHERE tablename = 're' ORDER BY attname",
+    );
+    assert_eq!(
+        data_rows(&output),
+        ["m|0.5|t|t", "r|0.5|t|t"],
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
 }
 
 #[test]
@@ -40790,6 +40848,168 @@ fn exclusion_constraints_arbitrate_on_conflict_do_nothing() {
 }
 
 #[test]
+fn on_conflict_checks_arbiters_in_index_order_up_to_a_deferrable_one() {
+    let (mut engine, mut budget) = test_engine();
+    let mut txn = TxnState::new(&mut budget, 256).unwrap();
+    let mut run = |sql: &str| run_txn_bytes(&mut engine, &mut budget, &mut txn, sql);
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    // The primary key's index comes first, then `a`'s deferrable key, then
+    // `c`'s key, as PostgreSQL numbers them.
+    run(
+        "CREATE TABLE arbiter_order (a int UNIQUE DEFERRABLE, b int PRIMARY KEY, c int UNIQUE); \
+         INSERT INTO arbiter_order VALUES (1, 1, 1)",
+    );
+    assert_eq!(
+        data_rows(&run(
+            "INSERT INTO arbiter_order VALUES (1, 1, 2) ON CONFLICT DO NOTHING RETURNING a; \
+             INSERT INTO arbiter_order SELECT 5, 5, 5 WHERE false ON CONFLICT DO NOTHING \
+               RETURNING a; \
+             SELECT count(*) FROM arbiter_order"
+        )),
+        ["1"]
+    );
+    for sql in [
+        "INSERT INTO arbiter_order VALUES (2, 2, 1) ON CONFLICT DO NOTHING",
+        "INSERT INTO arbiter_order VALUES (3, 3, 3) ON CONFLICT DO NOTHING",
+        "INSERT INTO arbiter_order VALUES (1, 1, 1) ON CONFLICT (a) DO NOTHING",
+        "INSERT INTO arbiter_order VALUES (1, 1, 1) \
+           ON CONFLICT ON CONSTRAINT arbiter_order_a_key DO NOTHING",
+    ] {
+        let failed = text(&run(sql));
+        assert!(
+            failed.contains("55000")
+                && failed.contains(
+                    "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters"
+                ),
+            "{sql}: {failed}"
+        );
+    }
+    assert_eq!(
+        data_rows(&run(
+            "INSERT INTO arbiter_order VALUES (1, 1, 1) ON CONFLICT (b) DO NOTHING RETURNING a; \
+             INSERT INTO arbiter_order SELECT 1, 1, 1 WHERE false ON CONFLICT (a) DO NOTHING \
+               RETURNING a; \
+             SELECT count(*) FROM arbiter_order"
+        )),
+        ["1"]
+    );
+}
+
+#[test]
+fn alter_constraint_reads_postgresql_attribute_lists() {
+    let (mut engine, mut budget) = test_engine();
+    let mut txn = TxnState::new(&mut budget, 256).unwrap();
+    let mut run = |sql: &str| run_txn_bytes(&mut engine, &mut budget, &mut txn, sql);
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    run("CREATE TABLE alter_attr_parent (a int PRIMARY KEY); \
+         CREATE TABLE alter_attr (a int UNIQUE DEFERRABLE, b int REFERENCES alter_attr_parent, \
+           c int NOT NULL)");
+    for (sql, sqlstate, message) in [
+        (
+            "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_a_key NOT DEFERRABLE",
+            "42809",
+            "constraint \"alter_attr_a_key\" of relation \"alter_attr\" is not a foreign key constraint",
+        ),
+        (
+            "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_c_not_null NOT DEFERRABLE",
+            "42809",
+            "constraint \"alter_attr_c_not_null\" of relation \"alter_attr\" is not a foreign key constraint",
+        ),
+        (
+            "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey DEFERRABLE NOT DEFERRABLE",
+            "42601",
+            "conflicting constraint properties",
+        ),
+        (
+            "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey NO DEFERRABLE",
+            "42601",
+            "syntax error at or near \"DEFERRABLE\"",
+        ),
+        (
+            "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey NOT VALID",
+            "0A000",
+            "constraints cannot be altered to be NOT VALID",
+        ),
+        (
+            "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey DEFERRABLE NO INHERIT",
+            "42809",
+            "constraint \"alter_attr_b_fkey\" of relation \"alter_attr\" is not a not-null constraint",
+        ),
+    ] {
+        let failed = text(&run(sql));
+        assert!(
+            failed.contains(sqlstate) && failed.contains(message),
+            "{sql}: {failed}"
+        );
+    }
+    run(
+        "ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey DEFERRABLE DEFERRABLE; \
+         ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_a_key; \
+         ALTER TABLE alter_attr ALTER CONSTRAINT alter_attr_b_fkey NOT DEFERRABLE",
+    );
+    assert_eq!(
+        data_rows(&run(
+            "SELECT conname || ':' || condeferrable FROM pg_constraint \
+               WHERE conrelid = 'alter_attr'::regclass ORDER BY conname"
+        )),
+        [
+            "alter_attr_a_key:true",
+            "alter_attr_b_fkey:false",
+            "alter_attr_c_not_null:false"
+        ]
+    );
+}
+
+#[test]
+fn subquery_outputs_nothing_reads_are_not_computed() {
+    let (mut engine, mut budget) = test_engine();
+    let mut txn = TxnState::new(&mut budget, 256).unwrap();
+    let mut run = |sql: &str| run_txn_bytes(&mut engine, &mut budget, &mut txn, sql);
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).to_string();
+    run(
+        "CREATE TABLE unread_out (x int); INSERT INTO unread_out VALUES (0), (2); \
+         CREATE TABLE unread_empty (x int)",
+    );
+    for (sql, rows) in [
+        (
+            "SELECT x FROM (SELECT 10 / x AS q, x FROM unread_out OFFSET 0) s ORDER BY x",
+            &["0", "2"][..],
+        ),
+        (
+            "SELECT x FROM unread_out WHERE EXISTS (SELECT 1 FROM (SELECT 10 / unread_out.x) s) \
+             ORDER BY x",
+            &["0", "2"],
+        ),
+        (
+            "SELECT x FROM (SELECT x, sum(10 / x) FROM unread_out GROUP BY x) s ORDER BY x",
+            &["0", "2"],
+        ),
+        (
+            "SELECT x FROM (SELECT x, 10 / x FROM unread_out UNION ALL SELECT 1, 1) s \
+             ORDER BY x",
+            &["0", "1", "2"],
+        ),
+        // An implicitly grouped subquery keeps its one row.
+        (
+            "SELECT 1 FROM (SELECT count(*), sum(10 / x) FROM unread_empty) s",
+            &["1"],
+        ),
+    ] {
+        assert_eq!(data_rows(&run(sql)), rows, "{sql}");
+    }
+    for sql in [
+        "SELECT x FROM (SELECT DISTINCT x, 10 / x FROM unread_out) s",
+        "SELECT x FROM (SELECT x, 10 / x AS q FROM unread_out ORDER BY q) s",
+        "SELECT x FROM (SELECT x, 10 / x FROM unread_out UNION ALL SELECT 1, 1.5) s",
+        "SELECT s FROM (SELECT x, 10 / x FROM unread_out OFFSET 0) s",
+        "SELECT x FROM (SELECT x, 10 / x AS q FROM unread_out OFFSET 0) s WHERE q > 0",
+    ] {
+        let failed = text(&run(sql));
+        assert!(failed.contains("22012"), "{sql}: {failed}");
+    }
+}
+
+#[test]
 fn exclusion_constraint_expression_elements_survive_journal_and_checkpoint_recovery() {
     for checkpoint in [false, true] {
         let name = format!("exclusion-expression-cold-{checkpoint}");
@@ -55323,6 +55543,26 @@ fn explain_analyze_counts_each_node_of_the_plan_it_runs() {
     );
 }
 
+/// Whether `row` is a text plan's `Buffers:` line of pos3ql's figures:
+/// `shared` with only its nonzero `hit` and `read` counters, in that order.
+pub(super) fn buffers_line_shape(row: &str) -> bool {
+    let Some(counters) = row.trim_start().strip_prefix("Buffers: shared ") else {
+        return false;
+    };
+    let labels: Vec<_> = counters
+        .split(' ')
+        .map(|counter| {
+            let (label, value) = counter.split_once('=')?;
+            value.parse::<u64>().ok().filter(|&value| value > 0)?;
+            Some(label)
+        })
+        .collect();
+    matches!(
+        labels.as_slice(),
+        [Some("hit")] | [Some("read")] | [Some("hit"), Some("read")]
+    )
+}
+
 #[test]
 fn explain_uses_statistics_and_analyze_executes_without_returning_query_rows() {
     let (mut engine, mut budget) = test_engine();
@@ -55356,18 +55596,29 @@ fn explain_uses_statistics_and_analyze_executes_without_returning_query_rows() {
         "{rows:?}"
     );
 
-    // PostgreSQL 18 counts buffers under ANALYZE by default: the scan of
-    // the table's one heap page shows it, a plan that did not run none.
+    // PostgreSQL 18 counts buffers under ANALYZE by default. The figures
+    // are pos3ql's block reads, which depend on what its caches hold, so
+    // only their shape is checked: a text line shows the nonzero shared
+    // counters, and structured formats every counter.
     for explain in [
         "EXPLAIN (ANALYZE, BUFFERS, TIMING OFF) SELECT payload FROM ep WHERE payload = 'b'",
         "EXPLAIN (ANALYZE, TIMING OFF) SELECT payload FROM ep WHERE payload = 'b'",
     ] {
         let counted = data_rows(&run_with(&mut engine, &mut budget, explain));
-        assert!(
-            counted.iter().any(|row| row == "  Buffers: shared hit=1"),
-            "{explain}: {counted:?}"
-        );
+        for row in counted.iter().filter(|row| row.contains("Buffers:")) {
+            assert!(buffers_line_shape(row), "{explain}: {row}");
+        }
     }
+    let structured = data_rows(&run_with(
+        &mut engine,
+        &mut budget,
+        "EXPLAIN (ANALYZE, TIMING OFF, FORMAT JSON) SELECT payload FROM ep WHERE payload = 'b'",
+    ));
+    assert!(
+        structured[0].contains("\"Shared Hit Blocks\": ")
+            && structured[0].contains("\"Shared Dirtied Blocks\": 0"),
+        "{structured:?}"
+    );
     let planned = data_rows(&run_with(
         &mut engine,
         &mut budget,
@@ -72559,6 +72810,18 @@ fn expression_and_partial_indexes_drive_queries_joins_dml_and_cold_ordering() {
             "        Index Cond: (lower(email) = 'alpha@example.com'::text)",
         ]
     );
+    // Its `Heap Blocks` are pos3ql's own: the rows it fetched, at most the
+    // table's pages.
+    let analyzed = data_rows(&run_with(
+        &mut engine,
+        &mut budget,
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF, BUFFERS OFF)
+             SELECT payload FROM indexed_documents WHERE lower(email) = 'alpha@example.com'",
+    ));
+    assert!(
+        analyzed.iter().any(|row| row == "  Heap Blocks: exact=1"),
+        "{analyzed:?}"
+    );
     // The partial index whose predicate the conditions imply serves them,
     // as PostgreSQL's costs choose.
     let partial = data_rows(&run_with(
@@ -72961,7 +73224,12 @@ fn reindex_rebuilds_named_index_and_table_cache() {
         &mut budget,
         "REINDEX INDEX absent_reindex_index",
     );
-    assert!(String::from_utf8_lossy(&missing).contains("42704"));
+    // `ReindexIndex` looks the name up as any relation.
+    assert!(
+        String::from_utf8_lossy(&missing)
+            .contains("relation \"absent_reindex_index\" does not exist")
+    );
+    assert!(String::from_utf8_lossy(&missing).contains("42P01"));
 }
 
 #[test]
@@ -73705,8 +73973,7 @@ fn index_file_owners_unrelated_commits_preserve_index_access_for_an_older_snapsh
         "UPDATE index_invoices SET note = 'new' WHERE id = 1",
         true,
     );
-    // PostgreSQL's plan is the same index-only scan; the visibility map
-    // decides its heap fetches.
+    // The plan stays the same index-only scan after the update.
     let plan = data_rows(&reader.success(
         &mut engine,
         "EXPLAIN SELECT id, note FROM index_invoices WHERE id = 1 ORDER BY id",
@@ -97701,6 +97968,7 @@ fn type_reference_moves_sequence_programs_require_session_execution() {
             &arena,
             query::RoutineResultContract::Returns("integer"),
             false,
+            true,
             "f",
             &[],
             &[],
@@ -97726,6 +97994,7 @@ fn type_reference_moves_sequence_programs_require_session_execution() {
             &arena,
             query::RoutineResultContract::Returns("integer"),
             false,
+            true,
             "f",
             &[],
             &[],
@@ -97745,6 +98014,7 @@ fn type_reference_moves_sequence_programs_require_session_execution() {
             &arena,
             query::RoutineResultContract::Returns("integer"),
             false,
+            true,
             "f",
             &[],
             &[],

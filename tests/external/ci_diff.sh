@@ -1648,6 +1648,12 @@ run_corpus() { # host port outfile file diagnostics
     sqlstate|verbose|full) ;;
     *) printf 'FAIL: unknown corpus diagnostics %s\n' "$diagnostics" >&2; return 1 ;;
   esac
+  # Both servers run the script with each limited query's unlimited rows
+  # added (`result_order.py`), from one path their diagnostics name.
+  mkdir -p "$WORK/sources"
+  local source=$WORK/sources/$(basename "$4")
+  python3 "$EXT/result_order.py" "$4" "$source" || return 1
+  set -- "$1" "$2" "$3" "$source" "$5"
   if [[ "$1" == "$PGHOST" && "$2" == "$PGPORT" ]]; then
     PGOPTIONS="$REFERENCE_PGOPTIONS" \
       psql -h "$1" -p "$2" -U "$PGUSER" -d postgres -X -e -P pager=off \

@@ -265,7 +265,7 @@ pub(crate) fn compute<'a>(
 
 /// How many of the most common values `track` (counts, most common first)
 /// are significantly more common than the values outside the list.
-fn analyze_mcv_list(
+pub(super) fn analyze_mcv_list(
     track: &[(usize, usize)],
     stadistinct: f32,
     null_fraction: f32,

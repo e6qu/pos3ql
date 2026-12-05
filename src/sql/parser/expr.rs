@@ -936,6 +936,9 @@ impl<'a> Parser<'a> {
                     None => {
                         self.max_param = self.max_param.max(n);
                         self.first_param.get_or_insert((n, at));
+                        if self.parameter_limit.is_some_and(|limit| n > limit) {
+                            self.note_undefined_parameter(n, at);
+                        }
                         self.arena_expr(Expr::Param(n))?
                     }
                 };

@@ -472,3 +472,61 @@ fn untyped_parameters_take_call_and_comparison_types() {
         ["1|2|AB|3", "3"]
     );
 }
+
+/// A parameter takes its type at its first use in PostgreSQL's analysis
+/// order, and a use reached untyped that is coerced after another use typed
+/// the parameter otherwise fails with `42P08`.
+#[test]
+fn parameters_take_types_in_analysis_order() {
+    let (mut engine, mut budget) = test_engine();
+    let table = "CREATE TABLE ordered (a int, b text); ";
+    assert_eq!(
+        rows(
+            &mut engine,
+            &mut budget,
+            &format!(
+                "{table}PREPARE w AS SELECT $1 = b, $1::int FROM ordered; \
+                 PREPARE v AS VALUES ($1), ($2), (1); \
+                 PREPARE u AS UPDATE ordered SET b = $1 WHERE a = $1; \
+                 PREPARE c AS SELECT ARRAY[$1, 1], COALESCE($2, a) FROM ordered; \
+                 SELECT name, parameter_types FROM pg_prepared_statements ORDER BY name"
+            )
+        ),
+        [
+            "c|{integer,integer}",
+            "u|{integer}",
+            "v|{integer,integer}",
+            "w|{text}"
+        ]
+    );
+    for (sql, detail) in [
+        ("PREPARE p AS SELECT $1, $1::int", "integer versus text"),
+        (
+            "PREPARE p AS INSERT INTO ordered (a, b) VALUES ($1, $1)",
+            "integer versus text",
+        ),
+        (
+            "PREPARE p AS UPDATE ordered SET a = $1, b = $1",
+            "integer versus text",
+        ),
+        (
+            "PREPARE p AS SELECT a FROM ordered WHERE a IN ($1, $1::text)",
+            "text versus integer",
+        ),
+        (
+            "PREPARE p AS SELECT * FROM ordered WHERE (a, b) = ($1, $1)",
+            "integer versus text",
+        ),
+        (
+            "PREPARE p AS SELECT $1 FROM ordered WHERE a = $1",
+            "integer versus text",
+        ),
+    ] {
+        let (state, text) = failure(&mut engine, &mut budget, sql);
+        assert_eq!(state, "42P08", "{sql}: {text}");
+        assert!(
+            text.contains("inconsistent types deduced for parameter $1") && text.contains(detail),
+            "{sql}: {text}"
+        );
+    }
+}

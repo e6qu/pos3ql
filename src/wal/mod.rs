@@ -1284,7 +1284,7 @@ fn table_payload_len<B: DefinitionBacking>(def: &TableDefinition<B>) -> usize {
     // uniques
     n += 1;
     for uk in def.uniques() {
-        n += 1 + uk.name.as_str().len() + 3 + uk.n_cols * 2;
+        n += 1 + uk.name.as_str().len() + 4 + uk.n_cols * 2;
     }
     // checks
     n += 1;
@@ -1313,7 +1313,7 @@ fn table_payload_len<B: DefinitionBacking>(def: &TableDefinition<B>) -> usize {
     for exclusion in def.exclusions() {
         n += 1
             + exclusion.name.as_str().len()
-            + 3
+            + 4
             + exclusion
                 .elements()
                 .map(|element| match element {
@@ -1668,7 +1668,12 @@ fn append_table_payload<B: DefinitionBacking>(
     ok &= buffer.append(&[def.n_uniques as u8]);
     for uk in def.uniques() {
         ok &= name_bytes(buffer, uk.name.as_str());
-        ok &= buffer.append(&[uk.kind.code(), uk.n_cols as u8, uk.timing.code()]);
+        ok &= buffer.append(&[
+            uk.kind.code(),
+            uk.n_cols as u8,
+            uk.timing.code(),
+            uk.recheck.code(),
+        ]);
         for &c in uk.columns() {
             ok &= buffer.append(&c.to_le_bytes());
         }
@@ -1727,6 +1732,7 @@ fn append_table_payload<B: DefinitionBacking>(
             exclusion.len() as u8,
             exclusion.timing.code(),
             exclusion.method.code(),
+            exclusion.recheck.code(),
         ]);
         // Each element: tag 0 and a column position, or tag 1 and a
         // length-prefixed canonical expression; then the operator OID and
@@ -8906,8 +8912,8 @@ fn decode_op_inner<'a>(
             def.n_uniques = n_uniques;
             for u in 0..n_uniques {
                 let uname = take_name(&mut at)?;
-                let meta = payload.get(at..at + 3)?;
-                at += 3;
+                let meta = payload.get(at..at + 4)?;
+                at += 4;
                 let n = meta[1] as usize;
                 if n == 0 || n > MAX_INDEX_COLS {
                     return None;
@@ -8916,6 +8922,7 @@ fn decode_op_inner<'a>(
                 uk.name = SqlName::parse(uname).ok()?;
                 uk.kind = crate::storage::UniqueKeyKind::from_code(meta[0])?;
                 uk.timing = crate::storage::ConstraintTiming::from_code(meta[2])?;
+                uk.recheck = crate::storage::recheck_trigger_mode(uk.timing, meta[3])?;
                 uk.n_cols = n;
                 for position in 0..n {
                     let column = u16::from_le_bytes(payload.get(at..at + 2)?.try_into().unwrap());
@@ -9040,14 +9047,16 @@ fn decode_op_inner<'a>(
             for slot in &mut def.exclusions[..n_exclusions] {
                 let mut exclusion = crate::storage::ExclusionConstraint::EMPTY;
                 exclusion.name = SqlName::parse(take_name(&mut at)?).ok()?;
-                let meta = payload.get(at..at + 3)?;
-                at += 3;
+                let meta = payload.get(at..at + 4)?;
+                at += 4;
                 let n_cols = meta[0] as usize;
                 if n_cols == 0 || n_cols > MAX_INDEX_COLS {
                     return None;
                 }
                 exclusion.timing = crate::storage::ConstraintTiming::from_code(meta[1])?;
                 exclusion.method = crate::sql::ast::IndexAccessMethod::from_code(meta[2])?;
+                exclusion.recheck =
+                    crate::storage::recheck_trigger_mode(exclusion.timing, meta[3])?;
                 for _ in 0..n_cols {
                     let tag = *payload.get(at)?;
                     at += 1;

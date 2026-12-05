@@ -411,7 +411,10 @@ impl<S: BlockStore> BlockStore for TieredStore<S> {
     ) -> Result<(usize, super::BlockType), super::StoreError> {
         match self {
             TieredStore::WithRam(c) => c.get(id, into),
-            TieredStore::WithoutRam(l) => l.get(id, into),
+            TieredStore::WithoutRam(l) => {
+                super::cache::count_thread_read();
+                l.get(id, into)
+            }
         }
     }
 
@@ -429,6 +432,7 @@ impl<S: BlockStore> BlockStore for TieredStore<S> {
                 cache.get_packed(container, offset, length, expected, into, scratch)
             }
             TieredStore::WithoutRam(layer) => {
+                super::cache::count_thread_read();
                 layer.get_packed(container, offset, length, expected, into, scratch)
             }
         }
@@ -513,7 +517,13 @@ impl<S: BlockStore> BlockStore for TieredStore<S> {
     ) -> Result<Option<(usize, super::BlockType)>, super::StoreError> {
         match self {
             TieredStore::WithRam(cache) => cache.take_prefetch(id, into),
-            TieredStore::WithoutRam(layer) => layer.take_prefetch(id, into),
+            TieredStore::WithoutRam(layer) => {
+                let taken = layer.take_prefetch(id, into)?;
+                if taken.is_some() {
+                    super::cache::count_thread_read();
+                }
+                Ok(taken)
+            }
         }
     }
 

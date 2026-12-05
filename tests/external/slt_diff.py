@@ -24,7 +24,7 @@ Usage:
 import argparse
 import sys
 
-from result_diff import rows_key
+from result_diff import rows_agree
 
 try:
     import psycopg
@@ -142,14 +142,14 @@ def _stash_example(key, sql):
 
 
 def run_one(cur, sql):
-    """Executes sql, returns ('ok', rows) or ('err', sqlstate)."""
+    """Executes sql, returns ('ok', rows, column names) or ('err', sqlstate)."""
     try:
         cur.execute(sql)
         try:
             rows = cur.fetchall()
         except psycopg.ProgrammingError:
             rows = None  # non-SELECT
-        return ("ok", rows)
+        return ("ok", rows, tuple(column.name for column in cur.description or ()))
     except psycopg.Error as e:
         state = getattr(getattr(e, "diag", None), "sqlstate", None) or "?????"
         msg = getattr(getattr(e, "diag", None), "message_primary", None) or str(e)
@@ -248,13 +248,15 @@ def process_file(path, pg, p3, limit, divergences, max_print, unsupp_hist,
             record(divergences, path, b, pg_res, p3_res, max_print)
             continue
 
-        # Both ok: compare result sets.
-        # SQLLogicTest often orders by a non-unique expression. PostgreSQL
-        # intentionally leaves the order of tied rows unspecified, so a
-        # cross-engine differential can compare only its guaranteed row set.
-        # The generated suite always appends a unique key and checks ordered
-        # output exactly.
-        if rows_key(pg_res[1], ordered=False) == rows_key(p3_res[1], ordered=False):
+        # Both ok: compare the rows as SQL orders them. SQLLogicTest often
+        # orders by an expression that is not an output column, whose tied
+        # rows cannot be told apart in the result: those compare as a
+        # multiset.
+        def run_reference(query):
+            result = run_one(pg, query)
+            return result[1] if result[0] == "ok" else None
+        if rows_agree(b.sql, pg_res[2], pg_res[1], p3_res[1], run_reference,
+                      unresolved_keys="multiset"):
             stats["match"] += 1
         else:
             stats["divergence"] += 1

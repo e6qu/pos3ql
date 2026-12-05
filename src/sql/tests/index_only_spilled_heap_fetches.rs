@@ -1,7 +1,9 @@
-//! An index-only scan fetches the heap tuple of every row whose page the
-//! visibility map does not mark all-visible. Only VACUUM sets that map, so
-//! where a row lives (memtable, spilled generations after a checkpoint, or
-//! objects after a restart) never changes the count.
+//! An index-only scan's `Heap Fetches` counts every row its index search
+//! found: pos3ql keeps no visibility map and checks each row's visibility in
+//! the table, so neither where a row lives (memtable, spilled generations
+//! after a checkpoint, or objects after a restart) nor VACUUM changes the
+//! count. `BUFFERS` counts pos3ql's block reads, which a restart with no
+//! RAM cache makes from object storage.
 
 use super::*;
 
@@ -20,7 +22,7 @@ fn heap_fetches(engine: &mut Engine, budget: &mut Budget, when: &str) -> Vec<Str
 }
 
 #[test]
-fn index_only_scans_fetch_unvacuumed_spilled_rows() {
+fn index_only_scans_fetch_every_found_row() {
     use core::sync::atomic::{AtomicU32, Ordering};
 
     static NEXT_NAMESPACE: AtomicU32 = AtomicU32::new(0);
@@ -39,12 +41,6 @@ fn index_only_scans_fetch_unvacuumed_spilled_rows() {
     let mut budget = test_engine_budget(&config, (1 << 29) + (96 << 20));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     for sql in [
-        // A vacuumed, dropped table first: its slot's visibility map must
-        // not carry over.
-        "CREATE TABLE gone (id int PRIMARY KEY, v text)",
-        "INSERT INTO gone SELECT i, 'g' || i FROM generate_series(1, 1000) i",
-        "VACUUM gone",
-        "DROP TABLE gone",
         "CREATE TABLE hf (id int PRIMARY KEY, k int, v text)",
         "INSERT INTO hf SELECT i, i % 100, 'v' || i FROM generate_series(1, 1000) i",
         "INSERT INTO hf SELECT i, i % 100, 'v' || i FROM generate_series(1001, 2000) i",
@@ -73,6 +69,22 @@ fn index_only_scans_fetch_unvacuumed_spilled_rows() {
     let mut budget = test_engine_budget(&config, (1 << 29) + (96 << 20));
     let mut engine = Engine::new(&config, &mut budget).unwrap();
     super::object_reads::replace_uncached_blocks(&mut engine, &config);
+    // Without a RAM cache every block the scan reads is a read.
+    let plan = data_rows(&run_with(
+        &mut engine,
+        &mut budget,
+        "EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, SUMMARY OFF) \
+         SELECT count(*) FROM hf WHERE v <> ''",
+    ));
+    let buffers: Vec<&String> = plan
+        .iter()
+        .filter(|line| line.contains("Buffers:"))
+        .collect();
+    assert!(
+        buffers.iter().all(|line| super::buffers_line_shape(line))
+            && buffers.iter().any(|line| line.contains(" read=")),
+        "{plan:?}"
+    );
     assert_eq!(
         heap_fetches(&mut engine, &mut budget, "after a restart"),
         expected
@@ -81,7 +93,7 @@ fn index_only_scans_fetch_unvacuumed_spilled_rows() {
     assert!(!String::from_utf8_lossy(&output).contains("ERROR"));
     assert_eq!(
         heap_fetches(&mut engine, &mut budget, "after VACUUM"),
-        ["Heap Fetches: 0"]
+        expected
     );
     drop(engine);
     crate::object_store::sim::drop_namespace(&config.object_store_bucket);

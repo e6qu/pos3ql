@@ -47,5 +47,5 @@ SELECT count(*) FROM gw1, gw2, gw3, gw4, gw5, gw6, gw7, gw8, gw9, gw10, gw11, gw
 SELECT count(*) FROM gw1, gw2, gw3, gw4, gw5, gw6, gw7, gw8, gw9, gw10, gw11, gw12, gw13, gw14, gw15, gw16, gw17, gw18, gw19, gw20
   WHERE gw1.id = gw2.id AND gw3.id = gw4.id AND gw4.id = gw5.id AND gw10.id = gw11.id;
 EXPLAIN (COSTS OFF)
-SELECT gw1.id + gw20.id FROM gw1, gw2, gw3, gw4, gw5, gw6, gw7, gw8, gw9, gw10, gw11, gw12, gw13, gw14, gw15, gw16, gw17, gw18, gw19, gw20 LIMIT 1;
-SELECT gw1.id + gw20.id FROM gw1, gw2, gw3, gw4, gw5, gw6, gw7, gw8, gw9, gw10, gw11, gw12, gw13, gw14, gw15, gw16, gw17, gw18, gw19, gw20 LIMIT 1;
+SELECT gw1.id + gw20.id FROM gw1, gw2, gw3, gw4, gw5, gw6, gw7, gw8, gw9, gw10, gw11, gw12, gw13, gw14, gw15, gw16, gw17, gw18, gw19, gw20 ORDER BY 1 LIMIT 1;
+SELECT gw1.id + gw20.id FROM gw1, gw2, gw3, gw4, gw5, gw6, gw7, gw8, gw9, gw10, gw11, gw12, gw13, gw14, gw15, gw16, gw17, gw18, gw19, gw20 ORDER BY 1 LIMIT 1;

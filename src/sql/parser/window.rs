@@ -195,6 +195,14 @@ impl<'a> Parser<'a> {
         &mut self,
         paren_at: usize,
     ) -> Result<WindowSpec<'a>, ParseError> {
+        // Analysis reaches window specifications after the rest of the query.
+        let clause = self.analysis_clause(super::analysis_order::rank::WINDOW);
+        let spec = self.window_spec_contents(paren_at);
+        self.analysis_clause(clause);
+        spec
+    }
+
+    fn window_spec_contents(&mut self, paren_at: usize) -> Result<WindowSpec<'a>, ParseError> {
         // A leading identifier that is not one of the clause keywords names an
         // existing window to copy, as in `OVER (w ORDER BY x)`. PostgreSQL
         // resolves the name only after parsing, so `OVER (exclude current

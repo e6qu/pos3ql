@@ -335,59 +335,18 @@ enum MergeEval {
     EndOfJoin,
 }
 
-/// What an index scan a merge join reads in part reads per row: an index
-/// entry, and its row's heap page.
-#[derive(Clone, Copy)]
-struct LazyPages<'a> {
-    model: super::instrument::PageModel,
-    /// `(row identity, heap page)` sorted by identity.
-    heap: &'a [(u64, u64)],
-    /// An index-only scan's all-visible pages, which precede the others:
-    /// a row on a later page is a heap fetch.
-    visible: Option<u64>,
-    /// `BUFFERS` counts the pages.
-    buffers: bool,
-}
-
 /// Counts an execution of the index scan `lazy` a join read in part:
-/// `fetched` rows and those its filter `removed`, and by `pages` the index entry and heap page of each
-/// fetched row of identity `rowids`.
+/// `fetched` rows and those its filter `removed`; an `index_only` scan read
+/// each fetched row from its table (`Heap Fetches`).
 fn count_read_in_part(
     lazy: super::instrument::Node,
-    pages: Option<LazyPages<'_>>,
+    index_only: bool,
     (fetched, removed): (usize, u64),
-    rowids: impl Iterator<Item = Option<u64>>,
 ) {
     let _scan = lazy.start();
     lazy.add_counted(fetched as u64, removed);
-    let Some(pages) = pages else {
-        return;
-    };
-    if pages.buffers {
-        lazy.page_model(pages.model);
-    }
-    for rowid in rowids {
-        if pages.buffers {
-            lazy.index_entry();
-        }
-        let Some(rowid) = rowid else {
-            continue;
-        };
-        let Ok(at) = pages.heap.binary_search_by_key(&rowid, |&(id, _)| id) else {
-            continue;
-        };
-        let page = pages.heap[at].1;
-        match pages.visible {
-            Some(visible) if page < visible => {}
-            Some(_) => {
-                lazy.heap_fetch();
-                if pages.buffers {
-                    lazy.heap_page(page);
-                }
-            }
-            None if pages.buffers => lazy.heap_page(page),
-            None => {}
-        }
+    if index_only {
+        lazy.heap_fetches(fetched as u64);
     }
 }
 
@@ -1428,54 +1387,11 @@ impl<'r, 'a> JoinContext<'r, 'a> {
         Ok((values, offsets))
     }
 
-    /// How the index scan of `rel` by its path `path`, read in part by a
-    /// merge join, counts its pages.
-    fn lazy_pages(&self, rel: usize, path: u16, buffers: bool) -> Result<LazyPages<'a>, SqlError> {
-        let modeled = self.model.rels[rel];
-        let scan = modeled.scan(self.storage, self.txid, path, self.params, self.arena)?;
-        let slot = self.scope.slots[rel];
-        let index_only = scan.path.kind == super::index_paths::ScanKind::IndexOnly;
-        if !buffers && !index_only {
-            return Ok(LazyPages {
-                model: super::instrument::PageModel {
-                    local: false,
-                    relation_pages: 0,
-                    rows: 0,
-                    index: None,
-                    sequential: false,
-                    visibility_map: false,
-                },
-                heap: &[],
-                visible: None,
-                buffers,
-            });
-        }
-        let (heap, relation_pages) =
-            super::instrument::heap_pages(self.storage, slot, self.txid, self.arena)?;
-        let visible =
-            index_only.then(|| super::instrument::all_visible_pages(self.storage, slot, self.txid));
-        Ok(LazyPages {
-            model: super::instrument::PageModel {
-                local: self.storage.table_def(slot, self.txid).persistence
-                    == crate::storage::RelationPersistence::Temporary,
-                relation_pages,
-                rows: heap.len() as u64,
-                index: Some(scan.path.index_pages),
-                sequential: false,
-                visibility_map: visible.is_some_and(|visible| visible > 0),
-            },
-            heap,
-            visible,
-            buffers,
-        })
-    }
-
     /// Whether the join can count an index scan of `rel` read in part, and
-    /// whether it filters: an index or index-only scan without a filter,
-    /// whose rows are each one fetch, or an index scan with one when its
-    /// pages are not counted, whose fetches count the rows its filter
-    /// removed before them.
-    fn counts_lazily(&self, rel: usize, path: u16) -> Result<Option<bool>, SqlError> {
+    /// whether it filters and is index-only: an index scan, whose fetches
+    /// count the rows its filter removed before them, or an index-only scan
+    /// without a filter, whose rows are each one fetch.
+    fn counts_lazily(&self, rel: usize, path: u16) -> Result<Option<(bool, bool)>, SqlError> {
         let modeled = self.model.rels[rel];
         let scan = modeled.scan(self.storage, self.txid, path, self.params, self.arena)?;
         let conjuncts = modeled.restriction.map_or(0, |restriction| {
@@ -1486,12 +1402,8 @@ impl<'r, 'a> JoinContext<'r, 'a> {
         });
         let filtered = scan.path.absorbed.len() != conjuncts;
         Ok(match scan.path.kind {
-            super::index_paths::ScanKind::Index
-                if !filtered || !super::instrument::buffers_counted() =>
-            {
-                Some(filtered)
-            }
-            super::index_paths::ScanKind::IndexOnly if !filtered => Some(false),
+            super::index_paths::ScanKind::Index => Some((filtered, false)),
+            super::index_paths::ScanKind::IndexOnly if !filtered => Some((false, true)),
             _ => None,
         })
     }
@@ -1764,11 +1676,9 @@ impl<'r, 'a> JoinContext<'r, 'a> {
         })
     }
 
-    /// PostgreSQL's tuplesort of the `id` path's rows, of `sizes`, in arrival order, as
-    /// `tuplesort.c` runs it: each tuple (the path's target list) is charged
-    /// as it arrives, a sort that outgrows `work_mem` forms its runs where
-    /// `dumptuples` does and merges them as `mergeruns` does, any other is
-    /// one `pg_qsort`. Rows `compare` ranks equal come out in that order.
+    /// Sorts the `id` path's rows, of `sizes`, in arrival order with one
+    /// `pg_qsort`; each tuple (the path's target list) is charged as it
+    /// arrives to size the space `EXPLAIN ANALYZE` prints.
     fn tuplesort<'order>(
         &self,
         workspace: &'order Arena,
@@ -1785,49 +1695,13 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             },
             None,
         );
-        // The row counts of the runs `dumptuples` wrote.
-        let runs = workspace
-            .alloc_slice_with(sizes.len() + 1, |_| 0u32)
-            .map_err(|_| arena_full())?;
-        let mut run_count = 0usize;
         for &(length, written) in sizes {
-            if let Some(run) = model.push(length, written) {
-                runs[run_count] = run as u32;
-                run_count += 1;
-            }
-        }
-        if let Some(run) = model.finish_run() {
-            runs[run_count] = run as u32;
-            run_count += 1;
+            model.push(length, written);
         }
         let order = workspace
             .alloc_slice_with(sizes.len(), |at| at as u32)
             .map_err(|_| arena_full())?;
-        if let Some(merge_order) = model.merge_order() {
-            let scratch = crate::sql::pg_qsort::RunScratch {
-                moved: workspace
-                    .alloc_slice_with(sizes.len(), |_| 0u32)
-                    .map_err(|_| arena_full())?,
-                bounds: workspace
-                    .alloc_slice_with(2 * (run_count + 1), |_| 0u32)
-                    .map_err(|_| arena_full())?,
-                heap: workspace
-                    .alloc_slice_with(merge_order, |_| 0u32)
-                    .map_err(|_| arena_full())?,
-                cursor: workspace
-                    .alloc_slice_with(merge_order, |_| 0u32)
-                    .map_err(|_| arena_full())?,
-            };
-            crate::sql::pg_qsort::pg_tuplesort_runs(
-                order,
-                &runs[..run_count],
-                merge_order,
-                scratch,
-                compare,
-            )?;
-        } else {
-            crate::sql::pg_qsort::pg_tuplesort(order, None, compare)?;
-        }
+        crate::sql::pg_qsort::pg_tuplesort(order, None, compare)?;
         Ok((
             order,
             super::instrument::SortSpace::from_postgres(model.space(None), false),

@@ -14,7 +14,12 @@
 //! statistics (flag bit 1): the counts of tracked elements, of their
 //! frequencies and of the distinct-count histogram (`u16` each), then those
 //! `f32` numbers, then one `u32` offset per element plus the end offset and
-//! the elements' one-column row encodings.
+//! the elements' one-column row encodings. A range or multirange column's
+//! image has no most-common values or histogram and appends its range
+//! statistics instead (flag bit 2): the empty fraction (`f32`), the counts
+//! of bounds-histogram ranges and of lengths (`u16` each), the lengths
+//! (`f64`), then one `u32` offset per range plus the end offset and the
+//! ranges' one-column row encodings.
 
 use crate::sql::eval::SqlError;
 use crate::sql::types::{ColType, Datum};
@@ -31,6 +36,8 @@ pub(crate) struct ColumnDistribution<'a> {
     histogram: usize,
     /// The element statistics' start, when the image has them.
     elements: Option<ElementTail>,
+    /// The range statistics' start, when the image has them.
+    ranges: Option<RangeTail>,
 }
 
 /// Where an image's element statistics lie and how many they hold.
@@ -42,15 +49,27 @@ struct ElementTail {
     counts: usize,
 }
 
+/// Where an image's range statistics lie and how many they hold.
+#[derive(Clone, Copy, Debug)]
+struct RangeTail {
+    at: usize,
+    empty_fraction: f32,
+    bounds: usize,
+    lengths: usize,
+}
+
 const FLAG_CORRELATION: u8 = 1;
 const FLAG_ELEMENTS: u8 = 2;
+const FLAG_RANGES: u8 = 4;
 const ELEMENT_HEADER: usize = 6;
+const RANGE_HEADER: usize = 8;
 
 impl<'a> ColumnDistribution<'a> {
     pub(crate) fn parse(bytes: &'a [u8]) -> Option<Self> {
         if bytes.len() < HEADER
             || bytes[0] != FORMAT
-            || bytes[1] & !(FLAG_CORRELATION | FLAG_ELEMENTS) != 0
+            || bytes[1] & !(FLAG_CORRELATION | FLAG_ELEMENTS | FLAG_RANGES) != 0
+            || bytes[1] & FLAG_ELEMENTS != 0 && bytes[1] & FLAG_RANGES != 0
         {
             return None;
         }
@@ -63,6 +82,7 @@ impl<'a> ColumnDistribution<'a> {
             mcv,
             histogram,
             elements: None,
+            ranges: None,
         };
         let values = parsed.values_at();
         if values > bytes.len() {
@@ -77,6 +97,37 @@ impl<'a> ColumnDistribution<'a> {
             previous = offset;
         }
         let end = values + previous;
+        if bytes[1] & FLAG_RANGES != 0 {
+            let head = bytes.get(end..end + RANGE_HEADER)?;
+            let tail = RangeTail {
+                at: end + RANGE_HEADER,
+                empty_fraction: f32::from_le_bytes(head[0..4].try_into().ok()?),
+                bounds: usize::from(u16::from_le_bytes([head[4], head[5]])),
+                lengths: usize::from(u16::from_le_bytes([head[6], head[7]])),
+            };
+            let offsets = tail.at + tail.lengths * 8;
+            let range_values = offsets + (tail.bounds + 1) * 4;
+            if range_values > bytes.len() {
+                return None;
+            }
+            let mut last = 0usize;
+            for index in 0..=tail.bounds {
+                let offset = usize::try_from(u32::from_le_bytes(
+                    bytes[offsets + index * 4..offsets + index * 4 + 4]
+                        .try_into()
+                        .ok()?,
+                ))
+                .ok()?;
+                if offset < last {
+                    return None;
+                }
+                last = offset;
+            }
+            return (range_values + last == bytes.len()).then_some(Self {
+                ranges: Some(tail),
+                ..parsed
+            });
+        }
         if bytes[1] & FLAG_ELEMENTS == 0 {
             return (end == bytes.len()).then_some(parsed);
         }
@@ -110,6 +161,42 @@ impl<'a> ColumnDistribution<'a> {
             elements: Some(tail),
             ..parsed
         })
+    }
+
+    /// `range_empty_frac`, when the image has range statistics.
+    pub(crate) fn range_empty_fraction(&self) -> Option<f32> {
+        self.ranges.map(|tail| tail.empty_fraction)
+    }
+
+    /// The bounds-histogram ranges and the length-histogram numbers.
+    pub(crate) fn range_bounds_len(&self) -> usize {
+        self.ranges.map_or(0, |tail| tail.bounds)
+    }
+
+    pub(crate) fn range_lengths_len(&self) -> usize {
+        self.ranges.map_or(0, |tail| tail.lengths)
+    }
+
+    pub(crate) fn range_length(&self, index: usize) -> f64 {
+        let at = self.ranges.expect("range statistics").at + index * 8;
+        f64::from_le_bytes(self.bytes[at..at + 8].try_into().expect("parsed length"))
+    }
+
+    pub(crate) fn range_bound(&self, index: usize, ctype: ColType) -> Result<Datum<'a>, SqlError> {
+        let tail = self.ranges.expect("range statistics");
+        let offsets = tail.at + tail.lengths * 8;
+        let values = offsets + (tail.bounds + 1) * 4;
+        let offset = |index: usize| {
+            u32::from_le_bytes(
+                self.bytes[offsets + index * 4..offsets + index * 4 + 4]
+                    .try_into()
+                    .expect("parsed offset"),
+            ) as usize
+        };
+        let encoded = &self.bytes[values + offset(index)..values + offset(index + 1)];
+        let mut out = [Datum::Null];
+        crate::storage::rowenc::decode(encoded, &[ctype], &mut out)?;
+        Ok(out[0])
     }
 
     /// The tracked elements, their frequency numbers and the distinct-count
@@ -214,7 +301,18 @@ pub(crate) fn encoded_len(
     mcv: &[(Datum<'_>, f32)],
     histogram: &[Datum<'_>],
     elements: Option<&super::elements::ElementSet<'_>>,
+    ranges: Option<&super::ranges::RangeSet<'_>>,
 ) -> usize {
+    let range_tail = ranges.map_or(0, |set| {
+        RANGE_HEADER
+            + set.lengths.len() * 8
+            + (set.bounds.len() + 1) * 4
+            + set
+                .bounds
+                .iter()
+                .map(|value| crate::storage::rowenc::encoded_len(core::slice::from_ref(value)))
+                .sum::<usize>()
+    });
     let tail = elements.map_or(0, |set| {
         ELEMENT_HEADER
             + (set.frequencies.len() + set.counts.len()) * 4
@@ -231,7 +329,7 @@ pub(crate) fn encoded_len(
         .chain(histogram)
         .map(|value| crate::storage::rowenc::encoded_len(core::slice::from_ref(value)))
         .sum();
-    HEADER + mcv.len() * 4 + (mcv.len() + histogram.len() + 1) * 4 + values + tail
+    HEADER + mcv.len() * 4 + (mcv.len() + histogram.len() + 1) * 4 + values + tail + range_tail
 }
 
 /// Encodes a distribution into `out`, exactly [`encoded_len`] bytes.
@@ -240,11 +338,15 @@ pub(crate) fn encode(
     mcv: &[(Datum<'_>, f32)],
     histogram: &[Datum<'_>],
     elements: Option<&super::elements::ElementSet<'_>>,
+    ranges: Option<&super::ranges::RangeSet<'_>>,
     out: &mut [u8],
 ) {
-    debug_assert_eq!(out.len(), encoded_len(mcv, histogram, elements));
+    debug_assert_eq!(out.len(), encoded_len(mcv, histogram, elements, ranges));
+    debug_assert!(elements.is_none() || ranges.is_none());
     out[0] = FORMAT;
-    out[1] = u8::from(correlation.is_some()) | if elements.is_some() { FLAG_ELEMENTS } else { 0 };
+    out[1] = u8::from(correlation.is_some())
+        | if elements.is_some() { FLAG_ELEMENTS } else { 0 }
+        | if ranges.is_some() { FLAG_RANGES } else { 0 };
     out[2..6].copy_from_slice(&correlation.unwrap_or(0.0).to_le_bytes());
     out[6..8].copy_from_slice(&(mcv.len() as u16).to_le_bytes());
     out[8..10].copy_from_slice(&(histogram.len() as u16).to_le_bytes());
@@ -273,6 +375,19 @@ pub(crate) fn encode(
     }
     let end = offsets + (mcv.len() + histogram.len()) * 4;
     out[end..end + 4].copy_from_slice(&(written as u32).to_le_bytes());
+    if let Some(set) = ranges {
+        let mut at = end + 4 + written;
+        out[at..at + 4].copy_from_slice(&set.empty_fraction.to_le_bytes());
+        out[at + 4..at + 6].copy_from_slice(&(set.bounds.len() as u16).to_le_bytes());
+        out[at + 6..at + 8].copy_from_slice(&(set.lengths.len() as u16).to_le_bytes());
+        at += RANGE_HEADER;
+        for length in set.lengths {
+            out[at..at + 8].copy_from_slice(&length.to_le_bytes());
+            at += 8;
+        }
+        encode_values(set.bounds, &mut out[at..]);
+        return;
+    }
     let Some(set) = elements else {
         return;
     };
@@ -299,5 +414,23 @@ pub(crate) fn encode(
         written += length;
     }
     let last = offsets + set.values.len() * 4;
+    out[last..last + 4].copy_from_slice(&(written as u32).to_le_bytes());
+}
+
+/// Writes one `u32` offset per value plus the end offset, then the values'
+/// one-column row encodings, at the start of `out`.
+fn encode_values(values: &[Datum<'_>], out: &mut [u8]) {
+    let start = (values.len() + 1) * 4;
+    let mut written = 0usize;
+    for (index, value) in values.iter().enumerate() {
+        out[index * 4..index * 4 + 4].copy_from_slice(&(written as u32).to_le_bytes());
+        let length = crate::storage::rowenc::encoded_len(core::slice::from_ref(value));
+        crate::storage::rowenc::encode(
+            core::slice::from_ref(value),
+            &mut out[start + written..start + written + length],
+        );
+        written += length;
+    }
+    let last = values.len() * 4;
     out[last..last + 4].copy_from_slice(&(written as u32).to_le_bytes());
 }

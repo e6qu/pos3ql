@@ -94,17 +94,6 @@ impl HeapPacking {
     pub(crate) const fn pages(&self) -> u64 {
         self.pages
     }
-
-    /// The heap position (`ctid`) of the tuple placed last: its zero-based
-    /// page and one-based line pointer.
-    pub(crate) const fn position(&self) -> (u64, usize) {
-        (self.pages.saturating_sub(1), self.tuples)
-    }
-
-    /// The bytes the last page has left for tuples and line pointers.
-    pub(crate) const fn free(&self) -> usize {
-        self.free
-    }
 }
 
 /// The page space a tuple of `length` bytes takes: the tuple at maximum

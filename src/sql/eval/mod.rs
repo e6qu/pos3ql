@@ -586,6 +586,11 @@ pub enum EvalMessageLevel {
     Warning,
 }
 
+/// The bytes the error context and internal queries of queued evaluation
+/// messages share. A message whose context does not fit raises SQLSTATE
+/// 54000 instead.
+pub const MAX_EVAL_MESSAGE_CONTEXT_BYTES: usize = 64 * 1024;
+
 #[derive(Clone, Copy)]
 pub struct EvalMessage {
     pub level: EvalMessageLevel,
@@ -595,6 +600,45 @@ pub struct EvalMessage {
     /// The one-based character position in the client's statement of the
     /// literal whose input function raised the message.
     pub position: Option<usize>,
+    /// The error context (`CONTEXT` lines) of the frames active when the
+    /// message was raised.
+    context: TextRange,
+    /// The query a routine runs whose literal raised the message, with the
+    /// one-based position of the literal in it (`QUERY:` and its caret).
+    internal: Option<(TextRange, usize)>,
+    /// The order the thread queued the message in.
+    sequence: u64,
+}
+
+/// A range of the queued messages' context text.
+#[derive(Clone, Copy)]
+struct TextRange {
+    start: usize,
+    end: usize,
+}
+
+/// The context and internal query an evaluation message reports.
+pub struct EvalMessageContext<'t> {
+    pub context: &'t str,
+    pub internal: Option<(&'t str, usize)>,
+}
+
+/// Runs `report` with the context and internal query `message` recorded
+/// when it was raised.
+pub fn with_eval_message_context<R>(
+    message: &EvalMessage,
+    report: impl FnOnce(EvalMessageContext<'_>) -> R,
+) -> R {
+    EVAL_MESSAGE_CONTEXT.with(|text| {
+        let text = text.borrow();
+        let slice = |range: TextRange| text.as_str().get(range.start..range.end).unwrap_or("");
+        report(EvalMessageContext {
+            context: slice(message.context),
+            internal: message
+                .internal
+                .map(|(query, position)| (slice(query), position)),
+        })
+    })
 }
 
 struct PendingEvalMessages {
@@ -611,26 +655,200 @@ std::thread_local! {
 /// Runs `convert`, the input function of the statement's literal `subject`,
 /// so the notices and warnings it raises point at the literal, as
 /// PostgreSQL's parser position callback positions them.
-pub(crate) fn with_input_subject<R>(subject: &str, convert: impl FnOnce() -> R) -> R {
+///
+/// PostgreSQL converts a literal once, when it analyses the statement, and
+/// runs the constant it made. Here analysis converts it first and evaluation
+/// may convert it again, per row: only the first conversion of `subject` in
+/// the statement keeps its messages.
+pub(crate) fn with_input_subject<T>(
+    subject: &str,
+    convert: impl FnOnce() -> Result<T, SqlError>,
+) -> Result<T, SqlError> {
     struct Restore(Option<(*const u8, usize)>);
     impl Drop for Restore {
         fn drop(&mut self) {
             INPUT_SUBJECT.with(|subject| subject.set(self.0));
         }
     }
-    let _restore = Restore(
-        INPUT_SUBJECT.with(|active| active.replace(Some((subject.as_ptr(), subject.len())))),
-    );
-    convert()
+    let messages = eval_message_mark();
+    let first = MESSAGE_SEQUENCE.with(core::cell::Cell::get);
+    let value = {
+        let _restore = Restore(
+            INPUT_SUBJECT.with(|active| active.replace(Some((subject.as_ptr(), subject.len())))),
+        );
+        convert()?
+    };
+    if eval_message_mark() == messages {
+        return Ok(value);
+    }
+    // A stored definition's literals were converted when it was defined:
+    // PostgreSQL stores the constants, so reading it raises no notice.
+    if in_stored_definition(subject)
+        && crate::sql::error_position::notice_position(subject).is_none()
+    {
+        truncate_eval_messages(messages);
+        return Ok(value);
+    }
+    let key = (subject.as_ptr().addr(), subject.len());
+    let converted_before = CONVERTED_LITERALS.with(|converted| {
+        let converted = converted.borrow();
+        converted.literals[..converted.len]
+            .iter()
+            .any(|&(address, length, _)| (address, length) == key)
+    });
+    if converted_before {
+        truncate_eval_messages(messages);
+        return Ok(value);
+    }
+    CONVERTED_LITERALS.with(|converted| {
+        let mut converted = converted.borrow_mut();
+        let len = converted.len;
+        if len == MAX_CONVERTED_LITERALS {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "more than {} literals raised notices while converting in one statement",
+                MAX_CONVERTED_LITERALS
+            ));
+        }
+        converted.literals[len] = (key.0, key.1, first);
+        converted.len = len + 1;
+        Ok(value)
+    })
 }
 
-fn input_subject_position() -> Option<usize> {
+/// The most literals whose conversion raised messages one statement tracks;
+/// a statement with more fails with SQLSTATE 54000.
+pub const MAX_CONVERTED_LITERALS: usize = 256;
+
+struct ConvertedLiterals {
+    /// Each literal's address and length, with the sequence number of the
+    /// first message its conversion raised, in conversion order.
+    literals: [(usize, usize, u64); MAX_CONVERTED_LITERALS],
+    len: usize,
+}
+
+std::thread_local! {
+    /// The literals of this statement whose conversion raised messages that
+    /// still stand. The statement's parsed text outlives its conversions.
+    static CONVERTED_LITERALS: core::cell::RefCell<ConvertedLiterals> =
+        const {
+            core::cell::RefCell::new(ConvertedLiterals {
+                literals: [(0, 0, 0); MAX_CONVERTED_LITERALS],
+                len: 0,
+            })
+        };
+    /// The sequence number of the next queued evaluation message.
+    static MESSAGE_SEQUENCE: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// The most stored definitions holding quoted literals (view queries,
+/// defaults, rules, policies) a statement holds parsed at once; one holding
+/// more fails with SQLSTATE 54000.
+pub const MAX_STORED_DEFINITIONS: usize = 1024;
+
+struct StoredDefinitions {
+    texts: [(usize, usize); MAX_STORED_DEFINITIONS],
+    len: usize,
+}
+
+std::thread_local! {
+    /// The texts of the stored definitions this statement parsed, as
+    /// addresses and lengths, in the order its arena holds them.
+    static STORED_DEFINITIONS: core::cell::RefCell<StoredDefinitions> =
+        const {
+            core::cell::RefCell::new(StoredDefinitions {
+                texts: [(0, 0); MAX_STORED_DEFINITIONS],
+                len: 0,
+            })
+        };
+}
+
+/// Notes that `text`, a stored definition the statement just copied into
+/// its arena to parse, holds literals converted when the definition was
+/// made.
+pub(crate) fn note_stored_definition(text: &str) -> Result<(), SqlError> {
+    // Only a quoted literal is converted with a notice.
+    if !text.contains(['\'', '$']) {
+        return Ok(());
+    }
+    let key = (text.as_ptr().addr(), text.len());
+    STORED_DEFINITIONS.with(|stored| {
+        let mut stored = stored.borrow_mut();
+        // The arena allocates upward, so a text noted at or above this new
+        // one was released with the arena space it occupied.
+        let mut len = stored.len;
+        while len > 0 && stored.texts[len - 1].0 >= key.0 {
+            len -= 1;
+        }
+        if len == MAX_STORED_DEFINITIONS {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "more than {} stored definitions with literals held by one statement",
+                MAX_STORED_DEFINITIONS
+            ));
+        }
+        stored.texts[len] = key;
+        stored.len = len + 1;
+        Ok(())
+    })
+}
+
+fn in_stored_definition(subject: &str) -> bool {
+    let (start, end) = (
+        subject.as_ptr().addr(),
+        subject.as_ptr().addr() + subject.len(),
+    );
+    STORED_DEFINITIONS.with(|stored| {
+        let stored = stored.borrow();
+        stored.texts[..stored.len]
+            .iter()
+            .any(|&(address, length)| start >= address && end <= address + length)
+    })
+}
+
+/// Starts a top-level statement: it has read no stored definition.
+pub fn clear_stored_definitions() {
+    STORED_DEFINITIONS.with(|stored| stored.borrow_mut().len = 0);
+}
+
+/// The number of tracked converted literals, for an attempt that restarts
+/// and raises its notices again.
+pub fn converted_literal_mark() -> usize {
+    CONVERTED_LITERALS.with(|converted| converted.borrow().len)
+}
+
+/// Forgets literals tracked after `mark`, whose notices the attempt withdrew.
+pub fn truncate_converted_literals(mark: usize) {
+    CONVERTED_LITERALS.with(|converted| {
+        let mut converted = converted.borrow_mut();
+        converted.len = converted.len.min(mark);
+    });
+}
+
+/// Forgets literals whose messages, from sequence number `first` on, were
+/// withdrawn unsent.
+fn withdraw_converted_literals(first: u64) {
+    CONVERTED_LITERALS.with(|converted| {
+        let mut converted = converted.borrow_mut();
+        let mut kept = 0;
+        for index in 0..converted.len {
+            let entry = converted.literals[index];
+            if entry.2 < first {
+                converted.literals[kept] = entry;
+                kept += 1;
+            }
+        }
+        converted.len = kept;
+    });
+}
+
+fn input_subject_position() -> Option<crate::sql::error_position::NoticePosition> {
     let (start, length) = INPUT_SUBJECT.with(core::cell::Cell::get)?;
     // SAFETY: `with_input_subject` borrows the subject until it restores
     // the previous one, and this runs within that call.
     let subject =
         unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(start, length)) };
-    crate::sql::error_position::client_position(subject)
+    crate::sql::error_position::notice_position(subject)
 }
 
 std::thread_local! {
@@ -642,6 +860,10 @@ std::thread_local! {
                 len: 0,
             })
         };
+    /// The context and internal query text of the queued messages, appended
+    /// in queue order and cleared once the queue empties.
+    static EVAL_MESSAGE_CONTEXT: core::cell::RefCell<StackStr<MAX_EVAL_MESSAGE_CONTEXT_BYTES>> =
+        const { core::cell::RefCell::new(StackStr::new()) };
 }
 
 /// Queues a client message raised by builtin evaluation.
@@ -687,16 +909,66 @@ fn queue_eval_message(
                 MAX_PENDING_EVAL_MESSAGES
             ));
         }
+        // A literal in a routine's query positions the message in that
+        // query, as PostgreSQL's SPI callback turns the cursor into an
+        // internal query.
+        let (position, internal_position) = match input_subject_position() {
+            Some(crate::sql::error_position::NoticePosition::Client(at)) => (Some(at), None),
+            Some(crate::sql::error_position::NoticePosition::Internal(at)) => (None, Some(at)),
+            None => (None, None),
+        };
+        let (context, internal) = record_message_context(internal_position)?;
         let at = (pending.head + pending.len) % MAX_PENDING_EVAL_MESSAGES;
+        let sequence = MESSAGE_SEQUENCE.with(|next| next.replace(next.get() + 1));
         pending.messages[at] = Some(EvalMessage {
             level,
             sqlstate: SqlState::from(sqlstate),
             message: text,
             detail,
-            position: input_subject_position(),
+            position,
+            context,
+            internal,
+            sequence,
         });
         pending.len += 1;
         Ok(())
+    })
+}
+
+/// Appends the active frames' context, and the internal query that claims
+/// `internal_position`, to the queued messages' context text.
+fn record_message_context(
+    internal_position: Option<usize>,
+) -> Result<(TextRange, Option<(TextRange, usize)>), SqlError> {
+    EVAL_MESSAGE_CONTEXT.with(|text| {
+        let mut text = text.borrow_mut();
+        let start = text.len();
+        let written = crate::sql::error_context::write_live(&mut *text, internal_position);
+        let context = TextRange {
+            start,
+            end: text.len(),
+        };
+        let mut internal = None;
+        if let Ok(Some((query, at))) = written {
+            let query_start = text.len();
+            let _ = core::fmt::Write::write_str(&mut *text, query);
+            internal = Some((
+                TextRange {
+                    start: query_start,
+                    end: text.len(),
+                },
+                at,
+            ));
+        }
+        if written.is_err() || text.is_truncated() {
+            text.truncate(start);
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "notices and warnings raised before the next output message exceed {} bytes of context",
+                MAX_EVAL_MESSAGE_CONTEXT_BYTES
+            ));
+        }
+        Ok((context, internal))
     })
 }
 
@@ -721,6 +993,9 @@ pub fn pop_eval_message() {
             pending.messages[head] = None;
             pending.head = (head + 1) % MAX_PENDING_EVAL_MESSAGES;
             pending.len -= 1;
+            if pending.len == 0 {
+                EVAL_MESSAGE_CONTEXT.with(|text| text.borrow_mut().clear());
+            }
         }
     });
 }
@@ -735,10 +1010,15 @@ pub fn eval_message_mark() -> usize {
 pub fn truncate_eval_messages(mark: usize) {
     PENDING_EVAL_MESSAGES.with(|pending| {
         let mut pending = pending.borrow_mut();
+        let mut first_dropped = None;
         while pending.len > mark {
             pending.len -= 1;
             let at = (pending.head + pending.len) % MAX_PENDING_EVAL_MESSAGES;
-            pending.messages[at] = None;
+            first_dropped = pending.messages[at].take();
+        }
+        if let Some(message) = first_dropped {
+            EVAL_MESSAGE_CONTEXT.with(|text| text.borrow_mut().truncate(message.context.start));
+            withdraw_converted_literals(message.sequence);
         }
     });
 }
@@ -814,6 +1094,7 @@ pub fn clear_eval_messages() {
         pending.head = 0;
         pending.len = 0;
     });
+    EVAL_MESSAGE_CONTEXT.with(|text| text.borrow_mut().clear());
 }
 
 /// The most constant expressions whose folding raised notices one statement
@@ -857,6 +1138,15 @@ pub fn truncate_folded_notices(mark: usize) {
 /// Starts a top-level statement: no expression has been folded yet.
 pub fn clear_folded_notices() {
     truncate_folded_notices(0);
+}
+
+/// Starts the analysis of a statement outside execution (the extended
+/// protocol's Parse): no literal has been converted and no stored definition
+/// read. Their addresses repeat across messages.
+pub fn begin_statement_analysis() {
+    clear_folded_notices();
+    truncate_converted_literals(0);
+    clear_stored_definitions();
 }
 
 /// Runs the folding `evaluate` of `source`, keeping the notices it raises
@@ -981,6 +1271,7 @@ pub mod sqlstate {
     pub const INVALID_COLUMN_REFERENCE: &str = "42P10";
     pub const COLLATION_MISMATCH: &str = "42P21";
     pub const INDETERMINATE_DATATYPE: &str = "42P18";
+    pub const AMBIGUOUS_PARAMETER: &str = "42P08";
     pub const INDETERMINATE_COLLATION: &str = "42P22";
     pub const INVALID_FUNCTION_DEFINITION: &str = "42P13";
     pub const FUNCTION_EXECUTED_NO_RETURN_STATEMENT: &str = "2F005";
@@ -4014,6 +4305,11 @@ pub trait CatalogAccess {
     fn user_type_oid(&self, _type_name: &str) -> Option<i32> {
         None
     }
+    /// The row type, or its array, of the visible information_schema
+    /// relation a type name spells.
+    fn information_schema_row_type_oid(&self, _type_name: &str) -> Option<i32> {
+        None
+    }
     /// Resolves the declaration rather than inferring scalar/array identity
     /// from its representation: a scalar domain may itself contain an array.
     fn declared_user_type_oid(
@@ -5184,23 +5480,100 @@ thread_local! {
     /// The parameter values of the custom plan being planned, if any.
     static CUSTOM_PLAN_PARAMETERS: core::cell::Cell<(*const Datum<'static>, usize)> =
         const { core::cell::Cell::new((core::ptr::null(), 0)) };
+    /// The bound parameter types (address and length) of the statement
+    /// whose `$n` the custom plan's values stand for, with the procedural
+    /// frame it runs in; `None` until that statement installs its types.
+    static CUSTOM_PLAN_STATEMENT: core::cell::Cell<Option<(usize, usize, usize)>> =
+        const { core::cell::Cell::new(None) };
 }
 
-struct CustomPlanScope((*const Datum<'static>, usize));
+struct CustomPlanScope(
+    (*const Datum<'static>, usize),
+    Option<(usize, usize, usize)>,
+);
 
 impl Drop for CustomPlanScope {
     fn drop(&mut self) {
         CUSTOM_PLAN_PARAMETERS.with(|slot| slot.set(self.0));
+        CUSTOM_PLAN_STATEMENT.with(|slot| slot.set(self.1));
     }
 }
 
 /// Plans `run` as a custom plan of a prepared statement (`BuildCachedPlan`
 /// with `boundParams`): planner folding replaces each `$n` with its value
-/// in `values`, so conditions on it fold and print as constants.
+/// in `values`, so conditions on it fold and print as constants. The values
+/// belong to the statement whose bound parameter types are installed now,
+/// or, when none of `values`' length are, to the next one installed; a
+/// routine or trigger body the statement runs, in a frame of its own, binds
+/// its own `$n`.
 pub(crate) fn with_custom_plan_parameters<R>(values: &[Datum<'_>], run: impl FnOnce() -> R) -> R {
     let current = (values.as_ptr().cast::<Datum<'static>>(), values.len());
-    let _scope = CustomPlanScope(CUSTOM_PLAN_PARAMETERS.with(|slot| slot.replace(current)));
+    let statement = super::exec::bound_parameter_statement()
+        .filter(|(_, len)| *len == values.len())
+        .map(|(types, len)| (types, len, crate::sql::error_context::frame_mark()));
+    let _scope = CustomPlanScope(
+        CUSTOM_PLAN_PARAMETERS.with(|slot| slot.replace(current)),
+        CUSTOM_PLAN_STATEMENT.with(|slot| slot.replace(statement)),
+    );
     run()
+}
+
+/// Restores the custom plan's statement binding when a bound parameter
+/// scope ends.
+pub(crate) struct CustomPlanClaim(Option<Option<(usize, usize, usize)>>);
+
+impl Drop for CustomPlanClaim {
+    fn drop(&mut self) {
+        if let Some(prior) = self.0 {
+            CUSTOM_PLAN_STATEMENT.with(|slot| slot.set(prior));
+        }
+    }
+}
+
+/// Binds a pending custom plan's values to the statement installing the
+/// bound parameter types `statement`, when their counts agree.
+pub(crate) fn claim_custom_plan(statement: (usize, usize)) -> CustomPlanClaim {
+    let (values, len) = CUSTOM_PLAN_PARAMETERS.with(core::cell::Cell::get);
+    let pending = CUSTOM_PLAN_STATEMENT.with(core::cell::Cell::get).is_none();
+    if values.is_null() || !pending || len != statement.1 {
+        return CustomPlanClaim(None);
+    }
+    let claimed = (
+        statement.0,
+        statement.1,
+        crate::sql::error_context::frame_mark(),
+    );
+    CustomPlanClaim(Some(
+        CUSTOM_PLAN_STATEMENT.with(|slot| slot.replace(Some(claimed))),
+    ))
+}
+
+/// The custom plan's values while its own statement's parameters are the
+/// ones bound, or none.
+fn active_custom_plan() -> (*const Datum<'static>, usize) {
+    let (values, len) = CUSTOM_PLAN_PARAMETERS.with(core::cell::Cell::get);
+    let statement = CUSTOM_PLAN_STATEMENT.with(core::cell::Cell::get);
+    let current = super::exec::bound_parameter_statement()
+        .map(|(types, len)| (types, len, crate::sql::error_context::frame_mark()));
+    if values.is_null() || statement.is_none() || statement != current {
+        return (core::ptr::null(), 0);
+    }
+    (values, len)
+}
+
+/// Runs a prepared statement's execution under the plan chosen for it: a
+/// custom plan's folding reads `values` as constants, a generic plan's
+/// startup prunes with them.
+pub(crate) fn with_plan_choice<R>(
+    custom: bool,
+    values: &[Datum<'_>],
+    run: impl FnOnce() -> R,
+) -> R {
+    match (values.is_empty(), custom) {
+        (true, _) => run(),
+        (false, true) => with_custom_plan_parameters(values, run),
+        (false, false) => with_generic_plan_parameters(values, run),
+    }
 }
 
 thread_local! {
@@ -5249,13 +5622,13 @@ pub(crate) fn generic_plan_active() -> bool {
 /// Whether a custom plan being planned binds `$index` to a value, which
 /// makes it a planner constant.
 pub(crate) fn custom_plan_binds(index: u32) -> bool {
-    let (_, len) = CUSTOM_PLAN_PARAMETERS.with(core::cell::Cell::get);
+    let (_, len) = active_custom_plan();
     index >= 1 && (index as usize) <= len
 }
 
 /// The custom plan's parameter values, or none outside one.
 pub(crate) fn custom_plan_parameters<'v>() -> &'v [Datum<'v>] {
-    let (values, len) = CUSTOM_PLAN_PARAMETERS.with(core::cell::Cell::get);
+    let (values, len) = active_custom_plan();
     if values.is_null() {
         return NO_PARAMS;
     }
@@ -5268,7 +5641,7 @@ pub(crate) fn custom_plan_parameters<'v>() -> &'v [Datum<'v>] {
 /// installed it; [`folded_literal`] copies it before the scope ends.
 pub(crate) fn custom_plan_parameter<'v>(index: u32) -> Option<Datum<'v>> {
     let index = index.checked_sub(1)? as usize;
-    let (values, len) = CUSTOM_PLAN_PARAMETERS.with(core::cell::Cell::get);
+    let (values, len) = active_custom_plan();
     // SAFETY: `with_custom_plan_parameters` keeps the slice alive while it
     // is installed and restores the prior slice before returning.
     (index < len).then(|| unsafe { *values.add(index).cast::<Datum<'v>>() })
@@ -5364,6 +5737,118 @@ pub fn fold_constants_in_scope<'a>(
         active: None,
     };
     Ok(fold(expression, arena, folding)?.0)
+}
+
+/// [`fold_constants`] of a window specification: its partitioning, ordering
+/// and frame offsets, which the planner folds once for the statement.
+pub(crate) fn fold_window_constants<'a>(
+    spec: &'a super::ast::WindowSpec<'a>,
+    arena: &'a Arena,
+    catalog: &dyn CatalogAccess,
+    columns: Option<&dyn crate::sql::exec::ColTypeResolver>,
+) -> Result<&'a super::ast::WindowSpec<'a>, SqlError> {
+    let folding = Folding {
+        catalog: Some(catalog),
+        replace: true,
+        columns,
+        active: None,
+    };
+    fold_window(spec, arena, folding)
+}
+
+fn fold_window<'a>(
+    spec: &'a super::ast::WindowSpec<'a>,
+    arena: &'a Arena,
+    folding: Folding<'_>,
+) -> Result<&'a super::ast::WindowSpec<'a>, SqlError> {
+    use super::ast::FrameBound;
+    let partition_by = fold_operands(spec.partition_by, arena, folding)?;
+    let order_by = fold_ordering(spec.order_by, arena, folding)?;
+    let bound = |bound: FrameBound<'a>| -> Result<FrameBound<'a>, SqlError> {
+        Ok(match bound {
+            FrameBound::Preceding(offset) => FrameBound::Preceding(fold(offset, arena, folding)?.0),
+            FrameBound::Following(offset) => FrameBound::Following(fold(offset, arena, folding)?.0),
+            other => other,
+        })
+    };
+    let frame = spec
+        .frame
+        .map(|frame| -> Result<_, SqlError> {
+            Ok(super::ast::WindowFrame {
+                start: bound(frame.start)?,
+                end: bound(frame.end)?,
+                ..frame
+            })
+        })
+        .transpose()?;
+    let same_bound = |new: FrameBound<'_>, old: FrameBound<'_>| match (new, old) {
+        (FrameBound::Preceding(new), FrameBound::Preceding(old))
+        | (FrameBound::Following(new), FrameBound::Following(old)) => core::ptr::eq(new, old),
+        _ => true,
+    };
+    if core::ptr::eq(partition_by, spec.partition_by)
+        && core::ptr::eq(order_by, spec.order_by)
+        && frame.zip(spec.frame).is_none_or(|(new, old)| {
+            same_bound(new.start, old.start) && same_bound(new.end, old.end)
+        })
+    {
+        return Ok(spec);
+    }
+    arena
+        .alloc(super::ast::WindowSpec {
+            partition_by,
+            order_by,
+            frame,
+            ..*spec
+        })
+        .map(|spec| &*spec)
+        .map_err(|_| super::query::arena_full_pub())
+}
+
+/// Each of `operands` folded; `operands` itself when none changes.
+fn fold_operands<'a>(
+    operands: &'a [&'a Expr<'a>],
+    arena: &'a Arena,
+    folding: Folding<'_>,
+) -> Result<&'a [&'a Expr<'a>], SqlError> {
+    let mut copy: Option<&'a mut [&'a Expr<'a>]> = None;
+    for (index, operand) in operands.iter().enumerate() {
+        let new = fold(operand, arena, folding)?.0;
+        if !core::ptr::eq(new, *operand) && copy.is_none() {
+            copy = Some(
+                arena
+                    .alloc_slice_copy(operands)
+                    .map_err(|_| super::query::arena_full_pub())?,
+            );
+        }
+        if let Some(copy) = copy.as_deref_mut() {
+            copy[index] = new;
+        }
+    }
+    Ok(copy.map_or(operands, |copy| &*copy))
+}
+
+/// Each key of `keys` folded; `keys` itself when none changes.
+fn fold_ordering<'a>(
+    keys: &'a [super::ast::OrderBy<'a>],
+    arena: &'a Arena,
+    folding: Folding<'_>,
+) -> Result<&'a [super::ast::OrderBy<'a>], SqlError> {
+    let mut copy: Option<&'a mut [super::ast::OrderBy<'a>]> = None;
+    for (index, key) in keys.iter().enumerate() {
+        let new = fold(key.expression, arena, folding)?.0;
+        if !core::ptr::eq(new, key.expression) && copy.is_none() {
+            copy = Some(
+                arena
+                    .alloc_slice_copy(keys)
+                    .map_err(|_| super::query::arena_full_pub())?,
+            );
+        }
+        if let Some(copy) = copy.as_deref_mut() {
+            copy[index].expression = new;
+        }
+    }
+    Ok(copy.map_or(keys, |copy| &*copy))
 }
 
 /// The simplification-aware core of [`check_constant_errors`] and
@@ -5751,58 +6236,51 @@ fn fold<'a>(
                 None,
             ))
         }
-        // Grouped evaluation finds an aggregate's result by its call's
-        // address, so an aggregate call keeps its node and its arguments
-        // evaluate for each input row; their constants only report errors.
-        Expr::Call { .. } if folding.replace && expression.is_aggregate() => {
-            let probe = Folding {
-                replace: false,
-                ..folding
-            };
-            probe_constants(|| fold(expression, arena, probe).map(|_| ()))?;
-            Ok((expression, None))
-        }
-        // A window keeps its specification as written: the statement's
-        // windows are matched by their keys, which the WINDOW clause holds
-        // unfolded.
+        // An aggregate or window call runs with the statement; its
+        // arguments, ordering, filter and window specification fold in
+        // place, as `eval_const_expressions` folds an `Aggref` or
+        // `WindowFunc` and the planner its window clause. The statement's
+        // `WINDOW` clause folds alike, so a window naming one still matches
+        // it, and its grouped evaluation finds the rebuilt call it reads.
         Expr::Call {
-            over: Some(_),
+            over,
             args,
             filter,
+            order_by,
             ..
-        } if folding.replace => {
-            let mut changed = false;
-            let mut new_args: Option<&'a mut [&'a Expr<'a>]> = None;
-            for (index, argument) in args.iter().enumerate() {
-                let new = fold(argument, arena, folding)?.0;
-                if !core::ptr::eq(new, *argument) && new_args.is_none() {
-                    new_args = Some(
-                        arena
-                            .alloc_slice_copy(args)
-                            .map_err(|_| super::query::arena_full_pub())?,
-                    );
-                }
-                if let Some(copy) = new_args.as_deref_mut() {
-                    copy[index] = new;
-                }
-            }
-            let new_filter = match filter {
-                Some(filter) => Some(fold(filter, arena, folding)?.0),
-                None => None,
-            };
-            changed |= new_args.is_some();
-            changed |= new_filter
-                .zip(*filter)
-                .is_some_and(|(new, old)| !core::ptr::eq(new, old));
-            if !changed {
+        } if folding.replace && (over.is_some() || expression.is_aggregate()) => {
+            let new_args = fold_operands(args, arena, folding)?;
+            let new_order = fold_ordering(order_by, arena, folding)?;
+            let new_filter = filter
+                .map(|filter| fold(filter, arena, folding).map(|(new, _)| new))
+                .transpose()?;
+            let new_over = over
+                .map(|spec| fold_window(spec, arena, folding))
+                .transpose()?;
+            if core::ptr::eq(new_args, *args)
+                && core::ptr::eq(new_order, *order_by)
+                && new_filter
+                    .zip(*filter)
+                    .is_none_or(|(new, old)| core::ptr::eq(new, old))
+                && new_over
+                    .zip(*over)
+                    .is_none_or(|(new, old)| core::ptr::eq(new, old))
+            {
                 return Ok((expression, None));
             }
             let mut copy = *expression;
-            if let Expr::Call { args, filter, .. } = &mut copy {
-                if let Some(new_args) = new_args {
-                    *args = new_args;
-                }
+            if let Expr::Call {
+                args,
+                filter,
+                order_by,
+                over,
+                ..
+            } = &mut copy
+            {
+                *args = new_args;
+                *order_by = new_order;
                 *filter = new_filter;
+                *over = new_over;
             }
             Ok((alloc(copy)?, None))
         }
@@ -9294,6 +9772,7 @@ fn eval_full_inner<'a>(
                     saw_null = true;
                     continue;
                 }
+                let member = unknown_member(operand, v, item, member, arena, row, hooks)?;
                 let (left, right) = coerce_enum_literal(
                     v,
                     member,
@@ -11290,61 +11769,69 @@ fn execute_array_constructor<'a>(
             Some(nested) => execute_array_constructor(nested, arena, params, row, hooks)?,
             None => eval_full(input.expression, arena, params, row, hooks)?,
         };
-        let value = match input.cast {
-            Some(cast) => {
-                let _site = input
-                    .site
-                    .map(super::query::input_progress::enter_array_element);
-                hooks
-                    .catalog
-                    .expect("selected cast has a catalog")
-                    .execute_bound_cast(
-                        cast,
-                        value,
-                        plan.target_type_mod,
-                        coercion_input_collation(input.expression, row, hooks.catalog)?,
-                        arena,
-                        hooks.sequences,
-                    )?
-            }
-            None => value,
-        };
-        *target = if plan.multidimensional {
-            if input.cast.is_some() {
-                value
-            } else if input.named_conversion {
-                hooks
-                    .catalog
-                    .expect("named array conversion has a catalog")
-                    .cast_user_type(
-                        plan.named_type
-                            .expect("named array conversion has its declared name"),
-                        value,
-                        plan.coercion,
-                        arena,
-                        hooks.sequences,
-                    )?
-                    .ok_or_else(|| {
-                        sql_err!(
-                            sqlstate::INTERNAL_ERROR,
-                            "array type has no catalog conversion"
-                        )
-                    })?
-            } else if element.is_catalog_reference() {
-                reg_array_cast(value, element, hooks.catalog, arena)?
+        // A literal element's input function runs on the literal, which
+        // positions its notices and errors.
+        let convert = || -> Result<Datum<'a>, SqlError> {
+            let value = match input.cast {
+                Some(cast) => {
+                    let _site = input
+                        .site
+                        .map(super::query::input_progress::enter_array_element);
+                    hooks
+                        .catalog
+                        .expect("selected cast has a catalog")
+                        .execute_bound_cast(
+                            cast,
+                            value,
+                            plan.target_type_mod,
+                            coercion_input_collation(input.expression, row, hooks.catalog)?,
+                            arena,
+                            hooks.sequences,
+                        )?
+                }
+                None => value,
+            };
+            Ok(if plan.multidimensional {
+                if input.cast.is_some() {
+                    value
+                } else if input.named_conversion {
+                    hooks
+                        .catalog
+                        .expect("named array conversion has a catalog")
+                        .cast_user_type(
+                            plan.named_type
+                                .expect("named array conversion has its declared name"),
+                            value,
+                            plan.coercion,
+                            arena,
+                            hooks.sequences,
+                        )?
+                        .ok_or_else(|| {
+                            sql_err!(
+                                sqlstate::INTERNAL_ERROR,
+                                "array type has no catalog conversion"
+                            )
+                        })?
+                } else if element.is_catalog_reference() {
+                    reg_array_cast(value, element, hooks.catalog, arena)?
+                } else {
+                    cast_to(value, ColType::Array(element), arena)?
+                }
             } else {
-                cast_to(value, ColType::Array(element), arena)?
-            }
-        } else {
-            coerce_array_constructor_element(
-                value,
-                input.named_conversion,
-                element,
-                plan.named_type,
-                plan.coercion,
-                arena,
-                hooks,
-            )?
+                coerce_array_constructor_element(
+                    value,
+                    input.named_conversion,
+                    element,
+                    plan.named_type,
+                    plan.coercion,
+                    arena,
+                    hooks,
+                )?
+            })
+        };
+        *target = match input.expression {
+            Expr::Str(text) if input.nested.is_none() => with_input_subject(text, convert)?,
+            _ => convert()?,
         };
     }
     if plan.multidimensional {
@@ -13706,6 +14193,45 @@ fn is_unknown_literal(expression: &Expr) -> bool {
     matches!(expression, Expr::Str(_) | Expr::Null | Expr::Param(_))
 }
 
+/// An `IN` list's untyped literal `item` takes the typed operand's built-in
+/// type, as PostgreSQL's common type for the list resolves it; its input
+/// function runs on the literal.
+fn unknown_member<'a>(
+    operand: &Expr<'a>,
+    value: Datum<'a>,
+    item: &Expr<'a>,
+    member: Datum<'a>,
+    arena: &'a Arena,
+    row: &impl ColumnLookup<'a>,
+    hooks: &EvalHooks<'_, 'a>,
+) -> Result<Datum<'a>, SqlError> {
+    let (Expr::Str(literal), Datum::Text(_)) = (item, member) else {
+        return Ok(member);
+    };
+    if is_unknown_literal(operand)
+        || matches!(
+            value,
+            Datum::Text(_)
+                | Datum::Bpchar(_)
+                | Datum::Enum { .. }
+                | Datum::Record(_)
+                | Datum::Composite { .. }
+        )
+    {
+        return Ok(member);
+    }
+    let oid = expression_type_identity(operand, row, hooks)?.routine_argument_oid();
+    match ColType::from_oid(oid) {
+        Some(target)
+            if crate::sql::type_inputs::builtin_input_type(target)
+                && !matches!(target, ColType::Text | ColType::Bpchar | ColType::Varchar) =>
+        {
+            with_input_subject(literal, || cast_to(member, target, arena))
+        }
+        _ => Ok(member),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Bitwise combine of two `bit_and`/`bit_or`/`bit_xor` aggregate inputs, over
 /// integers or bit strings, reusing the operator machinery (bit strings of
@@ -15387,7 +15913,14 @@ pub(crate) fn regtype_cast<'a>(
             let name = without_catalog_qualifier(name, false)?;
             let (normalized, display) = written_type_name(name)?;
             if let Some(catalog) = catalog {
-                if let Some(referenced_oid) = catalog.user_type_oid(normalized.as_str()) {
+                if let Some(referenced_oid) =
+                    catalog.user_type_oid(normalized.as_str()).or_else(|| {
+                        builtin_type_oid_by_name(normalized.as_str())
+                            .is_none()
+                            .then(|| catalog.information_schema_row_type_oid(normalized.as_str()))
+                            .flatten()
+                    })
+                {
                     return regtype_of_oid_with_catalog(
                         i64::from(referenced_oid),
                         Some(catalog),

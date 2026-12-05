@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (refusals that guarded internal figures removed; executor, message and catalog gaps open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 12 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -222,21 +222,24 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 **Narrow the checks to the public interface:**
 
-- [ ] Equal-key rows under `ORDER BY` are compared as groups in every
-  harness (unordered results already compare as sets); a `LIMIT` without
-  `ORDER BY` checks its row count and that each row exists, and an aggregate
-  whose result depends on input order (`string_agg(x, ',')` without its own
-  `ORDER BY`) is rewritten in the fixture with one.
-- [ ] `EXPLAIN` fixtures (222 of the 729 exact fixtures run `EXPLAIN`) check
-  option validation, errors, and that the output has PostgreSQL's format: the
-  text layout, and the node and field names of `FORMAT JSON`, `XML` and
-  `YAML`. Plan shape, costs, rows, `BUFFERS`, memory and sort figures are not
-  compared with PostgreSQL. Fixtures that only compared figures are deleted;
-  pos3ql's own plans are covered by tests of its planner.
-- [ ] Fixtures that compare `relpages`, `reltuples`, `ctid` values, generated
-  OIDs or the physical order of catalog rows check pos3ql's documented values
-  instead. (Done: fixtures no longer compare `pg_column_size` of stored
-  values; it reports pos3ql's formed size.)
+- [x] Equal-key rows under `ORDER BY` compare as groups in every harness
+  (`result_diff`, `result_order`): a key is an output position, a heading, or
+  an expression written as a select-list item; other keys compare exactly.
+  A `LIMIT`, `FETCH FIRST` or `OFFSET` without `ORDER BY` compares its row
+  count and that each row is one the query returns without it; under
+  `ORDER BY` the tie group it cuts compares by its keys and count.
+  Order-dependent aggregates in fixtures carry their own `ORDER BY`.
+- [x] `EXPLAIN` results compare only their format (`explain_format`):
+  PostgreSQL 18's node names, field labels and indentation in text, and its
+  node and field names in `JSON`, `XML` and `YAML`; option validation and
+  errors compare as before. 23 fixtures that compared only figures through
+  wrapper routines were deleted, and wrapper calls were removed from 12
+  others.
+- [x] `relpages` and `relallvisible` compare only as present or not
+  (`relpages > 0`); `reltuples` compares the rows or entries counted. Catalog
+  rows read without `ORDER BY` compare as sets; the OIDs fixtures compare are
+  initdb's fixed ones or offsets within one server. (Done earlier: fixtures no
+  longer compare `pg_column_size` of stored values.)
 
 **Remove refusals that guard only an internal figure:**
 
@@ -248,8 +251,7 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   uninlined SQL functions, parallel-scan candidates, rule actions inserting
   several rows, hash aggregates and sorts without a PostgreSQL memory figure,
   bounded sorts, merge joins that spill, and pruning by a subquery value.
-  `VERBOSE` omits an `Output:` line the deparser cannot print; `BUFFERS`
-  counts nothing for pages outside its model. The second `EXPLAIN` path
+  `VERBOSE` omits an `Output:` line the deparser cannot print. The second `EXPLAIN` path
   describes the executor's own plan where the ported planner reports a shape
   outside its model (`Planned::Outside`: index paths it does not cost, more
   than 32 indexes or conditions, join clauses other than comparisons, trees of
@@ -369,85 +371,154 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   PostgreSQL 18 checks it and listed in `reloptions` as written and in the
   order written (`fillfactor='070'`), surviving journal replay and
   checkpoints; view options keep their order (1038, 1039).
-- [ ] A btree entry over 2,704 bytes that fits only if PostgreSQL compresses a
-  value whose compression pos3ql does not model (`an entry of index ... is
-  not supported`) is decided without the model, once the index size error
-  becomes pos3ql's own limit.
-- [ ] Unique index builds PostgreSQL would sort in parallel or beyond 64 MB
-  `maintenance_work_mem` report duplicates as PostgreSQL does (`0A000` today).
-- [ ] Error details that name a row position (`index row size ... exceeds
-  btree version 4 maximum 2704`, `989`; the partner row of a GiST exclusion
-  violation) always appear and name pos3ql's position and scan order.
-- [ ] Delete the code that exists only to reproduce internal figures, once no
-  public behavior depends on it: btree
-  page-split and placement models (`nbtsort`, `nbtsplitloc`), heap placement
-  and free-space-map order, `BUFFERS` page models,
-  index `relpages` and `reltuples` counting, and tie order in external sorts.
-  Keep statistics, the join search and the estimates the planner uses to
-  choose plans.
-- [ ] Rewrite the [query planning guide](docs/query-planning.md) to describe
-  pos3ql's own plans, figures and sizes. (The compatibility guide's
-  [large values section](docs/postgresql-18-compatibility.md#large-values-and-their-size-toast)
-  is done: TOAST stored forms are gone; the row-too-big and btree entry
-  errors are decided from the values, and `pg_column_size` reports the formed
-  size.)
+- [x] The btree entry size limit (2,704 bytes, `54000`) is pos3ql's own: a
+  value of a type whose stored bytes pos3ql does not form as PostgreSQL does
+  (a long array or `jsonb`) counts at full size instead of failing with
+  `0A000`.
+- [x] Unique index builds of any size or `maintenance_work_mem` report the
+  first duplicate pos3ql's sort compares (`0A000` before).
+- [x] Error details that name a row always appear: `Index row references
+  tuple (b,o)` counts rows in a sequential scan's order from `(0,1)`, 65,535
+  to a block; exclusion builds name the first conflicting pair in that
+  order.
+- [x] The code that existed only to reproduce internal figures is gone: the
+  `nbtsort` btree build model (a btree's pages are now pos3ql's estimate
+  from its entries' sizes and fillfactor), heap placement of new rows and
+  free-space-map order, the `BUFFERS` page models of scans and writes
+  (`Buffers:` counts pos3ql's block cache hits and reads; `Heap Blocks` and
+  `Heap Fetches` count rows pos3ql fetched), the index page counts that
+  `VACUUM` kept, and PostgreSQL's run and tape merge order for ties in
+  sorts past `work_mem` (the three fixtures that compared only that order are
+  deleted). Statistics, the join search and the planner's
+  estimates stay.
+- [x] The [query planning guide](docs/query-planning.md) describes pos3ql's
+  own plans, figures and sizes: page estimates, block counts and which
+  figures follow a model of PostgreSQL's allocations.
 
 **Fix results that differ without an error:**
 
-- [ ] Postponed select lists (`make_sort_input_target`): a volatile or
-  routine-calling list runs after the sort and limit (it runs for every input
-  row today).
+- [x] Postponed select lists (`make_sort_input_target`): volatile output, and
+  under a `LIMIT` output costing more than 10 operators, runs after the sort,
+  `DISTINCT ON` and the limit, in memory and over external runs; a
+  correlated subquery that scans a table counts as costly, one with no `FROM`
+  costs its expression. An output item that is a sort key keeps its sorted
+  value (1074).
+- [x] The rest of `make_sort_input_target`: a set-returning select list
+  expands in a `ProjectSet` above the sort and `DISTINCT ON` unless a sort
+  key returns a set, so `LIMIT` (and `WITH TIES`) stops the expansion, in
+  memory and over external runs; each row's last call, which finds every set
+  done, still evaluates the other outputs, as `ExecProjectSRF` does, also
+  without a sort. A window query forms each output row as it is read, and a
+  sort above the windows postpones volatile and costly output past it.
+  `EXPLAIN` places the `ProjectSet` or `Result` above the sort and
+  `DISTINCT ON`, `ProjectSet` counts only the rows it returns, and `VERBOSE`
+  prints which node computes each output (1075).
 - [ ] `WITH` queries: a query PostgreSQL runs once runs whole at its first
   read, and a recursive one read by a join runs an iteration at a time, so
   rows PostgreSQL never computes are evaluated (and can error); a reader past
   an earlier stop reruns it (`0A000` when volatile).
-- [ ] Derived tables drop unread outputs (`remove_unused_subquery_outputs`):
-  `SELECT * FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 10 / t.x) s)` fails on
-  a zero `x` today.
-- [ ] A scrollable cursor ordered by a non-column expression evaluates
-  volatile output once per row (it re-evaluates it today); a row-locking
-  cursor over a join locks as PostgreSQL does (per fetch today).
+- [x] Derived tables drop unread outputs (`remove_unused_subquery_outputs`),
+  so `SELECT * FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 10 / t.x) s)` no
+  longer fails on a zero `x`. A routine body's column names stay read, and
+  `GROUP BY ()` and empty grouping sets group a derived table's rows as
+  PostgreSQL does (1071).
+- [x] A cursor ordered by an expression saves each row's sort key with the
+  row, so a scrollable cursor runs its volatile output again whenever FETCH
+  revisits a row and only for the rows it returns, as PostgreSQL's plan above
+  the sort does (1074).
+- [x] A cursor ordered by a volatile expression (`ORDER BY random()`) sorts
+  its rows at the first FETCH, evaluating the key once per input row, and
+  runs volatile output only for the rows FETCH returns, again on revisit
+  (1076).
+- [ ] A cursor sort key that calls both a routine handing off its call and a
+  volatile builtin (`ORDER BY f(a) + random()`) raises `0A000` (`expression
+  restart requires owned volatile values`): the key's evaluation must run
+  under the input log so the restart after the hand-off reuses `random()`'s
+  value.
+- [ ] A cursor over a sorted set-returning select list expands every row at
+  its first FETCH, where PostgreSQL's `ProjectSet` above the sort expands the
+  rows each FETCH returns.
+- [ ] A row-locking cursor over a join locks each row as FETCH returns it;
+  today the first FETCH locks every joined row.
 - [ ] A `WITH` query that one reader of a materialized `INSERT ... SELECT`
   source reads row by row and a later reader reads whole (an aggregate, a
   sort or a join over it) runs its calls as the source materializes; in
   PostgreSQL the first reader's rows see the rows inserted before them:
   with `f` counting `t`'s rows, `WITH c AS (SELECT f() AS n FROM s) INSERT
-  INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c` gives every `n`
-  the same count. The later reader needs the source's rows to stream rather
-  than materialize.
-- [ ] Constant folding of aggregate arguments, window specifications, `FROM`
-  subqueries, `MERGE` into a view, join conditions inside a parenthesized join
-  and custom plan parameters, where folding decides whether PostgreSQL raises
-  an error or sends a notice before reading rows.
-- [ ] Parameter inference follows PostgreSQL's left-to-right analysis (some
-  `42P18` and `42804` cases are accepted today).
-- [ ] `ON CONFLICT DO NOTHING` without a target on a table with a deferrable
-  constraint skips a row an earlier arbiter skips (`55000` today).
+  INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c` inserts 0, 1, 2
+  and 3 where pos3ql inserts four zeros. The later reader needs the source's
+  rows to stream rather than materialize.
+- [x] Constant folding of aggregate arguments, filters and orderings, window
+  specifications, `FROM` subqueries, `MERGE` into a view, join conditions
+  inside a parenthesized join and custom plan parameters: folding raises an
+  error or sends a notice before any row is read, as PostgreSQL does. A
+  custom plan's values bind only the statement they were given for, not a
+  routine or trigger body it runs (1072).
+- [x] Parameter inference follows PostgreSQL's analysis order: join
+  conditions, output list, `WHERE`, `HAVING`, `ORDER BY`, `GROUP BY`,
+  `DISTINCT ON`, `OFFSET`, `LIMIT`; `UPDATE` reads `SET` last and `INSERT`
+  coerces each `VALUES` row. Common types for set operations, `VALUES`,
+  `CASE`, `COALESCE`, `ARRAY` and `IN` take the first use's type, and a
+  later use of another type raises `42P08` with PostgreSQL's detail (1073).
+- [x] A `PREPARE` or Parse whose parameter is typed inside a subquery that an
+  earlier use contradicts (`SELECT $1 = 'x', EXISTS (... a = $1)`) raises
+  `42P08` as PostgreSQL does, also in a query without `FROM`; Parse positions
+  the conflict.
+- [x] `ON CONFLICT DO NOTHING` without a target checks its arbiters in index
+  order, so a deferrable constraint no longer raises `55000` for a row an
+  earlier arbiter skips; `ALTER CONSTRAINT` reads its attribute lists (1070).
 
 **Messages, notices and positions:**
 
-- [ ] Notice and error positions: an `INSERT ... SELECT` output literal, an
-  `ARRAY[...]` cast as a whole, PL/pgSQL statements, `''::tsquery` notices,
+- [x] Notice and error positions: an `INSERT ... SELECT` output literal, a
+  column default's literal, the internal query (`QUERY:` and its caret) of a
+  notice a PL/pgSQL statement's literal raises (`PERFORM ''::tsquery`, `v :=
+  ''`, `v[1] := ''`, dynamic SQL), the `PL/pgSQL assignment` line of a
+  query's value converted for its variable (`v := (SELECT '')`), a `RETURN`
+  value's conversion context,
   `regclass` literal arguments (`nextval('nope')`), `CONSTANT` assignments,
-  lexer-folded names and `$n` beyond a routine's parameters, `PREPARE p(t1) AS
-  UPDATE t SET c = $1` assignment errors, and an unknown table in a select
-  list over a derived table whose `EXISTS` reads the same name. A PL/pgSQL
-  `CALL` whose argument holds a subquery positions the error in the statement
-  (`QUERY:` with a `LINE` caret) under the `at CALL` context.
-- [ ] A literal conversion's notice precedes folding errors (`UPDATE t SET a =
-  1/0 WHERE ''::tsquery IS NOT NULL` omits the notice today); an untyped
-  literal compared with a column (`WHERE q = ''`) converts once at analysis
-  (its notice repeats per row today).
+  lexer-folded names, `PREPARE p(t1) AS UPDATE t SET c = $1` assignment
+  errors, and an unknown table in a select list over a derived table whose
+  `EXISTS` reads the same name. A notice keeps the context and internal query
+  live when it was raised. Fixtures 1108, 1109 and 1112.
+- [x] An untyped literal converts once, at analysis, and evaluation uses that
+  conversion: its notice is raised once however many rows read it (`WHERE q =
+  ''`, `IN ('', 'x')`, `INSERT ... SELECT ''`), precedes folding errors
+  (`UPDATE t SET a = 1/0 WHERE ''::tsquery IS NOT NULL`), and reading a
+  stored view, default, rule or policy raises none, as PostgreSQL stores the
+  converted constant. Fixture 1108.
 - [ ] Index key calls: a key whose calls nest restarts once per build, not
   per row; `REINDEX INDEX`, writes and table rewrites stop repeating the
   other indexes' key notices; a partial unique index's predicate and key
-  calls interleave as in PostgreSQL.
-- [ ] Parse converts the literals of `EXPLAIN`, `CREATE TABLE AS`, `CALL` and
-  `DECLARE` and reports every analysis error at Parse (`SELECT current_date +
-  $1`, `SELECT 1 WHERE 'x'` arrive at Bind or Execute today). Checks
-  PostgreSQL makes in parse analysis (type modifiers, `COPY` options, storage
-  parameters, sequence, database and large-object values, SQL/JSON result
-  types) are reported there, in PostgreSQL's order.
+  calls interleave as in PostgreSQL. Today an `INSERT` computes an
+  expression key twice per row (a `RAISE NOTICE` in its function is
+  repeated), `UPDATE t SET a = a` computes keys PostgreSQL's HOT check
+  skips, and `ALTER TABLE ... TYPE` rebuilds each expression key three times.
+- [ ] Parse converts the literals of `CREATE TABLE AS` and `DECLARE` (their
+  queries are parsed from text when they run, so their notices and analysis
+  errors arrive at Execute today). A utility statement's type modifier
+  checks wait for Execute (`CREATE TABLE t (a numeric(1001))` fails at Parse
+  today). `EXPLAIN`'s statement, `CALL`'s arguments and `LIMIT`/`OFFSET`
+  literals are analysed at Parse; fixture 1111.
+- [ ] Literal notices of routine calls: `PERFORM h('')` and `IF h('') = 1`
+  raise an argument literal's notice unpositioned (twice for `PERFORM`)
+  where PostgreSQL positions it once in the statement's query; a SQL function body's
+  literals raise an extra unpositioned notice at `CREATE FUNCTION`, and
+  their `during inlining` notices at a call are unpositioned; a PL/pgSQL
+  function's literal notices repeat on its second call in a session, where
+  PostgreSQL's cached plan raises none.
+- [x] A `$n` above a routine's parameters fails parse analysis at its `$`:
+  a SQL function's (`42P02`, not `42P13`) at `CREATE` or, for polymorphic
+  arguments, its first call, without the `SQL function` context line once
+  positioned in the statement; a PL/pgSQL statement's before it reads a row,
+  with `QUERY:` and its caret. Each literal of a cast `ARRAY[...]` converts
+  where it is written, so its notices point at it. A PL/pgSQL `CALL` whose
+  argument holds a subquery fails with `0A000` positioned in the statement,
+  under the `at CALL` context, before the subquery reads a name or a row.
+  Several `$n` above the parameters report the one PostgreSQL's analysis
+  reaches first (FROM before the select list, ORDER BY before GROUP BY, WHERE
+  and RETURNING before an `UPDATE`'s SET, window definitions last); fixture
+  1110.
 - [x] Column-not-found errors carry PostgreSQL's `Perhaps you meant` hint,
   or its out-of-reach DETAIL, searching set-operation branches (correlated
   ones described with their enclosing query), enclosing queries, `excluded`
@@ -456,12 +527,35 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `GET STACKED DIAGNOSTICS`. A set operation's `ORDER BY` is checked before
   any branch runs, so its errors match over empty tables, in subqueries and
   with external sorts over object storage.
-- [ ] PL/pgSQL: a `$n` beyond a routine's parameters in a statement that reads
-  no rows is rejected at analysis; block label versus row variable resolution
+- [x] PL/pgSQL: block label versus row variable resolution
   compares block by block; a rule created inside a routine words a missing
   `OLD.` column as PostgreSQL does; a SQL function whose earlier statements
   are not queries or data changes type-checks its final statement as
-  PostgreSQL does.
+  PostgreSQL does. Fixture 1112.
+- [x] `REINDEX INDEX` looks its name up as any relation: a missing one is
+  `42P01`, a missing schema `3F000`, a table or view `42809`. `DROP
+  RULE|TRIGGER|POLICY` look up their owning relation as PostgreSQL's
+  `get_object_address` does: a missing schema is `3F000` and a missing
+  relation `42P01`, both spelled as written; `IF EXISTS` skips with
+  PostgreSQL's notices naming the relation as written; a missing policy or
+  trigger on a view or system relation gives the skip notice or `42704`.
+  `CREATE POLICY` on a view is `42809` and on a catalog `42501`; `CREATE
+  TRIGGER` on a catalog is `42501`. `ALTER RULE ... RENAME` on a system view
+  checks missing (`42704`), taken (`42710`) and ON SELECT (`42P17`) before
+  refusing (`0A000`). Fixtures 1104, 1106 and 1112.
+- [ ] The `$n` context at a call of a polymorphic SQL function or one created
+  with `check_function_bodies = off` lacks PostgreSQL's `QUERY:`, caret and
+  `SQL function "f" during inlining` (or `statement 1`) line.
+- [ ] `"char"` concatenation: `text || "char"`, `"char" || text`, `varchar
+  || "char"` and `"char" || name` are ambiguous (`42725`) in PostgreSQL and
+  `"char" || "char"` too; pos3ql concatenates them (or gives `42883`).
+  Typed `||` over an empty table (`SELECT a || a FROM ee`, `a int`) is
+  checked only when a row runs.
+- [ ] `pg_temp` before the session's temporary schema exists: `DROP RULE IF
+  EXISTS rr ON pg_temp.nope_t` skips with `schema "pg_temp" does not exist`.
+- [ ] `ALTER POLICY ... RENAME TO` (a syntax error today), and `pg_toast`
+  relations, which a rule or trigger names (`CREATE RULE` on
+  `pg_toast.pg_toast_1255` is `42809` in PostgreSQL, `42P01` here).
 - [x] `DROP` messages: casts, operator classes and families, extensions,
   policies, triggers, rules, indexes and `DROP OWNED` describe dependents
   through the `pg_depend` walk, and `pg_event_trigger_dropped_objects` lists
@@ -473,20 +567,59 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 
 - [x] `pg_prepared_statements` lists protocol statements: SQL `PREPARE` and
   protocol Parse share one namespace, as in PostgreSQL.
-- [ ] `pg_type` lists `information_schema`'s view row types (needs the pinned
-  reference image).
-- [ ] Shipped `pg_description` text of built-in conversions and collations;
-  built-in `pg_conversion` rows.
-- [ ] `pg_rewrite` lists built-in views' rules (145 `_RETURN` rules,
-  `pg_settings_u`, `pg_settings_n`) and has `ev_qual` and `ev_action`.
-- [ ] `pg_trigger` lists the internal `PK_ConstraintTrigger_*` and
-  `Unique_ConstraintTrigger_*` rows; `pg_constraint` lists the system
-  catalogs' not-null constraints.
-- [ ] A new partition's equivalent `UNIQUE` or `PRIMARY KEY` constraint is
-  attached to the parent's plain unique index instead of building a copy.
-- [ ] `pg_statistic` and `pg_stats` hold range and multirange histograms and
-  distinct statistics for types without an ordering; a composite value inside
-  a statistics array is sent in binary form (as text today).
+- [x] `information_schema`'s 65 views and 4 tables are `pg_class` relations
+  with PostgreSQL's OIDs and ACLs, their columns (system columns included, as
+  for `pg_catalog`'s tables) in `pg_attribute`, their row and array types in
+  `pg_type` and their 65 `_RETURN` rules in `pg_rewrite`, all generated from
+  the pinned image by `generate-pg18-information-schema-relations.py`;
+  `pg_views`, `pg_get_viewdef`, `regclass`, `regtype` and descriptions cover
+  them. `information_schema_catalog_name` and the four `sql_*` tables read
+  PostgreSQL's rows (`COLLATING SEQUENCE` names the database-default
+  collation); the 22 views pos3ql does not read are refused (listed under
+  [Implement refused features](#implement-refused-features)).
+- [x] Built-in `pg_conversion` rows (128, from `generate-pg18-conversions.py`)
+  with their shipped `pg_description` text, as are the built-in collations';
+  `DROP CONVERSION` of one fails with PostgreSQL's `2BP01` and `ALTER
+  CONVERSION` is refused (`0A000`). pos3ql has no `pg_c_utf8` or `unicode`
+  collation, so their descriptions are not listed.
+- [x] `pg_rewrite` lists `pg_catalog`'s 82 rules (80 `_RETURN` rules,
+  `pg_settings_u`, `pg_settings_n`, from `generate-pg18-rewrite-rules.py`) and
+  has `ev_qual` and `ev_action` in pos3ql's catalog node form (`<>` for no
+  condition, comparable as text like every `pg_node_tree`); `pg_get_ruledef`,
+  object descriptions, identities and addresses cover them, and
+  `pg_get_viewdef(view, true)` prints a system view's pretty text. A wrap
+  column other than 0 or 1 is refused for system views. `DROP RULE "_RETURN"`
+  gives PostgreSQL's `2BP01`, rules on system catalogs its `42501`; other rule
+  changes on system views are refused (`0A000`).
+- [x] `information_schema` row types are read by name (`regtype` input and
+  `to_regtype`, qualified, as `name[]` or `_name`, or unqualified on the
+  search path), and `pg_identify_object`/`pg_describe_object` cover them.
+  Fixture 1100.
+- [x] `range_length_histogram` and `range_bounds_histogram` are NULL with
+  fewer than two non-empty ranges, as PostgreSQL stores no values in the
+  slot. Fixture 1102. Partition index clones and separate equivalent keys
+  (fixture 1101) and recheck trigger switches (fixture 1103) are covered.
+- [x] `pg_trigger` lists the internal `PK_ConstraintTrigger_*` and
+  `Unique_ConstraintTrigger_*` rows of deferrable key and exclusion
+  constraints, with `pg_get_triggerdef`, descriptions and identities.
+  `ALTER TABLE ... ENABLE|DISABLE [REPLICA|ALWAYS] TRIGGER` sets their
+  `tgenabled`, and a recheck trigger that does not fire under
+  `session_replication_role` keeps a conflicting row as PostgreSQL does.
+  `pg_constraint` lists the system catalogs' 82 not-null
+  constraints (from `generate-pg18-catalog-constraints.py`).
+- [x] Partition key indexes: `CREATE TABLE ... PARTITION OF` copies the
+  parent's plain unique index beside the partition's own equivalent key and,
+  as PostgreSQL's `DefineRelation` does, builds every index it takes from the
+  parent (key clones and copies, in the parent's index order) before its own
+  keys, so a duplicate names the copy. A partition's own key equivalent to an
+  inherited one stays a second constraint (`p1_a_key1`), and only the oldest
+  of equivalent keys has the parent's key as `conparentid`.
+- [x] `pg_stats` holds `compute_range_stats`' bounds and length histograms
+  and empty fraction for range and multirange columns, and
+  `compute_distinct_stats`' most common values and Haas–Stokes estimate for
+  types with equality but no ordering (`cid`); composite values inside
+  statistics arrays are sent in binary. Sampling ANALYZE takes a random
+  sample, so with more rows than the sample its figures are pos3ql's own.
 
 **Done when:** the checks compare only the public interface; no statement is
 refused for an internal figure; the items above are closed; and the client
@@ -621,7 +754,7 @@ server under load and checks recovery.
   effect-epoch bumps take process-unique values. Each connection owns its
   per-session and per-statement values (published identity, search path and
   visibility, clocks, diagnostics, effect epochs, write-order memos,
-  `EXPLAIN (BUFFERS)` misses, UUIDv7 time) between steps, and the reactor
+  `EXPLAIN (BUFFERS)` block counts, UUIDv7 time) between steps, and the reactor
   enters them before any engine call it makes for the connection. Each query
   workspace owns its record shape registry. Storage's spill readers, scan
   and cursor contexts, value scratch, external sort readers, index and
@@ -1077,6 +1210,21 @@ describes current behavior.
 - [ ] `COPY` to or from a server file or program, `COPY ... FREEZE`, and
   `ENCODING` other than UTF8: implement, or record each as an architecture
   boundary in the compatibility guide.
+- [ ] Built-in objects that PostgreSQL lets a superuser change: `ALTER
+  CONVERSION` of a built-in conversion (rename, owner, schema), and `CREATE
+  RULE`, `ALTER RULE ... RENAME` and `DROP RULE` (`pg_settings_u`,
+  `pg_settings_n`) on system views. These need a durable record of changed
+  built-in rows; `0A000` today. `pg_class` and the other system catalogs
+  refuse rules as PostgreSQL does (`42501`), and a view's `_RETURN` rule gives
+  `2BP01`.
+- [ ] information_schema views pos3ql lists in the catalogs but does not read
+  (`0A000`): `attributes`, `character_sets`,
+  `check_constraint_routine_usage`, `column_column_usage`,
+  `data_type_privileges`, `element_types`, `role_udt_grants`,
+  `routine_column_usage`, `routine_routine_usage`, `routine_sequence_usage`,
+  `routine_table_usage`, `transforms`, `triggered_update_columns`, `triggers`,
+  `udt_privileges`, `user_defined_types`, `view_routine_usage` and the five
+  `_pg_foreign_*`/`_pg_user_mappings` views.
 - [ ] `ANALYZE VERBOSE` and `VACUUM VERBOSE` reports (pos3ql's own figures in
   PostgreSQL's message layout). Maintenance option validation and table
   selection are covered by `1013` and `1015`.

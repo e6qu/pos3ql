@@ -3351,6 +3351,13 @@ impl CursorFraction {
 }
 
 impl Select<'_> {
+    /// Whether the query groups its rows without an aggregate: by `GROUP
+    /// BY` keys or grouping sets (`GROUP BY ()` is one empty set) or under a
+    /// `HAVING`. An aggregate call groups a query too.
+    pub(crate) fn groups_rows(&self) -> bool {
+        !self.group_by.is_empty() || !self.grouping_sets.is_empty() || self.having.is_some()
+    }
+
     /// The identity `EXPLAIN ANALYZE` counts this subquery's operators by:
     /// its address, for a `min`/`max` subquery its aggregate's, or for a
     /// rebound query the original's.
@@ -5932,18 +5939,21 @@ pub enum ReplicaIdentityTarget<'a> {
     Index(QualName<'a>),
 }
 
-/// The independently optional foreign-key attributes of `ALTER CONSTRAINT`.
-/// Execution combines them with the existing typed definition before
-/// accepting the new state.
+/// The independently optional attributes of `ALTER CONSTRAINT name
+/// ConstraintAttributeSpec`: deferrability and enforceability, which only a
+/// foreign key takes, and `NO INHERIT`, which only a not-null constraint
+/// takes. Execution combines them with the existing typed definition before
+/// accepting the new state; an empty list changes nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ForeignKeyConstraintAlteration {
     pub deferrable: Option<bool>,
     pub initially: Option<ConstraintMode>,
     pub enforced: Option<bool>,
+    pub no_inherit: bool,
 }
 
-/// `ALTER CONSTRAINT` has disjoint foreign-key and NOT NULL inheritance
-/// grammars, so mixed forms cannot reach execution.
+/// `ALTER CONSTRAINT`: an attribute list (a lone `NO INHERIT` is the not-null
+/// form), or `INHERIT`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConstraintAlteration {
     ForeignKey(ForeignKeyConstraintAlteration),

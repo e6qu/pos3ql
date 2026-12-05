@@ -3,8 +3,8 @@
 
 The upstream files stay unmodified under vendor/.  This runner splits their
 SQL at lexical boundaries, executes each statement against both engines, and
-compares SQLSTATE, command status, result shape, and values.  Results without
-an outer ORDER BY compare as multisets because SQL does not promise heap order.
+compares SQLSTATE, command status, result shape, and values as SQL orders them
+(`result_diff.rows_agree`): heap order and tied rows are not promised.
 """
 
 import argparse
@@ -13,7 +13,8 @@ import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from result_diff import has_outer_order_by, rows_key
+import explain_format
+from result_diff import rows_agree
 from sql_script import split_sql
 
 try:
@@ -74,13 +75,21 @@ def run_one(cursor, sql, copy_data=None):
         return ("err", state, str(error))
 
 
-def results_match(postgres, pos3ql, sql):
+def results_match(postgres, pos3ql, sql, reference):
+    """Whether two results agree; `reference` is a cursor on PostgreSQL for
+    the existence check of a limited result's rows."""
     if postgres[0] == "err" or pos3ql[0] == "err":
         return postgres[0] == pos3ql[0] and postgres[1] == pos3ql[1]
     if postgres[1] != pos3ql[1] or postgres[2] != pos3ql[2]:
         return False
-    ordered = has_outer_order_by(sql)
-    return rows_key(postgres[3], ordered) == rows_key(pos3ql[3], ordered)
+    if postgres[2] == ("QUERY PLAN",):
+        # A plan and its figures are pos3ql's own; its format is PostgreSQL's.
+        return explain_format.check([row[0] for row in pos3ql[3]])[1] is None
+
+    def run_reference(query):
+        result = run_one(reference, query)
+        return result[3] if result[0] == "ok" else None
+    return rows_agree(sql, postgres[2] or (), postgres[3], pos3ql[3], run_reference)
 
 
 def summarize(result):
@@ -172,7 +181,7 @@ def main():
                     print(f"RUN {filename}:{line}", flush=True)
                 pg_result = run_one(pg, sql, copy_data)
                 p3_result = run_one(p3, sql, copy_data)
-                if results_match(pg_result, p3_result, sql):
+                if results_match(pg_result, p3_result, sql, pg):
                     continue
                 mismatches += 1
                 if printed < args.max_print:

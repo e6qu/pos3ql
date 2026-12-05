@@ -1,14 +1,15 @@
-//! Exclusion constraint builds. PostgreSQL builds the constraint's index,
-//! then checks each live row in heap order against the index
-//! (`IndexCheckExclusion`), so the error names the first row in heap order
-//! that conflicts with any other, and a row it conflicts with. Comparing
-//! every pair of rows finds that row in O(n²); here equality elements group
-//! the rows by sorting and a range-overlap element is swept in lower-bound
-//! order, so the build makes O(n log n) comparisons. Elements of other
-//! operators are compared only among the rows whose equality elements are
-//! equal and, with a range-overlap element, whose ranges overlap: a sweep in
-//! lower-bound order keeps the rows whose ranges reach the current one. The partner reported is the first conflicting row in
-//! heap order, which is PostgreSQL's B-tree index order among equal keys.
+//! Exclusion constraint builds. Like PostgreSQL's build
+//! (`IndexCheckExclusion`), the error names the first row, in a sequential
+//! scan's order, that conflicts with any other, and the first row in that
+//! order it conflicts with: pos3ql's order, so where several rows conflict
+//! the pair named can differ from PostgreSQL's, whose heap and index scan
+//! orders are its own. Comparing every pair of rows finds that row in
+//! O(n²); here equality elements group the rows by sorting and a
+//! range-overlap element is swept in lower-bound order, so the build makes
+//! O(n log n) comparisons. Elements of other operators are compared only
+//! among the rows whose equality elements are equal and, with a
+//! range-overlap element, whose ranges overlap: a sweep in lower-bound order
+//! keeps the rows whose ranges reach the current one.
 
 use core::cell::Cell;
 use core::cmp::Ordering;
@@ -44,7 +45,7 @@ struct Strategy {
 
 /// Checks the exclusion constraint at `position` of `def` over `rows`, as
 /// building its index does, raising PostgreSQL's 23P01 for the first row in
-/// heap order that conflicts with another.
+/// scan order that conflicts with another.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_exclusion_build<B: crate::storage::DefinitionBacking>(
     storage: &Storage,
@@ -72,7 +73,7 @@ pub(crate) fn check_exclusion_build<B: crate::storage::DefinitionBacking>(
             "exclusion constraint build rows changed while checking"
         )
     };
-    // The rows the constraint covers, in heap order, and their encoded
+    // The rows the constraint covers, in scan order, and their encoded
     // element values.
     let mut count = 0usize;
     let mut key_bytes = 0usize;
@@ -203,7 +204,7 @@ pub(crate) fn check_exclusion_build<B: crate::storage::DefinitionBacking>(
         })?;
         Ok(conflict)
     };
-    // The first row in heap order that conflicts with another.
+    // The first row in scan order that conflicts with another.
     let first = sorted_first(
         storage,
         txid,
@@ -298,7 +299,7 @@ fn strategy(scan: &ExclusionScan<'_, '_>, n: usize) -> Strategy {
     strategy
 }
 
-/// The first row in heap order with a conflict, found by sorting the rows
+/// The first row in scan order with a conflict, found by sorting the rows
 /// by their equality elements, then by the overlap element's lower bound:
 /// equal rows conflict, within a run of equal rows a range overlaps another
 /// exactly when it overlaps the next one or the earlier one that reaches
@@ -406,7 +407,7 @@ fn sorted_first(
     let failed: Cell<Option<SqlError>> = Cell::new(None);
     order.sort_unstable_by(|&a, &b| {
         match compare_rows(a as usize, b as usize, true) {
-            // Ties keep heap order, which the run sweep does not need but
+            // Ties keep scan order, which the run sweep does not need but
             // makes the comparison total.
             Ok(Ordering::Equal) => a.cmp(&b),
             Ok(ordering) => ordering,

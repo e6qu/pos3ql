@@ -2000,9 +2000,7 @@ fn modeled_join_over<'p, 'a: 'p>(
         || !statement.grouping_sets.is_empty()
         || statement.with_ties
         || !statement.locking.is_empty()
-        || (windowed
-            && (statement.distinct
-                || (n == 1 && (!statement.group_by.is_empty() || statement.having.is_some()))))
+        || (windowed && (statement.distinct || (n == 1 && (statement.groups_rows()))))
     {
         return Ok(None);
     }

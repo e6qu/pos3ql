@@ -1892,6 +1892,7 @@ pub(crate) use projected::{pack_projected_rows_into, projected_rows_len};
 mod ddl;
 pub(crate) mod dependency_report;
 pub(crate) mod expression_bindings;
+pub(crate) mod maintenance_reports;
 pub(crate) mod resource_usage;
 use ddl::{add_unique_key, attach_constraints, auto_key_name, build_column, build_def};
 pub(crate) use ddl::{check_referenced_columns, visit_expression_variables};
@@ -2056,7 +2057,12 @@ fn like_identity_sequence_plan(
     txid: u32,
 ) -> Result<OwnedSequencePlan, SqlError> {
     for like in statement.likes.iter().filter(|like| like.identity) {
-        let source = like_source(storage, like, txid)?;
+        let LikeSource::Table {
+            definition: source, ..
+        } = like_source(storage, like, txid)?
+        else {
+            continue;
+        };
         let Some(source_column) = source.column_index(definition.columns()[column].name.as_str())
         else {
             continue;
@@ -7123,13 +7129,72 @@ fn reject_multiple_primary<Definition0: crate::storage::DefinitionBacking>(
     Ok(())
 }
 
-/// The source table of a `LIKE`, or PostgreSQL's missing-relation error
-/// positioned at the name, as `transformTableLikeClause` reports it.
+/// What a `LIKE` element copies from. A view or composite type gives only
+/// its columns' names, types and collations, and a view also its column
+/// defaults and comments: neither has constraints, keys, identity, storage
+/// choices or statistics to copy.
+enum LikeSource<'s> {
+    Table {
+        slot: usize,
+        definition: crate::storage::TableDefinitionRead<'s>,
+    },
+    Row(LikeRowType<'s>),
+}
+
+struct LikeRowType<'s> {
+    schema: SqlName,
+    name: SqlName,
+    /// The view whose column defaults `INCLUDING DEFAULTS` copies; a
+    /// composite type keeps its attribute comments under its type's key.
+    view: Option<usize>,
+    definition: crate::storage::RowTypeDefinition<'s>,
+}
+
+impl LikeRowType<'_> {
+    /// The copied column for each live attribute, with its attribute number.
+    fn columns(
+        &self,
+        storage: &Storage,
+        like: &LikeClause,
+        txid: u32,
+    ) -> impl Iterator<Item = (u16, ColumnMeta)> + '_ {
+        let view = self
+            .view
+            .filter(|_| like.defaults)
+            .map(|slot| storage.view(slot));
+        self.definition.active_fields_for(txid).map(move |field| {
+            let default = view
+                .as_ref()
+                .and_then(|view| {
+                    view.columns_for(txid)
+                        .default_at_ref(usize::from(field.attribute_number) - 1)
+                        .copied()
+                })
+                .unwrap_or(crate::storage::ColumnDefault::NONE);
+            (
+                field.attribute_number,
+                ColumnMeta {
+                    name: field.name,
+                    ctype: field.ctype,
+                    type_mod: field.type_mod,
+                    collation: field.collation,
+                    user_type: field.user_type,
+                    default,
+                    storage: ddl::default_column_storage(field.ctype),
+                    ..ColumnMeta::EMPTY
+                },
+            )
+        })
+    }
+}
+
+/// The source of a `LIKE`, or PostgreSQL's missing-relation error positioned
+/// at the name, as `transformTableLikeClause` reports it.
 fn like_source<'s>(
     storage: &'s Storage,
     like: &LikeClause,
     txid: u32,
-) -> Result<crate::storage::TableDefinitionRead<'s>, SqlError> {
+) -> Result<LikeSource<'s>, SqlError> {
     use crate::sql::catalog::RelationKind as Kind;
     let name = like.source.name;
     named_relation_or_missing(storage, &like.source, txid)
@@ -7152,19 +7217,40 @@ fn like_source<'s>(
                 "LIKE of built-in relation \"{}\" is not supported",
                 name
             )),
-            Kind::View | Kind::CompositeType => Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "LIKE of {} \"{}\" is not supported",
-                if relation.kind == Kind::View {
-                    "view"
-                } else {
-                    "composite type"
-                },
-                name
-            )),
-            _ => resolve_utility_table(storage, &like.source, txid),
+            Kind::View => {
+                let slot = crate::sql::catalog::view_slot_by_oid(storage, txid, relation.oid)
+                    .expect("a resolved view has a slot");
+                let row = crate::storage::RowTypeRelation::View(slot);
+                let (schema, name) = storage.row_type_relation_name(row, txid);
+                Ok(LikeSource::Row(LikeRowType {
+                    schema,
+                    name,
+                    view: Some(slot),
+                    definition: storage.require_row_type_definition(
+                        storage.relation_row_type_creation(row),
+                        txid,
+                    )?,
+                }))
+            }
+            Kind::CompositeType => {
+                let (schema, name) = storage
+                    .composite_relation_name(relation.oid, txid)
+                    .expect("a resolved composite type has a name");
+                let creation = storage
+                    .composite_creation_by_relation_oid(relation.oid, txid)
+                    .expect("a resolved composite type has a row type");
+                Ok(LikeSource::Row(LikeRowType {
+                    schema,
+                    name,
+                    view: None,
+                    definition: storage.require_row_type_definition(creation, txid)?,
+                }))
+            }
+            _ => resolve_utility_table(storage, &like.source, txid).map(|slot| LikeSource::Table {
+                slot,
+                definition: storage.table_def(slot, txid),
+            }),
         })
-        .map(|slot| storage.table_def(slot, txid))
         .map_err(|error| {
             crate::sql::error_position::at_subject(
                 error,
@@ -7192,7 +7278,15 @@ fn build_def_with_likes(
     let mut n = 0usize;
     for position in 0..=statement.columns.len() {
         for like in statement.likes.iter().filter(|l| l.at == position) {
-            let source = like_source(storage, like, txid)?;
+            let source = match like_source(storage, like, txid)? {
+                LikeSource::Table { definition, .. } => definition,
+                LikeSource::Row(row) => {
+                    for (_, column) in row.columns(storage, like, txid) {
+                        push_column(&mut def, &mut n, column)?;
+                    }
+                    continue;
+                }
+            };
             for (source_column, column) in source.columns().iter().enumerate() {
                 let mut copied = *column;
                 if !like.defaults && !copied.default.is_generated() {
@@ -7391,7 +7485,29 @@ fn capture_created_table_inputs(
             .iter()
             .filter(|like| like.defaults || like.generated)
         {
-            let source = like_source(storage, like, txid)?;
+            let source = match like_source(storage, like, txid)? {
+                LikeSource::Table { definition, .. } => definition,
+                LikeSource::Row(row) => {
+                    let Some(view) = row.view.filter(|_| like.defaults) else {
+                        continue;
+                    };
+                    let Some((attribute, _)) = row
+                        .columns(storage, like, txid)
+                        .find(|(_, column)| column.name == metadata.name)
+                        .filter(|(_, column)| column.default == metadata.default)
+                    else {
+                        continue;
+                    };
+                    output.bindings = storage
+                        .view(view)
+                        .default_inputs_for(txid)
+                        .detached_bindings(
+                            crate::storage::StoredInputSection::ViewDefault(attribute),
+                            arena,
+                        )?;
+                    break;
+                }
+            };
             let Some(old_column) = source.column_index(metadata.name.as_str()) else {
                 continue;
             };
@@ -7613,7 +7729,13 @@ fn copy_like_constraints(
     arena: &Arena,
 ) -> Result<(), SqlError> {
     for like in statement.likes {
-        let source = (*like_source(storage, like, txid)?).clone();
+        let LikeSource::Table {
+            definition: source, ..
+        } = like_source(storage, like, txid)?
+        else {
+            continue;
+        };
+        let source = (*source).clone();
         if like.constraints {
             for check in &source.checks[..source.n_checks] {
                 if def.n_checks == crate::storage::MAX_CHECKS {
@@ -7797,11 +7919,14 @@ fn copy_like_indexes<Definition0: crate::storage::DefinitionBacking>(
         .expect("new LIKE table is visible to its creator");
     for like in statement.likes.iter().filter(|l| l.indexes) {
         // Collected up front: creating one needs `storage` mutably.
-        let source_def = (*storage.table_def(
-            resolve_utility_table(storage, &like.source, txn.txid)?,
-            txn.txid,
-        ))
-        .clone();
+        let LikeSource::Table {
+            definition: source_def,
+            ..
+        } = like_source(storage, like, txn.txid)?
+        else {
+            continue;
+        };
+        let source_def = (*source_def).clone();
         let source_index_count = storage
             .indexes_for(
                 source_def.schema.as_str(),
@@ -7947,7 +8072,12 @@ fn copy_like_statistics<Definition0: crate::storage::DefinitionBacking>(
     use crate::storage::{ExtendedStatisticsSpec, MAX_EXTENDED_STATISTICS_KEYS};
 
     for like in statement.likes.iter().filter(|like| like.statistics) {
-        let source_slot = resolve_utility_table(storage, &like.source, txn.txid)?;
+        let LikeSource::Table {
+            slot: source_slot, ..
+        } = like_source(storage, like, txn.txid)?
+        else {
+            continue;
+        };
         let source_capacity = storage.extended_statistics_count();
         for source_statistics_slot in 0..source_capacity {
             let source = storage.extended_statistics(source_statistics_slot);
@@ -8026,6 +8156,49 @@ fn copy_like_statistics<Definition0: crate::storage::DefinitionBacking>(
     Ok(())
 }
 
+/// Copies the column comments of a view or composite type `LIKE` source.
+fn copy_like_row_type_comments<Definition0: crate::storage::DefinitionBacking>(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    like: &LikeClause,
+    row: &LikeRowType<'_>,
+    target: &crate::storage::TableDefinition<Definition0>,
+) -> Result<(), SqlError> {
+    for (attribute, column) in row.columns(storage, like, txn.txid) {
+        let class = if row.view.is_some() {
+            crate::storage::CommentClass::Relation
+        } else {
+            crate::storage::CommentClass::Type
+        };
+        let Some(text) = storage.comment_text(
+            class,
+            row.schema.as_str(),
+            row.name.as_str(),
+            u32::from(attribute),
+            txn.txid,
+        ) else {
+            continue;
+        };
+        let target_column = target
+            .column_index(column.name.as_str())
+            .expect("a copied column is in the new table");
+        stage_comment(
+            storage,
+            wal,
+            txn,
+            CommentIdentity {
+                class: crate::storage::CommentClass::Relation,
+                schema: target.schema,
+                name: target.name,
+                subid: u32::from(target.attribute_number(target_column)),
+            },
+            Some(text.as_str()),
+        )?;
+    }
+    Ok(())
+}
+
 /// Copies the comment kinds PostgreSQL defines for `LIKE`: copied columns,
 /// CHECK constraints, and copied NOT NULL constraints. Index and statistics
 /// comments are staged alongside those catalog objects as they are created.
@@ -8041,8 +8214,15 @@ fn copy_like_comments<Definition0: crate::storage::DefinitionBacking>(
 
     let mut target_check = 0usize;
     for like in statement.likes {
-        let source_slot = resolve_utility_table(storage, &like.source, txn.txid)?;
-        let source = (*storage.table_def(source_slot, txn.txid)).clone();
+        let (source_slot, source) = match like_source(storage, like, txn.txid)? {
+            LikeSource::Table { slot, definition } => (slot, (*definition).clone()),
+            LikeSource::Row(row) => {
+                if like.comments {
+                    copy_like_row_type_comments(storage, wal, txn, like, &row, target)?;
+                }
+                continue;
+            }
+        };
         if like.comments {
             for column in 0..source.n_columns {
                 let subid = u32::from(source.attribute_number(column));
@@ -62823,6 +63003,44 @@ fn stage_rule(
 /// `COMMENT ON <object> IS { 'text' | NULL }`. Resolves and kind-checks the
 /// object, applies the comment as this transaction's uncommitted overlay, and
 /// journals it (promoted on commit, discarded on rollback — like other DDL).
+/// The comment key of a composite type's attribute that `COMMENT ON COLUMN`
+/// names: the type's, with the attribute number. Any other relation the
+/// comment cannot name is missing, as before.
+fn composite_attribute_comment_target(
+    storage: &Storage,
+    relation: &QualName,
+    column: &str,
+    txid: u32,
+) -> Result<(SqlName, SqlName, u32), SqlError> {
+    let named = named_relation_or_missing(storage, relation, txid)?;
+    if named.kind != crate::sql::catalog::RelationKind::CompositeType {
+        return Err(missing_relation(storage, relation, txid));
+    }
+    let (schema, name) = storage
+        .composite_relation_name(named.oid, txid)
+        .expect("a resolved composite type has a name");
+    let creation = storage
+        .composite_creation_by_relation_oid(named.oid, txid)
+        .expect("a resolved composite type has a row type");
+    let attribute = storage
+        .require_row_type_definition(creation, txid)?
+        .active_fields_for(txid)
+        .find(|field| field.name.as_str() == column)
+        .map(|field| u32::from(field.attribute_number))
+        .ok_or_else(|| {
+            crate::sql::error_position::at_reference(
+                sql_err!(
+                    sqlstate::UNDEFINED_COLUMN,
+                    "column \"{}\" of relation \"{}\" does not exist",
+                    column,
+                    relation.name
+                ),
+                column,
+            )
+        })?;
+    Ok((schema, name, attribute))
+}
+
 pub fn comment(
     storage: &Storage,
     wal: &Wal,
@@ -62897,6 +63115,16 @@ pub fn comment(
                 Err(e) => return sql_fail(e),
             };
             (CommentClass::Relation, schema, stored, 0u32)
+        }
+        CommentTarget::Column { relation, column }
+            if storage
+                .classify_relation(relation.schema, relation.name, txid)
+                .is_none() =>
+        {
+            match composite_attribute_comment_target(storage, &relation, column, txid) {
+                Ok((schema, name, attribute)) => (CommentClass::Type, schema, name, attribute),
+                Err(error) => return sql_fail(error),
+            }
         }
         CommentTarget::Column { relation, column } => {
             let Some((schema, actual)) =
@@ -71679,6 +71907,93 @@ fn copy_enum_members<'a>(
     Ok(members)
 }
 
+/// What an `ALTER TYPE` statement changes. Its attribute actions name a
+/// relation, as PostgreSQL's `AlterTableStmt` and `renameatt` resolve them;
+/// `RENAME ATTRIBUTE` also renames a column of a table, view or index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlterTypeTarget {
+    Type,
+    RelationColumn,
+}
+
+/// pos3ql names an index's columns after their keys and cannot rename them,
+/// as PostgreSQL's `ALTER TABLE index RENAME COLUMN` does.
+fn index_column_rename_error(name: &str) -> SqlError {
+    sql_err!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "renaming a column of index \"{}\" is not supported",
+        name
+    )
+}
+
+pub(crate) fn alter_type_target(
+    storage: &Storage,
+    name: &QualName,
+    action: &crate::sql::ast::AlterTypeAction,
+    txid: u32,
+) -> Result<AlterTypeTarget, SqlError> {
+    use crate::sql::ast::AlterTypeAction as A;
+    use crate::sql::catalog::RelationKind as Kind;
+    let rename = matches!(action, A::RenameAttribute { .. });
+    if !rename
+        && !matches!(
+            action,
+            A::AddAttribute(_) | A::DropAttribute { .. } | A::AlterAttributeType { .. }
+        )
+    {
+        return Ok(AlterTypeTarget::Type);
+    }
+    let relation = named_relation_or_missing(storage, name, txid)?;
+    if rename {
+        // `RangeVarCallbackForRenameAttribute` checks the kind first.
+        if !matches!(
+            relation.kind,
+            Kind::Table
+                | Kind::PartitionedTable
+                | Kind::View
+                | Kind::MaterializedView
+                | Kind::CompositeType
+                | Kind::Index
+                | Kind::PartitionedIndex
+                | Kind::ForeignTable
+        ) {
+            return Err(crate::sql::eval::with_detail(
+                sql_err!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot rename columns of relation \"{}\"",
+                    name.name
+                ),
+                format_args!(
+                    "This operation is not supported for {}.",
+                    relation.kind.plural()
+                ),
+            ));
+        }
+        if relation.system {
+            return Err(system_catalog_error(name.name));
+        }
+        if relation.kind.is_index() {
+            return Err(index_column_rename_error(name.name));
+        }
+    } else {
+        if relation.system {
+            return Err(system_catalog_error(name.name));
+        }
+        if relation.kind != Kind::CompositeType {
+            return Err(sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"{}\" is not a composite type",
+                name.name
+            ));
+        }
+    }
+    Ok(if relation.kind == Kind::CompositeType {
+        AlterTypeTarget::Type
+    } else {
+        AlterTypeTarget::RelationColumn
+    })
+}
+
 pub fn alter_type(
     storage: &Storage,
     wal: &Wal,
@@ -72399,6 +72714,21 @@ fn alter_composite_type(
                     altered.name.as_str()
                 ));
             };
+            // Dropping an attribute drops its comment, as for a table column.
+            if let Err(error) = stage_comment(
+                storage,
+                wal,
+                txn,
+                CommentIdentity {
+                    class: crate::storage::CommentClass::Type,
+                    schema: altered.schema,
+                    name: altered.name,
+                    subid: u32::from(altered.fields[index].attribute_number),
+                },
+                None,
+            ) {
+                return sql_fail(error);
+            }
             altered.fields[index].dropped = true;
             altered.fields[index].not_null = false;
             altered.fields[index].user_type = None;
@@ -81931,35 +82261,12 @@ fn cluster_tables(
         if let Err(error) = rebuild_table_index_keys(storage, txn.txid, table, arena) {
             return sql_fail(error);
         }
-        if verbose {
-            // pos3ql keeps no dead row versions to remove; pages are those
-            // PostgreSQL would pack the rows into.
-            let (rows, pages) = match storage.relation_rows_and_pages(table, txn.txid, arena) {
-                Ok(counts) => counts,
-                Err(error) => return sql_fail(error),
-            };
-            crate::sql::eval::stash_diagnostic(
-                Some(crate::sql::eval::DiagnosticText::copy(
-                    stack_format!(
-                        192,
-                        "0 dead row versions cannot be removed yet.\n{}.",
-                        usage.show().as_str()
-                    )
-                    .as_str(),
-                )),
-                None,
-            );
-            responder.info(
-                sqlstate::SUCCESSFUL_COMPLETION,
-                stack_format!(
-                    256,
-                    "\"{}\": found 0 removable, {} nonremovable row versions in {} pages",
-                    qualified.as_str(),
-                    rows,
-                    pages
-                )
-                .as_str(),
-            )?;
+        if verbose
+            && let Err(error) = maintenance_reports::rewrite_finished(
+                storage, responder, table, txn.txid, &usage, arena,
+            )?
+        {
+            return sql_fail(error);
         }
     }
     responder.command_complete("CLUSTER")?;
@@ -116724,6 +117031,7 @@ fn alter_table_other_relation(
                 responder,
                 "ALTER TABLE",
             ),
+            [AlterAction::RenameColumn { .. }] => sql_fail(index_column_rename_error(name)),
             actions => {
                 match require_alter_actions_supported(actions, AlterRelationKind::Index, name) {
                     Err(error) => sql_fail(error),

@@ -863,9 +863,18 @@ fn maintainable_targets<'t>(
     txid: u32,
     verb: MaintenanceVerb,
     analyze: bool,
+    verbose: bool,
     responder: &mut Responder,
 ) -> Result<Result<([ast::MaintenanceTarget<'t>; 64], usize), SqlError>, WireFull> {
     use crate::sql::catalog::RelationKind as Kind;
+    // A database-wide command also processes the built-in catalogs, which
+    // pos3ql derives when read and has nothing to report for.
+    if verbose && targets.is_empty() {
+        return Ok(Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "VERBOSE report of every relation in the database is not supported"
+        )));
+    }
     let mut kept = [ast::MaintenanceTarget {
         table: ast::QualName::bare(""),
         columns: &[],
@@ -904,6 +913,13 @@ fn maintainable_targets<'t>(
             }
             if relation.oid < crate::storage::FIRST_NORMAL_OBJECT_ID || relation.kind == Kind::Toast
             {
+                if verbose {
+                    return Ok(Err(sql_err!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "VERBOSE report of built-in or TOAST relation \"{}\" is not supported",
+                        target.table.name
+                    )));
+                }
                 if analyze {
                     return Ok(Err(sql_err!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
@@ -12096,180 +12112,227 @@ impl Engine {
         })
     }
 
-    /// ANALYZE of `targets`; without VACUUM (`measure_indexes`) it also
-    /// counts each table's indexes, as `do_analyze_rel` does.
+    /// The tables a VACUUM or ANALYZE of `targets` processes, in
+    /// PostgreSQL's order: every table this session sees, or each target
+    /// and, unless ONLY, its descendants. Each comes with the columns its
+    /// target names.
+    fn visit_maintenance_targets<'t>(
+        &mut self,
+        targets: &[ast::MaintenanceTarget<'t>],
+        txid: u32,
+        mut visit: impl FnMut(&mut Self, usize, &'t [&'t str]) -> Result<Result<(), SqlError>, WireFull>,
+    ) -> Result<Result<(), SqlError>, WireFull> {
+        if targets.is_empty() {
+            let _maintenance = match exec::MaintenancePath::enter(&self.shared.storage, txid) {
+                Ok(path) => path,
+                Err(error) => return Ok(Err(error)),
+            };
+            for slot in 0..self.shared.storage.table_count() {
+                if self.shared.storage.table_slot_visible_to(slot, txid)
+                    && self
+                        .shared
+                        .storage
+                        .relation_visible_to_current_session(slot, txid)
+                    && let Err(error) = visit(self, slot, &[])?
+                {
+                    return Ok(Err(error));
+                }
+            }
+            return Ok(Ok(()));
+        }
+        for target in targets {
+            let root = match exec::resolve_utility_table(&self.shared.storage, &target.table, txid)
+            {
+                Ok(root) => root,
+                Err(error) => return Ok(Err(error)),
+            };
+            let _maintenance = match exec::MaintenancePath::enter(&self.shared.storage, txid) {
+                Ok(path) => path,
+                Err(error) => return Ok(Err(error)),
+            };
+            for slot in 0..self.shared.storage.table_count() {
+                if self.shared.storage.table_slot_visible_to(slot, txid)
+                    && self
+                        .shared
+                        .storage
+                        .relation_visible_to_current_session(slot, txid)
+                    && (slot == root
+                        || (target.inheritance == ast::RelationInheritance::Descendants
+                            && self.shared.storage.relation_descends_from(slot, root, txid)))
+                    && let Err(error) = visit(self, slot, target.columns)?
+                {
+                    return Ok(Err(error));
+                }
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    /// ANALYZE of `targets`, each table reported as it is done when
+    /// `verbose`. Without VACUUM (`measure_indexes`) it also counts each
+    /// table's indexes, as `do_analyze_rel` does.
     fn analyze_targets(
         &mut self,
         targets: &[ast::MaintenanceTarget<'_>],
         txn: &mut TxnState,
-        measure_indexes: bool,
         locking: MaintenanceLocking,
-    ) -> Result<u64, SqlError> {
-        self.validate_maintenance_targets(targets, txn.txid)?;
-        let _snapshot = self.shared.storage.analyze_snapshot();
-        let mut total_rows = 0u64;
-        if targets.is_empty() {
-            let _maintenance = exec::MaintenancePath::enter(&self.shared.storage, txn.txid)?;
-            for slot in 0..self.shared.storage.table_count() {
-                if self.shared.storage.table_slot_visible_to(slot, txn.txid)
-                    && self
-                        .shared
-                        .storage
-                        .relation_visible_to_current_session(slot, txn.txid)
-                    && self.maintenance_permitted(slot, txn.txid)
-                    && self.maintenance_lock_available(
-                        slot,
-                        txn.txid,
-                        locking,
-                        ast::TableLockMode::ShareUpdateExclusive,
-                    )?
-                {
-                    txn.record_statistics(slot as u32)?;
-                    self.work.reset();
-                    let started = datetime::now_micros();
-                    let previous = self.shared.storage.table_statistics(slot, txn.txid);
-                    let indexes = exec::analyze_indexes::AnalyzedIndexes::of_table(
-                        &self.shared.storage,
-                        slot,
-                        txn.txid,
-                        guc::default_statistics_target(),
-                        &self.work,
-                    )?;
-                    let members =
-                        analyzed_members(&self.shared.storage, slot, txn.txid, &self.work)?;
-                    let statistics = self.shared.storage.analyze_table(
-                        slot,
-                        txn.txid,
-                        &[],
-                        guc::default_statistics_target(),
-                        &indexes,
-                        members,
-                        &self.work,
-                    )?;
-                    drop(indexes);
-                    if measure_indexes {
-                        exec::measure_index_counts(
-                            &self.shared.storage,
-                            slot,
-                            txn.txid,
-                            exec::IndexSelection::All,
-                            exec::IndexMeasurement::Analyze {
-                                rows: statistics.rows,
-                            },
-                            &self.work,
-                        )?;
-                    }
-                    if statistics.relation_estimates_changed(&previous) {
-                        txn.record_statistics_plan_change(&self.shared.storage, slot as u32);
-                    }
-                    self.shared.storage.record_relation_analyze(
-                        self.shared.storage.select_relation(slot),
-                        statistics.rows,
-                        datetime::now_micros().saturating_sub(started).max(0) as u64,
-                    );
-                    total_rows = total_rows.saturating_add(statistics.rows);
-                    exec::analyze_extended_statistics(
-                        &self.shared.storage,
-                        txn,
-                        slot,
-                        &[],
-                        &mut self.work,
-                    )?;
-                }
-            }
-            return Ok(total_rows);
+        verbose: bool,
+        responder: &mut Responder,
+    ) -> Result<Result<(), SqlError>, WireFull> {
+        if let Err(error) = self.validate_maintenance_targets(targets, txn.txid) {
+            return Ok(Err(error));
         }
-        for target in targets {
-            let root = exec::resolve_utility_table(&self.shared.storage, &target.table, txn.txid)?;
-            let _maintenance = exec::MaintenancePath::enter(&self.shared.storage, txn.txid)?;
-            for slot in 0..self.shared.storage.table_count() {
-                if !self.shared.storage.table_slot_visible_to(slot, txn.txid)
-                    || !self
-                        .shared
-                        .storage
-                        .relation_visible_to_current_session(slot, txn.txid)
-                    || (slot != root
-                        && (target.inheritance == ast::RelationInheritance::Only
-                            || !self
-                                .shared
-                                .storage
-                                .relation_descends_from(slot, root, txn.txid)))
-                    || !self.maintenance_permitted(slot, txn.txid)
-                    || !self.maintenance_lock_available(
-                        slot,
-                        txn.txid,
-                        locking,
-                        ast::TableLockMode::ShareUpdateExclusive,
-                    )?
-                {
+        let _snapshot = self.shared.storage.analyze_snapshot();
+        let txid = txn.txid;
+        self.visit_maintenance_targets(targets, txid, |session, slot, columns| {
+            match session.maintenance_lock_available(
+                slot,
+                txid,
+                locking,
+                ast::TableLockMode::ShareUpdateExclusive,
+            ) {
+                Ok(true) if session.maintenance_permitted(slot, txid) => {
+                    session.analyze_slot(slot, columns, txn, true, verbose, responder)
+                }
+                Ok(_) => Ok(Ok(())),
+                Err(error) => Ok(Err(error)),
+            }
+        })
+    }
+
+    /// ANALYZE of the table in `slot`: its `columns`, or every column. When
+    /// `verbose` it reports the analysis as PostgreSQL's `do_analyze_rel`
+    /// does: a table with inheritance children is analyzed alone and then
+    /// with its tree, a partitioned table only with its tree.
+    fn analyze_slot(
+        &mut self,
+        slot: usize,
+        columns: &[&str],
+        txn: &mut TxnState,
+        measure_indexes: bool,
+        verbose: bool,
+        responder: &mut Responder,
+    ) -> Result<Result<(), SqlError>, WireFull> {
+        let usage = exec::resource_usage::ResourceUsage::start();
+        if let Err(error) = self.analyze_table_statistics(slot, columns, txn, measure_indexes) {
+            return Ok(Err(error));
+        }
+        if !verbose {
+            return Ok(Ok(()));
+        }
+        let txid = txn.txid;
+        let storage = &self.shared.storage;
+        let measure = |slot| {
+            exec::maintenance_reports::AnalyzedTable::measure(storage, slot, txid, &self.work)
+        };
+        let target = guc::default_statistics_target();
+        let partitioned = storage.table_def(slot, txid).partition.is_partitioned();
+        let member = |child: usize| {
+            child != slot
+                && storage.table_slot_visible_to(child, txid)
+                && storage.relation_visible_to_current_session(child, txid)
+                && storage.relation_descends_from(child, slot, txid)
+        };
+        if !partitioned {
+            let table = match measure(slot) {
+                Ok(table) => table,
+                Err(error) => return Ok(Err(error)),
+            };
+            exec::maintenance_reports::analysis_started(storage, responder, slot, txid, false)?;
+            exec::maintenance_reports::analysis_sampled(storage, responder, &table, txid, target)?;
+            exec::maintenance_reports::analysis_finished(storage, responder, slot, txid, &usage)?;
+        }
+        // PostgreSQL analyzes the tree of a table that has children
+        // (`relhassubclass`); a partitioned table without partitions has
+        // nothing to analyze.
+        if (0..storage.table_count()).any(member) {
+            exec::maintenance_reports::analysis_started(storage, responder, slot, txid, true)?;
+            for child in
+                core::iter::once(slot).chain((0..storage.table_count()).filter(|&c| member(c)))
+            {
+                if storage.table_def(child, txid).partition.is_partitioned() {
                     continue;
                 }
-                let definition = self.shared.storage.table_def(slot, txn.txid);
-                let mut selected = [0usize; crate::storage::MAX_COLUMNS];
-                let mut selected_count = 0usize;
-                for column in target.columns {
-                    selected[selected_count] = definition
-                        .columns()
-                        .iter()
-                        .position(|metadata| metadata.name.as_str() == *column)
-                        .expect("maintenance targets were validated");
-                    selected_count += 1;
-                }
-                drop(definition);
-                txn.record_statistics(slot as u32)?;
-                self.work.reset();
-                let started = datetime::now_micros();
-                let previous = self.shared.storage.table_statistics(slot, txn.txid);
-                let indexes = exec::analyze_indexes::AnalyzedIndexes::of_table(
-                    &self.shared.storage,
-                    slot,
-                    txn.txid,
-                    guc::default_statistics_target(),
-                    &self.work,
-                )?;
-                let members = analyzed_members(&self.shared.storage, slot, txn.txid, &self.work)?;
-                let statistics = self.shared.storage.analyze_table(
-                    slot,
-                    txn.txid,
-                    &selected[..selected_count],
-                    guc::default_statistics_target(),
-                    &indexes,
-                    members,
-                    &self.work,
-                );
-                drop(indexes);
-                let statistics = statistics?;
-                if measure_indexes {
-                    exec::measure_index_counts(
-                        &self.shared.storage,
-                        slot,
-                        txn.txid,
-                        exec::IndexSelection::All,
-                        exec::IndexMeasurement::Analyze {
-                            rows: statistics.rows,
-                        },
-                        &self.work,
+                let table = match measure(child) {
+                    Ok(table) => table,
+                    Err(error) => return Ok(Err(error)),
+                };
+                if table.pages > 0 {
+                    exec::maintenance_reports::analysis_sampled(
+                        storage, responder, &table, txid, target,
                     )?;
                 }
-                if statistics.relation_estimates_changed(&previous) {
-                    txn.record_statistics_plan_change(&self.shared.storage, slot as u32);
-                }
-                self.shared.storage.record_relation_analyze(
-                    self.shared.storage.select_relation(slot),
-                    statistics.rows,
-                    datetime::now_micros().saturating_sub(started).max(0) as u64,
-                );
-                total_rows = total_rows.saturating_add(statistics.rows);
-                exec::analyze_extended_statistics(
-                    &self.shared.storage,
-                    txn,
-                    slot,
-                    &selected[..selected_count],
-                    &mut self.work,
-                )?;
             }
+            exec::maintenance_reports::analysis_finished(storage, responder, slot, txid, &usage)?;
         }
-        Ok(total_rows)
+        Ok(Ok(()))
+    }
+
+    /// Gathers and records the statistics of the table in `slot`.
+    fn analyze_table_statistics(
+        &mut self,
+        slot: usize,
+        columns: &[&str],
+        txn: &mut TxnState,
+        measure_indexes: bool,
+    ) -> Result<(), SqlError> {
+        let definition = self.shared.storage.table_def(slot, txn.txid);
+        let mut selected = [0usize; crate::storage::MAX_COLUMNS];
+        let mut selected_count = 0usize;
+        for column in columns {
+            selected[selected_count] = definition
+                .columns()
+                .iter()
+                .position(|metadata| metadata.name.as_str() == *column)
+                .expect("maintenance targets were validated");
+            selected_count += 1;
+        }
+        drop(definition);
+        let selected = &selected[..selected_count];
+        txn.record_statistics(slot as u32)?;
+        self.work.reset();
+        let started = datetime::now_micros();
+        let previous = self.shared.storage.table_statistics(slot, txn.txid);
+        let indexes = exec::analyze_indexes::AnalyzedIndexes::of_table(
+            &self.shared.storage,
+            slot,
+            txn.txid,
+            guc::default_statistics_target(),
+            &self.work,
+        )?;
+        let members = analyzed_members(&self.shared.storage, slot, txn.txid, &self.work)?;
+        let statistics = self.shared.storage.analyze_table(
+            slot,
+            txn.txid,
+            selected,
+            guc::default_statistics_target(),
+            &indexes,
+            members,
+            &self.work,
+        );
+        drop(indexes);
+        let statistics = statistics?;
+        if measure_indexes {
+            exec::measure_index_counts(
+                &self.shared.storage,
+                slot,
+                txn.txid,
+                exec::IndexSelection::All,
+                exec::IndexMeasurement::Analyze {
+                    rows: statistics.rows,
+                },
+                &self.work,
+            )?;
+        }
+        if statistics.relation_estimates_changed(&previous) {
+            txn.record_statistics_plan_change(&self.shared.storage, slot as u32);
+        }
+        self.shared.storage.record_relation_analyze(
+            self.shared.storage.select_relation(slot),
+            statistics.rows,
+            datetime::now_micros().saturating_sub(started).max(0) as u64,
+        );
+        exec::analyze_extended_statistics(&self.shared.storage, txn, slot, selected, &mut self.work)
     }
 
     /// A partitioned table has no storage: VACUUM processes its partitions
@@ -12284,16 +12347,17 @@ impl Engine {
     }
 
     /// VACUUM's in-place counts of the table in slot `slot` and of its
-    /// indexes. Indexes are vacuumed, and recounted, only when dead rows
-    /// left entries to remove on at least 2% of the table's pages
-    /// (`BYPASS_THRESHOLD_PAGES`), or always or never as `INDEX_CLEANUP`
-    /// asks; VACUUM FULL rebuilt them already.
+    /// indexes, and what it did with the dead rows. Indexes are vacuumed,
+    /// and recounted, only when dead rows left entries to remove on at least
+    /// 2% of the table's pages (`BYPASS_THRESHOLD_PAGES`), or always or
+    /// never as `INDEX_CLEANUP` asks; VACUUM FULL rebuilt them already.
     fn vacuum_relation_counts(
         &mut self,
         slot: usize,
         txid: u32,
         options: ast::VacuumOptions,
-    ) -> Result<(), SqlError> {
+    ) -> Result<exec::maintenance_reports::VacuumOutcome, SqlError> {
+        use exec::maintenance_reports::IndexVacuum;
         let dead = self
             .shared
             .storage
@@ -12314,87 +12378,148 @@ impl Engine {
             ast::IndexCleanup::On => true,
             ast::IndexCleanup::Off => false,
         };
-        if !options.full && dead != 0 && vacuum_indexes {
-            exec::measure_index_counts(
-                &self.shared.storage,
-                slot,
-                txid,
-                exec::IndexSelection::All,
-                exec::IndexMeasurement::Vacuum,
-                &self.work,
-            )?;
-        }
-        Ok(())
+        let indexes = if dead == 0 {
+            IndexVacuum::NotNeeded
+        } else if !vacuum_indexes {
+            IndexVacuum::Bypassed
+        } else {
+            if !options.full {
+                exec::measure_index_counts(
+                    &self.shared.storage,
+                    slot,
+                    txid,
+                    exec::IndexSelection::All,
+                    exec::IndexMeasurement::Vacuum,
+                    &self.work,
+                )?;
+            }
+            IndexVacuum::Vacuumed
+        };
+        Ok(exec::maintenance_reports::VacuumOutcome {
+            removed: dead,
+            indexes: if options.index_cleanup == ast::IndexCleanup::Off {
+                IndexVacuum::Bypassed
+            } else {
+                indexes
+            },
+        })
     }
 
-    fn record_vacuum_targets(
-        &mut self,
-        targets: &[ast::MaintenanceTarget<'_>],
-        txid: u32,
-        options: ast::VacuumOptions,
-        locking: MaintenanceLocking,
-        elapsed_micros: u64,
-    ) -> Result<(), SqlError> {
-        if targets.is_empty() {
-            for slot in 0..self.shared.storage.table_count() {
-                self.vacuum_slot(slot, txid, options, locking, elapsed_micros)?;
-            }
-            return Ok(());
-        }
-        for target in targets {
-            let root = exec::resolve_utility_table(&self.shared.storage, &target.table, txid)?;
-            for slot in 0..self.shared.storage.table_count() {
-                if slot == root
-                    || (target.inheritance == ast::RelationInheritance::Descendants
-                        && self.shared.storage.relation_descends_from(slot, root, txid))
-                {
-                    self.vacuum_slot(slot, txid, options, locking, elapsed_micros)?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// VACUUM of the table in slot `slot`, when it is one this session may
-    /// vacuum and, under SKIP_LOCKED, its lock is free.
+    /// VACUUM of the table in slot `slot` and, with ANALYZE, its analysis,
+    /// when it is one this session may vacuum and, under SKIP_LOCKED, its
+    /// lock is free. A partitioned table has no storage of its own to
+    /// vacuum; PROCESS_MAIN false vacuums only the TOAST table.
+    #[expect(clippy::too_many_arguments)]
     fn vacuum_slot(
         &mut self,
         slot: usize,
-        txid: u32,
+        columns: &[&str],
+        txn: &mut TxnState,
         options: ast::VacuumOptions,
         locking: MaintenanceLocking,
-        elapsed_micros: u64,
-    ) -> Result<(), SqlError> {
+        started: i64,
+        responder: &mut Responder,
+    ) -> Result<Result<(), SqlError>, WireFull> {
+        use exec::maintenance_reports as report;
+        let txid = txn.txid;
         let mode = if options.full {
             ast::TableLockMode::AccessExclusive
         } else {
             ast::TableLockMode::ShareUpdateExclusive
         };
-        if !(self.shared.storage.table_slot_visible_to(slot, txid)
-            && self
-                .shared
-                .storage
-                .relation_visible_to_current_session(slot, txid)
-            && self.maintenance_permitted(slot, txid)
-            && self.vacuums_storage(slot, txid)
-            && self.maintenance_lock_available(slot, txid, locking, mode)?)
-        {
-            return Ok(());
+        match self.maintenance_lock_available(slot, txid, locking, mode) {
+            Ok(true) if self.maintenance_permitted(slot, txid) => {}
+            Ok(_) => return Ok(Ok(())),
+            Err(error) => return Ok(Err(error)),
         }
-        self.work.reset();
-        if options.full {
-            // VACUUM FULL rebuilds the table's indexes.
-            exec::rebuild_table_index_keys(&self.shared.storage, txid, slot, &self.work)?;
+        let usage = exec::resource_usage::ResourceUsage::start();
+        let verbose = options.verbose;
+        if !self.vacuums_storage(slot, txid) {
+        } else if !options.process_main {
+            if verbose && options.process_toast {
+                report::toast_vacuumed(&self.shared.storage, responder, slot, txid, false, &usage)?;
+            }
+        } else if options.full {
+            if verbose {
+                report::rewrite_started(&self.shared.storage, responder, slot, txid)?;
+            }
             self.work.reset();
+            // VACUUM FULL rebuilds the table's indexes.
+            let rebuilt =
+                exec::rebuild_table_index_keys(&self.shared.storage, txid, slot, &self.work)
+                    .and_then(|()| {
+                        self.work.reset();
+                        self.vacuum_relation_counts(slot, txid, options)
+                    })
+                    .and_then(|_| self.shared.storage.vacuum_relation_index_hint(slot));
+            if let Err(error) = rebuilt {
+                return Ok(Err(error));
+            }
+            if verbose
+                && let Err(error) = report::rewrite_finished(
+                    &self.shared.storage,
+                    responder,
+                    slot,
+                    txid,
+                    &usage,
+                    &self.work,
+                )?
+            {
+                return Ok(Err(error));
+            }
+        } else {
+            if verbose {
+                report::vacuum_started(
+                    &self.shared.storage,
+                    responder,
+                    slot,
+                    txid,
+                    options.aggressive,
+                )?;
+            }
+            self.work.reset();
+            let outcome =
+                match self
+                    .vacuum_relation_counts(slot, txid, options)
+                    .and_then(|outcome| {
+                        self.shared.storage.vacuum_relation_index_hint(slot)?;
+                        Ok(outcome)
+                    }) {
+                    Ok(outcome) => outcome,
+                    Err(error) => return Ok(Err(error)),
+                };
+            self.shared.storage.record_relation_vacuum(
+                self.shared.storage.select_relation(slot),
+                datetime::now_micros().saturating_sub(started).max(0) as u64,
+            );
+            if verbose {
+                if let Err(error) = report::vacuum_finished(
+                    &self.shared.storage,
+                    responder,
+                    slot,
+                    txid,
+                    outcome,
+                    &usage,
+                    &self.work,
+                )? {
+                    return Ok(Err(error));
+                }
+                if options.process_toast {
+                    report::toast_vacuumed(
+                        &self.shared.storage,
+                        responder,
+                        slot,
+                        txid,
+                        outcome.indexes == report::IndexVacuum::Bypassed,
+                        &usage,
+                    )?;
+                }
+            }
         }
-        self.vacuum_relation_counts(slot, txid, options)?;
-        self.shared.storage.vacuum_relation_index_hint(slot)?;
-        if !options.full {
-            self.shared
-                .storage
-                .record_relation_vacuum(self.shared.storage.select_relation(slot), elapsed_micros);
+        if options.analyze {
+            return self.analyze_slot(slot, columns, txn, false, verbose, responder);
         }
-        Ok(())
+        Ok(Ok(()))
     }
 
     pub(crate) fn execute_checkpoint_statement(
@@ -12502,6 +12627,7 @@ impl Engine {
             txn.txid,
             MaintenanceVerb::Vacuum,
             options.analyze,
+            options.verbose,
             responder,
         )? {
             Ok(named) => named,
@@ -12526,36 +12652,56 @@ impl Engine {
         if let Err(error) = self.warn_maintenance_denials(targets, txn.txid, "vacuum", responder)? {
             return Ok(Err(error));
         }
+        // A partitioned table has no storage of its own (`expand_vacuum_rel`).
+        for target in targets
+            .iter()
+            .filter(|target| target.inheritance == ast::RelationInheritance::Only)
+        {
+            let partitioned =
+                exec::resolve_utility_table(&self.shared.storage, &target.table, txn.txid)
+                    .is_ok_and(|slot| {
+                        self.shared
+                            .storage
+                            .table_def(slot, txn.txid)
+                            .partition
+                            .is_partitioned()
+                    });
+            if partitioned {
+                responder.warning(
+                    sqlstate::WARNING,
+                    stack_format!(
+                        160,
+                        "VACUUM ONLY of partitioned table \"{}\" has no effect",
+                        target.table.name
+                    )
+                    .as_str(),
+                )?;
+            }
+        }
         if locking == MaintenanceLocking::Held
             && let Err(error) = self.lock_maintenance_targets(targets, txn.txid, mode)
         {
             return Ok(Err(error));
         }
-        let validation = if options.analyze {
-            self.analyze_targets(targets, txn, false, locking)
-                .map(|_| ())
-        } else {
-            self.validate_maintenance_targets(targets, txn.txid)
-        };
-        if let Err(error) = validation {
+        if let Err(error) = self.validate_maintenance_targets(targets, txn.txid) {
             return Ok(Err(error));
         }
-        // PROCESS_MAIN false leaves the tables themselves unvacuumed.
-        if options.process_main {
-            if self.publisher().ckpt.is_some()
-                && let Err(error) = self.checkpoint()
-            {
-                return Ok(Err(error));
-            }
-            if let Err(error) = self.record_vacuum_targets(
-                targets,
-                txn.txid,
-                options,
-                locking,
-                datetime::now_micros().saturating_sub(started).max(0) as u64,
-            ) {
-                return Ok(Err(error));
-            }
+        // VACUUM reclaims space when the checkpoint compacts the store.
+        if options.process_main
+            && self.publisher().ckpt.is_some()
+            && let Err(error) = self.checkpoint()
+        {
+            return Ok(Err(error));
+        }
+        let _snapshot = options
+            .analyze
+            .then(|| self.shared.storage.analyze_snapshot());
+        if let Err(error) =
+            self.visit_maintenance_targets(targets, txn.txid, |session, slot, columns| {
+                session.vacuum_slot(slot, columns, txn, options, locking, started, responder)
+            })?
+        {
+            return Ok(Err(error));
         }
         responder.command_complete("VACUUM")?;
         Ok(Ok(()))
@@ -12579,6 +12725,7 @@ impl Engine {
             txn.txid,
             MaintenanceVerb::Analyze,
             true,
+            options.verbose,
             responder,
         )? {
             Ok(named) => named,
@@ -12619,7 +12766,9 @@ impl Engine {
         {
             return Ok(Err(error));
         }
-        if let Err(error) = self.analyze_targets(targets, txn, true, locking) {
+        if let Err(error) =
+            self.analyze_targets(targets, txn, locking, options.verbose, responder)?
+        {
             return Ok(Err(error));
         }
         responder.command_complete("ANALYZE")?;
@@ -28102,15 +28251,46 @@ impl Engine {
                 fields,
                 responder,
             ),
-            Stmt::AlterType { name, action } => exec::alter_type(
-                &self.shared.storage,
-                &self.shared.wal,
-                txn,
-                name,
-                action,
-                arena,
-                responder,
-            ),
+            Stmt::AlterType { name, action } => {
+                match exec::alter_type_target(&self.shared.storage, name, action, txn.txid) {
+                    Err(error) => Ok(Err(error)),
+                    Ok(exec::AlterTypeTarget::Type) => exec::alter_type(
+                        &self.shared.storage,
+                        &self.shared.wal,
+                        txn,
+                        name,
+                        action,
+                        arena,
+                        responder,
+                    ),
+                    Ok(exec::AlterTypeTarget::RelationColumn) => {
+                        let ast::AlterTypeAction::RenameAttribute { from, to } = *action else {
+                            unreachable!("only RENAME ATTRIBUTE reaches a relation's column");
+                        };
+                        let renamed = responder.without_command_complete(|responder| {
+                            exec::alter_table(
+                                &self.shared.storage,
+                                &self.shared.wal,
+                                txn,
+                                &mut self.dml_scratch,
+                                &ast::AlterTable {
+                                    table: *name,
+                                    if_exists: false,
+                                    only: false,
+                                    actions: &[ast::AlterAction::RenameColumn { from, to }],
+                                },
+                                arena,
+                                guc.seq_session(),
+                                responder,
+                            )
+                        })?;
+                        if renamed.is_ok() {
+                            responder.command_complete("ALTER TYPE")?;
+                        }
+                        Ok(renamed)
+                    }
+                }
+            }
             Stmt::DropType {
                 names,
                 if_exists,

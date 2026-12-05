@@ -1356,6 +1356,23 @@ fn comment_reference(
                 .find_schema_visible(name.as_str(), txid)
                 .ok_or_else(graph_full)?,
         )),
+        CommentClass::Type if subid != 0 => {
+            let slot = storage
+                .composite_slot(schema.as_str(), name.as_str(), txid)
+                .ok_or_else(graph_full)?;
+            let attnum = u16::try_from(subid).map_err(|_| graph_full())?;
+            let field = storage
+                .composite_for(slot, txid)
+                .active_fields_for(txid)
+                .find(|field| field.attribute_number == attnum)
+                .map(|field| field.name)
+                .ok_or_else(graph_full)?;
+            EventObjectRef::RelationColumn {
+                relation: ObjectRef::Composite(slot),
+                attnum,
+                name: field,
+            }
+        }
         CommentClass::Type => {
             if let Some(slot) = storage.domain_slot(schema.as_str(), name.as_str(), txid) {
                 EventObjectRef::Primary(ObjectRef::Domain(slot))

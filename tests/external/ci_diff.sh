@@ -1741,15 +1741,17 @@ reset_user_relations() { # host port
     reset_exec "$1" "$2" "$drop IF EXISTS \"$schema\".\"$relation\" CASCADE"
   done <<<"$rows"
 }
-# Schemas, standalone types, public collations, foreign-data wrappers and
-# roles a fixture leaves behind would otherwise collide with a later fixture's
-# (or a later run's on a reused reference cluster) objects of the same name.
+# Schemas, standalone types, public collations and operator families (which
+# outlive a dropped operator class), foreign-data wrappers and roles a fixture
+# leaves behind would otherwise collide with a later fixture's (or a later
+# run's on a reused reference cluster) objects of the same name. The public
+# schema gets back its shipped comment.
 # Only roles created after the run's first reset (OIDs above its baseline) are
 # dropped, so roles that predate the run on a shared reference server survive;
 # pos3ql servers are disposable, so every role it did not bootstrap is dropped.
 reset_user_objects() { # host port role-baseline
   local statement rows
-  rows=$(reset_rows "$1" "$2" "SELECT 'DROP FOREIGN DATA WRAPPER IF EXISTS ' || quote_ident(fdwname) || ' CASCADE' FROM pg_foreign_data_wrapper UNION ALL SELECT 'DROP SCHEMA IF EXISTS ' || quote_ident(nspname) || ' CASCADE' FROM pg_namespace WHERE nspname NOT IN ('public', 'information_schema') AND nspname NOT LIKE 'pg\\_%' UNION ALL SELECT 'DROP TYPE IF EXISTS ' || quote_ident(n.nspname) || '.' || quote_ident(t.typname) || ' CASCADE' FROM pg_type AS t JOIN pg_namespace AS n ON n.oid = t.typnamespace WHERE n.nspname = 'public' AND t.typtype IN ('c', 'd', 'e', 'r') AND (t.typrelid = 0 OR (SELECT c.relkind FROM pg_class AS c WHERE c.oid = t.typrelid) = 'c') UNION ALL SELECT 'DROP COLLATION IF EXISTS ' || quote_ident(n.nspname) || '.' || quote_ident(c.collname) || ' CASCADE' FROM pg_collation AS c JOIN pg_namespace AS n ON n.oid = c.collnamespace WHERE n.nspname = 'public' UNION ALL SELECT 'DROP OWNED BY ' || quote_ident(rolname) || ' CASCADE; DROP ROLE IF EXISTS ' || quote_ident(rolname) FROM pg_roles WHERE oid > $3 AND rolname <> current_user") || exit 1
+  rows=$(reset_rows "$1" "$2" "SELECT 'DROP FOREIGN DATA WRAPPER IF EXISTS ' || quote_ident(fdwname) || ' CASCADE' FROM pg_foreign_data_wrapper UNION ALL SELECT 'DROP SCHEMA IF EXISTS ' || quote_ident(nspname) || ' CASCADE' FROM pg_namespace WHERE nspname NOT IN ('public', 'information_schema') AND nspname NOT LIKE 'pg\\_%' UNION ALL SELECT 'DROP TYPE IF EXISTS ' || quote_ident(n.nspname) || '.' || quote_ident(t.typname) || ' CASCADE' FROM pg_type AS t JOIN pg_namespace AS n ON n.oid = t.typnamespace WHERE n.nspname = 'public' AND t.typtype IN ('c', 'd', 'e', 'r') AND (t.typrelid = 0 OR (SELECT c.relkind FROM pg_class AS c WHERE c.oid = t.typrelid) = 'c') UNION ALL SELECT 'DROP COLLATION IF EXISTS ' || quote_ident(n.nspname) || '.' || quote_ident(c.collname) || ' CASCADE' FROM pg_collation AS c JOIN pg_namespace AS n ON n.oid = c.collnamespace WHERE n.nspname = 'public' UNION ALL SELECT 'DROP OPERATOR FAMILY IF EXISTS public.' || quote_ident(f.opfname) || ' USING ' || quote_ident(a.amname) || ' CASCADE' FROM pg_opfamily AS f JOIN pg_am AS a ON a.oid = f.opfmethod WHERE f.opfnamespace = 'public'::regnamespace UNION ALL SELECT 'COMMENT ON SCHEMA public IS ''standard public schema''' UNION ALL SELECT 'DROP OWNED BY ' || quote_ident(rolname) || ' CASCADE; DROP ROLE IF EXISTS ' || quote_ident(rolname) FROM pg_roles WHERE oid > $3 AND rolname <> current_user") || exit 1
   while IFS= read -r statement; do
     [[ -z "$statement" ]] && continue
     reset_exec "$1" "$2" "$statement"

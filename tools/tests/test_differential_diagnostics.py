@@ -315,6 +315,32 @@ class DifferentialDiagnosticsTests(unittest.TestCase):
             record('clustering "s.t" using <scan>', "d")["message"],
             record('clustering "s.u" using index scan on "u_pkey"', "d")["message"])
 
+    def test_vacuum_and_analyze_reports_mask_their_figures_but_not_names(self):
+        def message(text):
+            stderr = "".join(
+                f"psql:v.sql:1: INFO:  00000: {line}\n" if index == 0 else f"{line}\n"
+                for index, line in enumerate(text.split("\n")))
+            return DIAGNOSTICS.normalize_diagnostics(
+                stderr, "full", {}, input_diagnostics="verbose")[0]["message"]
+        vacuum = ('finished vacuuming "db.public.t1": index scans: {}\n'
+                  "tuples: {} removed, 20 remain, 0 are dead but not yet removable\n"
+                  "{}system usage: CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.01 s")
+        frozen = "new relfrozenxid: 14729, which is 1 XIDs ahead of previous value\n"
+        self.assertEqual(message(vacuum.format(0, 0, frozen)), message(vacuum.format(1, 10, "")))
+        self.assertNotEqual(message(vacuum.format(0, 0, "")),
+                            message(vacuum.format(0, 0, "").replace("t1", "t2")))
+        scanned = ('"t1": scanned {} of {} pages, containing 20 live rows and 0 dead rows; '
+                   "20 rows in sample, 20 estimated total rows")
+        self.assertEqual(message(scanned.format(1, 1)), message(scanned.format(0, 0)))
+        self.assertNotEqual(message(scanned.format(1, 1)),
+                            message(scanned.format(1, 1).replace("t1", "t2")))
+        toast = 'finished vacuuming "db.pg_toast.pg_toast_{}": index scans: 0'
+        self.assertEqual(message(toast.format(16390)), message(toast.format(24577)))
+        start = 'vacuuming "db.pg_toast.pg_toast_{}"'
+        self.assertEqual(message(start.format(16390)), message(start.format(24577)))
+        # Other messages keep their figures.
+        self.assertNotEqual(message('"t": found 0 removable'), message('"t": found 1 removable'))
+
     def test_verbose_capture_keeps_state_comparison_separate_from_primary_text(self):
         first = "psql:corpus.sql:8: ERROR:  54000: memtable exhausted\n"
         changed = first.replace("memtable exhausted", "another primary message")

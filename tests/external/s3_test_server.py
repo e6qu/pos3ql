@@ -110,7 +110,11 @@ class S3TestServer(http.server.BaseHTTPRequestHandler):
         observed = gate.with_suffix(".observed")
         with self.writer_probe_gate_lock:
             count = int(observed.read_text()) if observed.exists() else 0
-            observed.write_text(str(count + 1), encoding="ascii")
+            # The probe polls for this file: replace it whole, so it is never
+            # seen created but not yet written.
+            pending = observed.with_suffix(".observed-pending")
+            pending.write_text(str(count + 1), encoding="ascii")
+            os.replace(pending, observed)
         deadline = time.monotonic() + 5
         while gate.exists():
             if time.monotonic() >= deadline:

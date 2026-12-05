@@ -15724,11 +15724,9 @@ impl Engine {
                 // PostgreSQL finds some analysis errors before the deferred
                 // one: an unknown type, the FROM clause, and earlier output
                 // columns.
-                let earlier = statement.as_ref().and_then(|(statement, type_name)| {
+                let earlier = statement.as_ref().and_then(|rejected| {
                     error_position::with_statement_source(text, source_copies, true, 0, || {
-                        self.analysis_error_before(
-                            statement, *type_name, error, text, txn.txid, arena,
-                        )
+                        self.analysis_error_before(rejected, error, text, txn.txid, arena)
                     })
                 });
                 if txn.is_explicit() {
@@ -28220,6 +28218,7 @@ impl Engine {
             ),
             Stmt::DropDomain {
                 names,
+                written,
                 if_exists,
                 cascade,
             } => exec::drop_domain(
@@ -28228,6 +28227,7 @@ impl Engine {
                 txn,
                 &mut self.dml_scratch,
                 names,
+                written,
                 *if_exists,
                 *cascade,
                 &self.work,
@@ -28251,20 +28251,22 @@ impl Engine {
                 fields,
                 responder,
             ),
-            Stmt::AlterType { name, action } => {
-                match exec::alter_type_target(&self.shared.storage, name, action, txn.txid) {
+            Stmt::AlterType { name, actions } => {
+                match exec::alter_type_target(&self.shared.storage, name, &actions[0], txn.txid) {
                     Err(error) => Ok(Err(error)),
                     Ok(exec::AlterTypeTarget::Type) => exec::alter_type(
                         &self.shared.storage,
                         &self.shared.wal,
                         txn,
                         name,
-                        action,
+                        actions,
                         arena,
                         responder,
                     ),
                     Ok(exec::AlterTypeTarget::RelationColumn) => {
-                        let ast::AlterTypeAction::RenameAttribute { from, to } = *action else {
+                        // A relation has no typed tables for `CASCADE` to reach.
+                        let [ast::AlterTypeAction::RenameAttribute { from, to, .. }] = *actions
+                        else {
                             unreachable!("only RENAME ATTRIBUTE reaches a relation's column");
                         };
                         let renamed = responder.without_command_complete(|responder| {
@@ -28295,6 +28297,7 @@ impl Engine {
                 names,
                 if_exists,
                 cascade,
+                ..
             } => exec::drop_type(
                 &self.shared.storage,
                 &self.shared.wal,
@@ -34158,13 +34161,17 @@ impl Engine {
     /// clause, or an output column before the deferred error's position.
     fn analysis_error_before<'a>(
         &self,
-        statement: &'a Stmt<'a>,
-        type_name: Option<&str>,
+        rejected: &'a parser::RejectedStatement<'a>,
         deferred: &ParseError,
         text: &str,
         txid: u32,
         arena: &'a Arena,
     ) -> Option<SqlError> {
+        let parser::RejectedStatement {
+            ref statement,
+            type_name,
+            in_from_item,
+        } = *rejected;
         let deferred_at = deferred
             .cursor
             .map(|cursor| crate::pg::respond::CursorPosition::in_text(text, cursor).get());
@@ -34212,12 +34219,17 @@ impl Engine {
             }
             _ => None,
         };
-        // The FROM clause is analysed first.
-        if described
+        // The FROM clause is analysed first, item by item.
+        if let Some(error) = described
             .as_ref()
-            .is_some_and(|error| error.sqlstate == eval::sqlstate::UNDEFINED_TABLE)
+            .filter(|error| error.sqlstate == eval::sqlstate::UNDEFINED_TABLE)
         {
-            return described;
+            let later_item = in_from_item
+                && error_position::take_position(error).is_some_and(|position| {
+                    error_position::restore_position(error, position);
+                    deferred_at.is_some_and(|deferred_at| position > deferred_at)
+                });
+            return (!later_item).then_some(described).flatten();
         }
         if let Some(type_name) = type_name
             && let Err(error) = exec::resolve_routine_type(&self.shared.storage, txid, type_name)

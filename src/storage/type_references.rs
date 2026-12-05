@@ -375,6 +375,16 @@ impl TypeReference {
         }
     }
 
+    /// The type-catalog source a column's or field's type is bound to: `None`
+    /// for a relation's row type, which its relation owns, and for an
+    /// `information_schema` domain, which is built in.
+    pub(crate) fn catalog_source(name: UserTypeName) -> Result<Option<Self>, SqlError> {
+        match name.binding {
+            TypeBinding::Relation(_) | TypeBinding::InformationSchema(_) => Ok(None),
+            _ => Self::from_bound_name(name).map(Some),
+        }
+    }
+
     pub(super) fn slot(self) -> NamedTypeSlot {
         match self.0 {
             ReferenceIdentity::Captured(key) => key.slot(),

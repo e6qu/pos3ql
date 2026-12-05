@@ -10209,7 +10209,7 @@ fn row_type_column_users(
     txid: u32,
     creation: crate::storage::TypeCreation,
     excluded: &[usize],
-    mut visit: impl FnMut(usize, SqlName, SqlName, bool) -> Result<(), SqlError>,
+    mut visit: impl FnMut(usize, SqlName, SqlName, u16, bool) -> Result<(), SqlError>,
 ) -> Result<(), SqlError> {
     for array in [true, false] {
         for slot in 0..storage.table_count() {
@@ -10217,14 +10217,20 @@ fn row_type_column_users(
                 continue;
             }
             let definition = storage.table_def(slot, txid);
-            for column in definition.columns() {
+            for (index, column) in definition.columns().iter().enumerate() {
                 let uses = if array {
                     column.ctype == ColType::Array(ArrElem::Composite(Some(creation)))
                 } else {
                     column.ctype == ColType::Composite(Some(creation))
                 };
                 if uses {
-                    visit(slot, definition.name, column.name, array)?;
+                    visit(
+                        slot,
+                        definition.name,
+                        column.name,
+                        definition.attribute_number(index),
+                        array,
+                    )?;
                 }
             }
         }
@@ -10304,7 +10310,7 @@ fn require_row_type_unused(
         txid,
         creation,
         excluded.as_slice(),
-        |slot, user, column, _| {
+        |slot, user, column, _, _| {
             if dropped_with(storage.table_def(slot, txid).schema) {
                 return Ok(());
             }
@@ -10392,7 +10398,7 @@ fn require_row_type_unaltered(storage: &Storage, txid: u32, table: usize) -> Res
             column.as_str()
         ))
     };
-    row_type_column_users(storage, txid, creation, &[], |_, user, column, _| {
+    row_type_column_users(storage, txid, creation, &[], |_, user, column, _, _| {
         fail(user, column)
     })?;
     // A column of a composite type with an attribute of the row type stores
@@ -10689,7 +10695,16 @@ fn drop_row_type_columns(
     // Attributes of composite types come first: PostgreSQL drops each such
     // attribute and keeps the composite type.
     let mut composite_users = false;
-    for (_, composite) in storage.composites_with_slots_visible_to(txn.txid) {
+    // Each user is named as the statement's dependency report names it.
+    let described = |relation: i32, attribute: u16| {
+        dependency_report::describe(
+            storage,
+            txn.txid,
+            ObjectAddress::new(super::catalog::PG_CLASS_OID, relation, i32::from(attribute)),
+            arena,
+        )
+    };
+    for (slot, composite) in storage.composites_with_slots_visible_to(txn.txid) {
         if dropped_schema(composite.schema) {
             continue;
         }
@@ -10697,19 +10712,17 @@ fn drop_row_type_columns(
             let Some(array) = row_type_field_use(field, creation) else {
                 continue;
             };
+            let user = described(
+                super::catalog::named_composite_relation_oid(storage, slot),
+                field.attribute_number,
+            )?;
             let line = if cascade {
-                stack_format!(
-                    192,
-                    "drop cascades to column {} of composite type {}",
-                    field.name.as_str(),
-                    composite.name.as_str()
-                )
+                stack_format!(512, "drop cascades to {}", user)
             } else {
                 stack_format!(
-                    192,
-                    "column {} of composite type {} depends on type {}{}",
-                    field.name.as_str(),
-                    composite.name.as_str(),
+                    512,
+                    "{} depends on type {}{}",
+                    user,
                     relation_name.as_str(),
                     if array { "[]" } else { "" }
                 )
@@ -10727,20 +10740,15 @@ fn drop_row_type_columns(
         txn.txid,
         creation,
         excluded,
-        |_, table, column, array| {
+        |slot, _, _, attribute, array| {
+            let user = described(super::catalog::user_table_oid(storage, slot), attribute)?;
             let line = if cascade {
-                stack_format!(
-                    192,
-                    "drop cascades to column {} of table {}",
-                    column.as_str(),
-                    table.as_str()
-                )
+                stack_format!(512, "drop cascades to {}", user)
             } else {
                 stack_format!(
-                    192,
-                    "column {} of table {} depends on type {}{}",
-                    column.as_str(),
-                    table.as_str(),
+                    512,
+                    "{} depends on type {}{}",
+                    user,
                     relation_name.as_str(),
                     if array { "[]" } else { "" }
                 )
@@ -10797,7 +10805,7 @@ fn drop_row_type_columns(
     } = columns;
     loop {
         let mut target = None;
-        row_type_column_users(storage, txn.txid, creation, excluded, |slot, _, _, _| {
+        row_type_column_users(storage, txn.txid, creation, excluded, |slot, _, _, _, _| {
             target.get_or_insert(slot);
             Ok(())
         })?;
@@ -16644,6 +16652,7 @@ fn drop_owned_objects(
                         txn,
                         scratch,
                         core::slice::from_ref(&qualified),
+                        &[qualified.name],
                         false,
                         cascade,
                         arena,
@@ -20498,6 +20507,7 @@ pub(crate) fn drop_schema(
                             scratch,
                             *composite,
                             true,
+                            &dropped_schema,
                             arena,
                             seq_session,
                             responder,
@@ -26668,8 +26678,10 @@ fn parse_trigger_local_assignment<'a>(
         return Ok(None);
     };
     let name = statement[..offset].trim();
+    // An empty source is a query of no columns, which the assignment refuses
+    // when it runs.
     let expression = statement[offset + width..].trim();
-    if name.is_empty() || expression.is_empty() {
+    if name.is_empty() {
         return Ok(None);
     }
     let expression = parse_plpgsql_expression(expression, arena)?;
@@ -27260,16 +27272,14 @@ fn fill_trigger_writing_cursor<'a>(
     filled
 }
 
-/// Binds a query's ordinary `WITH` queries. A materialized one only
-/// describes its rows here and runs when the query first reads them.
+/// Binds the `WITH` queries and views a routine's query reads, at any depth.
+/// A materialized `WITH` query only describes its rows here and runs when the
+/// query first reads them.
 fn expand_plpgsql_with<'a>(
     context: &TriggerExecContext<'_, 'a, '_>,
     query: &'a Select<'a>,
     scope: &dyn ColumnLookup<'a>,
 ) -> Result<&'a Select<'a>, SqlError> {
-    if query.with.is_empty() {
-        return Ok(query);
-    }
     super::query::expand_enclosed_ctes_exec(
         query,
         context.storage(),
@@ -31591,32 +31601,34 @@ fn resolve_plpgsql_column_type(
     ),
     SqlError,
 > {
-    if let Some(resolved) = storage.resolve_relation(
-        relation.split_once('.').map(|(schema, _)| schema),
-        relation.rsplit_once('.').map_or(relation, |(_, name)| name),
-        txid,
-    ) {
-        let crate::storage::ResolvedRelation::Table(slot) = resolved else {
+    let schema = relation.split_once('.').map(|(schema, _)| schema);
+    let name = relation.rsplit_once('.').map_or(relation, |(_, name)| name);
+    match storage.resolve_relation(schema, name, txid) {
+        Some(crate::storage::ResolvedRelation::Catalog) => {
             return Err(sql_err!(
-                sqlstate::WRONG_OBJECT_TYPE,
-                "\"{}\" is not a table",
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "%TYPE of a column of built-in relation \"{}\" is not supported",
                 relation
             ));
-        };
-        let definition = storage.table_def(slot, txid);
-        let column = definition.column_index(column).ok_or_else(|| {
-            crate::sql::error_position::at_reference(
-                sql_err!(
-                    sqlstate::UNDEFINED_COLUMN,
-                    "column \"{}\" of relation \"{}\" does not exist",
+        }
+        // A view's columns are its row type's fields.
+        Some(crate::storage::ResolvedRelation::View(_)) | None => {}
+        Some(crate::storage::ResolvedRelation::Table(slot)) => {
+            let definition = storage.table_def(slot, txid);
+            let column = definition.column_index(column).ok_or_else(|| {
+                crate::sql::error_position::at_reference(
+                    sql_err!(
+                        sqlstate::UNDEFINED_COLUMN,
+                        "column \"{}\" of relation \"{}\" does not exist",
+                        column,
+                        relation
+                    ),
                     column,
-                    relation
-                ),
-                column,
-            )
-        })?;
-        let field = definition.columns()[column];
-        return Ok((field.ctype, field.user_type, field.type_mod, None));
+                )
+            })?;
+            let field = definition.columns()[column];
+            return Ok((field.ctype, field.user_type, field.type_mod, None));
+        }
     }
     let result = resolve_plpgsql_relation_type(storage, txid, relation)?;
     let ColType::Composite(slot) = result.ctype else {
@@ -31634,7 +31646,7 @@ fn resolve_plpgsql_column_type(
         .ok_or_else(|| {
             sql_err!(
                 sqlstate::UNDEFINED_COLUMN,
-                "attribute \"{}\" of composite type \"{}\" does not exist",
+                "column \"{}\" of relation \"{}\" does not exist",
                 column,
                 relation
             )
@@ -31655,32 +31667,33 @@ fn resolve_plpgsql_rowtype(
     ),
     SqlError,
 > {
-    if let Some(resolved) = storage.resolve_relation(
-        written.split_once('.').map(|(schema, _)| schema),
-        written.rsplit_once('.').map_or(written, |(_, name)| name),
-        txid,
-    ) {
-        let crate::storage::ResolvedRelation::Table(slot) = resolved else {
-            return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "PL/pgSQL variables of the row type of view \"{}\" are not supported",
-                written
+    let schema = written.split_once('.').map(|(schema, _)| schema);
+    let name = written.rsplit_once('.').map_or(written, |(_, name)| name);
+    match storage.resolve_relation(schema, name, txid) {
+        Some(crate::storage::ResolvedRelation::Catalog) => {
+            return Err(
+                crate::sql::type_name_miss::TypeNameMiss::BuiltinRowType { schema, name }.error(),
+            );
+        }
+        // A view's row type is a composite type like any other.
+        Some(crate::storage::ResolvedRelation::View(_)) | None => {}
+        Some(crate::storage::ResolvedRelation::Table(slot)) => {
+            let slot = u16::try_from(slot).map_err(|_| {
+                sql_err!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "table catalog exceeds PL/pgSQL rowtype capacity"
+                )
+            })?;
+            let row_type = storage.relation_row_type_creation(
+                crate::storage::RowTypeRelation::Table(usize::from(slot)),
+            );
+            return Ok((
+                ColType::Record,
+                None,
+                -1,
+                Some(PlpgsqlRecordShape::Table { slot, row_type }),
             ));
-        };
-        let slot = u16::try_from(slot).map_err(|_| {
-            sql_err!(
-                sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                "table catalog exceeds PL/pgSQL rowtype capacity"
-            )
-        })?;
-        let row_type = storage
-            .relation_row_type_creation(crate::storage::RowTypeRelation::Table(usize::from(slot)));
-        return Ok((
-            ColType::Record,
-            None,
-            -1,
-            Some(PlpgsqlRecordShape::Table { slot, row_type }),
-        ));
+        }
     }
     let result = resolve_plpgsql_relation_type(storage, txid, written)?;
     let ColType::Composite(_) = result.ctype else {
@@ -31707,7 +31720,7 @@ fn resolve_plpgsql_relation_type(
             return error;
         }
         match TypeNameMiss::in_storage(storage, txid, written) {
-            miss @ TypeNameMiss::Schema(_) => miss.error(),
+            miss @ (TypeNameMiss::Schema(_) | TypeNameMiss::BuiltinRowType { .. }) => miss.error(),
             TypeNameMiss::Type { .. } => sql_err!(
                 sqlstate::UNDEFINED_TABLE,
                 "relation \"{}\" does not exist",
@@ -34044,7 +34057,58 @@ fn eval_trigger_expression<'a>(
         subquery_executor: Some(&subqueries),
         ..NO_HOOKS
     };
+    let expression = expand_plpgsql_expression(
+        context.storage(),
+        context.txn.txid,
+        context.arena,
+        context.params,
+        expression,
+        row,
+    )?;
     eval_full(expression, context.arena, context.params, row, &hooks)
+}
+
+/// Binds the `WITH` queries and views that the subqueries of a procedural
+/// expression read, at any depth, as a procedural query's are bound.
+fn expand_plpgsql_expression<'a>(
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+    params: &[Datum<'a>],
+    expression: &'a Expr<'a>,
+    scope: &dyn ColumnLookup<'a>,
+) -> Result<&'a Expr<'a>, SqlError> {
+    if !expression.contains_subquery() {
+        return Ok(expression);
+    }
+    let items = arena
+        .alloc_slice_copy(&[SelectItem::Expr {
+            expression,
+            alias: None,
+        }])
+        .map_err(|_| arena_full())?;
+    let query = arena
+        .alloc(Select {
+            items,
+            ..Select::EMPTY
+        })
+        .map_err(|_| arena_full())?;
+    let expanded = super::query::expand_enclosed_ctes_exec(
+        query,
+        storage,
+        txid,
+        arena,
+        params,
+        &[],
+        Some(scope),
+    )?;
+    match expanded.items {
+        [SelectItem::Expr { expression, .. }] => Ok(expression),
+        _ => Err(sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "a procedural expression lost its shape when its queries were bound"
+        )),
+    }
 }
 
 /// A query attempt owns its counts and captured rows. Its caller publishes
@@ -34227,8 +34291,10 @@ fn in_procedural_query<T>(
 /// constant parts while planning it, so an error a constant part raises
 /// (`x := 1/0`) is reported with the query's context line like any planning
 /// error, while one raised evaluating it is not.
+#[allow(clippy::too_many_arguments)]
 fn in_simple_expression<T>(
     text: &str,
+    parsed: &str,
     mode: crate::sql::error_context::QueryMode,
     expression: &Expr<'_>,
     arena: &Arena,
@@ -34237,7 +34303,7 @@ fn in_simple_expression<T>(
 ) -> Result<T, SqlError> {
     let frame = crate::sql::error_context::QueryFrame::new(text, mode, true);
     crate::sql::error_context::with_frame(&frame, || {
-        crate::sql::error_position::with_internal_source(text, run).map_err(|error| {
+        crate::sql::error_position::with_internal_part_source(text, parsed, run).map_err(|error| {
             // A kept plan is not planned again: every error is raised
             // running the expression.
             if plan.kept {
@@ -34293,6 +34359,9 @@ fn classify_planning(
     if record_reference_error(&error)
         || (error.sqlstate == sqlstate::WRONG_OBJECT_TYPE
             && error.message.as_str() == "record type has not been registered")
+        // So does the assignment's column count.
+        || (error.sqlstate == sqlstate::SYNTAX_ERROR
+            && error.message.as_str().starts_with("assignment source returned "))
         || matches!(
             error.sqlstate.as_str(),
             sqlstate::UNDEFINED_COLUMN | sqlstate::UNDEFINED_TABLE
@@ -34596,19 +34665,26 @@ fn eval_procedural_expression<'a>(
         None => (site.text, QueryMode::Expression),
     };
     if expression.contains_subquery() {
+        let bind = |context: &TriggerExecContext<'_, 'a, '_>| {
+            if row.invocation.variable_conflict == super::guc::VariableConflict::UseColumn {
+                Ok(expression)
+            } else {
+                super::query::bind_procedural_expression(
+                    expression,
+                    context.storage(),
+                    context.txn.txid,
+                    context.arena,
+                    row,
+                )
+            }
+        };
+        if let Expr::Subquery(select) = expression
+            && select.written.procedural
+        {
+            return eval_procedural_query(context, bind, row, continuation, text, site.text, mode);
+        }
         return in_procedural_query(text, mode, false, || {
-            let expression =
-                if row.invocation.variable_conflict == super::guc::VariableConflict::UseColumn {
-                    expression
-                } else {
-                    super::query::bind_procedural_expression(
-                        expression,
-                        context.storage(),
-                        context.txn.txid,
-                        context.arena,
-                        row,
-                    )?
-                };
+            let expression = bind(context)?;
             eval_procedural_expression_in(context, expression, row, continuation)
         });
     }
@@ -34619,12 +34695,35 @@ fn eval_procedural_expression<'a>(
         kept,
         failed_planning: &failed_planning,
     };
-    let result = in_simple_expression(text, mode, expression, arena, plan, || {
+    let result = in_simple_expression(text, site.text, mode, expression, arena, plan, || {
         if !kept {
             check_procedural_record_fields(context, expression, row)?;
         }
         if let Expr::Field { base, field: "*" } = expression {
-            return expand_procedural_record(context, base, row, text);
+            return expand_procedural_record(context, base, row, text, mode);
+        }
+        // `r.*` of a record variable expands it as `(r).*` does; with no
+        // such variable it names a missing FROM item.
+        if let Expr::WholeRow(name) = expression
+            && crate::sql::eval::ColumnLookup::procedural_variable(row, None, name).is_none()
+        {
+            return Err(crate::sql::error_position::at_subject(
+                sql_err!(
+                    sqlstate::UNDEFINED_TABLE,
+                    "missing FROM-clause entry for table \"{}\"",
+                    name
+                ),
+                name,
+            ));
+        }
+        if let Expr::WholeRow(name) = expression {
+            let base = arena
+                .alloc(Expr::Column {
+                    qualifier: None,
+                    name,
+                })
+                .map_err(|_| arena_full())?;
+            return expand_procedural_record(context, base, row, text, mode);
         }
         eval_procedural_expression_in(context, expression, row, continuation)
     });
@@ -34639,6 +34738,137 @@ fn eval_procedural_expression<'a>(
         keep_expression_plan(context, &row.invocation, expression)?;
     }
     result
+}
+
+/// Evaluates a PL/pgSQL expression written as a query (`count(*) FROM t`)
+/// as PostgreSQL's `exec_eval_expr` does: its one row's value, or NULL for
+/// none. An assignment's analysis refuses a query of other than one column;
+/// any other expression's query runs before its columns are counted. A
+/// second row is the procedure's error, reported with the query's text.
+fn eval_procedural_query<'a>(
+    context: &mut TriggerExecContext<'_, 'a, '_>,
+    bind: impl Fn(&TriggerExecContext<'_, 'a, '_>) -> Result<&'a Expr<'a>, SqlError>,
+    row: &TriggerLocalScope<'_, 'a>,
+    mut continuation: Option<&mut Option<super::query::RoutineInvocationState>>,
+    text: &str,
+    source: &str,
+    mode: crate::sql::error_context::QueryMode,
+) -> Result<Datum<'a>, SqlError> {
+    use crate::sql::error_context::QueryMode;
+    let arena = context.arena;
+    let (expression, columns) = in_procedural_query(text, mode, false, || {
+        let expression = bind(context)?;
+        let expanded = expand_plpgsql_expression(
+            context.storage(),
+            context.txn.txid,
+            arena,
+            context.params,
+            expression,
+            row,
+        )?;
+        let Expr::Subquery(select) = expanded else {
+            unreachable!("binding keeps a procedural query a query")
+        };
+        let columns = super::query::procedural_query_columns(
+            select,
+            source,
+            context.storage(),
+            context.txn.txid,
+            arena,
+            Some(row),
+        )?;
+        if mode == QueryMode::Assignment && columns != 1 {
+            let count = columns;
+            return Err(sql_err!(
+                sqlstate::SYNTAX_ERROR,
+                "assignment source returned {} column{}",
+                count,
+                if count == 1 { "" } else { "s" }
+            ));
+        }
+        Ok((expression, columns))
+    })?;
+    let second_row = |error: &SqlError| {
+        error.sqlstate == sqlstate::CARDINALITY_VIOLATION
+            && error.message.as_str() == super::query::PROCEDURAL_SECOND_ROW
+    };
+    if columns != 1 {
+        let count = columns;
+        // The query runs as one record column, so whatever it raises
+        // running comes first, as it does in PostgreSQL.
+        if let Expr::Subquery(select) = expression
+            && select
+                .items
+                .iter()
+                .all(|item| matches!(item, SelectItem::Expr { .. }))
+        {
+            let fields = arena
+                .alloc_slice_with(select.items.len(), |at| match select.items[at] {
+                    SelectItem::Expr { expression, .. } => expression,
+                    _ => unreachable!("checked above"),
+                })
+                .map_err(|_| arena_full())?;
+            let items = arena
+                .alloc_slice_copy(&[SelectItem::Expr {
+                    expression: arena
+                        .alloc(Expr::Call {
+                            kind: crate::sql::ast::CallKind::SqlSyntax,
+                            name: "row",
+                            bound_oid: None,
+                            bound_strict: None,
+                            source_position: crate::sql::ast::SourcePosition::UNKNOWN,
+                            args: fields,
+                            argument_names: &[],
+                            variadic: false,
+                            star: false,
+                            distinct: false,
+                            order_by: &[],
+                            over: None,
+                            filter: None,
+                        })
+                        .map_err(|_| arena_full())?,
+                    alias: None,
+                }])
+                .map_err(|_| arena_full())?;
+            let select = arena
+                .alloc(Select { items, ..**select })
+                .map_err(|_| arena_full())?;
+            let record = arena
+                .alloc(Expr::Subquery(select))
+                .map_err(|_| arena_full())?;
+            match in_procedural_query(text, mode, false, || {
+                eval_procedural_expression_in(context, record, row, continuation.as_deref_mut())
+            }) {
+                Err(error) if second_row(&error) => crate::sql::error_context::discard(&error),
+                Err(error) => return Err(error),
+                Ok(_) => {}
+            }
+        }
+        return Err(crate::sql::error_context::with_line(
+            sql_err!(
+                sqlstate::SYNTAX_ERROR,
+                "query returned {} column{}",
+                count,
+                if count == 1 { "" } else { "s" }
+            ),
+            format_args!("query: {text}"),
+        ));
+    }
+    match in_procedural_query(text, mode, false, || {
+        eval_procedural_expression_in(context, expression, row, continuation)
+    }) {
+        Err(error) if second_row(&error) => {
+            crate::sql::error_context::discard(&error);
+            Err(crate::sql::error_context::with_line(
+                sql_err!(
+                    sqlstate::CARDINALITY_VIOLATION,
+                    "query returned more than one row"
+                ),
+                format_args!("query: {text}"),
+            ))
+        }
+        result => result,
+    }
 }
 
 /// Resolves each field selection of `expression` as PostgreSQL's analysis
@@ -34731,6 +34961,7 @@ fn expand_procedural_record<'a>(
     base: &'a Expr<'a>,
     row: &TriggerLocalScope<'_, 'a>,
     text: &str,
+    mode: crate::sql::error_context::QueryMode,
 ) -> Result<Datum<'a>, SqlError> {
     let arena = context.arena;
     let catalog = super::query::storage_catalog(context.storage(), arena, context.txn.txid);
@@ -34751,6 +34982,14 @@ fn expand_procedural_record<'a>(
     .ok_or_else(super::query::record_type_not_registered)?;
     if full {
         return Err(arena_full());
+    }
+    if count != 1 && mode == crate::sql::error_context::QueryMode::Assignment {
+        return Err(sql_err!(
+            sqlstate::SYNTAX_ERROR,
+            "assignment source returned {} column{}",
+            count,
+            if count == 1 { "" } else { "s" }
+        ));
     }
     if count != 1 {
         return Err(crate::sql::error_context::with_line(
@@ -34913,7 +35152,7 @@ fn eval_procedural_expression_in<'a>(
     let expression = match prepared.as_ref() {
         Some((site, prepared)) if !prepared.bindings.is_empty() => {
             super::parser::with_procedural_positionals(site.positionals, || {
-                super::parser::parse_expression_with_type_inputs(
+                super::parser::parse_procedural_expression_with_type_inputs(
                     site.text,
                     prepared.bindings,
                     arena,
@@ -34969,6 +35208,8 @@ fn eval_procedural_expression_in<'a>(
                         subquery_executor: Some(&subqueries),
                         ..NO_HOOKS
                     };
+                    let expression =
+                        expand_plpgsql_expression(storage, txid, arena, params, expression, row)?;
                     eval_full(expression, arena, params, row, &hooks)
                 },
             )
@@ -35294,10 +35535,8 @@ fn execute_bound_plpgsql_dynamic_query<'a>(
                 let Stmt::Select(select) = query.statement else {
                     return run(context, query.statement, false);
                 };
-                if select.with.is_empty() {
-                    return run(context, query.statement, false);
-                }
-                // `WITH` queries see the `USING` values as parameters.
+                // Binding expands the views the query reads; its `WITH`
+                // queries see the `USING` values as parameters.
                 let bind = |context: &mut TriggerExecContext<'_, 'a, '_>| {
                     let mut context = TriggerExecContext {
                         host: context.host.reborrow(),
@@ -37432,6 +37671,7 @@ fn execute_bound_plpgsql_utility<'a>(
                 ),
                 Stmt::DropDomain {
                     names,
+                    written,
                     if_exists,
                     cascade,
                 } => super::exec::drop_domain(
@@ -37440,6 +37680,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     txn,
                     &mut engine.dml_scratch,
                     names,
+                    written,
                     *if_exists,
                     *cascade,
                     &engine.work,
@@ -37463,12 +37704,12 @@ fn execute_bound_plpgsql_utility<'a>(
                     fields,
                     responder,
                 ),
-                Stmt::AlterType { name, action } => super::exec::alter_type(
+                Stmt::AlterType { name, actions } => super::exec::alter_type(
                     &engine.shared.storage,
                     &engine.shared.wal,
                     txn,
                     name,
-                    action,
+                    actions,
                     context.arena,
                     responder,
                 ),
@@ -37476,6 +37717,7 @@ fn execute_bound_plpgsql_utility<'a>(
                     names,
                     if_exists,
                     cascade,
+                    ..
                 } => super::exec::drop_type(
                     &engine.shared.storage,
                     &engine.shared.wal,
@@ -40432,8 +40674,9 @@ fn materialize_plpgsql_dynamic_for_query<'a>(
         let width = {
             let mut columns = [ColDesc::new("", 0, 0); MAX_PROJ];
             let width = match query.statement {
+                // The description reads the views the query names.
                 Stmt::Select(select) => super::query::describe_select(
-                    select,
+                    super::query::expand_ctes(select, context.storage(), context.txn.txid, arena)?,
                     context.storage(),
                     context.txn.txid,
                     arena,
@@ -42013,8 +42256,10 @@ fn execute_trigger_step_in<'a>(
                                     }
                                     // A row target converts a value that is not a
                                     // row through `record_in`, which is stable, so
-                                    // the conversion runs after planning.
+                                    // the conversion runs after planning; an
+                                    // untyped literal's input runs at analysis.
                                     if !matches!(value, Datum::Record(_) | Datum::Composite { .. })
+                                        && !matches!(assignment.expression, Expr::Str(_))
                                         && !record_reference_error(&error)
                                         && trigger_local_index(locals, assignment.name)
                                             .is_ok_and(|index| plpgsql_local_is_row(&locals[index]))
@@ -43059,7 +43304,12 @@ fn execute_trigger_step_in<'a>(
                             let width = match query.statement {
                                 Stmt::Select(select) if record_target => {
                                     super::query::describe_select(
-                                        select,
+                                        super::query::expand_ctes(
+                                            select,
+                                            context.storage(),
+                                            context.txn.txid,
+                                            context.arena,
+                                        )?,
                                         context.storage(),
                                         context.txn.txid,
                                         context.arena,
@@ -67630,23 +67880,37 @@ pub(crate) fn drop_domain(
     txn: &mut TxnState,
     scratch: &mut DmlScratch,
     names: &[QualName],
+    written: &[&str],
     if_exists: bool,
     cascade: bool,
     arena: &Arena,
     seq_session: &crate::sql::guc::SeqSession,
     responder: &mut Responder,
 ) -> Outcome {
+    let skipped = match arena.alloc_slice_with(names.len(), |_| false) {
+        Ok(skipped) => skipped,
+        Err(_) => return sql_fail(arena_full()),
+    };
     let report = (|| {
         let originals = arena
             .alloc_slice_with(names.len(), |_| DROPPED_NOTHING)
             .map_err(|_| arena_full())?;
         let mut count = 0;
-        for name in names {
+        for (at, (name, written)) in names.iter().zip(written).enumerate() {
             let Some(slot) = (match name.schema {
                 Some(schema) => storage.domain_slot(schema, name.name, txn.txid),
                 None => storage.resolve_domain_slot(name.name, txn.txid),
             }) else {
+                // Any other type is refused, `IF EXISTS` or not.
+                if written_type_oid(storage, txn.txid, *name, arena).is_some() {
+                    return Err(sql_err!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "\"{}\" is not a domain",
+                        written
+                    ));
+                }
                 if if_exists {
+                    skipped[at] = true;
                     continue;
                 }
                 return Ok(None);
@@ -67676,6 +67940,11 @@ pub(crate) fn drop_domain(
             responder,
         )
     })();
+    if report.is_err()
+        && let Err(error) = notify_skipped_types(storage, txn.txid, names, skipped, responder)?
+    {
+        return sql_fail(error);
+    }
     let outcome = run_reported_drop(report, responder, |responder| {
         let selected = match arena.alloc_slice_with(storage.domain_count(), |_| false) {
             Ok(values) => values,
@@ -67694,8 +67963,11 @@ pub(crate) fn drop_domain(
                     name.name,
                 );
                 if if_exists {
-                    responder
-                        .notice(sqlstate::SUCCESSFUL_COMPLETION, miss.skip_notice().as_str())?;
+                    let notice = match miss.skip_notice() {
+                        Ok(notice) => notice,
+                        Err(error) => return sql_fail(error),
+                    };
+                    responder.notice(sqlstate::SUCCESSFUL_COMPLETION, notice.as_str())?;
                     continue;
                 }
                 return sql_fail(miss.error());
@@ -68481,7 +68753,11 @@ fn validate_domain_rows(
     let dependencies = match validation {
         DomainValidation::All => None,
         DomainValidation::NotNull { .. } | DomainValidation::Check { .. } => {
-            Some(storage.domain_validation_dependencies(target, txid, arena)?)
+            Some(storage.domain_validation_dependencies(
+                crate::storage::TypeUseRoot::Domain(target),
+                txid,
+                arena,
+            )?)
         }
     };
     let definitions = storage.table_definition_images();
@@ -69038,12 +69314,19 @@ pub(crate) fn drop_type(
     seq_session: &crate::sql::guc::SeqSession,
     responder: &mut Responder,
 ) -> Outcome {
+    let skipped = match arena.alloc_slice_with(names.len(), |_| false) {
+        Ok(skipped) => skipped,
+        Err(_) => return sql_fail(arena_full()),
+    };
     let report = (|| {
         let originals = arena
             .alloc_slice_with(names.len(), |_| DROPPED_NOTHING)
             .map_err(|_| arena_full())?;
         let mut count = 0;
-        for name in names {
+        // PostgreSQL refuses a built-in, array or built-in row type when it
+        // deletes, after it resolved every name.
+        let mut refused = None;
+        for (at, name) in names.iter().enumerate() {
             let (class, slot, oid) = if let Some(slot) = match name.schema {
                 Some(schema) => storage.domain_slot(schema, name.name, txn.txid),
                 None => storage.resolve_domain_slot(name.name, txn.txid),
@@ -69082,7 +69365,7 @@ pub(crate) fn drop_type(
                     Some(crate::storage::ResolvedRelation::View(slot)) => {
                         Some(super::catalog::view_row_type_oid(storage, slot, false))
                     }
-                    _ => None,
+                    Some(crate::storage::ResolvedRelation::Catalog) | None => None,
                 }
             {
                 // A relation's row type belongs to the relation; the report
@@ -69090,16 +69373,31 @@ pub(crate) fn drop_type(
                 originals[count] = ObjectAddress::new(super::catalog::PG_TYPE_OID, row_type, 0);
                 count += 1;
                 continue;
+            } else if let Some(error) = owned_type_drop_error(storage, txn.txid, *name, arena) {
+                refused.get_or_insert(error);
+                continue;
             } else if if_exists {
+                skipped[at] = true;
                 continue;
             } else {
-                return Ok(None);
+                return Err(
+                    crate::sql::type_name_miss::TypeNameMiss::qualified_in_storage(
+                        storage,
+                        txn.txid,
+                        name.schema,
+                        name.name,
+                    )
+                    .error(),
+                );
             };
             if !may_drop(storage, class, slot, txn.txid, "type") {
                 return Ok(None);
             }
             originals[count] = ObjectAddress::new(super::catalog::PG_TYPE_OID, oid, 0);
             count += 1;
+        }
+        if let Some(error) = refused {
+            return Err(error);
         }
         dependency_report::report_drop(
             storage,
@@ -69110,6 +69408,11 @@ pub(crate) fn drop_type(
             responder,
         )
     })();
+    if report.is_err()
+        && let Err(error) = notify_skipped_types(storage, txn.txid, names, skipped, responder)?
+    {
+        return sql_fail(error);
+    }
     let outcome = run_reported_drop(report, responder, |responder| {
         for name in names {
             let domain = match name.schema {
@@ -69177,6 +69480,7 @@ pub(crate) fn drop_type(
                         scratch,
                         slot,
                         cascade,
+                        &|_| false,
                         arena,
                         seq_session,
                         responder,
@@ -69192,8 +69496,11 @@ pub(crate) fn drop_type(
                     name.name,
                 );
                 if if_exists {
-                    responder
-                        .notice(sqlstate::SUCCESSFUL_COMPLETION, miss.skip_notice().as_str())?;
+                    let notice = match miss.skip_notice() {
+                        Ok(notice) => notice,
+                        Err(error) => return sql_fail(error),
+                    };
+                    responder.notice(sqlstate::SUCCESSFUL_COMPLETION, notice.as_str())?;
                     continue;
                 }
                 return sql_fail(miss.error());
@@ -69423,6 +69730,7 @@ fn drop_composite_type(
     scratch: &mut DmlScratch,
     slot: usize,
     cascade: bool,
+    dropped_schema: &dyn Fn(SqlName) -> bool,
     arena: &Arena,
     seq_session: &crate::sql::guc::SeqSession,
     responder: &mut Responder,
@@ -69477,8 +69785,10 @@ fn drop_composite_type(
         CompositeTypeDependencySelection {
             views: dependent_views,
             matviews: dependent_matviews,
+            dropped_schema,
         },
         cascade,
+        arena,
         responder,
     )? || policy_dependents_exist(
         storage,
@@ -69529,6 +69839,7 @@ fn drop_composite_type(
             slot,
             name: definition.name,
         },
+        dropped_schema,
         txn.txid,
     )? {
         if !cascade {
@@ -69726,6 +70037,8 @@ struct CompositeTypeDependencyRoot {
 struct CompositeTypeDependencySelection<'a> {
     views: &'a [bool],
     matviews: &'a [bool],
+    /// Composites in these schemas go whole with their schema.
+    dropped_schema: &'a dyn Fn(SqlName) -> bool,
 }
 
 fn report_composite_type_dependents(
@@ -69734,6 +70047,7 @@ fn report_composite_type_dependents(
     root: CompositeTypeDependencyRoot,
     selection: CompositeTypeDependencySelection<'_>,
     cascade: bool,
+    arena: &Arena,
     responder: &mut Responder,
 ) -> Result<bool, SqlError> {
     let creation = storage.composite_for(root.slot, txid).creation();
@@ -69742,7 +70056,20 @@ fn report_composite_type_dependents(
         slot,
         name: type_name,
     } = root;
-    let CompositeTypeDependencySelection { views, matviews } = selection;
+    let CompositeTypeDependencySelection {
+        views,
+        matviews,
+        dropped_schema,
+    } = selection;
+    // Each dependent is named as the statement's dependency report names it.
+    let described = |relation: i32, attribute: u16| {
+        dependency_report::describe(
+            storage,
+            txid,
+            ObjectAddress::new(super::catalog::PG_CLASS_OID, relation, i32::from(attribute)),
+            arena,
+        )
+    };
 
     let mut detail = crate::sql::eval::DiagnosticWriter::new();
     let mut count = 0usize;
@@ -69753,8 +70080,16 @@ fn report_composite_type_dependents(
         let _ = detail.write_str(line);
         count += 1;
     };
+    let mut push_object = |object: &str| {
+        let line = if cascade {
+            stack_format!(512, "drop cascades to {}", object)
+        } else {
+            stack_format!(512, "{} depends on type {}", object, type_name.as_str())
+        };
+        push(line.as_str());
+    };
     for (candidate, composite) in storage.composites_with_slots_visible_to(txid) {
-        if candidate == slot {
+        if candidate == slot || dropped_schema(composite.schema) {
             continue;
         }
         for field in composite.fields() {
@@ -69767,20 +70102,10 @@ fn report_composite_type_dependents(
             {
                 continue;
             }
-            let line = stack_format!(
-                192,
-                "column {} of composite type {}{}",
-                field.name.as_str(),
-                composite.name.as_str(),
-                if cascade { "" } else { " depends on type" }
-            );
-            if cascade {
-                let cascade_line = stack_format!(192, "drop cascades to {}", line.as_str());
-                push(cascade_line.as_str());
-            } else {
-                let line = stack_format!(192, "{} {}", line.as_str(), type_name.as_str());
-                push(line.as_str());
-            }
+            push_object(described(
+                super::catalog::named_composite_relation_oid(storage, candidate),
+                field.attribute_number,
+            )?);
         }
     }
     for table_slot in 0..storage.table_count() {
@@ -69789,77 +70114,28 @@ fn report_composite_type_dependents(
             continue;
         }
         let definition = storage.table_def(table_slot, txid);
+        let relation = super::catalog::user_table_oid(storage, table_slot);
         if definition.type_membership.composite_slot() == Some(slot) {
-            let line = stack_format!(
-                192,
-                "table {}{}",
-                definition.name.as_str(),
-                if cascade { "" } else { " depends on type" }
-            );
-            if cascade {
-                let cascade_line = stack_format!(192, "drop cascades to {}", line.as_str());
-                push(cascade_line.as_str());
-            } else {
-                let line = stack_format!(192, "{} {}", line.as_str(), type_name.as_str());
-                push(line.as_str());
-            }
+            push_object(described(relation, 0)?);
         }
-        for column in definition.columns() {
+        for (index, column) in definition.columns().iter().enumerate() {
             if matches!(column.ctype, ColType::Composite(found) if found == Some(creation)) {
-                let line = stack_format!(
-                    192,
-                    "column {} of table {}{}",
-                    column.name.as_str(),
-                    definition.name.as_str(),
-                    if cascade { "" } else { " depends on type" }
-                );
-                if cascade {
-                    let cascade_line = stack_format!(192, "drop cascades to {}", line.as_str());
-                    push(cascade_line.as_str());
-                } else {
-                    let line = stack_format!(192, "{} {}", line.as_str(), type_name.as_str());
-                    push(line.as_str());
-                }
+                push_object(described(relation, definition.attribute_number(index))?);
             }
         }
     }
     for (view_slot, selected) in views.iter().enumerate().take(storage.view_count()) {
-        if !*selected {
-            continue;
+        if *selected {
+            push_object(described(super::catalog::view_oid(storage, view_slot), 0)?);
         }
-        let view = storage.view(view_slot);
-        let line = if cascade {
-            stack_format!(192, "drop cascades to view {}", view.name.as_str())
-        } else {
-            stack_format!(
-                192,
-                "view {} depends on type {}",
-                view.name.as_str(),
-                type_name.as_str()
-            )
-        };
-        push(line.as_str());
     }
     for (matview_slot, selected) in matviews.iter().enumerate().take(storage.matview_count()) {
-        if !*selected {
-            continue;
+        if *selected {
+            push_object(described(
+                super::catalog::user_table_oid(storage, storage.matview_table(matview_slot)),
+                0,
+            )?);
         }
-        let definition = storage.table_def(storage.matview_table(matview_slot), txid);
-        let line = if cascade {
-            stack_format!(
-                192,
-                "drop cascades to materialized view {}",
-                definition.name.as_str()
-            )
-        } else {
-            stack_format!(
-                192,
-                "materialized view {} depends on type {}",
-                definition.name.as_str(),
-                type_name.as_str()
-            )
-        };
-        push(line.as_str());
     }
     if count == 0 {
         return Ok(false);
@@ -69881,11 +70157,12 @@ fn report_composite_type_dependents(
 fn composite_field_uses_composite(
     storage: &Storage,
     root: CompositeTypeDependencyRoot,
+    dropped_schema: &dyn Fn(SqlName) -> bool,
     txid: u32,
 ) -> Result<Option<(usize, u16)>, SqlError> {
     let creation = storage.composite_for(root.slot, txid).creation();
     for (candidate, definition) in storage.composites_with_slots_visible_to(txid) {
-        if candidate == root.slot {
+        if candidate == root.slot || dropped_schema(definition.schema) {
             continue;
         }
         for field in definition.fields() {
@@ -69975,26 +70252,36 @@ fn composite_column_in_use(
     None
 }
 
-/// Existing uses would require rewriting durable composite values. PostgreSQL
-/// rejects that operation even when the statement spells `CASCADE`.
+/// A stored value of the type, however deeply nested, would need rewriting,
+/// which PostgreSQL refuses even with `CASCADE`. Domains, other composite
+/// types and routines store no value, so they keep the type.
 fn reject_composite_attribute_type_with_dependents(
     storage: &Storage,
     composite_slot: usize,
+    cascade: bool,
     txid: u32,
     arena: &Arena,
 ) -> Result<(), SqlError> {
-    let root = CompositeTypeDependencyRoot {
-        slot: composite_slot,
-        name: storage.composite_for(composite_slot, txid).name,
-    };
-    let direct_column = composite_column_in_use(storage, composite_slot, txid).is_some()
-        || typed_table_member(storage, composite_slot, txid).is_some();
-    let nested_field = composite_field_uses_composite(storage, root, txid)?.is_some();
-    let domain = (0..storage.domain_count()).any(|slot| {
-        storage.domain_slot_visible_to(slot, txid)
-            && domain_composite_base(storage, slot, txid)
-                == Some(storage.composite_for(composite_slot, txid).creation())
-    });
+    let uses = storage.domain_validation_dependencies(
+        crate::storage::TypeUseRoot::Composite(composite_slot),
+        txid,
+        arena,
+    )?;
+    for table in 0..storage.table_count() {
+        if storage.table_slot_visible_to(table, txid)
+            && storage.foreign_table(table as u16, txid).is_none()
+        {
+            uses.columns(storage, &storage.table_def(table, txid), txid)?;
+        }
+    }
+    if typed_table_member(storage, composite_slot, txid).is_some() {
+        return Err(typed_table_type_error(
+            storage,
+            composite_slot,
+            cascade,
+            txid,
+        ));
+    }
     let StoredDependencyClosure {
         views,
         matviews,
@@ -70008,13 +70295,153 @@ fn reject_composite_attribute_type_with_dependents(
         || matviews.iter().any(|selected| *selected)
         || routines.iter().any(|selected| *selected)
         || rules.iter().any(|selected| *selected);
-    if direct_column || nested_field || domain || stored_query {
+    if stored_query {
         return Err(sql_err!(
             sqlstate::FEATURE_NOT_SUPPORTED,
-            "cannot alter type of a composite attribute with dependent objects"
+            "cannot alter the type of an attribute of composite type \"{}\" that views, rules or SQL-standard routine bodies use",
+            storage.composite_for(composite_slot, txid).name.as_str()
         ));
     }
     Ok(())
+}
+
+/// The notices of the `IF EXISTS` misses of a `DROP TYPE` or `DROP DOMAIN` that
+/// fails: PostgreSQL resolves, and skips, every name before it refuses one.
+fn notify_skipped_types(
+    storage: &Storage,
+    txid: u32,
+    names: &[QualName],
+    skipped: &[bool],
+    responder: &mut Responder,
+) -> Outcome {
+    for (name, _) in names.iter().zip(skipped).filter(|(_, skipped)| **skipped) {
+        let miss = crate::sql::type_name_miss::TypeNameMiss::qualified_in_storage(
+            storage,
+            txid,
+            name.schema,
+            name.name,
+        );
+        match miss.skip_notice() {
+            Ok(notice) => responder.notice(sqlstate::SUCCESSFUL_COMPLETION, notice.as_str())?,
+            Err(error) => return sql_fail(error),
+        }
+    }
+    sql_ok()
+}
+
+/// The type a `DROP TYPE` or `DROP DOMAIN` target names, resolved as `regtype`
+/// input resolves it (PostgreSQL's `typenameTypeId`): built-in types, row
+/// types and array types included.
+fn written_type_oid(
+    storage: &Storage,
+    txid: u32,
+    name: QualName<'_>,
+    arena: &Arena,
+) -> Option<i32> {
+    let (base, array) = name
+        .name
+        .strip_suffix("[]")
+        .map_or((name.name, ""), |base| (base, "[]"));
+    let quoted = |part: &str| -> crate::util::StackStr<132> {
+        if part.starts_with('"') {
+            crate::stack_format!(132, "{}", part)
+        } else {
+            crate::sql::eval::quote_identifier(part)
+        }
+    };
+    let text = match name.schema {
+        Some(schema) => crate::stack_format!(
+            340,
+            "{}.{}{}",
+            quoted(schema).as_str(),
+            quoted(base).as_str(),
+            array
+        ),
+        None => crate::stack_format!(340, "{}{}", quoted(base).as_str(), array),
+    };
+    let mark = arena.mark();
+    let catalog = super::query::storage_catalog(storage, arena, txid);
+    let oid = crate::sql::error_position::preserving_pending(|| {
+        crate::sql::eval::regtype_cast(Datum::Text(text.as_str()), Some(&catalog), arena)
+    });
+    // SAFETY: only the copied OID escapes.
+    unsafe { arena.rewind_to(mark) };
+    match oid {
+        Ok(Datum::Regtype { referenced_oid, .. }) => Some(referenced_oid),
+        _ => None,
+    }
+}
+
+/// PostgreSQL's refusal to drop a type that only goes with another object:
+/// a built-in type, which the system requires; an array type, which its
+/// element type owns; or a built-in relation's row type, which the relation
+/// owns. `None` for any other type, or a name that names no type.
+fn owned_type_drop_error(
+    storage: &Storage,
+    txid: u32,
+    name: QualName<'_>,
+    arena: &Arena,
+) -> Option<SqlError> {
+    let object = ObjectAddress::new(
+        super::catalog::PG_TYPE_OID,
+        written_type_oid(storage, txid, name, arena)?,
+        0,
+    );
+    if dependency_report::pinned(object) {
+        return Some(dependency_report::required_by_system(
+            storage, txid, object, arena,
+        ));
+    }
+    let owner = if let Some(element) = name.name.strip_suffix("[]") {
+        let element = QualName {
+            schema: name.schema,
+            name: element,
+        };
+        ObjectAddress::new(
+            super::catalog::PG_TYPE_OID,
+            written_type_oid(storage, txid, element, arena)?,
+            0,
+        )
+    } else if storage.resolve_relation(name.schema, name.name, txid)
+        == Some(crate::storage::ResolvedRelation::Catalog)
+    {
+        ObjectAddress::new(
+            super::catalog::PG_CLASS_OID,
+            super::catalog::relation_oid_for_name(storage, txid, name.schema, name.name).oid()?,
+            0,
+        )
+    } else {
+        return None;
+    };
+    Some(dependency_report::required_by(
+        storage, txid, object, owner, arena,
+    ))
+}
+
+/// A change to the attributes of a typed table's composite type: PostgreSQL
+/// changes the typed tables too with `CASCADE`, which pos3ql refuses.
+fn typed_table_type_error(
+    storage: &Storage,
+    composite_slot: usize,
+    cascade: bool,
+    txid: u32,
+) -> SqlError {
+    let name = storage.composite_for(composite_slot, txid).name;
+    if cascade {
+        return sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "altering the attributes of composite type \"{}\" and its typed tables with CASCADE is not supported",
+            name.as_str()
+        );
+    }
+    crate::sql::error_position::with_hint(
+        sql_err!(
+            sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot alter type \"{}\" because it is the type of a typed table",
+            name.as_str()
+        ),
+        "Use ALTER ... CASCADE to alter the typed tables too.",
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -71938,7 +72365,7 @@ pub(crate) fn alter_type_target(
     if !rename
         && !matches!(
             action,
-            A::AddAttribute(_) | A::DropAttribute { .. } | A::AlterAttributeType { .. }
+            A::AddAttribute { .. } | A::DropAttribute { .. } | A::AlterAttributeType { .. }
         )
     {
         return Ok(AlterTypeTarget::Type);
@@ -71999,7 +72426,7 @@ pub fn alter_type(
     wal: &Wal,
     txn: &mut TxnState,
     name: &QualName,
-    action: &crate::sql::ast::AlterTypeAction,
+    actions: &[crate::sql::ast::AlterTypeAction],
     arena: &Arena,
     responder: &mut Responder,
 ) -> Outcome {
@@ -72014,7 +72441,9 @@ pub fn alter_type(
             None => storage.resolve_composite_slot(name.name, txn.txid),
         };
         return match composite {
-            Some(slot) => alter_composite_type(storage, wal, txn, slot, action, arena, responder),
+            Some(slot) => {
+                alter_composite_type_commands(storage, wal, txn, slot, actions, arena, responder)
+            }
             None => sql_fail(
                 crate::sql::type_name_miss::TypeNameMiss::qualified_in_storage(
                     storage,
@@ -72036,6 +72465,8 @@ pub fn alter_type(
     ) {
         return sql_fail(error);
     }
+    // Only attribute commands form lists, and they stop at an enum below.
+    let action = &actions[0];
     match action {
         A::AddValue {
             label,
@@ -72412,7 +72843,7 @@ pub fn alter_type(
                 return sql_fail(error);
             }
         }
-        A::AddAttribute(_)
+        A::AddAttribute { .. }
         | A::DropAttribute { .. }
         | A::RenameAttribute { .. }
         | A::AlterAttributeType { .. } => {
@@ -72560,6 +72991,61 @@ fn respell_routine_enum_member(
     Ok(())
 }
 
+/// A list of attribute commands: PostgreSQL checks the typed tables for the
+/// first command, then drops attributes, changes attribute types and adds
+/// attributes, in that order, as one statement.
+fn alter_composite_type_commands(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    slot: usize,
+    actions: &[crate::sql::ast::AlterTypeAction],
+    arena: &Arena,
+    responder: &mut Responder,
+) -> Outcome {
+    use crate::sql::ast::AlterTypeAction as A;
+    let [first, ..] = actions else {
+        unreachable!("ALTER TYPE parses at least one action");
+    };
+    if actions.len() == 1 {
+        return alter_composite_type(storage, wal, txn, slot, first, arena, responder);
+    }
+    if let Some(cascade) = typed_table_cascade(first)
+        && typed_table_member(storage, slot, txn.txid).is_some()
+    {
+        return sql_fail(typed_table_type_error(storage, slot, cascade, txn.txid));
+    }
+    let passes: [fn(&A) -> bool; 3] = [
+        |action| matches!(action, A::DropAttribute { .. }),
+        |action| matches!(action, A::AlterAttributeType { .. }),
+        |action| matches!(action, A::AddAttribute { .. }),
+    ];
+    for pass in passes {
+        for action in actions.iter().filter(|action| pass(action)) {
+            let outcome = responder.without_command_complete(|responder| {
+                alter_composite_type(storage, wal, txn, slot, action, arena, responder)
+            })?;
+            if outcome.is_err() {
+                return Ok(outcome);
+            }
+        }
+    }
+    responder.command_complete("ALTER TYPE")?;
+    sql_ok()
+}
+
+/// The `CASCADE` of an attribute command that typed tables refuse without it.
+fn typed_table_cascade(action: &crate::sql::ast::AlterTypeAction) -> Option<bool> {
+    use crate::sql::ast::AlterTypeAction as A;
+    match action {
+        A::AddAttribute { cascade, .. }
+        | A::DropAttribute { cascade, .. }
+        | A::RenameAttribute { cascade, .. }
+        | A::AlterAttributeType { cascade, .. } => Some(*cascade),
+        _ => None,
+    }
+}
+
 fn alter_composite_type(
     storage: &Storage,
     wal: &Wal,
@@ -72577,19 +73063,12 @@ fn alter_composite_type(
     if let Err(error) = storage.require_owner(object, txn.txid, "type") {
         return sql_fail(error);
     }
-    if matches!(
-        action,
-        A::AddAttribute(_)
-            | A::DropAttribute { .. }
-            | A::RenameAttribute { .. }
-            | A::AlterAttributeType { .. }
-    ) && typed_table_member(storage, slot, txn.txid).is_some()
+    // The attribute type change checks stored uses of the type first.
+    if !matches!(action, A::AlterAttributeType { .. })
+        && let Some(cascade) = typed_table_cascade(action)
+        && typed_table_member(storage, slot, txn.txid).is_some()
     {
-        return sql_fail(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "cannot alter attributes of composite type \"{}\" while typed tables depend on it",
-            storage.composite_for(slot, txn.txid).name.as_str()
-        ));
+        return sql_fail(typed_table_type_error(storage, slot, cascade, txn.txid));
     }
     let (mut altered, edit_target) = match storage.prepare_composite_edit(slot, txn.txid) {
         Ok(selected) => selected,
@@ -72656,7 +73135,7 @@ fn alter_composite_type(
                 Err(error) => return sql_fail(error),
             };
         }
-        A::AddAttribute(field) => {
+        A::AddAttribute { field, .. } => {
             if altered.n_fields == crate::storage::MAX_COMPOSITE_FIELDS {
                 return sql_fail(sql_err!(
                     sqlstate::PROGRAM_LIMIT_EXCEEDED,
@@ -72664,14 +73143,12 @@ fn alter_composite_type(
                     crate::storage::MAX_COMPOSITE_FIELDS
                 ));
             }
-            if altered
-                .active_fields()
-                .any(|prior| prior.name.as_str().eq_ignore_ascii_case(field.name))
-            {
+            if altered.active_field_index(field.name).is_some() {
                 return sql_fail(sql_err!(
                     sqlstate::DUPLICATE_COLUMN,
-                    "column \"{}\" specified more than once",
-                    field.name
+                    "column \"{}\" of relation \"{}\" already exists",
+                    field.name,
+                    altered.name.as_str()
                 ));
             }
             let spec = match build_composite_spec(storage, txn.txid, core::slice::from_ref(field)) {
@@ -72691,7 +73168,9 @@ fn alter_composite_type(
             altered.fields[altered.n_fields] = attribute;
             altered.n_fields += 1;
         }
-        A::DropAttribute { name, if_exists } => {
+        A::DropAttribute {
+            name, if_exists, ..
+        } => {
             let Some(index) = altered.active_field_index(name) else {
                 if *if_exists {
                     responder.notice(
@@ -72709,7 +73188,7 @@ fn alter_composite_type(
                 }
                 return sql_fail(sql_err!(
                     sqlstate::UNDEFINED_COLUMN,
-                    "column \"{}\" of type \"{}\" does not exist",
+                    "column \"{}\" of relation \"{}\" does not exist",
                     name,
                     altered.name.as_str()
                 ));
@@ -72744,22 +73223,18 @@ fn alter_composite_type(
                 Err(error) => return sql_fail(error),
             };
         }
-        A::RenameAttribute { from, to } => {
+        A::RenameAttribute { from, to, .. } => {
             let Some(index) = altered.active_field_index(from) else {
                 return sql_fail(sql_err!(
                     sqlstate::UNDEFINED_COLUMN,
-                    "column \"{}\" of type \"{}\" does not exist",
-                    from,
-                    altered.name.as_str()
+                    "column \"{}\" does not exist",
+                    from
                 ));
             };
-            if altered
-                .active_fields()
-                .any(|field| field.name.as_str().eq_ignore_ascii_case(to))
-            {
+            if altered.active_field_index(to).is_some() {
                 return sql_fail(sql_err!(
                     sqlstate::DUPLICATE_COLUMN,
-                    "column \"{}\" of type \"{}\" already exists",
+                    "column \"{}\" of relation \"{}\" already exists",
                     to,
                     altered.name.as_str()
                 ));
@@ -72780,12 +73255,12 @@ fn alter_composite_type(
             type_mod,
             collation,
             collation_position,
-            cascade: _,
+            cascade,
         } => {
             let Some(index) = altered.active_field_index(name) else {
                 return sql_fail(sql_err!(
                     sqlstate::UNDEFINED_COLUMN,
-                    "column \"{}\" of type \"{}\" does not exist",
+                    "column \"{}\" of relation \"{}\" does not exist",
                     name,
                     altered.name.as_str()
                 ));
@@ -72806,9 +73281,9 @@ fn alter_composite_type(
             replacement.attribute_number = altered.fields[index].attribute_number;
             replacement.name = altered.fields[index].name;
             replacement.not_null = altered.fields[index].not_null;
-            if let Err(error) =
-                reject_composite_attribute_type_with_dependents(storage, slot, txn.txid, arena)
-            {
+            if let Err(error) = reject_composite_attribute_type_with_dependents(
+                storage, slot, *cascade, txn.txid, arena,
+            ) {
                 return sql_fail(error);
             }
             altered.fields[index] = replacement;
@@ -107963,9 +108438,6 @@ fn alter_table_relation(
                         column,
                     ));
                 }
-                if let Err(error) = require_row_type_unaltered(storage, txn.txid, table_index) {
-                    return sql_fail(error);
-                }
                 // PostgreSQL keeps a generation expression's input types fixed.
                 if let Some(generated) = new_def.columns().iter().find(|candidate| {
                     candidate.default.is_generated()
@@ -108010,6 +108482,11 @@ fn alter_table_relation(
                         return sql_fail(error);
                     }
                     invalidated_statistics.insert(usize::from(attribute - 1));
+                }
+                // PostgreSQL finds stored uses of the row type when it rewrites
+                // the table, after the dependent objects above.
+                if let Err(error) = require_row_type_unaltered(storage, txn.txid, table_index) {
+                    return sql_fail(error);
                 }
                 let (target, target_user) = match ColType::from_sql_name(type_name) {
                     Some(target) => (target, None),

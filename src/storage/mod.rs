@@ -133,6 +133,7 @@ pub(crate) use type_edits::{
     TypeDdlDecision, TypeDdlUndo, TypeEditTarget,
 };
 mod domain_validation;
+pub(crate) use domain_validation::TypeUseRoot;
 mod oid_bands;
 pub(crate) use oid_bands::{FIRST_NORMAL_OBJECT_ID, OidBand};
 mod relation_identities;
@@ -37523,11 +37524,14 @@ impl Storage {
     ) -> Result<SqlName, SqlError> {
         let virtual_schema_error = |schema: &str| {
             if matches!(schema, "pg_catalog" | "pg_toast") && kind == SchemaObjectKind::Relation {
-                return sql_err!(
-                    sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied to create \"{}.{}\"",
-                    schema,
-                    relation
+                return crate::sql::eval::with_detail(
+                    sql_err!(
+                        sqlstate::INSUFFICIENT_PRIVILEGE,
+                        "permission denied to create \"{}.{}\"",
+                        schema,
+                        relation
+                    ),
+                    format_args!("System catalog modifications are currently disallowed."),
                 );
             }
             let Some(role) = self.current_role_slot(txid) else {

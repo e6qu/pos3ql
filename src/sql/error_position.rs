@@ -1228,11 +1228,32 @@ pub(crate) fn with_internal_source<R>(text: &str, run: impl FnOnce() -> R) -> R 
     with_internal_parsed_source(text, &[], run)
 }
 
+/// [`with_internal_source`] for `text` of which `parsed` was parsed on its
+/// own: an assignment's expression, whose parse offsets count from the
+/// expression. An expression that is not a part of `text` keeps `text`'s
+/// offsets.
+pub(crate) fn with_internal_part_source<R>(text: &str, parsed: &str, run: impl FnOnce() -> R) -> R {
+    let offset = (parsed.as_ptr() as usize)
+        .checked_sub(text.as_ptr() as usize)
+        .filter(|offset| *offset + parsed.len() <= text.len())
+        .unwrap_or(0);
+    with_internal_source_from(text, &[], offset, run)
+}
+
 /// [`with_internal_source`] for `text` parsed with its node positions
 /// recorded in `copies`, so [`at_node`] can position an error at a node.
 pub(crate) fn with_internal_parsed_source<R>(
     text: &str,
     copies: &[SourceCopy],
+    run: impl FnOnce() -> R,
+) -> R {
+    with_internal_source_from(text, copies, 0, run)
+}
+
+fn with_internal_source_from<R>(
+    text: &str,
+    copies: &[SourceCopy],
+    offset_base: usize,
     run: impl FnOnce() -> R,
 ) -> R {
     let _scope = SourceScope(
@@ -1242,7 +1263,7 @@ pub(crate) fn with_internal_parsed_source<R>(
                 len: text.len(),
                 copies: copies.as_ptr(),
                 copies_len: copies.len(),
-                offset_base: 0,
+                offset_base,
                 copies_base: 0,
                 internal: true,
             })

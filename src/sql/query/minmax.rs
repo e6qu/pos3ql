@@ -58,6 +58,16 @@ pub(crate) fn local_minmax_subquery<'a>(
     {
         return Ok(None);
     }
+    // Only a stored table reads its extremes from an index. A procedural
+    // statement arrives with its views and built-in relations unexpanded.
+    if base.bound_table.is_none()
+        && !matches!(
+            storage.resolve_relation(base.schema, base.table, txid),
+            Some(crate::storage::ResolvedRelation::Table(_))
+        )
+    {
+        return Ok(None);
+    }
     let scope = QueryScope::resolve_schema(storage, from, txid, arena, None)?;
     let slot = scope.slots[0];
     if scope.n != 1 || scope.derived[0].is_some() || slot == usize::MAX {

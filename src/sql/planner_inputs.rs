@@ -869,7 +869,7 @@ impl Engine {
         let mut candidates = ArenaList::new_persistent(arena);
         if site.kind == super::plpgsql_inputs::Kind::Expression {
             let expression = parser
-                .expression(0)
+                .procedural_expression()
                 .map_err(|error| super::parse_error_to_sql(&error))?;
             let expression = match relations {
                 Some(relations) => query::bind_materialized_expression(

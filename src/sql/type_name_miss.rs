@@ -20,6 +20,21 @@ pub(crate) enum TypeNameMiss<'a> {
         schema: Option<&'a str>,
         name: &'a str,
     },
+    /// The row type of a built-in relation (or its array type), which pos3ql
+    /// does not provide as a named type.
+    BuiltinRowType {
+        schema: Option<&'a str>,
+        name: &'a str,
+    },
+}
+
+/// A built-in relation's row type as PostgreSQL's `format_type` names it:
+/// qualified unless it is in `pg_catalog`.
+pub(crate) fn builtin_row_type_name(schema: Option<&str>, name: &str) -> StackStr<NOTICE_BYTES> {
+    match schema.filter(|schema| *schema != "pg_catalog") {
+        Some(schema) => crate::stack_format!(NOTICE_BYTES, "{}.{}", schema, name),
+        None => crate::stack_format!(NOTICE_BYTES, "{}", name),
+    }
 }
 
 /// The bytes a skip notice needs: a quoted qualified name and its wording.
@@ -52,6 +67,7 @@ impl<'a> TypeNameMiss<'a> {
         written: &'a str,
     ) -> Self {
         Self::of_written(written, |schema| storage.namespace_exists(schema, txid))
+            .with_builtin_relations(storage, txid)
     }
 
     /// [`Self::of_qualified`] against the catalog `storage` shows `txid`.
@@ -64,6 +80,23 @@ impl<'a> TypeNameMiss<'a> {
         Self::of_qualified(schema, name, |schema| {
             storage.namespace_exists(schema, txid)
         })
+        .with_builtin_relations(storage, txid)
+    }
+
+    /// A missing type named like a built-in relation is that relation's row
+    /// type, or its array type.
+    fn with_builtin_relations(self, storage: &crate::storage::Storage, txid: u32) -> Self {
+        let Self::Type { schema, name } = self else {
+            return self;
+        };
+        let relation = name.strip_suffix("[]").unwrap_or(name);
+        if storage.resolve_relation(schema, relation, txid)
+            == Some(crate::storage::ResolvedRelation::Catalog)
+        {
+            Self::BuiltinRowType { schema, name }
+        } else {
+            self
+        }
     }
 
     /// The error PostgreSQL raises for this miss.
@@ -88,6 +121,11 @@ impl<'a> TypeNameMiss<'a> {
                 "type \"{}\" does not exist",
                 name
             ),
+            Self::BuiltinRowType { schema, name } => sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "row type {} of a built-in relation is not supported",
+                builtin_row_type_name(schema, name).as_str()
+            ),
         }
     }
 
@@ -95,7 +133,7 @@ impl<'a> TypeNameMiss<'a> {
     /// `interpret_function_parameter_list` names without quotes.
     pub(crate) fn parameter_error(self) -> SqlError {
         match self {
-            Self::Schema(_) => self.error(),
+            Self::Schema(_) | Self::BuiltinRowType { .. } => self.error(),
             Self::Type {
                 schema: Some(schema),
                 name,
@@ -111,9 +149,11 @@ impl<'a> TypeNameMiss<'a> {
         }
     }
 
-    /// PostgreSQL's `IF EXISTS` notice for this miss.
-    pub(crate) fn skip_notice(self) -> StackStr<NOTICE_BYTES> {
-        match self {
+    /// PostgreSQL's `IF EXISTS` notice for this miss. A built-in relation's
+    /// row type exists, so naming it is refused rather than skipped.
+    pub(crate) fn skip_notice(self) -> Result<StackStr<NOTICE_BYTES>, SqlError> {
+        Ok(match self {
+            Self::BuiltinRowType { .. } => return Err(self.error()),
             Self::Schema(schema) => crate::stack_format!(
                 NOTICE_BYTES,
                 "schema \"{}\" does not exist, skipping",
@@ -131,7 +171,7 @@ impl<'a> TypeNameMiss<'a> {
             Self::Type { schema: None, name } => {
                 crate::stack_format!(NOTICE_BYTES, "type \"{}\" does not exist, skipping", name)
             }
-        }
+        })
     }
 }
 
@@ -191,12 +231,13 @@ mod tests {
     fn qualified_miss_names_schema_and_type() {
         let miss = TypeNameMiss::of_qualified(Some("public"), "t", exists);
         assert_eq!(
-            miss.skip_notice().as_str(),
+            miss.skip_notice().unwrap().as_str(),
             "type \"public.t\" does not exist, skipping"
         );
         assert_eq!(
             TypeNameMiss::of_qualified(Some("nope"), "t", exists)
                 .skip_notice()
+                .unwrap()
                 .as_str(),
             "schema \"nope\" does not exist, skipping"
         );

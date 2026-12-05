@@ -646,10 +646,7 @@ fn streaming_scalar_subquery<'a>(
                 ));
             }
             if count > 0 {
-                return Err(sql_err!(
-                    sqlstate::CARDINALITY_VIOLATION,
-                    "more than one row returned by a subquery used as an expression"
-                ));
+                return Err(second_scalar_row(select));
             }
             count += 1;
             // Scalar subqueries preserve the datum produced by their select.
@@ -1834,10 +1831,7 @@ fn eval_subquery_nodes<'h, 'a: 'h>(
                         SubqueryBinding::of(bindings, select),
                     )?;
                     if values.len() > 1 {
-                        return Err(sql_err!(
-                            crate::sql::eval::sqlstate::CARDINALITY_VIOLATION,
-                            "more than one row returned by a subquery used as an expression"
-                        ));
+                        return Err(second_scalar_row(select));
                     }
                     scalars[n_scalars] = (
                         *node as *const _,
@@ -1876,10 +1870,7 @@ fn eval_subquery_nodes<'h, 'a: 'h>(
                         SubqueryBinding::of(bindings, select),
                     )?;
                     if values.len() > 1 {
-                        return Err(sql_err!(
-                            crate::sql::eval::sqlstate::CARDINALITY_VIOLATION,
-                            "more than one row returned by a subquery used as an expression"
-                        ));
+                        return Err(second_scalar_row(select));
                     }
                     let v = values.first().copied().unwrap_or(Datum::Null);
                     scalars[n_scalars] = (*node as *const _, v, witness);
@@ -4275,10 +4266,7 @@ fn run_scalar_record_subquery<'a>(
                 ));
             }
             if value.is_some() {
-                return Err(sql_err!(
-                    sqlstate::CARDINALITY_VIOLATION,
-                    "more than one row returned by a subquery used as an expression"
-                ));
+                return Err(second_scalar_row(select));
             }
             let mut fields = [RecordField {
                 name: "",
@@ -4416,10 +4404,7 @@ fn run_row_subquery<'a>(
             tree, select, storage, txid, arena, params, row_arity, outer, sequences,
         )?;
         if values.len() > 1 {
-            return Err(sql_err!(
-                sqlstate::CARDINALITY_VIOLATION,
-                "more than one row returned by a subquery used as an expression"
-            ));
+            return Err(second_scalar_row(select));
         }
         return Ok((values, saw_null, witness));
     }
@@ -5542,6 +5527,98 @@ impl super::super::eval::SubqueryExecution for ProceduralSubqueries<'_> {
                 "one subquery produced an invalid result shape"
             )),
         }
+    }
+}
+
+/// PL/pgSQL's own error for a second row of an expression written as a
+/// query, which its caller reports with the query's text.
+pub(crate) const PROCEDURAL_SECOND_ROW: &str =
+    "procedural expression query returned more than one row";
+
+/// The columns of `select`, a PL/pgSQL expression written as a query, with
+/// `*` counted as the columns of its FROM items and `(record).*` as the
+/// record's fields. `source` is the expression's text, where a `*` is
+/// reported.
+pub(crate) fn procedural_query_columns<'a>(
+    select: &'a Select<'a>,
+    source: &str,
+    storage: &'a Storage,
+    txid: u32,
+    arena: &'a Arena,
+    outer: Option<&dyn ColumnLookup<'a>>,
+) -> Result<usize, SqlError> {
+    // The description expands a record's fields as the query does.
+    if select
+        .items
+        .iter()
+        .any(|item| matches!(item, SelectItem::RecordStar(_)))
+    {
+        let mark = arena.mark();
+        let mut columns = [super::ColDesc::new("", 0, 0); crate::sql::exec::MAX_PROJ];
+        let described = super::describe_select(
+            select,
+            storage,
+            txid,
+            arena,
+            &mut columns,
+            crate::sql::exec::DescriptionTarget::Sql,
+            outer,
+        );
+        // SAFETY: only the count leaves; the description is discarded.
+        unsafe { arena.rewind_to(mark) };
+        return described;
+    }
+    let resolved = select
+        .from
+        .as_ref()
+        .map(|from| QueryScope::resolve_schema(storage, from, txid, arena, outer))
+        .transpose()?;
+    let mut count = 0;
+    for item in select.items {
+        let scope = || {
+            resolved.as_ref().ok_or_else(|| {
+                let error = sql_err!(
+                    sqlstate::SYNTAX_ERROR,
+                    "SELECT * with no tables specified is not valid"
+                );
+                match item {
+                    SelectItem::Wildcard(at) => crate::sql::error_position::at_subject(
+                        error,
+                        at.get()
+                            .and_then(|at| source.get(at..at + 1))
+                            .unwrap_or(source),
+                    ),
+                    _ => crate::sql::error_position::at_item(error, item),
+                }
+            })
+        };
+        count += match item {
+            SelectItem::Expr { .. } => 1,
+            SelectItem::Wildcard(_) => scope()?.star_columns(),
+            SelectItem::TableWildcard(qualifier) => match &resolved {
+                Some(scope) => scope.qualified_star_columns(qualifier),
+                None => Err(sql_err!(
+                    sqlstate::UNDEFINED_TABLE,
+                    "missing FROM-clause entry for table \"{}\"",
+                    qualifier
+                )),
+            }
+            .map_err(|error| crate::sql::error_position::at_subject(error, qualifier))?,
+            SelectItem::RecordStar(_) => unreachable!("described above"),
+        };
+    }
+    Ok(count)
+}
+
+/// The error for a second row of the scalar subquery `select`.
+fn second_scalar_row(select: &Select<'_>) -> SqlError {
+    if select.written.procedural {
+        sql_err!(sqlstate::CARDINALITY_VIOLATION, "{}", PROCEDURAL_SECOND_ROW)
+    } else {
+        sql_err!(
+            sqlstate::CARDINALITY_VIOLATION,
+            "more than one row returned by a subquery used as an expression"
+        )
     }
 }
 

@@ -1034,8 +1034,9 @@ mod subquery;
 #[cfg(test)]
 pub(crate) use subquery::subquery_analyses;
 pub(crate) use subquery::{
-    CorrelatedSubqueries, DeferredRuns, DmlSubqueries, NestedBindings, ProceduralSubqueries,
-    SubqueryBinding, check_sublink_columns, subquery_expression_type,
+    CorrelatedSubqueries, DeferredRuns, DmlSubqueries, NestedBindings, PROCEDURAL_SECOND_ROW,
+    ProceduralSubqueries, SubqueryBinding, check_sublink_columns, procedural_query_columns,
+    subquery_expression_type,
 };
 use subquery::{
     correlated_in_expression, correlated_scan_conjuncts, correlated_where_passes,

@@ -186,7 +186,7 @@ pub(super) fn parse<'a>(
             positional(&mut || {
                 parsed = Some(
                     parser
-                        .expression(0)
+                        .procedural_expression()
                         .map_err(|error| super::parse_error_to_sql(&error))?,
                 );
                 Ok(())

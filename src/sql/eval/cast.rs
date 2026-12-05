@@ -288,11 +288,17 @@ pub fn cast_to<'a>(v: Datum<'a>, target: ColType, arena: &'a Arena) -> Result<Da
                 _ => return Err(cast_unsupported(&v, target.name())),
             }
         }
-        // A cast *to* record has no source but a record itself; PostgreSQL
-        // has no input conversion for anonymous records either.
-        // A named composite value is already a record; it keeps its type.
+        // A named composite value is already a record; it keeps its type. A
+        // string reaches `record_in` through I/O conversion, which refuses
+        // the anonymous record type whatever the text.
         ColType::Record => match v {
             Datum::Record(_) | Datum::Composite { .. } | Datum::CompositeText { .. } => v,
+            Datum::Text(_) => {
+                return Err(sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "input of anonymous composite types is not implemented"
+                ));
+            }
             _ => return Err(cast_unsupported(&v, "record")),
         },
         ColType::Int2Vector => match v {

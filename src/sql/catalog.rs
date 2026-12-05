@@ -5318,6 +5318,13 @@ pub(crate) fn validate_literal_input(
     target_oid: i32,
     arena: &Arena,
 ) -> Result<(), SqlError> {
+    // `record_in` refuses the anonymous record type whatever the text.
+    if target_oid == super::types::oid::RECORD {
+        return Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "input of anonymous composite types is not implemented"
+        ));
+    }
     let Some(target) = super::eval::constructor_type_from_oid(target_oid, &|oid| {
         storage.domain_base_type_for_oid(oid, txid)
     }) else {
@@ -7282,10 +7289,9 @@ pub(crate) fn catalog_relation_name(oid: i32) -> Option<&'static str> {
 
 pub fn is_catalog_relation(qualifier: Option<&str>, name: &str) -> bool {
     match qualifier {
-        Some("pg_catalog") => true,
+        Some("pg_catalog") | None => catalog_relation(name).is_some(),
         Some("information_schema") => information_schema_relation(name).is_some(),
         Some(_) => false,
-        None => catalog_relation(name).is_some(),
     }
 }
 

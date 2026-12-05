@@ -715,13 +715,14 @@ pub(crate) fn column_domain_target(
     if bound.polymorphic_type().is_some() {
         return Ok(None);
     }
-    let Some(identity) = bound.user_type.filter(|identity| {
-        identity.relation_row_type_creation().is_none()
-            && identity.information_schema_domain_binding().is_none()
-    }) else {
+    let Some(reference) = bound
+        .user_type
+        .map(crate::storage::TypeReference::catalog_source)
+        .transpose()?
+        .flatten()
+    else {
         return Ok(None);
     };
-    let reference = crate::storage::TypeReference::from_bound_name(identity)?;
     if reference.kind() != crate::storage::NamedTypeKind::Domain
         || matches!(bound.ctype, ColType::Array(crate::sql::types::ArrElem::Domain { identity, .. })
             if identity == Some(reference.creation()))

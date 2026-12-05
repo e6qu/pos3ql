@@ -77083,6 +77083,17 @@ fn typed_table_membership_controls_composite_attribute_and_drop_lifecycle() {
         "ALTER TYPE typed_lifecycle_row ADD ATTRIBUTE extra integer",
     );
     assert!(
+        String::from_utf8_lossy(&output).contains("2BP01")
+            && String::from_utf8_lossy(&output).contains("because it is the type of a typed table"),
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+    let output = run_with(
+        &mut engine,
+        &mut budget,
+        "ALTER TYPE typed_lifecycle_row DROP ATTRIBUTE label CASCADE, ADD ATTRIBUTE extra int",
+    );
+    assert!(
         String::from_utf8_lossy(&output).contains("0A000"),
         "{}",
         String::from_utf8_lossy(&output)

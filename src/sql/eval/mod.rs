@@ -15678,7 +15678,7 @@ pub(crate) fn input_error<'a>(
                 .is_none_or(|catalog| catalog.type_schema_exists(schema))
         });
         return Err(match miss {
-            TypeNameMiss::Schema(_) => miss,
+            TypeNameMiss::Schema(_) | TypeNameMiss::BuiltinRowType { .. } => miss,
             TypeNameMiss::Type { .. } => TypeNameMiss::Type {
                 schema: None,
                 name: type_name,

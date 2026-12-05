@@ -1677,6 +1677,7 @@ enum RelationKindName {
     Index,
     Type,
     ForeignTable,
+    Toast,
 }
 
 impl RelationKindName {
@@ -1689,11 +1690,13 @@ impl RelationKindName {
             Self::Index => "index",
             Self::Type => "type",
             Self::ForeignTable => "foreign table",
+            Self::Toast => "TOAST table",
         }
     }
 
-    fn drop_hint(self) -> &'static str {
-        match self {
+    /// The `DROP` that removes this kind; a TOAST table has none.
+    fn drop_hint(self) -> Option<&'static str> {
+        Some(match self {
             Self::Table => "Use DROP TABLE to remove a table.",
             Self::Sequence => "Use DROP SEQUENCE to remove a sequence.",
             Self::View => "Use DROP VIEW to remove a view.",
@@ -1701,69 +1704,66 @@ impl RelationKindName {
             Self::Index => "Use DROP INDEX to remove an index.",
             Self::Type => "Use DROP TYPE to remove a type.",
             Self::ForeignTable => "Use DROP FOREIGN TABLE to remove a foreign table.",
-        }
+            Self::Toast => return None,
+        })
     }
 
     /// The kind of relation `name` denotes, if any.
     fn of(storage: &Storage, name: &QualName, txid: u32) -> Option<Self> {
-        match storage.resolve_relation(name.schema, name.name, txid) {
-            Some(crate::storage::ResolvedRelation::Table(slot)) => {
-                let definition = storage.table_def(slot, txid);
-                return Some(
-                    if storage
-                        .matview_slot(definition.schema.as_str(), definition.name.as_str(), txid)
-                        .is_some()
-                    {
-                        Self::MaterializedView
-                    } else if definition.kind == crate::storage::TableKind::Foreign {
-                        Self::ForeignTable
-                    } else {
-                        Self::Table
-                    },
-                );
-            }
-            Some(crate::storage::ResolvedRelation::View(_)) => return Some(Self::View),
-            Some(crate::storage::ResolvedRelation::Catalog) | None => {}
-        }
-        if storage
-            .sequence_on_path(name.schema, name.name, txid)
-            .is_some()
-        {
-            Some(Self::Sequence)
-        } else if storage
-            .resolve_index_slot(name.schema, name.name, txid)
-            .is_some()
-        {
-            Some(Self::Index)
-        } else if match name.schema {
-            Some(schema) => storage.composite_slot(schema, name.name, txid),
-            None => storage.resolve_composite_slot(name.name, txid),
-        }
-        .is_some()
-        {
-            Some(Self::Type)
-        } else {
-            None
+        crate::sql::catalog::named_relation(storage, txid, name.schema, name.name)
+            .map(|relation| Self::of_kind(relation.kind))
+    }
+
+    fn of_kind(kind: crate::sql::catalog::RelationKind) -> Self {
+        use crate::sql::catalog::RelationKind;
+        match kind {
+            RelationKind::Table | RelationKind::PartitionedTable => Self::Table,
+            RelationKind::ForeignTable => Self::ForeignTable,
+            RelationKind::View => Self::View,
+            RelationKind::MaterializedView => Self::MaterializedView,
+            RelationKind::Sequence => Self::Sequence,
+            RelationKind::Index | RelationKind::PartitionedIndex => Self::Index,
+            RelationKind::Toast => Self::Toast,
+            RelationKind::CompositeType => Self::Type,
         }
     }
 
-    /// PostgreSQL's `DropErrorMsgWrongType` when `name` is a relation of
-    /// another kind than the `DROP` names; `IF EXISTS` does not suppress it.
+    /// PostgreSQL's `RangeVarCallbackForDropRelation` error for `name`: its
+    /// `DropErrorMsgWrongType` when `name` is a relation of another kind than
+    /// the `DROP` names, which `IF EXISTS` does not suppress, then the refusal
+    /// of a system catalog. A built-in relation of another sort, which a
+    /// superuser may drop in PostgreSQL, is refused as unsupported.
     fn wrong_kind(
         storage: &Storage,
         name: &QualName,
         txid: u32,
         expected: Self,
     ) -> Option<SqlError> {
-        let actual = Self::of(storage, name, txid).filter(|actual| *actual != expected)?;
-        crate::sql::eval::stash_diagnostic(
-            None,
-            Some(crate::sql::eval::DiagnosticText::copy(actual.drop_hint())),
-        );
+        let relation = crate::sql::catalog::named_relation(storage, txid, name.schema, name.name)?;
+        let actual = Self::of_kind(relation.kind);
+        if actual == expected {
+            if relation.system {
+                return Some(system_catalog_error(name.name));
+            }
+            return (relation.oid < crate::storage::FIRST_NORMAL_OBJECT_ID).then(|| {
+                sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "dropping built-in relation \"{}\" is not supported",
+                    name.name
+                )
+            });
+        }
+        if let Some(hint) = actual.drop_hint() {
+            crate::sql::eval::stash_diagnostic(
+                None,
+                Some(crate::sql::eval::DiagnosticText::copy(hint)),
+            );
+        }
         Some(sql_err!(
             sqlstate::WRONG_OBJECT_TYPE,
-            "\"{}\" is not a {}",
+            "\"{}\" is not {} {}",
             name.name,
+            if expected == Self::Index { "an" } else { "a" },
             expected.noun()
         ))
     }
@@ -1892,6 +1892,7 @@ pub(crate) use projected::{pack_projected_rows_into, projected_rows_len};
 mod ddl;
 pub(crate) mod dependency_report;
 pub(crate) mod expression_bindings;
+pub(crate) mod resource_usage;
 use ddl::{add_unique_key, attach_constraints, auto_key_name, build_column, build_def};
 pub(crate) use ddl::{check_referenced_columns, visit_expression_variables};
 
@@ -5258,7 +5259,7 @@ fn notify_inherited_column_merges(
     let crate::sql::ast::TableMembership::Inherits(parents) = statement.membership else {
         return Ok(Ok(()));
     };
-    let parent_slot = |position: usize| resolve_utility_table(storage, &parents[position], txid);
+    let parent_slot = |position: usize| inheritance_parent(storage, &parents[position], txid);
     let defined_by_earlier_parent = |position: usize, column: &str| -> Result<bool, SqlError> {
         for earlier in 0..position {
             if storage
@@ -5352,6 +5353,25 @@ fn notify_inherited_column_merges(
     Ok(Ok(()))
 }
 
+/// The table an `INHERITS` clause names, refused as `MergeAttributes` refuses
+/// a relation of another kind. Inheriting from a built-in relation, which a
+/// superuser may do in PostgreSQL, is not supported.
+fn inheritance_parent(
+    storage: &Storage,
+    name: &QualName<'_>,
+    txid: u32,
+) -> Result<usize, SqlError> {
+    let relation = kind_checked_relation(storage, name, txid, RelationUse::Inherit)?;
+    if relation.oid < crate::storage::FIRST_NORMAL_OBJECT_ID {
+        return Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "inheriting from built-in relation \"{}\" is not supported",
+            name.name
+        ));
+    }
+    relation_table_slot(storage, relation, txid)
+}
+
 /// Builds the physical child row layout from its direct parents before adding
 /// child-local columns.  Parent slots are recorded in the same durable image as
 /// the copied layout, so a scan never infers inheritance from matching names.
@@ -5375,9 +5395,9 @@ fn build_inherited_table_def(
     // `DefineRelation` resolves every parent and rejects a repeated one
     // before it merges anything.
     for (list, parent_name) in parents.iter().enumerate() {
-        let parent = resolve_utility_table(storage, parent_name, txid)?;
+        let parent = inheritance_parent(storage, parent_name, txid)?;
         for earlier in &parents[..list] {
-            if resolve_utility_table(storage, earlier, txid)? == parent {
+            if inheritance_parent(storage, earlier, txid)? == parent {
                 return Err(sql_err!(
                     sqlstate::DUPLICATE_TABLE,
                     "relation \"{}\" would be inherited from more than once",
@@ -5388,7 +5408,7 @@ fn build_inherited_table_def(
     }
     for (list, parent_name) in parents.iter().enumerate() {
         *merged = InheritedMerge { list, columns: 0 };
-        let parent = resolve_utility_table(storage, parent_name, txid)?;
+        let parent = inheritance_parent(storage, parent_name, txid)?;
         let parent_definition = storage.table_def(parent, txid);
         if parent_definition.persistence == crate::storage::RelationPersistence::Temporary
             && statement.persistence != crate::sql::ast::RelationPersistence::Temporary
@@ -7110,7 +7130,40 @@ fn like_source<'s>(
     like: &LikeClause,
     txid: u32,
 ) -> Result<crate::storage::TableDefinitionRead<'s>, SqlError> {
-    resolve_utility_table(storage, &like.source, txid)
+    use crate::sql::catalog::RelationKind as Kind;
+    let name = like.source.name;
+    named_relation_or_missing(storage, &like.source, txid)
+        .and_then(|relation| match relation.kind {
+            Kind::Index | Kind::PartitionedIndex | Kind::Toast | Kind::Sequence => {
+                Err(crate::sql::eval::with_detail(
+                    sql_err!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "relation \"{}\" is invalid in LIKE clause",
+                        name
+                    ),
+                    format_args!(
+                        "This operation is not supported for {}.",
+                        relation.kind.plural()
+                    ),
+                ))
+            }
+            _ if relation.oid < crate::storage::FIRST_NORMAL_OBJECT_ID => Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "LIKE of built-in relation \"{}\" is not supported",
+                name
+            )),
+            Kind::View | Kind::CompositeType => Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "LIKE of {} \"{}\" is not supported",
+                if relation.kind == Kind::View {
+                    "view"
+                } else {
+                    "composite type"
+                },
+                name
+            )),
+            _ => resolve_utility_table(storage, &like.source, txid),
+        })
         .map(|slot| storage.table_def(slot, txid))
         .map_err(|error| {
             crate::sql::error_position::at_subject(
@@ -11952,21 +12005,31 @@ pub(super) fn alter_owner_target(
                 class: AccessClass::View,
                 slot: slot as u16,
             }),
-            Some(_) => {
-                return Err(sql_err!(
-                    sqlstate::WRONG_OBJECT_TYPE,
-                    "\"{}\" is not a table",
-                    name.name
-                ));
+            _ => {
+                if let Some(slot) = storage.sequence_on_path(name.schema, name.name, txid) {
+                    return Ok(Some(AccessObject {
+                        class: AccessClass::Sequence,
+                        slot: slot as u16,
+                    }));
+                }
+                let Some(relation) =
+                    crate::sql::catalog::named_relation(storage, txid, name.schema, name.name)
+                else {
+                    return Ok(None);
+                };
+                if let Some(error) =
+                    alter_relation_error(relation, name.name, AlterObject::Table, AlterForm::Other)
+                {
+                    return Err(error);
+                }
+                match storage.resolve_index_slot(name.schema, name.name, txid) {
+                    Some(slot) if relation.kind.is_index() => Some(AccessObject {
+                        class: AccessClass::Index,
+                        slot: slot as u16,
+                    }),
+                    _ => return Err(builtin_relation_change(name.name)),
+                }
             }
-            None => match resolve_sequence(storage, name, txid) {
-                Ok(Some(slot)) => Some(AccessObject {
-                    class: AccessClass::Sequence,
-                    slot: slot as u16,
-                }),
-                Ok(None) => None,
-                Err(error) => return Err(error),
-            },
         },
         AlterOwnerKind::View => match relation() {
             Some(crate::storage::ResolvedRelation::View(slot)) => Some(AccessObject {
@@ -12085,6 +12148,27 @@ pub fn alter_owner(
     ) && let Err(error) = storage.require_owner(object, txn.txid, noun)
     {
         return sql_fail(error);
+    }
+    // An index takes its table's owner. PostgreSQL warns and changes
+    // nothing, since old dumps change index owners.
+    if object.class == AccessClass::Index {
+        if let Err(error) = storage.require_owner(object, txn.txid, "index") {
+            return sql_fail(error);
+        }
+        if storage.object_owner(object, txn.txid) != new_owner {
+            crate::sql::eval::stash_diagnostic(
+                None,
+                Some(crate::sql::eval::DiagnosticText::copy(
+                    "Change the ownership of the index's table instead.",
+                )),
+            );
+            responder.warning(
+                sqlstate::WRONG_OBJECT_TYPE,
+                stack_format!(160, "cannot change owner of index \"{}\"", name.name).as_str(),
+            )?;
+        }
+        responder.command_complete(tag)?;
+        return sql_ok();
     }
     if storage.object_owner(object, txn.txid) == new_owner
         && !(object.class == AccessClass::Schema
@@ -37127,6 +37211,7 @@ fn execute_bound_plpgsql_utility<'a>(
                         name,
                         if_exists: *if_exists,
                         action: *action,
+                        tag: "ALTER SEQUENCE",
                     },
                     guc.seq_session(),
                     context.arena,
@@ -37271,14 +37356,18 @@ fn execute_bound_plpgsql_utility<'a>(
                     name,
                     if_exists,
                     action,
-                } => super::exec::alter_index(
+                } => super::exec::alter_index_statement(
                     &engine.shared.storage,
                     &engine.shared.wal,
                     txn,
-                    name,
-                    *if_exists,
-                    *action,
+                    &mut engine.dml_scratch,
+                    super::exec::AlterIndexCommand {
+                        name,
+                        if_exists: *if_exists,
+                        action: *action,
+                    },
                     context.arena,
+                    guc.seq_session(),
                     responder,
                 ),
                 Stmt::AlterIndexesTablespace {
@@ -47669,18 +47758,46 @@ pub fn create_trigger(
     arena: &Arena,
     responder: &mut Responder,
 ) -> Outcome {
+    let relation = match kind_checked_relation(
+        storage,
+        &trigger.table,
+        txn.txid,
+        RelationUse::CreateTrigger,
+    ) {
+        Ok(relation) => relation,
+        Err(error) => return sql_fail(error),
+    };
+    let foreign = relation.kind == crate::sql::catalog::RelationKind::ForeignTable;
+    let view = relation.kind == crate::sql::catalog::RelationKind::View;
+    if !view && matches!(trigger.timing, TriggerTiming::InsteadOf) {
+        return sql_fail(crate::sql::eval::with_detail(
+            sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"{}\" is a {}",
+                trigger.table.name,
+                if foreign { "foreign table" } else { "table" }
+            ),
+            format_args!(
+                "{} cannot have INSTEAD OF triggers.",
+                if foreign { "Foreign tables" } else { "Tables" }
+            ),
+        ));
+    }
+    if view && let Err(error) = view_trigger_shape(trigger) {
+        return sql_fail(error);
+    }
+    if relation.system {
+        return sql_fail(system_catalog_error(trigger.table.name));
+    }
+    if let Err(error) = trigger_type_shape(trigger) {
+        return sql_fail(error);
+    }
     let (target, target_schema, target_name) = match resolve_owning_relation(
         storage,
         &trigger.table,
         txn.txid,
     ) {
         Some(crate::storage::ResolvedRelation::Table(table)) => {
-            if matches!(trigger.timing, TriggerTiming::InsteadOf) {
-                return sql_fail(sql_err!(
-                    sqlstate::WRONG_OBJECT_TYPE,
-                    "INSTEAD OF trigger's WHEN condition cannot be a table"
-                ));
-            }
             if let Err(error) = require_table_privilege(
                 storage,
                 table,
@@ -47735,35 +47852,6 @@ pub fn create_trigger(
             )
         }
         Some(crate::storage::ResolvedRelation::View(view)) => {
-            if matches!(trigger.timing, TriggerTiming::InsteadOf)
-                && !matches!(trigger.level, TriggerLevel::Row)
-            {
-                return sql_fail(sql_err!(
-                    sqlstate::WRONG_OBJECT_TYPE,
-                    "INSTEAD OF triggers must be FOR EACH ROW"
-                ));
-            }
-            if !matches!(trigger.timing, TriggerTiming::InsteadOf)
-                && matches!(trigger.level, TriggerLevel::Row)
-            {
-                return sql_fail(sql_err!(
-                    sqlstate::WRONG_OBJECT_TYPE,
-                    "views cannot have row-level BEFORE or AFTER triggers"
-                ));
-            }
-            if !matches!(
-                trigger.transition_tables,
-                crate::sql::ast::TriggerTransitionTables::None
-            ) {
-                return sql_fail(crate::sql::eval::with_detail(
-                    sql_err!(
-                        sqlstate::WRONG_OBJECT_TYPE,
-                        "\"{}\" is a view",
-                        trigger.table.name
-                    ),
-                    format_args!("Triggers on views cannot have transition tables."),
-                ));
-            }
             if let Err(error) = require_view_privilege(
                 storage,
                 view,
@@ -47778,15 +47866,6 @@ pub fn create_trigger(
                 definition.schema,
                 definition.name,
             )
-        }
-        Some(crate::storage::ResolvedRelation::Catalog)
-            if catalog_table(storage, &trigger.table, txn.txid) =>
-        {
-            return sql_fail(sql_err!(
-                sqlstate::INSUFFICIENT_PRIVILEGE,
-                "permission denied: \"{}\" is a system catalog",
-                trigger.table.name
-            ));
         }
         Some(crate::storage::ResolvedRelation::Catalog) => {
             return sql_fail(sql_err!(
@@ -48442,33 +48521,8 @@ fn policy_table(
     table: &crate::sql::ast::QualName<'_>,
     txid: u32,
 ) -> Result<usize, SqlError> {
-    match resolve_owning_relation(storage, table, txid) {
-        Some(crate::storage::ResolvedRelation::Table(slot)) => Ok(slot),
-        Some(crate::storage::ResolvedRelation::Catalog) if catalog_table(storage, table, txid) => {
-            Err(sql_err!(
-                sqlstate::INSUFFICIENT_PRIVILEGE,
-                "permission denied: \"{}\" is a system catalog",
-                table.name
-            ))
-        }
-        Some(
-            crate::storage::ResolvedRelation::View(_) | crate::storage::ResolvedRelation::Catalog,
-        ) => Err(sql_err!(
-            sqlstate::WRONG_OBJECT_TYPE,
-            "\"{}\" is not a table",
-            table.name
-        )),
-        None => Err(missing_relation(storage, table, txid)),
-    }
-}
-
-/// Whether a built-in relation a statement names is one of the system
-/// catalogs' tables, not a system view.
-fn catalog_table(storage: &Storage, relation: &QualName<'_>, txid: u32) -> bool {
-    crate::sql::catalog::relation_oid_for_name(storage, txid, relation.schema, relation.name)
-        .oid()
-        .and_then(crate::sql::catalog::catalog_relation_by_oid)
-        .is_some_and(|relation| relation.kind == "r")
+    utility_relation(storage, table, txid, RelationUse::Table, true)
+        .and_then(|relation| relation_table_slot(storage, relation, txid))
 }
 
 pub fn create_policy(
@@ -48787,16 +48841,19 @@ pub fn drop_policy(
 ) -> Outcome {
     // PostgreSQL looks the policy up on whatever relation is named; only a
     // table can have one.
+    let relation = match named_relation_or_missing(storage, &identity.table, txn.txid) {
+        Ok(relation) => relation,
+        Err(error) if if_exists => {
+            return skip_missing_relation(&error, &identity.table, "DROP POLICY", responder);
+        }
+        Err(error) => return sql_fail(error),
+    };
+    if let Some(error) = relation_use_error(relation, identity.table.name, RelationUse::Open) {
+        return sql_fail(error);
+    }
     let table = match resolve_owning_relation(storage, &identity.table, txn.txid) {
         Some(crate::storage::ResolvedRelation::Table(slot)) => slot,
-        Some(_) => return missing_policy(identity, if_exists, responder),
-        None => {
-            let error = missing_relation(storage, &identity.table, txn.txid);
-            if if_exists {
-                return skip_missing_relation(&error, &identity.table, "DROP POLICY", responder);
-            }
-            return sql_fail(error);
-        }
+        _ => return missing_policy(identity, if_exists, responder),
     };
     if let Err(error) = storage.require_owner(
         storage.table_access_object(table, txn.txid),
@@ -48899,21 +48956,26 @@ pub fn drop_trigger(
 ) -> Outcome {
     // PostgreSQL looks the trigger up on whatever relation is named; a system
     // relation has none.
-    match resolve_owning_relation(storage, &trigger.table, txn.txid) {
-        Some(crate::storage::ResolvedRelation::Catalog) => {
-            return missing_trigger(trigger, if_exists, responder);
+    let relation = match named_relation_or_missing(storage, &trigger.table, txn.txid) {
+        Ok(relation) => relation,
+        Err(error) if if_exists => {
+            return skip_missing_relation(&error, &trigger.table, "DROP TRIGGER", responder);
         }
-        Some(_) => {}
-        None => {
-            let error = missing_relation(storage, &trigger.table, txn.txid);
-            if if_exists {
-                return skip_missing_relation(&error, &trigger.table, "DROP TRIGGER", responder);
-            }
-            return sql_fail(error);
-        }
+        Err(error) => return sql_fail(error),
+    };
+    if let Some(error) = relation_use_error(relation, trigger.table.name, RelationUse::Open) {
+        return sql_fail(error);
+    }
+    if !matches!(
+        resolve_owning_relation(storage, &trigger.table, txn.txid),
+        Some(
+            crate::storage::ResolvedRelation::Table(_) | crate::storage::ResolvedRelation::View(_)
+        )
+    ) {
+        return missing_trigger(trigger, if_exists, responder);
     }
     let (target, target_kind, schema, relation) =
-        match trigger_target_for_ddl(storage, &trigger.table, txn.txid) {
+        match trigger_target_for_ddl(storage, &trigger.table, trigger.name, txn.txid) {
             Ok(target) => target,
             Err(error) => return sql_fail(error),
         };
@@ -48994,9 +49056,12 @@ fn missing_trigger(
     ))
 }
 
+/// The table or view of trigger `trigger`, which a relation of another kind
+/// does not have.
 fn trigger_target_for_ddl(
     storage: &Storage,
     relation: &QualName<'_>,
+    trigger: &str,
     txid: u32,
 ) -> Result<
     (
@@ -49035,9 +49100,10 @@ fn trigger_target_for_ddl(
                 definition.name,
             ))
         }
-        Some(crate::storage::ResolvedRelation::Catalog) => Err(sql_err!(
-            sqlstate::WRONG_OBJECT_TYPE,
-            "\"{}\" is not a table or view",
+        Some(_) => Err(sql_err!(
+            sqlstate::UNDEFINED_OBJECT,
+            "trigger \"{}\" for table \"{}\" does not exist",
+            trigger,
             relation.name
         )),
         None => Err(missing_relation(storage, relation, txid)),
@@ -49052,8 +49118,17 @@ pub fn alter_trigger(
     action: super::ast::AlterTriggerAction<'_>,
     responder: &mut Responder,
 ) -> Outcome {
+    if let Err(error) = utility_relation(
+        storage,
+        &identity.table,
+        txn.txid,
+        RelationUse::TriggerRename,
+        false,
+    ) {
+        return sql_fail(error);
+    }
     let (target, target_kind, schema, relation) =
-        match trigger_target_for_ddl(storage, &identity.table, txn.txid) {
+        match trigger_target_for_ddl(storage, &identity.table, identity.name, txn.txid) {
             Ok(target) => target,
             Err(error) => return sql_fail(error),
         };
@@ -59388,6 +59463,7 @@ pub(crate) enum AlterRelationKind {
     View,
     MaterializedView,
     ForeignTable,
+    Index,
 }
 
 /// PostgreSQL's name for an `ALTER TABLE` subcommand and whether it may run
@@ -59896,6 +59972,16 @@ pub(crate) fn require_alter_actions_supported(
             AlterRelationKind::View => view,
             AlterRelationKind::MaterializedView => materialized_view,
             AlterRelationKind::ForeignTable => foreign_table,
+            // `ATT_INDEX` subcommands.
+            AlterRelationKind::Index => matches!(
+                action,
+                AlterAction::RenameTable(_)
+                    | AlterAction::RenameColumn { .. }
+                    | AlterAction::SetStatistics { .. }
+                    | AlterAction::SetStorageOptions(_)
+                    | AlterAction::ResetStorageOptions(_)
+                    | AlterAction::SetTablespace(_)
+            ),
         };
         if !supported {
             crate::sql::eval::stash_diagnostic(
@@ -59911,6 +59997,7 @@ pub(crate) fn require_alter_actions_supported(
                     AlterRelationKind::ForeignTable => {
                         "This operation is not supported for foreign tables."
                     }
+                    AlterRelationKind::Index => "This operation is not supported for indexes.",
                 })),
                 None,
             );
@@ -61065,46 +61152,53 @@ fn rename_builtin_rule(
     )
 }
 
+/// The table or view a rule statement names. `usage` is how the statement
+/// opens it: rule DDL checks the kind of relation as `CREATE RULE` does,
+/// while `COMMENT ON RULE` opens it as a table. A relation that cannot have
+/// rules has no rule `rule`.
 fn rule_target(
     storage: &Storage,
     name: crate::sql::ast::QualName<'_>,
+    rule: &str,
     txid: u32,
+    usage: RelationUse,
 ) -> Result<crate::storage::RuleTarget, SqlError> {
+    let relation = kind_checked_relation(storage, &name, txid, usage)?;
+    if relation.system && matches!(usage, RelationUse::CreateRule) {
+        return Err(system_catalog_error(name.name));
+    }
+    let slot = |slot: usize| {
+        u16::try_from(slot).map_err(|_| {
+            sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "relation slot is out of range"
+            )
+        })
+    };
     match resolve_owning_relation(storage, &name, txid) {
-        Some(crate::storage::ResolvedRelation::Table(slot)) => u16::try_from(slot)
-            .map(crate::storage::RuleTarget::Table)
-            .map_err(|_| {
-                sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "relation slot is out of range"
-                )
-            }),
-        Some(crate::storage::ResolvedRelation::View(slot)) => u16::try_from(slot)
-            .map(crate::storage::RuleTarget::View)
-            .map_err(|_| {
-                sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "relation slot is out of range"
-                )
-            }),
-        // PostgreSQL forbids rules on its system catalogs; it allows them on
-        // system views, whose rules pos3ql keeps fixed.
-        Some(crate::storage::ResolvedRelation::Catalog) => {
-            Err(if catalog_table(storage, &name, txid) {
-                sql_err!(
-                    sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied: \"{}\" is a system catalog",
-                    name.name
-                )
-            } else {
-                sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "changing the rules of system view \"{}\" is not supported",
-                    name.name
-                )
-            })
+        Some(crate::storage::ResolvedRelation::Table(table)) => {
+            slot(table).map(crate::storage::RuleTarget::Table)
         }
-        None => Err(missing_relation(storage, &name, txid)),
+        Some(crate::storage::ResolvedRelation::View(view)) => {
+            slot(view).map(crate::storage::RuleTarget::View)
+        }
+        // PostgreSQL allows rules on system views, whose rules pos3ql keeps
+        // fixed.
+        Some(crate::storage::ResolvedRelation::Catalog)
+            if relation.kind == crate::sql::catalog::RelationKind::View =>
+        {
+            Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "changing the rules of system view \"{}\" is not supported",
+                name.name
+            ))
+        }
+        _ => Err(sql_err!(
+            sqlstate::UNDEFINED_OBJECT,
+            "rule \"{}\" for relation \"{}\" does not exist",
+            rule,
+            name.name
+        )),
     }
 }
 
@@ -62253,7 +62347,13 @@ pub fn create_rule(
     arena: &Arena,
     responder: &mut Responder,
 ) -> Outcome {
-    let target = match rule_target(storage, rule.table, txn.txid) {
+    let target = match rule_target(
+        storage,
+        rule.table,
+        rule.name,
+        txn.txid,
+        RelationUse::CreateRule,
+    ) {
         Ok(target) => target,
         Err(error) => return sql_fail(error),
     };
@@ -62417,28 +62517,20 @@ pub fn alter_rule(
     new_name: &str,
     responder: &mut Responder,
 ) -> Outcome {
-    if let Some(crate::storage::ResolvedRelation::Catalog) =
-        resolve_owning_relation(storage, &table, txn.txid)
-        && !catalog_table(storage, &table, txn.txid)
+    let relation = match utility_relation(storage, &table, txn.txid, RelationUse::RuleRename, false)
     {
+        Ok(relation) => relation,
+        Err(error) => return sql_fail(error),
+    };
+    if relation.oid < crate::storage::FIRST_NORMAL_OBJECT_ID {
         return sql_fail(rename_builtin_rule(
             storage, txn.txid, name, table, new_name,
         ));
     }
-    let target = match rule_target(storage, table, txn.txid) {
+    let target = match rule_target(storage, table, name, txn.txid, RelationUse::RuleRename) {
         Ok(target) => target,
         Err(error) => return sql_fail(error),
     };
-    if rule_target_matview(storage, target, txn.txid).is_some() {
-        return sql_fail(crate::sql::eval::with_detail(
-            sql_err!(
-                sqlstate::WRONG_OBJECT_TYPE,
-                "relation \"{}\" cannot have rules",
-                table.name
-            ),
-            format_args!("This operation is not supported for materialized views."),
-        ));
-    }
     if let Err(error) = storage.lock_object(
         txn.txid,
         target.into(),
@@ -62562,20 +62654,28 @@ pub fn drop_rule(
         if_exists,
         cascade: _,
     } = rule;
-    match resolve_owning_relation(storage, &table, txn.txid) {
-        Some(crate::storage::ResolvedRelation::Catalog) => {
-            return drop_builtin_rule(storage, txn.txid, name, table, if_exists, arena, responder);
+    let relation = match named_relation_or_missing(storage, &table, txn.txid) {
+        Ok(relation) => relation,
+        Err(error) if if_exists => {
+            return skip_missing_relation(&error, &table, "DROP RULE", responder);
         }
-        Some(_) => {}
-        None => {
-            let error = missing_relation(storage, &table, txn.txid);
-            if if_exists {
-                return skip_missing_relation(&error, &table, "DROP RULE", responder);
-            }
-            return sql_fail(error);
-        }
+        Err(error) => return sql_fail(error),
+    };
+    if let Some(error) = relation_use_error(relation, table.name, RelationUse::Open) {
+        return sql_fail(error);
     }
-    let target = match rule_target(storage, table, txn.txid) {
+    if relation.oid < crate::storage::FIRST_NORMAL_OBJECT_ID
+        || !matches!(
+            resolve_owning_relation(storage, &table, txn.txid),
+            Some(
+                crate::storage::ResolvedRelation::Table(_)
+                    | crate::storage::ResolvedRelation::View(_)
+            )
+        )
+    {
+        return drop_builtin_rule(storage, txn.txid, name, table, if_exists, arena, responder);
+    }
+    let target = match rule_target(storage, table, name, txn.txid, RelationUse::Open) {
         Ok(target) => target,
         Err(error) => return sql_fail(error),
     };
@@ -62740,28 +62840,22 @@ pub fn comment(
     // matching PostgreSQL's resolution and its error wording.
     let (class, schema, name, subid) = match *target {
         CommentTarget::Relation { kind, name: rel } => {
-            let Some((schema, actual)) = storage.classify_relation(rel.schema, rel.name, txid)
-            else {
-                return sql_fail(missing_relation(storage, &rel, txid));
+            use super::ast::CommentRelKind;
+            use crate::sql::catalog::RelationKind as Kind;
+            let relation = match named_relation_or_missing(storage, &rel, txid) {
+                Ok(relation) => relation,
+                Err(error) => return sql_fail(error),
             };
-            let ok = matches!(
-                (kind, actual),
-                (super::ast::CommentRelKind::Table, StoredRelKind::Table)
-                    | (super::ast::CommentRelKind::View, StoredRelKind::View)
-                    | (
-                        super::ast::CommentRelKind::MaterializedView,
-                        StoredRelKind::Matview
-                    )
-                    | (super::ast::CommentRelKind::Index, StoredRelKind::Index)
-                    | (
-                        super::ast::CommentRelKind::Sequence,
-                        StoredRelKind::Sequence
-                    )
-                    | (
-                        super::ast::CommentRelKind::ForeignTable,
-                        StoredRelKind::ForeignTable
-                    )
-            );
+            let ok = match kind {
+                CommentRelKind::Table => {
+                    matches!(relation.kind, Kind::Table | Kind::PartitionedTable)
+                }
+                CommentRelKind::View => relation.kind == Kind::View,
+                CommentRelKind::MaterializedView => relation.kind == Kind::MaterializedView,
+                CommentRelKind::Index => relation.kind.is_index(),
+                CommentRelKind::Sequence => relation.kind == Kind::Sequence,
+                CommentRelKind::ForeignTable => relation.kind == Kind::ForeignTable,
+            };
             if !ok {
                 return sql_fail(sql_err!(
                     sqlstate::WRONG_OBJECT_TYPE,
@@ -62775,6 +62869,29 @@ pub fn comment(
                     kind.noun()
                 ));
             }
+            // A built-in relation's comment is keyed by the schema its name
+            // resolved in: a catalog's along the path, an index's pg_catalog.
+            let schema = if relation.oid < crate::storage::FIRST_NORMAL_OBJECT_ID {
+                let schema = rel
+                    .schema
+                    .or_else(|| storage.path().catalog_namespace(None, rel.name))
+                    .unwrap_or("pg_catalog");
+                match SqlName::parse(schema) {
+                    Ok(schema) => schema,
+                    Err(error) => return sql_fail(error),
+                }
+            } else {
+                let Some((schema, _)) = storage.classify_relation(rel.schema, rel.name, txid)
+                else {
+                    return sql_fail(sql_err!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "comments on {} \"{}\" are not supported",
+                        relation.kind.plural(),
+                        rel.name
+                    ));
+                };
+                schema
+            };
             let stored = match SqlName::parse(rel.name) {
                 Ok(n) => n,
                 Err(e) => return sql_fail(e),
@@ -63073,10 +63190,19 @@ pub fn comment(
             (CommentClass::Extension, SqlName::EMPTY, stored, 0u32)
         }
         CommentTarget::Trigger(identity) => {
-            let (target, _, _, _) = match trigger_target_for_ddl(storage, &identity.table, txid) {
-                Ok(target) => target,
-                Err(error) => return sql_fail(error),
-            };
+            if let Err(error) =
+                named_relation_or_missing(storage, &identity.table, txid).and_then(|relation| {
+                    relation_use_error(relation, identity.table.name, RelationUse::Open)
+                        .map_or(Ok(()), Err)
+                })
+            {
+                return sql_fail(error);
+            }
+            let (target, _, _, _) =
+                match trigger_target_for_ddl(storage, &identity.table, identity.name, txid) {
+                    Ok(target) => target,
+                    Err(error) => return sql_fail(error),
+                };
             if storage
                 .trigger_slot_on(target, identity.name, txid)
                 .is_none()
@@ -63100,7 +63226,13 @@ pub fn comment(
             )
         }
         CommentTarget::Rule(identity) => {
-            let target = match rule_target(storage, identity.table, txid) {
+            let target = match rule_target(
+                storage,
+                identity.table,
+                identity.name,
+                txid,
+                RelationUse::Open,
+            ) {
                 Ok(target) => target,
                 Err(error) => return sql_fail(error),
             };
@@ -64484,9 +64616,26 @@ pub fn refresh_materialized_view(
     responder: &mut Responder,
 ) -> Outcome {
     let coercion_txid = txn.txid;
-    let table_index = match storage.resolve_relation(name.schema, name.name, txn.txid) {
-        Some(crate::storage::ResolvedRelation::Table(idx)) => idx,
-        _ => return sql_fail(missing_relation(storage, name, txn.txid)),
+    // `RangeVarCallbackMaintainsTable` takes a table or materialized view;
+    // `ExecRefreshMatView` then refuses a table.
+    let table_index = match kind_checked_relation(
+        storage,
+        name,
+        txn.txid,
+        RelationUse::TableOrMaterializedView,
+    )
+    .and_then(|relation| {
+        if relation.kind != crate::sql::catalog::RelationKind::MaterializedView {
+            return Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "\"{}\" is not a materialized view",
+                name.name
+            ));
+        }
+        relation_table_slot(storage, relation, txn.txid)
+    }) {
+        Ok(table) => table,
+        Err(error) => return sql_fail(error),
     };
     let (write_target, def) = storage.select_table_definition(table_index, txn.txid);
     let Some(slot) = storage.matview_slot(def.schema.as_str(), def.name.as_str(), txn.txid) else {
@@ -65284,6 +65433,8 @@ pub struct AlterSequenceCommand<'a> {
     pub name: &'a QualName<'a>,
     pub if_exists: bool,
     pub action: crate::sql::ast::AlterSequenceAction<'a>,
+    /// The command tag: `ALTER TABLE` and `ALTER INDEX` rename a sequence too.
+    pub tag: &'static str,
 }
 
 /// Rebind direct sequence literals in a persisted column default before the
@@ -65493,6 +65644,7 @@ pub fn alter_sequence(
         name,
         if_exists,
         action,
+        tag,
     } = command;
     let options = matches!(action, crate::sql::ast::AlterSequenceAction::Options(_));
     let slot = match alter_sequence_target(storage, name, options, txn.txid) {
@@ -65502,7 +65654,7 @@ pub fn alter_sequence(
                 crate::sql::eval::sqlstate::SUCCESSFUL_COMPLETION,
                 stack_format!(128, "relation \"{}\" does not exist, skipping", name.name).as_str(),
             )?;
-            responder.command_complete("ALTER SEQUENCE")?;
+            responder.command_complete(tag)?;
             return sql_ok();
         }
         Ok(None) => return sql_fail(missing_relation(storage, name, txn.txid)),
@@ -65768,7 +65920,7 @@ pub fn alter_sequence(
         return sql_fail(error);
     }
     seq_session.invalidate_cache(slot);
-    responder.command_complete("ALTER SEQUENCE")?;
+    responder.command_complete(tag)?;
     sql_ok()
 }
 
@@ -66224,6 +66376,11 @@ pub(crate) fn drop_sequence(
     })();
     run_reported_drop(report, responder, |responder| {
         for name in names {
+            if let Some(error) =
+                RelationKindName::wrong_kind(storage, name, txn.txid, RelationKindName::Sequence)
+            {
+                return sql_fail(error);
+            }
             let slot = match resolve_sequence(storage, name, txn.txid) {
                 Ok(Some(slot)) => slot,
                 Ok(None) if if_exists => {
@@ -74067,45 +74224,33 @@ fn alter_sequence_target(
     options: bool,
     txid: u32,
 ) -> Result<Option<usize>, SqlError> {
-    use crate::storage::StoredRelKind;
     if let Some(slot) = storage.sequence_on_path(name.schema, name.name, txid) {
         return Ok(Some(slot));
     }
-    let Some((schema, kind)) = storage.classify_relation(name.schema, name.name, txid) else {
+    let Some(relation) = crate::sql::catalog::named_relation(storage, txid, name.schema, name.name)
+    else {
         return Ok(None);
     };
-    if !options {
-        return Err(sql_err!(
-            sqlstate::WRONG_OBJECT_TYPE,
-            "\"{}\" is not a sequence",
-            name.name
-        ));
+    // Sequence options open the relation as a sequence after the ownership
+    // callback's system-catalog check; the other forms are checked as
+    // `ALTER SEQUENCE ... RENAME` is.
+    if options {
+        return Err(if relation.system {
+            system_catalog_error(name.name)
+        } else {
+            relation.open_error(name.name)
+        });
     }
-    let kinds = match kind {
-        StoredRelKind::Table => {
-            let partitioned = storage
-                .find_visible(schema.as_str(), name.name, txid)
-                .is_some_and(|slot| storage.table_def(slot, txid).partition.is_partitioned());
-            if partitioned {
-                "partitioned tables"
-            } else {
-                "tables"
-            }
-        }
-        StoredRelKind::View => "views",
-        StoredRelKind::Matview => "materialized views",
-        StoredRelKind::Index => "indexes",
-        StoredRelKind::ForeignTable => "foreign tables",
-        StoredRelKind::Sequence => "sequences",
-    };
-    Err(crate::sql::eval::with_detail(
-        sql_err!(
-            sqlstate::WRONG_OBJECT_TYPE,
-            "cannot open relation \"{}\"",
-            name.name
-        ),
-        format_args!("This operation is not supported for {kinds}."),
-    ))
+    Err(
+        alter_relation_error(relation, name.name, AlterObject::Sequence, AlterForm::Other)
+            .unwrap_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "\"{}\" is a sequence without a sequence slot",
+                    name.name
+                )
+            }),
+    )
 }
 
 fn resolve_sequence(
@@ -74118,10 +74263,7 @@ fn resolve_sequence(
         return Ok(Some(slot));
     }
     // Not a sequence: distinguish a wrong-type relation (42809) from absence.
-    if storage
-        .resolve_relation(name.schema, name.name, txid)
-        .is_some()
-    {
+    if crate::sql::catalog::named_relation(storage, txid, name.schema, name.name).is_some() {
         return Err(sql_err!(
             sqlstate::WRONG_OBJECT_TYPE,
             "\"{}\" is not a sequence",
@@ -74593,7 +74735,15 @@ pub fn create_statistics(
         ExtendedStatisticsKey, ExtendedStatisticsSpec, MAX_EXTENDED_STATISTICS_KEYS,
     };
 
-    let table = match resolve_utility_table(storage, &command.table, txn.txid) {
+    let table = match utility_relation(
+        storage,
+        &command.table,
+        txn.txid,
+        RelationUse::CreateStatistics,
+        false,
+    )
+    .and_then(|relation| relation_table_slot(storage, relation, txn.txid))
+    {
         Ok(table) => table,
         Err(error) => return sql_fail(error),
     };
@@ -75486,7 +75636,15 @@ pub fn create_index(
     responder: &mut Responder,
 ) -> Outcome {
     use crate::storage::{IndexDef, MAX_INDEX_COLS};
-    let table_index = match resolve_utility_table(storage, &command.table, txn.txid) {
+    let table_index = match utility_relation(
+        storage,
+        &command.table,
+        txn.txid,
+        RelationUse::CreateIndex,
+        true,
+    )
+    .and_then(|relation| relation_table_slot(storage, relation, txn.txid))
+    {
         Ok(i) => i,
         Err(e) => return sql_fail(e),
     };
@@ -77965,6 +78123,7 @@ pub fn alter_index(
     action: crate::sql::ast::AlterIndexAction,
     arena: &Arena,
     responder: &mut Responder,
+    tag: &'static str,
 ) -> Outcome {
     let missing_schema = name
         .schema
@@ -78046,7 +78205,7 @@ pub fn alter_index(
                 crate::sql::eval::sqlstate::SUCCESSFUL_COMPLETION,
                 stack_format!(128, "relation \"{}\" does not exist, skipping", name.name).as_str(),
             )?;
-            return Ok(Ok(responder.command_complete("ALTER INDEX")?));
+            return Ok(Ok(responder.command_complete(tag)?));
         }
         return sql_fail(missing_relation(storage, name, txn.txid));
     };
@@ -78362,7 +78521,7 @@ pub fn alter_index(
             }
         }
     }
-    Ok(Ok(responder.command_complete("ALTER INDEX")?))
+    Ok(Ok(responder.command_complete(tag)?))
 }
 
 pub struct AlterIndexesTablespaceCommand<'a> {
@@ -80052,6 +80211,10 @@ pub fn drop_index(
                 name.name,
                 storage.table_def(table, txn.txid).name.as_str(),
             ));
+        } else if let Some(error) =
+            RelationKindName::wrong_kind(storage, name, txn.txid, RelationKindName::Index)
+        {
+            return sql_fail(error);
         } else if if_exists {
             responder.notice(
                 crate::sql::eval::sqlstate::SUCCESSFUL_COMPLETION,
@@ -80422,6 +80585,7 @@ pub(super) fn register_next_reindex_table<'a>(
     table: usize,
     selected: Option<i32>,
     tablespace: Option<u16>,
+    report_empty: bool,
     arena: &'a Arena,
     responder: &mut Responder,
 ) -> Result<Result<&'a [crate::storage::IndexReplacement], SqlError>, crate::pg::wire::WireFull> {
@@ -80512,13 +80676,9 @@ pub(super) fn register_next_reindex_table<'a>(
     }
     let result =
         register_reindex_candidates(storage, wal, txn, candidates, selected, tablespace, arena);
-    if matches!(&result, Ok(replacements) if replacements.is_empty())
-        && selected.is_none()
-        && !storage
-            .table_def(table, txn.txid)
-            .partition
-            .is_partitioned()
-    {
+    // `ReindexTable` reports a single table with nothing to rebuild; a
+    // statement over several tables passes over it.
+    if report_empty && matches!(&result, Ok(replacements) if replacements.is_empty()) {
         responder.notice(
             sqlstate::SUCCESSFUL_COMPLETION,
             stack_format!(
@@ -80718,6 +80878,84 @@ pub(super) fn swap_reindex_definitions(
     Ok(())
 }
 
+/// `REINDEX TABLE` of a user table's TOAST table rebuilds its valid index,
+/// as `reindex_relation` and `ReindexRelationConcurrently` do: an invalid
+/// leftover of a failed concurrent rebuild is skipped with a warning, and a
+/// system relation cannot move to another tablespace. Returns the owning
+/// table's slot and the index to rebuild, or `None` with nothing to rebuild.
+fn reindex_user_toast_table(
+    storage: &Storage,
+    txid: u32,
+    relation: crate::sql::catalog::NamedRelation,
+    name: &QualName<'_>,
+    options: crate::sql::ast::ReindexOptions<'_>,
+    arena: &Arena,
+    responder: &mut Responder,
+) -> Result<Result<Option<(usize, i32)>, SqlError>, WireFull> {
+    let concurrent = options.build == crate::sql::ast::IndexBuildMode::Concurrent;
+    // `named_relation` found the TOAST table through its owner.
+    let owner = crate::sql::catalog::toast_owner_slot(storage, txid, relation.oid)
+        .expect("a user TOAST table has an owning table");
+    if concurrent && options.tablespace.is_some() {
+        return Ok(Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot move system relation \"{}\"",
+            name.name
+        )));
+    }
+    let indexes = match crate::sql::catalog::collect_toast_indexes(
+        storage,
+        txid,
+        crate::sql::catalog_snapshot::TableSelection::Table(owner),
+        arena,
+    ) {
+        Ok(indexes) => indexes,
+        Err(error) => return Ok(Err(error)),
+    };
+    let mut selected = None;
+    for index in indexes {
+        if !index.definition.kind.valid() {
+            if concurrent {
+                crate::sql::eval::stash_diagnostic(
+                    None,
+                    Some(crate::sql::eval::DiagnosticText::copy(
+                        "Use DROP INDEX or REINDEX INDEX.",
+                    )),
+                );
+                responder.warning(
+                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                    stack_format!(
+                        192,
+                        "skipping reindex of invalid index \"pg_toast.{}\"",
+                        index.name.as_str()
+                    )
+                    .as_str(),
+                )?;
+            } else {
+                responder.warning(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    stack_format!(
+                        192,
+                        "cannot reindex invalid index \"pg_toast.{}\" on TOAST table, skipping",
+                        index.name.as_str()
+                    )
+                    .as_str(),
+                )?;
+            }
+            continue;
+        }
+        if options.tablespace.is_some() {
+            return Ok(Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot move system relation \"{}\"",
+                index.name.as_str()
+            )));
+        }
+        selected.get_or_insert((owner, index.oid));
+    }
+    Ok(Ok(selected))
+}
+
 /// Blocking REINDEX rebuilds disposable lookup caches. Concurrent REINDEX
 /// publishes replacement catalog lifetimes before switching their dependencies.
 pub struct ReindexCommand<'a> {
@@ -80734,6 +80972,7 @@ pub fn reindex(
     arena: &Arena,
     responder: &mut Responder,
 ) -> Outcome {
+    let started = resource_usage::ResourceUsage::start();
     let ReindexCommand {
         target,
         name,
@@ -80745,17 +80984,100 @@ pub fn reindex(
     };
     let mut table_count = 0usize;
     let mut selected_index_oid = None;
+    // `REINDEX TABLE` names a user table's TOAST table.
+    let mut toast_table = false;
+    // Built-in relations are derived when read, so their indexes never need
+    // rebuilding; a user table's TOAST relations keep their own checks below.
+    // As system relations they cannot move to another tablespace.
+    let derived = |relation: crate::sql::catalog::NamedRelation, name: &QualName<'_>| {
+        if relation.oid >= crate::storage::FIRST_NORMAL_OBJECT_ID {
+            return Ok(false);
+        }
+        if options.build == crate::sql::ast::IndexBuildMode::Concurrent {
+            return Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot reindex system catalogs concurrently"
+            ));
+        }
+        if options.tablespace.is_some() {
+            let index = if relation.kind.is_index() {
+                stack_format!(64, "{}", name.name)
+            } else if let Some(index) = crate::sql::catalog::builtin_first_index_name(relation.oid)
+            {
+                stack_format!(64, "{}", index)
+            } else {
+                stack_format!(64, "{}_index", name.name)
+            };
+            return Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot move system relation \"{}\"",
+                index.as_str()
+            ));
+        }
+        Ok(true)
+    };
     match target {
-        crate::sql::ast::ReindexTarget::Table => match resolve_utility_table(
-            storage,
-            &name.expect("TABLE target has a parsed name"),
-            txn.txid,
-        ) {
-            Ok(table) => tables[0] = table,
-            Err(error) => return sql_fail(error),
-        },
+        crate::sql::ast::ReindexTarget::Table => {
+            let name = name.expect("TABLE target has a parsed name");
+            let relation = match kind_checked_relation(
+                storage,
+                &name,
+                txn.txid,
+                RelationUse::TableOrMaterializedView,
+            ) {
+                Ok(relation) => relation,
+                Err(error) => return sql_fail(error),
+            };
+            match derived(relation, &name) {
+                Ok(true) => {
+                    responder.command_complete("REINDEX")?;
+                    return sql_ok();
+                }
+                Ok(false) => {}
+                Err(error) => return sql_fail(error),
+            }
+            if relation.kind == crate::sql::catalog::RelationKind::Toast {
+                match reindex_user_toast_table(
+                    storage, txn.txid, relation, &name, options, arena, responder,
+                )? {
+                    Ok(Some((owner, index))) => {
+                        tables[0] = owner;
+                        selected_index_oid = Some(index);
+                        toast_table = true;
+                    }
+                    Ok(None) => {
+                        responder.command_complete("REINDEX")?;
+                        return sql_ok();
+                    }
+                    Err(error) => return sql_fail(error),
+                }
+            } else {
+                match relation_table_slot(storage, relation, txn.txid) {
+                    Ok(table) => tables[0] = table,
+                    Err(error) => return sql_fail(error),
+                }
+            }
+        }
         crate::sql::ast::ReindexTarget::Index => {
             let name = name.expect("INDEX target has a parsed name");
+            match named_relation_or_missing(storage, &name, txn.txid) {
+                Ok(relation) if relation.kind.is_index() => match derived(relation, &name) {
+                    Ok(true) => {
+                        responder.command_complete("REINDEX")?;
+                        return sql_ok();
+                    }
+                    Ok(false) => {}
+                    Err(error) => return sql_fail(error),
+                },
+                Ok(_) => {
+                    return sql_fail(sql_err!(
+                        sqlstate::WRONG_OBJECT_TYPE,
+                        "\"{}\" is not an index",
+                        name.name
+                    ));
+                }
+                Err(error) => return sql_fail(error),
+            }
             let selected = match crate::sql::catalog::index_maintenance_target(
                 storage,
                 txn.txid,
@@ -80966,6 +81288,22 @@ pub fn reindex(
             Ok(selected) => selected,
             Err(error) => return sql_fail(error),
         };
+        let report = if !options.verbose {
+            super::concurrent_index::ReindexReport::Silent
+        } else if toast_table {
+            super::concurrent_index::ReindexReport::ToastTable
+        } else if target == crate::sql::ast::ReindexTarget::Index {
+            super::concurrent_index::ReindexReport::Index
+        } else {
+            super::concurrent_index::ReindexReport::Table
+        };
+        let single_table = target == crate::sql::ast::ReindexTarget::Table
+            && selected_index_oid.is_none()
+            && table_count == 1
+            && !storage
+                .table_def(tables[0], txn.txid)
+                .partition
+                .is_partitioned();
         let targets =
             match arena.alloc_slice_with(table_count, |position| crate::storage::ReindexTable {
                 slot: tables[position],
@@ -80982,6 +81320,7 @@ pub fn reindex(
                 target.slot,
                 selected_index_oid,
                 selected_tablespace,
+                single_table,
                 arena,
                 responder,
             )? {
@@ -80999,6 +81338,7 @@ pub fn reindex(
                 position + 1,
                 selected_index_oid,
                 selected_tablespace,
+                report,
             ) {
                 Ok(command) => txn.concurrent_index = Some(command),
                 Err(error) => return sql_fail(error),
@@ -81008,6 +81348,34 @@ pub fn reindex(
         txn.immediate_index_utility = Some(super::UtilityCommand::ReindexWithoutRestart);
         responder.command_complete("REINDEX")?;
         return sql_ok();
+    }
+    // `ReindexTable`: a table without indexes, its TOAST table's included,
+    // has nothing to rebuild.
+    if options.build == crate::sql::ast::IndexBuildMode::Blocking
+        && target == crate::sql::ast::ReindexTarget::Table
+    {
+        let definition = storage.table_def(tables[0], txn.txid);
+        let mut indexed = false;
+        crate::sql::catalog::visit_reindexed_index_names(
+            storage,
+            txn.txid,
+            tables[0],
+            None,
+            |_| {
+                indexed = true;
+            },
+        );
+        if !definition.partition.is_partitioned() && !definition.has_toast && !indexed {
+            responder.notice(
+                sqlstate::SUCCESSFUL_COMPLETION,
+                stack_format!(
+                    160,
+                    "table \"{}\" has no indexes to reindex",
+                    definition.name.as_str()
+                )
+                .as_str(),
+            )?;
+        }
     }
     if options.build == crate::sql::ast::IndexBuildMode::Blocking {
         for slot in 0..storage.index_count() {
@@ -81111,7 +81479,56 @@ pub fn reindex(
         }
     }
     if options.verbose {
-        responder.notice(sqlstate::SUCCESSFUL_COMPLETION, "reindexing completed")?;
+        // `reindex_relation` reports each index it rebuilt; a statement over
+        // several tables reports each table that had one.
+        let several = matches!(
+            target,
+            crate::sql::ast::ReindexTarget::Schema
+                | crate::sql::ast::ReindexTarget::Database
+                | crate::sql::ast::ReindexTarget::System
+        ) || (target == crate::sql::ast::ReindexTarget::Table && table_count > 1);
+        let mut usage = started;
+        for &table in &tables[..table_count] {
+            let mut reported = false;
+            let mut sent = Ok(());
+            crate::sql::catalog::visit_reindexed_index_names(
+                storage,
+                txn.txid,
+                table,
+                selected_index_oid,
+                |index| {
+                    if sent.is_err() {
+                        return;
+                    }
+                    crate::sql::eval::stash_diagnostic(
+                        Some(crate::sql::eval::DiagnosticText::copy(
+                            usage.show().as_str(),
+                        )),
+                        None,
+                    );
+                    sent = responder.info(
+                        sqlstate::SUCCESSFUL_COMPLETION,
+                        stack_format!(160, "index \"{}\" was reindexed", index).as_str(),
+                    );
+                    usage = resource_usage::ResourceUsage::start();
+                    reported = true;
+                },
+            );
+            sent?;
+            if several && reported {
+                let definition = storage.table_def(table, txn.txid);
+                responder.info(
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    stack_format!(
+                        160,
+                        "table \"{}.{}\" was reindexed",
+                        definition.schema.as_str(),
+                        definition.name.as_str()
+                    )
+                    .as_str(),
+                )?;
+            }
+        }
     }
     responder.command_complete("REINDEX")?;
     sql_ok()
@@ -81195,13 +81612,19 @@ fn set_clustered_index(
         let index = storage
             .index_visible_to(selected, txn.txid)
             .ok_or_else(|| sql_err!(sqlstate::UNDEFINED_OBJECT, "index does not exist"))?;
-        if !matches!(
-            index.mutable_for(txn.txid).kind,
-            crate::storage::IndexKind::Ordinary
-        ) {
+        // `check_index_is_clusterable`, then `mark_index_clustered`.
+        let kind = index.mutable_for(txn.txid).kind;
+        if !kind.valid() {
             return Err(sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
-                "cannot cluster on partitioned index"
+                "cannot cluster on invalid index \"{}\"",
+                index.name_for(txn.txid).as_str()
+            ));
+        }
+        if kind.is_partitioned() {
+            return Err(sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "cannot mark index clustered in partitioned table"
             ));
         }
     }
@@ -81259,13 +81682,41 @@ pub fn cluster(
                 let Some(selected) = clustered_index(storage, table, txn.txid) else {
                     continue;
                 };
+                if !cluster_permitted(storage, table, txn.txid, responder)? {
+                    continue;
+                }
                 tables[count] = table;
                 indexes[count] = selected;
                 count += 1;
             }
         }
         crate::sql::ast::ClusterTarget::Table { table, index } => {
-            let table_slot = match resolve_utility_table(storage, &table, txn.txid) {
+            let relation = match kind_checked_relation(
+                storage,
+                &table,
+                txn.txid,
+                RelationUse::TableOrMaterializedView,
+            ) {
+                Ok(relation) => relation,
+                Err(error) => return sql_fail(error),
+            };
+            // The built-in catalogs and TOAST tables have no clustered index;
+            // marking one, which PostgreSQL allows, is not supported.
+            if relation.system || relation.kind == crate::sql::catalog::RelationKind::Toast {
+                return sql_fail(match index {
+                    None => sql_err!(
+                        sqlstate::UNDEFINED_OBJECT,
+                        "there is no previously clustered index for table \"{}\"",
+                        table.name
+                    ),
+                    Some(_) => sql_err!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "clustering built-in relation \"{}\" is not supported",
+                        table.name
+                    ),
+                });
+            }
+            let table_slot = match relation_table_slot(storage, relation, txn.txid) {
                 Ok(slot) => slot,
                 Err(error) => return sql_fail(error),
             };
@@ -81277,10 +81728,62 @@ pub fn cluster(
                     else {
                         return sql_fail(sql_err!(
                             sqlstate::UNDEFINED_OBJECT,
-                            "index \"{}\" does not exist",
-                            index_name.name
+                            "index \"{}\" for table \"{}\" does not exist",
+                            index_name.name,
+                            table.name
                         ));
                     };
+                    if let ClusterIndex::Index(slot) = selected
+                        && storage.index_table_slot_to(slot, txn.txid) != Some(table_slot)
+                    {
+                        return sql_fail(sql_err!(
+                            sqlstate::WRONG_OBJECT_TYPE,
+                            "\"{}\" is not an index for table \"{}\"",
+                            index_name.name,
+                            table.name
+                        ));
+                    }
+                    if definition.partition.is_partitioned() {
+                        // `get_tables_to_cluster_partitioned`: each leaf
+                        // partition's index, passing over a leaf the user
+                        // cannot maintain.
+                        let parent = cluster_index_oid(storage, selected, txn.txid);
+                        drop(definition);
+                        let mut leaves = 0usize;
+                        crate::sql::catalog::visit_leaf_partition_indexes(
+                            storage,
+                            txn.txid,
+                            parent,
+                            |leaf, name| {
+                                tables[leaves] = leaf;
+                                indexes[leaves] = cluster_index_named(
+                                    storage,
+                                    leaf,
+                                    &QualName::bare(name),
+                                    txn.txid,
+                                )
+                                .expect("a visible leaf partition index resolves by name");
+                                leaves += 1;
+                            },
+                        );
+                        for position in 0..leaves {
+                            if cluster_permitted(storage, tables[position], txn.txid, responder)? {
+                                tables[count] = tables[position];
+                                indexes[count] = indexes[position];
+                                count += 1;
+                            }
+                        }
+                        return cluster_tables(
+                            storage,
+                            wal,
+                            txn,
+                            &tables[..count],
+                            &indexes[..count],
+                            verbose,
+                            arena,
+                            responder,
+                        );
+                    }
                     selected
                 }
                 None => {
@@ -81299,21 +81802,73 @@ pub fn cluster(
             count = 1;
         }
     }
-    for position in 0..count {
-        let table = tables[position];
-        let selected = indexes[position];
+    cluster_tables(
+        storage,
+        wal,
+        txn,
+        &tables[..count],
+        &indexes[..count],
+        verbose,
+        arena,
+        responder,
+    )
+}
+
+/// `cluster_is_permitted_for_relation`: whether the user may maintain
+/// `table`, warning and passing over it when not.
+fn cluster_permitted(
+    storage: &Storage,
+    table: usize,
+    txid: u32,
+    responder: &mut Responder,
+) -> Result<bool, WireFull> {
+    if require_table_privilege(storage, table, crate::storage::PrivilegeSet::MAINTAIN, txid).is_ok()
+    {
+        return Ok(true);
+    }
+    responder.warning(
+        sqlstate::WARNING,
+        stack_format!(
+            160,
+            "permission denied to cluster \"{}\", skipping it",
+            storage.table_def(table, txid).name.as_str()
+        )
+        .as_str(),
+    )?;
+    Ok(false)
+}
+
+fn cluster_index_oid(storage: &Storage, index: ClusterIndex, txid: u32) -> i32 {
+    match index {
+        ClusterIndex::Index(slot) => storage
+            .index_visible_to(slot, txid)
+            .expect("a selected CLUSTER index is visible")
+            .relation_oid(),
+        ClusterIndex::Key(identity) => identity.oid(),
+    }
+}
+
+/// Clusters each table on its index, with `VERBOSE`'s report.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "CLUSTER's tables and indexes live in statement memory"
+)]
+fn cluster_tables(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut super::txn::TxnState,
+    tables: &[usize],
+    indexes: &[ClusterIndex],
+    verbose: bool,
+    arena: &Arena,
+    responder: &mut Responder,
+) -> Outcome {
+    for (&table, &selected) in tables.iter().zip(indexes) {
         let definition = storage.table_def(table, txn.txid);
         if definition.kind != crate::storage::TableKind::Local {
             return sql_fail(sql_err!(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "\"{}\" is not a table",
-                definition.name.as_str()
-            ));
-        }
-        if definition.partition.scheme.is_some() {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "cannot cluster partitioned table \"{}\"",
                 definition.name.as_str()
             ));
         }
@@ -81344,12 +81899,68 @@ pub fn cluster(
         if let Err(error) = set_clustered_index(storage, wal, txn, table, Some(selected)) {
             return sql_fail(error);
         }
+        let usage = resource_usage::ResourceUsage::start();
+        let definition = storage.table_def(table, txn.txid);
+        let qualified = stack_format!(
+            160,
+            "{}.{}",
+            definition.schema.as_str(),
+            definition.name.as_str()
+        );
+        drop(definition);
+        if verbose {
+            // pos3ql rebuilds a table's index keys in the index's order.
+            let index = crate::sql::catalog::table_index_name(
+                storage,
+                txn.txid,
+                table,
+                cluster_index_oid(storage, selected, txn.txid),
+            )
+            .expect("a selected CLUSTER index is named");
+            responder.info(
+                sqlstate::SUCCESSFUL_COMPLETION,
+                stack_format!(
+                    256,
+                    "clustering \"{}\" using index scan on \"{}\"",
+                    qualified.as_str(),
+                    index.as_str()
+                )
+                .as_str(),
+            )?;
+        }
         if let Err(error) = rebuild_table_index_keys(storage, txn.txid, table, arena) {
             return sql_fail(error);
         }
-    }
-    if verbose {
-        responder.notice(sqlstate::SUCCESSFUL_COMPLETION, "clustering completed")?;
+        if verbose {
+            // pos3ql keeps no dead row versions to remove; pages are those
+            // PostgreSQL would pack the rows into.
+            let (rows, pages) = match storage.relation_rows_and_pages(table, txn.txid, arena) {
+                Ok(counts) => counts,
+                Err(error) => return sql_fail(error),
+            };
+            crate::sql::eval::stash_diagnostic(
+                Some(crate::sql::eval::DiagnosticText::copy(
+                    stack_format!(
+                        192,
+                        "0 dead row versions cannot be removed yet.\n{}.",
+                        usage.show().as_str()
+                    )
+                    .as_str(),
+                )),
+                None,
+            );
+            responder.info(
+                sqlstate::SUCCESSFUL_COMPLETION,
+                stack_format!(
+                    256,
+                    "\"{}\": found 0 removable, {} nonremovable row versions in {} pages",
+                    qualified.as_str(),
+                    rows,
+                    pages
+                )
+                .as_str(),
+            )?;
+        }
     }
     responder.command_complete("CLUSTER")?;
     sql_ok()
@@ -82096,13 +82707,30 @@ fn copy_export_table(
 ) -> Result<usize, SqlError> {
     use crate::storage::{AccessClass, StoredRelKind};
     let Some((schema, kind)) = storage.classify_relation(name.schema, name.name, txid) else {
-        return match storage.resolve_relation(name.schema, name.name, txid) {
-            Some(crate::storage::ResolvedRelation::Catalog) => Err(sql_err!(
+        use crate::sql::catalog::RelationKind as Kind;
+        let relation = named_relation_or_missing(storage, name, txid)?;
+        if let Some(error) = relation_use_error(relation, name.name, RelationUse::Open) {
+            return Err(error);
+        }
+        return Err(match relation.kind {
+            Kind::View => crate::sql::error_position::with_hint(
+                sql_err!(
+                    sqlstate::WRONG_OBJECT_TYPE,
+                    "cannot copy from view \"{}\"",
+                    name.name
+                ),
+                COPY_QUERY_HINT,
+            ),
+            Kind::Toast => sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot copy from non-table relation \"{}\"",
+                name.name
+            ),
+            _ => sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "catalog COPY requires the query form"
-            )),
-            _ => Err(missing_relation(storage, name, txid)),
-        };
+            ),
+        });
     };
     storage.require_schema_usage_as(schema.as_str(), role, txid)?;
     let (class, description) = match kind {
@@ -82248,7 +82876,28 @@ pub fn copy_from_refusal(
     }
     let name = &statement.table;
     let Some((schema, kind)) = storage.classify_relation(name.schema, name.name, txid) else {
-        return Ok(None);
+        use crate::sql::catalog::RelationKind as Kind;
+        let Some(relation) =
+            crate::sql::catalog::named_relation(storage, txid, name.schema, name.name)
+        else {
+            return Ok(None);
+        };
+        if let Some(error) = relation_use_error(relation, name.name, RelationUse::Open) {
+            return Err(error);
+        }
+        return Err(match relation.kind {
+            Kind::View => CopyRefusal::View(SqlName::parse(name.name)?).error(),
+            Kind::Toast => sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot copy to non-table relation \"{}\"",
+                name.name
+            ),
+            _ => sql_err!(
+                sqlstate::FEATURE_NOT_SUPPORTED,
+                "changing the rows of built-in relation \"{}\" is not supported",
+                name.name
+            ),
+        });
     };
     let role = storage.current_role_slot(txid).ok_or_else(|| {
         sql_err!(
@@ -88162,7 +88811,21 @@ fn merge_target<'a>(
         schema: statement.target.schema,
         name: statement.target.name,
     };
-    let table_index = match resolve_dml_table(storage, &target_qual, txn.txid) {
+    let first_write = statement
+        .whens
+        .iter()
+        .find_map(|clause| match clause.action() {
+            MergeAction::Insert { .. } => Some(crate::sql::query::ViewWrite::MergeInsert),
+            MergeAction::Update(_) => Some(crate::sql::query::ViewWrite::MergeUpdate),
+            MergeAction::Delete => Some(crate::sql::query::ViewWrite::MergeDelete),
+            MergeAction::DoNothing => None,
+        });
+    let table_index = match write_target_table(
+        storage,
+        &target_qual,
+        txn.txid,
+        WriteStatement::Merge(first_write),
+    ) {
         Ok(i) => i,
         Err(e) => return sql_fail(e),
     };
@@ -94143,10 +94806,11 @@ where
         }
     };
     let capturing = capture.is_some();
-    let table_index = match resolve_dml_table(storage, &statement.table, txn.txid) {
-        Ok(i) => i,
-        Err(e) => return sql_fail(e),
-    };
+    let table_index =
+        match write_target_table(storage, &statement.table, txn.txid, WriteStatement::Insert) {
+            Ok(i) => i,
+            Err(e) => return sql_fail(e),
+        };
     let definitions = storage.table_definition_images();
     let (table_target, def) = match definitions.selection(storage, table_index, txn.txid) {
         Ok(selection) => selection,
@@ -96895,10 +97559,11 @@ pub(crate) fn update<'a>(
         return sql_fail(error);
     }
     let capturing = capture.is_some();
-    let table_index = match resolve_dml_table(storage, &statement.table, txn.txid) {
-        Ok(i) => i,
-        Err(e) => return sql_fail(e),
-    };
+    let table_index =
+        match write_target_table(storage, &statement.table, txn.txid, WriteStatement::Update) {
+            Ok(i) => i,
+            Err(e) => return sql_fail(e),
+        };
     let definitions = storage.table_definition_images();
     let def = match definitions.definition(storage, table_index, txn.txid) {
         Ok(definition) => definition,
@@ -98756,10 +99421,11 @@ pub(crate) fn delete<'a>(
     let coercion_txid = txn.txid;
     let outer_lookup = outer;
     let capturing = capture.is_some();
-    let table_index = match resolve_dml_table(storage, &statement.table, txn.txid) {
-        Ok(i) => i,
-        Err(e) => return sql_fail(e),
-    };
+    let table_index =
+        match write_target_table(storage, &statement.table, txn.txid, WriteStatement::Delete) {
+            Ok(i) => i,
+            Err(e) => return sql_fail(e),
+        };
     let authorization_role = match authorization.role(storage, txn.txid) {
         Ok(role) => role,
         Err(error) => return sql_fail(error),
@@ -99958,16 +100624,11 @@ pub(crate) fn truncate(
     };
     let mut n = 0usize;
     for name in tables {
-        let index = match storage.resolve_relation(name.schema, name.name, txn.txid) {
-            Some(crate::storage::ResolvedRelation::View(_)) => {
-                return sql_fail(sql_err!(
-                    crate::sql::eval::sqlstate::WRONG_OBJECT_TYPE,
-                    "\"{}\" is not a table",
-                    name.name
-                ));
-            }
-            Some(crate::storage::ResolvedRelation::Table(index)) => index,
-            _ => return sql_fail(missing_relation(storage, name, txn.txid)),
+        let index = match utility_relation(storage, name, txn.txid, RelationUse::Truncate, false)
+            .and_then(|relation| relation_table_slot(storage, relation, txn.txid))
+        {
+            Ok(index) => index,
+            Err(error) => return sql_fail(error),
         };
         if !list[..n].contains(&index) {
             if n == list.len() {
@@ -101874,6 +102535,11 @@ pub(crate) fn alter_table(
 ) -> Outcome {
     // ALTER TABLE reaches every relation kind; each subcommand checks the
     // kinds it supports.
+    if let Some(outcome) =
+        alter_table_other_relation(storage, wal, txn, statement, arena, seq_session, responder)
+    {
+        return outcome;
+    }
     if let Some(crate::storage::ResolvedRelation::Table(table)) =
         storage.resolve_relation(statement.table.schema, statement.table.name, txn.txid)
         && storage.table_def(table, txn.txid).kind == crate::storage::TableKind::Foreign
@@ -103445,10 +104111,25 @@ fn alter_table_inheritance(
     arena: &Arena,
 ) -> Outcome {
     let child = child_target.table();
-    let Some(crate::storage::ResolvedRelation::Table(parent)) =
-        storage.resolve_relation(parent_name.schema, parent_name.name, txn.txid)
-    else {
-        return sql_fail(missing_relation(storage, &parent_name, txn.txid));
+    let parent = if inherit {
+        utility_relation(
+            storage,
+            &parent_name,
+            txn.txid,
+            RelationUse::AlterInherit,
+            false,
+        )
+    } else {
+        kind_checked_relation(storage, &parent_name, txn.txid, RelationUse::Open)
+    };
+    let parent = match parent.and_then(|relation| {
+        if relation.oid < crate::storage::FIRST_NORMAL_OBJECT_ID {
+            return Err(builtin_relation_change(parent_name.name));
+        }
+        relation_table_slot(storage, relation, txn.txid)
+    }) {
+        Ok(parent) => parent,
+        Err(error) => return sql_fail(error),
     };
     let parent_definition = (*storage.table_def(parent, txn.txid)).clone();
     if parent_definition.kind != crate::storage::TableKind::Local {
@@ -115464,7 +116145,7 @@ pub(crate) fn require_rewrite_input_privileges(
     }
     match statement {
         crate::sql::ast::Stmt::Insert(insert) => {
-            let table = resolve_dml_table(storage, &insert.table, txid)?;
+            let table = write_target_table(storage, &insert.table, txid, WriteStatement::Insert)?;
             let definition = storage.table_def(table, txid);
             let mut insert_columns = ColumnSet::EMPTY;
             if insert.columns.is_empty() {
@@ -115513,7 +116194,7 @@ pub(crate) fn require_rewrite_input_privileges(
             }
         }
         crate::sql::ast::Stmt::Update(update) => {
-            let table = resolve_dml_table(storage, &update.table, txid)?;
+            let table = write_target_table(storage, &update.table, txid, WriteStatement::Update)?;
             let definition = storage.table_def(table, txid);
             let mut updated_columns = ColumnSet::EMPTY;
             let mut read_columns = ColumnSet::EMPTY;
@@ -115577,7 +116258,7 @@ pub(crate) fn require_rewrite_input_privileges(
             }
         }
         crate::sql::ast::Stmt::Delete(delete) => {
-            let table = resolve_dml_table(storage, &delete.table, txid)?;
+            let table = write_target_table(storage, &delete.table, txid, WriteStatement::Delete)?;
             let definition = storage.table_def(table, txid);
             require_table_privilege_as(
                 storage,
@@ -115623,6 +116304,631 @@ pub(crate) fn require_rewrite_input_privileges(
         }
     }
     Ok(())
+}
+
+/// How a utility statement opens its relation, for PostgreSQL's error when a
+/// name denotes a relation of a kind the statement does not take.
+#[derive(Clone, Copy)]
+pub(crate) enum RelationUse {
+    /// `table_open` or `relation_openrv` of a row source (an index or
+    /// composite type cannot be opened).
+    Open,
+    /// A table: `CREATE POLICY`, `COMMENT ON TABLE`.
+    Table,
+    /// `TRUNCATE`: a table or foreign table.
+    Truncate,
+    /// `REINDEX TABLE`, `CLUSTER`, `REFRESH MATERIALIZED VIEW`.
+    TableOrMaterializedView,
+    CreateIndex,
+    CreateStatistics,
+    CreateTrigger,
+    /// `ALTER TRIGGER`, which checks the kind before opening the relation.
+    TriggerRename,
+    CreateRule,
+    /// `ALTER RULE`, which checks the kind before opening the relation.
+    RuleRename,
+    /// `INHERITS` parents.
+    Inherit,
+    /// `ALTER TABLE ... INHERIT` parents.
+    AlterInherit,
+}
+
+/// PostgreSQL's `42501` for a utility statement that changes a system
+/// catalog, one of their indexes or a TOAST relation (`IsSystemClass`).
+pub(crate) fn system_catalog_error(name: &str) -> SqlError {
+    sql_err!(
+        sqlstate::INSUFFICIENT_PRIVILEGE,
+        "permission denied: \"{}\" is a system catalog",
+        name
+    )
+}
+
+/// PostgreSQL's error when `name`, a relation of `relation.kind`, is used as
+/// `usage` takes it; `None` when the statement takes that kind.
+pub(crate) fn relation_use_error(
+    relation: crate::sql::catalog::NamedRelation,
+    name: &str,
+    usage: RelationUse,
+) -> Option<SqlError> {
+    use crate::sql::catalog::RelationKind as Kind;
+    let kind = relation.kind;
+    let unsupported = |message: core::fmt::Arguments<'_>| {
+        crate::sql::eval::with_detail(
+            sql_err!(sqlstate::WRONG_OBJECT_TYPE, "{}", message),
+            format_args!("This operation is not supported for {}.", kind.plural()),
+        )
+    };
+    let not = |noun: &str| sql_err!(sqlstate::WRONG_OBJECT_TYPE, "\"{}\" is not {}", name, noun);
+    let unopenable = kind.is_index() || kind == Kind::CompositeType;
+    match usage {
+        RelationUse::Open => unopenable.then(|| relation.open_error(name)),
+        RelationUse::Table => {
+            (!matches!(kind, Kind::Table | Kind::PartitionedTable)).then(|| not("a table"))
+        }
+        RelationUse::Truncate => (!matches!(
+            kind,
+            Kind::Table | Kind::PartitionedTable | Kind::ForeignTable
+        ))
+        .then(|| not("a table")),
+        RelationUse::TableOrMaterializedView => (!matches!(
+            kind,
+            Kind::Table | Kind::PartitionedTable | Kind::MaterializedView | Kind::Toast
+        ))
+        .then(|| not("a table or materialized view")),
+        RelationUse::CreateIndex => match kind {
+            _ if unopenable => Some(relation.open_error(name)),
+            Kind::Table | Kind::PartitionedTable | Kind::MaterializedView => None,
+            _ => Some(unsupported(format_args!(
+                "cannot create index on relation \"{name}\""
+            ))),
+        },
+        RelationUse::CreateStatistics => (!matches!(
+            kind,
+            Kind::Table | Kind::PartitionedTable | Kind::MaterializedView | Kind::ForeignTable
+        ))
+        .then(|| {
+            unsupported(format_args!(
+                "cannot define statistics for relation \"{name}\""
+            ))
+        }),
+        RelationUse::CreateTrigger => match kind {
+            _ if unopenable => Some(relation.open_error(name)),
+            Kind::Table | Kind::PartitionedTable | Kind::ForeignTable | Kind::View => None,
+            _ => Some(unsupported(format_args!(
+                "relation \"{name}\" cannot have triggers"
+            ))),
+        },
+        RelationUse::TriggerRename => (!matches!(
+            kind,
+            Kind::Table | Kind::PartitionedTable | Kind::ForeignTable | Kind::View
+        ))
+        .then(|| unsupported(format_args!("relation \"{name}\" cannot have triggers"))),
+        RelationUse::RuleRename => {
+            (!matches!(kind, Kind::Table | Kind::PartitionedTable | Kind::View))
+                .then(|| unsupported(format_args!("relation \"{name}\" cannot have rules")))
+        }
+        RelationUse::CreateRule => match kind {
+            _ if unopenable => Some(relation.open_error(name)),
+            // Each rule statement words its refusal of a materialized view.
+            Kind::Table | Kind::PartitionedTable | Kind::View | Kind::MaterializedView => None,
+            _ => Some(unsupported(format_args!(
+                "relation \"{name}\" cannot have rules"
+            ))),
+        },
+        RelationUse::AlterInherit => match kind {
+            _ if unopenable => Some(relation.open_error(name)),
+            Kind::Table | Kind::PartitionedTable | Kind::ForeignTable => None,
+            _ => Some(unsupported(format_args!(
+                "ALTER action INHERIT cannot be performed on relation \"{name}\""
+            ))),
+        },
+        RelationUse::Inherit => match kind {
+            _ if unopenable => Some(relation.open_error(name)),
+            Kind::Table | Kind::PartitionedTable | Kind::ForeignTable => None,
+            _ => Some(sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "inherited relation \"{}\" is not a table or foreign table",
+                name
+            )),
+        },
+    }
+}
+
+/// The table slot of `relation`, a table, foreign table or materialized view
+/// that [`utility_relation`] admitted.
+pub(crate) fn relation_table_slot(
+    storage: &Storage,
+    relation: crate::sql::catalog::NamedRelation,
+    txid: u32,
+) -> Result<usize, SqlError> {
+    crate::sql::catalog::table_slot_by_oid(storage, txid, relation.oid).ok_or_else(|| {
+        sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "relation {} of kind {:?} has no table slot",
+            relation.oid,
+            relation.kind
+        )
+    })
+}
+
+/// PostgreSQL's limits on a trigger's type, checked after its relation's.
+fn trigger_type_shape(trigger: &crate::sql::ast::CreateTrigger<'_>) -> Result<(), SqlError> {
+    let row = matches!(trigger.level, TriggerLevel::Row);
+    let unsupported =
+        |message: &'static str| Err(sql_err!(sqlstate::FEATURE_NOT_SUPPORTED, "{}", message));
+    if row
+        && trigger
+            .events
+            .contains(&crate::sql::ast::TriggerEvent::Truncate)
+    {
+        return unsupported("TRUNCATE FOR EACH ROW triggers are not supported");
+    }
+    if matches!(trigger.timing, TriggerTiming::InsteadOf) {
+        if !row {
+            return unsupported("INSTEAD OF triggers must be FOR EACH ROW");
+        }
+        if trigger.when.is_some() {
+            return unsupported("INSTEAD OF triggers cannot have WHEN conditions");
+        }
+        if !trigger.update_columns.is_empty() {
+            return unsupported("INSTEAD OF triggers cannot have column lists");
+        }
+    }
+    Ok(())
+}
+
+/// PostgreSQL's limits on a trigger on a view.
+fn view_trigger_shape(trigger: &crate::sql::ast::CreateTrigger<'_>) -> Result<(), SqlError> {
+    let instead = matches!(trigger.timing, TriggerTiming::InsteadOf);
+    let row = matches!(trigger.level, TriggerLevel::Row);
+    let view_error = |detail: &str| {
+        Err(crate::sql::eval::with_detail(
+            sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"{}\" is a view",
+                trigger.table.name
+            ),
+            format_args!("{detail}"),
+        ))
+    };
+    if !instead && row {
+        return view_error("Views cannot have row-level BEFORE or AFTER triggers.");
+    }
+    if trigger
+        .events
+        .contains(&crate::sql::ast::TriggerEvent::Truncate)
+    {
+        return view_error("Views cannot have TRUNCATE triggers.");
+    }
+    if !matches!(
+        trigger.transition_tables,
+        crate::sql::ast::TriggerTransitionTables::None
+    ) {
+        return view_error("Triggers on views cannot have transition tables.");
+    }
+    Ok(())
+}
+
+/// The relation `name` denotes, failing as PostgreSQL does when no relation
+/// has the name or it is of a kind `usage` does not take. `system_first`
+/// orders PostgreSQL's `IsSystemClass` check before the kind check, as the
+/// statements whose lookup callback checks ownership do.
+pub(crate) fn utility_relation(
+    storage: &Storage,
+    name: &QualName,
+    txid: u32,
+    usage: RelationUse,
+    system_first: bool,
+) -> Result<crate::sql::catalog::NamedRelation, SqlError> {
+    if system_first {
+        let relation = named_relation_or_missing(storage, name, txid)?;
+        if relation.system {
+            return Err(system_catalog_error(name.name));
+        }
+    }
+    let relation = kind_checked_relation(storage, name, txid, usage)?;
+    if relation.system {
+        return Err(system_catalog_error(name.name));
+    }
+    Ok(relation)
+}
+
+/// The relation `name` denotes, or PostgreSQL's error for a missing one.
+pub(crate) fn named_relation_or_missing(
+    storage: &Storage,
+    name: &QualName,
+    txid: u32,
+) -> Result<crate::sql::catalog::NamedRelation, SqlError> {
+    crate::sql::catalog::named_relation(storage, txid, name.schema, name.name)
+        .ok_or_else(|| missing_relation(storage, name, txid))
+}
+
+/// [`utility_relation`] without the system-catalog check, for statements
+/// that order it after their own checks.
+pub(crate) fn kind_checked_relation(
+    storage: &Storage,
+    name: &QualName,
+    txid: u32,
+    usage: RelationUse,
+) -> Result<crate::sql::catalog::NamedRelation, SqlError> {
+    let relation = named_relation_or_missing(storage, name, txid)?;
+    match relation_use_error(relation, name.name, usage) {
+        Some(error) => Err(error),
+        None => Ok(relation),
+    }
+}
+
+/// The relation an `ALTER` statement names, as PostgreSQL's
+/// `RangeVarCallbackForAlterRelation` classifies it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlterObject {
+    Table,
+    Index,
+    Sequence,
+}
+
+/// Which form an `ALTER` statement takes, for the checks that depend on it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AlterForm {
+    Rename,
+    SetSchema,
+    Other,
+}
+
+impl AlterForm {
+    fn of_actions(actions: &[AlterAction<'_>]) -> Self {
+        match actions {
+            [AlterAction::RenameTable(_)]
+            | [AlterAction::RenameColumn { .. }]
+            | [AlterAction::RenameConstraint { .. }] => Self::Rename,
+            [AlterAction::SetSchema(_)] => Self::SetSchema,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// PostgreSQL's `RangeVarCallbackForAlterRelation` error for `ALTER object`
+/// naming `relation`: a system catalog, a relation of another kind where the
+/// command names its kind, a composite type, or an index or TOAST table
+/// moved to another schema.
+pub(crate) fn alter_relation_error(
+    relation: crate::sql::catalog::NamedRelation,
+    name: &str,
+    object: AlterObject,
+    form: AlterForm,
+) -> Option<SqlError> {
+    use crate::sql::catalog::RelationKind as Kind;
+    if relation.system {
+        return Some(system_catalog_error(name));
+    }
+    let kind = relation.kind;
+    let not = |noun: &str| {
+        Some(sql_err!(
+            sqlstate::WRONG_OBJECT_TYPE,
+            "\"{}\" is not {}",
+            name,
+            noun
+        ))
+    };
+    match object {
+        AlterObject::Sequence if kind != Kind::Sequence => return not("a sequence"),
+        AlterObject::Index if !kind.is_index() && form != AlterForm::Rename => {
+            return not("an index");
+        }
+        _ => {}
+    }
+    if kind == Kind::CompositeType {
+        return Some(crate::sql::error_position::with_hint(
+            sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"{}\" is a composite type",
+                name
+            ),
+            "Use ALTER TYPE instead.",
+        ));
+    }
+    if form == AlterForm::SetSchema && (kind.is_index() || kind == Kind::Toast) {
+        return Some(crate::sql::error_position::with_hint(
+            sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot change schema of {} \"{}\"",
+                if kind == Kind::Toast {
+                    "TOAST table"
+                } else {
+                    "index"
+                },
+                name
+            ),
+            "Change the schema of the table instead.",
+        ));
+    }
+    None
+}
+
+/// PostgreSQL's refusal of a change to a built-in relation that is not a
+/// system catalog (a system view or an `information_schema` relation),
+/// which a superuser may make there.
+fn builtin_relation_change(name: &str) -> SqlError {
+    sql_err!(
+        sqlstate::FEATURE_NOT_SUPPORTED,
+        "changing built-in relation \"{}\" is not supported",
+        name
+    )
+}
+
+/// `ALTER TABLE` naming a relation that is not a table or view slot: an
+/// index or sequence, whose renames and table subcommands PostgreSQL routes
+/// here too, or a built-in relation. `None` when the statement names a table
+/// or view slot or no relation.
+fn alter_table_other_relation(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    statement: &AlterTable,
+    arena: &Arena,
+    seq_session: &crate::sql::guc::SeqSession,
+    responder: &mut Responder,
+) -> Option<Outcome> {
+    use crate::sql::catalog::RelationKind as Kind;
+    if matches!(
+        storage.resolve_relation(statement.table.schema, statement.table.name, txn.txid),
+        Some(
+            crate::storage::ResolvedRelation::Table(_) | crate::storage::ResolvedRelation::View(_)
+        )
+    ) {
+        return None;
+    }
+    let relation = crate::sql::catalog::named_relation(
+        storage,
+        txn.txid,
+        statement.table.schema,
+        statement.table.name,
+    )?;
+    let name = statement.table.name;
+    let form = AlterForm::of_actions(statement.actions);
+    if let Some(error) = alter_relation_error(relation, name, AlterObject::Table, form) {
+        return Some(sql_fail(error));
+    }
+    Some(match relation.kind {
+        Kind::Sequence => alter_sequence(
+            storage,
+            wal,
+            txn,
+            AlterSequenceCommand {
+                name: &statement.table,
+                if_exists: statement.if_exists,
+                action: match statement.actions {
+                    [AlterAction::RenameTable(new_name)] => {
+                        crate::sql::ast::AlterSequenceAction::RenameTo(new_name)
+                    }
+                    [AlterAction::SetSchema(schema)] => {
+                        crate::sql::ast::AlterSequenceAction::SetSchema(schema)
+                    }
+                    actions => crate::sql::ast::AlterSequenceAction::TableActions(actions),
+                },
+                tag: "ALTER TABLE",
+            },
+            seq_session,
+            arena,
+            responder,
+        ),
+        Kind::Index | Kind::PartitionedIndex => match statement.actions {
+            [AlterAction::RenameTable(new_name)] => alter_index(
+                storage,
+                wal,
+                txn,
+                &statement.table,
+                statement.if_exists,
+                crate::sql::ast::AlterIndexAction::Rename(new_name),
+                arena,
+                responder,
+                "ALTER TABLE",
+            ),
+            actions => {
+                match require_alter_actions_supported(actions, AlterRelationKind::Index, name) {
+                    Err(error) => sql_fail(error),
+                    Ok(()) => sql_fail(crate::sql::error_position::with_hint(
+                        sql_err!(
+                            sqlstate::FEATURE_NOT_SUPPORTED,
+                            "ALTER TABLE on index \"{}\" is not supported",
+                            name
+                        ),
+                        "Use ALTER INDEX instead.",
+                    )),
+                }
+            }
+        },
+        Kind::View => {
+            match require_alter_actions_supported(statement.actions, AlterRelationKind::View, name)
+            {
+                Err(error) => sql_fail(error),
+                Ok(()) => sql_fail(builtin_relation_change(name)),
+            }
+        }
+        _ => sql_fail(builtin_relation_change(name)),
+    })
+}
+
+/// An `ALTER INDEX` statement.
+pub(crate) struct AlterIndexCommand<'a> {
+    pub(crate) name: &'a QualName<'a>,
+    pub(crate) if_exists: bool,
+    pub(crate) action: crate::sql::ast::AlterIndexAction<'a>,
+}
+
+/// `ALTER INDEX`, which renames a relation of any kind but a composite type,
+/// as PostgreSQL's `ALTER INDEX ... RENAME` does; its other forms take only
+/// an index.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn alter_index_statement(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    scratch: &mut DmlScratch,
+    command: AlterIndexCommand<'_>,
+    arena: &Arena,
+    seq_session: &crate::sql::guc::SeqSession,
+    responder: &mut Responder,
+) -> Outcome {
+    use crate::sql::catalog::RelationKind as Kind;
+    let AlterIndexCommand {
+        name,
+        if_exists,
+        action,
+    } = command;
+    let relation = crate::sql::catalog::named_relation(storage, txn.txid, name.schema, name.name);
+    let Some(relation) = relation.filter(|relation| !relation.kind.is_index() || relation.system)
+    else {
+        return alter_index(
+            storage,
+            wal,
+            txn,
+            name,
+            if_exists,
+            action,
+            arena,
+            responder,
+            "ALTER INDEX",
+        );
+    };
+    let form = match action {
+        crate::sql::ast::AlterIndexAction::Rename(_) => AlterForm::Rename,
+        _ => AlterForm::Other,
+    };
+    if let Some(error) = alter_relation_error(relation, name.name, AlterObject::Index, form) {
+        return sql_fail(error);
+    }
+    let crate::sql::ast::AlterIndexAction::Rename(new_name) = action else {
+        unreachable!("alter_relation_error refuses every other form on a non-index")
+    };
+    if relation.kind == Kind::Sequence {
+        return alter_sequence(
+            storage,
+            wal,
+            txn,
+            AlterSequenceCommand {
+                name,
+                if_exists,
+                action: crate::sql::ast::AlterSequenceAction::RenameTo(new_name),
+                tag: "ALTER INDEX",
+            },
+            seq_session,
+            arena,
+            responder,
+        );
+    }
+    if relation.oid < crate::storage::FIRST_NORMAL_OBJECT_ID {
+        return sql_fail(builtin_relation_change(name.name));
+    }
+    let actions = [AlterAction::RenameTable(new_name)];
+    alter_table_inner(
+        storage,
+        wal,
+        txn,
+        scratch,
+        &AlterTable {
+            table: *name,
+            if_exists,
+            only: false,
+            actions: &actions,
+        },
+        arena,
+        seq_session,
+        responder,
+        true,
+        None,
+        "ALTER INDEX",
+        AlterInheritanceScope::Direct,
+    )
+}
+
+/// The statement that writes a target relation, for PostgreSQL's wording of
+/// a target it cannot change.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteStatement {
+    Insert,
+    Update,
+    Delete,
+    /// `MERGE`, with the view write of its first action that changes rows.
+    Merge(Option<crate::sql::query::ViewWrite>),
+}
+
+/// The table an `INSERT`, `UPDATE`, `DELETE` or `MERGE` writes. A relation
+/// of another kind fails as in PostgreSQL's `CheckValidResultRel`; the rows of
+/// built-in relations, which PostgreSQL lets a superuser change, cannot be
+/// changed here.
+pub(crate) fn write_target_table(
+    storage: &Storage,
+    name: &QualName,
+    txid: u32,
+    statement: WriteStatement,
+) -> Result<usize, SqlError> {
+    use crate::sql::catalog::RelationKind;
+    let Some(relation) = crate::sql::catalog::named_relation(storage, txid, name.schema, name.name)
+    else {
+        return Err(undefined_qual(name));
+    };
+    let cannot_change = |noun: &str| {
+        if matches!(statement, WriteStatement::Merge(_)) {
+            crate::sql::eval::with_detail(
+                sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "cannot execute MERGE on relation \"{}\"",
+                    name.name
+                ),
+                format_args!(
+                    "This operation is not supported for {}.",
+                    relation.kind.plural()
+                ),
+            )
+        } else {
+            sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot change {} \"{}\"",
+                noun,
+                name.name
+            )
+        }
+    };
+    match relation.kind {
+        RelationKind::Toast => Err(cannot_change("TOAST relation")),
+        RelationKind::Sequence => Err(cannot_change("sequence")),
+        RelationKind::MaterializedView => Err(cannot_change("materialized view")),
+        RelationKind::Index | RelationKind::PartitionedIndex | RelationKind::CompositeType => {
+            Err(crate::sql::error_position::at_reference(
+                relation.open_error(name.name),
+                name.schema.unwrap_or(name.name),
+            ))
+        }
+        _ if relation.oid < crate::storage::FIRST_NORMAL_OBJECT_ID => {
+            use crate::sql::query::ViewWrite;
+            let write = match statement {
+                WriteStatement::Insert => Some(ViewWrite::Insert),
+                WriteStatement::Update => Some(ViewWrite::Update),
+                WriteStatement::Delete => Some(ViewWrite::Delete),
+                WriteStatement::Merge(write) => write,
+            };
+            let refusal = (relation.kind == crate::sql::catalog::RelationKind::View)
+                .then(|| crate::sql::catalog::builtin_view_write_refusal(relation.oid))
+                .flatten();
+            Err(match (refusal, write) {
+                (Some(refusal), Some(write)) => refusal.error(write, name.name),
+                _ => sql_err!(
+                    sqlstate::FEATURE_NOT_SUPPORTED,
+                    "changing the rows of built-in relation \"{}\" is not supported",
+                    name.name
+                ),
+            })
+        }
+        _ => match storage.resolve_relation(name.schema, name.name, txid) {
+            Some(crate::storage::ResolvedRelation::Table(slot)) => Ok(slot),
+            _ => Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "write target \"{}\" is not a table",
+                name.name
+            )),
+        },
+    }
 }
 
 /// Resolves a DML/DDL target through the search path to a table slot.

@@ -6784,23 +6784,84 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `CLUSTER [VERBOSE] [table [USING index]]`. The no-target form is a
+    /// `CLUSTER [(option, ...) | VERBOSE] [table [USING index]]`, and the
+    /// older `CLUSTER [VERBOSE] index ON table`. The no-target form is a
     /// closed `All` state; a table can carry an optional index and nothing
-    /// else can reach execution.
+    /// else can reach execution. `ExecCluster` checks the options once the
+    /// statement parses, so a later syntax error wins.
     fn cluster(&mut self) -> Result<Stmt<'a>, ParseError> {
         self.expect_ident("cluster")?;
-        let verbose = self.eat_ident("verbose")?;
+        let mut verbose = false;
+        let mut option_error = None;
+        let parenthesized = self.eat_op("(")?;
+        if parenthesized {
+            loop {
+                let at = self.peek_at;
+                let name = match self.peeked {
+                    Tok::Ident(word) if !is_reserved_keyword(word) => word,
+                    Tok::QuotedIdent(word) => word,
+                    _ => return Err(self.syntax_error_here()),
+                };
+                self.advance()?;
+                let argument = self.maintenance_option_argument()?;
+                if option_error.is_none() {
+                    if name == "verbose" {
+                        match copy_options::boolean(argument) {
+                            Some(value) => verbose = value,
+                            None => {
+                                option_error = Some(copy_options::unpositioned(
+                                    sqlstate::SYNTAX_ERROR,
+                                    format_args!("{name} requires a Boolean value"),
+                                    at,
+                                ));
+                            }
+                        }
+                    } else {
+                        option_error = Some(ParseError {
+                            cursor: Some(at),
+                            ..copy_options::unpositioned(
+                                sqlstate::SYNTAX_ERROR,
+                                format_args!("unrecognized CLUSTER option \"{name}\""),
+                                at,
+                            )
+                        });
+                    }
+                }
+                if self.eat_op(")")? {
+                    break;
+                }
+                self.expect_op(",")?;
+            }
+        } else {
+            verbose = self.eat_ident("verbose")?;
+        }
         let target = if matches!(self.peeked, Tok::Op(";") | Tok::Eof) {
             crate::sql::ast::ClusterTarget::All
         } else {
-            let table = self.qual_name("table name")?;
-            let index = if self.eat_ident("using")? {
-                Some(self.qual_name("index name")?)
+            let first = self.qual_name("table name")?;
+            if !parenthesized && first.schema.is_none() && self.eat_ident("on")? {
+                let table = self.qual_name("table name")?;
+                crate::sql::ast::ClusterTarget::Table {
+                    table,
+                    index: Some(QualName::bare(first.name)),
+                }
             } else {
-                None
-            };
-            crate::sql::ast::ClusterTarget::Table { table, index }
+                // `cluster_index_specification` names the index without a
+                // schema: it is looked up in the table's.
+                let index = if self.eat_ident("using")? {
+                    Some(QualName::bare(self.any_ident("index name")?))
+                } else {
+                    None
+                };
+                crate::sql::ast::ClusterTarget::Table {
+                    table: first,
+                    index,
+                }
+            }
         };
+        if let Some(error) = option_error {
+            return Err(error);
+        }
         Ok(Stmt::Cluster { target, verbose })
     }
 
@@ -12738,7 +12799,7 @@ mod tests {
     #[test]
     fn cluster_target_is_closed_and_allocation_free() {
         with_parser(
-            "CLUSTER VERBOSE public.rows USING public.rows_id; CLUSTER",
+            "CLUSTER VERBOSE public.rows USING rows_id; CLUSTER",
             |parser| {
                 let Some(Stmt::Cluster { target, verbose }) = parser.next_stmt().unwrap() else {
                     panic!("CLUSTER target did not parse")
@@ -12752,7 +12813,7 @@ mod tests {
                             name: "rows",
                         },
                         index: Some(QualName {
-                            schema: Some("public"),
+                            schema: None,
                             name: "rows_id",
                         }),
                     }
@@ -12937,7 +12998,7 @@ mod tests {
     }
 
     #[test]
-    fn instead_of_view_trigger_is_typed_and_illegal_forms_fail_at_parse_boundary() {
+    fn instead_of_view_trigger_is_typed_and_its_type_is_checked_with_its_relation() {
         let mut budget = Budget::new(1 << 20);
         let arena = Arena::new(&mut budget, "instead of trigger parser", 1 << 18).unwrap();
         let mut parser = Parser::new(
@@ -12961,7 +13022,11 @@ mod tests {
             let mut budget = Budget::new(1 << 20);
             let arena = Arena::new(&mut budget, "invalid instead of trigger", 1 << 18).unwrap();
             let mut parser = Parser::new(source, &arena).unwrap();
-            assert!(parser.next_stmt().is_err(), "{source}");
+            // PostgreSQL checks the trigger's type after opening its relation.
+            assert!(
+                matches!(parser.next_stmt(), Ok(Some(Stmt::CreateTrigger(_)))),
+                "{source}"
+            );
         }
     }
 

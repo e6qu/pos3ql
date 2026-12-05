@@ -295,6 +295,26 @@ class DifferentialDiagnosticsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             detail(violation, "Key (conrelid, contypid, conname)=(x, 1, a) already exists.")
 
+    def test_maintenance_reports_mask_only_usage_figures_and_cluster_scan(self):
+        def record(message, detail):
+            stderr = f"psql:c.sql:1: INFO:  00000: {message}\nDETAIL:  {detail}\n"
+            return DIAGNOSTICS.normalize_diagnostics(
+                stderr, "full", {}, input_diagnostics="verbose")[0]
+        usage = "CPU: user: {} s, system: 0.00 s, elapsed: {} s"
+        self.assertEqual(record("index \"i\" was reindexed", usage.format("0.00", "0.00")),
+                         record("index \"i\" was reindexed", usage.format("1.25", "12.50")))
+        self.assertEqual(record("x", usage.format("0.00", "0.01") + ".")["detail"],
+                         "CPU: <usage>.")
+        # The rest of the report stays exact.
+        self.assertNotEqual(record("index \"i\" was reindexed", usage.format("0.00", "0.00")),
+                            record("index \"j\" was reindexed", usage.format("0.00", "0.00")))
+        self.assertEqual(
+            record('clustering "s.t" using sequential scan and sort', "d")["message"],
+            record('clustering "s.t" using index scan on "t_pkey"', "d")["message"])
+        self.assertNotEqual(
+            record('clustering "s.t" using <scan>', "d")["message"],
+            record('clustering "s.u" using index scan on "u_pkey"', "d")["message"])
+
     def test_verbose_capture_keeps_state_comparison_separate_from_primary_text(self):
         first = "psql:corpus.sql:8: ERROR:  54000: memtable exhausted\n"
         changed = first.replace("memtable exhausted", "another primary message")

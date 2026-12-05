@@ -17261,6 +17261,8 @@ impl PathContext {
             {
                 Some("information_schema")
             }
+            // Name resolution found a TOAST table there.
+            Some("pg_toast") => Some("pg_toast"),
             Some(_) => None,
             None => self.entries().iter().find_map(|entry| match entry {
                 PathEntry::Catalog if crate::sql::catalog::is_catalog_relation(None, name) => {
@@ -17274,10 +17276,17 @@ impl PathContext {
                 {
                     Some("information_schema")
                 }
+                PathEntry::Toast if toast_name_shape(name) => Some("pg_toast"),
                 _ => None,
             }),
         }
     }
+}
+
+/// Whether `name` has a TOAST table's form, `pg_toast_` and its owner's OID.
+fn toast_name_shape(name: &str) -> bool {
+    name.strip_prefix("pg_toast_")
+        .is_some_and(|owner| !owner.is_empty() && owner.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 thread_local! {
@@ -17536,6 +17545,14 @@ pub(crate) struct IndexReplacement {
     pub new_slot: usize,
     pub new_created_at: u64,
     pub table: usize,
+}
+
+/// A table's rows counted under one snapshot.
+struct RelationCount {
+    rows: u64,
+    row_bytes: u64,
+    pages: u64,
+    generation: u64,
 }
 
 /// One command's hold on a specific table lifetime across internal commits.
@@ -37331,6 +37348,10 @@ impl Storage {
         if qualifier.is_some() && crate::sql::catalog::is_catalog_relation(qualifier, name) {
             return Some(ResolvedRelation::Catalog);
         }
+        if qualifier == Some("pg_toast") {
+            return crate::sql::catalog::toast_relation_named(self, txid, name)
+                .map(|_| ResolvedRelation::Catalog);
+        }
         if let Some(schema) = qualifier {
             if schema == "pg_temp" {
                 return self
@@ -37360,7 +37381,11 @@ impl Storage {
                         return Some(ResolvedRelation::Catalog);
                     }
                 }
-                PathEntry::Toast => {}
+                PathEntry::Toast => {
+                    if crate::sql::catalog::toast_relation_named(self, txid, name).is_some() {
+                        return Some(ResolvedRelation::Catalog);
+                    }
+                }
                 PathEntry::Schema(slot) => {
                     let schema_name = self.schema_def_for(*slot as usize, txid).name;
                     if let Some(found) = self.relation_in(schema_name.as_str(), name, txid) {
@@ -39634,6 +39659,40 @@ impl Storage {
         txid: u32,
         arena: &Arena,
     ) -> Result<(), SqlError> {
+        let count = self.count_relation(table_slot, txid, arena)?;
+        let mut statistics = self.table_statistics(table_slot, 0);
+        statistics.valid = true;
+        statistics.rows = count.rows;
+        // VACUUM leaves every page all-visible.
+        statistics.pages = count.pages;
+        statistics.all_visible_pages = count.pages;
+        statistics.average_row_width = count
+            .row_bytes
+            .checked_div(count.rows)
+            .unwrap_or(0)
+            .min(u64::from(u32::MAX)) as u32;
+        statistics.analyzed_generation = count.generation;
+        self.write_relation_counts(table_slot, statistics, true)
+    }
+
+    /// The rows `txid` sees in `table_slot` and the heap pages PostgreSQL
+    /// would pack them into: `CLUSTER VERBOSE`'s figures.
+    pub(crate) fn relation_rows_and_pages(
+        &self,
+        table_slot: usize,
+        txid: u32,
+        arena: &Arena,
+    ) -> Result<(u64, u64), SqlError> {
+        let count = self.count_relation(table_slot, txid, arena)?;
+        Ok((count.rows, count.pages))
+    }
+
+    fn count_relation(
+        &self,
+        table_slot: usize,
+        txid: u32,
+        arena: &Arena,
+    ) -> Result<RelationCount, SqlError> {
         let _snapshot = self.analyze_snapshot();
         let definition = self.table_def(table_slot, txid);
         let mut schema = [ColType::Bool; MAX_COLUMNS];
@@ -39682,18 +39741,12 @@ impl Storage {
         })?;
         let generation = scan.publication_generation(self, table_slot)?;
         drop(scan);
-        let mut statistics = self.table_statistics(table_slot, 0);
-        statistics.valid = true;
-        statistics.rows = rows;
-        // VACUUM leaves every page all-visible.
-        statistics.pages = packing.pages();
-        statistics.all_visible_pages = packing.pages();
-        statistics.average_row_width = row_bytes
-            .checked_div(rows)
-            .unwrap_or(0)
-            .min(u64::from(u32::MAX)) as u32;
-        statistics.analyzed_generation = generation;
-        self.write_relation_counts(table_slot, statistics, true)
+        Ok(RelationCount {
+            rows,
+            row_bytes,
+            pages: packing.pages(),
+            generation,
+        })
     }
 
     /// Rebuilds statistics from current committed data and all own changes,

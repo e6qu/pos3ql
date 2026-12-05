@@ -249,6 +249,116 @@ mod type_rows;
 
 pub(crate) use conversions::BuiltinConversion;
 
+use crate::sql::catalog_builtin_relations::{BuiltinIndex, BuiltinToast};
+
+/// The index initdb created numbered `oid`.
+pub(crate) fn builtin_index_by_oid(oid: i32) -> Option<&'static BuiltinIndex> {
+    let rows = crate::sql::catalog_builtin_relations::INDEXES;
+    rows.binary_search_by_key(&oid, |index| index.oid)
+        .ok()
+        .map(|position| &rows[position])
+}
+
+/// The TOAST table initdb created numbered `oid`.
+pub(crate) fn builtin_toast_by_oid(oid: i32) -> Option<&'static BuiltinToast> {
+    let rows = crate::sql::catalog_builtin_relations::TOAST_TABLES;
+    rows.binary_search_by_key(&oid, |toast| toast.oid)
+        .ok()
+        .map(|position| &rows[position])
+}
+
+/// The TOAST table of the built-in relation `owner`.
+pub(crate) fn builtin_toast_of(owner: i32) -> Option<&'static BuiltinToast> {
+    crate::sql::catalog_builtin_relations::TOAST_TABLES
+        .iter()
+        .find(|toast| toast.owner == owner)
+}
+
+fn namespace_name_of(namespace: i32) -> &'static str {
+    match namespace {
+        PG_CATALOG_NS_OID => "pg_catalog",
+        PG_TOAST_NS_OID => "pg_toast",
+        _ => unreachable!("built-in indexes live in pg_catalog or pg_toast"),
+    }
+}
+
+/// The name of built-in relation `relation`'s first index by OID, as
+/// `RelationGetIndexList` orders them.
+pub(crate) fn builtin_first_index_name(relation: i32) -> Option<&'static str> {
+    super::catalog_builtin_relations::INDEXES
+        .iter()
+        .find(|index| index.relation == relation)
+        .map(|index| index.name)
+}
+
+/// Why PostgreSQL refuses to write through built-in view `oid`; `None` for
+/// one it writes through automatically.
+pub(crate) fn builtin_view_write_refusal(oid: i32) -> Option<crate::sql::query::NotAutoUpdatable> {
+    let refusals = super::catalog_builtin_relations::VIEW_WRITE_REFUSALS;
+    refusals
+        .binary_search_by_key(&oid, |(view, _)| *view)
+        .ok()
+        .map(|position| refusals[position].1)
+}
+
+/// The schema and name of a built-in index or TOAST table, the relations
+/// initdb creates that a query cannot read as a catalog.
+pub(crate) fn builtin_storage_relation_name(oid: i32) -> Option<(&'static str, &'static str)> {
+    builtin_index_by_oid(oid)
+        .map(|index| (namespace_name_of(index.namespace), index.name))
+        .or_else(|| builtin_toast_by_oid(oid).map(|toast| ("pg_toast", toast.name)))
+}
+
+/// The built-in index or TOAST table `schema.name`.
+pub(crate) fn builtin_storage_relation_oid(schema: &str, name: &str) -> Option<i32> {
+    let namespace = match schema {
+        "pg_catalog" => PG_CATALOG_NS_OID,
+        "pg_toast" => PG_TOAST_NS_OID,
+        _ => return None,
+    };
+    crate::sql::catalog_builtin_relations::INDEXES
+        .iter()
+        .find(|index| index.namespace == namespace && index.name == name)
+        .map(|index| index.oid)
+        .or_else(|| {
+            (namespace == PG_TOAST_NS_OID)
+                .then(|| {
+                    crate::sql::catalog_builtin_relations::TOAST_TABLES
+                        .iter()
+                        .find(|toast| toast.name == name)
+                        .map(|toast| toast.oid)
+                })
+                .flatten()
+        })
+}
+
+/// The name of column `number` of a built-in index or TOAST table.
+fn builtin_storage_attribute_name(relation: i32, number: i16) -> Option<&'static str> {
+    crate::sql::catalog_builtin_relations::ATTRIBUTE_ROWS
+        .iter()
+        .find_map(
+            |attribute| match (attribute[0], attribute[1], attribute[4]) {
+                (Datum::Oid(owner), Datum::Text(name), Datum::Int2(candidate))
+                    if owner as i32 == relation && candidate == number =>
+                {
+                    Some(name)
+                }
+                _ => None,
+            },
+        )
+}
+
+/// Whether the built-in relation `oid` is shared by every database: a shared
+/// catalog, its TOAST table or one of their indexes.
+fn builtin_relation_shared(oid: i32) -> bool {
+    catalog_relation_by_oid(oid).is_some_and(|relation| relation.shared)
+        || builtin_index_by_oid(oid).is_some_and(|index| index.shared)
+        || builtin_toast_by_oid(oid).is_some_and(|toast| toast.shared)
+}
+
+/// `pg_global`, the tablespace of shared relations.
+const GLOBAL_TABLESPACE_OID: i32 = 1664;
+
 /// The not-null constraint `oid` of a system catalog: its name, catalog
 /// and column number.
 pub(crate) fn system_not_null_constraint(oid: i32) -> Option<(&'static str, i32, i16)> {
@@ -337,7 +447,6 @@ pub(crate) const PG_TS_CONFIG_OID: i32 = 3602;
 pub(crate) const PG_TS_TEMPLATE_OID: i32 = 3764;
 pub(crate) const PG_REWRITE_OID: i32 = 2618;
 pub(crate) const PG_ATTRDEF_OID: i32 = 2604;
-pub(crate) const PG_LARGEOBJECT_METADATA_OID: i32 = 2995;
 pub(crate) const PG_LARGEOBJECT_OID: i32 = 2613;
 pub(crate) const PG_TRIGGER_OID: i32 = 2620;
 pub(crate) const PG_TABLESPACE_OID: i32 = 1213;
@@ -7291,6 +7400,9 @@ pub(crate) fn synthesize_definition<'a>(
     name: &'a str,
     arena: &'a Arena,
 ) -> Result<SynthTable<'a>, SqlError> {
+    if qualifier == Some("pg_toast") {
+        return toast_table(name, arena);
+    }
     let information_schema = qualifier == Some("information_schema");
     let specification = schema::definition(name, information_schema).ok_or_else(|| {
         if information_schema && information_schema_relation(name).is_some() {
@@ -7322,6 +7434,35 @@ pub(crate) fn synthesize_definition<'a>(
     })
 }
 
+/// A TOAST table: always empty, as pos3ql stores every value in its row.
+fn toast_table<'a>(name: &'a str, arena: &'a Arena) -> Result<SynthTable<'a>, SqlError> {
+    let (definition, hidden_columns) = materialize_with_hidden(
+        schema::toast_definition(name),
+        &[("tableoid", ColType::Oid)],
+        arena,
+    )?;
+    Ok(SynthTable {
+        def: definition,
+        rows: &[],
+        hidden_columns,
+    })
+}
+
+/// The TOAST table named `name` in `pg_toast`: a built-in one or a table's.
+pub(crate) fn toast_relation_named(storage: &Storage, txid: u32, name: &str) -> Option<i32> {
+    builtin_storage_relation_oid("pg_toast", name)
+        .filter(|oid| builtin_toast_by_oid(*oid).is_some())
+        .or_else(|| {
+            (0..storage.table_count()).find_map(|slot| {
+                (storage.table_slot_visible_to(slot, txid)
+                    && storage.table_def(slot, txid).has_toast
+                    && name
+                        == stack_format!(64, "pg_toast_{}", user_table_oid(storage, slot)).as_str())
+                .then(|| toast_relation_oid(storage, slot))
+            })
+        })
+}
+
 /// Builds the requested catalog relation. `qualifier` is the schema (or
 /// None). Allocates rows in `arena`.
 pub(crate) fn synthesize<'a>(
@@ -7332,6 +7473,9 @@ pub(crate) fn synthesize<'a>(
     scan: super::catalog_snapshot::CatalogScan,
     arena: &'a Arena,
 ) -> Result<SynthTable<'a>, SqlError> {
+    if qualifier == Some("pg_toast") {
+        return toast_table(name, arena);
+    }
     if qualifier == Some("information_schema") {
         match name {
             "schemata" => {
@@ -7807,7 +7951,7 @@ pub(crate) fn synthesize_current<'a>(
         (false, "pg_indexes") => views::indexes(storage, txid, views::Read::Current, arena),
         (false, "pg_am") => pg_am(storage, txid, arena),
         (false, "pg_constraint") => pg_constraint(storage, txid, purpose, arena),
-        (false, "pg_index") => pg_index(storage, txid, purpose.tables(), arena),
+        (false, "pg_index") => pg_index(storage, txid, purpose, arena),
         (false, "pg_stats") => pg_stats(storage, txid, arena),
         (false, "pg_policy") => pg_policy(storage, txid, arena),
         (false, "pg_policies") => pg_policies(storage, txid, arena),
@@ -7867,7 +8011,7 @@ pub(crate) fn synthesize_current<'a>(
         (false, "pg_available_extension_versions") => {
             pg_available_extension_versions(storage, txid, arena)
         }
-        (false, "pg_depend") => pg_depend(storage, txid, purpose.tables(), arena),
+        (false, "pg_depend") => pg_depend(storage, txid, purpose, arena),
         (false, "pg_tablespace") => pg_tablespace(storage, txid, arena),
         (false, "pg_roles") => views::roles(storage, txid, views::Read::Current, arena),
         (false, "pg_group") => views::groups(storage, txid, views::Read::Current, arena),
@@ -9522,6 +9666,15 @@ pub(crate) fn toast_relation_oid(storage: &Storage, slot: usize) -> i32 {
         .companion_oid(FIRST_TOAST_RELATION_OID)
 }
 
+/// The slot of the user table whose TOAST table is `oid`.
+pub(crate) fn toast_owner_slot(storage: &Storage, txid: u32, oid: i32) -> Option<usize> {
+    (0..storage.table_count()).find(|&slot| {
+        storage.table_slot_visible_to(slot, txid)
+            && storage.table_def(slot, txid).has_toast
+            && toast_relation_oid(storage, slot) == oid
+    })
+}
+
 pub(crate) fn toast_index_oid(storage: &Storage, slot: usize, txid: u32) -> i32 {
     storage
         .table_def(slot, txid)
@@ -10994,6 +11147,174 @@ pub(crate) fn index_identity_by_oid(
     found
 }
 
+/// What a relation name denotes, of every kind PostgreSQL's `pg_class`
+/// holds. Statements that open a relation as some other kind report it by
+/// this kind, as PostgreSQL's `errdetail_relkind_not_supported` does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RelationKind {
+    Table,
+    PartitionedTable,
+    ForeignTable,
+    View,
+    MaterializedView,
+    Sequence,
+    Index,
+    PartitionedIndex,
+    Toast,
+    CompositeType,
+}
+
+impl RelationKind {
+    /// The kind's plural as `errdetail_relkind_not_supported` writes it.
+    pub(crate) fn plural(self) -> &'static str {
+        match self {
+            Self::Table => "tables",
+            Self::PartitionedTable => "partitioned tables",
+            Self::ForeignTable => "foreign tables",
+            Self::View => "views",
+            Self::MaterializedView => "materialized views",
+            Self::Sequence => "sequences",
+            Self::Index => "indexes",
+            Self::PartitionedIndex => "partitioned indexes",
+            Self::Toast => "TOAST tables",
+            Self::CompositeType => "composite types",
+        }
+    }
+
+    pub(crate) fn is_index(self) -> bool {
+        matches!(self, Self::Index | Self::PartitionedIndex)
+    }
+}
+
+/// A relation found by name: its OID and kind, and whether PostgreSQL's
+/// `IsSystemClass` holds for it (a system catalog, one of their indexes, or
+/// any relation in `pg_toast`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct NamedRelation {
+    pub(crate) oid: i32,
+    pub(crate) kind: RelationKind,
+    pub(crate) system: bool,
+}
+
+impl NamedRelation {
+    /// PostgreSQL's `42809` for a statement that opens this relation as a
+    /// table, view or other row source it cannot read.
+    pub(crate) fn open_error(self, name: &str) -> SqlError {
+        crate::sql::eval::with_detail(
+            sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot open relation \"{}\"",
+                name
+            ),
+            format_args!(
+                "This operation is not supported for {}.",
+                self.kind.plural()
+            ),
+        )
+    }
+}
+
+/// The relation `schema.name` (or `name` on the search path) denotes, of any
+/// kind, as PostgreSQL's `RangeVarGetRelid` finds it.
+pub(crate) fn named_relation(
+    storage: &Storage,
+    txid: u32,
+    schema: Option<&str>,
+    name: &str,
+) -> Option<NamedRelation> {
+    let oid = relation_oid_for_name(storage, txid, schema, name).oid()?;
+    relation_kind_of_oid(storage, txid, oid)
+}
+
+/// The kind of the relation `oid`.
+pub(crate) fn relation_kind_of_oid(
+    storage: &Storage,
+    txid: u32,
+    oid: i32,
+) -> Option<NamedRelation> {
+    let found = |kind, system| Some(NamedRelation { oid, kind, system });
+    if let Some(relation) = catalog_relation_by_oid(oid) {
+        return found(
+            match relation.kind {
+                "v" => RelationKind::View,
+                _ => RelationKind::Table,
+            },
+            relation.kind == "r",
+        );
+    }
+    if let Some(relation) = information_schema_relation_by_oid(oid) {
+        return found(
+            if relation.kind == b'v' {
+                RelationKind::View
+            } else {
+                RelationKind::Table
+            },
+            false,
+        );
+    }
+    if builtin_index_by_oid(oid).is_some() {
+        return found(RelationKind::Index, true);
+    }
+    if builtin_toast_by_oid(oid).is_some() {
+        return found(RelationKind::Toast, true);
+    }
+    if let Some(slot) = table_slot_by_oid(storage, txid, oid) {
+        let table = storage.table_def(slot, txid);
+        let kind = if storage
+            .matview_slot(table.schema.as_str(), table.name.as_str(), txid)
+            .is_some()
+        {
+            RelationKind::MaterializedView
+        } else if table.kind == crate::storage::TableKind::Foreign {
+            RelationKind::ForeignTable
+        } else if table.partition.is_partitioned() {
+            RelationKind::PartitionedTable
+        } else {
+            RelationKind::Table
+        };
+        return found(kind, false);
+    }
+    if view_slot_by_oid(storage, txid, oid).is_some() {
+        return found(RelationKind::View, false);
+    }
+    if sequence_slot_by_oid(storage, txid, oid).is_some() {
+        return found(RelationKind::Sequence, false);
+    }
+    if toast_owner_slot(storage, txid, oid).is_some() {
+        return found(RelationKind::Toast, true);
+    }
+    let mut index = None;
+    visit_indexes(
+        storage,
+        txid,
+        None,
+        TableSelection::All,
+        ExplicitIndexes::Scanned,
+        |candidate| {
+            if candidate.oid == oid {
+                index = Some(if candidate.kind.is_partitioned() {
+                    RelationKind::PartitionedIndex
+                } else {
+                    RelationKind::Index
+                });
+            }
+        },
+    );
+    if let Some(kind) = index {
+        return found(kind, false);
+    }
+    let mut toast_index = false;
+    visit_toast_indexes(storage, txid, TableSelection::All, |candidate| {
+        toast_index |= candidate.oid == oid;
+    });
+    if toast_index {
+        return found(RelationKind::Index, true);
+    }
+    storage
+        .composite_relation_name(oid, txid)
+        .and_then(|_| found(RelationKind::CompositeType, false))
+}
+
 pub(crate) struct IndexMaintenanceTarget {
     pub table: usize,
     pub oid: i32,
@@ -11061,6 +11382,117 @@ pub(crate) fn index_maintenance_target(
     Ok(found.map(|table| IndexMaintenanceTarget { table, oid }))
 }
 
+/// Whether `index` is index `oid` or one of its partitions' indexes.
+fn index_is_or_descends_from(storage: &Storage, txid: u32, index: &IdxInfo, oid: i32) -> bool {
+    if oid == index.oid {
+        return true;
+    }
+    let mut parent = index.index_parent_oid;
+    for _ in 0..storage.table_count() {
+        let Some(current) = parent else {
+            return false;
+        };
+        if current == oid {
+            return true;
+        }
+        parent = None;
+        visit_indexes(
+            storage,
+            txid,
+            None,
+            TableSelection::All,
+            ExplicitIndexes::Scanned,
+            |candidate| {
+                if candidate.oid == current {
+                    parent = candidate.index_parent_oid;
+                }
+            },
+        );
+    }
+    false
+}
+
+/// The names of the indexes a blocking `REINDEX` of `table` rebuilt, in the
+/// order `reindex_relation` reports them: the TOAST table's valid indexes,
+/// then the table's own live indexes that have storage. `selected` narrows
+/// them to one index and its partitions' indexes.
+pub(crate) fn visit_reindexed_index_names(
+    storage: &Storage,
+    txid: u32,
+    table: usize,
+    selected: Option<i32>,
+    mut visit: impl FnMut(&str),
+) {
+    visit_toast_indexes(storage, txid, TableSelection::Table(table), |index| {
+        if selected.is_none_or(|oid| oid == index.oid) && index.definition.kind.valid() {
+            visit(index.name.as_str());
+        }
+    });
+    visit_indexes(
+        storage,
+        txid,
+        None,
+        TableSelection::Table(table),
+        ExplicitIndexes::Scanned,
+        |index| {
+            let live = index.kind.live() && !index.kind.is_partitioned();
+            if live
+                && selected.is_none_or(|oid| index_is_or_descends_from(storage, txid, &index, oid))
+            {
+                visit(index.name.as_str());
+            }
+        },
+    );
+}
+
+/// Each leaf partition's index under partitioned index `parent`, with its
+/// table: `CLUSTER`'s `get_tables_to_cluster_partitioned`.
+pub(crate) fn visit_leaf_partition_indexes(
+    storage: &Storage,
+    txid: u32,
+    parent: i32,
+    mut visit: impl FnMut(usize, &str),
+) {
+    visit_indexes(
+        storage,
+        txid,
+        None,
+        TableSelection::All,
+        ExplicitIndexes::Scanned,
+        |index| {
+            if index.oid != parent
+                && !index.kind.is_partitioned()
+                && index_is_or_descends_from(storage, txid, &index, parent)
+            {
+                visit(index.table_slot, index.name.as_str());
+            }
+        },
+    );
+}
+
+/// The name of table `table`'s index `oid`.
+pub(crate) fn table_index_name(
+    storage: &Storage,
+    txid: u32,
+    table: usize,
+    oid: i32,
+) -> Option<StackStr<64>> {
+    let mut name = None;
+    visit_indexes(
+        storage,
+        txid,
+        None,
+        TableSelection::Table(table),
+        ExplicitIndexes::Scanned,
+        |index| {
+            if index.oid == oid {
+                name = Some(index.name);
+            }
+        },
+    );
+    name
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct ReindexCandidate {
     pub table: usize,
@@ -11083,34 +11515,7 @@ pub(crate) fn reindex_candidates<'a>(
                 || index
                     .explicit_definition
                     .is_none_or(|definition| definition.kind.live()))
-            && selected.is_none_or(|oid| {
-                if oid == index.oid {
-                    return true;
-                }
-                let mut parent = index.index_parent_oid;
-                for _ in 0..storage.table_count() {
-                    let Some(current) = parent else {
-                        return false;
-                    };
-                    if current == oid {
-                        return true;
-                    }
-                    parent = None;
-                    visit_indexes(
-                        storage,
-                        txid,
-                        None,
-                        TableSelection::All,
-                        ExplicitIndexes::Scanned,
-                        |candidate| {
-                            if candidate.oid == current {
-                                parent = candidate.index_parent_oid;
-                            }
-                        },
-                    );
-                }
-                false
-            })
+            && selected.is_none_or(|oid| index_is_or_descends_from(storage, txid, index, oid))
     };
     let mut count = 0;
     visit_indexes(
@@ -11306,7 +11711,9 @@ pub fn relname_text<'a>(
             .map(Some)
             .map_err(|_| arena_full())
     };
-    if let Some((schema, name)) = builtin_relation_name(oid) {
+    if let Some((schema, name)) =
+        builtin_relation_name(oid).or_else(|| builtin_storage_relation_name(oid))
+    {
         return reference(schema, name);
     }
     if let Some(slot) = table_slot_by_oid(storage, txid, oid) {
@@ -11461,10 +11868,12 @@ fn relation_oid_in_schema(
                 return Some(toast_relation_oid(storage, slot));
             }
         }
-        return index_oid_by_name(storage, txid, Some(schema), relation);
+        return builtin_storage_relation_oid(schema, relation)
+            .or_else(|| index_oid_by_name(storage, txid, Some(schema), relation));
     }
     if schema == "pg_catalog"
         && let Some(oid) = catalog_relation_oid(relation)
+            .or_else(|| builtin_storage_relation_oid(schema, relation))
     {
         return Some(oid);
     }
@@ -11569,6 +11978,7 @@ pub(crate) fn serial_sequence_name<'a>(
 /// owns it.
 pub fn relation_oid_is_visible(storage: &Storage, txid: u32, oid: i32) -> bool {
     catalog_relation_oid_by_oid(oid)
+        || builtin_storage_relation_name(oid).is_some()
         || (0..storage.table_count()).any(|slot| {
             storage.table_slot_visible_to(slot, txid) && user_table_oid(storage, slot) == oid
         })
@@ -11587,7 +11997,9 @@ pub fn relation_oid_is_visible(storage: &Storage, txid: u32, oid: i32) -> bool {
 }
 
 pub(crate) fn relation_oid_visibility(storage: &Storage, txid: u32, oid: i32) -> Option<bool> {
-    if let Some((_, name)) = builtin_relation_name(oid) {
+    if let Some((_, name)) =
+        builtin_relation_name(oid).or_else(|| builtin_storage_relation_name(oid))
+    {
         return Some(relation_oid_for_name(storage, txid, None, name).matches_oid(oid));
     }
     for slot in 0..storage.table_count() {
@@ -15309,6 +15721,7 @@ fn relation_oid_of(storage: &Storage, txid: u32, schema: &str, name: &str) -> Op
         }
     }
     index_oid_by_name(storage, txid, Some(schema), name)
+        .or_else(|| relation_oid_for_name(storage, txid, Some(schema), name).oid())
 }
 
 /// Resolves a modeled built-in SQL type to its real catalog name and OID.
@@ -18269,42 +18682,31 @@ pub fn index_def_text<'a>(
     pretty: bool,
     arena: &'a Arena,
 ) -> Result<Option<&'a str>, SqlError> {
-    let builtin = match oid {
-        2683 => Some((
-            "CREATE UNIQUE INDEX pg_largeobject_loid_pn_index ON pg_catalog.pg_largeobject USING btree (loid, pageno)",
-            &["loid", "pageno"][..],
-            (2613, "pg_largeobject"),
-        )),
-        2996 => Some((
-            "CREATE UNIQUE INDEX pg_largeobject_metadata_oid_index ON pg_catalog.pg_largeobject_metadata USING btree (oid)",
-            &["oid"][..],
-            (PG_LARGEOBJECT_METADATA_OID, "pg_largeobject_metadata"),
-        )),
-        _ => None,
-    };
-    if let Some((definition, columns, (relation, name))) = builtin {
-        return Ok(if col == 0 {
-            Some(
-                if pretty && relation_oid_for_name(storage, txid, None, name).matches_oid(relation)
-                {
-                    let (before, after) = definition
-                        .split_once("pg_catalog.")
-                        .expect("builtin definition names its schema");
-                    arena
-                        .alloc_str_display(format_args!("{before}{after}"))
-                        .map_err(|_| arena_full())?
-                } else {
-                    definition
-                },
-            )
-        } else {
-            Some(
-                col.checked_sub(1)
-                    .and_then(|number| usize::try_from(number).ok())
-                    .and_then(|position| columns.get(position).copied())
+    if let Some(index) = builtin_index_by_oid(oid) {
+        if col != 0 {
+            return Ok(Some(
+                i16::try_from(col)
+                    .ok()
+                    .and_then(|number| builtin_storage_attribute_name(oid, number))
                     .unwrap_or(""),
-            )
-        });
+            ));
+        }
+        let (schema, name) = builtin_relation_name(index.relation)
+            .or_else(|| builtin_storage_relation_name(index.relation))
+            .expect("a built-in index is on a built-in relation");
+        if !pretty || !relation_oid_for_name(storage, txid, None, name).matches_oid(index.relation)
+        {
+            return Ok(Some(index.definition));
+        }
+        let qualified = stack_format!(64, " ON {schema}.");
+        let (before, after) = index
+            .definition
+            .split_once(qualified.as_str())
+            .expect("a built-in index definition qualifies its relation");
+        return arena
+            .alloc_str_display(format_args!("{before} ON {after}"))
+            .map(Some)
+            .map_err(|_| arena_full());
     }
     let mut toast = None;
     visit_toast_indexes(storage, txid, TableSelection::All, |index| {
@@ -22003,6 +22405,13 @@ fn pg_class<'a>(
         Materialization::Query => information_schema_relations(),
         Materialization::History(_) => &[],
     };
+    let (builtin_indexes, builtin_toast): (&[BuiltinIndex], &[BuiltinToast]) = match purpose {
+        Materialization::Query => (
+            crate::sql::catalog_builtin_relations::INDEXES,
+            crate::sql::catalog_builtin_relations::TOAST_TABLES,
+        ),
+        Materialization::History(_) => (&[], &[]),
+    };
     let out_capacity = catalogs.len()
         + information_schema.len()
         + visible_tables
@@ -22014,7 +22423,8 @@ fn pg_class<'a>(
             .filter(|slot| storage.sequence_slot_visible_to(*slot, txid))
             .count()
         + storage.views_visible_to(txid).count()
-        + 2;
+        + builtin_indexes.len()
+        + builtin_toast.len();
     let out = arena
         .alloc_slice_with(out_capacity, |_| &[] as &[Datum])
         .map_err(|_| arena_full())?;
@@ -22038,9 +22448,13 @@ fn pg_class<'a>(
                 Datum::Bool(false),
                 Datum::Bool(false),
                 Datum::Bool(false),
+                Datum::Int4(if relation.shared {
+                    GLOBAL_TABLESPACE_OID
+                } else {
+                    0
+                }),
                 Datum::Int4(0),
-                Datum::Int4(0),
-                Datum::Int4(0),
+                Datum::Int4(builtin_toast_of(relation.oid).map_or(0, |toast| toast.oid)),
                 text("p", arena)?,
                 text("n", arena)?,
                 Datum::Int4(PG_CLASS_OID),
@@ -22086,7 +22500,7 @@ fn pg_class<'a>(
                 Datum::Bool(false),
                 Datum::Int4(0),
                 Datum::Int4(0),
-                Datum::Int4(0),
+                Datum::Int4(builtin_toast_of(relation.oid).map_or(0, |toast| toast.oid)),
                 text("p", arena)?,
                 text(if view { "n" } else { "d" }, arena)?,
                 Datum::Int4(PG_CLASS_OID),
@@ -22636,47 +23050,37 @@ fn pg_class<'a>(
         )?;
         n += 1;
     }
-    for (oid, name, attributes) in [
-        (2683, "pg_largeobject_loid_pn_index", 2),
-        (2996, "pg_largeobject_metadata_oid_index", 1),
-    ] {
+    // The relations initdb creates beside the catalogs: their indexes and
+    // TOAST tables, and those of information_schema's tables. Their sizes are
+    // pos3ql's own: an index or TOAST table never analysed.
+    for toast in builtin_toast {
         if n == out.len() {
             return Err(catalog_capacity_exceeded("pg_class"));
         }
-        out[n] = row(
-            &[
-                Datum::Int4(oid),
-                text(name, arena)?,
-                Datum::Int4(PG_CATALOG_NS_OID),
-                text("i", arena)?,
-                Datum::Int4(attributes),
-                Datum::Float8(1.0),
-                Datum::Int4(2),
-                Datum::Int4(403),
-                Datum::Int4(10),
-                Datum::Int4(0),
-                Datum::Bool(false),
-                Datum::Bool(false),
-                Datum::Bool(false),
-                Datum::Bool(false),
-                Datum::Bool(false),
-                Datum::Bool(false),
-                Datum::Int4(0),
-                Datum::Int4(0),
-                Datum::Int4(0),
-                text("p", arena)?,
-                text("n", arena)?,
-                Datum::Int4(PG_CLASS_OID),
-                Datum::Int4(0),
-                Datum::Null,
-                Datum::Int4(0),
-                Datum::Int4(0),
-                Datum::Int4(0),
-                Datum::Int4(0),
-                Datum::Null,
-                Datum::Bool(true),
-                Datum::Null,
-            ],
+        out[n] = builtin_storage_class_row(
+            toast.oid,
+            toast.name,
+            PG_TOAST_NS_OID,
+            "t",
+            3,
+            2,
+            toast.shared,
+            arena,
+        )?;
+        n += 1;
+    }
+    for index in builtin_indexes {
+        if n == out.len() {
+            return Err(catalog_capacity_exceeded("pg_class"));
+        }
+        out[n] = builtin_storage_class_row(
+            index.oid,
+            index.name,
+            index.namespace,
+            "i",
+            index.columns.len() as i32,
+            403,
+            index.shared,
             arena,
         )?;
         n += 1;
@@ -22731,7 +23135,7 @@ fn pg_class<'a>(
                 source[25],
                 source[18],
                 source[10],
-                Datum::Bool(false),
+                Datum::Bool(matches!(source[0], Datum::Int4(oid) if builtin_relation_shared(oid))),
                 character(source[19])?,
                 character(source[3])?,
                 smallint(source[4])?,
@@ -22759,6 +23163,57 @@ fn pg_class<'a>(
         def,
         schema::hidden_columns(def.name, false),
         compatible,
+        arena,
+    )
+}
+
+/// The internal `pg_class` row of a built-in index or TOAST table, in the
+/// column order `pg_class` builds before it maps them to PostgreSQL's.
+#[allow(clippy::too_many_arguments)]
+fn builtin_storage_class_row<'a>(
+    oid: i32,
+    name: &str,
+    namespace: i32,
+    kind: &str,
+    attributes: i32,
+    access_method: i32,
+    shared: bool,
+    arena: &'a Arena,
+) -> Result<&'a [Datum<'a>], SqlError> {
+    row(
+        &[
+            Datum::Int4(oid),
+            text(name, arena)?,
+            Datum::Int4(namespace),
+            text(kind, arena)?,
+            Datum::Int4(attributes),
+            Datum::Float8(-1.0),
+            Datum::Int4(0),
+            Datum::Int4(access_method),
+            Datum::Int4(10),
+            Datum::Int4(0),
+            Datum::Bool(kind == "t"),
+            Datum::Bool(false),
+            Datum::Bool(false),
+            Datum::Bool(false),
+            Datum::Bool(false),
+            Datum::Bool(false),
+            Datum::Int4(if shared { GLOBAL_TABLESPACE_OID } else { 0 }),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            text("p", arena)?,
+            text("n", arena)?,
+            Datum::Int4(PG_CLASS_OID),
+            Datum::Int4(0),
+            Datum::Null,
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Int4(0),
+            Datum::Null,
+            Datum::Bool(true),
+            Datum::Null,
+        ],
         arena,
     )
 }
@@ -22973,7 +23428,14 @@ fn pg_constraint<'a>(
         Materialization::Query => system_constraints::SYSTEM_NOT_NULL_CONSTRAINTS,
         Materialization::History(_) => &[],
     };
-    let rows = catalog_rows(arena, system.len() + values.len())?;
+    let keys: &[BuiltinIndex] = match purpose {
+        Materialization::Query => crate::sql::catalog_builtin_relations::INDEXES,
+        Materialization::History(_) => &[],
+    };
+    let keys = keys
+        .iter()
+        .filter_map(|index| index.key.map(|key| (key, index)));
+    let rows = catalog_rows(arena, system.len() + keys.clone().count() + values.len())?;
     for (target, &(oid, name, relation, attnum)) in rows.iter_mut().zip(system) {
         let source = row(
             &[
@@ -23014,7 +23476,58 @@ fn pg_constraint<'a>(
         )?;
         *target = compatible_constraint_row(def, source, arena)?;
     }
-    rows[system.len()..].copy_from_slice(values);
+    let mut n = system.len();
+    // The system catalogs' primary keys and unique constraints, each named
+    // as the index it owns.
+    for (oid, index) in keys {
+        let source = row(
+            &[
+                Datum::Int4(oid),
+                text(index.name, arena)?,
+                Datum::Int4(index.relation),
+                Datum::Int4(0),
+                text(if index.primary { "p" } else { "u" }, arena)?,
+                Datum::Int4(0),
+                Datum::Int4(index.oid),
+                Datum::Int4(0),
+                Datum::Bool(false),
+                Datum::Bool(false),
+                Datum::Bool(true),
+                Datum::Bool(true),
+                Datum::Bool(false),
+                text(" ", arena)?,
+                text(" ", arena)?,
+                Datum::Array {
+                    element: super::types::ArrElem::Int4,
+                    raw: super::array::build(
+                        arena
+                            .alloc_slice_with(index.columns.len(), |position| {
+                                Datum::Int4(i32::from(index.columns[position]))
+                            })
+                            .map_err(|_| arena_full())?,
+                        arena,
+                    )?,
+                },
+                Datum::Null,
+                Datum::Int4(PG_CONSTRAINT_OID),
+                Datum::Int4(PG_CATALOG_NS_OID),
+                text(" ", arena)?,
+                Datum::Bool(true),
+                Datum::Int4(0),
+                Datum::Bool(true),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+            ],
+            arena,
+        )?;
+        rows[n] = compatible_constraint_row(def, source, arena)?;
+        n += 1;
+    }
+    rows[n..].copy_from_slice(values);
     finish_with_hidden(def, schema::hidden_columns(def.name, false), rows, arena)
 }
 
@@ -24134,10 +24647,17 @@ fn access_object_catalog_identity(
 fn pg_depend<'a>(
     storage: &Storage,
     txid: u32,
-    tables: TableSelection<'_>,
+    purpose: Materialization<'_>,
     arena: &'a Arena,
 ) -> Result<SynthTable<'a>, SqlError> {
     let def = schema::require("pg_depend", false);
+    let tables = purpose.tables();
+    // initdb's rows for its TOAST tables, information_schema and the system
+    // views never change, so history keeps only the created ones.
+    let builtin: &[_] = match purpose {
+        Materialization::Query => crate::sql::catalog_builtin_relations::DEPENDENCIES,
+        Materialization::History(_) => &[],
+    };
     let mark = arena.mark();
     let mut count = 0usize;
     dependencies::for_each_dependency(storage, txid, tables, arena, &mut |_| {
@@ -24146,8 +24666,24 @@ fn pg_depend<'a>(
     })?;
     // SAFETY: the counting pass keeps no reference into its temporaries.
     unsafe { arena.rewind_to(mark) };
-    let out = catalog_rows(arena, count)?;
+    let out = catalog_rows(arena, builtin.len() + count)?;
     let mut filled = 0usize;
+    for &(class, object, object_sub, referenced_class, referenced, referenced_sub, kind) in builtin
+    {
+        out[filled] = row(
+            &[
+                Datum::Oid(class as u32),
+                Datum::Oid(object as u32),
+                Datum::Int4(object_sub),
+                Datum::Oid(referenced_class as u32),
+                Datum::Oid(referenced as u32),
+                Datum::Int4(referenced_sub),
+                Datum::Char(kind),
+            ],
+            arena,
+        )?;
+        filled += 1;
+    }
     dependencies::for_each_dependency(storage, txid, tables, arena, &mut |edge| {
         let slot = out.get_mut(filled).ok_or_else(|| {
             sql_err!(
@@ -24279,14 +24815,20 @@ fn exclusion_operator_array<'a>(
 fn pg_index<'a>(
     storage: &Storage,
     txid: u32,
-    tables: TableSelection<'_>,
+    purpose: Materialization<'_>,
     arena: &'a Arena,
 ) -> Result<SynthTable<'a>, SqlError> {
     let def = schema::require("pg_index", false);
+    let tables = purpose.tables();
+    // initdb's indexes never change, so history keeps only the created ones.
+    let builtin: &[BuiltinIndex] = match purpose {
+        Materialization::Query => crate::sql::catalog_builtin_relations::INDEXES,
+        Materialization::History(_) => &[],
+    };
     let indexes = collect_indexes(storage, txid, tables, arena)?;
     let toast_indexes = collect_toast_indexes(storage, txid, tables, arena)?;
     let out = arena
-        .alloc_slice_with(indexes.len() + toast_indexes.len() + 2, |_| {
+        .alloc_slice_with(indexes.len() + toast_indexes.len() + builtin.len(), |_| {
             &[] as &[Datum]
         })
         .map_err(|_| arena_full())?;
@@ -24406,41 +24948,38 @@ fn pg_index<'a>(
         )?;
         n += 1;
     }
-    for (index_oid, relation_oid, attributes, operator_classes) in [
-        (2683, 2613, &[0_u16, 1][..], &[1981_i32, 1978][..]),
-        (
-            2996,
-            PG_LARGEOBJECT_METADATA_OID,
-            &[0_u16][..],
-            &[1981_i32][..],
-        ),
-    ] {
-        let collations = [0_i32, 0];
+    for index in builtin {
+        if n == out.len() {
+            return Err(catalog_capacity_exceeded("pg_index"));
+        }
+        let width = index.columns.len();
         out[n] = row(
             &[
-                Datum::Int4(index_oid),
-                Datum::Int4(relation_oid),
-                Datum::Bool(true),
-                Datum::Bool(true),
+                Datum::Int4(index.oid),
+                Datum::Int4(index.relation),
+                Datum::Bool(index.primary),
+                Datum::Bool(index.unique),
                 Datum::Bool(false),
                 Datum::Bool(false),
                 Datum::Bool(true),
                 Datum::Bool(true),
                 Datum::Bool(false),
                 Datum::Bool(false),
-                Datum::Int4(attributes.len() as i32),
-                Datum::Int4(attributes.len() as i32),
-                int2vector(attributes, None, arena)?,
+                Datum::Int4(width as i32),
+                Datum::Int4(width as i32),
+                attribute_number_vector(index.columns, arena)?,
                 Datum::Int2Vector {
                     lower_bound: 0,
-                    raw: &[0; 4][..attributes.len() * 2],
+                    raw: arena
+                        .alloc_slice_with(width * 2, |_| 0)
+                        .map_err(|_| arena_full())?,
                 },
                 Datum::Null,
                 Datum::Bool(true),
                 Datum::Bool(true),
                 Datum::Null,
-                oidvector(&collations[..attributes.len()], arena)?,
-                oidvector(operator_classes, arena)?,
+                oidvector(index.collations, arena)?,
+                oidvector(index.operator_classes, arena)?,
             ],
             arena,
         )?;
@@ -24599,6 +25138,20 @@ fn int2vector<'a>(
     })
 }
 
+/// An `int2vector` of attribute numbers as stored.
+fn attribute_number_vector<'a>(numbers: &[i16], arena: &'a Arena) -> Result<Datum<'a>, SqlError> {
+    let raw = arena
+        .alloc_slice_with(numbers.len() * 2, |_| 0u8)
+        .map_err(|_| arena_full())?;
+    for (chunk, number) in raw.as_chunks_mut::<2>().0.iter_mut().zip(numbers) {
+        chunk.copy_from_slice(&number.to_le_bytes());
+    }
+    Ok(Datum::Int2Vector {
+        lower_bound: 0,
+        raw,
+    })
+}
+
 fn oidvector<'a>(oids: &[i32], arena: &'a Arena) -> Result<Datum<'a>, SqlError> {
     let raw = arena
         .alloc_slice_with(oids.len() * 4, |_| 0u8)
@@ -24727,20 +25280,24 @@ fn pg_attribute<'a>(
         Materialization::Query => information_relations::ATTRIBUTE_ROWS,
         Materialization::History(_) => &[],
     };
+    let storage_relation_rows: &[_] = match purpose {
+        Materialization::Query => crate::sql::catalog_builtin_relations::ATTRIBUTE_ROWS,
+        Materialization::History(_) => &[],
+    };
     let builtin_attributes = builtin_rows
         .iter()
         .filter(|attributes| {
             matches!(attributes[0], Datum::Oid(oid) if catalog_relation_name(oid as i32).is_some())
         })
         .count()
-        + information_schema_rows.len();
+        + information_schema_rows.len()
+        + storage_relation_rows.len();
     let capacity = builtin_attributes
         .checked_add(table_attributes)
         .and_then(|count| count.checked_add(composite_attributes))
         .and_then(|count| count.checked_add(index_attributes))
         .and_then(|count| count.checked_add(toast_indexes.len().checked_mul(2)?))
         .and_then(|count| count.checked_add(view_attributes))
-        .and_then(|count| count.checked_add(9))
         .ok_or_else(|| catalog_capacity_exceeded("pg_attribute"))?;
     let out = arena
         .alloc_slice_with(capacity, |_| &[] as &[Datum])
@@ -24757,7 +25314,7 @@ fn pg_attribute<'a>(
         out[n] = attributes;
         n += 1;
     }
-    for attributes in information_schema_rows {
+    for attributes in information_schema_rows.iter().chain(storage_relation_rows) {
         out[n] = attributes;
         n += 1;
     }
@@ -25157,46 +25714,6 @@ fn pg_attribute<'a>(
                     Datum::Int4(-1),
                     Datum::Bool(false),
                     Datum::Int4(attribute as i32 + 1),
-                    text("i", arena)?,
-                    Datum::Bool(true),
-                    Datum::Null,
-                    Datum::Null,
-                    Datum::Bool(false),
-                    Datum::Null,
-                    Datum::Null,
-                ],
-                arena,
-            )?;
-            n += 1;
-        }
-    }
-    for (relation, columns) in [
-        (2683, &[("loid", 26, 4), ("pageno", 23, 4)][..]),
-        (2996, &[("oid", 26, 4)][..]),
-    ] {
-        for (attribute, (name, type_oid, type_len)) in columns.iter().enumerate() {
-            if n == out.len() {
-                return Err(catalog_capacity_exceeded("pg_attribute"));
-            }
-            let number = attribute as i32 + 1;
-            out[n] = row(
-                &[
-                    Datum::Int4(relation),
-                    text(name, arena)?,
-                    Datum::Int4(*type_oid),
-                    Datum::Int4(number),
-                    Datum::Bool(false),
-                    Datum::Int4(*type_len),
-                    Datum::Int4(-1),
-                    Datum::Bool(false),
-                    Datum::Int4(0),
-                    text("", arena)?,
-                    text("", arena)?,
-                    text("p", arena)?,
-                    text("", arena)?,
-                    Datum::Null,
-                    Datum::Bool(false),
-                    Datum::Int4(number),
                     text("i", arena)?,
                     Datum::Bool(true),
                     Datum::Null,

@@ -110,6 +110,26 @@ those workflows, not every library feature.
   denied: "pg_class" is a system catalog`) and `DROP RULE "_RETURN" ON
   pg_settings` with `2BP01` (`cannot drop rule _RETURN on view pg_settings
   because view pg_settings requires it`).
+- Other changes to built-in relations that PostgreSQL lets a superuser make
+  fail with `0A000`. These include writing rows of a system catalog
+  (`DELETE FROM pg_am` reports `changing the rows of built-in relation
+  "pg_am" is not supported`), dropping, renaming or changing the owner of a
+  system view, and `LIKE` or `INHERITS` of a built-in relation. They also
+  include `CLUSTER pg_am USING pg_am_oid_index` and `ANALYZE pg_am`, which
+  would store statistics for it. Where PostgreSQL itself refuses, pos3ql
+  gives PostgreSQL's error. A system catalog, one of its indexes or a TOAST
+  table gives `42501` to `DROP`, `ALTER TABLE`, `TRUNCATE` and `CREATE
+  INDEX`. A write through a system view gives PostgreSQL's reason, for
+  example `cannot insert into view "pg_tables"` with `Views that do not
+  select from a single table or view are not automatically updatable.`.
+  Comments on built-in relations (`COMMENT ON TABLE pg_am IS '...'`) work.
+- `LIKE` of a view or composite type fails with `0A000`; PostgreSQL copies
+  their columns.
+- A TOAST table, such as `pg_toast.pg_toast_1255` for `pg_proc`, can be named
+  and read, and is listed in `pg_class` with its index. It is always empty,
+  because pos3ql keeps long values its own way (see
+  [Large values and their size](#large-values-and-their-size-toast)).
+  PostgreSQL's TOAST tables hold the chunks of long stored values.
 - Fully qualified catalog columns work, as in
   `SELECT pg_catalog.pg_class.relname FROM pg_catalog.pg_class`.
 - `pg_ndistinct`, `pg_dependencies`, and `pg_mcv_list` reject client text and
@@ -1799,7 +1819,21 @@ build over several duplicated keys likewise names the first duplicate
 pos3ql's sort compares, whatever the table's size or
 `maintenance_work_mem`. `CLUSTER` and `REPLICA IDENTITY
 USING INDEX` accept a primary key or unique constraint's index as well as an
-ordinary index.
+ordinary index. `CLUSTER` on a partitioned table clusters each leaf
+partition on its own index, as PostgreSQL does, and marks that index
+clustered. It warns about and passes over a leaf the user cannot maintain.
+
+`CLUSTER VERBOSE` and `REINDEX (VERBOSE)` report in PostgreSQL's layout.
+For example, `REINDEX (VERBOSE) TABLE orders` sends
+`INFO: index "orders_pkey" was reindexed` with the DETAIL
+`CPU: user: 0.00 s, system: 0.00 s, elapsed: 0.00 s`. These figures are
+pos3ql's own. User and system time count the whole server process, which
+every session shares. Elapsed time is the command's. `CLUSTER` always reports
+`using index scan on "orders_pkey"`, where PostgreSQL may choose a sequential
+scan and sort. Its row count is the table's visible rows, its page count is
+the number of heap pages PostgreSQL would pack those rows into, and it never
+finds removable or dead row versions. Where one statement rebuilds several
+indexes, it reports them in pos3ql's order.
 
 `REINDEX (TABLESPACE ...)` without `CONCURRENTLY` returns `0A000` for
 constraint-generated indexes such as `orders_pkey`, or for a table, schema, or

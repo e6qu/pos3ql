@@ -5,6 +5,7 @@ pub mod acl;
 pub mod array;
 pub mod ast;
 pub mod catalog;
+mod catalog_builtin_relations;
 mod catalog_image;
 mod catalog_metadata;
 pub mod catalog_node;
@@ -842,6 +843,87 @@ fn warn_maintenance_skipped(
         )
         .as_str(),
     )
+}
+
+/// What a maintenance command does with a relation it names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MaintenanceVerb {
+    Vacuum,
+    Analyze,
+}
+
+/// The named targets a `VACUUM` or `ANALYZE` processes. As PostgreSQL's
+/// `expand_vacuum_rel` and `vacuum_rel` do, it skips with a warning a
+/// relation it cannot process. The built-in catalogs and TOAST tables are
+/// derived when read, so vacuuming them does nothing; their statistics, which
+/// PostgreSQL gathers, are not supported.
+fn maintainable_targets<'t>(
+    storage: &crate::storage::Storage,
+    targets: &[ast::MaintenanceTarget<'t>],
+    txid: u32,
+    verb: MaintenanceVerb,
+    analyze: bool,
+    responder: &mut Responder,
+) -> Result<Result<([ast::MaintenanceTarget<'t>; 64], usize), SqlError>, WireFull> {
+    use crate::sql::catalog::RelationKind as Kind;
+    let mut kept = [ast::MaintenanceTarget {
+        table: ast::QualName::bare(""),
+        columns: &[],
+        inheritance: ast::RelationInheritance::Descendants,
+    }; 64];
+    let mut count = 0usize;
+    for target in targets {
+        let relation = crate::sql::catalog::named_relation(
+            storage,
+            txid,
+            target.table.schema,
+            target.table.name,
+        );
+        if let Some(relation) = relation {
+            let table = matches!(
+                relation.kind,
+                Kind::Table | Kind::PartitionedTable | Kind::MaterializedView
+            ) || (verb == MaintenanceVerb::Analyze
+                && relation.kind == Kind::ForeignTable)
+                || (verb == MaintenanceVerb::Vacuum && relation.kind == Kind::Toast);
+            if !table {
+                responder.warning(
+                    sqlstate::WARNING,
+                    stack_format!(
+                        200,
+                        "skipping \"{}\" --- cannot {} non-tables or special system tables",
+                        target.table.name,
+                        match verb {
+                            MaintenanceVerb::Vacuum => "vacuum",
+                            MaintenanceVerb::Analyze => "analyze",
+                        }
+                    )
+                    .as_str(),
+                )?;
+                continue;
+            }
+            if relation.oid < crate::storage::FIRST_NORMAL_OBJECT_ID || relation.kind == Kind::Toast
+            {
+                if analyze {
+                    return Ok(Err(sql_err!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "analyzing built-in relation \"{}\" is not supported",
+                        target.table.name
+                    )));
+                }
+                continue;
+            }
+        }
+        let Some(slot) = kept.get_mut(count) else {
+            return Ok(Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "too many relations in a maintenance command"
+            )));
+        };
+        *slot = *target;
+        count += 1;
+    }
+    Ok(Ok((kept, count)))
 }
 
 /// How ANALYZE holds its relations' locks: all taken before it runs, or,
@@ -12414,6 +12496,22 @@ impl Engine {
         } else {
             MaintenanceLocking::Held
         };
+        let (named, named_count) = match maintainable_targets(
+            &self.shared.storage,
+            targets,
+            txn.txid,
+            MaintenanceVerb::Vacuum,
+            options.analyze,
+            responder,
+        )? {
+            Ok(named) => named,
+            Err(error) => return Ok(Err(error)),
+        };
+        if !targets.is_empty() && named_count == 0 {
+            responder.command_complete("VACUUM")?;
+            return Ok(Ok(()));
+        }
+        let targets = &named[..named_count];
         let (kept, kept_count) = match self
             .lockable_maintenance_targets(targets, txn.txid, locking, mode, "vacuum", responder)?
         {
@@ -12475,6 +12573,22 @@ impl Engine {
         } else {
             MaintenanceLocking::Held
         };
+        let (named, named_count) = match maintainable_targets(
+            &self.shared.storage,
+            targets,
+            txn.txid,
+            MaintenanceVerb::Analyze,
+            true,
+            responder,
+        )? {
+            Ok(named) => named,
+            Err(error) => return Ok(Err(error)),
+        };
+        if !targets.is_empty() && named_count == 0 {
+            responder.command_complete("ANALYZE")?;
+            return Ok(Ok(()));
+        }
+        let targets = &named[..named_count];
         let (kept, kept_count) = match self.lockable_maintenance_targets(
             targets,
             txn.txid,
@@ -27916,6 +28030,7 @@ impl Engine {
                     name,
                     if_exists: *if_exists,
                     action: *action,
+                    tag: "ALTER SEQUENCE",
                 },
                 guc.seq_session(),
                 arena,
@@ -28074,14 +28189,18 @@ impl Engine {
                 name,
                 if_exists,
                 action,
-            } => exec::alter_index(
+            } => exec::alter_index_statement(
                 &self.shared.storage,
                 &self.shared.wal,
                 txn,
-                name,
-                *if_exists,
-                *action,
+                &mut self.dml_scratch,
+                exec::AlterIndexCommand {
+                    name,
+                    if_exists: *if_exists,
+                    action: *action,
+                },
                 arena,
+                guc.seq_session(),
                 responder,
             ),
             Stmt::AlterIndexesTablespace {

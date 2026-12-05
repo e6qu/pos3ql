@@ -423,7 +423,16 @@ pub(crate) fn describe_data_modification_columns<'a>(
             description_target,
         );
     }
-    let table_index = crate::sql::exec::resolve_dml_table(storage, &target, txid)?;
+    let table_index = crate::sql::exec::write_target_table(
+        storage,
+        &target,
+        txid,
+        match statement {
+            Stmt::Insert(_) => crate::sql::exec::WriteStatement::Insert,
+            Stmt::Update(_) => crate::sql::exec::WriteStatement::Update,
+            _ => crate::sql::exec::WriteStatement::Delete,
+        },
+    )?;
     storage.with_retained_table_definition(table_index, txid, |definition| {
         crate::sql::exec::describe_returning_items(
             returning,

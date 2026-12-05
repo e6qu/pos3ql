@@ -29,16 +29,18 @@ source_image=$(docker inspect "$container" --format '{{.Image}}')
     printf '%s\n' '    pub(crate) access_method: i32,'
     printf '%s\n' '    pub(crate) has_index: bool,'
     printf '%s\n' '    pub(crate) has_rules: bool,'
+    printf '%s\n' '    pub(crate) shared: bool,'
     printf '%s\n' '}'
     printf '%s\n' '#[rustfmt::skip]'
     printf '%s\n\n' 'pub(crate) const RELATIONS: &[CatalogRelation] = &['
     docker exec "$container" psql -U postgres -Atc "
         SELECT format(
-            '    CatalogRelation { name: %s, oid: %s, row_type_oid: %s, kind: %s, attributes: %s, access_method: %s, has_index: %s, has_rules: %s },',
+            '    CatalogRelation { name: %s, oid: %s, row_type_oid: %s, kind: %s, attributes: %s, access_method: %s, has_index: %s, has_rules: %s, shared: %s },',
             chr(34) || c.relname || chr(34), c.oid, c.reltype,
             chr(34) || c.relkind::text || chr(34), c.relnatts, c.relam,
             CASE WHEN c.relhasindex THEN 'true' ELSE 'false' END,
-            CASE WHEN c.relhasrules THEN 'true' ELSE 'false' END)
+            CASE WHEN c.relhasrules THEN 'true' ELSE 'false' END,
+            CASE WHEN c.relisshared THEN 'true' ELSE 'false' END)
         FROM pg_catalog.pg_class AS c
         WHERE c.relnamespace = 'pg_catalog'::regnamespace
           AND c.relkind IN ('r', 'v', 'm', 'p', 'S')

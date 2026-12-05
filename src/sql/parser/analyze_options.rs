@@ -274,7 +274,7 @@ impl<'a> Parser<'a> {
 
     /// PostgreSQL's `utility_option_arg`: a Boolean or string word, a signed
     /// number, or nothing before `,` or `)`.
-    fn maintenance_option_argument(&mut self) -> Result<Argument<'a>, ParseError> {
+    pub(super) fn maintenance_option_argument(&mut self) -> Result<Argument<'a>, ParseError> {
         Ok(match self.peeked {
             Tok::Op(",") | Tok::Op(")") => Argument::Absent,
             Tok::Op(sign @ ("+" | "-")) => {

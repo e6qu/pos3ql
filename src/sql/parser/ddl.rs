@@ -3681,24 +3681,8 @@ impl<'a> Parser<'a> {
         } else {
             crate::sql::ast::TriggerLevel::Statement
         };
-        if matches!(level, crate::sql::ast::TriggerLevel::Row)
-            && events[..event_count].contains(&TriggerEvent::Truncate)
-        {
-            return Err(self.err_here("TRUNCATE triggers must be FOR EACH STATEMENT"));
-        }
-        if matches!(timing, TriggerTiming::InsteadOf) {
-            if !matches!(level, crate::sql::ast::TriggerLevel::Row) {
-                return Err(self.err_here("INSTEAD OF triggers must be FOR EACH ROW"));
-            }
-            if events[..event_count].contains(&TriggerEvent::Truncate) {
-                return Err(self.err_here("INSTEAD OF triggers cannot have TRUNCATE events"));
-            }
-            if !update_columns.is_empty() {
-                return Err(self.err_here("INSTEAD OF triggers cannot have column lists"));
-            }
-        }
-        // Transition tables are checked once the relation is known, in
-        // PostgreSQL's CreateTrigger order.
+        // The trigger's type and transition tables are checked once the
+        // relation is known, in PostgreSQL's CreateTrigger order.
         // The condition stays a slice of the statement, so its analysis
         // errors carry their position.
         let when = self
@@ -3712,9 +3696,6 @@ impl<'a> Parser<'a> {
                 Ok(text)
             })
             .transpose()?;
-        if when.is_some() && matches!(timing, TriggerTiming::InsteadOf) {
-            return Err(self.err_here("INSTEAD OF triggers cannot have WHEN conditions"));
-        }
         self.expect_ident("execute")?;
         if !self.eat_ident("function")? && !self.eat_ident("procedure")? {
             return Err(self.syntax_error_here());

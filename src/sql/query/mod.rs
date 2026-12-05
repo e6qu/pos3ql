@@ -127,6 +127,7 @@ pub(crate) use cte::{bind_stored_level_expression, captured_type_oid};
 pub(crate) use cte::{
     select_calls_user_routines, select_reads_repeatably, select_streams_with_calls,
 };
+pub(crate) use view_write::NotAutoUpdatable;
 pub use view_write::{
     UpdatableView, ViewRewrite, ViewWrite, and_where, conditional_instead_view_error,
     function_view_write_error, resolve_view_for_dml, resolve_view_for_merge,
@@ -10009,6 +10010,28 @@ pub(crate) fn analyse_routine_statement<'a>(
         // Target columns and the values assigned to them are analysed with
         // the statement.
         return validate_dml_assignment_casts(statement, storage, txid, arena, None);
+    }
+    if let Some(relation) =
+        super::catalog::named_relation(storage, txid, target.schema, target.name)
+    {
+        use super::catalog::RelationKind;
+        let error = match relation.kind {
+            RelationKind::Toast => sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot change TOAST relation \"{}\"",
+                target.name
+            ),
+            RelationKind::Sequence => sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "cannot change sequence \"{}\"",
+                target.name
+            ),
+            _ => relation.open_error(target.name),
+        };
+        return Err(crate::sql::error_position::at_reference(
+            error,
+            target.schema.unwrap_or(target.name),
+        ));
     }
     let error = match target.schema {
         Some(schema) => sql_err!(

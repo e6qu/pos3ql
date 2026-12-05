@@ -1859,3 +1859,147 @@ fn missing_columns_suggest_spellings_and_virtual_columns_follow_postgresql() {
         }
     });
 }
+
+#[test]
+fn utility_relation_lookups_and_typed_concatenation_follow_postgresql() {
+    with_engine("relation-lookups", |engine, budget| {
+        run_with(engine, budget, "CREATE TABLE ct (a int, c \"char\")");
+        const NOT_UNIQUE: &str = "hint: Could not choose a best candidate operator. You might need to add explicit type casts.";
+        const MISSING: &str = "hint: No operator matches the given name and argument types. You might need to add explicit type casts.";
+        for (sql, expected) in [
+            (
+                "SELECT 'a'::text || 'b'::\"char\"",
+                vec![format!(
+                    "ERROR 42725 operator is not unique: text || \"char\" @18 {NOT_UNIQUE}"
+                )],
+            ),
+            (
+                "SELECT 'b'::\"char\" || 'c'::\"char\"",
+                vec![format!(
+                    "ERROR 42725 operator is not unique: \"char\" || \"char\" @20 {NOT_UNIQUE}"
+                )],
+            ),
+            // Checked before any row is read.
+            (
+                "SELECT a || a FROM ct",
+                vec![format!(
+                    "ERROR 42883 operator does not exist: integer || integer @10 {MISSING}"
+                )],
+            ),
+            ("SELECT 'b'::\"char\" || 1", vec!["SELECT 1".to_owned()]),
+            // `pg_temp` names no schema until the session has its temporary one.
+            (
+                "DROP RULE IF EXISTS r ON pg_temp.nope",
+                vec![
+                    "NOTICE 00000 schema \"pg_temp\" does not exist, skipping".to_owned(),
+                    "DROP RULE".to_owned(),
+                ],
+            ),
+            (
+                "DROP TABLE IF EXISTS pg_temp.nope",
+                vec![
+                    "NOTICE 00000 schema \"pg_temp\" does not exist, skipping".to_owned(),
+                    "DROP TABLE".to_owned(),
+                ],
+            ),
+            (
+                "DROP INDEX IF EXISTS nos.nope",
+                vec![
+                    "NOTICE 00000 schema \"nos\" does not exist, skipping".to_owned(),
+                    "DROP INDEX".to_owned(),
+                ],
+            ),
+            (
+                "DROP SEQUENCE nos.nope",
+                vec!["ERROR 3F000 schema \"nos\" does not exist".to_owned()],
+            ),
+            (
+                "CREATE INDEX ON nos.nope (a)",
+                vec!["ERROR 3F000 schema \"nos\" does not exist".to_owned()],
+            ),
+            (
+                "COMMENT ON TABLE public.nope IS 'x'",
+                vec!["ERROR 42P01 relation \"public.nope\" does not exist".to_owned()],
+            ),
+            (
+                "ALTER INDEX IF EXISTS public.nope RENAME TO j",
+                vec![
+                    "NOTICE 00000 relation \"nope\" does not exist, skipping".to_owned(),
+                    "ALTER INDEX".to_owned(),
+                ],
+            ),
+            (
+                "ALTER INDEX public.nope RENAME TO j",
+                vec!["ERROR 42P01 relation \"public.nope\" does not exist".to_owned()],
+            ),
+            (
+                "CREATE TABLE nos.nope (a int)",
+                vec!["ERROR 3F000 schema \"nos\" does not exist @14".to_owned()],
+            ),
+            (
+                "CREATE TABLE l (LIKE nos.nope)",
+                vec!["ERROR 3F000 schema \"nos\" does not exist @22".to_owned()],
+            ),
+            (
+                "CREATE TRIGGER g AFTER INSERT ON ct FROM ct FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
+                vec!["ERROR 42601 syntax error at or near \"FROM\" @37".to_owned()],
+            ),
+            (
+                "CREATE TEMP TABLE tt (a int)",
+                vec!["CREATE TABLE".to_owned()],
+            ),
+            (
+                "DROP TABLE IF EXISTS pg_temp.nope",
+                vec![
+                    "NOTICE 00000 table \"nope\" does not exist, skipping".to_owned(),
+                    "DROP TABLE".to_owned(),
+                ],
+            ),
+        ] {
+            assert_eq!(
+                diagnostics(&run_with(engine, budget, sql)),
+                expected,
+                "{sql}"
+            );
+        }
+    });
+}
+
+#[test]
+fn policies_rename_within_their_transaction() {
+    with_engine("policy-rename", |engine, budget| {
+        run_with(
+            engine,
+            budget,
+            "CREATE TABLE pt (a int); CREATE POLICY p1 ON pt USING (true); CREATE POLICY p3 ON pt USING (false)",
+        );
+        for (sql, expected) in [
+            (
+                "ALTER POLICY nope ON pt RENAME TO p3",
+                "ERROR 42710 policy \"p3\" for table \"pt\" already exists",
+            ),
+            (
+                "ALTER POLICY nope ON pt RENAME TO p4",
+                "ERROR 42704 policy \"nope\" for table \"pt\" does not exist",
+            ),
+        ] {
+            assert_eq!(
+                diagnostics(&run_with(engine, budget, sql)),
+                [expected],
+                "{sql}"
+            );
+        }
+        // One session: the rename is visible inside its transaction only.
+        let names = "SELECT polname FROM pg_policy ORDER BY 1";
+        assert_eq!(
+            data_rows(&run_with(
+                engine,
+                budget,
+                &format!("BEGIN; ALTER POLICY p1 ON pt RENAME TO p2; {names}; ROLLBACK; {names}")
+            )),
+            ["p2", "p3", "p1", "p3"]
+        );
+        run_with(engine, budget, "ALTER POLICY p1 ON pt RENAME TO p2");
+        assert_eq!(data_rows(&run_with(engine, budget, names)), ["p2", "p3"]);
+    });
+}

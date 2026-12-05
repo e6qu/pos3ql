@@ -13287,7 +13287,7 @@ impl Checkpointer {
             for byte in table.name.as_str().as_bytes() {
                 let _ = write!(table_name, "{byte:02x}");
             }
-            for byte in policy.name.as_str().as_bytes() {
+            for byte in policy.definition.name.as_str().as_bytes() {
                 let _ = write!(name, "{byte:02x}");
             }
             let roles = storage.policy_roles(slot, 0);
@@ -19052,11 +19052,14 @@ fn load_policy(storage: &Storage, line: &str) -> Result<(), CheckpointSetupError
         .replay_set_policy(
             identity,
             crate::storage::RecoveredPolicySpec {
-                name,
                 table,
                 command,
                 permissive,
-                definition: crate::storage::PolicyDefinition { using, with_check },
+                definition: crate::storage::PolicyDefinition {
+                    name,
+                    using,
+                    with_check,
+                },
             },
             roles.iter().map(String::as_str),
             dependencies,

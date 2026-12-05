@@ -1927,11 +1927,11 @@ mod tests {
             SavedQueryKind::Policy => storage
                 .create_policy(
                     PolicySpec {
-                        name: SqlName::parse("typed_submission").unwrap(),
                         table: related,
                         command: PolicyCommandKind::All,
                         permissive: true,
                         definition: PolicyDefinition {
+                            name: SqlName::parse("typed_submission").unwrap(),
                             using: Some(crate::util::StackStr::from_str("true")),
                             with_check: None,
                         },
@@ -2092,11 +2092,11 @@ mod tests {
                 crate::storage::CatalogDdlDecision::Commit,
             );
             let policy = PolicySpec {
-                name: SqlName::parse("recovered_policy").unwrap(),
                 table: related,
                 command: PolicyCommandKind::All,
                 permissive: true,
                 definition: PolicyDefinition {
+                    name: SqlName::parse("recovered_policy").unwrap(),
                     using: Some(crate::util::StackStr::from_str("true")),
                     with_check: None,
                 },
@@ -2140,11 +2140,11 @@ mod tests {
                         .replay_set_policy(
                             storage.policy_position(policy_slot),
                             RecoveredPolicySpec {
-                                name: policy.name,
                                 table: related,
                                 command: PolicyCommandKind::All,
                                 permissive: true,
                                 definition: PolicyDefinition {
+                                    name: policy.definition.name,
                                     using: Some(crate::util::StackStr::from_str("false")),
                                     with_check: None
                                 },

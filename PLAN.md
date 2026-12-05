@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 12 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 10 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -546,15 +546,30 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [ ] The `$n` context at a call of a polymorphic SQL function or one created
   with `check_function_bodies = off` lacks PostgreSQL's `QUERY:`, caret and
   `SQL function "f" during inlining` (or `statement 1`) line.
-- [ ] `"char"` concatenation: `text || "char"`, `"char" || text`, `varchar
-  || "char"` and `"char" || name` are ambiguous (`42725`) in PostgreSQL and
-  `"char" || "char"` too; pos3ql concatenates them (or gives `42883`).
-  Typed `||` over an empty table (`SELECT a || a FROM ee`, `a int`) is
-  checked only when a row runs.
-- [ ] `pg_temp` before the session's temporary schema exists: `DROP RULE IF
-  EXISTS rr ON pg_temp.nope_t` skips with `schema "pg_temp" does not exist`.
-- [ ] `ALTER POLICY ... RENAME TO` (a syntax error today), and `pg_toast`
-  relations, which a rule or trigger names (`CREATE RULE` on
+- [x] Typed `||` resolves through PostgreSQL's operator candidate selection
+  before any row runs: `text || "char"`, `"char" || text`, `varchar ||
+  "char"`, `"char" || name` and `"char" || "char"` are ambiguous (`42725`),
+  `integer || integer` is missing (`42883`) over an empty table too, and
+  `"char" || 1` concatenates through `textanycat`. Fixture 1113.
+- [x] A utility statement's relation lookup follows `RangeVarGetRelid`: a
+  qualifier naming no schema is `3F000` for `CREATE INDEX`, `COMMENT`,
+  `ALTER TABLE|INDEX|SEQUENCE|VIEW|MATERIALIZED VIEW|FOREIGN TABLE`,
+  `TRUNCATE`, `VACUUM`, `ANALYZE`, `LOCK`, `GRANT`, `REFRESH`, `COPY`,
+  `CREATE STATISTICS`, `LIKE`, `INHERITS` and `PARTITION OF` (a query or
+  data change keeps `42P01`); `DROP ... IF EXISTS` skips with the schema's
+  notice; `pg_temp` names the session's temporary schema only once it has
+  one, for routines and types too; `ALTER INDEX` reports a missing index as a
+  relation; `CREATE TABLE` and `LIKE` position their errors. A plain
+  `CREATE TRIGGER` with `FROM` or a deferrability clause is a syntax error.
+  Fixture 1113.
+- [x] `ALTER POLICY ... RENAME TO`: the name is part of the policy's
+  versioned definition, so a rename commits, rolls back, prepares and
+  recovers with the transaction; a taken name is checked before a missing
+  policy. Fixture 1113.
+- [ ] `pg_toast` relations: the built-in catalogs' TOAST tables and indexes
+  (`pg_toast.pg_toast_1255` for `pg_proc`, 39 of each) are missing from
+  `pg_class`, `pg_attribute` and `pg_index`, and no statement resolves a
+  `pg_toast` name, a table's own TOAST table included (`CREATE RULE` on
   `pg_toast.pg_toast_1255` is `42809` in PostgreSQL, `42P01` here).
 - [x] `DROP` messages: casts, operator classes and families, extensions,
   policies, triggers, rules, indexes and `DROP OWNED` describe dependents

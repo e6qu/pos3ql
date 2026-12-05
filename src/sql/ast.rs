@@ -6119,11 +6119,20 @@ pub struct PolicyIdentity<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AlterPolicy<'a> {
     pub identity: PolicyIdentity<'a>,
-    /// None means retain the role list; Some(empty) is impossible because the
-    /// parser requires at least one role after TO.
-    pub roles: Option<&'a [PolicyRole<'a>]>,
-    pub using: Option<PolicyExpression<'a>>,
-    pub with_check: Option<PolicyExpression<'a>>,
+    pub action: AlterPolicyAction<'a>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AlterPolicyAction<'a> {
+    /// `RENAME TO name`.
+    Rename(&'a str),
+    Change {
+        /// None means retain the role list; Some(empty) is impossible because
+        /// the parser requires at least one role after TO.
+        roles: Option<&'a [PolicyRole<'a>]>,
+        using: Option<PolicyExpression<'a>>,
+        with_check: Option<PolicyExpression<'a>>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

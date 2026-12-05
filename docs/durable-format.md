@@ -413,6 +413,8 @@ Identity rules by object family:
   dependencies reject identifiers outside their family range. Operator replay
   keys include database and stamp.
 - **Policy, rule and trigger journal records** begin with the ten-byte position.
+  A policy's record carries its current name, so replaying it applies an
+  `ALTER POLICY ... RENAME TO`.
 
 Catalog slot capacities, including `max_rules`, cannot exceed 65,535.
 

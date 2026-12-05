@@ -11875,7 +11875,7 @@ impl Engine {
         txid: u32,
     ) -> Result<(), SqlError> {
         for target in targets {
-            let root = exec::resolve_dml_table(&self.shared.storage, &target.table, txid)?;
+            let root = exec::resolve_utility_table(&self.shared.storage, &target.table, txid)?;
             for slot in 0..self.shared.storage.table_count() {
                 if !self.shared.storage.table_slot_visible_to(slot, txid)
                     || !self
@@ -11952,7 +11952,7 @@ impl Engine {
             return Ok(());
         }
         for target in targets {
-            let root = exec::resolve_dml_table(&self.shared.storage, &target.table, txid)?;
+            let root = exec::resolve_utility_table(&self.shared.storage, &target.table, txid)?;
             for slot in 0..self.shared.storage.table_count() {
                 if self.shared.storage.table_slot_visible_to(slot, txid)
                     && self
@@ -12098,7 +12098,7 @@ impl Engine {
             return Ok(total_rows);
         }
         for target in targets {
-            let root = exec::resolve_dml_table(&self.shared.storage, &target.table, txn.txid)?;
+            let root = exec::resolve_utility_table(&self.shared.storage, &target.table, txn.txid)?;
             let _maintenance = exec::MaintenancePath::enter(&self.shared.storage, txn.txid)?;
             for slot in 0..self.shared.storage.table_count() {
                 if !self.shared.storage.table_slot_visible_to(slot, txn.txid)
@@ -12260,7 +12260,7 @@ impl Engine {
             return Ok(());
         }
         for target in targets {
-            let root = exec::resolve_dml_table(&self.shared.storage, &target.table, txid)?;
+            let root = exec::resolve_utility_table(&self.shared.storage, &target.table, txid)?;
             for slot in 0..self.shared.storage.table_count() {
                 if slot == root
                     || (target.inheritance == ast::RelationInheritance::Descendants
@@ -12536,11 +12536,11 @@ impl Engine {
         let mut kept_count = 0usize;
         for target in targets {
             if locking == MaintenanceLocking::SkipUnavailable {
-                let root = match exec::resolve_dml_table(&self.shared.storage, &target.table, txid)
-                {
-                    Ok(root) => root,
-                    Err(error) => return Ok(Err(error)),
-                };
+                let root =
+                    match exec::resolve_utility_table(&self.shared.storage, &target.table, txid) {
+                        Ok(root) => root,
+                        Err(error) => return Ok(Err(error)),
+                    };
                 if self.maintenance_permitted(root, txid) {
                     let mark = self.shared.storage.lock_mark();
                     let probe = self.shared.storage.lock_table(
@@ -12567,11 +12567,11 @@ impl Engine {
             let mut locked = 0usize;
             for index in 0..kept_count {
                 let target = kept[index];
-                let root = match exec::resolve_dml_table(&self.shared.storage, &target.table, txid)
-                {
-                    Ok(root) => root,
-                    Err(error) => return Ok(Err(error)),
-                };
+                let root =
+                    match exec::resolve_utility_table(&self.shared.storage, &target.table, txid) {
+                        Ok(root) => root,
+                        Err(error) => return Ok(Err(error)),
+                    };
                 if self.maintenance_permitted(root, txid) {
                     match self.maintenance_lock_available(root, txid, locking, mode) {
                         Ok(true) => {}
@@ -12925,7 +12925,8 @@ impl Engine {
         }
         let mut slots = [usize::MAX; parser::MAX_LOCK_TABLES];
         for (index, table) in tables.iter().enumerate() {
-            slots[index] = match exec::resolve_dml_table(&self.shared.storage, table, txn.txid) {
+            slots[index] = match exec::resolve_utility_table(&self.shared.storage, table, txn.txid)
+            {
                 Ok(slot) => slot,
                 Err(error) => return Ok(Err(error)),
             };
@@ -36144,7 +36145,6 @@ fn apply_wal_op(
             storage.replay_set_policy(
                 identity,
                 crate::storage::RecoveredPolicySpec {
-                    name: crate::storage::SqlName::parse(name)?,
                     table: table_slot,
                     command: crate::storage::PolicyCommandKind::from_code(command).ok_or_else(
                         || {
@@ -36156,6 +36156,7 @@ fn apply_wal_op(
                     )?,
                     permissive,
                     definition: crate::storage::PolicyDefinition {
+                        name: crate::storage::SqlName::parse(name)?,
                         using: using.map(crate::storage::policy_expression).transpose()?,
                         with_check: with_check
                             .map(crate::storage::policy_expression)
@@ -36192,7 +36193,7 @@ fn apply_wal_op(
                 || !policy.visible_to(0)
                 || policy.created_at != identity.created_at()
                 || usize::from(policy.table) != table_slot
-                || policy.name.as_str() != name
+                || policy.definition.name.as_str() != name
             {
                 return Err(sql_err!(
                     sqlstate::DATA_EXCEPTION,

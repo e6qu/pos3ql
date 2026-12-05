@@ -8097,7 +8097,7 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
     }
 
     fn type_schema_exists(&self, schema: &str) -> bool {
-        super::type_name_miss::type_schema_exists(self.storage, self.txid, schema)
+        self.storage.namespace_exists(schema, self.txid)
     }
 
     fn schema_oid(&self, name: &str) -> Option<i32> {

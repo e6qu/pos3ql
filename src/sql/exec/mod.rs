@@ -2305,7 +2305,15 @@ fn create_table_kind(
         )
     } {
         Ok(n) => n,
-        Err(e) => return sql_fail(e),
+        // `transformCreateStmt` positions a missing schema at the name.
+        Err(e) => {
+            return sql_fail(match statement.name.schema {
+                Some(schema) if e.sqlstate == sqlstate::INVALID_SCHEMA_NAME => {
+                    crate::sql::error_position::at_subject(e, schema)
+                }
+                _ => e,
+            });
+        }
     };
     if let Err(error) = ensure_temporary_namespace(storage, txn, def.persistence) {
         return sql_fail(error);
@@ -4737,7 +4745,7 @@ fn alter_foreign_table_as(
                     statement.table.name
                 ));
             }
-            None => return sql_fail(undefined_qual(&statement.table)),
+            None => return sql_fail(missing_relation(storage, &statement.table, txn.txid)),
         };
     if let Err(error) = storage.require_owner(
         storage.table_access_object(table, txn.txid),
@@ -4995,7 +5003,7 @@ fn build_partitioned_table_def(
             bound,
             subpartition,
         } => {
-            let parent_slot = resolve_dml_table(storage, &parent, txid)?;
+            let parent_slot = resolve_utility_table(storage, &parent, txid)?;
             storage.lock_table(
                 txid,
                 parent_slot,
@@ -5250,7 +5258,7 @@ fn notify_inherited_column_merges(
     let crate::sql::ast::TableMembership::Inherits(parents) = statement.membership else {
         return Ok(Ok(()));
     };
-    let parent_slot = |position: usize| resolve_dml_table(storage, &parents[position], txid);
+    let parent_slot = |position: usize| resolve_utility_table(storage, &parents[position], txid);
     let defined_by_earlier_parent = |position: usize, column: &str| -> Result<bool, SqlError> {
         for earlier in 0..position {
             if storage
@@ -5367,9 +5375,9 @@ fn build_inherited_table_def(
     // `DefineRelation` resolves every parent and rejects a repeated one
     // before it merges anything.
     for (list, parent_name) in parents.iter().enumerate() {
-        let parent = resolve_dml_table(storage, parent_name, txid)?;
+        let parent = resolve_utility_table(storage, parent_name, txid)?;
         for earlier in &parents[..list] {
-            if resolve_dml_table(storage, earlier, txid)? == parent {
+            if resolve_utility_table(storage, earlier, txid)? == parent {
                 return Err(sql_err!(
                     sqlstate::DUPLICATE_TABLE,
                     "relation \"{}\" would be inherited from more than once",
@@ -5380,7 +5388,7 @@ fn build_inherited_table_def(
     }
     for (list, parent_name) in parents.iter().enumerate() {
         *merged = InheritedMerge { list, columns: 0 };
-        let parent = resolve_dml_table(storage, parent_name, txid)?;
+        let parent = resolve_utility_table(storage, parent_name, txid)?;
         let parent_definition = storage.table_def(parent, txid);
         if parent_definition.persistence == crate::storage::RelationPersistence::Temporary
             && statement.persistence != crate::sql::ast::RelationPersistence::Temporary
@@ -7095,16 +7103,21 @@ fn reject_multiple_primary<Definition0: crate::storage::DefinitionBacking>(
     Ok(())
 }
 
-/// The source table of a `LIKE`, or PostgreSQL's undefined-table error.
+/// The source table of a `LIKE`, or PostgreSQL's missing-relation error
+/// positioned at the name, as `transformTableLikeClause` reports it.
 fn like_source<'s>(
     storage: &'s Storage,
     like: &LikeClause,
     txid: u32,
 ) -> Result<crate::storage::TableDefinitionRead<'s>, SqlError> {
-    match resolve_dml_table(storage, &like.source, txid) {
-        Ok(i) => Ok(storage.table_def(i, txid)),
-        Err(e) => Err(e),
-    }
+    resolve_utility_table(storage, &like.source, txid)
+        .map(|slot| storage.table_def(slot, txid))
+        .map_err(|error| {
+            crate::sql::error_position::at_subject(
+                error,
+                like.source.schema.unwrap_or(like.source.name),
+            )
+        })
 }
 
 /// [`build_def`] with each `LIKE source` element's columns spliced in where it
@@ -7732,7 +7745,7 @@ fn copy_like_indexes<Definition0: crate::storage::DefinitionBacking>(
     for like in statement.likes.iter().filter(|l| l.indexes) {
         // Collected up front: creating one needs `storage` mutably.
         let source_def = (*storage.table_def(
-            resolve_dml_table(storage, &like.source, txn.txid)?,
+            resolve_utility_table(storage, &like.source, txn.txid)?,
             txn.txid,
         ))
         .clone();
@@ -7881,7 +7894,7 @@ fn copy_like_statistics<Definition0: crate::storage::DefinitionBacking>(
     use crate::storage::{ExtendedStatisticsSpec, MAX_EXTENDED_STATISTICS_KEYS};
 
     for like in statement.likes.iter().filter(|like| like.statistics) {
-        let source_slot = resolve_dml_table(storage, &like.source, txn.txid)?;
+        let source_slot = resolve_utility_table(storage, &like.source, txn.txid)?;
         let source_capacity = storage.extended_statistics_count();
         for source_statistics_slot in 0..source_capacity {
             let source = storage.extended_statistics(source_statistics_slot);
@@ -7975,7 +7988,7 @@ fn copy_like_comments<Definition0: crate::storage::DefinitionBacking>(
 
     let mut target_check = 0usize;
     for like in statement.likes {
-        let source_slot = resolve_dml_table(storage, &like.source, txn.txid)?;
+        let source_slot = resolve_utility_table(storage, &like.source, txn.txid)?;
         let source = (*storage.table_def(source_slot, txn.txid)).clone();
         if like.comments {
             for column in 0..source.n_columns {
@@ -10706,8 +10719,7 @@ fn drop_table_kind_with_columns(
             // A DROP whose qualifier names no schema is PostgreSQL's 3F000 (a
             // SELECT of the same spelling is 42P01 — the codes really differ).
             if let Some(schema) = name.schema
-                && schema != "pg_temp"
-                && storage.find_schema_visible(schema, txn.txid).is_none()
+                && !storage.namespace_exists(schema, txn.txid)
                 && !statement.if_exists
             {
                 return sql_fail(sql_err!(
@@ -11257,8 +11269,7 @@ fn drop_table_kind_with_columns(
                     // PostgreSQL's skip notice carries SQLSTATE 00000.
                     responder.notice(
                         crate::sql::eval::sqlstate::SUCCESSFUL_COMPLETION,
-                        stack_format!(128, "table \"{}\" does not exist, skipping", name.name)
-                            .as_str(),
+                        dropped_relation_skip(storage, txn.txid, "table", name).as_str(),
                     )?;
                 }
                 _ => return sql_fail(undefined_kind("table", name.name)),
@@ -11774,7 +11785,7 @@ pub fn alter_materialized_view_extension_dependency(
 ) -> Outcome {
     let object = match materialized_view_access_object(storage, name, txn.txid) {
         Ok(Some(object)) => object,
-        Ok(None) => return sql_fail(undefined_qual(name)),
+        Ok(None) => return sql_fail(missing_relation(storage, name, txn.txid)),
         Err(error) => return sql_fail(error),
     };
     if let Err(error) = storage.require_owner(object, txn.txid, "materialized view") {
@@ -11828,7 +11839,7 @@ pub(crate) fn alter_materialized_view(
             responder.command_complete("ALTER MATERIALIZED VIEW")?;
             return sql_ok();
         }
-        None => return sql_fail(undefined_qual(&name)),
+        None => return sql_fail(missing_relation(storage, &name, txn.txid)),
     };
     let action = match action {
         crate::sql::ast::AlterMaterializedViewAction::RenameTo(name) => {
@@ -12045,7 +12056,7 @@ pub fn alter_owner(
                 "statistics object \"{}\" does not exist",
                 name.name
             ),
-            _ => undefined_qual(name),
+            _ => missing_relation(storage, name, txn.txid),
         });
     };
     if object.class == AccessClass::Statistics
@@ -16774,7 +16785,7 @@ fn resolve_privilege_objects(
                                 class: AccessClass::View,
                                 slot: slot as u16,
                             },
-                            _ => return Err(undefined_qual(name)),
+                            _ => return Err(missing_relation(storage, name, txid)),
                         };
                         add_privilege_object(objects, &mut count, object)?;
                     }
@@ -19388,7 +19399,11 @@ pub(crate) fn drop_schema(
                 SchemaObject::Policy { slot, .. } => {
                     let policy = storage.policy(*slot);
                     let table = storage.table_def(usize::from(policy.table), txn.txid);
-                    let _ = write!(out, "policy {} on table ", policy.name.as_str());
+                    let _ = write!(
+                        out,
+                        "policy {} on table ",
+                        policy.name_for(txn.txid).as_str()
+                    );
                     write_rel(out, &table.schema, &table.name);
                 }
                 SchemaObject::InboundFk { table, fk_index } => {
@@ -47781,7 +47796,7 @@ pub fn create_trigger(
             ));
         }
         None => {
-            return sql_fail(missing_owning_relation(storage, &trigger.table, txn.txid));
+            return sql_fail(missing_relation(storage, &trigger.table, txn.txid));
         }
     };
     let retained_table_definition;
@@ -47959,7 +47974,7 @@ pub fn create_trigger(
                                 referenced.name
                             ));
                         }
-                        None => return sql_fail(undefined_qual(&referenced)),
+                        None => return sql_fail(missing_relation(storage, &referenced, txn.txid)),
                     }
                 }
                 None => None,
@@ -48443,7 +48458,7 @@ fn policy_table(
             "\"{}\" is not a table",
             table.name
         )),
-        None => Err(missing_owning_relation(storage, table, txid)),
+        None => Err(missing_relation(storage, table, txid)),
     }
 }
 
@@ -48504,7 +48519,12 @@ pub fn create_policy(
             (crate::storage::PolicyCommandKind::Delete, using, None)
         }
     };
+    let name = match SqlName::parse(policy.name) {
+        Ok(name) => name,
+        Err(error) => return sql_fail(error),
+    };
     let definition = crate::storage::PolicyDefinition {
+        name,
         using: match policy_expression_source(using) {
             Ok(source) => source,
             Err(error) => return sql_fail(error),
@@ -48528,13 +48548,8 @@ pub fn create_policy(
             Ok(dependencies) => dependencies,
             Err(error) => return sql_fail(error),
         };
-    let name = match SqlName::parse(policy.name) {
-        Ok(name) => name,
-        Err(error) => return sql_fail(error),
-    };
     let slot = match storage.create_policy(
         crate::storage::PolicySpec {
-            name,
             table,
             command,
             permissive: matches!(
@@ -48626,6 +48641,25 @@ pub fn alter_policy(
     ) {
         return sql_fail(error);
     }
+    let (roles, using, with_check, new_name) = match alteration.action {
+        crate::sql::ast::AlterPolicyAction::Rename(name) => (None, None, None, Some(name)),
+        crate::sql::ast::AlterPolicyAction::Change {
+            roles,
+            using,
+            with_check,
+        } => (roles, using, with_check, None),
+    };
+    // `rename_policy` refuses a taken name before it looks for the policy.
+    if let Some(name) = new_name
+        && storage.policy_slot_on(table, name, txn.txid).is_some()
+    {
+        return sql_fail(sql_err!(
+            sqlstate::DUPLICATE_OBJECT,
+            "policy \"{}\" for table \"{}\" already exists",
+            name,
+            alteration.identity.table.name
+        ));
+    }
     let Some(slot) = storage.policy_slot_on(table, alteration.identity.name, txn.txid) else {
         return sql_fail(sql_err!(
             sqlstate::UNDEFINED_OBJECT,
@@ -48635,7 +48669,13 @@ pub fn alter_policy(
         ));
     };
     let mut definition = storage.policy(slot).definition_for(txn.txid);
-    let roles = if let Some(roles) = alteration.roles {
+    if let Some(name) = new_name {
+        definition.name = match SqlName::parse(name) {
+            Ok(name) => name,
+            Err(error) => return sql_fail(error),
+        };
+    }
+    let roles = if let Some(roles) = roles {
         match resolve_policy_roles(storage, roles, txn.txid, arena) {
             Ok(roles) => roles,
             Err(error) => return sql_fail(error),
@@ -48649,13 +48689,13 @@ pub fn alter_policy(
             Err(_) => return sql_fail(arena_full()),
         }
     };
-    if let Some(expression) = alteration.using {
+    if let Some(expression) = using {
         definition.using = match policy_expression_source(Some(expression)) {
             Ok(source) => source,
             Err(error) => return sql_fail(error),
         };
     }
-    if let Some(expression) = alteration.with_check {
+    if let Some(expression) = with_check {
         definition.with_check = match policy_expression_source(Some(expression)) {
             Ok(source) => source,
             Err(error) => return sql_fail(error),
@@ -48666,8 +48706,8 @@ pub fn alter_policy(
         Err(error) => return sql_fail(error),
     };
     let inputs = match policy_literal_inputs(
-        alteration.using.map(|expression| expression.source),
-        alteration.with_check.map(|expression| expression.source),
+        using.map(|expression| expression.source),
+        with_check.map(|expression| expression.source),
         Some(previous_inputs.type_inputs()),
         arena,
     ) {
@@ -48708,7 +48748,7 @@ pub fn alter_policy(
                 identity: storage.policy_position(slot),
                 schema: table_schema.as_str(),
                 table: table_name.as_str(),
-                name: policy.name.as_str(),
+                name: definition.name.as_str(),
                 command: policy.command.code(),
                 permissive: policy.permissive,
                 roles: crate::wal::WalPolicyRoles::Names(wal_roles),
@@ -48751,14 +48791,9 @@ pub fn drop_policy(
         Some(crate::storage::ResolvedRelation::Table(slot)) => slot,
         Some(_) => return missing_policy(identity, if_exists, responder),
         None => {
-            let error = missing_owning_relation(storage, &identity.table, txn.txid);
+            let error = missing_relation(storage, &identity.table, txn.txid);
             if if_exists {
-                return skip_missing_owning_relation(
-                    &error,
-                    &identity.table,
-                    "DROP POLICY",
-                    responder,
-                );
+                return skip_missing_relation(&error, &identity.table, "DROP POLICY", responder);
             }
             return sql_fail(error);
         }
@@ -48841,7 +48876,7 @@ fn drop_policy_slot(
                 identity: storage.policy_position(slot),
                 schema: table_schema.as_str(),
                 table: table_name.as_str(),
-                name: policy.name.as_str(),
+                name: policy.name_for(txn.txid).as_str(),
             },
         )?;
     }
@@ -48870,14 +48905,9 @@ pub fn drop_trigger(
         }
         Some(_) => {}
         None => {
-            let error = missing_owning_relation(storage, &trigger.table, txn.txid);
+            let error = missing_relation(storage, &trigger.table, txn.txid);
             if if_exists {
-                return skip_missing_owning_relation(
-                    &error,
-                    &trigger.table,
-                    "DROP TRIGGER",
-                    responder,
-                );
+                return skip_missing_relation(&error, &trigger.table, "DROP TRIGGER", responder);
             }
             return sql_fail(error);
         }
@@ -49010,7 +49040,7 @@ fn trigger_target_for_ddl(
             "\"{}\" is not a table or view",
             relation.name
         )),
-        None => Err(missing_owning_relation(storage, relation, txid)),
+        None => Err(missing_relation(storage, relation, txid)),
     }
 }
 
@@ -60123,7 +60153,7 @@ fn alter_view_inner(
                     "\"{}\" is not a view",
                     name.name
                 ),
-                None => undefined_qual(&name),
+                None => missing_relation(storage, &name, txn.txid),
             },
         );
     };
@@ -61074,7 +61104,7 @@ fn rule_target(
                 )
             })
         }
-        None => Err(missing_owning_relation(storage, &name, txid)),
+        None => Err(missing_relation(storage, &name, txid)),
     }
 }
 
@@ -62538,9 +62568,9 @@ pub fn drop_rule(
         }
         Some(_) => {}
         None => {
-            let error = missing_owning_relation(storage, &table, txn.txid);
+            let error = missing_relation(storage, &table, txn.txid);
             if if_exists {
-                return skip_missing_owning_relation(&error, &table, "DROP RULE", responder);
+                return skip_missing_relation(&error, &table, "DROP RULE", responder);
             }
             return sql_fail(error);
         }
@@ -62712,11 +62742,7 @@ pub fn comment(
         CommentTarget::Relation { kind, name: rel } => {
             let Some((schema, actual)) = storage.classify_relation(rel.schema, rel.name, txid)
             else {
-                return sql_fail(sql_err!(
-                    sqlstate::UNDEFINED_TABLE,
-                    "relation \"{}\" does not exist",
-                    rel.name
-                ));
+                return sql_fail(missing_relation(storage, &rel, txid));
             };
             let ok = matches!(
                 (kind, actual),
@@ -62759,11 +62785,7 @@ pub fn comment(
             let Some((schema, actual)) =
                 storage.classify_relation(relation.schema, relation.name, txid)
             else {
-                return sql_fail(sql_err!(
-                    sqlstate::UNDEFINED_TABLE,
-                    "relation \"{}\" does not exist",
-                    relation.name
-                ));
+                return sql_fail(missing_relation(storage, &relation, txid));
             };
             if matches!(actual, StoredRelKind::Sequence | StoredRelKind::Index) {
                 return sql_fail(sql_err!(
@@ -63129,7 +63151,7 @@ pub fn comment(
             (
                 CommentClass::Policy,
                 SqlName::EMPTY,
-                policy.name,
+                policy.name_for(txid),
                 crate::storage::policy_oid(&policy) as u32,
             )
         }
@@ -64464,7 +64486,7 @@ pub fn refresh_materialized_view(
     let coercion_txid = txn.txid;
     let table_index = match storage.resolve_relation(name.schema, name.name, txn.txid) {
         Some(crate::storage::ResolvedRelation::Table(idx)) => idx,
-        _ => return sql_fail(undefined_kind("relation", name.name)),
+        _ => return sql_fail(missing_relation(storage, name, txn.txid)),
     };
     let (write_target, def) = storage.select_table_definition(table_index, txn.txid);
     let Some(slot) = storage.matview_slot(def.schema.as_str(), def.name.as_str(), txn.txid) else {
@@ -64759,16 +64781,19 @@ pub(crate) fn drop_materialized_view(
                 None if if_exists => {
                     responder.notice(
                         crate::sql::eval::sqlstate::SUCCESSFUL_COMPLETION,
-                        stack_format!(
-                            128,
-                            "materialized view \"{}\" does not exist, skipping",
-                            name.name
-                        )
-                        .as_str(),
+                        dropped_relation_skip(storage, txn.txid, "materialized view", name)
+                            .as_str(),
                     )?;
                     continue;
                 }
-                None => return sql_fail(undefined_kind("materialized view", name.name)),
+                None => {
+                    return sql_fail(dropped_relation_missing(
+                        storage,
+                        txn.txid,
+                        name,
+                        undefined_kind("materialized view", name.name),
+                    ));
+                }
             };
             let def = (*storage.table_def(idx, txn.txid)).clone();
             let matview_slot = storage
@@ -65096,7 +65121,7 @@ fn resolve_sequence_owner(
 ) -> Result<crate::storage::SequenceOwner, SqlError> {
     let table_index = match storage.resolve_relation(owner.table.schema, owner.table.name, txid) {
         Some(crate::storage::ResolvedRelation::Table(index)) => index,
-        _ => return Err(undefined_qual(&owner.table)),
+        _ => return Err(missing_relation(storage, &owner.table, txid)),
     };
     let table = storage.table_def(table_index, txid);
     if table.schema.as_str() != sequence_schema {
@@ -65480,7 +65505,7 @@ pub fn alter_sequence(
             responder.command_complete("ALTER SEQUENCE")?;
             return sql_ok();
         }
-        Ok(None) => return sql_fail(undefined_kind("relation", name.name)),
+        Ok(None) => return sql_fail(missing_relation(storage, name, txn.txid)),
         Err(e) => return sql_fail(e),
     };
     if let Err(error) = storage.require_owner(
@@ -66204,12 +66229,18 @@ pub(crate) fn drop_sequence(
                 Ok(None) if if_exists => {
                     responder.notice(
                         crate::sql::eval::sqlstate::SUCCESSFUL_COMPLETION,
-                        stack_format!(128, "sequence \"{}\" does not exist, skipping", name.name)
-                            .as_str(),
+                        dropped_relation_skip(storage, txn.txid, "sequence", name).as_str(),
                     )?;
                     continue;
                 }
-                Ok(None) => return sql_fail(undefined_kind("sequence", name.name)),
+                Ok(None) => {
+                    return sql_fail(dropped_relation_missing(
+                        storage,
+                        txn.txid,
+                        name,
+                        undefined_kind("sequence", name.name),
+                    ));
+                }
                 Err(e) => return sql_fail(e),
             };
             if let Err(error) = storage.require_not_extension_member(
@@ -70806,7 +70837,7 @@ fn report_stored_query_dependents(
             "{}{}policy {} on table {}",
             if written == 0 { "" } else { "\n" },
             if cascade { "drop cascades to " } else { "" },
-            policy.name.as_str(),
+            policy.name_for(txid).as_str(),
             table.name.as_str()
         );
         if !cascade {
@@ -72568,7 +72599,7 @@ fn rewrite_table_policy_column_references<Definition0: crate::storage::Definitio
                 identity: storage.policy_position(slot),
                 schema: table_schema.as_str(),
                 table: table_name.as_str(),
-                name: policy.name.as_str(),
+                name: definition.name.as_str(),
                 command: policy.command.code(),
                 permissive: policy.permissive,
                 roles: crate::wal::WalPolicyRoles::Names(wal_roles),
@@ -74153,8 +74184,7 @@ pub(crate) fn drop_view(
     run_reported_drop(report, responder, |responder| {
         for name in names {
             if let Some(schema) = name.schema
-                && schema != "pg_temp"
-                && storage.find_schema_visible(schema, txn.txid).is_none()
+                && !storage.namespace_exists(schema, txn.txid)
                 && !if_exists
             {
                 return sql_fail(sql_err!(
@@ -74331,7 +74361,7 @@ pub(crate) fn drop_view(
             } else if if_exists {
                 responder.notice(
                     crate::sql::eval::sqlstate::SUCCESSFUL_COMPLETION,
-                    stack_format!(128, "view \"{}\" does not exist, skipping", name.name).as_str(),
+                    dropped_relation_skip(storage, txn.txid, "view", name).as_str(),
                 )?;
             } else {
                 return sql_fail(sql_err!(
@@ -74563,7 +74593,7 @@ pub fn create_statistics(
         ExtendedStatisticsKey, ExtendedStatisticsSpec, MAX_EXTENDED_STATISTICS_KEYS,
     };
 
-    let table = match resolve_dml_table(storage, &command.table, txn.txid) {
+    let table = match resolve_utility_table(storage, &command.table, txn.txid) {
         Ok(table) => table,
         Err(error) => return sql_fail(error),
     };
@@ -75456,7 +75486,7 @@ pub fn create_index(
     responder: &mut Responder,
 ) -> Outcome {
     use crate::storage::{IndexDef, MAX_INDEX_COLS};
-    let table_index = match resolve_dml_table(storage, &command.table, txn.txid) {
+    let table_index = match resolve_utility_table(storage, &command.table, txn.txid) {
         Ok(i) => i,
         Err(e) => return sql_fail(e),
     };
@@ -77936,9 +77966,9 @@ pub fn alter_index(
     arena: &Arena,
     responder: &mut Responder,
 ) -> Outcome {
-    let missing_schema = name.schema.is_some_and(|schema| {
-        schema != "pg_temp" && storage.find_schema_visible(schema, txn.txid).is_none()
-    });
+    let missing_schema = name
+        .schema
+        .is_some_and(|schema| !storage.namespace_exists(schema, txn.txid));
     let mut slot = if missing_schema {
         if if_exists {
             None
@@ -78009,19 +78039,16 @@ pub fn alter_index(
             Err(error) => return sql_fail(error),
         };
     }
+    // `ALTER INDEX` looks its name up as any relation.
     let Some(slot) = slot else {
         if if_exists {
             responder.notice(
                 crate::sql::eval::sqlstate::SUCCESSFUL_COMPLETION,
-                stack_format!(128, "index \"{}\" does not exist, skipping", name.name).as_str(),
+                stack_format!(128, "relation \"{}\" does not exist, skipping", name.name).as_str(),
             )?;
             return Ok(Ok(responder.command_complete("ALTER INDEX")?));
         }
-        return sql_fail(sql_err!(
-            sqlstate::UNDEFINED_OBJECT,
-            "index \"{}\" does not exist",
-            name.name
-        ));
+        return sql_fail(missing_relation(storage, name, txn.txid));
     };
     let schema = storage
         .index_visible_to(slot, txn.txid)
@@ -79928,7 +79955,7 @@ pub fn drop_index(
     let mut n_selected = 0usize;
     for name in names {
         if let Some(schema) = name.schema
-            && storage.find_schema_visible(schema, txn.txid).is_none()
+            && !storage.namespace_exists(schema, txn.txid)
             && !if_exists
         {
             return sql_fail(sql_err!(
@@ -80028,7 +80055,7 @@ pub fn drop_index(
         } else if if_exists {
             responder.notice(
                 crate::sql::eval::sqlstate::SUCCESSFUL_COMPLETION,
-                stack_format!(128, "index \"{}\" does not exist, skipping", name.name).as_str(),
+                dropped_relation_skip(storage, txn.txid, "index", name).as_str(),
             )?;
         } else {
             // An index is an object, not a relation, to PostgreSQL's error
@@ -80719,7 +80746,7 @@ pub fn reindex(
     let mut table_count = 0usize;
     let mut selected_index_oid = None;
     match target {
-        crate::sql::ast::ReindexTarget::Table => match resolve_dml_table(
+        crate::sql::ast::ReindexTarget::Table => match resolve_utility_table(
             storage,
             &name.expect("TABLE target has a parsed name"),
             txn.txid,
@@ -80741,7 +80768,7 @@ pub fn reindex(
             // `ReindexIndex` looks the name up as any relation.
             let Some(selected) = selected else {
                 if let Some(schema) = name.schema
-                    && storage.find_schema_visible(schema, txn.txid).is_none()
+                    && !storage.namespace_exists(schema, txn.txid)
                 {
                     return sql_fail(sql_err!(
                         sqlstate::INVALID_SCHEMA_NAME,
@@ -81238,7 +81265,7 @@ pub fn cluster(
             }
         }
         crate::sql::ast::ClusterTarget::Table { table, index } => {
-            let table_slot = match resolve_dml_table(storage, &table, txn.txid) {
+            let table_slot = match resolve_utility_table(storage, &table, txn.txid) {
                 Ok(slot) => slot,
                 Err(error) => return sql_fail(error),
             };
@@ -81916,7 +81943,7 @@ pub fn copy_begin(
             txid,
         )?
     } else {
-        resolve_dml_table(storage, &statement.table, txid)?
+        resolve_utility_table(storage, &statement.table, txid)?
     };
     let definitions = storage.table_definition_images();
     let def = definitions.definition(storage, table_index, txid)?;
@@ -82074,7 +82101,7 @@ fn copy_export_table(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "catalog COPY requires the query form"
             )),
-            _ => Err(undefined_qual(name)),
+            _ => Err(missing_relation(storage, name, txid)),
         };
     };
     storage.require_schema_usage_as(schema.as_str(), role, txid)?;
@@ -82082,7 +82109,7 @@ fn copy_export_table(
         StoredRelKind::Table | StoredRelKind::ForeignTable | StoredRelKind::Matview => {
             return storage
                 .find_visible(schema.as_str(), name.name, txid)
-                .ok_or_else(|| undefined_qual(name));
+                .ok_or_else(|| missing_relation(storage, name, txid));
         }
         StoredRelKind::View => (AccessClass::View, "view"),
         StoredRelKind::Sequence => (AccessClass::Sequence, "sequence"),
@@ -82090,7 +82117,7 @@ fn copy_export_table(
     };
     let object = storage
         .resolve_access_object(class, schema.as_str(), name.name, txid)
-        .ok_or_else(|| undefined_qual(name))?;
+        .ok_or_else(|| missing_relation(storage, name, txid))?;
     let mut requested = ColumnSet::EMPTY;
     if kind == StoredRelKind::View {
         let view = storage.view(usize::from(object.slot));
@@ -82239,7 +82266,7 @@ pub fn copy_from_refusal(
                     name.name,
                     txid,
                 )
-                .ok_or_else(|| undefined_qual(name))?;
+                .ok_or_else(|| missing_relation(storage, name, txid))?;
             let slot = usize::from(object.slot);
             require_view_privilege_as(
                 storage,
@@ -99940,7 +99967,7 @@ pub(crate) fn truncate(
                 ));
             }
             Some(crate::storage::ResolvedRelation::Table(index)) => index,
-            _ => return sql_fail(undefined_qual(name)),
+            _ => return sql_fail(missing_relation(storage, name, txn.txid)),
         };
         if !list[..n].contains(&index) {
             if n == list.len() {
@@ -103421,7 +103448,7 @@ fn alter_table_inheritance(
     let Some(crate::storage::ResolvedRelation::Table(parent)) =
         storage.resolve_relation(parent_name.schema, parent_name.name, txn.txid)
     else {
-        return sql_fail(undefined_qual(&parent_name));
+        return sql_fail(missing_relation(storage, &parent_name, txn.txid));
     };
     let parent_definition = (*storage.table_def(parent, txn.txid)).clone();
     if parent_definition.kind != crate::storage::TableKind::Local {
@@ -103710,7 +103737,7 @@ fn alter_partition_attachment(
     let Some(crate::storage::ResolvedRelation::Table(child)) =
         storage.resolve_relation(child_name.schema, child_name.name, txn.txid)
     else {
-        return sql_fail(undefined_qual(&child_name));
+        return sql_fail(missing_relation(storage, &child_name, txn.txid));
     };
     if child == parent {
         return sql_fail(sql_err!(
@@ -104854,7 +104881,7 @@ fn alter_table_relation(
                 }
                 return sql_ok();
             }
-            _ => return sql_fail(undefined_qual(&statement.table)),
+            _ => return sql_fail(missing_relation(storage, &statement.table, txn.txid)),
         };
     if emit_completion
         && let Err(error) = storage.require_owner(
@@ -115270,16 +115297,13 @@ fn resolve_owning_relation(
     Some(resolved)
 }
 
-/// The error for a relation that owns a rule, trigger or policy and does not
+/// The error for a relation a utility statement names and that does not
 /// resolve, as PostgreSQL's `RangeVarGetRelid` reports it: a qualifier that
 /// names no schema is `3F000`, otherwise the relation is missing (`42P01`).
-fn missing_owning_relation(storage: &Storage, relation: &QualName<'_>, txid: u32) -> SqlError {
+/// A query's or data change's relation is `42P01` either way.
+fn missing_relation(storage: &Storage, relation: &QualName<'_>, txid: u32) -> SqlError {
     match relation.schema {
-        Some(schema)
-            if schema != "pg_temp"
-                && !storage.is_current_temporary_schema(schema)
-                && !storage.namespace_exists(schema, txid) =>
-        {
+        Some(schema) if !storage.namespace_exists(schema, txid) => {
             sql_err!(
                 sqlstate::INVALID_SCHEMA_NAME,
                 "schema \"{}\" does not exist",
@@ -115292,7 +115316,7 @@ fn missing_owning_relation(storage: &Storage, relation: &QualName<'_>, txid: u32
 
 /// `DROP RULE|TRIGGER|POLICY IF EXISTS` on a relation that does not resolve:
 /// PostgreSQL's `owningrel_does_not_exist_skipping` notice, then success.
-fn skip_missing_owning_relation(
+fn skip_missing_relation(
     error: &SqlError,
     relation: &QualName<'_>,
     tag: &str,
@@ -115311,6 +115335,41 @@ fn skip_missing_owning_relation(
     responder.notice(sqlstate::SUCCESSFUL_COMPLETION, message.as_str())?;
     responder.command_complete(tag)?;
     sql_ok()
+}
+
+/// PostgreSQL's `DropErrorMsgNonExistent` error for a `DROP` of `name` that
+/// does not resolve: a written schema that is not a namespace is `3F000`,
+/// otherwise `missing`.
+fn dropped_relation_missing(
+    storage: &Storage,
+    txid: u32,
+    name: &QualName<'_>,
+    missing: SqlError,
+) -> SqlError {
+    match name.schema {
+        Some(schema) if !storage.namespace_exists(schema, txid) => sql_err!(
+            sqlstate::INVALID_SCHEMA_NAME,
+            "schema \"{}\" does not exist",
+            schema
+        ),
+        _ => missing,
+    }
+}
+
+/// [`dropped_relation_missing`]'s `IF EXISTS` notice: the schema's when it
+/// is not a namespace, otherwise the `noun`'s.
+fn dropped_relation_skip(
+    storage: &Storage,
+    txid: u32,
+    noun: &str,
+    name: &QualName<'_>,
+) -> crate::util::StackStr<160> {
+    match name.schema {
+        Some(schema) if !storage.namespace_exists(schema, txid) => {
+            stack_format!(160, "schema \"{}\" does not exist, skipping", schema)
+        }
+        _ => stack_format!(160, "{} \"{}\" does not exist, skipping", noun, name.name),
+    }
 }
 
 fn undefined_table(name: &str) -> SqlError {
@@ -115575,6 +115634,19 @@ pub(crate) fn resolve_dml_table(
     match storage.resolve_relation(name.schema, name.name, txid) {
         Some(crate::storage::ResolvedRelation::Table(slot)) => Ok(slot),
         _ => Err(undefined_qual(name)),
+    }
+}
+
+/// [`resolve_dml_table`] for a utility statement's table, which reports a
+/// missing schema as [`missing_relation`] does.
+pub(crate) fn resolve_utility_table(
+    storage: &Storage,
+    name: &QualName,
+    txid: u32,
+) -> Result<usize, SqlError> {
+    match storage.resolve_relation(name.schema, name.name, txid) {
+        Some(crate::storage::ResolvedRelation::Table(slot)) => Ok(slot),
+        _ => Err(missing_relation(storage, name, txid)),
     }
 }
 

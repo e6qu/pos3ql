@@ -20153,7 +20153,7 @@ fn pg_policy<'a>(
             &[
                 Datum::Int4(3256),
                 Datum::Int4(crate::storage::policy_oid(&policy)),
-                text(policy.name.as_str(), arena)?,
+                text(policy.name_for(txid).as_str(), arena)?,
                 Datum::Int4(user_table_oid(storage, usize::from(policy.table))),
                 text(
                     core::str::from_utf8(&[policy.command.code()]).unwrap_or("*"),
@@ -20196,7 +20196,7 @@ fn pg_policies<'a>(
             &[
                 text(table.schema.as_str(), arena)?,
                 text(table.name.as_str(), arena)?,
-                text(policy.name.as_str(), arena)?,
+                text(policy.name_for(txid).as_str(), arena)?,
                 text(
                     if policy.permissive {
                         "PERMISSIVE"

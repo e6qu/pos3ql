@@ -131,7 +131,8 @@ fn visit_order(
 /// PostgreSQL's `IsPinnedObject`: initdb's objects below
 /// `FirstUnpinnedObjectId` (12000), except large objects, databases and the
 /// `public` schema.
-fn pinned(object: ObjectAddress) -> bool {
+/// Whether PostgreSQL pins `object`: initdb created it, and nothing may drop it.
+pub(crate) fn pinned(object: ObjectAddress) -> bool {
     const FIRST_UNPINNED_OBJECT_ID: i32 = 12_000;
     const LARGE_OBJECT_RELATION_ID: i32 = 2613;
     const DATABASE_RELATION_ID: i32 = 1262;
@@ -341,12 +342,7 @@ impl Walker<'_> {
             return Ok(Entry::Done);
         }
         if pinned(object) {
-            let description = describe(self.storage, self.txid, object, arena)?;
-            return Err(sql_err!(
-                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
-                "cannot drop {} because it is required by the database system",
-                description
-            ));
+            return Err(required_by_system(self.storage, self.txid, object, arena));
         }
         let mut owner = None;
         let mut partition_owner = None;
@@ -495,6 +491,29 @@ impl Walker<'_> {
     fn required_by(&self, object: ObjectAddress, owner: ObjectAddress, arena: &Arena) -> SqlError {
         required_by(self.storage, self.txid, object, owner, arena)
     }
+}
+
+/// PostgreSQL's refusal to drop the pinned `object`.
+pub(crate) fn required_by_system(
+    storage: &Storage,
+    txid: u32,
+    object: ObjectAddress,
+    arena: &Arena,
+) -> SqlError {
+    let mark = arena.mark();
+    let error = describe(storage, txid, object, arena).map_or_else(
+        |error| error,
+        |description| {
+            sql_err!(
+                sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop {} because it is required by the database system",
+                description
+            )
+        },
+    );
+    // SAFETY: the error copied the description.
+    unsafe { arena.rewind_to(mark) };
+    error
 }
 
 /// PostgreSQL's refusal to drop `object` on its own while `owner` owns it

@@ -1225,11 +1225,26 @@ describes current behavior.
 
 **Rows, records and routines**
 
-- [ ] Row constructors cast to a view's row type; arrays of a table's row type
-  (`ARRAY[ROW(1, 'a')::t]`).
-- [ ] Table and view row types in routine signatures (`CREATE FUNCTION
-  f(orders)`); PL/pgSQL variables of a view's row type and `%TYPE` of a view
-  column.
+- [x] Row constructors cast to a view's row type; arrays of a table's or
+  view's row type (`ARRAY[ROW(1, 'a')::t]`, `'{"(1,a)"}'::v[]`).
+- [x] Table and view row types in routine signatures (`CREATE FUNCTION
+  f(orders)`), results and `SETOF`; PL/pgSQL variables of a view's row type,
+  `%ROWTYPE` and `%TYPE` of a view column.
+- [x] PL/pgSQL expressions written with query clauses (`n := count(*) FROM
+  t`, `IF x FROM t WHERE ...`) yield their one row's value or NULL, and raise
+  PostgreSQL's errors for a second row (`21000`) or another number of
+  columns. Assignments, `IF` subqueries, dynamic `EXECUTE`, `EXECUTE ...
+  INTO` and `FOR ... IN EXECUTE` read views and `WITH` queries. `r.*` of a
+  record variable expands it as `(r).*` does, a star in a query form counts
+  the record's or FROM item's columns, and an assignment's analysis errors
+  are positioned in the whole assignment.
+- [x] Text input of the anonymous `record` type fails with PostgreSQL's
+  `0A000` (`input of anonymous composite types is not implemented`),
+  positioned at the literal.
+- [ ] Built-in relations' row types as named types (`pg_class`,
+  `pg_tables` in a column, a cast, a routine signature or `%ROWTYPE`):
+  refused with `0A000` today. `DROP TYPE pg_class` and routine lookups by
+  such a signature already raise PostgreSQL's errors.
 - [ ] A scalar function as a `FROM` item (`FROM t, nextval('s') x`).
 - [ ] PL/pgSQL `WITH ... INSERT/UPDATE/DELETE` statements, and PL/pgSQL
   writes with `WITH` queries whose nested `AFTER` trigger waits.
@@ -1258,8 +1273,21 @@ describes current behavior.
   column definition lists beyond `json[b]_to_record[set]`.
 - [ ] `ALTER COLUMN ... TYPE` of columns that views, rules, trigger `WHEN`
   conditions, policies, SQL-standard bodies or stored writes read.
-- [ ] Cascading drops of a view whose row type another column, attribute or
-  domain uses.
+- [x] Cascading drops of a table, view or composite type whose row type
+  another column, attribute or domain uses, naming each dependent as
+  PostgreSQL does (with its schema when the search path does not find it);
+  `DROP SCHEMA ... CASCADE` drops nested composites whole. `DROP TYPE` and
+  `DROP DOMAIN` take any type name (`int[]`, `pg_class`) and raise
+  PostgreSQL's errors for built-in, array and row types.
+- [x] `ALTER TYPE` attribute commands take `CASCADE` or `RESTRICT` and form
+  comma-separated lists, run as PostgreSQL runs them (drops, then type
+  changes, then additions); their errors match PostgreSQL's.
+- [x] Relations named in `pg_catalog` must exist there (`pg_catalog.nope` is
+  missing, not a built-in relation), and a three-part `FROM` name reports the
+  cross-database reference before a later missing relation.
+- [ ] `ALTER TYPE ... ALTER ATTRIBUTE ... TYPE` of a composite that views,
+  rules or `BEGIN ATOMIC` bodies use, and attribute commands with `CASCADE`
+  reaching typed tables (`CREATE TABLE t OF c`): refused with `0A000` today.
 - [ ] Partition keys that are expressions or carry `COLLATE`; `HASH` keys of
   other types.
 - [ ] `CHECK ... NO INHERIT`; exclusion element operator class options.

@@ -418,6 +418,15 @@ those workflows, not every library feature.
   `duplicate_table` or `invalid_text_representation`; a name that belongs to
   two codes (`null_value_not_allowed`) catches both. An unknown name fails with
   `42704` (`unrecognized exception condition "x"`).
+- A PL/pgSQL expression may carry query clauses, as PostgreSQL reads it as
+  the select list of a query: `n := count(*) FROM orders WHERE paid`, `IF x
+  FROM t WHERE id = 1 THEN`. It yields the one row's value, or NULL when no
+  row comes back; a second row fails with `21000` (`query returned more than
+  one row`) and another number of columns with `42601` (`assignment source
+  returned 2 columns`, or `query returned 2 columns` elsewhere), counting a
+  record variable's fields for `(r).*` or `r.*`. Expressions, dynamic
+  `EXECUTE`, `EXECUTE ... INTO` and `FOR ... IN EXECUTE` read views and
+  `WITH` queries like any query.
 - A `WITH` query of a static PL/pgSQL statement's main query cannot read
   the routine's variables: `INSERT INTO t WITH c AS (SELECT id_var) SELECT *
   FROM c` fails with `42703` (`column "id_var" does not exist`), where
@@ -658,7 +667,21 @@ those workflows, not every library feature.
   including the cascade of another object (`DROP FUNCTION f CASCADE` where
   view `v` calls `f`, `DROP SCHEMA`, `DROP OWNED`), also drops other tables'
   columns, composite type attributes (`CREATE TYPE wrap AS (o orders)`) and
-  domains of the relation's row type, as PostgreSQL does.
+  domains of the relation's row type, as PostgreSQL does. Its notice names
+  each one as PostgreSQL does, with the schema when the search path does not
+  find it (`drop cascades to column o of table archive.saved`).
+- Built-in relations' row types (`pg_class`, `pg_tables`) are not yet usable
+  as types: a column, cast, routine parameter or `%ROWTYPE` of one fails with
+  `0A000` (`row type pg_class of a built-in relation is not supported`).
+  `DROP TYPE pg_class` and `DROP FUNCTION f(pg_class)` raise PostgreSQL's
+  errors (`cannot drop type pg_class because it is required by the database
+  system`, `function f(pg_class) does not exist`).
+- `ALTER TYPE` attribute commands take `CASCADE` or `RESTRICT` and may be
+  listed: `ALTER TYPE pair DROP ATTRIBUTE a, ADD ATTRIBUTE a text` drops before
+  it adds, as in PostgreSQL. While a typed table (`CREATE TABLE t OF pair`)
+  uses the type, a command without `CASCADE` fails with PostgreSQL's `2BP01`
+  (`cannot alter type "pair" because it is the type of a typed table`); with
+  `CASCADE`, which would change the typed tables too, it fails with `0A000`.
 
 #### Functions and expressions
 

@@ -410,6 +410,16 @@ struct TypeInputSources<'a> {
     >,
 }
 
+/// A statement whose deferred analysis error the parser reported.
+pub(crate) struct RejectedStatement<'a> {
+    pub(crate) statement: Stmt<'a>,
+    /// The type a deferred "type modifier is not allowed" error names, which
+    /// PostgreSQL reports as unknown instead when no such type exists.
+    pub(crate) type_name: Option<&'a str>,
+    /// The error names a `FROM` item's relation.
+    pub(crate) in_from_item: bool,
+}
+
 pub struct Parser<'a> {
     text: &'a str,
     lexer: Lexer<'a>,
@@ -465,6 +475,9 @@ pub struct Parser<'a> {
     /// The type a deferred "type modifier is not allowed" error names, which
     /// PostgreSQL reports as unknown instead when no such type exists.
     analysis_error_type: Option<&'a str>,
+    /// The deferred analysis error names a `FROM` item's relation, which
+    /// PostgreSQL raises while analysing that item.
+    analysis_error_in_from_item: bool,
     /// The statement whose analysis error was last reported, so the caller
     /// can report the analysis errors PostgreSQL finds before it.
     rejected_statement: Option<Stmt<'a>>,
@@ -579,6 +592,35 @@ struct WrittenTypeName<'a> {
     schema: Option<&'a str>,
     name: &'a str,
     array: bool,
+}
+
+/// Whether an unquoted word starting a type name is one of the SQL keywords
+/// PostgreSQL's grammar turns into a `pg_catalog`-qualified internal name.
+fn is_type_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "int"
+            | "integer"
+            | "smallint"
+            | "bigint"
+            | "real"
+            | "float"
+            | "double"
+            | "decimal"
+            | "dec"
+            | "numeric"
+            | "boolean"
+            | "bit"
+            | "character"
+            | "char"
+            | "varchar"
+            | "timestamp"
+            | "time"
+            | "interval"
+            | "json"
+            | "national"
+            | "nchar"
+    )
 }
 
 impl core::fmt::Display for WrittenTypeName<'_> {
@@ -873,6 +915,23 @@ pub(crate) fn parse_expression_with_type_inputs<'a>(
     Ok(expression)
 }
 
+/// [`parse_expression_with_type_inputs`] for a PL/pgSQL expression, read as
+/// [`parse_procedural_expression`] reads it.
+pub(crate) fn parse_procedural_expression_with_type_inputs<'a>(
+    sql: &'a str,
+    bindings: &'a [super::type_inputs::Binding<'a>],
+    arena: &'a Arena,
+    validate: impl FnOnce(&Parser<'a>) -> Result<(), super::eval::SqlError>,
+) -> Result<&'a Expr<'a>, super::eval::SqlError> {
+    let mut parser = Parser::new(sql, arena).map_err(|error| super::parse_error_to_sql(&error))?;
+    parser.set_type_inputs(bindings);
+    let expression = parser
+        .procedural_expression()
+        .map_err(|error| super::parse_error_to_sql(&error))?;
+    validate(&parser)?;
+    Ok(expression)
+}
+
 pub(crate) fn parse_query_with_type_inputs<'a>(
     sql: &'a str,
     bindings: &'a [super::type_inputs::Binding<'a>],
@@ -1054,12 +1113,7 @@ pub(crate) fn parse_procedural_expression<'a>(
     sql: &'a str,
     arena: &'a Arena,
 ) -> Result<&'a Expr<'a>, ParseError> {
-    let mut parser = Parser::new(sql, arena)?;
-    let expression = parser.expression(0)?;
-    if parser.peeked != Tok::Eof {
-        return Err(parser.syntax_error_here());
-    }
-    Ok(expression)
+    Parser::new(sql, arena)?.procedural_expression()
 }
 
 /// Checks that a PL/pgSQL statement parses as SQL, keeping the grammar
@@ -1486,6 +1540,7 @@ impl<'a> Parser<'a> {
             misplaced_default: None,
             last_default: 0,
             analysis_error_type: None,
+            analysis_error_in_from_item: false,
             rejected_statement: None,
             analysis_error_reported: false,
             allow_into: false,
@@ -1926,6 +1981,7 @@ impl<'a> Parser<'a> {
         self.analysis_error_reported = false;
         self.analysis_error = None;
         self.analysis_error_type = None;
+        self.analysis_error_in_from_item = false;
         self.rejected_statement = None;
         while self.peeked == Tok::Op(";") {
             self.advance()?;
@@ -1978,11 +2034,15 @@ impl<'a> Parser<'a> {
     }
 
     /// The statement whose deferred analysis error [`Self::next_stmt`] last
-    /// returned, and the type a modifier error names.
-    pub(crate) fn take_rejected_statement(&mut self) -> Option<(Stmt<'a>, Option<&'a str>)> {
+    /// returned.
+    pub(crate) fn take_rejected_statement(&mut self) -> Option<RejectedStatement<'a>> {
         self.rejected_statement
             .take()
-            .map(|statement| (statement, self.analysis_error_type.take()))
+            .map(|statement| RejectedStatement {
+                statement,
+                type_name: self.analysis_error_type.take(),
+                in_from_item: self.analysis_error_in_from_item,
+            })
     }
 
     /// Reports an error PostgreSQL raises during parse analysis rather than
@@ -2430,12 +2490,7 @@ impl<'a> Parser<'a> {
             }
             false
         };
-        let cascade = if self.eat_ident("cascade")? {
-            true
-        } else {
-            let _ = self.eat_ident("restrict")?;
-            false
-        };
+        let cascade = self.drop_behavior()?;
         let tables = self
             .arena
             .alloc_slice_copy(&names[..n])
@@ -3661,9 +3716,8 @@ impl<'a> Parser<'a> {
             set_body: None,
             locking: &[],
             written: crate::sql::ast::WrittenQuery {
-                values: false,
-                limit_all: false,
                 grouping: grouping_written,
+                ..crate::sql::ast::WrittenQuery::PLAIN
             },
             minmax_subquery: None,
             instrument_origin: None,
@@ -3957,6 +4011,92 @@ impl<'a> Parser<'a> {
             instrument_origin: None,
             cursor_fraction: crate::sql::ast::CursorFraction::ALL,
         })
+    }
+
+    /// A PL/pgSQL expression, read as PostgreSQL's `PLpgSQL_Expr` grammar
+    /// reads it from a fresh parser: a select list without the `SELECT`
+    /// keyword, then the clauses of a simple query, `FROM` through the
+    /// locking clauses. A lone expression is returned as itself; with any
+    /// clause, or other than one item, it is the query (`count(*) FROM t`),
+    /// as a scalar subquery marked procedural.
+    pub(crate) fn procedural_expression(&mut self) -> Result<&'a Expr<'a>, ParseError> {
+        // The text has no `SELECT`; present one ahead of its first token.
+        self.lexer = Lexer::new(self.text, self.arena);
+        self.peeked = Tok::Ident("select");
+        self.peek_at = 0;
+        let enclosing_windows = core::mem::replace(&mut self.windows, ArenaList::new(self.arena));
+        let saved_allow = self.allow_into;
+        self.allow_into = false;
+        let query = self.enter_query_level()?;
+        self.analysis_clause(analysis_order::rank::FROM);
+        let core = self.select_core()?;
+        // Only the query form is allocated: a lone expression is common.
+        let trailing = self.trailing_clause_level(&SetTree::Select(&core))?;
+        let (order_by, limit, offset, with_ties, limit_all) = self.order_limit()?;
+        let locking = self.locking_clauses()?;
+        self.leave_query_level(trailing);
+        self.leave_query_level(query);
+        self.allow_into = saved_allow;
+        self.windows = enclosing_windows;
+        if self.peeked != Tok::Eof {
+            return Err(self.syntax_error_here());
+        }
+        let select = Select {
+            order_by,
+            limit,
+            offset,
+            with_ties,
+            locking,
+            written: crate::sql::ast::WrittenQuery {
+                limit_all,
+                procedural: true,
+                ..core.written
+            },
+            ..core
+        };
+        // A lone `(record).*` or `t.*` stays the expression it was written
+        // as, which expands the record when the expression runs.
+        let lone = match select.items {
+            [SelectItem::Expr { expression, .. }] => Some(*expression),
+            [SelectItem::RecordStar(base)] => Some(
+                &*self
+                    .arena
+                    .alloc(Expr::Field { base, field: "*" })
+                    .map_err(|_| self.arena_full("query too large for SQL arena"))?,
+            ),
+            // Without a FROM clause `r.*` names a record variable or nothing.
+            [SelectItem::TableWildcard(name)] if select.from.is_none() => Some(
+                &*self
+                    .arena
+                    .alloc(Expr::WholeRow(name))
+                    .map_err(|_| self.arena_full("query too large for SQL arena"))?,
+            ),
+            _ => None,
+        };
+        if let Some(expression) = lone
+            && !select.distinct
+            && select.from.is_none()
+            && select.where_clause.is_none()
+            && select.group_by.is_empty()
+            && select.grouping_sets.is_empty()
+            && select.having.is_none()
+            && select.windows.is_empty()
+            && select.order_by.is_empty()
+            && select.limit.is_none()
+            && select.offset.is_none()
+            && !limit_all
+            && select.locking.is_empty()
+        {
+            return Ok(expression);
+        }
+        let select = self
+            .arena
+            .alloc(select)
+            .map_err(|_| self.arena_full("query too large for SQL arena"))?;
+        self.arena
+            .alloc(Expr::Subquery(select))
+            .map(|expression| &*expression)
+            .map_err(|_| self.arena_full("query too large for SQL arena"))
     }
 
     /// Parses any query expression into the Select-shaped representation used
@@ -4763,8 +4903,10 @@ impl<'a> Parser<'a> {
             self.record_namespace(source)?;
             let second = self.col_ident("table name")?;
             if self.peeked == Tok::Op(".") && self.eat_op(".")? {
+                let deferred = self.analysis_error.is_some();
                 let (schema, table) =
                     self.catalog_qualified_name(name_at, first, second, "table name")?;
+                self.analysis_error_in_from_item |= !deferred && self.analysis_error.is_some();
                 (Some(schema), table)
             } else {
                 (Some(first), second)
@@ -6633,12 +6775,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let cascade = if self.eat_ident("cascade")? {
-            true
-        } else {
-            let _ = self.eat_ident("restrict")?;
-            false
-        };
+        let cascade = self.drop_behavior()?;
         if let crate::sql::ast::PrivilegeTarget::Parameters(names) = target {
             return Ok(Stmt::RevokeParameterPrivileges {
                 grant_option_only,
@@ -6672,12 +6809,7 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        let cascade = if self.eat_ident("cascade")? {
-            true
-        } else {
-            let _ = self.eat_ident("restrict")?;
-            false
-        };
+        let cascade = self.drop_behavior()?;
         Ok(Stmt::RevokeRole {
             syntax: crate::sql::ast::RoleMembershipSyntax::GrantRevoke,
             roles,
@@ -7893,12 +8025,7 @@ impl<'a> Parser<'a> {
         } else {
             self.expect_ident("from")?;
             let grantees = self.role_name_list("grantee")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             Ok(Stmt::AlterDefaultPrivileges {
                 roles,
                 schemas,
@@ -8216,12 +8343,7 @@ impl<'a> Parser<'a> {
                     true
                 };
                 let name = self.col_ident("constraint name")?;
-                let cascade = if self.eat_ident("cascade")? {
-                    true
-                } else {
-                    let _ = self.eat_ident("restrict")?;
-                    false
-                };
+                let cascade = self.drop_behavior()?;
                 Ok(AlterAction::DropConstraint {
                     name,
                     if_exists,
@@ -8234,12 +8356,7 @@ impl<'a> Parser<'a> {
                     true
                 };
                 let name = self.col_ident("column name")?;
-                let cascade = if self.eat_ident("cascade")? {
-                    true
-                } else {
-                    let _ = self.eat_ident("restrict")?;
-                    false
-                };
+                let cascade = self.drop_behavior()?;
                 Ok(AlterAction::DropColumn {
                     name,
                     if_exists,
@@ -10266,31 +10383,7 @@ impl<'a> Parser<'a> {
         }
         // PostgreSQL's grammar turns these unquoted keywords into
         // `pg_catalog`-qualified internal names.
-        let keyword = !quoted
-            && matches!(
-                name,
-                "int"
-                    | "integer"
-                    | "smallint"
-                    | "bigint"
-                    | "real"
-                    | "float"
-                    | "double"
-                    | "decimal"
-                    | "dec"
-                    | "numeric"
-                    | "boolean"
-                    | "bit"
-                    | "character"
-                    | "char"
-                    | "varchar"
-                    | "timestamp"
-                    | "time"
-                    | "interval"
-                    | "json"
-                    | "national"
-                    | "nchar"
-            );
+        let keyword = !quoted && is_type_keyword(name);
         // System-qualified built-ins normalize to their bare spelling. A user
         // schema is part of the type identity and must survive parsing; dropping
         // it aliases same-named domains/enums in different schemas.
@@ -11613,22 +11706,28 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// With `(` peeked at grouping-term position, reports whether it opens a
-    /// multi-column grouping list — `()` or `(a, b, ...)` — as opposed to a
-    /// scalar parenthesized expression like `(a + b)` or `(x + 1) * 2`. It
     /// Whether the token after the peeked one is `::` — a cloned-lexer
     /// lookahead, used to keep a unary minus from folding into a literal the
     /// cast binds tighter to.
     pub(super) fn next_is_cast(&self) -> Result<bool, ParseError> {
-        let mut lexer = self.lexer.clone();
-        Ok(matches!(
-            lexer
-                .next_token()
-                .map_err(|error| ParseError::lexical(error, self.text))?,
-            Tok::Op("::")
-        ))
+        Ok(self.token_after_peeked()? == Tok::Op("::"))
     }
 
+    /// Whether the token after the peeked one is the keyword `word`.
+    pub(super) fn peek_second_ident(&self, word: &str) -> Result<bool, ParseError> {
+        Ok(matches!(self.token_after_peeked()?, Tok::Ident(found) if found == word))
+    }
+
+    fn token_after_peeked(&self) -> Result<Tok<'a>, ParseError> {
+        self.lexer
+            .clone()
+            .next_token()
+            .map_err(|error| ParseError::lexical(error, self.text))
+    }
+
+    /// With `(` peeked at grouping-term position, reports whether it opens a
+    /// multi-column grouping list — `()` or `(a, b, ...)` — as opposed to a
+    /// scalar parenthesized expression like `(a + b)` or `(x + 1) * 2`. It
     /// scans a cloned lexer to the matching close paren: a top-level comma is
     /// never valid inside a scalar `( ... )`, so seeing one (or an immediate
     /// close, the empty grand-total level) unambiguously marks a grouping list.
@@ -11659,7 +11758,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn arena_slice<T: Copy>(&self, items: &[T]) -> Result<&'a [T], ParseError> {
+    pub(super) fn arena_slice<T: Copy>(&self, items: &[T]) -> Result<&'a [T], ParseError> {
         self.arena
             .alloc_slice_copy(items)
             .map(|m| &*m)
@@ -12704,7 +12803,7 @@ mod tests {
         let arena = Arena::new(&mut budget, "alter type parser", 1 << 18).unwrap();
         let mut parser = Parser::new("ALTER TYPE public.state SET SCHEMA archive", &arena).unwrap();
         crate::mem::guard::forbid_alloc(|| {
-            let Some(Stmt::AlterType { name, action }) = parser.next_stmt().unwrap() else {
+            let Some(Stmt::AlterType { name, actions }) = parser.next_stmt().unwrap() else {
                 panic!("ALTER TYPE did not parse")
             };
             assert_eq!(
@@ -12715,8 +12814,8 @@ mod tests {
                 }
             );
             assert_eq!(
-                action,
-                crate::sql::ast::AlterTypeAction::SetSchema("archive")
+                actions,
+                &[crate::sql::ast::AlterTypeAction::SetSchema("archive")]
             );
         });
     }

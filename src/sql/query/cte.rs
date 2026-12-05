@@ -8763,7 +8763,11 @@ fn subst_select_body<'a>(
         with: &[],
         set_body,
         locking: s.locking,
-        written: crate::sql::ast::WrittenQuery::PLAIN,
+        // A PL/pgSQL expression's query keeps the procedure's errors.
+        written: crate::sql::ast::WrittenQuery {
+            procedural: s.written.procedural,
+            ..crate::sql::ast::WrittenQuery::PLAIN
+        },
         minmax_subquery: None,
         instrument_origin: Some(s.instrument_identity()),
         cursor_fraction: s.cursor_fraction,

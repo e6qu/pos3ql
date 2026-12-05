@@ -1090,6 +1090,8 @@ pub enum Stmt<'a> {
     /// DROP DOMAIN [IF EXISTS] name [, ...] [CASCADE|RESTRICT].
     DropDomain {
         names: &'a [QualName<'a>],
+        /// PostgreSQL's `TypeNameToString` of each name, for diagnostics.
+        written: &'a [&'a str],
         if_exists: bool,
         cascade: bool,
     },
@@ -1104,13 +1106,17 @@ pub enum Stmt<'a> {
         fields: &'a [CompositeField<'a>],
     },
     /// ALTER TYPE name <action> (enum ADD VALUE / RENAME).
+    /// `ALTER TYPE name action`, or a comma-separated list of `ADD`, `DROP`
+    /// and `ALTER ATTRIBUTE` commands.
     AlterType {
         name: QualName<'a>,
-        action: AlterTypeAction<'a>,
+        actions: &'a [AlterTypeAction<'a>],
     },
     /// DROP TYPE [IF EXISTS] name [, ...] [CASCADE|RESTRICT].
     DropType {
         names: &'a [QualName<'a>],
+        /// PostgreSQL's `TypeNameToString` of each name, for diagnostics.
+        written: &'a [&'a str],
         if_exists: bool,
         cascade: bool,
     },
@@ -3394,6 +3400,10 @@ pub struct WrittenQuery<'a> {
     /// The `GROUP BY` elements, by position in `group_by`, when the clause
     /// holds grouping sets.
     pub grouping: &'a [GroupingElement<'a>],
+    /// The level is a PL/pgSQL expression written with query clauses
+    /// (`count(*) FROM t`): its value is its one row's, and a second row is
+    /// the procedure's error, not a scalar subquery's.
+    pub procedural: bool,
 }
 
 impl WrittenQuery<'_> {
@@ -3401,6 +3411,7 @@ impl WrittenQuery<'_> {
         values: false,
         limit_all: false,
         grouping: &[],
+        procedural: false,
     };
 }
 
@@ -5194,12 +5205,23 @@ pub enum AlterTypeAction<'a> {
     SetSchema(&'a str),
     /// RENAME VALUE 'old' TO 'new'.
     RenameValue { from: &'a str, to: &'a str },
-    /// ADD ATTRIBUTE name type.
-    AddAttribute(CompositeField<'a>),
-    /// DROP ATTRIBUTE [IF EXISTS] name.
-    DropAttribute { name: &'a str, if_exists: bool },
-    /// RENAME ATTRIBUTE old TO new.
-    RenameAttribute { from: &'a str, to: &'a str },
+    /// ADD ATTRIBUTE name type [CASCADE|RESTRICT].
+    AddAttribute {
+        field: CompositeField<'a>,
+        cascade: bool,
+    },
+    /// DROP ATTRIBUTE [IF EXISTS] name [CASCADE|RESTRICT].
+    DropAttribute {
+        name: &'a str,
+        if_exists: bool,
+        cascade: bool,
+    },
+    /// RENAME ATTRIBUTE old TO new [CASCADE|RESTRICT].
+    RenameAttribute {
+        from: &'a str,
+        to: &'a str,
+        cascade: bool,
+    },
     /// ALTER ATTRIBUTE name [SET DATA] TYPE type.
     AlterAttributeType {
         name: &'a str,

@@ -413,12 +413,7 @@ impl<'a> Parser<'a> {
             false
         };
         let name = self.col_ident("event trigger name")?;
-        let cascade = if self.eat_ident("cascade")? {
-            true
-        } else {
-            let _ = self.eat_ident("restrict")?;
-            false
-        };
+        let cascade = self.drop_behavior()?;
         Ok(Stmt::DropEventTrigger {
             name,
             if_exists,
@@ -5100,12 +5095,7 @@ impl<'a> Parser<'a> {
                     false
                 };
                 let name = self.col_ident("constraint name")?;
-                let cascade = if self.eat_ident("cascade")? {
-                    true
-                } else {
-                    let _ = self.eat_ident("restrict")?;
-                    false
-                };
+                let cascade = self.drop_behavior()?;
                 AlterDomainAction::DropConstraint {
                     name,
                     if_exists,
@@ -5148,18 +5138,23 @@ impl<'a> Parser<'a> {
         Ok(Stmt::AlterDomain { name, action })
     }
 
+    /// An optional `CASCADE` (true) or `RESTRICT` (false, the default).
+    pub(super) fn drop_behavior(&mut self) -> Result<bool, ParseError> {
+        if self.eat_ident("cascade")? {
+            return Ok(true);
+        }
+        let _ = self.eat_ident("restrict")?;
+        Ok(false)
+    }
+
     /// `DROP DOMAIN [IF EXISTS] name [, ...] [CASCADE|RESTRICT]` ("domain"
     /// consumed).
     pub(super) fn drop_domain(&mut self) -> Result<Stmt<'a>, ParseError> {
-        let (names, if_exists) = self.drop_targets("domain name")?;
-        let cascade = if self.eat_ident("cascade")? {
-            true
-        } else {
-            let _ = self.eat_ident("restrict")?;
-            false
-        };
+        let (names, written, if_exists) = self.drop_type_targets()?;
+        let cascade = self.drop_behavior()?;
         Ok(Stmt::DropDomain {
             names,
+            written,
             if_exists,
             cascade,
         })
@@ -5226,46 +5221,45 @@ impl<'a> Parser<'a> {
         if self.peeked == Tok::Ident("owner") {
             return self.alter_owner(crate::sql::ast::AlterOwnerKind::Type, name, false);
         }
-        let action = if self.eat_ident("add")? {
-            if self.eat_ident("attribute")? {
-                let field_name = self.any_ident("composite field name")?;
-                let (type_name, type_mod) = self.type_name_mod()?;
-                let collation_position = SourcePosition::new(Some(self.peek_at));
-                let collation = if self.eat_ident("collate")? {
-                    Some(self.collation_name()?)
-                } else {
-                    None
-                };
-                AlterTypeAction::AddAttribute(crate::sql::ast::CompositeField {
-                    name: field_name,
-                    type_name,
-                    type_mod,
-                    collation,
-                    collation_position,
-                })
-            } else {
-                self.expect_ident("value")?;
-                let if_not_exists = if self.eat_ident("if")? {
-                    self.expect_ident("not")?;
-                    self.expect_ident("exists")?;
-                    true
-                } else {
-                    false
-                };
-                let label = self.str_literal("enum label")?;
-                let (before, after) = if self.eat_ident("before")? {
-                    (Some(self.str_literal("enum label")?), None)
-                } else if self.eat_ident("after")? {
-                    (None, Some(self.str_literal("enum label")?))
-                } else {
-                    (None, None)
-                };
-                AlterTypeAction::AddValue {
-                    label,
-                    if_not_exists,
-                    before,
-                    after,
+        // `ADD`, `DROP` and `ALTER ATTRIBUTE` form a comma-separated list.
+        if matches!(self.peeked, Tok::Ident("add" | "drop" | "alter"))
+            && self.peek_second_ident("attribute")?
+        {
+            let mut actions = ArenaList::new(self.arena);
+            loop {
+                let action = self.alter_type_attribute_command()?;
+                self.push(&mut actions, action)?;
+                if !self.eat_op(",")? {
+                    break;
                 }
+            }
+            return Ok(Stmt::AlterType {
+                name,
+                actions: actions.as_slice(),
+            });
+        }
+        let action = if self.eat_ident("add")? {
+            self.expect_ident("value")?;
+            let if_not_exists = if self.eat_ident("if")? {
+                self.expect_ident("not")?;
+                self.expect_ident("exists")?;
+                true
+            } else {
+                false
+            };
+            let label = self.str_literal("enum label")?;
+            let (before, after) = if self.eat_ident("before")? {
+                (Some(self.str_literal("enum label")?), None)
+            } else if self.eat_ident("after")? {
+                (None, Some(self.str_literal("enum label")?))
+            } else {
+                (None, None)
+            };
+            AlterTypeAction::AddValue {
+                label,
+                if_not_exists,
+                before,
+                after,
             }
         } else if self.eat_ident("set")? {
             self.expect_ident("schema")?;
@@ -5277,6 +5271,7 @@ impl<'a> Parser<'a> {
                 AlterTypeAction::RenameAttribute {
                     from,
                     to: self.any_ident("new composite field name")?,
+                    cascade: self.drop_behavior()?,
                 }
             } else if self.eat_ident("value")? {
                 let from = self.str_literal("enum label")?;
@@ -5287,7 +5282,40 @@ impl<'a> Parser<'a> {
                 self.expect_ident("to")?;
                 AlterTypeAction::RenameTo(self.col_ident("new type name")?)
             }
-        } else if self.eat_ident("drop")? {
+        } else {
+            return Err(self.syntax_error_here());
+        };
+        Ok(Stmt::AlterType {
+            name,
+            actions: self.arena_slice(&[action])?,
+        })
+    }
+
+    /// One `ADD ATTRIBUTE`, `DROP ATTRIBUTE` or `ALTER ATTRIBUTE` command
+    /// of `ALTER TYPE`, with its `CASCADE` or `RESTRICT`.
+    fn alter_type_attribute_command(&mut self) -> Result<AlterTypeAction<'a>, ParseError> {
+        if self.eat_ident("add")? {
+            self.expect_ident("attribute")?;
+            let field_name = self.any_ident("composite field name")?;
+            let (type_name, type_mod) = self.type_name_mod()?;
+            let collation_position = SourcePosition::new(Some(self.peek_at));
+            let collation = if self.eat_ident("collate")? {
+                Some(self.collation_name()?)
+            } else {
+                None
+            };
+            return Ok(AlterTypeAction::AddAttribute {
+                field: crate::sql::ast::CompositeField {
+                    name: field_name,
+                    type_name,
+                    type_mod,
+                    collation,
+                    collation_position,
+                },
+                cascade: self.drop_behavior()?,
+            });
+        }
+        Ok(if self.eat_ident("drop")? {
             self.expect_ident("attribute")?;
             let if_exists = if self.eat_ident("if")? {
                 self.expect_ident("exists")?;
@@ -5298,76 +5326,41 @@ impl<'a> Parser<'a> {
             AlterTypeAction::DropAttribute {
                 name: self.any_ident("composite field name")?,
                 if_exists,
-            }
-        } else if self.eat_ident("alter")? {
-            self.expect_ident("attribute")?;
-            let field = self.any_ident("composite field name")?;
-            if self.eat_ident("set")? {
-                self.expect_ident("data")?;
-                self.expect_ident("type")?;
-                let (type_name, type_mod) = self.type_name_mod()?;
-                let collation_position = SourcePosition::new(Some(self.peek_at));
-                let collation = if self.eat_ident("collate")? {
-                    Some(self.collation_name()?)
-                } else {
-                    None
-                };
-                let cascade = if self.eat_ident("cascade")? {
-                    true
-                } else {
-                    let _ = self.eat_ident("restrict")?;
-                    false
-                };
-                AlterTypeAction::AlterAttributeType {
-                    name: field,
-                    type_name,
-                    type_mod,
-                    collation,
-                    collation_position,
-                    cascade,
-                }
-            } else if self.eat_ident("type")? {
-                let (type_name, type_mod) = self.type_name_mod()?;
-                let collation_position = SourcePosition::new(Some(self.peek_at));
-                let collation = if self.eat_ident("collate")? {
-                    Some(self.collation_name()?)
-                } else {
-                    None
-                };
-                let cascade = if self.eat_ident("cascade")? {
-                    true
-                } else {
-                    let _ = self.eat_ident("restrict")?;
-                    false
-                };
-                AlterTypeAction::AlterAttributeType {
-                    name: field,
-                    type_name,
-                    type_mod,
-                    collation,
-                    collation_position,
-                    cascade,
-                }
-            } else {
-                return Err(self.syntax_error_here());
+                cascade: self.drop_behavior()?,
             }
         } else {
-            return Err(self.syntax_error_here());
-        };
-        Ok(Stmt::AlterType { name, action })
+            self.expect_ident("alter")?;
+            self.expect_ident("attribute")?;
+            let name = self.any_ident("composite field name")?;
+            if self.eat_ident("set")? {
+                self.expect_ident("data")?;
+            }
+            self.expect_ident("type")?;
+            let (type_name, type_mod) = self.type_name_mod()?;
+            let collation_position = SourcePosition::new(Some(self.peek_at));
+            let collation = if self.eat_ident("collate")? {
+                Some(self.collation_name()?)
+            } else {
+                None
+            };
+            AlterTypeAction::AlterAttributeType {
+                name,
+                type_name,
+                type_mod,
+                collation,
+                collation_position,
+                cascade: self.drop_behavior()?,
+            }
+        })
     }
 
     /// `DROP TYPE [IF EXISTS] name [, ...] [CASCADE|RESTRICT]` ("type" consumed).
     pub(super) fn drop_type(&mut self) -> Result<Stmt<'a>, ParseError> {
-        let (names, if_exists) = self.drop_targets("type name")?;
-        let cascade = if self.eat_ident("cascade")? {
-            true
-        } else {
-            let _ = self.eat_ident("restrict")?;
-            false
-        };
+        let (names, written, if_exists) = self.drop_type_targets()?;
+        let cascade = self.drop_behavior()?;
         Ok(Stmt::DropType {
             names,
+            written,
             if_exists,
             cascade,
         })
@@ -7268,12 +7261,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropAccessMethod {
                 names: names.as_slice(),
                 if_exists,
@@ -7284,12 +7272,7 @@ impl<'a> Parser<'a> {
             if self.eat_ident("data")? {
                 self.expect_ident("wrapper")?;
                 let (names, if_exists) = self.drop_bare_targets("foreign-data wrapper name")?;
-                let cascade = if self.eat_ident("cascade")? {
-                    true
-                } else {
-                    let _ = self.eat_ident("restrict")?;
-                    false
-                };
+                let cascade = self.drop_behavior()?;
                 return Ok(Stmt::DropForeignDataWrapper {
                     names,
                     if_exists,
@@ -7298,12 +7281,7 @@ impl<'a> Parser<'a> {
             }
             self.expect_ident("table")?;
             let (names, if_exists) = self.drop_targets("foreign table name")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropForeignTable(DropTable {
                 names,
                 if_exists,
@@ -7312,12 +7290,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_ident("server")? {
             let (names, if_exists) = self.drop_bare_targets("foreign server name")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropForeignServer {
                 names,
                 if_exists,
@@ -7374,12 +7347,7 @@ impl<'a> Parser<'a> {
             let name = self.col_ident("rule name")?;
             self.expect_ident("on")?;
             let table = self.qual_name("rule relation")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropRule(crate::sql::ast::DropRule {
                 name,
                 table,
@@ -7390,12 +7358,7 @@ impl<'a> Parser<'a> {
         if self.eat_ident("owned")? {
             self.expect_ident("by")?;
             let roles = self.role_name_list("role name")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropOwned { roles, cascade });
         }
         if self.eat_ident("collation")? {
@@ -7406,12 +7369,7 @@ impl<'a> Parser<'a> {
                 false
             };
             let name = self.qual_name("collation name")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropCollation {
                 name,
                 if_exists,
@@ -7445,12 +7403,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropTextSearch {
                 kind,
                 names: names.as_slice(),
@@ -7466,12 +7419,7 @@ impl<'a> Parser<'a> {
                 false
             };
             let name = self.qual_name("conversion name")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropConversion {
                 name,
                 if_exists,
@@ -7490,12 +7438,7 @@ impl<'a> Parser<'a> {
             self.expect_ident("as")?;
             let (target_type, target_written) = self.unmodified_type_name_written()?;
             self.expect_op(")")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropCast(crate::sql::ast::DropCast {
                 source_type,
                 target_type,
@@ -7516,12 +7459,7 @@ impl<'a> Parser<'a> {
             let type_name = self.unmodified_type_name()?;
             self.expect_ident("language")?;
             let language = self.col_ident("language name")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropTransform(crate::sql::ast::DropTransform {
                 type_name,
                 language,
@@ -7540,12 +7478,7 @@ impl<'a> Parser<'a> {
                 let name = self.qual_name("operator family name")?;
                 self.expect_ident("using")?;
                 let method = self.access_method()?;
-                let cascade = if self.eat_ident("cascade")? {
-                    true
-                } else {
-                    let _ = self.eat_ident("restrict")?;
-                    false
-                };
+                let cascade = self.drop_behavior()?;
                 return Ok(Stmt::DropOperatorFamily {
                     names: self.arena_slice(&[name])?,
                     method,
@@ -7563,12 +7496,7 @@ impl<'a> Parser<'a> {
                 let name = self.qual_name("operator class name")?;
                 self.expect_ident("using")?;
                 let method = self.access_method()?;
-                let cascade = if self.eat_ident("cascade")? {
-                    true
-                } else {
-                    let _ = self.eat_ident("restrict")?;
-                    false
-                };
+                let cascade = self.drop_behavior()?;
                 return Ok(Stmt::DropOperatorClass {
                     names: self.arena_slice(&[name])?,
                     method,
@@ -7590,12 +7518,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropOperator {
                 identities: identities.as_slice(),
                 if_exists,
@@ -7617,12 +7540,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropLanguage {
                 names: names.as_slice(),
                 if_exists,
@@ -7676,12 +7594,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
             }
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropExtension {
                 names: names.as_slice(),
                 if_exists,
@@ -7690,12 +7603,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_ident("view")? {
             let (names, if_exists) = self.drop_targets("view name")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropView {
                 names,
                 if_exists,
@@ -7726,9 +7634,7 @@ impl<'a> Parser<'a> {
             let name = self.col_ident("subscription name")?;
             // No object depends on a subscription, so PostgreSQL accepts
             // either behavior and both mean the same.
-            if !self.eat_ident("cascade")? {
-                let _ = self.eat_ident("restrict")?;
-            }
+            let _ = self.drop_behavior()?;
             return Ok(Stmt::DropSubscription { name, if_exists });
         }
         if self.eat_ident("event")? {
@@ -7743,12 +7649,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_ident("statistics")? {
             let (names, if_exists) = self.drop_targets("statistics name")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropStatistics {
                 names,
                 if_exists,
@@ -7758,12 +7659,7 @@ impl<'a> Parser<'a> {
         if self.eat_ident("materialized")? {
             self.expect_ident("view")?;
             let (names, if_exists) = self.drop_targets("materialized view name")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropMaterializedView {
                 names,
                 if_exists,
@@ -7777,12 +7673,7 @@ impl<'a> Parser<'a> {
                 IndexBuildMode::Blocking
             };
             let (names, if_exists) = self.drop_targets("index name")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropIndex {
                 names,
                 if_exists,
@@ -7795,12 +7686,7 @@ impl<'a> Parser<'a> {
         }
         if self.eat_ident("sequence")? {
             let (names, if_exists) = self.drop_targets("sequence name")?;
-            let cascade = if self.eat_ident("cascade")? {
-                true
-            } else {
-                let _ = self.eat_ident("restrict")?;
-                false
-            };
+            let cascade = self.drop_behavior()?;
             return Ok(Stmt::DropSequence {
                 names,
                 if_exists,
@@ -7869,12 +7755,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let cascade = if self.eat_ident("cascade")? {
-            true
-        } else {
-            let _ = self.eat_ident("restrict")?;
-            false
-        };
+        let cascade = self.drop_behavior()?;
         Ok(Stmt::DropSchema {
             names: names.as_slice(),
             if_exists,
@@ -7924,12 +7805,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let cascade = if self.eat_ident("cascade")? {
-            true
-        } else {
-            let _ = self.eat_ident("restrict")?;
-            false
-        };
+        let cascade = self.drop_behavior()?;
         let routines = routines.as_slice();
         match kind {
             RoutineTargetKind::Function => Ok(Stmt::DropFunction {
@@ -8014,12 +7890,7 @@ impl<'a> Parser<'a> {
                 break;
             }
         }
-        let cascade = if self.eat_ident("cascade")? {
-            true
-        } else {
-            let _ = self.eat_ident("restrict")?;
-            false
-        };
+        let cascade = self.drop_behavior()?;
         Ok(Stmt::DropAggregate {
             aggregates: aggregates.as_slice(),
             if_exists,
@@ -8057,12 +7928,7 @@ impl<'a> Parser<'a> {
             name,
             table: self.qual_name("trigger table")?,
         };
-        let cascade = if self.eat_ident("cascade")? {
-            true
-        } else {
-            let _ = self.eat_ident("restrict")?;
-            false
-        };
+        let cascade = self.drop_behavior()?;
         Ok(Stmt::DropTrigger {
             trigger,
             if_exists,
@@ -8080,12 +7946,7 @@ impl<'a> Parser<'a> {
         let name = self.col_ident("policy name")?;
         self.expect_ident("on")?;
         let table = self.qual_name("policy table")?;
-        let cascade = if self.eat_ident("cascade")? {
-            true
-        } else {
-            let _ = self.eat_ident("restrict")?;
-            false
-        };
+        let cascade = self.drop_behavior()?;
         Ok(Stmt::DropPolicy {
             policy: PolicyIdentity { name, table },
             if_exists,
@@ -8295,6 +8156,64 @@ impl<'a> Parser<'a> {
             }
         }
         Ok((self.arena_slice(&names[..n])?, if_exists))
+    }
+
+    /// The targets of `DROP TYPE` and `DROP DOMAIN`: type names, as
+    /// PostgreSQL's grammar takes them (`int4`, `double precision`, `s.t[]`),
+    /// each split into its schema and name (`t[]` for an array type), with
+    /// PostgreSQL's `TypeNameToString` of each for diagnostics.
+    #[allow(clippy::type_complexity)]
+    fn drop_type_targets(
+        &mut self,
+    ) -> Result<(&'a [QualName<'a>], &'a [&'a str], bool), ParseError> {
+        let if_exists = if self.eat_ident("if")? {
+            self.expect_ident("exists")?;
+            true
+        } else {
+            false
+        };
+        let mut names: [QualName<'a>; 16] = [QualName::bare(""); 16];
+        let mut written: [&'a str; 16] = [""; 16];
+        let mut n = 0usize;
+        loop {
+            if n == names.len() {
+                return Err(self.limit("relations", names.len()));
+            }
+            let keyword = matches!(self.peeked, Tok::Ident(word) if super::is_type_keyword(word));
+            let (composed, _, display) = self.type_name_written()?;
+            let (schema, name) = crate::sql::type_name_miss::split_type_name(composed);
+            names[n] = QualName { schema, name };
+            written[n] = if keyword && display.schema.is_none() {
+                let (base, array) = name
+                    .strip_suffix("[]")
+                    .map_or((name, ""), |base| (base, "[]"));
+                let internal = crate::sql::eval::builtin_type_oid_by_name(base)
+                    .and_then(|oid| {
+                        crate::sql::catalog::builtin_type_rows()
+                            .iter()
+                            .find(|row| row.oid == oid)
+                    })
+                    .map_or(base, |row| row.name);
+                self.arena
+                    .alloc_str(
+                        crate::stack_format!(160, "pg_catalog.{}{}", internal, array).as_str(),
+                    )
+                    .map_err(|_| self.err_here("type name too long"))?
+            } else {
+                self.arena
+                    .alloc_str(crate::stack_format!(160, "{}", display).as_str())
+                    .map_err(|_| self.err_here("type name too long"))?
+            };
+            n += 1;
+            if !self.eat_op(",")? {
+                break;
+            }
+        }
+        Ok((
+            self.arena_slice(&names[..n])?,
+            self.arena_slice(&written[..n])?,
+            if_exists,
+        ))
     }
 
     /// One dotted name of a DROP list. PostgreSQL resolves the list when the
@@ -10032,12 +9951,7 @@ impl<'a> Parser<'a> {
     fn drop_table(&mut self) -> Result<Stmt<'a>, ParseError> {
         self.expect_ident("table")?;
         let (names, if_exists) = self.drop_targets("table name")?;
-        let cascade = if self.eat_ident("cascade")? {
-            true
-        } else {
-            let _ = self.eat_ident("restrict")?;
-            false
-        };
+        let cascade = self.drop_behavior()?;
         Ok(Stmt::DropTable(DropTable {
             names,
             if_exists,

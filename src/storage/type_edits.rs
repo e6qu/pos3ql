@@ -73,8 +73,8 @@ impl TypeEditTarget {
     }
 
     pub(crate) fn matches_reference(self, name: super::UserTypeName) -> Result<bool, SqlError> {
-        let reference = super::TypeReference::from_bound_name(name)?;
-        Ok(reference.refers_to(self.source, self.source.database()))
+        Ok(super::TypeReference::catalog_source(name)?
+            .is_some_and(|reference| reference.refers_to(self.source, self.source.database())))
     }
 
     pub(super) fn transaction(self) -> u32 {
@@ -482,14 +482,9 @@ impl super::Storage {
         name: super::UserTypeName,
         transaction: u32,
     ) -> Result<Option<usize>, SqlError> {
-        // Relation row types and information_schema domains have no slot in
-        // the user type catalog.
-        if name.relation_row_type_creation().is_some()
-            || name.information_schema_domain_binding().is_some()
-        {
+        let Some(reference) = super::TypeReference::catalog_source(name)? else {
             return Ok(None);
-        }
-        let reference = super::TypeReference::from_bound_name(name)?;
+        };
         let catalog = self
             .type_catalog
             .lock()
@@ -540,22 +535,17 @@ impl super::Storage {
                     })
                 }),
             };
-            let Some(parent) = parent else {
-                return Ok(false);
-            };
             // A relation row type or information_schema domain is not in the
             // user type catalog, so no domain is reached through it.
-            if parent.relation_row_type_creation().is_some()
-                || parent.information_schema_domain_binding().is_some()
-            {
+            let Some(parent) = parent
+                .map(super::TypeReference::catalog_source)
+                .transpose()?
+                .flatten()
+            else {
                 return Ok(false);
-            }
+            };
             let parent = catalog
-                .resolve_source_reference(
-                    super::TypeReference::from_bound_name(parent)?,
-                    super::current_database(),
-                    transaction,
-                )?
+                .resolve_source_reference(parent, super::current_database(), transaction)?
                 .ok_or_else(|| {
                     sql_err!(
                         sqlstate::UNDEFINED_OBJECT,

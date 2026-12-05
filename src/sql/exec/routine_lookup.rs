@@ -183,6 +183,20 @@ pub(crate) fn lookup_routine<'a>(
     let routine_schema_missing = schema_missing(storage, identity.name.schema, txid);
     let arguments = match resolve_arguments(storage, txid, identity.argument_types)? {
         Ok(arguments) => arguments,
+        // No routine takes a built-in relation's row type, which pos3ql does
+        // not provide, so the routine itself is missing.
+        Err(argument)
+            if matches!(
+                argument_miss(storage, txid, argument),
+                crate::sql::type_name_miss::TypeNameMiss::BuiltinRowType { .. }
+            ) =>
+        {
+            return Ok(Err(if routine_schema_missing {
+                RoutineLookupMiss::Schema
+            } else {
+                RoutineLookupMiss::Routine
+            }));
+        }
         Err(argument) => {
             return Ok(Err(RoutineLookupMiss::Type {
                 argument,
@@ -353,7 +367,15 @@ fn resolve_arguments<'a>(
                 arguments[slot].ctype = resolved.ctype;
                 arguments[slot].user_type = resolved.user_type;
             }
-            Err(error) if crate::sql::type_name_miss::is_type_name_miss(&error) => {
+            // A built-in relation's row type, which routines do not take yet,
+            // is a miss too: `lookup_routine` reports the routine as missing.
+            Err(error)
+                if crate::sql::type_name_miss::is_type_name_miss(&error)
+                    || matches!(
+                        argument_miss(storage, txid, *argument),
+                        crate::sql::type_name_miss::TypeNameMiss::BuiltinRowType { .. }
+                    ) =>
+            {
                 return Ok(Err(*argument));
             }
             Err(error) => return Err(error),
@@ -436,6 +458,7 @@ impl RoutineLookupMiss<'_> {
             Self::Type { argument, .. } => notice.write_str(
                 argument_miss(storage, txid, argument)
                     .skip_notice()
+                    .expect("a missing argument type is not a built-in row type")
                     .as_str(),
             ),
             Self::Routine => {
@@ -482,8 +505,24 @@ pub(crate) fn signature_error(
             if index != 0 {
                 let _ = message.write_str(", ");
             }
-            let resolved = resolve_routine_type(storage, txid, argument.name)?;
-            let _ = message.write_str(format_routine_type(storage, txid, resolved)?.as_str());
+            match resolve_routine_type(storage, txid, argument.name) {
+                Ok(resolved) => {
+                    let _ =
+                        message.write_str(format_routine_type(storage, txid, resolved)?.as_str());
+                }
+                // A built-in relation's row type, which routines do not take
+                // yet, still names a type.
+                Err(error) => {
+                    let crate::sql::type_name_miss::TypeNameMiss::BuiltinRowType { schema, name } =
+                        argument_miss(storage, txid, *argument)
+                    else {
+                        return Err(error);
+                    };
+                    let _ = message.write_str(
+                        crate::sql::type_name_miss::builtin_row_type_name(schema, name).as_str(),
+                    );
+                }
+            }
         }
         let _ = write!(message, "){}", suffix);
         Ok(())

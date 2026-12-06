@@ -519,7 +519,11 @@ fn expression_start(expression: &crate::sql::ast::Expr<'_>) -> Option<(usize, So
         Expr::IsNull { operand, .. }
         | Expr::Collate { operand, .. }
         | Expr::InList { operand, .. }
-        | Expr::Like { operand, .. } => expression_start(operand),
+        | Expr::Like { operand, .. }
+        | Expr::Match { operand, .. }
+        | Expr::AnyAll { operand, .. }
+        | Expr::InSubquery { operand, .. }
+        | Expr::QuantifiedSubquery { operand, .. } => expression_start(operand),
         // A field selection or subscript starts with its base expression.
         Expr::Field { base, .. } | Expr::Subscript { base, .. } | Expr::Slice { base, .. } => {
             expression_start(base)

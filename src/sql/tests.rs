@@ -73805,21 +73805,19 @@ fn replica_identity_is_typed_transactional_and_catalog_visible() {
          SELECT relreplident FROM pg_class WHERE oid = 'replica_identity_rows'::regclass",
     );
     assert_eq!(data_rows(&transactional), ["n", "i"]);
+    // PostgreSQL drops the identity index and leaves the table's identity
+    // set to the index it no longer has, which then identifies no row.
     let dropped = run_with(
         &mut engine,
         &mut budget,
-        "DROP INDEX replica_identity_alternate",
+        "DROP INDEX replica_identity_alternate; \
+         SELECT relreplident FROM pg_class WHERE oid = 'replica_identity_rows'::regclass",
     );
-    assert!(
-        String::from_utf8_lossy(&dropped).contains("2BP01"),
-        "{}",
-        String::from_utf8_lossy(&dropped)
-    );
+    assert_eq!(data_rows(&dropped), ["i"]);
     let default = run_with(
         &mut engine,
         &mut budget,
         "ALTER TABLE replica_identity_rows REPLICA IDENTITY DEFAULT; \
-         DROP INDEX replica_identity_alternate; \
          SELECT relreplident FROM pg_class WHERE oid = 'replica_identity_rows'::regclass",
     );
     assert_eq!(data_rows(&default), ["d"]);
@@ -78685,21 +78683,162 @@ fn publications_are_transactional_and_catalog_visible() {
 #[test]
 fn publication_row_filters_require_replica_identity_columns_for_updates() {
     let (mut engine, mut budget) = test_engine();
-    run_with(
+    // PostgreSQL accepts the filter and refuses the change it cannot
+    // replicate, whether or not a row matches.
+    let outputs = run_each(
         &mut engine,
         &mut budget,
-        "CREATE TABLE publication_filter_source (id int PRIMARY KEY, private_value int)",
+        &[
+            "CREATE TABLE publication_filter_source (id int PRIMARY KEY, private_value int)",
+            "CREATE PUBLICATION filtered_changes FOR TABLE publication_filter_source \
+               WHERE (private_value > 0)",
+            "UPDATE publication_filter_source SET private_value = 1 WHERE false",
+            "DELETE FROM publication_filter_source",
+            "INSERT INTO publication_filter_source VALUES (1, 1)",
+            "ALTER TABLE publication_filter_source REPLICA IDENTITY FULL",
+            "UPDATE publication_filter_source SET private_value = 2",
+        ],
     );
-    let output = run_with(
-        &mut engine,
-        &mut budget,
-        "CREATE PUBLICATION filtered_changes FOR TABLE publication_filter_source WHERE (private_value > 0)",
+    assert_eq!(error_sqlstates(&outputs[2]), ["42P10"]);
+    assert_eq!(error_sqlstates(&outputs[3]), ["42P10"]);
+    let update = String::from_utf8_lossy(&outputs[2]);
+    assert!(
+        update.contains("cannot update table \"publication_filter_source\""),
+        "{update}"
     );
     assert!(
-        String::from_utf8_lossy(&output).contains("replica identity columns"),
-        "{}",
-        String::from_utf8_lossy(&output)
+        update.contains(
+            "Column used in the publication WHERE expression is not part of the replica identity."
+        ),
+        "{update}"
     );
+    let delete = String::from_utf8_lossy(&outputs[3]);
+    assert!(
+        delete.contains("cannot delete from table \"publication_filter_source\""),
+        "{delete}"
+    );
+    assert!(String::from_utf8_lossy(&outputs[4]).contains("INSERT 0 1"));
+    assert!(String::from_utf8_lossy(&outputs[6]).contains("UPDATE 1"));
+}
+
+/// Each statement's response, one simple query apiece, so an error does
+/// not abandon the statements after it.
+fn run_each(engine: &mut Engine, budget: &mut Budget, statements: &[&str]) -> Vec<Vec<u8>> {
+    statements
+        .iter()
+        .map(|statement| run_with(engine, budget, statement))
+        .collect()
+}
+
+#[test]
+fn publication_changes_require_a_replica_identity() {
+    let (mut engine, mut budget) = test_engine();
+    let outputs = run_each(
+        &mut engine,
+        &mut budget,
+        &[
+            "CREATE TABLE publication_keyless (id int, body text)",
+            "CREATE PUBLICATION keyless_changes FOR TABLE publication_keyless",
+            "UPDATE publication_keyless SET body = 'x'",
+            "DELETE FROM publication_keyless",
+            "ALTER PUBLICATION keyless_changes SET (publish = 'insert, delete')",
+            "UPDATE publication_keyless SET body = 'x'",
+        ],
+    );
+    assert_eq!(error_sqlstates(&outputs[2]), ["55000"]);
+    assert_eq!(error_sqlstates(&outputs[3]), ["55000"]);
+    let update = String::from_utf8_lossy(&outputs[2]);
+    assert!(
+        update.contains(
+            "cannot update table \"publication_keyless\" because it does not have a replica identity and publishes updates"
+        ),
+        "{update}"
+    );
+    let delete = String::from_utf8_lossy(&outputs[3]);
+    assert!(
+        delete
+            .contains("To enable deleting from the table, set REPLICA IDENTITY using ALTER TABLE."),
+        "{delete}"
+    );
+    assert!(String::from_utf8_lossy(&outputs[5]).contains("UPDATE 0"));
+}
+
+#[test]
+fn publication_identity_checks_cover_merge_on_conflict_and_partitions() {
+    let (mut engine, mut budget) = test_engine();
+    let outputs = run_each(
+        &mut engine,
+        &mut budget,
+        &[
+            "CREATE TABLE publication_routed (id int PRIMARY KEY, body int) PARTITION BY RANGE (id)",
+            "CREATE TABLE publication_routed_low PARTITION OF publication_routed \
+               FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE publication_routed_high PARTITION OF publication_routed \
+               FOR VALUES FROM (10) TO (20)",
+            "INSERT INTO publication_routed VALUES (1, 1)",
+            "CREATE PUBLICATION routed_changes FOR TABLE publication_routed (body) \
+               WITH (publish_via_partition_root)",
+            "INSERT INTO publication_routed VALUES (12, 1) ON CONFLICT DO NOTHING",
+            "INSERT INTO publication_routed VALUES (12, 1) ON CONFLICT (id) DO UPDATE SET body = 2",
+            "MERGE INTO publication_routed USING (SELECT 1 AS id) AS source \
+               ON publication_routed.id = source.id \
+               WHEN NOT MATCHED THEN INSERT VALUES (source.id, 0)",
+            "MERGE INTO publication_routed USING (SELECT 1 AS id) AS source \
+               ON publication_routed.id = source.id WHEN MATCHED THEN DELETE",
+            "UPDATE publication_routed SET body = 3 WHERE id = 100",
+        ],
+    );
+    // ON CONFLICT checks the target, which a partitioned table skips, and
+    // then each partition a row routes to; UPDATE checks only the
+    // partitions pruning leaves, here none.
+    assert!(error_sqlstates(&outputs[5]).is_empty());
+    assert_eq!(error_sqlstates(&outputs[6]), ["42P10"]);
+    let routed = String::from_utf8_lossy(&outputs[6]);
+    assert!(
+        routed.contains("cannot update table \"publication_routed_high\""),
+        "{routed}"
+    );
+    assert!(
+        routed.contains("Column list used by the publication does not cover the replica identity."),
+        "{routed}"
+    );
+    assert!(String::from_utf8_lossy(&outputs[7]).contains("MERGE 0"));
+    assert_eq!(error_sqlstates(&outputs[8]), ["42P10"]);
+    let merged = String::from_utf8_lossy(&outputs[8]);
+    assert!(
+        merged.contains("cannot delete from table \"publication_routed_low\""),
+        "{merged}"
+    );
+    assert!(String::from_utf8_lossy(&outputs[9]).contains("UPDATE 0"));
+}
+
+#[test]
+fn publication_row_filters_refuse_windows_and_set_returning_calls() {
+    let (mut engine, mut budget) = test_engine();
+    let outputs = run_each(
+        &mut engine,
+        &mut budget,
+        &[
+            "CREATE TABLE publication_filter_calls (id int)",
+            "CREATE PUBLICATION filter_window FOR TABLE publication_filter_calls \
+               WHERE (row_number() OVER () > 0)",
+            "CREATE PUBLICATION filter_set FOR TABLE publication_filter_calls \
+               WHERE (generate_series(1, 2) > 0)",
+            "CREATE PUBLICATION filter_user FOR TABLE publication_filter_calls \
+               WHERE (current_user = 'x')",
+        ],
+    );
+    assert_eq!(error_sqlstates(&outputs[1]), ["42P20"]);
+    assert!(
+        String::from_utf8_lossy(&outputs[1]).contains("window functions are not allowed in WHERE")
+    );
+    assert_eq!(error_sqlstates(&outputs[2]), ["0A000"]);
+    assert!(
+        String::from_utf8_lossy(&outputs[2])
+            .contains("set-returning functions are not allowed in WHERE")
+    );
+    assert_eq!(error_sqlstates(&outputs[3]), ["0A000"]);
+    assert!(String::from_utf8_lossy(&outputs[3]).contains("invalid publication WHERE expression"));
 }
 
 #[test]
@@ -78716,7 +78855,8 @@ fn publication_row_filters_are_boolean_at_ddl_time() {
         "CREATE PUBLICATION filtered_boolean FOR TABLE publication_filter_boolean WHERE (id)",
     );
     assert!(
-        String::from_utf8_lossy(&output).contains("argument of WHERE must be type boolean"),
+        String::from_utf8_lossy(&output)
+            .contains("argument of PUBLICATION WHERE must be type boolean, not type integer"),
         "{}",
         String::from_utf8_lossy(&output)
     );
@@ -81996,7 +82136,7 @@ fn publication_scope_and_column_selection_require_postgresql_privileges() {
     );
     assert!(
         String::from_utf8_lossy(&all_tables)
-            .contains("must be superuser to create a FOR ALL TABLES publication"),
+            .contains("must be superuser to create FOR ALL TABLES publication"),
         "{}",
         String::from_utf8_lossy(&all_tables)
     );
@@ -82007,8 +82147,9 @@ fn publication_scope_and_column_selection_require_postgresql_privileges() {
          FOR TABLE publication_scope_target (id), TABLES IN SCHEMA publication_scope",
     );
     assert!(
-        String::from_utf8_lossy(&mixed)
-            .contains("cannot specify a column list when publishing tables in a schema"),
+        String::from_utf8_lossy(&mixed).contains(
+            "cannot use column list for relation \"public.publication_scope_target\" in publication \"publication_scope_mixed\""
+        ),
         "{}",
         String::from_utf8_lossy(&mixed)
     );

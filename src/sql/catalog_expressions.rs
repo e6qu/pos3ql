@@ -625,7 +625,9 @@ pub(super) fn deparse<'a>(
             Some(type_oid) => super::deparse::Destination::Assignment(type_oid),
             None => super::deparse::Destination::Condition,
         };
-        if let Some(deparsed) = super::deparse::deparse(&context, source, destination, arena)? {
+        if let Some(deparsed) =
+            super::deparse::deparse_indented(&context, source, destination, arena)?
+        {
             return Ok(Some(deparsed));
         }
     }

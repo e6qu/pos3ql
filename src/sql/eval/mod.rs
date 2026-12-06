@@ -10989,6 +10989,27 @@ pub(crate) fn merge_derived_collations(
     }
 }
 
+/// PostgreSQL's `exprCollation` and `exprInputCollation` of `expression`'s
+/// own node: the collation its result carries, and the one its direct
+/// operands merge to. `Collation::None` where there is none.
+pub(crate) fn node_collations<'a>(
+    expression: &Expr<'a>,
+    row: &impl ColumnLookup<'a>,
+    catalog: Option<&dyn CatalogAccess>,
+) -> Result<(Collation, Collation), SqlError> {
+    let output = expression_collation(expression, row, catalog)?
+        .map_or(Collation::None, DerivedCollation::input_collation);
+    let mut input = None;
+    crate::sql::query::walk_children(expression, &mut |operand| {
+        input = merge_derived_collations(input, expression_collation(operand, row, catalog)?)?;
+        Ok(())
+    })?;
+    Ok((
+        output,
+        input.map_or(Collation::None, DerivedCollation::input_collation),
+    ))
+}
+
 /// A collation choice retains explicit, implicit, and unresolved derivation.
 #[derive(Clone, Copy)]
 pub struct DerivedCollation {

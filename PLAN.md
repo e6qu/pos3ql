@@ -1084,9 +1084,20 @@ server under load and checks recovery.
 - [x] Report configured and parked workers, per-worker busy time and steps,
   and reload successes and failures in `/metrics`; `SHOW sql_workers` and
   `SHOW max_sql_workers` return the values in effect.
-- [ ] Run the `sql::` statement corpus through shared steps in the unit
+- [x] Run the `sql::` statement corpus through shared steps in the unit
   suite, so a statement that reaches an exclusive-only action from a shared
-  step fails locally, not first in the multi-worker differential runs.
+  step fails locally, not first in the multi-worker differential runs. The
+  fixture helpers run each simple-query and Bind/Execute request as workers
+  run a connection's steps (`src/sql/tests/worker_steps.rs`): the gate mode
+  comes from the connection's own rule (`TxnState::next_step_needs_exclusive`),
+  the step runs through the workers' `step_gate::run_step`, and a stop for an
+  exclusive step drops the attempt's output and reruns, or resumes, the
+  statement exclusively with the arena a connection keeps. The run found two
+  bugs, now fixed: a foreign-table scan or write sent its remote commands
+  from a shared step and sent them again when the statement reran (remote
+  sessions now stop a shared step first, and remote commands assert an
+  exclusive step or the commit lock), and a batched foreign `INSERT` that
+  waited before sending a full batch dropped the queued rows.
 - [ ] Tests: every correctness gate (differential corpora, drivers,
   regression schedule, MVCC comparison, empty-cache recovery) runs with
   several workers (done for `run.sh` and `differential.sh` servers; the

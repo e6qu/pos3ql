@@ -38,9 +38,9 @@ fn run_extended(
     session.arena.reset();
     let mut responder = Responder::new(&mut session.send);
     crate::mem::guard::forbid_alloc(|| {
-        engine.execute_extended(
+        engine.execute_extended_steps(
             sql,
-            &session.arena,
+            &mut session.arena,
             &[],
             &[],
             &mut session.transaction,
@@ -181,10 +181,10 @@ fn executor_trigger_lock_waits_resume_the_statement_once() {
         output_mark.truncate_unsent(&mut writer.send);
         writer.arena.recycle_front();
         let status = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 sql,
                 completed_statements,
-                &writer.arena,
+                &mut writer.arena,
                 &mut writer.transaction,
                 &mut writer.pool,
                 &mut writer.cursors,
@@ -273,10 +273,10 @@ fn executor_trigger_errors_timeouts_and_rollbacks_undo_its_effects() {
     writer.send.clear();
     writer.arena.recycle_front();
     let status = crate::mem::guard::forbid_alloc(|| {
-        engine.execute_simple_from(
+        engine.execute_simple_from_steps(
             sql,
             completed_statements,
-            &writer.arena,
+            &mut writer.arena,
             &mut writer.transaction,
             &mut writer.pool,
             &mut writer.cursors,
@@ -362,10 +362,10 @@ fn for_loops_over_data_changes_wait_for_after_triggers() {
                 writer.send.clear();
                 writer.arena.recycle_front();
                 status = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         &sql,
                         completed_statements,
-                        &writer.arena,
+                        &mut writer.arena,
                         &mut writer.transaction,
                         &mut writer.pool,
                         &mut writer.cursors,
@@ -507,10 +507,10 @@ fn query_function_after_trigger_lock_waits_restart_the_statement_once() {
             writer.send.clear();
             writer.arena.recycle_front();
             let status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     sql,
                     completed_statements,
-                    &writer.arena,
+                    &mut writer.arena,
                     &mut writer.transaction,
                     &mut writer.pool,
                     &mut writer.cursors,

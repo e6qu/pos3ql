@@ -115,10 +115,10 @@ impl ColdTable {
                 let mut responder = Responder::new(&mut writer.send);
                 if !extended {
                     return engine
-                        .execute_simple_from(
+                        .execute_simple_from_steps(
                             sql,
                             completed_statements,
-                            &writer.arena,
+                            &mut writer.arena,
                             &mut writer.transaction,
                             &mut writer.pool,
                             &mut writer.cursors,
@@ -130,9 +130,9 @@ impl ColdTable {
                         .unwrap();
                 }
                 match engine
-                    .execute_extended(
+                    .execute_extended_steps(
                         sql,
-                        &writer.arena,
+                        &mut writer.arena,
                         &[],
                         &[],
                         &mut writer.transaction,

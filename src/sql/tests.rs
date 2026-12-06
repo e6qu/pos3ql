@@ -124,6 +124,7 @@ mod type_input_positions;
 mod unknown_type_schema;
 mod view_reloptions;
 mod virtual_search_path;
+mod worker_steps;
 mod write_producers;
 mod write_progress;
 
@@ -396,10 +397,10 @@ fn catalog_publication_domain_validation_allows_readers_and_rechecks_finished_wr
         assert!(engine.fatal_commit_failure().is_none());
         writer.success(&mut engine, "COMMIT", true);
         let status = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 sql,
                 0,
-                &editor.arena,
+                &mut editor.arena,
                 &mut editor.transaction,
                 &mut editor.pool,
                 &mut editor.cursors,
@@ -484,9 +485,9 @@ fn catalog_publication_schema_cascade_waits_for_affected_readers_only() {
         let execute = |engine: &mut Engine, session: &mut ConfiguredTransactionSession| {
             if extended {
                 match engine
-                    .execute_extended(
+                    .execute_extended_steps(
                         sql,
-                        &session.arena,
+                        &mut session.arena,
                         NO_PARAMS,
                         &[],
                         &mut session.transaction,
@@ -508,10 +509,10 @@ fn catalog_publication_schema_cascade_waits_for_affected_readers_only() {
                 }
             } else {
                 match engine
-                    .execute_simple_from(
+                    .execute_simple_from_steps(
                         sql,
                         0,
-                        &session.arena,
+                        &mut session.arena,
                         &mut session.transaction,
                         &mut session.pool,
                         &mut session.cursors,
@@ -13089,10 +13090,10 @@ fn relation_mode_changes_check_ownership_locks_and_relation_kinds() {
                 assert!(initial.is_empty(), "{mode:?}: {command}: {initial:?}");
                 // Deliver the scheduler's timeout notification to the parked command.
                 let completed = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         command,
                         0,
-                        &writer.arena,
+                        &mut writer.arena,
                         &mut writer.transaction,
                         &mut writer.pool,
                         &mut writer.cursors,
@@ -18657,15 +18658,15 @@ fn run_with_ddl_capacity(
     let mut request_budget = Budget::new(budget.remaining());
     let budget = &mut request_budget;
     let mut buffer = crate::mem::FixedBuf::new(budget, "ddl capacity send", 1 << 18).unwrap();
-    let arena = Arena::new(budget, "ddl capacity sql", arena_bytes).unwrap();
+    let mut arena = Arena::new(budget, "ddl capacity sql", arena_bytes).unwrap();
     let mut txn = TxnState::new_with_ddl_capacity(budget, 1024, ddl_capacity).unwrap();
     let mut pool = test_pool(budget);
     let guc = GucState::new();
     let mut responder = Responder::new(&mut buffer);
     let status = engine
-        .execute_simple(
+        .execute_simple_steps(
             sql_text,
-            &arena,
+            &mut arena,
             &mut txn,
             &mut pool,
             &mut test_cursors(budget),
@@ -18811,7 +18812,7 @@ fn run_with_fixed_memory_and_ddl_capacity(
     engine.enable_async_durability();
     let mut request_budget = Budget::new(budget.remaining());
     let mut buffer = crate::mem::FixedBuf::new(&mut request_budget, "send", 1 << 18).unwrap();
-    let arena = Arena::new(&mut request_budget, "sql", arena_bytes).unwrap();
+    let mut arena = Arena::new(&mut request_budget, "sql", arena_bytes).unwrap();
     let mut txn = TxnState::new_with_ddl_capacity(&mut request_budget, 1024, ddl_capacity).unwrap();
     let mut pool = test_pool(&mut request_budget);
     let mut cursors = test_cursors(&mut request_budget);
@@ -18820,10 +18821,10 @@ fn run_with_fixed_memory_and_ddl_capacity(
     let mut completed = false;
     for _ in 0..64 {
         let status = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 sql_text,
                 resume_statement,
-                &arena,
+                &mut arena,
                 &mut txn,
                 &mut pool,
                 &mut cursors,
@@ -19010,9 +19011,9 @@ impl ConfiguredTransactionSession {
         }
         let mut responder = Responder::new(&mut self.send);
         let mut execute = || {
-            engine.execute_simple(
+            engine.execute_simple_steps(
                 sql,
-                &self.arena,
+                &mut self.arena,
                 &mut self.transaction,
                 &mut self.pool,
                 &mut self.cursors,
@@ -20051,9 +20052,9 @@ fn critical_cache_pressure_parks_writers_while_checkpoint_turns_make_progress() 
             session.arena.reset();
             let mut responder = Responder::new(&mut session.send);
             let status = engine
-                .execute_simple(
+                .execute_simple_steps(
                     &sql,
-                    &session.arena,
+                    &mut session.arena,
                     &mut session.transaction,
                     &mut session.pool,
                     &mut session.cursors,
@@ -20264,7 +20265,7 @@ fn run_with_guc(
     let mut request_budget = Budget::new(budget.remaining());
     let budget = &mut request_budget;
     let mut buffer = crate::mem::FixedBuf::new(budget, "send", 1 << 18).unwrap();
-    let arena = Arena::new(budget, "sql", arena_bytes).unwrap();
+    let mut arena = Arena::new(budget, "sql", arena_bytes).unwrap();
     let mut txn = TxnState::new(budget, 1024).unwrap();
     let mut pool = test_pool(budget);
     let mut cursors = test_cursors(budget);
@@ -20273,9 +20274,9 @@ fn run_with_guc(
         buffer.clear();
         let mut responder = Responder::new(&mut buffer);
         status = engine
-            .execute_simple(
+            .execute_simple_steps(
                 sql_text,
-                &arena,
+                &mut arena,
                 &mut txn,
                 &mut pool,
                 &mut cursors,
@@ -20320,10 +20321,19 @@ fn run_with_session(
     let mut request_budget = Budget::new(budget.remaining());
     let budget = &mut request_budget;
     let mut buffer = crate::mem::FixedBuf::new(budget, "session_send", 1 << 18).unwrap();
-    let arena = Arena::new(budget, "session_sql", 1 << 21).unwrap();
+    let mut arena = Arena::new(budget, "session_sql", 1 << 21).unwrap();
     let mut responder = Responder::new(&mut buffer);
     engine
-        .execute_simple(sql_text, &arena, txn, pool, cursors, guc, &mut responder, 1)
+        .execute_simple_steps(
+            sql_text,
+            &mut arena,
+            txn,
+            pool,
+            cursors,
+            guc,
+            &mut responder,
+            1,
+        )
         .unwrap();
     buffer.readable().to_vec()
 }
@@ -20365,10 +20375,10 @@ fn stage_without_publication(
     session.send.clear();
     session.arena.reset();
     let status = engine
-        .execute_simple_from(
+        .execute_simple_from_steps(
             sql_text,
             0,
-            &session.arena,
+            &mut session.arena,
             &mut session.transaction,
             &mut session.pool,
             &mut session.cursors,
@@ -20399,15 +20409,15 @@ fn run_as(engine: &mut Engine, budget: &mut Budget, conn_id: i32, sql_text: &str
     let mut request_budget = Budget::new(budget.remaining());
     let budget = &mut request_budget;
     let mut buffer = crate::mem::FixedBuf::new(budget, "send", 1 << 18).unwrap();
-    let arena = Arena::new(budget, "sql", 1 << 21).unwrap();
+    let mut arena = Arena::new(budget, "sql", 1 << 21).unwrap();
     let mut txn = TxnState::new(budget, 1024).unwrap();
     let mut pool = test_pool(budget);
     let guc = GucState::new();
     let mut responder = Responder::new(&mut buffer);
     engine
-        .execute_simple(
+        .execute_simple_steps(
             sql_text,
-            &arena,
+            &mut arena,
             &mut txn,
             &mut pool,
             &mut test_cursors(budget),
@@ -29755,14 +29765,17 @@ fn binary_parameters_resolve_catalog_types_before_decoding() {
     let mut pool = test_pool(&mut budget);
     let mut cursors = test_cursors(&mut budget);
     let guc = GucState::new();
+    // The decoded parameter lives in `arena`; the statement runs in its own.
+    let mut statement_arena =
+        Arena::new(&mut budget, "binary parameter statement", 1 << 18).unwrap();
     {
         let mut responder =
             Responder::for_execute(&mut send, crate::pg::respond::ResultFmt::ALL_TEXT);
         assert!(matches!(
             engine
-                .execute_extended(
+                .execute_extended_steps(
                     "INSERT INTO binary_coordinate_arrays VALUES ($1)",
-                    &arena,
+                    &mut statement_arena,
                     &[composite_array],
                     &[composite_array.type_oid()],
                     &mut transaction,
@@ -30373,7 +30386,7 @@ fn run_txn_bytes_in_arena(
     let budget = &mut request_budget;
     let connection_id = test_connection_id(txn);
     let mut buffer = crate::mem::FixedBuf::new(budget, "send", 1 << 18).unwrap();
-    let arena = Arena::new(budget, "sql", arena_bytes).unwrap();
+    let mut arena = Arena::new(budget, "sql", arena_bytes).unwrap();
     let mut pool = test_pool(budget);
     // These helpers keep temporary caches but share the retained backend control.
     if let Some(owner) = txn.plan_invalidation_owner() {
@@ -30382,9 +30395,9 @@ fn run_txn_bytes_in_arena(
     let guc = GucState::new();
     let mut responder = Responder::new(&mut buffer);
     engine
-        .execute_simple(
+        .execute_simple_steps(
             sql_text,
-            &arena,
+            &mut arena,
             txn,
             &mut pool,
             &mut test_cursors(budget),
@@ -30406,7 +30419,7 @@ fn run_txn_conn(
     let mut request_budget = Budget::new(budget.remaining());
     let budget = &mut request_budget;
     let mut buffer = crate::mem::FixedBuf::new(budget, "send", 1 << 18).unwrap();
-    let arena = Arena::new(budget, "sql", 1 << 21).unwrap();
+    let mut arena = Arena::new(budget, "sql", 1 << 21).unwrap();
     let mut pool = test_pool(budget);
     // These helpers keep temporary caches but share the retained backend control.
     if let Some(owner) = txn.plan_invalidation_owner() {
@@ -30415,9 +30428,9 @@ fn run_txn_conn(
     let guc = GucState::new();
     let mut responder = Responder::new(&mut buffer);
     engine
-        .execute_simple(
+        .execute_simple_steps(
             sql_text,
-            &arena,
+            &mut arena,
             txn,
             &mut pool,
             &mut test_cursors(budget),
@@ -33455,9 +33468,9 @@ fn copy_from_partitioned_parent_routes_each_streamed_row() {
     let (setup, _deadline) = {
         let mut responder = Responder::new(&mut send);
         engine
-            .execute_simple(
+            .execute_simple_steps(
                 "COPY copy_from_parent FROM STDIN",
-                &arena,
+                &mut arena,
                 &mut txn,
                 &mut pool,
                 &mut cursors,
@@ -33545,8 +33558,8 @@ fn interleaved_streamed_copies_keep_transition_rows_connection_private() {
            EXECUTE FUNCTION audit_copy_right()",
     );
 
-    let left_arena = Arena::new(&mut budget, "left copy sql", 1 << 18).unwrap();
-    let right_arena = Arena::new(&mut budget, "right copy sql", 1 << 18).unwrap();
+    let mut left_arena = Arena::new(&mut budget, "left copy sql", 1 << 18).unwrap();
+    let mut right_arena = Arena::new(&mut budget, "right copy sql", 1 << 18).unwrap();
     let mut left_send = crate::mem::FixedBuf::new(&mut budget, "left copy send", 1 << 16).unwrap();
     let mut right_send =
         crate::mem::FixedBuf::new(&mut budget, "right copy send", 1 << 16).unwrap();
@@ -33562,9 +33575,9 @@ fn interleaved_streamed_copies_keep_transition_rows_connection_private() {
     let mut right_inserted = copy_transition_scratch(&mut budget);
 
     engine
-        .execute_simple(
+        .execute_simple_steps(
             "COPY copy_left FROM STDIN",
-            &left_arena,
+            &mut left_arena,
             &mut left_txn,
             &mut left_pool,
             &mut left_cursors,
@@ -33575,9 +33588,9 @@ fn interleaved_streamed_copies_keep_transition_rows_connection_private() {
         .unwrap();
     let (left_setup, _deadline) = engine.take_pending_copy().expect("left COPY starts");
     engine
-        .execute_simple(
+        .execute_simple_steps(
             "COPY copy_right FROM STDIN",
-            &right_arena,
+            &mut right_arena,
             &mut right_txn,
             &mut right_pool,
             &mut right_cursors,
@@ -38633,9 +38646,9 @@ fn interval_field_ranges_are_typed_and_enforced_at_every_boundary() {
     {
         let mut responder = Responder::new(&mut send);
         engine
-            .execute_simple(
+            .execute_simple_steps(
                 "COPY interval_copy_input FROM STDIN",
-                &arena,
+                &mut arena,
                 &mut transaction,
                 &mut pool,
                 &mut cursors,
@@ -38677,9 +38690,9 @@ fn interval_field_ranges_are_typed_and_enforced_at_every_boundary() {
     {
         let mut responder = Responder::new(&mut send);
         engine
-            .execute_simple(
+            .execute_simple_steps(
                 "COPY interval_copy_input FROM STDIN (FORMAT binary)",
-                &arena,
+                &mut arena,
                 &mut transaction,
                 &mut pool,
                 &mut cursors,
@@ -41319,15 +41332,15 @@ fn streamed_copy_validates_immediate_deferrable_constraints_at_copy_done() {
     );
     let mut copy_transition = copy_transition_scratch(&mut budget);
     let mut send = crate::mem::FixedBuf::new(&mut budget, "copy send", 1 << 18).unwrap();
-    let arena = Arena::new(&mut budget, "copy sql", 1 << 18).unwrap();
+    let mut arena = Arena::new(&mut budget, "copy sql", 1 << 18).unwrap();
     let mut txn = TxnState::new(&mut budget, 1024).unwrap();
     let mut pool = test_pool(&mut budget);
     let mut cursors = test_cursors(&mut budget);
     let guc = GucState::new();
     engine
-        .execute_simple(
+        .execute_simple_steps(
             "COPY copy_deferred FROM STDIN",
-            &arena,
+            &mut arena,
             &mut txn,
             &mut pool,
             &mut cursors,
@@ -42255,7 +42268,7 @@ fn run_session_transaction(
     let budget = &mut request_budget;
     let connection_id = test_connection_id(transaction);
     let mut buffer = crate::mem::FixedBuf::new(budget, "send", 1 << 18).unwrap();
-    let arena = Arena::new(budget, "sql", 1 << 21).unwrap();
+    let mut arena = Arena::new(budget, "sql", 1 << 21).unwrap();
     let mut pool = test_pool(budget);
     // These helpers keep temporary caches but share the retained backend control.
     if let Some(owner) = transaction.plan_invalidation_owner() {
@@ -42263,9 +42276,9 @@ fn run_session_transaction(
     }
     let mut responder = Responder::new(&mut buffer);
     engine
-        .execute_simple(
+        .execute_simple_steps(
             sql_text,
-            &arena,
+            &mut arena,
             transaction,
             &mut pool,
             &mut test_cursors(budget),
@@ -44038,9 +44051,9 @@ fn plpgsql_non_atomic_call_resumes_after_a_committed_boundary() {
     let mut cursors = test_cursors(&mut budget);
     let call = "CALL procedure_wait()";
     let status = engine
-        .execute_simple(
+        .execute_simple_steps(
             call,
-            &arena,
+            &mut arena,
             &mut caller,
             &mut pool,
             &mut cursors,
@@ -44073,10 +44086,10 @@ fn plpgsql_non_atomic_call_resumes_after_a_committed_boundary() {
     output_mark.truncate_unsent(&mut send);
     arena.recycle_front();
     let status = engine
-        .execute_simple_from(
+        .execute_simple_from_steps(
             call,
             completed_statements,
-            &arena,
+            &mut arena,
             &mut caller,
             &mut pool,
             &mut cursors,
@@ -58465,10 +58478,10 @@ fn drop_composite_type_reports_dependencies_across_one_connection_lifetime() {
         buffer.clear();
         let mut responder = Responder::new(buffer);
         engine
-            .execute_simple_from(
+            .execute_simple_from_steps(
                 text,
                 0,
-                &arena,
+                &mut arena,
                 txn,
                 pool,
                 cursors,
@@ -58550,14 +58563,14 @@ fn drop_composite_type_reports_dependencies_across_one_connection_lifetime() {
 fn drop_composite_type_reports_nested_dependency_in_one_query_batch() {
     let (mut engine, mut budget) = test_engine();
     let mut buffer = crate::mem::FixedBuf::new(&mut budget, "send", 1 << 18).unwrap();
-    let arena = Arena::new(&mut budget, "sql", 1 << 18).unwrap();
+    let mut arena = Arena::new(&mut budget, "sql", 1 << 18).unwrap();
     let mut txn = TxnState::new(&mut budget, 1024).unwrap();
     let mut pool = test_pool(&mut budget);
     let mut cursors = test_cursors(&mut budget);
     let guc = GucState::new();
     let mut responder = Responder::new(&mut buffer);
     engine
-        .execute_simple_from(
+        .execute_simple_from_steps(
             "CREATE TYPE composite_batch_coordinate AS (x integer, y integer);
          CREATE TYPE composite_batch_place AS (name text, coordinate composite_batch_coordinate);
          CREATE TABLE composite_batch_places (id integer, place composite_batch_place);
@@ -58571,7 +58584,7 @@ fn drop_composite_type_reports_nested_dependency_in_one_query_batch() {
          CREATE VIEW composite_batch_view AS SELECT ROW(1)::composite_batch_root AS root;
          DROP TYPE composite_batch_root;",
             0,
-            &arena,
+            &mut arena,
             &mut txn,
             &mut pool,
             &mut cursors,
@@ -59701,7 +59714,7 @@ fn named_composite_type_is_transactional_and_catalog_visible() {
         )),
         ["USER-DEFINED|public|address"]
     );
-    let arena = Arena::new(&mut b, "composite binary result", 1 << 18).unwrap();
+    let mut arena = Arena::new(&mut b, "composite binary result", 1 << 18).unwrap();
     let mut buffer = crate::mem::FixedBuf::new(&mut b, "composite binary send", 1 << 18).unwrap();
     let mut transaction = TxnState::new(&mut b, 128).unwrap();
     let mut pool = test_pool(&mut b);
@@ -59711,9 +59724,9 @@ fn named_composite_type_is_transactional_and_catalog_visible() {
         let mut responder =
             Responder::for_execute(&mut buffer, crate::pg::respond::ResultFmt::ALL_BINARY);
         assert!(matches!(
-            e.execute_extended(
+            e.execute_extended_steps(
                 "SELECT value FROM addresses",
-                &arena,
+                &mut arena,
                 &[],
                 &[],
                 &mut transaction,
@@ -59745,9 +59758,9 @@ fn named_composite_type_is_transactional_and_catalog_visible() {
         let mut responder =
             Responder::for_execute(&mut buffer, crate::pg::respond::ResultFmt::ALL_BINARY);
         assert!(matches!(
-            e.execute_extended(
+            e.execute_extended_steps(
                 "SELECT values FROM address_arrays",
-                &arena,
+                &mut arena,
                 &[],
                 &[],
                 &mut transaction,
@@ -61470,9 +61483,9 @@ fn composite_domain_arrays_keep_the_domain_binary_boundary() {
     {
         let mut responder = Responder::new(&mut copy_send);
         engine
-            .execute_simple(
+            .execute_simple_steps(
                 "COPY binary_domain_points FROM STDIN (FORMAT binary)",
-                &arena,
+                &mut arena,
                 &mut transaction,
                 &mut pool,
                 &mut cursors,
@@ -61546,9 +61559,9 @@ fn composite_domain_arrays_keep_the_domain_binary_boundary() {
             Responder::for_execute(&mut buffer, crate::pg::respond::ResultFmt::ALL_BINARY);
         assert!(matches!(
             engine
-                .execute_extended(
+                .execute_extended_steps(
                     "SELECT values FROM binary_domain_points",
-                    &arena,
+                    &mut arena,
                     &[],
                     &[],
                     &mut transaction,
@@ -64876,7 +64889,7 @@ fn row_lock_compatibility_nowait_skip_and_wait_resume() {
     );
 
     let mut send = crate::mem::FixedBuf::new(&mut budget, "lock wait send", 1 << 18).unwrap();
-    let arena = Arena::new(&mut budget, "lock wait sql", 1 << 18).unwrap();
+    let mut arena = Arena::new(&mut budget, "lock wait sql", 1 << 18).unwrap();
     let mut pool = test_pool(&mut budget);
     if let Some(owner) = waiter.plan_invalidation_owner() {
         pool.plan_invalidations = std::sync::Arc::clone(owner);
@@ -64885,9 +64898,9 @@ fn row_lock_compatibility_nowait_skip_and_wait_resume() {
     let mut cursors = test_cursors(&mut budget);
     let sql = "UPDATE row_lock_test SET value = 11 WHERE id = 1";
     let status = engine
-        .execute_simple(
+        .execute_simple_steps(
             sql,
-            &arena,
+            &mut arena,
             &mut waiter,
             &mut pool,
             &mut cursors,
@@ -64909,10 +64922,10 @@ fn row_lock_compatibility_nowait_skip_and_wait_resume() {
     assert!(send.is_empty(), "a parked statement emits no wire output");
 
     let timed_out = engine
-        .execute_simple_from(
+        .execute_simple_from_steps(
             sql,
             0,
-            &arena,
+            &mut arena,
             &mut waiter,
             &mut pool,
             &mut cursors,
@@ -64933,9 +64946,9 @@ fn row_lock_compatibility_nowait_skip_and_wait_resume() {
 
     let mut resume_waiter = TxnState::new(&mut budget, 256).unwrap();
     let parked_again = engine
-        .execute_simple(
+        .execute_simple_steps(
             sql,
-            &arena,
+            &mut arena,
             &mut resume_waiter,
             &mut pool,
             &mut cursors,
@@ -64948,10 +64961,10 @@ fn row_lock_compatibility_nowait_skip_and_wait_resume() {
 
     run_txn(&mut engine, &mut budget, &mut owner, "COMMIT");
     let resumed = engine
-        .execute_simple_from(
+        .execute_simple_from_steps(
             sql,
             0,
-            &arena,
+            &mut arena,
             &mut resume_waiter,
             &mut pool,
             &mut cursors,
@@ -65002,7 +65015,7 @@ fn limited_lock_scan_stops_at_its_limit_and_resumes_after_a_wait() {
     assert!(skipped.contains("SELECT 2"), "{skipped}");
 
     let mut send = crate::mem::FixedBuf::new(&mut budget, "lock wait send", 1 << 18).unwrap();
-    let arena = Arena::new(&mut budget, "lock wait sql", 1 << 18).unwrap();
+    let mut arena = Arena::new(&mut budget, "lock wait sql", 1 << 18).unwrap();
     let mut pool = test_pool(&mut budget);
     let guc = GucState::new();
     let mut cursors = test_cursors(&mut budget);
@@ -65012,9 +65025,9 @@ fn limited_lock_scan_stops_at_its_limit_and_resumes_after_a_wait() {
     }
     let sql = "SELECT id, value FROM limited_lock LIMIT 3 FOR UPDATE";
     let parked = engine
-        .execute_simple(
+        .execute_simple_steps(
             sql,
-            &arena,
+            &mut arena,
             &mut resume_waiter,
             &mut pool,
             &mut cursors,
@@ -65038,10 +65051,10 @@ fn limited_lock_scan_stops_at_its_limit_and_resumes_after_a_wait() {
     );
     run_txn(&mut engine, &mut budget, &mut owner, "COMMIT");
     let resumed = engine
-        .execute_simple_from(
+        .execute_simple_from_steps(
             sql,
             0,
-            &arena,
+            &mut arena,
             &mut resume_waiter,
             &mut pool,
             &mut cursors,
@@ -65385,10 +65398,10 @@ fn unique_key_writer_waits_then_rechecks_the_committed_outcome() {
     output_mark.truncate_unsent(&mut waiter.send);
     waiter.arena.recycle_front();
     let status = crate::mem::guard::forbid_alloc(|| {
-        engine.execute_simple_from(
+        engine.execute_simple_from_steps(
             sql,
             completed_statements,
-            &waiter.arena,
+            &mut waiter.arena,
             &mut waiter.transaction,
             &mut waiter.pool,
             &mut waiter.cursors,
@@ -65451,10 +65464,10 @@ fn parked_statement_keeps_finished_rows_and_rewinds_the_waiting_row() {
     output_mark.truncate_unsent(&mut waiter.send);
     waiter.arena.recycle_front();
     let status = crate::mem::guard::forbid_alloc(|| {
-        engine.execute_simple_from(
+        engine.execute_simple_from_steps(
             sql,
             completed_statements,
-            &waiter.arena,
+            &mut waiter.arena,
             &mut waiter.transaction,
             &mut waiter.pool,
             &mut waiter.cursors,
@@ -76738,16 +76751,16 @@ fn concurrent_partition_detach_commits_pending_phase_before_waiting() {
     );
 
     let mut send = crate::mem::FixedBuf::new(&mut budget, "detach wait send", 1 << 18).unwrap();
-    let arena = Arena::new(&mut budget, "detach wait sql", 1 << 18).unwrap();
+    let mut arena = Arena::new(&mut budget, "detach wait sql", 1 << 18).unwrap();
     let mut pool = test_pool(&mut budget);
     let guc = GucState::new();
     let mut cursors = test_cursors(&mut budget);
     let sql =
         "ALTER TABLE pending_detach_parent DETACH PARTITION pending_detach_child CONCURRENTLY";
     let status = engine
-        .execute_simple(
+        .execute_simple_steps(
             sql,
-            &arena,
+            &mut arena,
             &mut detacher,
             &mut pool,
             &mut cursors,
@@ -76797,10 +76810,10 @@ fn concurrent_partition_detach_commits_pending_phase_before_waiting() {
 
     run_txn(&mut engine, &mut budget, &mut reader, "COMMIT");
     let status = engine
-        .execute_simple_from(
+        .execute_simple_from_steps(
             sql,
             0,
-            &arena,
+            &mut arena,
             &mut detacher,
             &mut pool,
             &mut cursors,
@@ -76852,14 +76865,14 @@ fn pending_partition_detach_survives_object_cold_recovery_and_finalizes() {
     );
     let mut send =
         crate::mem::FixedBuf::new(&mut budget, "pending recovery send", 1 << 18).unwrap();
-    let arena = Arena::new(&mut budget, "pending recovery sql", 1 << 18).unwrap();
+    let mut arena = Arena::new(&mut budget, "pending recovery sql", 1 << 18).unwrap();
     let mut pool = test_pool(&mut budget);
     let guc = GucState::new();
     let mut cursors = test_cursors(&mut budget);
     let status = engine
-        .execute_simple(
+        .execute_simple_steps(
             "ALTER TABLE pending_recovery_parent DETACH PARTITION pending_recovery_child CONCURRENTLY",
-            &arena,
+            &mut arena,
             &mut detacher,
             &mut pool,
             &mut cursors,
@@ -78341,10 +78354,10 @@ fn database_statements_wait_for_other_sessions_before_reporting_in_use() {
         session.send.clear();
         session.arena.recycle_front();
         engine
-            .execute_simple_from(
+            .execute_simple_from_steps(
                 sql,
                 completed_statements,
-                &session.arena,
+                &mut session.arena,
                 &mut session.transaction,
                 &mut session.pool,
                 &mut session.cursors,
@@ -91324,7 +91337,7 @@ fn recursive_cte_search_and_cycle() {
         String::from_utf8_lossy(&quoted)
     );
 
-    let arena = Arena::new(&mut b, "recursive SEARCH/CYCLE binary", 1 << 18).unwrap();
+    let mut arena = Arena::new(&mut b, "recursive SEARCH/CYCLE binary", 1 << 18).unwrap();
     let mut buffer = crate::mem::FixedBuf::new(&mut b, "recursive binary send", 1 << 18).unwrap();
     let mut transaction = TxnState::new(&mut b, 128).unwrap();
     let mut pool = test_pool(&mut b);
@@ -91334,11 +91347,11 @@ fn recursive_cte_search_and_cycle() {
         let mut responder =
             Responder::for_execute(&mut buffer, crate::pg::respond::ResultFmt::ALL_BINARY);
         assert!(matches!(
-            e.execute_extended(
+            e.execute_extended_steps(
                 "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 2) \
                  SEARCH BREADTH FIRST BY n SET ord CYCLE n SET cyc USING path \
                  SELECT ord, path FROM c WHERE n = 1",
-                &arena,
+                &mut arena,
                 &[],
                 &[],
                 &mut transaction,
@@ -93191,9 +93204,9 @@ fn copy_from_applies_expression_defaults_sequences_and_generated_columns() {
     {
         let mut responder = Responder::new(&mut send);
         engine
-            .execute_simple(
+            .execute_simple_steps(
                 "COPY copy_defaults (input) FROM STDIN",
-                &arena,
+                &mut arena,
                 &mut txn,
                 &mut pool,
                 &mut cursors,
@@ -93270,11 +93283,11 @@ fn copy_from_postgresql18_controls_preserve_typed_input_boundaries() {
     {
         let mut responder = Responder::new(&mut send);
         engine
-            .execute_simple(
+            .execute_simple_steps(
                 "COPY copy_controls FROM STDIN \
                  (FORMAT csv, HEADER match, DEFAULT 'DEFAULT', \
                   ON_ERROR ignore, REJECT_LIMIT 2, LOG_VERBOSITY verbose)",
-                &arena,
+                &mut arena,
                 &mut txn,
                 &mut pool,
                 &mut cursors,
@@ -93402,9 +93415,9 @@ fn copy_from_where_filters_text_and_binary_rows_before_constraints_or_counting()
     {
         let mut responder = Responder::new(&mut send);
         engine
-            .execute_simple(
+            .execute_simple_steps(
                 "COPY copy_where (payload) FROM STDIN WHERE id = 9 AND payload <> 'skip'",
-                &arena,
+                &mut arena,
                 &mut txn,
                 &mut pool,
                 &mut cursors,
@@ -93483,9 +93496,9 @@ fn copy_from_where_filters_text_and_binary_rows_before_constraints_or_counting()
     {
         let mut responder = Responder::new(&mut send);
         engine
-            .execute_simple(
+            .execute_simple_steps(
                 "COPY copy_where (id, payload) FROM STDIN (FORMAT binary) WHERE id > 10",
-                &arena,
+                &mut arena,
                 &mut txn,
                 &mut pool,
                 &mut cursors,
@@ -93570,9 +93583,9 @@ fn binary_copy_rows_reject_malformed_frames_without_panicking() {
     {
         let mut responder = Responder::new(&mut send);
         engine
-            .execute_simple(
+            .execute_simple_steps(
                 "COPY binary_copy_frame FROM STDIN (FORMAT binary)",
-                &arena,
+                &mut arena,
                 &mut txn,
                 &mut pool,
                 &mut cursors,
@@ -93632,7 +93645,7 @@ fn binary_copy_enforces_not_null_domain_array_elements() {
     );
     let mut send =
         crate::mem::FixedBuf::new(&mut budget, "binary copy domain send", 1 << 18).unwrap();
-    let arena = Arena::new(&mut budget, "binary copy domain sql", 1 << 18).unwrap();
+    let mut arena = Arena::new(&mut budget, "binary copy domain sql", 1 << 18).unwrap();
     let mut txn = TxnState::new(&mut budget, 1024).unwrap();
     let mut pool = test_pool(&mut budget);
     let mut cursors = test_cursors(&mut budget);
@@ -93640,9 +93653,9 @@ fn binary_copy_enforces_not_null_domain_array_elements() {
     {
         let mut responder = Responder::new(&mut send);
         engine
-            .execute_simple(
+            .execute_simple_steps(
                 "COPY binary_copy_required_values FROM STDIN (FORMAT binary)",
-                &arena,
+                &mut arena,
                 &mut txn,
                 &mut pool,
                 &mut cursors,
@@ -98590,8 +98603,8 @@ fn maintenance_metadata_cache_admission_waits_before_sequences_and_triggers_in_b
         crate::mem::guard::forbid_alloc(|| {
             let mut responder = Responder::new(&mut session.send);
             if extended {
-                match engine.execute_extended("INSERT INTO cleanup_orders VALUES (1000 + nextval('admission_sequence'), 'new')",
-                    &session.arena, &[], &[], &mut session.transaction, &mut session.pool,
+                match engine.execute_extended_steps("INSERT INTO cleanup_orders VALUES (1000 + nextval('admission_sequence'), 'new')",
+                    &mut session.arena, &[], &[], &mut session.transaction, &mut session.pool,
                     &mut session.cursors, &session.guc, &mut responder, session.connection_id, false).unwrap() {
                     ExtendedExecutionStatus::Complete(_) => ExecutionStatus::Complete,
                     ExtendedExecutionStatus::Blocked { wait } => ExecutionStatus::Blocked {
@@ -98599,8 +98612,8 @@ fn maintenance_metadata_cache_admission_waits_before_sequences_and_triggers_in_b
                     },
                 }
             } else {
-                engine.execute_simple_from("SELECT nextval('admission_sequence'); INSERT INTO cleanup_orders VALUES (1000 + nextval('admission_sequence'), 'new')",
-                    skip, &session.arena, &mut session.transaction, &mut session.pool,
+                engine.execute_simple_from_steps("SELECT nextval('admission_sequence'); INSERT INTO cleanup_orders VALUES (1000 + nextval('admission_sequence'), 'new')",
+                    skip, &mut session.arena, &mut session.transaction, &mut session.pool,
                     &mut session.cursors, &session.guc, &mut responder, session.connection_id, false).unwrap()
             }
         })
@@ -98803,7 +98816,7 @@ fn sliced_heap_cleanup_queries_and_late_writes_progress_between_server_turns() {
     );
     assert!(engine.test_publisher().compact_scratch.active());
     let mut request_budget = Budget::new(budget.remaining());
-    let arena = Arena::new(&mut request_budget, "sliced extended query", 4 << 20).unwrap();
+    let mut arena = Arena::new(&mut request_budget, "sliced extended query", 4 << 20).unwrap();
     let mut send =
         crate::mem::FixedBuf::new(&mut request_budget, "sliced extended send", 1 << 16).unwrap();
     let mut txn = TxnState::new(&mut request_budget, 128).unwrap();
@@ -98814,9 +98827,9 @@ fn sliced_heap_cleanup_queries_and_late_writes_progress_between_server_turns() {
         let mut responder =
             Responder::for_execute(&mut send, crate::pg::respond::ResultFmt::ALL_TEXT);
         assert!(matches!(
-            crate::mem::guard::forbid_alloc(|| engine.execute_extended(
+            crate::mem::guard::forbid_alloc(|| engine.execute_extended_steps(
                 "SELECT count(*) FROM cleanup_orders",
-                &arena,
+                &mut arena,
                 &[],
                 &[],
                 &mut txn,
@@ -99629,10 +99642,10 @@ fn cleanup_download_overlap_wal_retry_precedes_cleanup_and_preserves_pending_pre
         engine.commit_wal().unwrap();
         output_mark.truncate_unsent(&mut session.send);
         let status = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 "COMMIT",
                 completed_statements,
-                &session.arena,
+                &mut session.arena,
                 &mut session.transaction,
                 &mut session.pool,
                 &mut session.cursors,
@@ -99742,7 +99755,7 @@ fn atomic_block_reads_cached_simple_writes_and_sql_errors_preserve_pending_get()
 fn atomic_block_reads_cached_extended_write_preserves_pending_get() {
     check_cleanup_during_download("atomic-extended-write", false, false, |engine, budget| {
         let mut request_budget = Budget::new(budget.remaining());
-        let arena = Arena::new(&mut request_budget, "atomic extended query", 4 << 20).unwrap();
+        let mut arena = Arena::new(&mut request_budget, "atomic extended query", 4 << 20).unwrap();
         let mut send =
             crate::mem::FixedBuf::new(&mut request_budget, "atomic extended send", 1 << 16)
                 .unwrap();
@@ -99754,9 +99767,9 @@ fn atomic_block_reads_cached_extended_write_preserves_pending_get() {
             let mut responder =
                 Responder::for_execute(&mut send, crate::pg::respond::ResultFmt::ALL_TEXT);
             assert!(matches!(
-                crate::mem::guard::forbid_alloc(|| engine.execute_extended(
+                crate::mem::guard::forbid_alloc(|| engine.execute_extended_steps(
                     "UPDATE cleanup_orders SET note = 'extended' WHERE id = 1 RETURNING id, note",
-                    &arena,
+                    &mut arena,
                     &[],
                     &[],
                     &mut txn,
@@ -99786,9 +99799,9 @@ fn atomic_snapshot_execute(
     session.arena.reset();
     let mut responder = Responder::new(&mut session.send);
     crate::mem::guard::forbid_alloc(|| {
-        engine.execute_simple(
+        engine.execute_simple_steps(
             sql,
-            &session.arena,
+            &mut session.arena,
             &mut session.transaction,
             &mut session.pool,
             &mut session.cursors,
@@ -101290,13 +101303,13 @@ fn parallel_commit_begin_keeps_one_transaction_and_sequence_gaps() {
     ) -> ExecutionStatus {
         session.arena.reset();
         crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 "INSERT INTO boundary_orders VALUES (nextval('boundary_seq')); \
                  BEGIN; INSERT INTO boundary_orders VALUES (nextval('boundary_seq')); \
                  ROLLBACK; SELECT count(*), sum(id) FROM boundary_orders; \
                  SELECT currval('boundary_seq')",
                 skip,
-                &session.arena,
+                &mut session.arena,
                 &mut session.transaction,
                 &mut session.pool,
                 &mut session.cursors,
@@ -101400,9 +101413,9 @@ fn parallel_commit_partition_detach_keeps_phase_receipts_before_reader_waits() {
             let mut responder = Responder::new(&mut session.send);
             if extended {
                 match engine
-                    .execute_extended(
+                    .execute_extended_steps(
                         SQL,
-                        &session.arena,
+                        &mut session.arena,
                         &[],
                         &[],
                         &mut session.transaction,
@@ -101424,10 +101437,10 @@ fn parallel_commit_partition_detach_keeps_phase_receipts_before_reader_waits() {
                 }
             } else {
                 engine
-                    .execute_simple_from(
+                    .execute_simple_from_steps(
                         SQL,
                         skip,
-                        &session.arena,
+                        &mut session.arena,
                         &mut session.transaction,
                         &mut session.pool,
                         &mut session.cursors,
@@ -103566,9 +103579,9 @@ fn parallel_checkpoint_requests_finish_their_own_snapshot_without_chasing_later_
     let sql =
         "INSERT INTO requested_checkpoint VALUES(2); SELECT count(*) FROM requested_checkpoint";
     let status = engine
-        .execute_simple(
+        .execute_simple_steps(
             sql,
-            &writer.arena,
+            &mut writer.arena,
             &mut writer.transaction,
             &mut writer.pool,
             &mut writer.cursors,
@@ -103660,10 +103673,10 @@ fn parallel_checkpoint_requests_finish_their_own_snapshot_without_chasing_later_
         3
     );
     let status = crate::mem::guard::forbid_alloc(|| {
-        engine.execute_simple_from(
+        engine.execute_simple_from_steps(
             sql,
             2,
-            &writer.arena,
+            &mut writer.arena,
             &mut writer.transaction,
             &mut writer.pool,
             &mut writer.cursors,
@@ -103757,9 +103770,9 @@ fn parallel_checkpoint_failures_reach_waiters_and_do_not_poison_new_or_cancelled
     let mut writer = ConfiguredTransactionSession::new(&config, &mut budget);
     let sql = "INSERT INTO failed_checkpoint VALUES(2)";
     let status = engine
-        .execute_simple(
+        .execute_simple_steps(
             sql,
-            &writer.arena,
+            &mut writer.arena,
             &mut writer.transaction,
             &mut writer.pool,
             &mut writer.cursors,
@@ -103872,10 +103885,10 @@ fn parallel_checkpoint_failures_reach_waiters_and_do_not_poison_new_or_cancelled
     );
     assert_eq!(message_types(send.readable()), [b'C']);
     let status = crate::mem::guard::forbid_alloc(|| {
-        engine.execute_simple_from(
+        engine.execute_simple_from_steps(
             sql,
             1,
-            &writer.arena,
+            &mut writer.arena,
             &mut writer.transaction,
             &mut writer.pool,
             &mut writer.cursors,
@@ -104002,9 +104015,9 @@ fn atomic_block_reads_function_and_sequence_effects_survive_cold_http_reads_once
             let mut responder =
                 Responder::for_execute(&mut session.send, crate::pg::respond::ResultFmt::ALL_TEXT);
             assert!(matches!(
-                crate::mem::guard::forbid_alloc(|| engine.execute_extended(
+                crate::mem::guard::forbid_alloc(|| engine.execute_extended_steps(
                     "SELECT effect_prepare()",
-                    &session.arena,
+                    &mut session.arena,
                     &[],
                     &[],
                     &mut session.transaction,
@@ -104050,9 +104063,9 @@ fn atomic_block_reads_function_and_sequence_effects_survive_cold_http_reads_once
             let mut responder =
                 Responder::for_execute(&mut session.send, crate::pg::respond::ResultFmt::ALL_TEXT);
             assert!(matches!(
-                crate::mem::guard::forbid_alloc(|| engine.execute_extended(
+                crate::mem::guard::forbid_alloc(|| engine.execute_extended_steps(
                     cte_sql,
-                    &session.arena,
+                    &mut session.arena,
                     &[],
                     &[],
                     &mut session.transaction,
@@ -104904,10 +104917,10 @@ fn a_write_that_finds_the_memtable_full_waits_for_a_checkpoint_to_spill_committe
         };
         let mut responder = Responder::new(&mut session.send);
         engine
-            .execute_simple_from(
+            .execute_simple_from_steps(
                 sql,
                 0,
-                &session.arena,
+                &mut session.arena,
                 &mut session.transaction,
                 &mut session.pool,
                 &mut session.cursors,
@@ -104995,10 +105008,10 @@ fn a_statement_rerun_after_the_memtable_wait_repeats_no_sequence_value_or_notice
             }
             let mut responder = Responder::new(&mut session.send);
             engine
-                .execute_simple_from(
+                .execute_simple_from_steps(
                     sql,
                     0,
-                    &session.arena,
+                    &mut session.arena,
                     &mut session.transaction,
                     &mut session.pool,
                     &mut session.cursors,

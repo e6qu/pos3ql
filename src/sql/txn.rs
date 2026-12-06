@@ -1806,6 +1806,12 @@ impl TxnState {
                 && !self.commits_shared()
     }
 
+    /// Whether a connection's next step in this transaction must run alone,
+    /// given the wait its statement parked on, if any.
+    pub(crate) fn next_step_needs_exclusive(&self, parked: Option<super::StatementWait>) -> bool {
+        parked == Some(super::StatementWait::ExclusiveStep) || self.needs_exclusive_step()
+    }
+
     /// Every step of the transaction was shared, so it changed at most rows
     /// it owns, and no trigger event waits for the commit: it commits in a
     /// shared step under the commit lock. A serializable transaction that

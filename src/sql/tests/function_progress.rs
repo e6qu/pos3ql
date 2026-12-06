@@ -21,10 +21,10 @@ fn resume_function_progress_wait(
     output_mark.truncate_unsent(&mut writer.send);
     writer.arena.recycle_front();
     crate::mem::guard::forbid_alloc(|| {
-        engine.execute_simple_from(
+        engine.execute_simple_from_steps(
             sql,
             completed_statements,
-            &writer.arena,
+            &mut writer.arena,
             &mut writer.transaction,
             &mut writer.pool,
             &mut writer.cursors,
@@ -657,10 +657,10 @@ fn function_bodies_keep_arguments_locals_writes_and_sequences_through_repeated_w
                 output_mark.truncate_unsent(&mut writer.send);
                 writer.arena.recycle_front();
                 status = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         sql,
                         completed_statements,
-                        &writer.arena,
+                        &mut writer.arena,
                         &mut writer.transaction,
                         &mut writer.pool,
                         &mut writer.cursors,
@@ -685,10 +685,10 @@ fn function_bodies_keep_arguments_locals_writes_and_sequences_through_repeated_w
             output_mark.truncate_unsent(&mut writer.send);
             writer.arena.recycle_front();
             let status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     sql,
                     completed_statements,
-                    &writer.arena,
+                    &mut writer.arena,
                     &mut writer.transaction,
                     &mut writer.pool,
                     &mut writer.cursors,
@@ -789,10 +789,10 @@ fn paused_functions_keep_the_selected_body_handler_loop_and_settings() {
                 output_mark.truncate_unsent(&mut writer.send);
                 writer.arena.recycle_front();
                 status = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         sql,
                         completed_statements,
-                        &writer.arena,
+                        &mut writer.arena,
                         &mut writer.transaction,
                         &mut writer.pool,
                         &mut writer.cursors,
@@ -880,10 +880,10 @@ fn paused_function_capacity_failure_rolls_back_and_returns_its_reservations() {
             output_mark.truncate_unsent(&mut writer.send);
             writer.arena.recycle_front();
             let status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     sql,
                     completed_statements,
-                    &writer.arena,
+                    &mut writer.arena,
                     &mut writer.transaction,
                     &mut writer.pool,
                     &mut writer.cursors,
@@ -972,10 +972,10 @@ fn paused_positional_functions_keep_record_array_and_null_domain_arguments() {
             output_mark.truncate_unsent(&mut writer.send);
             writer.arena.recycle_front();
             status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     sql,
                     completed_statements,
-                    &writer.arena,
+                    &mut writer.arena,
                     &mut writer.transaction,
                     &mut writer.pool,
                     &mut writer.cursors,
@@ -1050,10 +1050,10 @@ fn paused_function_converts_its_return_before_restoring_the_callers_timezone() {
         output_mark.truncate_unsent(&mut writer.send);
         writer.arena.recycle_front();
         let status = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 sql,
                 completed_statements,
-                &writer.arena,
+                &mut writer.arena,
                 &mut writer.transaction,
                 &mut writer.pool,
                 &mut writer.cursors,
@@ -1168,10 +1168,10 @@ fn paused_initializers_and_domain_checks_retain_their_child_calls_and_values() {
                 output_mark.truncate_unsent(&mut writer.send);
                 writer.arena.recycle_front();
                 status = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         sql,
                         completed_statements,
-                        &writer.arena,
+                        &mut writer.arena,
                         &mut writer.transaction,
                         &mut writer.pool,
                         &mut writer.cursors,
@@ -1355,10 +1355,10 @@ fn expression_waits_resume_procedural_statements() {
             output_mark.truncate_unsent(&mut writer.send);
             writer.arena.recycle_front();
             let status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     sql,
                     completed_statements,
-                    &writer.arena,
+                    &mut writer.arena,
                     &mut writer.transaction,
                     &mut writer.pool,
                     &mut writer.cursors,

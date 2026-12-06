@@ -78,10 +78,10 @@ fn empty_procedural_sites_leave_cursor_and_checked_input_receipts_in_order() {
         let deadline = reader.transaction.suspended_statement_deadline();
         assert!(deadline.is_some());
         let status = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 query,
                 0,
-                &reader.arena,
+                &mut reader.arena,
                 &mut reader.transaction,
                 &mut reader.pool,
                 &mut reader.cursors,
@@ -96,10 +96,10 @@ fn empty_procedural_sites_leave_cursor_and_checked_input_receipts_in_order() {
         assert_eq!(reader.transaction.suspended_statement_deadline(), deadline);
         holder.success(&mut engine, "ROLLBACK", true);
         let status = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 query,
                 0,
-                &reader.arena,
+                &mut reader.arena,
                 &mut reader.transaction,
                 &mut reader.pool,
                 &mut reader.cursors,
@@ -177,10 +177,10 @@ fn caught_checked_input_errors_replay_before_a_later_row_lock_wait() {
             assert!(deadline.is_some());
             for _ in 0..2 {
                 let status = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         query,
                         0,
-                        &reader.arena,
+                        &mut reader.arena,
                         &mut reader.transaction,
                         &mut reader.pool,
                         &mut reader.cursors,
@@ -204,10 +204,10 @@ fn caught_checked_input_errors_replay_before_a_later_row_lock_wait() {
                 ["2"]
             );
             let status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     query,
                     0,
-                    &reader.arena,
+                    &mut reader.arena,
                     &mut reader.transaction,
                     &mut reader.pool,
                     &mut reader.cursors,
@@ -340,9 +340,9 @@ fn extended_output_exhaustion_releases_checked_input_receipts_in_explicit_transa
         session.success(&mut engine, "BEGIN", true);
         session.arena.reset();
         let status = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_extended(
+            engine.execute_extended_steps(
                 "SELECT overflow_body(),repeat('x',4096)",
-                &session.arena,
+                &mut session.arena,
                 &[],
                 &[],
                 &mut session.transaction,
@@ -427,10 +427,10 @@ fn runtime_input_retries_keep_their_receipts_across_namespace_changes() {
             observer.success(&mut engine, "CREATE SCHEMA runtime_wait_unrelated", true);
             for _ in 0..2 {
                 let status = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         query,
                         0,
-                        &reader.arena,
+                        &mut reader.arena,
                         &mut reader.transaction,
                         &mut reader.pool,
                         &mut reader.cursors,
@@ -455,10 +455,10 @@ fn runtime_input_retries_keep_their_receipts_across_namespace_changes() {
             );
             holder.success(&mut engine, "ROLLBACK", true);
             let status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     query,
                     0,
-                    &reader.arena,
+                    &mut reader.arena,
                     &mut reader.transaction,
                     &mut reader.pool,
                     &mut reader.cursors,

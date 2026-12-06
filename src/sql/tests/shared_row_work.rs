@@ -51,9 +51,9 @@ fn foreground_write_leases_release_on_success_sql_error_and_wire_exhaustion() {
     let mut responder = Responder::new(&mut empty_output);
     session.arena.reset();
     let result = crate::mem::guard::forbid_alloc(|| {
-        engine.execute_simple(
+        engine.execute_simple_steps(
             "UPDATE shared_release SET amount = amount + 1 RETURNING id",
-            &session.arena,
+            &mut session.arena,
             &mut session.transaction,
             &mut session.pool,
             &mut session.cursors,

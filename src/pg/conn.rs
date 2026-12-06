@@ -1471,8 +1471,9 @@ impl Conn {
             || self.copy.is_some()
             || self.copy_refused.is_some()
             || self.is_terminating()
-            || (self.parked && self.parked_wait == crate::sql::StatementWait::ExclusiveStep)
-            || self.txn.needs_exclusive_step()
+            || self
+                .txn
+                .next_step_needs_exclusive(self.parked.then_some(self.parked_wait))
     }
 
     /// Records, after an exclusive step, that its transaction may now hold
@@ -4834,9 +4835,7 @@ impl Conn {
         if is_replication_command(self.replication, text) {
             return self.handle_replication_query(engine, identify_system, total);
         }
-        if self.sqlprep.request_input_waiting()
-            || self.guc.seq_session().retains_statement_effects()
-            || self.txn.retains_statement_progress()
+        if crate::sql::query_rerun_keeps_arena(&self.sqlprep, &self.guc, &self.txn)
             || self.result_streams.is_active()
         {
             self.arena.recycle_front();

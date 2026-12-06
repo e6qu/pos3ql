@@ -62,10 +62,10 @@ impl Sessions {
         self.second.arena.recycle_front();
         let second = &mut self.second;
         let status = crate::mem::guard::forbid_alloc(|| {
-            self.engine.execute_simple_from(
+            self.engine.execute_simple_from_steps(
                 sql,
                 completed_statements,
-                &second.arena,
+                &mut second.arena,
                 &mut second.transaction,
                 &mut second.pool,
                 &mut second.cursors,

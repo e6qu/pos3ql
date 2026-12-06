@@ -245,6 +245,19 @@ pub(crate) fn execution_database_oid() -> crate::storage::DatabaseOid {
     EXECUTION_DATABASE_OID.with(core::cell::Cell::get)
 }
 
+/// Whether a Query message that runs again keeps its statement arena's
+/// retained front: a waiting statement's bound inputs, sequence effects or
+/// progress live there. Otherwise the arena starts empty.
+pub(crate) fn query_rerun_keeps_arena(
+    sqlprep: &SqlPreparedPool,
+    guc: &GucState,
+    txn: &TxnState,
+) -> bool {
+    sqlprep.request_input_waiting()
+        || guc.seq_session().retains_statement_effects()
+        || txn.retains_statement_progress()
+}
+
 /// Backend and database identity needed after statement scratch is released.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ExecutionIdentity {
@@ -15009,10 +15022,23 @@ impl Engine {
         responder: &mut Responder,
         conn_id: i32,
     ) -> Result<ExecutionStatus, WireFull> {
-        // Embedders that call the engine directly have no protocol reactor to
-        // provide the response barrier. Preserve the same acknowledgement
-        // contract here; network connections use `execute_simple_from` and
-        // publish once per readable batch instead.
+        self.execute_embedded(responder, conn_id, |engine, responder| {
+            engine.execute_simple_from(
+                text, 0, arena, txn, sqlprep, cursors, guc, responder, conn_id, false,
+            )
+        })
+    }
+
+    /// Runs a request for an embedder that calls the engine directly. It has
+    /// no protocol reactor to provide the response barrier, so this keeps the
+    /// same acknowledgement contract; network connections publish once per
+    /// readable batch instead.
+    fn execute_embedded(
+        &mut self,
+        responder: &mut Responder,
+        conn_id: i32,
+        execute: impl FnOnce(&mut Self, &mut Responder) -> Result<ExecutionStatus, WireFull>,
+    ) -> Result<ExecutionStatus, WireFull> {
         let read_owner = ExecutionIdentity::new(conn_id, execution_database_oid()).read_owner();
         if let Err(error) = self.retry_pending_wal_upload() {
             self.cancel_read_owner(read_owner);
@@ -15020,9 +15046,7 @@ impl Engine {
             return Ok(ExecutionStatus::Complete);
         }
         let output_mark = responder.mark();
-        let result = self.execute_simple_from(
-            text, 0, arena, txn, sqlprep, cursors, guc, responder, conn_id, false,
-        )?;
+        let result = execute(self, responder)?;
         if let Err(error) = self.commit_wal() {
             // An error replaces only output the client has not received.
             let _ = responder.truncate_to(output_mark);

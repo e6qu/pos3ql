@@ -1918,9 +1918,9 @@ fn cursor_retained_hold_finishes_with_a_legacy_large_object_transaction() {
     session.send.clear();
     session.arena.reset();
     let result = crate::mem::guard::forbid_alloc(|| {
-        engine.execute_extended(
+        engine.execute_extended_steps(
             "DECLARE held NO SCROLL CURSOR WITH HOLD FOR SELECT id FROM legacy_hold_input",
-            &session.arena,
+            &mut session.arena,
             &[],
             &[],
             &mut session.transaction,

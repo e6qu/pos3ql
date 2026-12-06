@@ -21053,10 +21053,27 @@ fn pg_publication_tables<'a>(
                     text(output_definition.schema.as_str(), arena)?,
                     text(output_definition.name.as_str(), arena)?,
                     attributes,
+                    // `pg_get_expr(qual, relid)`, as the view definition
+                    // writes it.
                     match row_filter {
                         Some(filter) => {
-                            let rendered = stack_format!(66, "({filter})");
-                            text(rendered.as_str(), arena)?
+                            let node = expressions::bind(
+                                filter,
+                                expressions::Kind::Expression,
+                                Some(&output_definition),
+                                arena,
+                            )?;
+                            match expression_def_text(
+                                storage,
+                                txid,
+                                node.as_str(),
+                                user_table_oid(storage, output),
+                                false,
+                                arena,
+                            )? {
+                                Some(rendered) => text(rendered, arena)?,
+                                None => Datum::Null,
+                            }
                         }
                         None => Datum::Null,
                     },

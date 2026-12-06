@@ -42,6 +42,37 @@ Relation messages use the same identifier as
 table's. A dropped and recreated table gets a new identifier, so it cannot be
 mistaken for the old one.
 
+### Changes a publication cannot replicate
+
+A table's *replica identity* is the set of columns a subscriber uses to find
+the row an `UPDATE` or `DELETE` changed: by default its primary key. As in
+PostgreSQL, `CREATE PUBLICATION` and `ALTER PUBLICATION` accept any row filter
+or column list; the change that could not be replicated is refused when it
+runs, even when no row matches.
+
+**User example:** `orders` has no primary key and is published:
+
+```sql
+CREATE TABLE orders (id int, total numeric);
+CREATE PUBLICATION shop FOR TABLE orders;
+UPDATE orders SET total = 0;
+-- ERROR:  cannot update table "orders" because it does not have a replica
+--         identity and publishes updates (SQLSTATE 55000)
+ALTER TABLE orders REPLICA IDENTITY FULL;  -- every column identifies the row
+```
+
+`UPDATE`, `DELETE`, `MERGE` (for each kind of action it has) and
+`INSERT ... ON CONFLICT DO UPDATE` (on the target and each partition a row is
+routed to) are refused with SQLSTATE 42P10 when a publishing row filter reads a
+column outside the identity, a column list leaves out an identity column, or
+the identity holds a generated column the publication does not publish.
+With `REPLICA IDENTITY FULL` a row filter may read any column, but the
+publication may have no column list at all, must publish stored generated
+columns (`publish_generated_columns = stored`) if the table has any, and the
+table may have no virtual generated column. A partitioned table's partitions are checked after the
+statement's initial partition pruning; a temporary or unlogged table is never
+published.
+
 ### Keeping the initial copy consistent
 
 **User example:** an order changes while a subscriber copies the initial rows.

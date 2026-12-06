@@ -2875,9 +2875,14 @@ fn logical_replica_identity(
     storage: &Storage,
     table_slot: usize,
 ) -> Result<LogicalReplicaIdentity, SqlError> {
-    let definition = storage.table_def(table_slot, 0);
-    let all_columns = ColumnSet::all(definition.n_columns);
-    match definition.replica_identity {
+    let (mode, all_columns) = {
+        let definition = storage.table_def(table_slot, 0);
+        (
+            definition.replica_identity,
+            ColumnSet::all(definition.n_columns),
+        )
+    };
+    match mode {
         crate::storage::ReplicaIdentityMode::Nothing => Ok(LogicalReplicaIdentity {
             wire: pgoutput::ReplicaIdentity::Nothing,
             key_mask: ColumnSet::EMPTY,
@@ -2886,54 +2891,20 @@ fn logical_replica_identity(
             wire: pgoutput::ReplicaIdentity::Full,
             key_mask: all_columns,
         }),
-        crate::storage::ReplicaIdentityMode::Default => {
-            let mut key_mask = ColumnSet::EMPTY;
-            for (column, definition) in definition.columns().iter().enumerate() {
-                if definition.primary {
-                    key_mask.insert(column);
-                }
-            }
+        crate::storage::ReplicaIdentityMode::Default
+        | crate::storage::ReplicaIdentityMode::Index => {
             Ok(LogicalReplicaIdentity {
-                wire: pgoutput::ReplicaIdentity::Default,
-                key_mask,
-            })
-        }
-        crate::storage::ReplicaIdentityMode::Index => {
-            if let Some(key) = definition.key_index_marks.replica_identity {
-                return Ok(LogicalReplicaIdentity {
-                    wire: pgoutput::ReplicaIdentity::Index,
-                    key_mask: definition
-                        .key_index_columns(key)
-                        .unwrap_or(ColumnSet::EMPTY),
-                });
-            }
-            let mut selected = None;
-            for slot in 0..storage.index_count() {
-                let Some(index) = storage.index_visible_to(slot, 0) else {
-                    continue;
-                };
-                if storage.index_table_slot(slot) != Some(table_slot)
-                    || !index.mutable_for(0).replica_identity
-                {
-                    continue;
-                }
-                if selected.replace(index).is_some() {
-                    return Err(sql_err!(
-                        sqlstate::INTERNAL_ERROR,
-                        "relation has more than one replica identity index"
-                    ));
-                }
-            }
-            let key_mask = selected.map_or(ColumnSet::EMPTY, |index| {
-                let mut mask = ColumnSet::EMPTY;
-                for column in index.columns[..index.n_cols].iter().copied() {
-                    mask.insert(usize::from(column));
-                }
-                mask
-            });
-            Ok(LogicalReplicaIdentity {
-                wire: pgoutput::ReplicaIdentity::Index,
-                key_mask,
+                wire: if mode == crate::storage::ReplicaIdentityMode::Default {
+                    pgoutput::ReplicaIdentity::Default
+                } else {
+                    pgoutput::ReplicaIdentity::Index
+                },
+                // A deferrable primary key or a dropped identity index
+                // leaves no key.
+                key_mask: exec::replica_identity::replica_identity_index_columns(
+                    storage, table_slot, 0,
+                )?
+                .unwrap_or(ColumnSet::EMPTY),
             })
         }
     }

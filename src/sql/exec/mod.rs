@@ -1787,6 +1787,8 @@ mod copy_batch;
 mod copy_transition;
 mod partition_insert;
 mod partition_update;
+mod publication_filter;
+pub(crate) mod replica_identity;
 mod schema;
 pub(crate) use copy_transition::CopyTransitionRows;
 pub(super) use schema::rename as stage_schema_rename;
@@ -11624,7 +11626,8 @@ pub fn alter_schema(
             if !storage.has_current_database_create_privilege(role, txn.txid) {
                 return sql_fail(sql_err!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied for database"
+                    "permission denied for database {}",
+                    storage.current_database_name(txn.txid).as_str()
                 ));
             }
             if new_name.starts_with("pg_") {
@@ -20902,19 +20905,19 @@ fn remove_schema_from_publications(
 /// CREATE PUBLICATION records a transaction-owned catalog entry and its
 /// complete initial selection before the commit record makes it visible.
 #[allow(clippy::too_many_arguments)]
-pub fn create_publication(
+pub fn create_publication<'a>(
     storage: &Storage,
     wal: &Wal,
     txn: &mut super::txn::TxnState,
     name: &str,
     all_tables: bool,
-    tables: &[PublicationTarget],
+    tables: &[PublicationTarget<'a>],
     schemas: &[&str],
     publish: crate::sql::ast::PublicationOperations,
     publish_via_partition_root: bool,
     publish_generated_columns: crate::sql::ast::PublishGeneratedColumns,
     responder: &mut Responder,
-    arena: &Arena,
+    arena: &'a Arena,
 ) -> Outcome {
     if all_tables && (!tables.is_empty() || !schemas.is_empty()) {
         return sql_fail(sql_err!(
@@ -20932,13 +20935,33 @@ pub fn create_publication(
     if !superuser && !storage.has_current_database_create_privilege(role, txn.txid) {
         return sql_fail(sql_err!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
-            "permission denied for database"
+            "permission denied for database {}",
+            storage.current_database_name(txn.txid).as_str()
         ));
     }
     if all_tables && !superuser {
         return sql_fail(sql_err!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
-            "must be superuser to create a FOR ALL TABLES publication"
+            "must be superuser to create FOR ALL TABLES publication"
+        ));
+    }
+    if storage.publication_definition(name, txn.txid).is_some() {
+        return sql_fail(sql_err!(
+            sqlstate::DUPLICATE_OBJECT,
+            "publication \"{}\" already exists",
+            name
+        ));
+    }
+    // Schemas resolve as the statement names them, before any table opens.
+    let named_schemas = match publication_schemas(storage, txn.txid, schemas) {
+        Ok(schemas) => schemas,
+        Err(error) => return sql_fail(error),
+    };
+    let (schema_members, schema_count) = (named_schemas.members, named_schemas.count);
+    if named_schemas.named() && !superuser {
+        return sql_fail(sql_err!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be superuser to create FOR TABLES IN SCHEMA publication"
         ));
     }
     let (members, table_column_masks, table_include_descendants, table_filter_sql, table_count) =
@@ -20946,30 +20969,18 @@ pub fn create_publication(
             storage,
             txn.txid,
             tables,
-            publish.update || publish.delete,
+            PublicationMemberContext {
+                publication: name,
+                publish_via_partition_root,
+                publishes_schema: named_schemas.named(),
+                existing: None,
+            },
             arena,
         ) {
             Ok(members) => members,
             Err(error) => return sql_fail(error),
         };
-    if let Err(error) = validate_partitioned_publication_features(
-        storage,
-        txn.txid,
-        name,
-        &members[..table_count],
-        &table_column_masks[..table_count],
-        &table_filter_sql[..table_count],
-        publish_via_partition_root,
-    ) {
-        return sql_fail(error);
-    }
-    let schema_members = match publication_schemas(storage, txn.txid, schemas) {
-        Ok(schemas) => schemas,
-        Err(error) => return sql_fail(error),
-    };
-    if let Err(error) =
-        validate_publication_target_mix(&table_column_masks[..table_count], schemas.len())
-    {
+    if let Err(error) = require_publishable_schemas(storage, txn.txid, name, &named_schemas, None) {
         return sql_fail(error);
     }
     let name = match SqlName::parse(name) {
@@ -20985,7 +20996,7 @@ pub fn create_publication(
             table_column_masks: &table_column_masks[..table_count],
             table_include_descendants: &table_include_descendants[..table_count],
             table_filter_sql: &table_filter_sql[..table_count],
-            schemas: &schema_members[..schemas.len()],
+            schemas: &schema_members[..schema_count],
             publish_insert: publish.insert,
             publish_update: publish.update,
             publish_delete: publish.delete,
@@ -21014,7 +21025,7 @@ pub fn create_publication(
                     table_filter_sql,
                     table_count,
                     schemas: schema_members,
-                    schema_count: schemas.len(),
+                    schema_count,
                     publish_insert: publish.insert,
                     publish_update: publish.update,
                     publish_delete: publish.delete,
@@ -21041,28 +21052,21 @@ pub fn create_publication(
     }
 }
 
+/// The schemas a publication statement names, resolved in order; a schema
+/// named twice counts once (`ObjectsInPublicationToOids`).
 fn publication_schemas(
     storage: &Storage,
     txid: u32,
     schemas: &[&str],
-) -> Result<[u8; crate::storage::MAX_PUBLICATION_SCHEMAS], SqlError> {
+) -> Result<PublicationSchemas, SqlError> {
     let mut members = [u8::MAX; crate::storage::MAX_PUBLICATION_SCHEMAS];
-    if schemas.is_empty() {
-        return Ok(members);
-    }
-    let role = storage.current_role_slot(txid).ok_or_else(|| {
-        sql_err!(
-            sqlstate::INSUFFICIENT_PRIVILEGE,
-            "current role is not present in the role catalog"
-        )
-    })?;
-    if txid != 0 && !storage.role(role).attributes_to(txid).superuser {
-        return Err(sql_err!(
-            sqlstate::INSUFFICIENT_PRIVILEGE,
-            "must be superuser to publish schemas"
-        ));
-    }
-    for (index, name) in schemas.iter().enumerate() {
+    let mut count = 0;
+    let mut builtin = None;
+    for name in schemas {
+        if let Some(schema) = BUILTIN_SCHEMAS.iter().find(|schema| **schema == *name) {
+            builtin = builtin.or(Some(*schema));
+            continue;
+        }
         let Some(slot) = storage.find_schema_visible(name, txid) else {
             return Err(sql_err!(
                 sqlstate::INVALID_SCHEMA_NAME,
@@ -21070,16 +21074,81 @@ fn publication_schemas(
                 name
             ));
         };
-        if members[..index].contains(&(slot as u8)) {
+        if members[..count].contains(&(slot as u8)) {
+            continue;
+        }
+        if count == members.len() {
             return Err(sql_err!(
-                sqlstate::DUPLICATE_OBJECT,
-                "schema \"{}\" is listed more than once",
-                name
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "too many schemas in publication"
             ));
         }
-        members[index] = slot as u8;
+        members[count] = slot as u8;
+        count += 1;
     }
-    Ok(members)
+    Ok(PublicationSchemas {
+        members,
+        count,
+        builtin,
+    })
+}
+
+/// The schemas a publication statement names: stored schemas by slot, and
+/// the first built-in schema, which no publication can hold.
+struct PublicationSchemas {
+    members: [u8; crate::storage::MAX_PUBLICATION_SCHEMAS],
+    count: usize,
+    builtin: Option<&'static str>,
+}
+
+impl PublicationSchemas {
+    fn named(&self) -> bool {
+        self.count != 0 || self.builtin.is_some()
+    }
+}
+
+const BUILTIN_SCHEMAS: [&str; 3] = ["pg_catalog", "pg_toast", "information_schema"];
+
+/// `publication_add_schema`'s checks of each schema added: not already a
+/// member of `existing`, and not a system schema.
+fn require_publishable_schemas(
+    storage: &Storage,
+    txid: u32,
+    publication: &str,
+    schemas: &PublicationSchemas,
+    existing: Option<&crate::storage::PublicationDefinition>,
+) -> Result<(), SqlError> {
+    for schema in &schemas.members[..schemas.count] {
+        let name = storage.schema_def_for(usize::from(*schema), txid).name;
+        if existing
+            .is_some_and(|existing| existing.schemas[..existing.schema_count].contains(schema))
+        {
+            return Err(sql_err!(
+                sqlstate::DUPLICATE_OBJECT,
+                "schema \"{}\" is already member of publication \"{}\"",
+                name.as_str(),
+                publication
+            ));
+        }
+    }
+    match schemas.builtin {
+        None => Ok(()),
+        Some(name @ ("pg_catalog" | "pg_toast")) => Err(crate::sql::error_position::with_detail(
+            sql_err!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "cannot add schema \"{}\" to publication",
+                name
+            ),
+            format_args!("This operation is not supported for system schemas."),
+        )),
+        // PostgreSQL publishes information_schema's tables; pos3ql's are
+        // built in and never change.
+        Some(name) => Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "publishing tables in schema \"{}\" is not supported",
+            name
+        )),
+    }
 }
 
 pub fn drop_publication(
@@ -22333,14 +22402,14 @@ pub(crate) fn drop_subscription(
 /// Applies one fully parsed publication definition change.  The storage layer
 /// stages it by transaction id; WAL carries the complete resulting definition
 /// so recovery has no dependence on the prior catalog image.
-pub fn alter_publication(
+pub fn alter_publication<'a>(
     storage: &Storage,
     wal: &Wal,
     txn: &mut super::txn::TxnState,
     name: &str,
-    action: crate::sql::ast::AlterPublicationAction<'_>,
+    action: crate::sql::ast::AlterPublicationAction<'a>,
     responder: &mut Responder,
-    arena: &Arena,
+    arena: &'a Arena,
 ) -> Outcome {
     let Some((slot, current)) = storage.publication_definition(name, txn.txid) else {
         return sql_fail(sql_err!(
@@ -22419,7 +22488,8 @@ pub fn alter_publication(
             if !superuser && !storage.has_current_database_create_privilege(new_owner, txn.txid) {
                 return sql_fail(sql_err!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied for database"
+                    "permission denied for database {}",
+                    storage.current_database_name(txn.txid).as_str()
                 ));
             }
             if !superuser
@@ -22464,6 +22534,13 @@ pub fn alter_publication(
             publish_via_partition_root,
             publish_generated_columns,
         } => {
+            if !current.all_tables
+                && publish_via_partition_root == Some(false)
+                && let Err(error) =
+                    require_partitioned_members_without_root(storage, txn.txid, name, &current)
+            {
+                return sql_fail(error);
+            }
             if let Some(operations) = publish {
                 definition.publish_insert = operations.insert;
                 definition.publish_update = operations.update;
@@ -22477,170 +22554,190 @@ pub fn alter_publication(
                 definition.publish_generated_columns = generated.into();
             }
         }
-        crate::sql::ast::AlterPublicationAction::SetTargets { tables, schemas } => {
-            if current.all_tables {
-                return sql_fail(sql_err!(
-                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    "publication \"{}\" is defined as FOR ALL TABLES",
-                    name
-                ));
+        crate::sql::ast::AlterPublicationAction::SetTargets { tables, schemas }
+        | crate::sql::ast::AlterPublicationAction::AddTargets { tables, schemas } => {
+            let adding = matches!(
+                action,
+                crate::sql::ast::AlterPublicationAction::AddTargets { .. }
+            );
+            let named_schemas = match publication_schemas(storage, txn.txid, schemas) {
+                Ok(schemas) => schemas,
+                Err(error) => return sql_fail(error),
+            };
+            let (schema_members, schema_count) = (named_schemas.members, named_schemas.count);
+            if named_schemas.named() {
+                match current_role_is_superuser(storage, txn.txid) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return sql_fail(sql_err!(
+                            sqlstate::INSUFFICIENT_PRIVILEGE,
+                            "must be superuser to add or set schemas"
+                        ));
+                    }
+                    Err(error) => return sql_fail(error),
+                }
+            }
+            if let Err(error) = require_named_member_publication(
+                name,
+                current.all_tables,
+                tables.len(),
+                named_schemas.named(),
+            ) {
+                return sql_fail(error);
             }
             let (members, masks, descendants, filters, count) = match publication_members(
                 storage,
                 txn.txid,
                 tables,
-                definition.publish_update || definition.publish_delete,
+                PublicationMemberContext {
+                    publication: name,
+                    publish_via_partition_root: current.publish_via_partition_root,
+                    publishes_schema: named_schemas.named()
+                        || (adding && current.schema_count != 0),
+                    existing: adding.then_some(&current),
+                },
                 arena,
             ) {
                 Ok(members) => members,
                 Err(error) => return sql_fail(error),
             };
-            definition.tables = members;
-            definition.table_column_masks = masks;
-            definition.table_include_descendants = descendants;
-            definition_filter_sql = filters;
-            definition.table_count = count;
-            let schema_members = match publication_schemas(storage, txn.txid, schemas) {
-                Ok(schemas) => schemas,
-                Err(error) => return sql_fail(error),
-            };
-            if let Err(error) = validate_publication_target_mix(&masks[..count], schemas.len()) {
-                return sql_fail(error);
-            }
-            definition.schemas = schema_members;
-            definition.schema_count = schemas.len();
-        }
-        crate::sql::ast::AlterPublicationAction::AddTargets { tables, schemas } => {
-            if current.all_tables {
-                return sql_fail(sql_err!(
-                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    "publication \"{}\" is defined as FOR ALL TABLES",
-                    name
-                ));
-            }
-            let (members, masks, descendants, filters, count) = match publication_members(
-                storage,
-                txn.txid,
-                tables,
-                definition.publish_update || definition.publish_delete,
-                arena,
-            ) {
-                Ok(members) => members,
-                Err(error) => return sql_fail(error),
-            };
-            if definition.table_count + count > crate::storage::MAX_PUBLICATION_TABLES {
-                return sql_fail(sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "too many tables in publication (limit {})",
-                    crate::storage::MAX_PUBLICATION_TABLES
-                ));
-            }
-            if let Err(error) = validate_publication_target_mix(
-                &masks[..count],
-                definition.schema_count + schemas.len(),
-            ) {
-                return sql_fail(error);
-            }
-            if let Err(error) = validate_publication_target_mix(
-                &definition.table_column_masks[..definition.table_count],
-                schemas.len(),
-            ) {
-                return sql_fail(error);
-            }
-            for (index, table) in members[..count].iter().enumerate() {
-                if definition.tables[..definition.table_count].contains(table) {
+            if adding {
+                if definition.table_count + count > crate::storage::MAX_PUBLICATION_TABLES {
                     return sql_fail(sql_err!(
-                        sqlstate::DUPLICATE_OBJECT,
-                        "relation is already in publication \"{}\"",
-                        name
+                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        "too many tables in publication (limit {})",
+                        crate::storage::MAX_PUBLICATION_TABLES
                     ));
                 }
-                definition.tables[definition.table_count] = *table;
-                definition.table_column_masks[definition.table_count] = masks[index];
-                definition.table_include_descendants[definition.table_count] = descendants[index];
-                definition_filter_sql[definition.table_count] = filters[index];
-                definition.table_count += 1;
-            }
-            let schema_members = match publication_schemas(storage, txn.txid, schemas) {
-                Ok(schemas) => schemas,
-                Err(error) => return sql_fail(error),
-            };
-            if definition.schema_count + schemas.len() > crate::storage::MAX_PUBLICATION_SCHEMAS {
-                return sql_fail(sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "too many schemas in publication"
-                ));
-            }
-            for schema in &schema_members[..schemas.len()] {
-                if definition.schemas[..definition.schema_count].contains(schema) {
-                    return sql_fail(sql_err!(
-                        sqlstate::DUPLICATE_OBJECT,
-                        "schema is already in publication \"{}\"",
-                        name
+                if named_schemas.named()
+                    && definition.table_column_masks[..definition.table_count]
+                        .iter()
+                        .any(|columns| !columns.is_empty())
+                {
+                    return sql_fail(crate::sql::error_position::with_detail(
+                        sql_err!(
+                            sqlstate::INVALID_PARAMETER_VALUE,
+                            "cannot add schema to publication \"{}\"",
+                            name
+                        ),
+                        format_args!(
+                            "Schemas cannot be added if any tables that specify a column list are already part of the publication."
+                        ),
                     ));
                 }
-                definition.schemas[definition.schema_count] = *schema;
-                definition.schema_count += 1;
+                if let Err(error) = require_publishable_schemas(
+                    storage,
+                    txn.txid,
+                    name,
+                    &named_schemas,
+                    Some(&current),
+                ) {
+                    return sql_fail(error);
+                }
+                if definition.schema_count + schema_count > crate::storage::MAX_PUBLICATION_SCHEMAS
+                {
+                    return sql_fail(sql_err!(
+                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        "too many schemas in publication"
+                    ));
+                }
+                for index in 0..count {
+                    definition.tables[definition.table_count] = members[index];
+                    definition.table_column_masks[definition.table_count] = masks[index];
+                    definition.table_include_descendants[definition.table_count] =
+                        descendants[index];
+                    definition_filter_sql[definition.table_count] = filters[index];
+                    definition.table_count += 1;
+                }
+                for schema in &schema_members[..schema_count] {
+                    definition.schemas[definition.schema_count] = *schema;
+                    definition.schema_count += 1;
+                }
+            } else {
+                if let Err(error) =
+                    require_publishable_schemas(storage, txn.txid, name, &named_schemas, None)
+                {
+                    return sql_fail(error);
+                }
+                definition.tables = members;
+                definition.table_column_masks = masks;
+                definition.table_include_descendants = descendants;
+                definition_filter_sql = filters;
+                definition.table_count = count;
+                definition.schemas = schema_members;
+                definition.schema_count = schema_count;
             }
         }
         crate::sql::ast::AlterPublicationAction::DropTargets { tables, schemas } => {
-            if tables.iter().any(|table| !table.columns.is_empty()) {
-                return sql_fail(sql_err!(
-                    sqlstate::SYNTAX_ERROR,
-                    "ALTER PUBLICATION DROP TABLE does not accept a column list"
-                ));
+            let named_schemas = match publication_schemas(storage, txn.txid, schemas) {
+                Ok(schemas) => schemas,
+                Err(error) => return sql_fail(error),
+            };
+            let (schema_members, schema_count) = (named_schemas.members, named_schemas.count);
+            if let Err(error) = require_named_member_publication(
+                name,
+                current.all_tables,
+                tables.len(),
+                named_schemas.named(),
+            ) {
+                return sql_fail(error);
             }
-            if current.all_tables {
-                return sql_fail(sql_err!(
-                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    "publication \"{}\" is defined as FOR ALL TABLES",
-                    name
-                ));
-            }
-            let (members, _, _, _, count) =
-                match publication_members(storage, txn.txid, tables, false, arena) {
-                    Ok(members) => members,
-                    Err(error) => return sql_fail(error),
-                };
-            for table in &members[..count] {
+            let (opened, count) = match open_publication_tables(storage, txn.txid, tables) {
+                Ok(opened) => opened,
+                Err(error) => return sql_fail(error),
+            };
+            // `PublicationDropTables`.
+            for entry in &opened[..count] {
+                let table = &tables[entry.target];
+                if !table.columns.is_empty() {
+                    return sql_fail(sql_err!(
+                        sqlstate::SYNTAX_ERROR,
+                        "column list must not be specified in ALTER PUBLICATION ... DROP"
+                    ));
+                }
                 let Some(index) = definition.tables[..definition.table_count]
                     .iter()
-                    .position(|member| member == table)
+                    .position(|member| usize::from(*member) == entry.slot)
                 else {
                     return sql_fail(sql_err!(
                         sqlstate::UNDEFINED_OBJECT,
-                        "relation is not part of publication \"{}\"",
-                        name
+                        "relation \"{}\" is not part of the publication",
+                        storage.table_def(entry.slot, txn.txid).name.as_str()
                     ));
                 };
-                definition
-                    .tables
-                    .copy_within(index + 1..definition.table_count, index);
+                if table.filter.is_some() {
+                    return sql_fail(sql_err!(
+                        sqlstate::SYNTAX_ERROR,
+                        "cannot use a WHERE clause when removing a table from a publication"
+                    ));
+                }
+                let end = definition.table_count;
+                definition.tables.copy_within(index + 1..end, index);
                 definition
                     .table_column_masks
-                    .copy_within(index + 1..definition.table_count, index);
+                    .copy_within(index + 1..end, index);
                 definition
                     .table_include_descendants
-                    .copy_within(index + 1..definition.table_count, index);
+                    .copy_within(index + 1..end, index);
+                definition_filter_sql.copy_within(index + 1..end, index);
                 definition.table_count -= 1;
                 definition.tables[definition.table_count] = u16::MAX;
                 definition.table_column_masks[definition.table_count] = ColumnSet::EMPTY;
                 definition.table_include_descendants[definition.table_count] = false;
                 definition_filter_sql[definition.table_count] = StackStr::new();
             }
-            let schema_members = match publication_schemas(storage, txn.txid, schemas) {
-                Ok(schemas) => schemas,
-                Err(error) => return sql_fail(error),
-            };
-            for schema in &schema_members[..schemas.len()] {
+            for schema in &schema_members[..schema_count] {
                 let Some(index) = definition.schemas[..definition.schema_count]
                     .iter()
                     .position(|member| member == schema)
                 else {
                     return sql_fail(sql_err!(
                         sqlstate::UNDEFINED_OBJECT,
-                        "schema is not part of publication \"{}\"",
-                        name
+                        "tables from schema \"{}\" are not part of the publication",
+                        storage
+                            .schema_def_for(usize::from(*schema), txn.txid)
+                            .name
+                            .as_str()
                     ));
                 };
                 definition
@@ -22648,6 +22745,13 @@ pub fn alter_publication(
                     .copy_within(index + 1..definition.schema_count, index);
                 definition.schema_count -= 1;
                 definition.schemas[definition.schema_count] = u8::MAX;
+            }
+            if let Some(schema) = named_schemas.builtin {
+                return sql_fail(sql_err!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "tables from schema \"{}\" are not part of the publication",
+                    schema
+                ));
             }
         }
     }
@@ -22657,20 +22761,6 @@ pub fn alter_publication(
         Ok(filters) => filters,
         Err(error) => return sql_fail(error),
     };
-    if let Err(error) = validate_partitioned_publication_features(
-        storage,
-        txn.txid,
-        name,
-        &definition.tables[..definition.table_count],
-        &definition.table_column_masks[..definition.table_count],
-        &definition_filter_sql[..definition.table_count],
-        definition.publish_via_partition_root,
-    ) {
-        return sql_fail(error);
-    }
-    if let Err(error) = validate_publication_replica_identity(storage, &definition, txn.txid) {
-        return sql_fail(error);
-    }
     let (slot, prior) = match storage.alter_publication(name, definition, txn.txid) {
         Ok(result) => result,
         Err(error) => return sql_fail(error),
@@ -22724,273 +22814,411 @@ type PublicationMembers = (
     usize,
 );
 
-fn validate_publication_target_mix(
-    column_masks: &[ColumnSet],
-    schema_count: usize,
+/// One table a publication statement names, once opened
+/// (PostgreSQL's `OpenTableList`).
+#[derive(Clone, Copy)]
+struct OpenedPublicationTable {
+    slot: usize,
+    /// The statement's table entry it came from.
+    target: usize,
+    /// Its ordinary inheritance descendants join it, with its row filter
+    /// and column list.
+    recurse: bool,
+}
+
+type OpenedPublicationTables = (
+    [OpenedPublicationTable; crate::storage::MAX_PUBLICATION_TABLES],
+    usize,
+);
+
+/// How a statement adding tables to a publication sees the publication.
+#[derive(Clone, Copy)]
+struct PublicationMemberContext<'p> {
+    publication: &'p str,
+    publish_via_partition_root: bool,
+    /// The publication holds or gains `TABLES IN SCHEMA` members.
+    publishes_schema: bool,
+    /// `ALTER PUBLICATION ... ADD`: the definition whose members cannot be
+    /// added again.
+    existing: Option<&'p crate::storage::PublicationDefinition>,
+}
+
+/// The relation a publication names, opened as PostgreSQL's `table_openrv`
+/// does and refused when it is not a table (`check_publication_add_relation`).
+fn open_publication_relation(
+    storage: &Storage,
+    txid: u32,
+    relation: crate::sql::ast::QualName<'_>,
+) -> Result<usize, SqlError> {
+    let refused = |detail: &str| {
+        crate::sql::error_position::with_detail(
+            sql_err!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "cannot add relation \"{}\" to publication",
+                relation.name
+            ),
+            format_args!("{detail}"),
+        )
+    };
+    match storage.resolve_relation(relation.schema, relation.name, txid) {
+        Some(crate::storage::ResolvedRelation::Table(slot)) => Ok(slot),
+        Some(crate::storage::ResolvedRelation::View(_)) => {
+            Err(refused("This operation is not supported for views."))
+        }
+        Some(crate::storage::ResolvedRelation::Catalog) => Err(refused(
+            "This operation is not supported for system tables.",
+        )),
+        None => Err(sql_err!(
+            sqlstate::UNDEFINED_TABLE,
+            "relation \"{}\" does not exist",
+            relation.name
+        )),
+    }
+}
+
+/// PostgreSQL's `OpenTableList`: opens each named table once. A table named
+/// again, itself or as an inheritance descendant of a table named with its
+/// descendants, is dropped, unless either names a row filter or a column
+/// list, which would conflict.
+fn open_publication_tables(
+    storage: &Storage,
+    txid: u32,
+    tables: &[PublicationTarget<'_>],
+) -> Result<OpenedPublicationTables, SqlError> {
+    let mut opened = [OpenedPublicationTable {
+        slot: 0,
+        target: 0,
+        recurse: false,
+    }; crate::storage::MAX_PUBLICATION_TABLES];
+    let mut count = 0;
+    for (index, table) in tables.iter().enumerate() {
+        let slot = open_publication_relation(storage, txid, table.relation)?;
+        let check = |relation: usize, opened: &[OpenedPublicationTable]| {
+            let mut covered = false;
+            let mut filtered = table.filter.is_some();
+            let mut listed = !table.columns.is_empty();
+            for entry in opened {
+                if entry.slot == relation
+                    || (entry.recurse && storage.relation_descends_from(relation, entry.slot, txid))
+                {
+                    covered = true;
+                    filtered |= tables[entry.target].filter.is_some();
+                    listed |= !tables[entry.target].columns.is_empty();
+                }
+            }
+            if !covered {
+                return Ok(false);
+            }
+            // PostgreSQL names the table being opened, even for its descendant.
+            let name = storage.table_def(slot, txid).name;
+            if filtered {
+                return Err(sql_err!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "conflicting or redundant WHERE clauses for table \"{}\"",
+                    name.as_str()
+                ));
+            }
+            if listed {
+                return Err(sql_err!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "conflicting or redundant column lists for table \"{}\"",
+                    name.as_str()
+                ));
+            }
+            Ok(true)
+        };
+        if check(slot, &opened[..count])? {
+            continue;
+        }
+        let recurse = table.descendants == crate::sql::ast::PublicationDescendants::Include
+            && !storage.table_def(slot, txid).partition.is_partitioned();
+        if recurse {
+            for child in 0..storage.table_count() {
+                if storage.relation_descends_from(child, slot, txid) {
+                    check(child, &opened[..count])?;
+                }
+            }
+        }
+        if count == opened.len() {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "too many tables in publication (limit {})",
+                crate::storage::MAX_PUBLICATION_TABLES
+            ));
+        }
+        opened[count] = OpenedPublicationTable {
+            slot,
+            target: index,
+            recurse,
+        };
+        count += 1;
+    }
+    Ok((opened, count))
+}
+
+/// The tables a publication statement adds, checked in PostgreSQL's order:
+/// every row filter (`TransformPubWhereClauses`), then every column list's
+/// place (`CheckPubRelationColumnList`), then each table's ownership,
+/// membership, kind and column list (`PublicationAddTables`).
+fn publication_members<'a>(
+    storage: &Storage,
+    txid: u32,
+    tables: &[PublicationTarget<'a>],
+    context: PublicationMemberContext<'_>,
+    arena: &'a Arena,
+) -> Result<PublicationMembers, SqlError> {
+    let (opened, count) = open_publication_tables(storage, txid, tables)?;
+    let opened = &opened[..count];
+    let mut members = [u16::MAX; crate::storage::MAX_PUBLICATION_TABLES];
+    let mut masks = [ColumnSet::EMPTY; crate::storage::MAX_PUBLICATION_TABLES];
+    let mut descendants = [false; crate::storage::MAX_PUBLICATION_TABLES];
+    let mut filters = [StackStr::new(); crate::storage::MAX_PUBLICATION_TABLES];
+    for (index, entry) in opened.iter().enumerate() {
+        let table = &tables[entry.target];
+        let Some(filter) = table.filter else {
+            continue;
+        };
+        let definition = storage.table_def(entry.slot, txid);
+        if !context.publish_via_partition_root && definition.partition.is_partitioned() {
+            return Err(crate::sql::error_position::with_detail(
+                sql_err!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "cannot use publication WHERE clause for relation \"{}\"",
+                    definition.name.as_str()
+                ),
+                format_args!(
+                    "WHERE clause cannot be used for a partitioned table when publish_via_partition_root is false."
+                ),
+            ));
+        }
+        let Some(filter_text) = table.filter_text else {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "publication filter lost its source"
+            ));
+        };
+        let stored = publication_filter::analyse_publication_filter(
+            filter,
+            filter_text,
+            entry.slot,
+            &definition,
+            storage,
+            txid,
+            arena,
+        )?;
+        use core::fmt::Write as _;
+        if write!(filters[index], "{stored}").is_err() || filters[index].is_truncated() {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "publication row filter exceeds {} bytes",
+                crate::storage::PUBLICATION_FILTER_SQL_MAX
+            ));
+        }
+    }
+    for entry in opened {
+        if tables[entry.target].columns.is_empty() {
+            continue;
+        }
+        let definition = storage.table_def(entry.slot, txid);
+        let detail = if context.publishes_schema {
+            "Column lists cannot be specified in publications containing FOR TABLES IN SCHEMA elements."
+        } else if !context.publish_via_partition_root && definition.partition.is_partitioned() {
+            "Column lists cannot be specified for partitioned tables when publish_via_partition_root is false."
+        } else {
+            continue;
+        };
+        return Err(crate::sql::error_position::with_detail(
+            sql_err!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "cannot use column list for relation \"{}.{}\" in publication \"{}\"",
+                definition.schema.as_str(),
+                definition.name.as_str(),
+                context.publication
+            ),
+            format_args!("{detail}"),
+        ));
+    }
+    for (index, entry) in opened.iter().enumerate() {
+        let table = &tables[entry.target];
+        storage.require_owner(storage.table_access_object(entry.slot, txid), txid, "table")?;
+        require_publishable_member(storage, txid, entry.slot, context)?;
+        masks[index] = publication_column_list(storage, txid, entry.slot, table.columns)?;
+        if entry.recurse {
+            for child in 0..storage.table_count() {
+                if storage.relation_descends_from(child, entry.slot, txid) {
+                    require_publishable_member(storage, txid, child, context)?;
+                }
+            }
+        }
+        members[index] = entry.slot as u16;
+        descendants[index] = table.descendants == crate::sql::ast::PublicationDescendants::Include;
+    }
+    Ok((members, masks, descendants, filters, count))
+}
+
+/// `publication_add_relation`'s checks of one table: not already a member
+/// of the publication it is added to, and a permanent local table.
+fn require_publishable_member(
+    storage: &Storage,
+    txid: u32,
+    slot: usize,
+    context: PublicationMemberContext<'_>,
 ) -> Result<(), SqlError> {
-    if schema_count != 0 && column_masks.iter().any(|mask| !mask.is_empty()) {
+    let definition = storage.table_def(slot, txid);
+    if let Some(existing) = context.existing
+        && replica_identity::relation_member(storage, existing, slot, txid).is_some()
+    {
         return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "cannot specify a column list when publishing tables in a schema"
+            sqlstate::DUPLICATE_OBJECT,
+            "relation \"{}\" is already member of publication \"{}\"",
+            definition.name.as_str(),
+            context.publication
+        ));
+    }
+    let detail = if definition.kind == crate::storage::TableKind::Foreign {
+        "This operation is not supported for foreign tables."
+    } else {
+        match definition.persistence {
+            crate::storage::RelationPersistence::Permanent => return Ok(()),
+            crate::storage::RelationPersistence::Temporary => {
+                "This operation is not supported for temporary tables."
+            }
+            crate::storage::RelationPersistence::Unlogged => {
+                "This operation is not supported for unlogged tables."
+            }
+        }
+    };
+    Err(crate::sql::error_position::with_detail(
+        sql_err!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "cannot add relation \"{}\" to publication",
+            definition.name.as_str()
+        ),
+        format_args!("{detail}"),
+    ))
+}
+
+/// `pub_collist_validate`: the columns of a publication column list.
+fn publication_column_list(
+    storage: &Storage,
+    txid: u32,
+    slot: usize,
+    names: &[&str],
+) -> Result<ColumnSet, SqlError> {
+    let definition = storage.table_def(slot, txid);
+    let mut columns = ColumnSet::EMPTY;
+    for &name in names {
+        let Some(column) = definition.column_index(name) else {
+            if ["tableoid", "cmax", "xmax", "cmin", "xmin", "ctid"].contains(&name) {
+                return Err(sql_err!(
+                    sqlstate::INVALID_COLUMN_REFERENCE,
+                    "cannot use system column \"{}\" in publication column list",
+                    name
+                ));
+            }
+            return Err(sql_err!(
+                sqlstate::UNDEFINED_COLUMN,
+                "column \"{}\" of relation \"{}\" does not exist",
+                name,
+                definition.name.as_str()
+            ));
+        };
+        if definition.columns()[column].default.is_virtual() {
+            return Err(sql_err!(
+                sqlstate::INVALID_COLUMN_REFERENCE,
+                "cannot use virtual generated column \"{}\" in publication column list",
+                name
+            ));
+        }
+        if columns.contains(column) {
+            return Err(sql_err!(
+                sqlstate::DUPLICATE_OBJECT,
+                "duplicate column \"{}\" in publication column list",
+                name
+            ));
+        }
+        columns.insert(column);
+    }
+    Ok(columns)
+}
+
+/// Whether the current role is a superuser.
+fn current_role_is_superuser(storage: &Storage, txid: u32) -> Result<bool, SqlError> {
+    let role = storage.current_role_slot(txid).ok_or_else(|| {
+        sql_err!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "current role is not present in the role catalog"
+        )
+    })?;
+    Ok(storage.role(role).attributes_to(txid).superuser)
+}
+
+/// `ALTER PUBLICATION ... SET (publish_via_partition_root = false)`: no
+/// partitioned member may keep a row filter or a column list.
+fn require_partitioned_members_without_root(
+    storage: &Storage,
+    txid: u32,
+    publication: &str,
+    definition: &crate::storage::PublicationDefinition,
+) -> Result<(), SqlError> {
+    for (index, table) in definition.tables[..definition.table_count]
+        .iter()
+        .enumerate()
+    {
+        let filtered = !definition.table_filters.get(index).is_empty();
+        let listed = !definition.table_column_masks[index].is_empty();
+        if !filtered && !listed {
+            continue;
+        }
+        let member = storage.table_def(usize::from(*table), txid);
+        if !member.partition.is_partitioned() {
+            continue;
+        }
+        let error = sql_err!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "cannot set parameter \"publish_via_partition_root\" to false for publication \"{}\"",
+            publication
+        );
+        let what = if filtered {
+            "a WHERE clause"
+        } else {
+            "a column list"
+        };
+        return Err(crate::sql::error_position::with_detail(
+            error,
+            format_args!(
+                "The publication contains {} for partitioned table \"{}\", which is not allowed when \"publish_via_partition_root\" is false.",
+                what,
+                member.name.as_str()
+            ),
         ));
     }
     Ok(())
 }
 
-fn validate_partitioned_publication_features<const N: usize>(
-    storage: &Storage,
-    txid: u32,
+/// `CheckAlterPublication`: a `FOR ALL TABLES` publication names no tables
+/// or schemas.
+fn require_named_member_publication(
     publication: &str,
-    tables: &[u16],
-    column_masks: &[ColumnSet],
-    filters: &[StackStr<N>],
-    publish_via_partition_root: bool,
+    all_tables: bool,
+    tables: usize,
+    schemas: bool,
 ) -> Result<(), SqlError> {
-    if publish_via_partition_root {
+    if !all_tables || (tables == 0 && !schemas) {
         return Ok(());
     }
-    for ((table, column_mask), filter) in tables.iter().zip(column_masks).zip(filters) {
-        let definition = storage.table_def(usize::from(*table), txid);
-        if !definition.partition.is_partitioned() {
-            continue;
-        }
-        if !filter.is_empty() {
-            return Err(sql_err!(
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "cannot use publication WHERE clause for relation \"{}\" when publish_via_partition_root is false",
-                definition.name.as_str()
-            ));
-        }
-        if !column_mask.is_empty() {
-            return Err(sql_err!(
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "cannot use column list for relation \"{}.{}\" in publication \"{}\" when publish_via_partition_root is false",
-                definition.schema.as_str(),
-                definition.name.as_str(),
-                publication
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn publication_members(
-    storage: &Storage,
-    txid: u32,
-    tables: &[PublicationTarget],
-    require_replica_identity: bool,
-    arena: &Arena,
-) -> Result<PublicationMembers, SqlError> {
-    let mut members = [u16::MAX; crate::storage::MAX_PUBLICATION_TABLES];
-    let mut masks = [ColumnSet::EMPTY; crate::storage::MAX_PUBLICATION_TABLES];
-    let mut descendants = [false; crate::storage::MAX_PUBLICATION_TABLES];
-    let mut filters = [StackStr::new(); crate::storage::MAX_PUBLICATION_TABLES];
-    for (index, table) in tables.iter().enumerate() {
-        let Some(crate::storage::ResolvedRelation::Table(slot)) =
-            storage.resolve_relation(table.relation.schema, table.relation.name, txid)
-        else {
-            return Err(sql_err!(
-                sqlstate::UNDEFINED_TABLE,
-                "relation \"{}\" does not exist",
-                table.relation.name
-            ));
-        };
-        storage.require_owner(storage.table_access_object(slot, txid), txid, "table")?;
-        if members[..index].contains(&(slot as u16)) {
-            return Err(sql_err!(
-                sqlstate::DUPLICATE_OBJECT,
-                "relation \"{}\" is listed more than once",
-                table.relation.name
-            ));
-        }
-        let definition = storage.table_def(slot, txid);
-        if definition.persistence != crate::storage::RelationPersistence::Permanent {
-            return Err(sql_err!(
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "cannot add relation \"{}\" to publication",
-                table.relation.name
-            ));
-        }
-        let mut mask = ColumnSet::EMPTY;
-        for (column_index, column_name) in table.columns.iter().enumerate() {
-            let Some(column) = definition.column_index(column_name) else {
-                return Err(crate::sql::error_position::at_reference(
-                    sql_err!(
-                        sqlstate::UNDEFINED_COLUMN,
-                        "column \"{}\" of relation \"{}\" does not exist",
-                        column_name,
-                        table.relation.name
-                    ),
-                    column_name,
-                ));
-            };
-            if mask.contains(column) {
-                return Err(sql_err!(
-                    sqlstate::DUPLICATE_COLUMN,
-                    "column \"{}\" is listed more than once",
-                    column_name
-                ));
-            }
-            mask.insert(column);
-            debug_assert!(column_index < crate::storage::MAX_COLUMNS);
-        }
-        if require_replica_identity {
-            validate_publication_column_mask(storage, slot, mask, txid)?;
-        }
-        if let Some(filter) = table.filter {
-            if filter
-                .contains_nonimmutable_function_with(&|name| {
-                    storage.builtin_routine_name_is_nonimmutable(name, txid)
-                })
-                .is_some()
-            {
-                crate::sql::eval::stash_diagnostic(
-                    Some(crate::sql::eval::DiagnosticText::copy(
-                        "User-defined or built-in mutable functions are not allowed.",
-                    )),
-                    None,
-                );
-                return Err(sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "invalid publication WHERE expression"
-                ));
-            }
-            let referenced = crate::sql::exec::ddl::check_referenced_columns(filter, &definition)?;
-            let (type_oid, _) =
-                describe::infer_type_catalog(filter, Some(&definition), storage, txid, arena)?;
-            if type_oid != ColType::Bool.oid() {
-                return Err(sql_err!(
-                    sqlstate::DATATYPE_MISMATCH,
-                    "argument of WHERE must be type boolean, not {}",
-                    ColType::from_oid(type_oid).map_or("unknown", |ty| ty.name())
-                ));
-            }
-            if require_replica_identity
-                && replica_identity_columns(storage, slot, txid)?
-                    .is_none_or(|identity| !referenced.difference(identity).is_empty())
-            {
-                return Err(sql_err!(
-                    sqlstate::INVALID_PARAMETER_VALUE,
-                    "publication row filter must use only replica identity columns"
-                ));
-            }
-            let Some(filter_text) = table.filter_text else {
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "publication filter lost its source"
-                ));
-            };
-            use core::fmt::Write as _;
-            write!(filters[index], "{filter_text}").map_err(|_| {
-                sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "publication row filter exceeds {} bytes",
-                    crate::storage::PUBLICATION_FILTER_SQL_MAX
-                )
-            })?;
-            if filters[index].is_truncated() {
-                return Err(sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "publication row filter exceeds {} bytes",
-                    crate::storage::PUBLICATION_FILTER_SQL_MAX
-                ));
-            }
-        }
-        members[index] = slot as u16;
-        masks[index] = mask;
-        descendants[index] = matches!(
-            table.descendants,
-            crate::sql::ast::PublicationDescendants::Include
-        );
-    }
-    Ok((members, masks, descendants, filters, tables.len()))
-}
-
-fn validate_publication_replica_identity(
-    storage: &Storage,
-    definition: &crate::storage::PublicationDefinition,
-    txid: u32,
-) -> Result<(), SqlError> {
-    if !definition.publish_update && !definition.publish_delete {
-        return Ok(());
-    }
-    for (table, mask) in definition.tables[..definition.table_count]
-        .iter()
-        .zip(&definition.table_column_masks[..definition.table_count])
-    {
-        validate_publication_column_mask(storage, *table as usize, *mask, txid)?;
-    }
-    Ok(())
-}
-
-fn validate_publication_column_mask(
-    storage: &Storage,
-    table_slot: usize,
-    mask: ColumnSet,
-    txid: u32,
-) -> Result<(), SqlError> {
-    if mask.is_empty() {
-        return Ok(());
-    }
-    let identity = replica_identity_columns(storage, table_slot, txid)?;
-    if let Some(identity) = identity
-        && identity.difference(mask).is_empty()
-    {
-        return Ok(());
-    }
-    Err(sql_err!(
-        sqlstate::INVALID_PARAMETER_VALUE,
-        "publication column list must include the replica identity"
+    Err(crate::sql::error_position::with_detail(
+        sql_err!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "publication \"{}\" is defined as FOR ALL TABLES",
+            publication
+        ),
+        if schemas {
+            format_args!("Schemas cannot be added to or dropped from FOR ALL TABLES publications.")
+        } else {
+            format_args!("Tables cannot be added to or dropped from FOR ALL TABLES publications.")
+        },
     ))
-}
-
-fn replica_identity_columns(
-    storage: &Storage,
-    table_slot: usize,
-    txid: u32,
-) -> Result<Option<ColumnSet>, SqlError> {
-    let definition = storage.table_def(table_slot, txid);
-    let all_columns = ColumnSet::all(definition.n_columns);
-    match definition.replica_identity {
-        crate::storage::ReplicaIdentityMode::Nothing => Ok(None),
-        crate::storage::ReplicaIdentityMode::Full => Ok(Some(all_columns)),
-        crate::storage::ReplicaIdentityMode::Default => {
-            let mut identity = ColumnSet::EMPTY;
-            for (index, column) in definition.columns().iter().enumerate() {
-                if column.primary {
-                    identity.insert(index);
-                }
-            }
-            Ok((!identity.is_empty()).then_some(identity))
-        }
-        crate::storage::ReplicaIdentityMode::Index => {
-            if let Some(key) = definition.key_index_marks.replica_identity {
-                return Ok(definition.key_index_columns(key));
-            }
-            let mut identity = None;
-            for index_slot in 0..storage.index_count() {
-                let Some(index) = storage.index_visible_to(index_slot, txid) else {
-                    continue;
-                };
-                if storage.index_table_slot_to(index_slot, txid) != Some(table_slot)
-                    || !index.mutable_for(txid).replica_identity
-                {
-                    continue;
-                }
-                let mut columns = ColumnSet::EMPTY;
-                for column in index.columns[..index.n_cols].iter().copied() {
-                    columns.insert(usize::from(column));
-                }
-                if identity.replace(columns).is_some() {
-                    return Err(sql_err!(
-                        sqlstate::INTERNAL_ERROR,
-                        "relation has more than one replica identity index"
-                    ));
-                }
-            }
-            Ok(identity)
-        }
-    }
 }
 
 /// The user-supplied portion of CREATE VIEW, grouped to keep execution's
@@ -74120,7 +74348,6 @@ fn rewrite_table_publication_column_references<Definition0: crate::storage::Defi
         }
         definition.table_filters =
             crate::storage::PublicationFilters::from_sql(&filters[..definition.table_count])?;
-        validate_publication_replica_identity(storage, &definition, txn.txid)?;
         let name = publication.name_for(txn.txid);
         let (altered_slot, prior) =
             storage.alter_publication(name.as_str(), definition, txn.txid)?;
@@ -80933,16 +81160,11 @@ pub fn drop_index(
             if let Err(error) = storage.require_owner(object, txn.txid, "index") {
                 return sql_fail(error);
             }
+            // A replica identity index may go; the table keeps `USING INDEX`
+            // with no index, as PostgreSQL's `relreplident` does.
             let definition = storage
                 .index_visible_to(slot, txn.txid)
                 .expect("resolved index is visible");
-            if definition.mutable_for(txn.txid).replica_identity {
-                return sql_fail(sql_err!(
-                    sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
-                    "cannot drop index \"{}\" because it is used as replica identity",
-                    name.name
-                ));
-            }
             // An attached partition's index, even a constraint's, goes only
             // with its parent index.
             if let Some(parent) = definition.mutable_for(txn.txid).parent {
@@ -85380,6 +85602,13 @@ fn apply_replication_delete_row(
         }
         crate::sql::lock::LockDecision::Skipped => unreachable!("apply delete waits for its row"),
     }
+    replica_identity::check_replica_identity(
+        storage,
+        row_table,
+        replica_identity::ReplicatedChange::Delete,
+        txn.txid,
+        arena,
+    )?;
 
     let bytes = row.bytes();
     let mut schema = [ColType::Bool; MAX_COLUMNS];
@@ -85522,6 +85751,13 @@ pub(crate) fn apply_replication_update(
         crate::sql::lock::LockDecision::Skipped => unreachable!("apply update waits for its row"),
     }
     storage.require_subscription_target(row_table, txn.txid)?;
+    replica_identity::check_replica_identity(
+        storage,
+        row_table,
+        replica_identity::ReplicatedChange::Update,
+        txn.txid,
+        arena,
+    )?;
 
     let mapping = crate::storage::RelationColumnMap::new(logical_definition, definition, arena)?;
     let mut schema = [ColType::Bool; MAX_COLUMNS];
@@ -89807,6 +90043,40 @@ fn merge_target<'a>(
                 MergeAction::DoNothing => 0,
             }
     });
+    // Each result relation must allow every action's change, checked in
+    // the actions' order.
+    let mut replicated = [replica_identity::ReplicatedChange::Update; 2];
+    let mut replicated_count = 0;
+    for when in statement.whens {
+        let change = match when.action() {
+            MergeAction::Update(_) => replica_identity::ReplicatedChange::Update,
+            MergeAction::Delete => replica_identity::ReplicatedChange::Delete,
+            MergeAction::Insert { .. } | MergeAction::DoNothing => continue,
+        };
+        if !replicated[..replicated_count].contains(&change) {
+            replicated[replicated_count] = change;
+            replicated_count += 1;
+        }
+    }
+    if let Err(error) = replica_identity::check_write_target(
+        storage,
+        replica_identity::WriteTarget {
+            table: table_index,
+            inheritance: statement.target_inheritance,
+            definition: def,
+            alias: Some(statement.target_alias.unwrap_or(statement.target.name)),
+            // Unmatched target rows that reach an action keep every member.
+            condition: (!join_plan.preserves_target).then_some(statement.on),
+            joined: true,
+        },
+        &replicated[..replicated_count],
+        params,
+        seq_session,
+        txn.txid,
+        arena,
+    ) {
+        return sql_fail(error);
+    }
     // A resumed attempt continues a row phase whose statement triggers ran.
     let resuming = progress
         .as_ref()
@@ -93166,6 +93436,22 @@ where
             let table_index = row_target.table();
             let logical_definition = definition;
             let definition = physical_definition;
+            // The partition a row is routed to must allow the update its
+            // conflict may make (`ExecInitPartitionInfo`).
+            if table_index != logical_table_index
+                && statement
+                    .on_conflict
+                    .is_some_and(|conflict| conflict.update.is_some())
+                && let Err(error) = replica_identity::check_replica_identity(
+                    storage,
+                    table_index,
+                    replica_identity::ReplicatedChange::Update,
+                    txn.txid,
+                    arena,
+                )
+            {
+                return Ok(Err(error));
+            }
             let leaf_checks;
             let checks = if table_index == logical_table_index {
                 checks
@@ -95921,6 +96207,19 @@ where
     } else {
         None
     };
+    // `ON CONFLICT DO UPDATE` may update the target; a partition is checked
+    // when a row is routed to it.
+    if conflict_update_columns.is_some()
+        && let Err(error) = replica_identity::check_replica_identity(
+            storage,
+            table_index,
+            replica_identity::ReplicatedChange::Update,
+            txn.txid,
+            arena,
+        )
+    {
+        return sql_fail(error);
+    }
     // A resumed attempt continues a row phase whose statement triggers ran.
     let resuming = progress
         .as_ref()
@@ -98483,6 +98782,24 @@ pub(crate) fn update<'a>(
             ));
         }
     }
+    if let Err(error) = replica_identity::check_write_target(
+        storage,
+        replica_identity::WriteTarget {
+            table: table_index,
+            inheritance: statement.inheritance,
+            definition: def,
+            alias: statement.alias,
+            condition: statement.where_clause,
+            joined: statement.from.is_some(),
+        },
+        &[replica_identity::ReplicatedChange::Update],
+        params,
+        seq_session,
+        txn.txid,
+        arena,
+    ) {
+        return sql_fail(error);
+    }
     // postgres_fdw sends a whole UPDATE of one foreign table when every
     // condition and assigned value ships; the server reports its rows.
     let fresh = progress
@@ -100299,6 +100616,24 @@ pub(crate) fn delete<'a>(
         Err(error) => return sql_fail(error),
     };
     let statement = &folded;
+    if let Err(error) = replica_identity::check_write_target(
+        storage,
+        replica_identity::WriteTarget {
+            table: table_index,
+            inheritance: statement.inheritance,
+            definition: def,
+            alias: statement.alias,
+            condition: statement.where_clause,
+            joined: statement.using.is_some(),
+        },
+        &[replica_identity::ReplicatedChange::Delete],
+        params,
+        seq_session,
+        txn.txid,
+        arena,
+    ) {
+        return sql_fail(error);
+    }
     // postgres_fdw sends a whole DELETE of one foreign table when every
     // condition ships; the server reports the rows it removed.
     let fresh = progress
@@ -112218,6 +112553,40 @@ fn dml_pruned_leaves<'a, Definition0: crate::storage::DefinitionBacking>(
     txid: u32,
     arena: &'a Arena,
 ) -> Result<&'a [usize], SqlError> {
+    dml_leaves_at(
+        crate::sql::query::partition_prune::PruneStage::Scan,
+        storage,
+        table_index,
+        inheritance,
+        def,
+        alias,
+        where_clause,
+        params,
+        hooks,
+        joined,
+        txid,
+        arena,
+    )
+}
+
+/// The members of a write target that pruning keeps under `where_clause`
+/// with the values `stage` knows. At `Startup` they are PostgreSQL's result
+/// relations, which the executor checks before any row is read.
+#[allow(clippy::too_many_arguments)]
+fn dml_leaves_at<'a, Definition0: crate::storage::DefinitionBacking>(
+    stage: crate::sql::query::partition_prune::PruneStage,
+    storage: &Storage,
+    table_index: usize,
+    inheritance: crate::sql::ast::RelationInheritance,
+    def: &crate::storage::TableDefinition<Definition0>,
+    alias: Option<&str>,
+    where_clause: Option<&'a Expr<'a>>,
+    params: &[Datum<'a>],
+    hooks: &super::eval::EvalHooks<'_, 'a>,
+    joined: bool,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<&'a [usize], SqlError> {
     use crate::sql::query::partition_prune;
     if inheritance == crate::sql::ast::RelationInheritance::Only
         || !partition_prune::expands(storage, table_index, txid)
@@ -112243,7 +112612,7 @@ fn dml_pruned_leaves<'a, Definition0: crate::storage::DefinitionBacking>(
         table_index,
         partition_prune::conjuncts(where_clause, arena)?,
         &values,
-        partition_prune::PruneStage::Scan,
+        stage,
         arena,
     )?
     .leaves)

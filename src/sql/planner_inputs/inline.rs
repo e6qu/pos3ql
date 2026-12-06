@@ -527,6 +527,10 @@ struct Properties {
     context_dependent: bool,
     forbidden: bool,
     known: bool,
+    /// A routine applied is one a user created.
+    user_routine: bool,
+    /// An operator applied is one a user created.
+    user_operator: bool,
 }
 
 impl Properties {
@@ -539,6 +543,8 @@ impl Properties {
         context_dependent: false,
         forbidden: false,
         known: true,
+        user_routine: false,
+        user_operator: false,
     };
     const UNKNOWN: Self = Self {
         volatility: 2,
@@ -558,6 +564,8 @@ impl Properties {
         self.context_dependent |= other.context_dependent;
         self.forbidden |= other.forbidden;
         self.known &= other.known;
+        self.user_routine |= other.user_routine;
+        self.user_operator |= other.user_operator;
     }
 
     fn folded(mut self) -> Self {
@@ -2397,6 +2405,7 @@ fn procedure_properties(oid: i32, storage: &Storage, txid: u32) -> Properties {
                 .map(f64::from_bits)
                 .unwrap_or(100.0),
             forbidden: !matches!(routine.kind, RoutineKind::Function { .. }),
+            user_routine: true,
             ..Properties::EMPTY
         };
     }
@@ -2505,6 +2514,7 @@ fn operator_properties(
             return Ok(Properties::UNKNOWN);
         };
         let mut properties = procedure_properties(oid, storage, txid);
+        properties.user_operator = true;
         for (actual, expected) in [
             (left, operator.signature.left),
             (right, operator.signature.right),
@@ -2532,6 +2542,16 @@ fn operator_properties(
     if schema.is_some_and(|schema| schema != "pg_catalog") {
         return Ok(Properties::UNKNOWN);
     }
+    // A built-in operator applies to a domain's base type, which the
+    // domain value relabels to.
+    let base = |oid: Option<i32>| {
+        oid.map(|oid| {
+            storage
+                .domain_base_type_for_oid(oid, txid)
+                .map_or(oid, ColType::oid)
+        })
+    };
+    let (left, right) = (base(left), base(right));
     let Some(oid) = catalog::builtin_operator_procedure(name, left, right) else {
         return Ok(Properties::UNKNOWN);
     };
@@ -2592,6 +2612,65 @@ fn expression_properties(
         )?);
         Ok(())
     })?;
+    match node_properties(expression, columns, storage, txid, arena, depth, analysis)? {
+        NodeProperties::Own(own) => properties.include(own),
+        NodeProperties::Whole(whole) => return Ok(whole),
+    }
+    Ok(properties.folded())
+}
+
+/// The routines one node of a publication row filter applies, as
+/// PostgreSQL's `check_simple_rowfilter_expr_walker` judges them.
+pub(crate) struct NodeRoutines {
+    /// The node applies an operator a user created.
+    pub(crate) user_operator: bool,
+    /// A function the node calls is user-defined or not immutable
+    /// (`contain_mutable_or_user_functions_checker`). A node whose
+    /// implementation is unknown counts as one.
+    pub(crate) mutable_or_user_function: bool,
+}
+
+/// [`NodeRoutines`] of `expression`'s own node, its children aside.
+pub(crate) fn node_routines(
+    expression: &Expr<'_>,
+    columns: &dyn ColTypeResolver,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+) -> Result<NodeRoutines, SqlError> {
+    let (NodeProperties::Own(properties) | NodeProperties::Whole(properties)) = node_properties(
+        expression,
+        columns,
+        storage,
+        txid,
+        arena,
+        0,
+        Analysis::Planner,
+    )?;
+    Ok(NodeRoutines {
+        user_operator: properties.user_operator,
+        mutable_or_user_function: properties.volatility > 0
+            || properties.user_routine
+            || !properties.known,
+    })
+}
+
+/// The properties a node contributes beyond its children, or the whole
+/// expression's when the node has no known implementation to judge.
+enum NodeProperties {
+    Own(Properties),
+    Whole(Properties),
+}
+
+fn node_properties(
+    expression: &Expr<'_>,
+    columns: &dyn ColTypeResolver,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+    depth: usize,
+    analysis: Analysis,
+) -> Result<NodeProperties, SqlError> {
     let type_of = |expression: &Expr<'_>| infer_routine_argument_oid(expression, columns);
     let own = match expression {
         Expr::Null
@@ -2746,10 +2825,10 @@ fn expression_properties(
                 .routine_result_for_oid(type_of(array)?, txid)
                 .map(|result| result.ctype)
             else {
-                return Ok(Properties::UNKNOWN);
+                return Ok(NodeProperties::Whole(Properties::UNKNOWN));
             };
             let Some(name) = operator.operator_name() else {
-                return Ok(Properties::UNKNOWN);
+                return Ok(NodeProperties::Whole(Properties::UNKNOWN));
             };
             let mut comparison = operator_properties(
                 storage,
@@ -2774,7 +2853,7 @@ fn expression_properties(
         } => {
             let mut oids = [0; crate::storage::MAX_ROUTINE_ARGUMENTS];
             if args.len() > oids.len() {
-                return Ok(Properties::UNKNOWN);
+                return Ok(NodeProperties::Whole(Properties::UNKNOWN));
             }
             for (output, argument) in oids.iter_mut().zip(*args) {
                 *output = type_of(argument)?;
@@ -2841,7 +2920,7 @@ fn expression_properties(
                             let Some(mapping) =
                                 routine.call_input_mapping(argument_names, args.len(), *variadic)
                             else {
-                                return Ok(Properties::UNKNOWN);
+                                return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                             };
                             for (actual, input) in oids.iter().zip(mapping) {
                                 let input = usize::from(input);
@@ -2849,7 +2928,7 @@ fn expression_properties(
                                 let expanded = !*variadic && routine.parameter_for_input(input).is_some_and(|parameter| matches!(parameter.mode, crate::storage::RoutineParameterMode::Variadic { .. }));
                                 let target = if expanded {
                                     let ColType::Array(element) = argument.ctype else {
-                                        return Ok(Properties::UNKNOWN);
+                                        return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                                     };
                                     element.element_oid()
                                 } else {
@@ -2858,7 +2937,7 @@ fn expression_properties(
                                         argument.user_type,
                                         txid,
                                     ) else {
-                                        return Ok(Properties::UNKNOWN);
+                                        return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                                     };
                                     target
                                 };
@@ -2884,10 +2963,10 @@ fn expression_properties(
                                     .filter(|(_, parameter)| parameter.mode.is_input())
                                     .nth(input)
                                 else {
-                                    return Ok(Properties::UNKNOWN);
+                                    return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                                 };
                                 let Some(source) = parameter.mode.default_sql() else {
-                                    return Ok(Properties::UNKNOWN);
+                                    return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                                 };
                                 let dependencies =
                                     storage.snapshot_routine_dependencies_for(slot, txid, arena)?;
@@ -2905,7 +2984,7 @@ fn expression_properties(
                                     argument.user_type,
                                     txid,
                                 ) else {
-                                    return Ok(Properties::UNKNOWN);
+                                    return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                                 };
                                 result.include(expression_properties(
                                     default,
@@ -2957,7 +3036,7 @@ fn expression_properties(
                                 args.len(),
                                 *variadic,
                             ) else {
-                                return Ok(Properties::UNKNOWN);
+                                return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                             };
                             if let Some(defaults) = declaration.defaults {
                                 let defaults =
@@ -2998,8 +3077,7 @@ fn expression_properties(
             }
         }
     };
-    properties.include(own);
-    Ok(properties.folded())
+    Ok(NodeProperties::Own(own))
 }
 
 /// PostgreSQL's `CheckMutability` for an index key or predicate: the

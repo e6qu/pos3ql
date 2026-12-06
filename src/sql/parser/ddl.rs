@@ -6505,7 +6505,7 @@ impl<'a> Parser<'a> {
                 self.expect_ident("tables")?;
                 (true, &[][..], &[][..])
             } else {
-                let (tables, schemas) = self.publication_targets(true)?;
+                let (tables, schemas) = self.publication_targets()?;
                 (false, tables, schemas)
             }
         } else {
@@ -6894,14 +6894,14 @@ impl<'a> Parser<'a> {
                     publish_generated_columns,
                 }
             } else {
-                let (tables, schemas) = self.publication_targets(true)?;
+                let (tables, schemas) = self.publication_targets()?;
                 AlterPublicationAction::SetTargets { tables, schemas }
             }
         } else if self.eat_ident("add")? {
-            let (tables, schemas) = self.publication_targets(true)?;
+            let (tables, schemas) = self.publication_targets()?;
             AlterPublicationAction::AddTargets { tables, schemas }
         } else if self.eat_ident("drop")? {
-            let (tables, schemas) = self.publication_targets(false)?;
+            let (tables, schemas) = self.publication_targets()?;
             AlterPublicationAction::DropTargets { tables, schemas }
         } else {
             return Err(self.syntax_error_here());
@@ -6909,9 +6909,11 @@ impl<'a> Parser<'a> {
         Ok(Stmt::AlterPublication { name, action })
     }
 
+    /// A publication's object list. `ALTER PUBLICATION ... DROP` accepts a
+    /// column list and a row filter too; execution refuses them, as
+    /// PostgreSQL's does.
     fn publication_targets(
         &mut self,
-        allow_details: bool,
     ) -> Result<(&'a [PublicationTarget<'a>], &'a [&'a str]), ParseError> {
         let mut tables = ArenaList::new(self.arena);
         let mut schemas = ArenaList::new(self.arena);
@@ -6928,7 +6930,7 @@ impl<'a> Parser<'a> {
                         return Err(self.err_here("ONLY and * cannot be specified together"));
                     }
                     let mut columns = ArenaList::new(self.arena);
-                    if allow_details && self.eat_op("(")? {
+                    if self.eat_op("(")? {
                         loop {
                             let column = self.any_ident("column name")?;
                             self.push(&mut columns, column)?;
@@ -6938,7 +6940,7 @@ impl<'a> Parser<'a> {
                         }
                         self.expect_op(")")?;
                     }
-                    let (filter, filter_text) = if allow_details && self.eat_ident("where")? {
+                    let (filter, filter_text) = if self.eat_ident("where")? {
                         self.expect_op("(")?;
                         let start = self.peek_at;
                         let filter = self.expression(0)?;

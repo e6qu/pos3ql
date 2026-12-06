@@ -120,6 +120,7 @@ enum OwnedInputState {
         bytes: ArenaSliceHandle<u8>,
         next_input: usize,
         next_invocation: usize,
+        next_volatile: Option<usize>,
         next_call: usize,
         replay: Option<ArenaHandle<super::super::super::sequence::StatementReplayCursor>>,
     },
@@ -165,6 +166,7 @@ impl OwnedInputFrame {
                 value,
                 next_input,
                 next_invocation,
+                next_volatile,
                 next_call,
                 replay,
             } => {
@@ -187,6 +189,7 @@ impl OwnedInputFrame {
                     bytes,
                     next_input,
                     next_invocation,
+                    next_volatile,
                     next_call,
                     replay: replay
                         .map(|cursor| arena.retain(*cursor).map_err(|_| full()))
@@ -220,12 +223,14 @@ impl OwnedInputFrame {
                 bytes,
                 next_input,
                 next_invocation,
+                next_volatile,
                 next_call,
                 replay,
             } => InputState::Value {
                 value: InputValue::Retained(bytes),
                 next_input,
                 next_invocation,
+                next_volatile,
                 next_call,
                 replay: replay
                     .map(|handle| {
@@ -294,6 +299,7 @@ mod ownership_tests {
                             value: InputValue::Evaluated(&datum),
                             next_input: 7,
                             next_invocation: 3,
+                            next_volatile: Some(5),
                             next_call: 9,
                             replay: None,
                         },
@@ -323,13 +329,17 @@ mod ownership_tests {
                         value: InputValue::Retained(bytes),
                         next_input,
                         next_invocation,
+                        next_volatile,
                         next_call,
                         replay,
                     } = frame.state
                     else {
                         panic!("input state changed")
                     };
-                    assert_eq!((next_input, next_invocation, next_call), (7, 3, 9));
+                    assert_eq!(
+                        (next_input, next_invocation, next_volatile, next_call),
+                        (7, 3, Some(5), 9)
+                    );
                     assert!(replay.is_none());
                     let bytes = target.retained_slice_mut(bytes).unwrap();
                     assert_eq!(

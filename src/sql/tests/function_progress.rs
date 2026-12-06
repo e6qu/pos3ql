@@ -266,7 +266,7 @@ fn sql_row_callbacks_see_their_parent_write() {
 }
 
 #[test]
-fn sql_result_restarts_reject_unowned_volatile_values_and_keep_owned_arguments() {
+fn sql_result_restarts_keep_volatile_values_and_owned_arguments() {
     for (label, ctype, value) in [
         ("random", "double precision", "random()"),
         ("clock", "timestamp with time zone", "clock_timestamp()"),
@@ -283,28 +283,30 @@ fn sql_result_restarts_reject_unowned_volatile_values_and_keep_owned_arguments()
                 INSERT INTO nonce_audit VALUES(0); SELECT {value} $$; \
             CREATE FUNCTION owned_nonce(p {ctype}) RETURNS checked_nonce LANGUAGE SQL AS $$ \
                 INSERT INTO nonce_audit VALUES(1); SELECT p $$"),true);
-        let error = writer.execute(&mut engine, "SELECT * FROM unowned_nonce()", true);
+        // The domain check's PL/pgSQL call runs the statement again, which
+        // keeps the value it computed: the value is the one the seed gives.
+        let seeded =
+            |writer: &mut ConfiguredTransactionSession, engine: &mut Engine, query: &str| {
+                data_rows(&writer.success(engine, &format!("SELECT setseed(0.5); {query}"), true))
+            };
+        let nonce = seeded(&mut writer, &mut engine, "SELECT * FROM unowned_nonce()");
+        assert_eq!(nonce.len(), 2, "{label}: {nonce:?}");
+        if label == "random" {
+            assert_eq!(nonce, seeded(&mut writer, &mut engine, "SELECT random()"));
+        }
         assert_eq!(
-            error_sqlstates(&error),
-            ["0A000"],
-            "{label}: {}",
-            String::from_utf8_lossy(&error)
-        );
-        assert!(
-            String::from_utf8_lossy(&error)
-                .contains("expression restart requires owned volatile values")
-        );
-        assert_eq!(
-            data_rows(&writer.success(&mut engine, "SELECT count(*) FROM nonce_audit", true)),
+            data_rows(&writer.success(&mut engine, "SELECT n FROM nonce_audit", true)),
             ["0"]
         );
         assert_eq!(
             data_rows(&writer.success(
                 &mut engine,
-                &format!("SELECT owned_nonce({value}) IS NOT NULL; SELECT n FROM nonce_audit"),
+                &format!(
+                    "SELECT owned_nonce({value}) IS NOT NULL; SELECT n FROM nonce_audit ORDER BY n"
+                ),
                 true
             )),
-            ["t", "1"]
+            ["t", "0", "1"]
         );
         drop((writer, engine));
         std::fs::remove_dir_all(config.data_dir).unwrap();

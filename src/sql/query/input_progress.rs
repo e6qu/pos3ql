@@ -278,6 +278,7 @@ enum InputState<'a> {
         value: InputValue<'a>,
         next_input: usize,
         next_invocation: usize,
+        next_volatile: Option<usize>,
         next_call: usize,
         replay: Option<&'a super::super::sequence::StatementReplayCursor>,
     },
@@ -463,6 +464,11 @@ struct InputAttempt<'statement, 'query> {
     registry: &'query RoutineInputs,
     owner: &'statement Arena,
     invocation: &'query Cell<usize>,
+    /// Where the statement's next kept volatile value is read or kept. A
+    /// frame records it only while the statement keeps such values: a
+    /// replayed input then skips the values computed while preparing it.
+    kept: &'query RefCell<super::statement_events::KeptVolatileValues>,
+    keeps: &'query Cell<bool>,
     arena: &'query Arena,
     next: Cell<usize>,
     frames: RefCell<ArenaList<'query, AttemptFrame<'query>>>,
@@ -582,6 +588,7 @@ impl<'statement: 'query, 'query> InputAttempt<'statement, 'query> {
                 value,
                 next_input,
                 next_invocation,
+                next_volatile,
                 next_call,
                 replay,
             } => {
@@ -593,6 +600,9 @@ impl<'statement: 'query, 'query> InputAttempt<'statement, 'query> {
                 )?;
                 self.next.set(next_input);
                 self.invocation.set(next_invocation);
+                if let Some(next_volatile) = next_volatile {
+                    self.kept.borrow_mut().seek(next_volatile);
+                }
                 self.registry.next.set(next_call);
                 let value = match value {
                     InputValue::Retained(handle) => {
@@ -627,6 +637,7 @@ impl<'statement: 'query, 'query> InputAttempt<'statement, 'query> {
             value: InputValue::Evaluated(self.arena.alloc(result).map_err(|_| full())?),
             next_input: self.next.get(),
             next_invocation: self.invocation.get(),
+            next_volatile: self.keeps.get().then(|| self.kept.borrow().position()),
             next_call: self.registry.next.get(),
             replay,
         };
@@ -1055,6 +1066,8 @@ pub(crate) fn call<T>(
             registry,
             owner: statement_arena,
             invocation: &invocations.next,
+            kept: &invocations.volatile,
+            keeps: &invocations.keeps_volatile,
             arena,
             next: Cell::new(0),
             frames: RefCell::new(frames),
@@ -1476,6 +1489,7 @@ mod tests {
                                 value: InputValue::Evaluated(datum),
                                 next_input: 8,
                                 next_invocation: 9,
+                                next_volatile: None,
                                 next_call: 10,
                                 replay: Some(
                                     scratch
@@ -1559,6 +1573,7 @@ mod tests {
                     value: InputValue::Retained(handle),
                     next_input: 8,
                     next_invocation: 9,
+                    next_volatile: None,
                     next_call: 10,
                     replay,
                 } = frame.state
@@ -1673,6 +1688,7 @@ mod tests {
                             value: InputValue::Evaluated(&datum),
                             next_input: 1,
                             next_invocation: 0,
+                            next_volatile: None,
                             next_call: 0,
                             replay: None
                         },
@@ -1706,6 +1722,8 @@ mod tests {
                 registry: &invocations.inputs,
                 owner: &other,
                 invocation: &invocations.next,
+                kept: &invocations.volatile,
+                keeps: &invocations.keeps_volatile,
                 arena: &other,
                 next: Cell::new(0),
                 frames: RefCell::new(frames),

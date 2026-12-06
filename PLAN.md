@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 10 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 13 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -482,6 +482,35 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   those keys today, so `ON CONFLICT` and the write checks read every row and
   call the key and predicate functions of rows PostgreSQL's index never
   returns.
+- [x] An `ALTER TABLE` rewrite computes each row's volatile value once
+  (`random()`, `clock_timestamp()`, `gen_random_uuid()` in a default or
+  `USING`), also when a PL/pgSQL index key or default makes the statement
+  run again, which failed with `0A000` (`expression restart requires owned
+  volatile values`); `random()` after `setseed` gives PostgreSQL's values.
+  The writes of PL/pgSQL calls a utility statement made before it ran again
+  are kept (they were rolled back). `table_rewrite` fires where and why
+  PostgreSQL rewrites: a new column with a volatile default, a stored
+  generated, identity or `serial` column or a domain with constraints (2),
+  a retype changing stored values (4), a persistence change (1), another
+  access method (8), ORed, for each partition and inheritance child, after
+  the subcommands are checked; `ddl_command_start` fires once per
+  statement, before the calls its attempts make. A `USING` naming a missing
+  column fails before the rewrite, at the column. Adding or renaming to an
+  existing column names its relation (1123).
+- [x] A statement that runs again for a PL/pgSQL call (an index key, a
+  default, a select list) after computing volatile values (`random()`,
+  `clock_timestamp()`) no longer raises `0A000` (`expression restart requires
+  owned volatile values`) when no routine that ran could have read them: it
+  runs again from the session's generator state before the first of them,
+  keeping each value from then on, so every value is computed once and
+  `setseed` gives PostgreSQL's values (`INSERT INTO t (a) VALUES (1), (2)`
+  with a `random()` default and a PL/pgSQL key, `CREATE TABLE AS SELECT
+  random(), f(a)`). Fixture 1121.
+- [ ] A utility statement a routine body runs (`DO $$ BEGIN ALTER TABLE t
+  ...; END $$`, `CREATE INDEX` alike) whose index key calls a PL/pgSQL
+  function raises `0A000` (`PL/pgSQL functions require a resumable query
+  executor`); its `table_rewrite` triggers fire before it runs, for every
+  table it rewrites.
 
 **Messages, notices and positions:**
 
@@ -519,6 +548,22 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   indexed column computes its keys, as PostgreSQL does when the row's page
   has no room for a HOT update (page fill is pos3ql's own); and `CLUSTER`
   runs no sort comparisons through the key function, as its sort is internal.
+- [ ] An `ALTER TABLE` PostgreSQL does not rewrite (`ADD COLUMN c int DEFAULT
+  5`, `DROP COLUMN`, a binary-coercible retype) computes no index key there,
+  but pos3ql rewrites the rows itself and rebuilds each value binding, which
+  computes every expression key once. The rows keep their identifiers and
+  indexed values, so the bindings can be kept: the pending table definition
+  must record that its rewrite kept the indexed values, and binding
+  preparation and row publication must then reuse each binding whose
+  columns are unchanged.
+- [ ] A volatile built-in evaluated while a routine call's inputs are
+  prepared (`round(random()::numeric, 6)` beside a PL/pgSQL `f(a)` in a
+  select list) is computed again each time the statement runs again, so
+  after `setseed` its values differ from PostgreSQL's. The input log keeps a
+  value only for the call an attempt stops in, and replays it whole, skipping
+  every value computed while preparing it; the log must record which of
+  those values a replayed input stands for, so the statement can keep the
+  others and restore the generator around them.
 - [ ] A unique violation on an expression key computes the existing row's key
   once to confirm the match, where PostgreSQL compares the key stored in its
   index: value bindings keep key hashes, not keys. Storing the expression keys

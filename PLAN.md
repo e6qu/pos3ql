@@ -557,6 +557,21 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   memtable entry and checkpoint image) so that checkpoints, spilled-row
   reads, recovery and unique-violation checks read them rather than
   computing them again.
+- [x] Publications check the replica identity as a statement runs, as
+  PostgreSQL's `CheckCmdReplicaIdentity` does: `UPDATE` or `DELETE` of a
+  published table without one fails with `55000` (`cannot update table "t"
+  because it does not have a replica identity and publishes updates`), and a
+  row filter, column list or stored generated column the identity does not
+  cover with `42P10` and PostgreSQL's detail; `MERGE` checks each kind of
+  change its actions make, `ON CONFLICT DO UPDATE` each partition a row is
+  routed to, and replication apply its target. `CREATE` and `ALTER
+  PUBLICATION` accept such definitions, as PostgreSQL does, in its order of
+  checks and messages; a row filter is coerced to boolean, then refused for
+  user-defined types, mutable or user-defined functions and other nodes
+  PostgreSQL refuses, positioned at the node. Dropping a replica identity
+  index is allowed. `information_schema` in `FOR TABLES IN SCHEMA` is
+  refused with `0A000`, as pos3ql cannot store built-in schema membership.
+  Fixture 1125.
 - [x] Index, exclusion constraint, `CHECK`, policy, rule and trigger `WHEN`
   conditions are coerced to boolean as PostgreSQL's `coerce_to_boolean`
   does: another type fails with `argument of WHERE must be type boolean, not
@@ -1329,6 +1344,10 @@ describes current behavior.
   function fails with `0A000` today.
 - [ ] Renaming or moving a built-in function changes its catalog entry: every
   built-in name lookup consults a renamed or moved row.
+- [ ] `CREATE PUBLICATION ... FOR TABLES IN SCHEMA information_schema`
+  (and `ALTER PUBLICATION ... ADD`) fails with `0A000`: publication schema
+  membership is stored only for user schemas, so a built-in schema it may
+  name needs a stored identity there.
 
 **Joins and plans**
 

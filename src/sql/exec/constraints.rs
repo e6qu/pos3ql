@@ -928,7 +928,13 @@ pub(crate) fn exclusion_predicate_holds(
         alias: None,
     };
     Ok(matches!(
-        eval_full(predicate, arena, &[], &context, &hooks)?,
+        crate::sql::query::index_key_calls::evaluating_key(|| eval_full(
+            predicate,
+            arena,
+            &[],
+            &context,
+            &hooks
+        ))?,
         Datum::Bool(true)
     ))
 }
@@ -1034,6 +1040,14 @@ impl<'e, 'a> ExclusionScan<'e, 'a> {
             }
         }
         Ok(scan)
+    }
+
+    /// The constraint's expression elements.
+    pub(crate) fn expressions(&self) -> impl Iterator<Item = &'a Expr<'a>> + '_ {
+        self.expressions[..self.exclusion.len()]
+            .iter()
+            .flatten()
+            .copied()
     }
 
     /// `row`'s element values, in the order `def` lays out its columns.
@@ -1480,7 +1494,7 @@ pub(crate) fn index_key_values<'a>(
     for (position, expression) in expressions.iter().enumerate() {
         keys[position] = match expression {
             Some(expression) => {
-                crate::sql::query::index_key_calls::at_key_position(position as u8, || {
+                crate::sql::query::index_key_calls::evaluating_key(|| {
                     eval_full(
                         expression,
                         arena,
@@ -1824,26 +1838,21 @@ impl<'i, 'a> EvaluatedIndexKey<'i, 'a> {
         row: &[Datum<'a>],
         arena: &'a Arena,
     ) -> Result<Option<[Datum<'a>; crate::storage::MAX_INDEX_COLS]>, SqlError> {
-        // The calls are kept under the index, so its build and the row's
-        // storage write repeat none of them.
-        let name = self.index.name_for(txid);
-        crate::sql::query::index_key_calls::with_key_index(name.as_str(), || {
-            if let Some(predicate) = self.predicate
-                && !index_predicate_matches(storage, txid, def, row, predicate, arena)?
-            {
-                return Ok(None);
-            }
-            index_key_values(
-                storage,
-                txid,
-                def,
-                row,
-                self.columns(),
-                self.expressions(),
-                arena,
-            )
-            .map(Some)
-        })
+        if let Some(predicate) = self.predicate
+            && !index_predicate_matches(storage, txid, def, row, predicate, arena)?
+        {
+            return Ok(None);
+        }
+        index_key_values(
+            storage,
+            txid,
+            def,
+            row,
+            self.columns(),
+            self.expressions(),
+            arena,
+        )
+        .map(Some)
     }
 }
 
@@ -2283,23 +2292,20 @@ pub(crate) fn index_predicate_matches(
         catalog: Some(&catalog),
         ..crate::sql::eval::NO_HOOKS
     };
-    let matched = crate::sql::query::index_key_calls::at_key_position(
-        crate::sql::query::index_key_calls::KeySite::PREDICATE,
-        || {
-            eval_full(
-                predicate,
-                arena,
-                crate::sql::eval::NO_PARAMS,
-                &RowCtx {
-                    table_oid: None,
-                    def: crate::storage::RelationDefinition::from_definition(def),
-                    values,
-                    alias: None,
-                },
-                &hooks,
-            )
-        },
-    )?;
+    let matched = crate::sql::query::index_key_calls::evaluating_key(|| {
+        eval_full(
+            predicate,
+            arena,
+            crate::sql::eval::NO_PARAMS,
+            &RowCtx {
+                table_oid: None,
+                def: crate::storage::RelationDefinition::from_definition(def),
+                values,
+                alias: None,
+            },
+            &hooks,
+        )
+    })?;
     match matched {
         Datum::Bool(value) => Ok(value),
         Datum::Null => Ok(false),
@@ -3011,8 +3017,6 @@ fn check_index_tuple_sizes_inner(
                 )
             })? as u16;
         }
-        let index_name = index.name_for(txid);
-        let index_oid = index_name.as_str();
         if let Some(source) = index.predicate {
             let predicate = super::expression_bindings::bound_index_expression(
                 source.as_str(),
@@ -3022,9 +3026,7 @@ fn check_index_tuple_sizes_inner(
                 txid,
                 arena,
             )?;
-            if !crate::sql::query::index_key_calls::with_key_index(index_oid, || {
-                index_predicate_matches(storage, txid, def, values, predicate, arena)
-            })? {
+            if !index_predicate_matches(storage, txid, def, values, predicate, arena)? {
                 continue;
             }
         }
@@ -3041,17 +3043,15 @@ fn check_index_tuple_sizes_inner(
                 )?);
             }
         }
-        let key = crate::sql::query::index_key_calls::with_key_index(index_oid, || {
-            index_key_values(
-                storage,
-                txid,
-                def,
-                values,
-                &columns[..index.n_cols],
-                &expressions[..index.n_cols],
-                arena,
-            )
-        })?;
+        let key = index_key_values(
+            storage,
+            txid,
+            def,
+            values,
+            &columns[..index.n_cols],
+            &expressions[..index.n_cols],
+            arena,
+        )?;
         if index.method == crate::sql::ast::IndexAccessMethod::Btree {
             // A btree entry holds its key, then its included columns.
             let width = index.n_cols + index.n_include_cols;
@@ -3071,7 +3071,7 @@ fn check_index_tuple_sizes_inner(
                 storage,
                 table_slot,
                 def,
-                index_name.as_str(),
+                index.name_for(txid).as_str(),
                 &entry[..width],
                 &hints[..width],
                 heap,
@@ -3445,11 +3445,6 @@ pub(crate) fn enforce_row_keys(
     checks: &ParsedChecks,
     arena: &Arena,
 ) -> Result<(), SqlError> {
-    // The row's keys are evaluated here and again by its storage write, both
-    // under its identifier, so the later evaluations repeat no call.
-    let _key_row = row
-        .stored()
-        .map(crate::sql::query::index_key_calls::KeyRow::enter);
     check_index_tuple_sizes(
         storage,
         def,

@@ -1277,9 +1277,20 @@ impl Context<'_> {
             return self.array(items, Some(member), output);
         }
         let natural = self.type_of(expression)?;
+        // A domain value reaches its base type by an implicit relabeling,
+        // which PostgreSQL does not print.
+        let relabeled = |natural: i32, expected: i32| {
+            self.storage
+                .domain_base_type_for_oid(natural, self.txid)
+                .is_some_and(|base| base.oid() == expected)
+        };
         match (natural, expected) {
             // A row is a `record` without a coercion.
-            (Some(natural), Some(expected)) if natural != expected && expected != oid::RECORD => {
+            (Some(natural), Some(expected))
+                if natural != expected
+                    && expected != oid::RECORD
+                    && !relabeled(natural, expected) =>
+            {
                 if self.folded
                     && let Some(text) = numeric_literal_text(expression)
                     && let Some(ctype) = ColType::from_oid(expected)

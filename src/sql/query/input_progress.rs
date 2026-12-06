@@ -271,6 +271,18 @@ enum InputValue<'a> {
     Retained(crate::mem::arena::ArenaSliceHandle<u8>),
 }
 
+/// Where a replayed input leaves the statement's volatile values: the
+/// position of its next kept value, when the statement kept the values the
+/// input's evaluation computed, or else the generator state after an
+/// evaluation that drew from it. Most inputs draw nothing, so the state is
+/// kept outside the frame list.
+#[derive(Clone, Copy)]
+enum InputVolatile<'a> {
+    Untouched,
+    Kept(usize),
+    Drawn(&'a crate::sql::guc::PrngState),
+}
+
 #[derive(Clone, Copy)]
 enum InputState<'a> {
     Pending,
@@ -278,7 +290,7 @@ enum InputState<'a> {
         value: InputValue<'a>,
         next_input: usize,
         next_invocation: usize,
-        next_volatile: Option<usize>,
+        next_volatile: InputVolatile<'a>,
         next_call: usize,
         replay: Option<&'a super::super::sequence::StatementReplayCursor>,
     },
@@ -460,6 +472,11 @@ impl RoutineInputs {
     }
 }
 
+/// The session's generator state, when a session is active.
+fn active_random_state() -> Option<crate::sql::guc::PrngState> {
+    crate::sql::guc::with_active_state(|guc| Ok(guc.random_state())).ok()
+}
+
 struct InputAttempt<'statement, 'query> {
     registry: &'query RoutineInputs,
     owner: &'statement Arena,
@@ -469,6 +486,9 @@ struct InputAttempt<'statement, 'query> {
     /// replayed input then skips the values computed while preparing it.
     kept: &'query RefCell<super::statement_events::KeptVolatileValues>,
     keeps: &'query Cell<bool>,
+    /// The generator was restored for values computed again, and no routine
+    /// has run since.
+    restored_random: &'query Cell<bool>,
     arena: &'query Arena,
     next: Cell<usize>,
     frames: RefCell<ArenaList<'query, AttemptFrame<'query>>>,
@@ -600,8 +620,21 @@ impl<'statement: 'query, 'query> InputAttempt<'statement, 'query> {
                 )?;
                 self.next.set(next_input);
                 self.invocation.set(next_invocation);
-                if let Some(next_volatile) = next_volatile {
-                    self.kept.borrow_mut().seek(next_volatile);
+                match next_volatile {
+                    InputVolatile::Untouched => {}
+                    InputVolatile::Kept(position) => self.kept.borrow_mut().seek(position),
+                    // The attempt after the statement began keeping its
+                    // values runs from the generator state before them; a
+                    // replayed input stands for the draws its evaluation
+                    // made then.
+                    InputVolatile::Drawn(state) => {
+                        if self.restored_random.get() {
+                            crate::sql::guc::with_active_state(|guc| {
+                                guc.restore_random_state(*state);
+                                Ok(())
+                            })?;
+                        }
+                    }
                 }
                 self.registry.next.set(next_call);
                 let value = match value {
@@ -624,6 +657,7 @@ impl<'statement: 'query, 'query> InputAttempt<'statement, 'query> {
         }
         // A nested expression may append frames; never hold a borrow across it.
         let before = super::super::sequence::begin_replay_cursor()?;
+        let random_before = active_random_state();
         let result = evaluate()?;
         let replay = super::super::sequence::finish_replay_cursor(before, self.arena)?;
         // Ordinary arguments without a replay context need no cursor payload.
@@ -637,7 +671,16 @@ impl<'statement: 'query, 'query> InputAttempt<'statement, 'query> {
             value: InputValue::Evaluated(self.arena.alloc(result).map_err(|_| full())?),
             next_input: self.next.get(),
             next_invocation: self.invocation.get(),
-            next_volatile: self.keeps.get().then(|| self.kept.borrow().position()),
+            next_volatile: if self.keeps.get() {
+                InputVolatile::Kept(self.kept.borrow().position())
+            } else {
+                match active_random_state() {
+                    Some(after) if Some(after) != random_before => {
+                        InputVolatile::Drawn(self.arena.alloc(after).map_err(|_| full())?)
+                    }
+                    _ => InputVolatile::Untouched,
+                }
+            },
             next_call: self.registry.next.get(),
             replay,
         };
@@ -1068,6 +1111,7 @@ pub(crate) fn call<T>(
             invocation: &invocations.next,
             kept: &invocations.volatile,
             keeps: &invocations.keeps_volatile,
+            restored_random: &invocations.restored_random,
             arena,
             next: Cell::new(0),
             frames: RefCell::new(frames),
@@ -1489,7 +1533,7 @@ mod tests {
                                 value: InputValue::Evaluated(datum),
                                 next_input: 8,
                                 next_invocation: 9,
-                                next_volatile: None,
+                                next_volatile: InputVolatile::Untouched,
                                 next_call: 10,
                                 replay: Some(
                                     scratch
@@ -1573,7 +1617,7 @@ mod tests {
                     value: InputValue::Retained(handle),
                     next_input: 8,
                     next_invocation: 9,
-                    next_volatile: None,
+                    next_volatile: InputVolatile::Untouched,
                     next_call: 10,
                     replay,
                 } = frame.state
@@ -1688,7 +1732,7 @@ mod tests {
                             value: InputValue::Evaluated(&datum),
                             next_input: 1,
                             next_invocation: 0,
-                            next_volatile: None,
+                            next_volatile: InputVolatile::Untouched,
                             next_call: 0,
                             replay: None
                         },
@@ -1724,6 +1768,7 @@ mod tests {
                 invocation: &invocations.next,
                 kept: &invocations.volatile,
                 keeps: &invocations.keeps_volatile,
+                restored_random: &invocations.restored_random,
                 arena: &other,
                 next: Cell::new(0),
                 frames: RefCell::new(frames),

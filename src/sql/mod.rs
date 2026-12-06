@@ -25887,15 +25887,9 @@ impl Engine {
             )
         };
         let result = match result {
-            Ok(Ok(())) if txn.touched().len() > touched_before => self.prepare_statement_row_keys(
-                touched_before,
-                arena,
-                txn,
-                sqlprep,
-                cursors,
-                guc,
-                responder,
-            ),
+            Ok(Ok(())) if txn.touched().len() > touched_before => {
+                Ok(self.prepare_statement_row_keys(touched_before, txn))
+            }
             other => other,
         };
         if reset_workspace
@@ -25976,140 +25970,18 @@ impl Engine {
 
     /// Prepares, as the statement that wrote them ends, the index keys of the
     /// rows it touched in tables with expression or partial indexes, which
-    /// PostgreSQL computes as each row is stored. A routine such a key calls
-    /// that needs the engine (a PL/pgSQL function) runs here, one row at a
-    /// time, and the row's keys are prepared again replaying its results;
-    /// commit then publishes the prepared keys.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "key preparation forwards the statement's execution services"
-    )]
-    fn prepare_statement_row_keys(
-        &mut self,
-        from: usize,
-        arena: &Arena,
-        txn: &mut TxnState,
-        sqlprep: &mut SqlPreparedPool,
-        cursors: &mut cursor::CursorPool,
-        guc: &GucState,
-        responder: &mut Responder,
-    ) -> Result<Result<(), SqlError>, WireFull> {
+    /// PostgreSQL computes as each row is stored; commit then publishes them.
+    fn prepare_statement_row_keys(&self, from: usize, txn: &TxnState) -> Result<(), SqlError> {
         for at in from..txn.touched().len() {
             let (table, rowid, _) = txn.touched()[at];
             let table = table as usize;
-            if !self.shared.storage.has_computed_index_keys(table, txn.txid) {
-                continue;
-            }
-            let invocations = query::RoutineInvocationState::for_engine_calls(arena);
-            loop {
-                invocations.begin_attempt();
-                let prepared = query::with_routine_invocation_scope(
-                    Some(query::RoutineInvocationContext::new(&invocations, arena)),
-                    || {
-                        self.shared
-                            .storage
-                            .prepare_commit_row_keys(txn.txid, core::iter::once((table, rowid)))
-                    },
-                );
-                // Index key calls collected by the attempt run first; the
-                // attempt read placeholders in their place, so the keys it
-                // prepared from them are prepared again.
-                if invocations.has_collected_key_calls() {
-                    let _ = invocations.take_pending();
-                    let _ = invocations.take_pending_replay();
-                    self.shared
-                        .storage
-                        .discard_prepared_row_keys(table, rowid, txn.txid);
-                    if let Err(error) = self.run_index_key_calls(
-                        &invocations,
-                        arena,
-                        txn,
-                        sqlprep,
-                        cursors,
-                        guc,
-                        responder,
-                    )? {
-                        return Ok(Err(error));
-                    }
-                    continue;
-                }
-                match prepared {
-                    Ok(()) => break,
-                    Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => {
-                        let Some(pending) = invocations.take_pending() else {
-                            return Ok(Err(sql_err!(
-                                sqlstate::INTERNAL_ERROR,
-                                "index key preparation yielded without a pending call"
-                            )));
-                        };
-                        if let Err(error) = self.complete_pending_routine(
-                            pending,
-                            &invocations,
-                            arena,
-                            arena,
-                            txn,
-                            sqlprep,
-                            cursors,
-                            guc,
-                            responder,
-                        )? {
-                            return Ok(Err(error));
-                        }
-                    }
-                    Err(error) => return Ok(Err(error)),
-                }
+            if self.shared.storage.has_computed_index_keys(table, txn.txid) {
+                self.shared
+                    .storage
+                    .prepare_commit_row_keys(txn.txid, core::iter::once((table, rowid)))?;
             }
         }
-        Ok(Ok(()))
-    }
-
-    /// Runs the index key calls an attempt collected, in their order, each
-    /// under the restricted search path when a maintenance operation made
-    /// it; their results are kept by key site for the next attempt.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the calls forward the statement's execution services"
-    )]
-    fn run_index_key_calls(
-        &mut self,
-        invocations: &query::RoutineInvocationState,
-        arena: &Arena,
-        txn: &mut TxnState,
-        sqlprep: &mut SqlPreparedPool,
-        cursors: &mut cursor::CursorPool,
-        guc: &GucState,
-        responder: &mut Responder,
-    ) -> Result<Result<(), SqlError>, WireFull> {
-        loop {
-            let call = match invocations.next_key_call(arena) {
-                Ok(Some(call)) => call,
-                Ok(None) => return Ok(Ok(())),
-                Err(error) => return Ok(Err(error)),
-            };
-            let maintenance = if call.restricted {
-                match exec::MaintenancePath::enter(&self.shared.storage, txn.txid) {
-                    Ok(scope) => Some(scope),
-                    Err(error) => return Ok(Err(error)),
-                }
-            } else {
-                None
-            };
-            let completed = self.complete_pending_routine(
-                call.pending,
-                invocations,
-                arena,
-                arena,
-                txn,
-                sqlprep,
-                cursors,
-                guc,
-                responder,
-            )?;
-            drop(maintenance);
-            if let Err(error) = completed {
-                return Ok(Err(error));
-            }
-        }
+        Ok(())
     }
 
     /// Whether a `table_rewrite` event trigger fires for `statement`.
@@ -26301,31 +26173,6 @@ impl Engine {
                     }))
                 },
             )?;
-            // Index key calls the attempt collected run before anything
-            // else it raised or pended: its keys read placeholders for them.
-            if invocations.has_collected_key_calls() {
-                let _ = invocations.take_pending();
-                let _ = invocations.take_pending_replay();
-                let _ = invocations.take_pending_restricted();
-                if let Err(error) = responder.restart_attempt(output_mark) {
-                    return Ok(Err(error));
-                }
-                if txn.owns_statement_mark(mark) {
-                    self.rollback_waiting_statement(txn, mark);
-                }
-                if let Err(error) = self.run_index_key_calls(
-                    &invocations,
-                    arena,
-                    txn,
-                    sqlprep,
-                    cursors,
-                    guc,
-                    responder,
-                )? {
-                    return Ok(Err(error));
-                }
-                continue;
-            }
             let Err(error) = outcome else {
                 return Ok(outcome);
             };

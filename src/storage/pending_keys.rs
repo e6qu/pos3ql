@@ -655,20 +655,15 @@ impl Storage {
         let mark = arena.mark();
         let result = match key {
             EvaluatedKey::Index(created_at) => match selection.find_index(self, created_at)? {
-                Some(index) => {
-                    let name = index.name_for(transaction);
-                    crate::sql::query::index_key_calls::with_key_index(name.as_str(), || {
-                        crate::sql::exec::constraints::unique_index_entry_hash(
-                            self,
-                            transaction,
-                            definition,
-                            &index,
-                            values,
-                            &arena,
-                        )
-                    })
-                    .map(Some)
-                }
+                Some(index) => crate::sql::exec::constraints::unique_index_entry_hash(
+                    self,
+                    transaction,
+                    definition,
+                    &index,
+                    values,
+                    &arena,
+                )
+                .map(Some),
                 None => Ok(None),
             },
             EvaluatedKey::Exclusion(name) => {

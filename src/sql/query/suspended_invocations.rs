@@ -121,6 +121,7 @@ impl RoutineInvocationState {
         let output = Self::new(target, self.execution);
         output.unowned_values.set(self.unowned_values.get());
         output.keeps_volatile.set(self.keeps_volatile.get());
+        output.restored_random.set(self.restored_random.get());
         output.statement_random.set(self.statement_random.get());
         *output.volatile.borrow_mut() = self.volatile.borrow().relocate(source, target)?;
         output.next.set(self.next.get());

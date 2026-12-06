@@ -2168,11 +2168,6 @@ pub(crate) struct RoutineInvocationState {
     /// Only calls that need the engine (PL/pgSQL bodies) go through this
     /// log; a utility statement runs other routines where it evaluates.
     engine_calls_only: bool,
-    /// Engine calls made while evaluating index keys, kept by key site.
-    key_calls: Cell<index_key_calls::KeyCalls>,
-    /// The engine is running a collected index key call, whose result
-    /// goes to [`Self::key_calls`].
-    completing_key_call: Cell<bool>,
     /// Where the first trigger firing that ran without the engine and
     /// changed the transaction started, since the attempt or its current
     /// row began. A later call in the row must not run after a rollback that
@@ -2188,6 +2183,10 @@ pub(crate) struct RoutineInvocationState {
     /// The attempts keep each volatile built-in value, since one ran again
     /// after computing values it did not keep.
     keeps_volatile: Cell<bool>,
+    /// The session's generator was restored to run the statement again, and
+    /// no routine has run since: replayed inputs restore the generator past
+    /// the draws they stand for.
+    restored_random: Cell<bool>,
     /// The session's random generator before the first volatile value the
     /// statement computed without keeping it.
     statement_random: Cell<Option<crate::sql::guc::PrngState>>,
@@ -2643,7 +2642,8 @@ pub(crate) fn with_active_routine_invocations<R>(
 }
 
 /// Whether the running statement replays its routine calls by their order
-/// (a data-changing statement), not by index key site.
+/// (a data-changing statement), not only the engine calls of a utility
+/// statement.
 pub(crate) fn routine_calls_replay_by_order() -> bool {
     with_active_routine_invocations(|active| {
         active.is_some_and(|(invocations, _)| !invocations.engine_calls_only)
@@ -2881,13 +2881,12 @@ impl RoutineInvocationState {
             foreign: Cell::new(None),
             pending_restricted: Cell::new(false),
             engine_calls_only: false,
-            key_calls: Cell::new(index_key_calls::KeyCalls::new()),
-            completing_key_call: Cell::new(false),
             inline_firing: Cell::new(None),
             engine_firing: Cell::new(None),
             events: Cell::new(statement_events::EventFirings::UNARMED),
             volatile: RefCell::new(statement_events::KeptVolatileValues::new()),
             keeps_volatile: Cell::new(false),
+            restored_random: Cell::new(false),
             statement_random: Cell::new(None),
         }
     }
@@ -2901,8 +2900,12 @@ impl RoutineInvocationState {
         }
     }
 
+    /// Whether a call of `routine` goes through this state. An index key
+    /// evaluates its SQL functions directly, as it does outside statements,
+    /// so a key is the same wherever it is computed.
     fn resolves(&self, routine: &crate::storage::RoutineDef) -> bool {
-        !self.engine_calls_only || routine.language == crate::storage::RoutineLanguage::PlPgSql
+        (!self.engine_calls_only && !index_key_calls::evaluating_key_now())
+            || routine.language == crate::storage::RoutineLanguage::PlPgSql
     }
 
     /// Holds the statement's output until it completes: a data-modifying
@@ -3291,6 +3294,7 @@ impl RoutineInvocationState {
     /// may have read a value no log keeps refuses.
     pub(crate) fn require_replay(&self) -> Result<Replay, SqlError> {
         let Some(unowned_at) = self.unowned_values.get() else {
+            self.restored_random.set(false);
             return Ok(Replay::Run);
         };
         // Every routine that ran was reached before the first such value, so
@@ -3300,6 +3304,7 @@ impl RoutineInvocationState {
             && self.results.borrow().len() <= unowned_at
         {
             self.keeps_volatile.set(true);
+            self.restored_random.set(true);
             self.unowned_values.set(None);
             return Ok(Replay::KeepingVolatileValues { random });
         }
@@ -3310,7 +3315,6 @@ impl RoutineInvocationState {
     }
 
     pub(crate) fn begin_attempt(&self) {
-        self.begin_key_attempt();
         self.begin_statement_events_attempt();
         let first = self.first.get();
         self.begin_volatile_values();
@@ -3359,35 +3363,7 @@ impl RoutineInvocationState {
                 argument_count: arguments.len(),
             })
         };
-        match self.key_call(statement_arena, pending)? {
-            index_key_calls::KeyCall::Unkeyed => {}
-            index_key_calls::KeyCall::Kept(value) => {
-                return Ok(Some(value.scalar(statement_arena, query_arena)?));
-            }
-            index_key_calls::KeyCall::Placeholder => {
-                return Ok(Some(Datum::Null));
-            }
-            index_key_calls::KeyCall::Repeat(ordinal) => {
-                if ordinal >= self.results.borrow().len() {
-                    return Err(sql_err!(
-                        sqlstate::INTERNAL_ERROR,
-                        "an index key repeated a call that has no result"
-                    ));
-                }
-                let saved = invocation_results::result_at(
-                    &self.results.borrow(),
-                    statement_arena,
-                    ordinal,
-                )?;
-                let OwnedRoutineResult::Scalar(value) = saved.value else {
-                    return Err(sql_err!(
-                        sqlstate::INTERNAL_ERROR,
-                        "an index key call changed from a table source to a scalar expression"
-                    ));
-                };
-                return value.scalar(statement_arena, query_arena).map(Some);
-            }
-        }
+        index_key_calls::refuse_key_call(routine)?;
         let ordinal = self.next.get();
         self.next.set(ordinal + 1);
         if ordinal < self.results.borrow().len() {
@@ -3633,18 +3609,6 @@ impl RoutineInvocationState {
     ) -> Result<(), SqlError> {
         self.require_arena(arena)?;
         value.validate(arena)?;
-        if self.completing_key_call.get() {
-            let OwnedRoutineResult::Scalar(value) = value else {
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "an index key call returned rows"
-                ));
-            };
-            let mut calls = self.key_calls.get();
-            calls.complete_collected(arena, value)?;
-            self.key_calls.set(calls);
-            return Ok(());
-        }
         let replay = super::sequence::finish_replay_cursor(self.pending_replay.take(), scratch)?;
         self.results
             .borrow_mut()
@@ -4121,6 +4085,16 @@ pub(crate) enum RoutineProgramAccess {
     ReadOnly,
     Sequences,
     Engine,
+}
+
+/// Whether an SQL function's statement runs only on the routine engine: one
+/// that is not a query, or a query with a data-modifying `WITH`.
+pub(crate) fn statement_needs_engine(statement: &Stmt<'_>) -> bool {
+    match statement {
+        Stmt::Select(select) => select.with.iter().any(|cte| cte.dml.is_some()),
+        Stmt::SetQuery(query) => query.with.iter().any(|cte| cte.dml.is_some()),
+        _ => true,
+    }
 }
 
 pub(crate) fn routine_program_access(program: &RoutineFunctionProgram<'_>) -> RoutineProgramAccess {

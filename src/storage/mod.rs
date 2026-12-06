@@ -41821,26 +41821,6 @@ impl Storage {
             .then(|| (pending.identity, pending.prepared_keys.clone()))
     }
 
-    /// Drops the index hashes prepared for `transaction`'s newest version of
-    /// `rowid`, so the next preparation evaluates its keys again: an
-    /// evaluation that read a placeholder for a routine the engine had not
-    /// run yet prepared hashes of the wrong keys.
-    pub(crate) fn discard_prepared_row_keys(&self, table: usize, rowid: u64, transaction: u32) {
-        let (mut versions, rows) = row_ownership::acquire(|| {
-            Ok((
-                self.row_versions.try_write_for_batch()?,
-                self.tables[table].rows.try_read_for_batch()?,
-            ))
-        });
-        let Some(slot) = rows.get(&rowid).and_then(|state| state.pending.tail) else {
-            return;
-        };
-        let pending = &mut versions.pending_row_versions[slot];
-        if pending.change.txid == transaction {
-            pending.prepared_keys = None;
-        }
-    }
-
     /// Freeze each final pending row's index hashes before durability. Retried
     /// commits reuse the same owned result while row and binding identities match.
     /// Whether an index of `table` has an expression key or a predicate,
@@ -41865,9 +41845,7 @@ impl Storage {
         for &(table, rowid, _) in touched {
             let table = table as usize;
             if self.has_computed_index_keys(table, transaction) {
-                crate::sql::query::index_key_calls::with_key_row(rowid, || {
-                    self.prepare_commit_row_keys(transaction, core::iter::once((table, rowid)))
-                })?;
+                self.prepare_commit_row_keys(transaction, core::iter::once((table, rowid)))?;
             }
         }
         Ok(())
@@ -42170,15 +42148,7 @@ impl Storage {
         let result = self.with_row_bytes(table_index, rowid, home, |bytes| {
             let mut values = [Datum::Null; MAX_COLUMNS];
             rowenc::decode(bytes, &schema[..n_columns], &mut values)?;
-            crate::sql::query::index_key_calls::with_key_row(rowid, || {
-                self.values_enforcer_hashes_for(
-                    &arena,
-                    selection,
-                    bindings,
-                    &values[..n_columns],
-                    out,
-                )
-            })
+            self.values_enforcer_hashes_for(&arena, selection, bindings, &values[..n_columns], out)
         });
         // SAFETY: callers receive only hashes and binding ordinals; expression
         // evaluation cannot retain values allocated above this row-local mark.
@@ -42282,8 +42252,6 @@ impl Storage {
         let index;
         let key = if let Some(created_at) = enforcer.index_created_at {
             index = selection.index(self, created_at)?;
-            let index_name = index.name_for(evaluation_txid);
-            let index_oid = index_name.as_str();
             if let Some(source) = index.predicate {
                 let predicate = crate::sql::exec::expression_bindings::bound_index_expression(
                     source.as_str(),
@@ -42293,16 +42261,14 @@ impl Storage {
                     evaluation_txid,
                     arena,
                 )?;
-                if !crate::sql::query::index_key_calls::with_key_index(index_oid, || {
-                    crate::sql::exec::constraints::index_predicate_matches(
-                        self,
-                        evaluation_txid,
-                        selection.definition(),
-                        values,
-                        predicate,
-                        arena,
-                    )
-                })? {
+                if !crate::sql::exec::constraints::index_predicate_matches(
+                    self,
+                    evaluation_txid,
+                    selection.definition(),
+                    values,
+                    predicate,
+                    arena,
+                )? {
                     return visit(None, values, enforcer);
                 }
             }
@@ -42321,17 +42287,15 @@ impl Storage {
                     );
                 }
             }
-            crate::sql::query::index_key_calls::with_key_index(index_oid, || {
-                crate::sql::exec::constraints::index_key_values(
-                    self,
-                    evaluation_txid,
-                    selection.definition(),
-                    values,
-                    &index.columns[..index.n_cols],
-                    &expressions[..index.n_cols],
-                    arena,
-                )
-            })?
+            crate::sql::exec::constraints::index_key_values(
+                self,
+                evaluation_txid,
+                selection.definition(),
+                values,
+                &index.columns[..index.n_cols],
+                &expressions[..index.n_cols],
+                arena,
+            )?
         } else {
             return Self::with_plain_value_binding_values(enforcer, values, visit);
         };

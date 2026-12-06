@@ -1836,7 +1836,7 @@ mod numeric_loops;
 mod set_rows;
 mod transition_rows;
 pub(super) use call_environment::CallEnvironment;
-pub(crate) use call_environment::{MaintenancePath, maintenance_path_active};
+pub(crate) use call_environment::MaintenancePath;
 mod function_execution;
 mod procedure_execution;
 mod sql_function_execution;
@@ -1893,6 +1893,7 @@ mod ddl;
 pub(crate) mod dependency_report;
 pub(crate) mod expression_bindings;
 mod index_column_names;
+mod index_engine_calls;
 pub(crate) mod maintenance_reports;
 pub(crate) mod resource_usage;
 use ddl::{add_unique_key, attach_constraints, build_column, build_def};
@@ -9139,7 +9140,6 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
     txid: u32,
     arena: &'a Arena,
 ) -> Result<Option<ConflictRow<'a>>, SqlError> {
-    use crate::sql::query::index_key_calls::with_key_index;
     use core::ops::ControlFlow;
     // The probes and the proposed row's publication are one step for other
     // writers of this table, as its unique checks are.
@@ -9292,19 +9292,14 @@ fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
                 let predicate =
                     constraints::exclusion_predicate(storage, txid, def, exclusion, arena)?;
                 let scan = constraints::ExclusionScan::new(exclusion, storage, txid, def, arena)?;
-                let Some(keys) = with_key_index(exclusion.name.as_str(), || {
-                    if let Some(predicate) = predicate
-                        && !constraints::exclusion_predicate_holds(
-                            storage, txid, def, predicate, values, arena,
-                        )?
-                    {
-                        return Ok(None);
-                    }
-                    scan.keys(storage, txid, def, values, arena).map(Some)
-                })?
-                else {
+                if let Some(predicate) = predicate
+                    && !constraints::exclusion_predicate_holds(
+                        storage, txid, def, predicate, values, arena,
+                    )?
+                {
                     return Ok(());
-                };
+                }
+                let keys = scan.keys(storage, txid, def, values, arena)?;
                 let Some(hash) = scan.entry_hash(storage, txid, &keys)? else {
                     return Ok(());
                 };
@@ -24875,7 +24870,7 @@ fn validate_trigger_when(
     level: TriggerLevel,
     events: TriggerEvents,
     source: &str,
-) -> Result<(), SqlError> {
+) -> Result<Option<&'static str>, SqlError> {
     let expression = super::parser::parse_expr(source, arena)?;
     if expression.contains_subquery() {
         let (positioned, copies) = super::parser::parse_positioned_expression(source, arena)?;
@@ -25000,10 +24995,19 @@ fn validate_trigger_when(
     } else {
         super::eval::expression_type_identity(expression, &NoColumns, &hooks)?.record_field_oid()
     };
-    if type_oid != ColType::Bool.oid() {
-        return Err(sql_err!(
-            sqlstate::DATATYPE_MISMATCH,
-            "trigger WHEN condition must be type boolean"
+    if let Err(error) = ddl::require_boolean_condition(expression, type_oid, "WHEN", storage, txid)
+    {
+        // The error points into the condition, which is parsed again with
+        // its positions.
+        let (positioned, copies) = super::parser::parse_positioned_expression(source, arena)?;
+        return Err(crate::sql::error_position::with_analysis_of_parsed(
+            source,
+            Some(copies),
+            || {
+                ddl::require_boolean_condition(positioned, type_oid, "WHEN", storage, txid)
+                    .err()
+                    .unwrap_or(error)
+            },
         ));
     }
     // Unknown literals convert to their operands' types as PostgreSQL's
@@ -25030,7 +25034,7 @@ fn validate_trigger_when(
             arena,
         )?;
     }
-    Ok(())
+    Ok(ddl::constant_condition_text(expression))
 }
 
 fn dml_column_uses_outer(
@@ -48470,7 +48474,7 @@ pub fn create_trigger(
     let when = match trigger.when {
         Some(source) => {
             // The condition is analysed in the statement's text.
-            if let Err(error) = crate::sql::error_position::with_analysis_in(source, || {
+            let analysed = crate::sql::error_position::with_analysis_in(source, || {
                 validate_trigger_when(
                     storage,
                     txn.txid,
@@ -48483,9 +48487,12 @@ pub fn create_trigger(
                     events,
                     source,
                 )
-            }) {
-                return sql_fail(error);
-            }
+            });
+            // A literal condition is kept as the boolean PostgreSQL reads.
+            let source = match analysed {
+                Ok(constant) => constant.unwrap_or(source),
+                Err(error) => return sql_fail(error),
+            };
             match crate::storage::trigger_when_stackstr(source) {
                 Ok(source) => Some(source),
                 Err(error) => return sql_fail(error),
@@ -48811,8 +48818,13 @@ fn policy_wal_roles<'a>(
 fn policy_expression_source(
     expression: Option<crate::sql::ast::PolicyExpression<'_>>,
 ) -> Result<Option<crate::util::StackStr<{ crate::storage::POLICY_EXPRESSION_MAX }>>, SqlError> {
+    // A literal condition is kept as the boolean PostgreSQL reads.
     expression
-        .map(|expression| crate::storage::policy_expression(expression.source))
+        .map(|expression| {
+            crate::storage::policy_expression(
+                ddl::constant_condition_text(expression.expression).unwrap_or(expression.source),
+            )
+        })
         .transpose()
 }
 
@@ -48868,6 +48880,7 @@ fn validate_policy_definition(
     let mut sql = crate::util::StackStr::<2304>::new();
     sql.write_str("SELECT ").map_err(|_| arena_full())?;
     let mut expressions = 0usize;
+    let mut parsed = [None; 2];
     let mut query_inputs = ArenaList::new(arena);
     for (index, source) in [definition.using.as_ref(), definition.with_check.as_ref()]
         .into_iter()
@@ -48913,6 +48926,7 @@ fn validate_policy_definition(
                 .map_err(|_| arena_full())?;
         }
         write!(sql, "({})", source.as_str()).map_err(|_| arena_full())?;
+        parsed[expressions] = Some(expression);
         expressions += 1;
     }
     if expressions == 0 {
@@ -48944,13 +48958,11 @@ fn validate_policy_definition(
     .inspect_err(|error| {
         crate::sql::error_position::take_position(error);
     })?;
-    for column in &columns[..count] {
-        if column.type_oid != crate::sql::types::oid::BOOL {
-            return Err(sql_err!(
-                sqlstate::DATATYPE_MISMATCH,
-                "policy expression must return type boolean"
-            ));
-        }
+    for (column, expression) in columns[..count].iter().zip(parsed.into_iter().flatten()) {
+        ddl::require_boolean_condition(expression, column.type_oid, "POLICY", storage, txid)
+            .inspect_err(|error| {
+                crate::sql::error_position::take_position(error);
+            })?;
     }
     let mut dependencies = super::query::collect_query_dependencies(
         sql,
@@ -56545,6 +56557,10 @@ pub(crate) fn create_routine(
             return sql_fail(error);
         }
     }
+    // A body an index's SQL function reaches may now call PL/pgSQL.
+    if let Err(error) = index_engine_calls::require_engine_free_indexes(storage, txn.txid, arena) {
+        return sql_fail(error);
+    }
     let new_object = Storage::routine_access_object(slot);
     if replaced.is_none()
         && let Err(error) = apply_default_privileges_to_new_object(storage, txn, new_object)
@@ -58866,6 +58882,11 @@ pub fn alter_routine(
         return sql_fail(error);
     }
     if let Err(error) = txn.record_routine_change(storage, prior) {
+        return sql_fail(error);
+    }
+    // An index's SQL function names its calls: a renamed or moved routine
+    // may be the one a name now selects.
+    if let Err(error) = index_engine_calls::require_engine_free_indexes(storage, txn.txid, arena) {
         return sql_fail(error);
     }
     responder.command_complete(match kind {
@@ -76435,7 +76456,7 @@ pub fn create_index(
     storage: &Storage,
     wal: &Wal,
     txn: &mut super::txn::TxnState,
-    command: CreateIndexCommand<'_>,
+    mut command: CreateIndexCommand<'_>,
     arena: &Arena,
     responder: &mut Responder,
 ) -> Outcome {
@@ -76511,11 +76532,16 @@ pub fn create_index(
             Ok(value) => value,
             Err(error) => return sql_fail(error),
         };
-        if type_oid != crate::sql::types::oid::BOOL {
-            return sql_fail(sql_err!(
-                sqlstate::DATATYPE_MISMATCH,
-                "argument of WHERE must be type boolean"
-            ));
+        if let Err(error) = crate::sql::error_position::with_analysis(|| {
+            ddl::require_boolean_condition(
+                predicate_expression,
+                type_oid,
+                "WHERE",
+                storage,
+                txn.txid,
+            )
+        }) {
+            return sql_fail(error);
         }
         if let Err(error) = ddl::require_immutable_index_expression(
             predicate_expression,
@@ -76526,6 +76552,14 @@ pub fn create_index(
             arena,
         ) {
             return sql_fail(error);
+        }
+        // A literal predicate is kept as the boolean constant PostgreSQL
+        // coerces it to; a true one leaves the index whole.
+        if ddl::predicate_is_constant_true(predicate_expression) {
+            command.predicate = None;
+            command.predicate_text = None;
+        } else if let Some(text) = ddl::constant_condition_text(predicate_expression) {
+            command.predicate_text = Some(text);
         }
     }
     if command.columns.is_empty() || command.columns.len() > MAX_INDEX_COLS {
@@ -78277,17 +78311,15 @@ fn scan_index_rows(
             |rowid: u64, values: &[Datum], position: (u64, usize)| -> Result<(), SqlError> {
                 let row_mark = arena.mark();
                 let heap = constraints::HeapTuple::Stored(position);
-                let result = crate::sql::query::index_key_calls::with_key_row(rowid, || {
-                    check_index_tuple_sizes(
-                        storage,
-                        &definition,
-                        values,
-                        only.map_or(constraints::IndexSizes::All, constraints::IndexSizes::Index),
-                        heap,
-                        txid,
-                        arena,
-                    )
-                })
+                let result = check_index_tuple_sizes(
+                    storage,
+                    &definition,
+                    values,
+                    only.map_or(constraints::IndexSizes::All, constraints::IndexSizes::Index),
+                    heap,
+                    txid,
+                    arena,
+                )
                 .and_then(|()| check(rowid, schema, values));
                 // SAFETY: validation returns only an owned error or success; key
                 // values and parsed expressions are consumed before returning.
@@ -110084,19 +110116,17 @@ fn alter_table_relation(
             .filter(|_| pg_rewrite_reason != 0);
         for only in passes {
             let mut rewritten = 0u64;
-            if let Err(error) = rows(true, &mut |rowid, values, _| {
+            if let Err(error) = rows(true, &mut |_, values, _| {
                 rewritten += 1;
-                crate::sql::query::index_key_calls::with_key_row(rowid, || {
-                    constraints::check_index_tuple_sizes(
-                        storage,
-                        &new_def,
-                        values,
-                        only.map_or(constraints::IndexSizes::All, constraints::IndexSizes::Index),
-                        constraints::HeapTuple::Stored(constraints::scan_position(rewritten)),
-                        txn.txid,
-                        arena,
-                    )
-                })
+                constraints::check_index_tuple_sizes(
+                    storage,
+                    &new_def,
+                    values,
+                    only.map_or(constraints::IndexSizes::All, constraints::IndexSizes::Index),
+                    constraints::HeapTuple::Stored(constraints::scan_position(rewritten)),
+                    txn.txid,
+                    arena,
+                )
             }) {
                 return sql_fail(error);
             }

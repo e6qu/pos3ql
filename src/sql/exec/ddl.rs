@@ -1116,7 +1116,8 @@ pub(crate) fn require_convertible_index<Definition0: crate::storage::DefinitionB
 /// cast it runs must be immutable, so `stamp::date` on a `timestamptz` column
 /// and a PL/pgSQL `STABLE` function are refused. `what` is `expression` or
 /// `predicate`. A step with no known implementation keeps the name rule for
-/// built-in non-immutable functions.
+/// built-in non-immutable functions. An immutable key that reaches the
+/// routine engine (a PL/pgSQL function) is then refused with `0A000`.
 pub(crate) fn require_immutable_index_expression<Definition0: crate::storage::DefinitionBacking>(
     expression: &Expr,
     table: &crate::storage::TableDefinition<Definition0>,
@@ -1151,7 +1152,9 @@ pub(crate) fn require_immutable_index_expression<Definition0: crate::storage::De
             what
         ));
     }
-    Ok(())
+    super::index_engine_calls::require_engine_free_index_expression(
+        expression, table, storage, txid, what, arena,
+    )
 }
 
 /// The column a single-relation expression is when it is nothing but a
@@ -1268,6 +1271,89 @@ pub(crate) struct CheckRelation<'d> {
     pub(crate) table: &'d dyn crate::sql::catalog::deparse::DeparseTable,
 }
 
+/// PostgreSQL's `coerce_to_boolean` for the condition of `construct`
+/// (`WHERE`, `CHECK`, `WHEN`, `POLICY`, `PUBLICATION WHERE`), analysed as
+/// `type_oid`. A boolean or a domain over one stands, and so does `NULL`. An
+/// untyped literal is read as a boolean, so `'x'` fails as boolean input. Any
+/// other type is refused by name, at the expression.
+pub(crate) fn require_boolean_condition(
+    expression: &Expr<'_>,
+    type_oid: i32,
+    construct: &str,
+    storage: &Storage,
+    txid: u32,
+) -> Result<(), SqlError> {
+    let boolean = ColType::Bool.oid();
+    if type_oid == boolean
+        || storage
+            .domain_base_type_for_oid(type_oid, txid)
+            .is_some_and(|base| base == ColType::Bool)
+    {
+        return Ok(());
+    }
+    match expression {
+        Expr::Str(text) => {
+            return crate::sql::eval::parse_bool(text)
+                .map(|_| ())
+                .map_err(|error| crate::sql::error_position::at_expression(error, expression));
+        }
+        Expr::Null => return Ok(()),
+        _ if type_oid == crate::sql::types::oid::UNKNOWN => return Ok(()),
+        _ => {}
+    }
+    let type_name = crate::sql::catalog::format_type_name(storage, txid, type_oid)?;
+    if crate::sql::catalog::assignment_coercible(storage, txid, type_oid, boolean) {
+        return Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "{} conditions of type {} are not supported",
+            construct,
+            type_name.as_str()
+        ));
+    }
+    Err(crate::sql::error_position::at_expression(
+        sql_err!(
+            sqlstate::DATATYPE_MISMATCH,
+            "argument of {} must be type boolean, not type {}",
+            construct,
+            type_name.as_str()
+        ),
+        expression,
+    ))
+}
+
+/// The text PostgreSQL keeps for an untyped literal condition it coerced to
+/// boolean: `NULL::boolean`, `true` or `false`.
+pub(crate) fn constant_condition_text(expression: &Expr<'_>) -> Option<&'static str> {
+    match expression {
+        Expr::Null => Some("NULL::boolean"),
+        Expr::Str(text) => match crate::sql::eval::parse_bool(text) {
+            Ok(true) => Some("true"),
+            Ok(false) => Some("false"),
+            Err(_) => None,
+        },
+        _ => None,
+    }
+}
+
+/// Whether an index predicate is the constant `true`, which PostgreSQL's
+/// index creation drops (`make_ands_implicit`): the index is not partial.
+pub(crate) fn predicate_is_constant_true(expression: &Expr<'_>) -> bool {
+    match expression {
+        Expr::Bool(value) => *value,
+        Expr::Str(text) => crate::sql::eval::parse_bool(text).unwrap_or(false),
+        Expr::Cast {
+            operand, type_name, ..
+        } => {
+            ["bool", "boolean", "pg_catalog.bool"]
+                .iter()
+                .any(|name| type_name.eq_ignore_ascii_case(name))
+                && matches!(operand, Expr::Bool(_) | Expr::Str(_))
+                && predicate_is_constant_true(operand)
+        }
+        _ => false,
+    }
+}
+
 /// PostgreSQL's analysis of a CHECK predicate when the constraint is
 /// defined on `def`: its names resolve and its result is boolean. Returns
 /// the one column it reads, if one. CREATE TABLE (`positioned`) positions an
@@ -1301,17 +1387,7 @@ pub(crate) fn analyse_check_expression<Definition0: crate::storage::DefinitionBa
             },
         )
         .and_then(|(type_oid, _)| {
-            if type_oid == ColType::Bool.oid() || type_oid == crate::sql::types::oid::UNKNOWN {
-                return Ok(());
-            }
-            Err(crate::sql::error_position::at_expression(
-                sql_err!(
-                    sqlstate::DATATYPE_MISMATCH,
-                    "argument of CHECK must be type boolean, not type {}",
-                    crate::sql::catalog::format_type_name(storage, txid, type_oid)?.as_str()
-                ),
-                expression,
-            ))
+            require_boolean_condition(expression, type_oid, "CHECK", storage, txid)
         });
         // Only the verdict leaves; analysis scratch is discarded.
         unsafe { arena.rewind_to(mark) };
@@ -2558,10 +2634,42 @@ pub(super) fn attach_constraints(
                 }
                 // PostgreSQL analyses the predicate as an expression, which
                 // positions an unknown column.
+                let mut predicate_text = *predicate_text;
                 if let Some(expression) = predicate {
-                    let _ = crate::sql::error_position::with_analysis(|| {
-                        check_referenced_columns(expression, def)
+                    crate::sql::error_position::with_analysis(|| {
+                        check_referenced_columns(expression, def)?;
+                        let mark = arena.mark();
+                        let analysed = super::infer_type_res(
+                            expression,
+                            &super::CatalogCols {
+                                remote_ctid: false,
+                                definition: Some(
+                                    crate::storage::RelationDefinition::from_definition(def),
+                                ),
+                                alias: None,
+                                output_aliases: &[],
+                                storage,
+                                txid,
+                                arena,
+                            },
+                        );
+                        // Only the type leaves; analysis scratch is discarded.
+                        unsafe { arena.rewind_to(mark) };
+                        require_boolean_condition(expression, analysed?.0, "WHERE", storage, txid)
                     })?;
+                    require_immutable_index_expression(
+                        expression,
+                        def,
+                        storage,
+                        txid,
+                        "predicate",
+                        arena,
+                    )?;
+                    if predicate_is_constant_true(expression) {
+                        predicate_text = None;
+                    } else if let Some(text) = constant_condition_text(expression) {
+                        predicate_text = Some(text);
+                    }
                 }
                 exclusion.method = *method;
                 exclusion.timing = storage_timing(*timing);

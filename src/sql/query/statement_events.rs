@@ -2,8 +2,8 @@
 //! event trigger firings it stopped for, and the volatile built-in values its
 //! table rewrites computed.
 //!
-//! A utility statement that needs the engine (a PL/pgSQL index key, a
-//! PL/pgSQL default) rolls its attempt back and runs again. An event trigger
+//! A utility statement that needs the engine (a PL/pgSQL default) rolls its
+//! attempt back and runs again. An event trigger
 //! runs on the engine too, so the statement stops where PostgreSQL fires it
 //! (`ddl_command_start` before the command, `table_rewrite` before each
 //! table's rows are copied), the trigger runs, and later attempts pass that

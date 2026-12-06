@@ -3784,9 +3784,8 @@ impl TxnState {
             return Err(error);
         }
         // A data-changing statement prepares the row's commit keys as it
-        // stores the row, as PostgreSQL computes index keys: under the row's
-        // identifier, so they repeat the calls its checks made instead of
-        // calling again when the statement ends.
+        // stores the row, as PostgreSQL computes index keys, so an error a
+        // key raises comes from that row's write.
         if stores_image && crate::sql::query::routine_calls_replay_by_order() {
             let at = self.touched().len() - 1;
             storage.prepare_touched_row_keys(self.txid, &self.touched()[at..])?;

@@ -1,26 +1,24 @@
 -- An ALTER TABLE rewrite computes each row's volatile value once, also when
--- a PL/pgSQL index key makes the statement run again: random() after
--- setseed gives PostgreSQL's sequence, and an index over the new column
--- finds every row. A PL/pgSQL default's writes all stay.
-CREATE FUNCTION k(i bigint) RETURNS bigint LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN i; END $$;
-CREATE FUNCTION kf(x float8) RETURNS float8 LANGUAGE plpgsql IMMUTABLE AS $$ BEGIN RETURN x; END $$;
+-- a PL/pgSQL default or USING expression makes the statement run again:
+-- random() after setseed gives PostgreSQL's sequence, and an index over the
+-- new column finds every row. A PL/pgSQL default's writes all stay.
+CREATE FUNCTION pl(v int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$ BEGIN RETURN v; END $$;
 CREATE TABLE t (a int, b int);
 INSERT INTO t VALUES (1, 1), (2, 2), (3, 3);
-CREATE INDEX t_k ON t (k(a));
 SELECT setseed(0.5);
-ALTER TABLE t ADD COLUMN d float8 DEFAULT random();
+ALTER TABLE t ADD COLUMN d float8 DEFAULT random(), ADD COLUMN q int DEFAULT pl(1);
 SELECT a, d FROM t ORDER BY a;
 SELECT setseed(0.5);
 SELECT random() FROM generate_series(1, 3);
-CREATE INDEX t_kd ON t (kf(d));
+CREATE INDEX t_d ON t (d);
 SELECT setseed(0.25);
-ALTER TABLE t ALTER COLUMN d TYPE float8 USING random() + a;
+ALTER TABLE t ALTER COLUMN d TYPE float8 USING random() + pl(a);
 SELECT a, d FROM t ORDER BY a;
 SET enable_seqscan = off;
-SELECT count(*) FROM t WHERE kf(d) = d;
+SELECT count(*) FROM t WHERE d > 0;
 RESET enable_seqscan;
 ALTER TABLE t ADD COLUMN e uuid DEFAULT gen_random_uuid(),
-  ALTER COLUMN b TYPE bigint USING b + (random() * 0)::int;
+  ALTER COLUMN b TYPE bigint USING b + (random() * 0)::int + pl(0);
 SELECT count(DISTINCT e), sum(b) FROM t;
 ALTER TABLE t ADD COLUMN f timestamptz DEFAULT clock_timestamp();
 SELECT count(DISTINCT f) FROM t;
@@ -59,7 +57,6 @@ CREATE FUNCTION noisy(v int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$
 BEGIN RAISE NOTICE 'noisy(%)', v; RETURN v; END $$;
 CREATE TABLE r (a int, b int);
 INSERT INTO r VALUES (1, 1), (2, 2), (3, 3);
-CREATE INDEX r_k ON r (k(a));
 TRUNCATE calls;
 ALTER TABLE r ADD COLUMN c float8 DEFAULT random();
 ALTER TABLE r ADD COLUMN d int DEFAULT 5;

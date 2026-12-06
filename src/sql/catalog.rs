@@ -9553,6 +9553,25 @@ pub(crate) fn schema_name_by_oid(
     }
 }
 
+/// Whether the schema an object lookup names explicitly exists
+/// (`LookupExplicitNamespace`): `pg_temp` is the session's temporary schema
+/// once it has one.
+pub(crate) fn explicit_namespace_exists(storage: &Storage, txid: u32, name: &str) -> bool {
+    if name == "pg_temp" {
+        return current_temporary_namespace_oid(storage, txid) != 0;
+    }
+    schema_oid_by_name(storage, txid, name).is_some()
+}
+
+/// The error for a schema an object lookup names that does not exist.
+pub(crate) fn missing_namespace(name: &str) -> SqlError {
+    sql_err!(
+        sqlstate::INVALID_SCHEMA_NAME,
+        "schema \"{}\" does not exist",
+        name
+    )
+}
+
 pub(crate) fn schema_oid_by_name(storage: &Storage, txid: u32, name: &str) -> Option<i32> {
     match name {
         "pg_catalog" => Some(PG_CATALOG_NS_OID),

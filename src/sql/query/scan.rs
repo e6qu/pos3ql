@@ -6000,6 +6000,7 @@ fn materialize_lateral<'a, C: ColumnLookup<'a>>(
         return with_lateral_argument_hooks(storage, txid, outer, base_hooks, |hooks| {
             super::table_func_rows_outer(
                 tref,
+                super::TableFunctionSite::FromItem,
                 storage,
                 txid,
                 arena,

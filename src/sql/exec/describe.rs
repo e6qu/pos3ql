@@ -691,6 +691,14 @@ pub(crate) fn visit_catalog_rowtype_fields(
 }
 
 impl ColTypeResolver for CatalogCols<'_> {
+    fn schema_exists(&self, name: &str) -> Option<bool> {
+        Some(crate::sql::catalog::explicit_namespace_exists(
+            self.storage,
+            self.txid,
+            name,
+        ))
+    }
+
     fn missing_type(&self, type_name: &str) -> Option<SqlError> {
         Some(
             crate::sql::type_name_miss::TypeNameMiss::in_storage(
@@ -2243,6 +2251,12 @@ pub trait ColTypeResolver {
 
     fn named_type_oid(&self, type_name: &str) -> Option<i32> {
         ColType::from_sql_name(type_name).map(ColType::oid)
+    }
+
+    /// Whether the schema `name` exists, for a resolver that sees the
+    /// catalog and resolves the user-defined operators of every schema.
+    fn schema_exists(&self, _name: &str) -> Option<bool> {
+        None
     }
 
     /// None denotes a catalog-free resolver; a catalog lookup always returns
@@ -5084,6 +5098,31 @@ fn concatenation_candidate(
     }
 }
 
+/// `error`, naming a binary operator written with `schema` that takes no
+/// such operands, with the operator as it was written.
+fn qualified_operator_error(error: SqlError, schema: &str, symbol: &str) -> SqlError {
+    if error.sqlstate != sqlstate::UNDEFINED_FUNCTION {
+        return error;
+    }
+    let separator = crate::stack_format!(260, " {} ", symbol);
+    let Some((left, right)) = error
+        .message
+        .as_str()
+        .strip_prefix("operator does not exist: ")
+        .and_then(|signature| signature.split_once(separator.as_str()))
+    else {
+        return error;
+    };
+    sql_err!(
+        sqlstate::UNDEFINED_FUNCTION,
+        "operator does not exist: {} {}.{} {}",
+        left,
+        schema,
+        symbol,
+        right
+    )
+}
+
 fn operator_undefined(l: ColType, operator: &str, r: ColType) -> SqlError {
     use core::fmt::Write;
     let mut left = crate::util::StackStr::<64>::new();
@@ -5991,7 +6030,8 @@ fn infer_type_unpositioned(
             infer_type_res(left, columns)?.0,
             infer_type_res(right, columns)?.0,
             columns,
-        );
+        )
+        .map_err(|error| qualified_operator_error(error, "pg_catalog", symbol));
     }
     // A built-in prefix operator's result needs no catalog.
     if let Expr::Call {
@@ -6013,7 +6053,9 @@ fn infer_type_unpositioned(
         return Ok((result.type_oid, result.ctype.typlen()));
     }
     // An operator symbol no built-in operator has and no user-defined one
-    // takes these operand types fails while the expression is analysed.
+    // takes these operand types fails while the expression is analysed. A
+    // schema the operator is qualified with is looked up first, and only
+    // `pg_catalog` holds built-in operators.
     if let Expr::Call {
         kind: crate::sql::ast::CallKind::SqlSyntax,
         name,
@@ -6021,35 +6063,49 @@ fn infer_type_unpositioned(
         ..
     } = expression
         && let Some((schema, symbol)) = crate::sql::ast::catalog_operator_call(name)
-        && schema.is_none_or(|schema| schema.eq_ignore_ascii_case("pg_catalog"))
         && (1..=2).contains(&args.len())
-        && let Some(operands) = builtin_operand_oids(args, columns)?
-        && !crate::sql::catalog::builtin_operator_accepts(symbol, &operands[..args.len()])
     {
-        let mut names = [None, None];
-        for (name, oid) in names.iter_mut().zip(&operands[..args.len()]) {
-            *name = columns.type_name_fixed(*oid)?;
+        let builtin_schema = schema.is_none_or(|schema| schema == "pg_catalog");
+        if !builtin_schema
+            && let Some(schema) = schema
+            && columns.schema_exists(schema) == Some(false)
+        {
+            return Err(crate::sql::catalog::missing_namespace(schema));
         }
-        return Err(match (args.len(), names) {
-            (2, [Some(left), Some(right)]) => sql_err!(
-                sqlstate::UNDEFINED_FUNCTION,
-                "operator does not exist: {} {} {}",
-                left.as_str(),
-                symbol,
-                right.as_str()
-            ),
-            (1, [Some(operand), _]) => sql_err!(
-                sqlstate::UNDEFINED_FUNCTION,
-                "operator does not exist: {} {}",
-                symbol,
-                operand.as_str()
-            ),
-            _ => sql_err!(
-                sqlstate::UNDEFINED_FUNCTION,
-                "operator does not exist: {}",
-                symbol
-            ),
-        });
+        let checked =
+            builtin_schema || schema.is_some_and(|schema| columns.schema_exists(schema).is_some());
+        if checked
+            && let Some(operands) = builtin_operand_oids(args, columns)?
+            && !(builtin_schema
+                && crate::sql::catalog::builtin_operator_accepts(symbol, &operands[..args.len()]))
+        {
+            let mut names = [None, None];
+            for (name, oid) in names.iter_mut().zip(&operands[..args.len()]) {
+                *name = columns.type_name_fixed(*oid)?;
+            }
+            let written = crate::sql::eval::written_operator(schema, symbol);
+            let symbol = written.as_str();
+            return Err(match (args.len(), names) {
+                (2, [Some(left), Some(right)]) => sql_err!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "operator does not exist: {} {} {}",
+                    left.as_str(),
+                    symbol,
+                    right.as_str()
+                ),
+                (1, [Some(operand), _]) => sql_err!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "operator does not exist: {} {}",
+                    symbol,
+                    operand.as_str()
+                ),
+                _ => sql_err!(
+                    sqlstate::UNDEFINED_FUNCTION,
+                    "operator does not exist: {}",
+                    symbol
+                ),
+            });
+        }
     }
     if matches!(
         selected,

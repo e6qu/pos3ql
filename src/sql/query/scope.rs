@@ -3339,6 +3339,7 @@ impl<'d> QueryScope<'d> {
         } else if outer.is_some() {
             table_func_rows_outer(
                 tref,
+                super::TableFunctionSite::FromItem,
                 storage,
                 txid,
                 arena,
@@ -3351,6 +3352,7 @@ impl<'d> QueryScope<'d> {
         } else {
             table_func_rows_outer(
                 tref,
+                super::TableFunctionSite::FromItem,
                 storage,
                 txid,
                 arena,

@@ -1847,7 +1847,8 @@ pub(super) use function_execution::{FunctionOutput, SuspendedFunction};
 pub(super) use procedure_execution::SuspendedProcedure;
 pub(super) use sql_function_execution::execute_sql_function;
 pub(crate) use sql_function_execution::{
-    check_inlined_polymorphic_result, check_polymorphic_sql_result, sql_function_inlining,
+    check_inlined_polymorphic_result, check_polymorphic_result, polymorphic_scalar_result,
+    routine_analysed_while_inlining, routine_result_check_inlining, sql_function_inlining,
 };
 mod engine_triggers;
 mod plpgsql_conditions;
@@ -55833,72 +55834,10 @@ pub(crate) fn check_sql_routine_result(
         }
     };
     let mut described = [ColDesc::new("", 0, 0); MAX_PROJ];
-    let count = match program.result {
-        super::query::RoutineFunctionResult::Query(super::query::RoutineQuery::Select(select)) => {
-            let select = match stored {
-                Some((path, dependencies)) => super::query::expand_stored_query(
-                    select,
-                    storage,
-                    txid,
-                    path,
-                    dependencies,
-                    arena,
-                )?,
-                None => super::query::expand_ctes(select, storage, txid, arena)?,
-            };
-            super::query::describe_select(
-                select,
-                storage,
-                txid,
-                arena,
-                &mut described,
-                DescriptionTarget::Sql,
-                None,
-            )?
-        }
-        super::query::RoutineFunctionResult::Query(super::query::RoutineQuery::Set(query)) => {
-            match stored {
-                Some((path, dependencies)) => super::query::describe_stored_set_query(
-                    storage,
-                    txid,
-                    query,
-                    (path, dependencies),
-                    &mut described,
-                    arena,
-                )?,
-                None => super::query::describe_set_query(
-                    storage,
-                    txid,
-                    query,
-                    &mut described,
-                    arena,
-                    DescriptionTarget::Sql,
-                )?,
-            }
-        }
-        super::query::RoutineFunctionResult::DataModification(statement) => {
-            let statement = match stored {
-                Some((path, dependencies)) => super::query::expand_stored_statement_exec(
-                    statement,
-                    storage,
-                    txid,
-                    path,
-                    dependencies,
-                    arena,
-                    &[],
-                )?,
-                None => statement,
-            };
-            describe_data_modification_columns(
-                storage,
-                statement,
-                arena,
-                txid,
-                &mut described,
-                DescriptionTarget::Sql,
-            )?
-        }
-        _ => return Ok(()),
+    let Some(count) =
+        describe_routine_result(storage, txid, program.result, stored, &mut described, arena)?
+    else {
+        return Ok(());
     };
     let actual = |index: usize| match described[index].type_oid {
         oid::UNKNOWN => oid::TEXT,
@@ -55970,6 +55909,130 @@ pub(crate) fn check_sql_routine_result(
         ));
     }
     Ok(())
+}
+
+/// Describes the columns `result`, a SQL function body's final statement,
+/// returns into `described`: the statement's parse analysis. `None` when the
+/// statement returns no checked rows.
+fn describe_routine_result<'a>(
+    storage: &'a Storage,
+    txid: u32,
+    result: super::query::RoutineFunctionResult<'a>,
+    stored: Option<StoredRoutineBinding<'_>>,
+    described: &mut [ColDesc<'a>],
+    arena: &'a Arena,
+) -> Result<Option<usize>, SqlError> {
+    Ok(Some(match result {
+        super::query::RoutineFunctionResult::Query(super::query::RoutineQuery::Select(select)) => {
+            let select = match stored {
+                Some((path, dependencies)) => super::query::expand_stored_query(
+                    select,
+                    storage,
+                    txid,
+                    path,
+                    dependencies,
+                    arena,
+                )?,
+                None => super::query::expand_ctes(select, storage, txid, arena)?,
+            };
+            super::query::describe_select(
+                select,
+                storage,
+                txid,
+                arena,
+                described,
+                DescriptionTarget::Sql,
+                None,
+            )?
+        }
+        super::query::RoutineFunctionResult::Query(super::query::RoutineQuery::Set(query)) => {
+            match stored {
+                Some((path, dependencies)) => super::query::describe_stored_set_query(
+                    storage,
+                    txid,
+                    query,
+                    (path, dependencies),
+                    described,
+                    arena,
+                )?,
+                None => super::query::describe_set_query(
+                    storage,
+                    txid,
+                    query,
+                    described,
+                    arena,
+                    DescriptionTarget::Sql,
+                )?,
+            }
+        }
+        super::query::RoutineFunctionResult::DataModification(statement) => {
+            let statement = match stored {
+                Some((path, dependencies)) => super::query::expand_stored_statement_exec(
+                    statement,
+                    storage,
+                    txid,
+                    path,
+                    dependencies,
+                    arena,
+                    &[],
+                )?,
+                None => statement,
+            };
+            describe_data_modification_columns(
+                storage,
+                statement,
+                arena,
+                txid,
+                described,
+                DescriptionTarget::Sql,
+            )?
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// PostgreSQL's parse analysis of `statement`, the one statement of a SQL
+/// function body the planner tries to inline (`inline_function`), which it
+/// runs before it finds the body is not a plain expression.
+pub(crate) fn analyse_sql_function_statement<'a>(
+    storage: &'a Storage,
+    txid: u32,
+    statement: &'a Stmt<'a>,
+    arena: &'a Arena,
+) -> Result<(), SqlError> {
+    let result = match statement {
+        Stmt::Select(select) => super::query::RoutineFunctionResult::Query(
+            arena
+                .alloc(super::query::RoutineQuery::Select(select))
+                .map_err(|_| super::query::arena_full_pub())?,
+        ),
+        Stmt::SetQuery(query) => super::query::RoutineFunctionResult::Query(
+            arena
+                .alloc(super::query::RoutineQuery::Set(query))
+                .map_err(|_| super::query::arena_full_pub())?,
+        ),
+        statement => super::query::RoutineFunctionResult::DataModification(statement),
+    };
+    analyse_sql_function_result(storage, txid, result, arena)
+}
+
+/// [`analyse_sql_function_statement`] for a parsed body's final statement.
+pub(crate) fn analyse_sql_function_result<'a>(
+    storage: &'a Storage,
+    txid: u32,
+    result: super::query::RoutineFunctionResult<'a>,
+    arena: &'a Arena,
+) -> Result<(), SqlError> {
+    let result = match result {
+        super::query::RoutineFunctionResult::Void(statement) => {
+            return analyse_sql_function_statement(storage, txid, statement, arena);
+        }
+        super::query::RoutineFunctionResult::Forbidden(_)
+        | super::query::RoutineFunctionResult::Empty => return Ok(()),
+        result => result,
+    };
+    let mut described = [ColDesc::new("", 0, 0); MAX_PROJ];
+    describe_routine_result(storage, txid, result, None, &mut described, arena).map(|_| ())
 }
 
 #[expect(

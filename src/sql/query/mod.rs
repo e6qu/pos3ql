@@ -978,8 +978,9 @@ use aggregate::{AggState, fold_aggregates};
 
 mod srf;
 pub(crate) use srf::{
-    builtin_set_routine_name, column_definition_list_present, describe_derived_definition,
-    expression_has_project_set, is_srf_name as is_builtin_set_routine, table_func_rows_outer,
+    TableFunctionSite, builtin_set_routine_name, column_definition_list_present,
+    describe_derived_definition, expression_has_project_set, is_srf_name as is_builtin_set_routine,
+    table_func_rows_outer,
 };
 use srf::{find_srf, has_project_set, prepare_project_set, table_func_def, table_func_def_outer};
 
@@ -1164,6 +1165,8 @@ pub(crate) struct PendingRoutineInvocation {
     pub target: PendingRoutineTarget,
     /// Every argument the call site wrote folds to a constant.
     pub constant_arguments: bool,
+    /// The planner tries to inline the call as the function of a FROM item.
+    pub from_item_inlining: bool,
     arguments: crate::mem::arena::FrozenArenaSliceHandle<u8>,
     pub argument_count: usize,
     pub source_position: Option<InvocationSite>,
@@ -3008,6 +3011,7 @@ impl RoutineInvocationState {
                 .set(super::sequence::begin_replay_cursor()?);
             self.pending.set(Some(PendingRoutineInvocation {
                 constant_arguments: false,
+                from_item_inlining: false,
                 plan_owner: super::type_input_plans::owner()?,
                 source_position: None,
                 input_collation: super::ast::Collation::None,
@@ -3345,6 +3349,7 @@ impl RoutineInvocationState {
         let pending = || -> Result<PendingRoutineInvocation, SqlError> {
             Ok(PendingRoutineInvocation {
                 constant_arguments: call_arguments_constant(),
+                from_item_inlining: false,
                 plan_owner: super::type_input_plans::owner()?,
                 source_position,
                 input_collation,
@@ -3419,6 +3424,7 @@ impl RoutineInvocationState {
             .set(super::sequence::begin_replay_cursor()?);
         self.pending.set(Some(PendingRoutineInvocation {
             constant_arguments: call_arguments_constant(),
+            from_item_inlining: false,
             plan_owner: super::type_input_plans::owner()?,
             source_position: input_progress::invocation_site(),
             input_collation: super::ast::Collation::None,
@@ -3495,6 +3501,7 @@ impl RoutineInvocationState {
                 access: super::eval::RoutineCallAccess::Caller,
                 target: PendingRoutineTarget::Trigger(firing.call),
                 constant_arguments: false,
+                from_item_inlining: false,
                 arguments: PendingRoutineInvocation::capture_arguments(arguments, statement_arena)?,
                 argument_count: arguments.len(),
             }));
@@ -3623,6 +3630,7 @@ impl RoutineInvocationState {
         statement_arena: &Arena,
         source_position: Option<usize>,
         input_collation: super::ast::Collation,
+        from_item_inlining: bool,
     ) -> Result<Option<invocation_results::ResultBytes>, SqlError> {
         self.require_arena(statement_arena)?;
         let ordinal = self.next.get();
@@ -3646,6 +3654,7 @@ impl RoutineInvocationState {
             .set(super::sequence::begin_replay_cursor()?);
         self.pending.set(Some(PendingRoutineInvocation {
             constant_arguments: call_arguments_constant(),
+            from_item_inlining,
             plan_owner: super::type_input_plans::owner()?,
             source_position: source_position.map(InvocationSite::Expression),
             input_collation,
@@ -3707,6 +3716,8 @@ pub(crate) struct RoutineFunctionProgram<'a> {
     pub source: &'a str,
     pub preceding: &'a [RoutinePrelude<'a>],
     pub result: RoutineFunctionResult<'a>,
+    /// Where the parser's copied tokens were written in `source`.
+    pub copies: &'a [super::error_position::SourceCopy],
 }
 
 /// What a SQL-language body's final statement must produce.
@@ -3884,6 +3895,7 @@ pub(crate) fn parse_routine_function_program<'a>(
 ) -> Result<RoutineFunctionProgram<'a>, SqlError> {
     let mut parser = super::parser::Parser::new(body, arena)
         .and_then(|parser| parser.with_routine_parameters(routine_name, parameters))
+        .and_then(|mut parser| parser.record_source_copies().map(|()| parser))
         .map_err(|error| super::error_position::body_parse_error(&error, body))?;
     parser.set_type_inputs(inputs);
     if analysed {
@@ -3897,6 +3909,9 @@ pub(crate) fn parse_routine_function_program<'a>(
         let statement = parser
             .next_stmt()
             .map_err(|error| super::error_position::body_parse_error(&error, body))?;
+        // A call positions the body's analysis errors in the body, whose
+        // folded and quoted names the parser copied.
+        super::error_position::set_internal_copies(body, parser.source_copies());
         let Some(statement) = statement else { break };
         if let Some((index, at)) = parser.take_undefined_parameter() {
             // PostgreSQL analyses each statement in turn; at a call the
@@ -3964,6 +3979,7 @@ pub(crate) fn parse_routine_function_program<'a>(
             source: body,
             preceding: &[],
             result: RoutineFunctionResult::Empty,
+            copies: parser.source_copies(),
         });
     };
     let result = if let Some(declared) = declared {
@@ -4005,6 +4021,7 @@ pub(crate) fn parse_routine_function_program<'a>(
         source: body,
         preceding,
         result,
+        copies: parser.source_copies(),
     })
 }
 
@@ -5806,56 +5823,113 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 self.routine_workspace,
             )?
         };
-        let function_program = parse_stored_routine_function_program(
-            routine.body_kind,
-            routine.body.as_str(),
-            self.routine_workspace,
-            RoutineResultContract::stored(
+        // PostgreSQL parses the whole body `during startup`, then prepares
+        // each statement as the call reaches it: the final statement's
+        // analysis and result check run once the statements before it ran.
+        let startup = crate::sql::error_context::SqlFunctionFrame {
+            name: routine.name.as_str(),
+            body: routine.body.as_str(),
+            statement: core::cell::Cell::new(0),
+            inlining: crate::sql::error_context::SqlFunctionInlining::Executed,
+        };
+        let function_program = startup.run(|| {
+            parse_stored_routine_function_program(
+                routine.body_kind,
+                routine.body.as_str(),
+                self.routine_workspace,
+                RoutineResultContract::stored(
+                    self.storage,
+                    self.txid,
+                    routine,
+                    self.routine_workspace,
+                )?,
+                routine.name.as_str(),
+                routine.arguments(),
+                inputs,
+                |parser| {
+                    validate_stored_type_inputs(
+                        parser,
+                        self.storage,
+                        self.txid,
+                        dependencies.view(),
+                    )
+                },
+                |statement| {
+                    expand_outer_table_stars(
+                        statement,
+                        self.storage,
+                        self.txid,
+                        self.routine_workspace,
+                    )
+                },
+            )
+        })?;
+        let check_final_statement = || -> Result<(), SqlError> {
+            super::exec::check_called_sql_routine_result(
                 self.storage,
                 self.txid,
+                &function_program,
+                routine.kind,
+                super::exec::record_columns(
+                    routine.table_columns().unwrap_or(&[]),
+                    routine.parameters(),
+                    self.routine_workspace,
+                )?,
+                routine.arguments(),
+                RoutineResultContract::stored(
+                    self.storage,
+                    self.txid,
+                    routine,
+                    self.routine_workspace,
+                )?,
+                stored_routine_path(self.storage, routine, self.txid)
+                    .map(|path| (path, dependencies.view())),
+                self.routine_workspace,
+            )?;
+            match super::exec::polymorphic_scalar_result(self.storage, self.txid, routine) {
+                Some(resolved) => super::exec::check_polymorphic_result(
+                    self.storage,
+                    self.txid,
+                    resolved,
+                    &function_program,
+                    self.routine_workspace,
+                ),
+                None => Ok(()),
+            }
+        };
+        if function_program.preceding.is_empty() {
+            if super::exec::routine_analysed_while_inlining(
                 routine,
-                self.routine_workspace,
-            )?,
-            routine.name.as_str(),
-            routine.arguments(),
-            inputs,
-            |parser| {
-                validate_stored_type_inputs(parser, self.storage, self.txid, dependencies.view())
-            },
-            |statement| {
-                expand_outer_table_stars(statement, self.storage, self.txid, self.routine_workspace)
-            },
-        )?;
-        super::exec::check_polymorphic_sql_result(
-            self.storage,
-            self.txid,
-            routine,
-            arguments,
-            routine.body.as_str(),
-            &function_program,
-            self.routine_workspace,
-        )?;
-        super::exec::check_called_sql_routine_result(
-            self.storage,
-            self.txid,
-            &function_program,
-            routine.kind,
-            super::exec::record_columns(
-                routine.table_columns().unwrap_or(&[]),
-                routine.parameters(),
-                self.routine_workspace,
-            )?,
-            routine.arguments(),
-            RoutineResultContract::stored(
-                self.storage,
-                self.txid,
-                routine,
-                self.routine_workspace,
-            )?,
-            stored_routine_path(self.storage, routine, self.txid)
-                .map(|path| (path, dependencies.view())),
-            self.routine_workspace,
-        )?;
+                &function_program,
+                call_arguments_constant(),
+            ) {
+                let analysing = crate::sql::error_context::SqlFunctionFrame {
+                    name: routine.name.as_str(),
+                    body: routine.body.as_str(),
+                    statement: core::cell::Cell::new(1),
+                    inlining: crate::sql::error_context::SqlFunctionInlining::Inlining,
+                };
+                analysing.run_program(&function_program, || {
+                    super::exec::analyse_sql_function_result(
+                        self.storage,
+                        self.txid,
+                        function_program.result,
+                        self.routine_workspace,
+                    )
+                })?;
+            }
+            let checking = crate::sql::error_context::SqlFunctionFrame {
+                name: routine.name.as_str(),
+                body: routine.body.as_str(),
+                statement: core::cell::Cell::new(1),
+                inlining: super::exec::routine_result_check_inlining(
+                    routine,
+                    &function_program,
+                    call_arguments_constant(),
+                ),
+            };
+            checking.run_program(&function_program, check_final_statement)?;
+        }
         let program_access = routine_program_access(&function_program);
         if program_access == RoutineProgramAccess::Engine {
             return Err(sql_err!(
@@ -5884,7 +5958,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 call_arguments_constant(),
             ),
         };
-        let output = crate::sql::error_context::within(&frame, || {
+        let output = frame.run_program(&function_program, || {
             super::sequence::with_statement_context(|context| {
                 if program_access == RoutineProgramAccess::Sequences && context.is_none() {
                     return Err(sql_err!(
@@ -5937,6 +6011,9 @@ impl StorageCatalog<'_, '_, '_, '_> {
                     )?;
                 }
                 frame.statement.set(function_program.preceding.len() + 1);
+                if !function_program.preceding.is_empty() {
+                    check_final_statement()?;
+                }
                 let mut result = None;
                 let result_query = match function_program.result {
                     RoutineFunctionResult::Query(result_query) => result_query,
@@ -7352,12 +7429,21 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
                                 arena,
                             )?
                             .map(|evaluation| evaluation.value)
-                            .ok_or_else(|| {
-                                sql_err!(
+                            .ok_or_else(|| match schema {
+                                Some(schema)
+                                    if !super::catalog::explicit_namespace_exists(
+                                        self.storage,
+                                        self.txid,
+                                        schema,
+                                    ) =>
+                                {
+                                    super::catalog::missing_namespace(schema)
+                                }
+                                _ => sql_err!(
                                     sqlstate::UNDEFINED_FUNCTION,
                                     "operator does not exist: {}",
                                     name
-                                )
+                                ),
                             });
                     }
                 };
@@ -19635,6 +19721,14 @@ impl CatalogScopeCols<'_, '_, '_, '_> {
 }
 
 impl super::exec::ColTypeResolver for CatalogScopeCols<'_, '_, '_, '_> {
+    fn schema_exists(&self, name: &str) -> Option<bool> {
+        Some(super::catalog::explicit_namespace_exists(
+            self.storage,
+            self.txid,
+            name,
+        ))
+    }
+
     fn validate_enum_input_literal(&self, text: &str, target_oid: i32) -> Result<(), SqlError> {
         super::catalog::validate_enum_input_literal(
             self.storage,

@@ -1558,6 +1558,7 @@ pub(super) fn prepare_project_set<'a, R: ColumnLookup<'a>>(
         };
         let rows = table_func_base_rows_outer(
             source,
+            TableFunctionSite::Other,
             storage,
             txid,
             arena,
@@ -1845,6 +1846,7 @@ fn builtin_table_function_values<'a, R: ColumnLookup<'a>>(
     let columns = &definition.columns[..definition.n_columns];
     let rows = table_func_base_rows_outer(
         source,
+        TableFunctionSite::Other,
         storage,
         txid,
         arena,
@@ -4883,8 +4885,19 @@ fn scalar_function_row<'a>(
 /// Evaluates a table function's arguments against `columns` — an
 /// outer row, for a `LATERAL func(outer.col)`.
 #[allow(clippy::too_many_arguments)]
+/// Where a table function is called. PostgreSQL's planner may inline a SQL
+/// function only as the single function of a FROM item without `WITH
+/// ORDINALITY`, which changes the context its errors report.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TableFunctionSite {
+    FromItem,
+    Other,
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn table_func_rows_outer<'a, C: ColumnLookup<'a>>(
     tref: &'a TableRef<'a>,
+    site: TableFunctionSite,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
@@ -4896,6 +4909,11 @@ pub(crate) fn table_func_rows_outer<'a, C: ColumnLookup<'a>>(
 ) -> Result<&'a [&'a [u8]], SqlError> {
     let produced = table_func_base_rows_outer(
         tref,
+        if tref.with_ordinality {
+            TableFunctionSite::Other
+        } else {
+            site
+        },
         storage,
         txid,
         arena,
@@ -4993,6 +5011,7 @@ pub(crate) fn table_func_rows_outer<'a, C: ColumnLookup<'a>>(
 #[allow(clippy::too_many_arguments)]
 fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
     tref: &'a TableRef<'a>,
+    site: TableFunctionSite,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
@@ -5014,6 +5033,7 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
     if let Some(functions) = tref.rows_from {
         return rows_from_base_rows_outer(
             functions,
+            site,
             storage,
             txid,
             arena,
@@ -6600,6 +6620,11 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                     crate::sql::guc::enter_active_routine_configs(storage, txid, routine.configs())
                 })
                 .transpose()?;
+            // The planner may first try to inline the call.
+            let inlining = site == TableFunctionSite::FromItem
+                && crate::sql::planner_inputs::inline::attempts_set_returning_inlining(
+                    routine, args, storage, txid,
+                );
             if invocations.is_some()
                 || super::with_active_routine_invocations(|context| context.is_some())
                 || routine.language == crate::storage::RoutineLanguage::PlPgSql
@@ -6613,6 +6638,7 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                             statement_arena,
                             tref.func_source_position.get(),
                             input_collation,
+                            inlining,
                         )?
                         .ok_or_else(|| {
                             sql_err!(
@@ -6657,35 +6683,83 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
             let name = arena
                 .alloc_str(routine.name.as_str())
                 .map_err(|_| arena_full())?;
-            let program = super::parse_stored_routine_function_program(
-                routine.body_kind,
-                body,
-                arena,
-                super::RoutineResultContract::stored(storage, txid, routine, arena)?,
+            // PostgreSQL parses the whole body `during startup`, then prepares
+            // each statement as the call reaches it, unless the planner first
+            // tries to inline the call: it then parses the body and analyses
+            // a single statement `during inlining`, and runs a single `SELECT`
+            // as part of the calling query.
+            let attempt = if inlining {
+                crate::sql::error_context::SqlFunctionInlining::Inlining
+            } else {
+                crate::sql::error_context::SqlFunctionInlining::Executed
+            };
+            let startup = crate::sql::error_context::SqlFunctionFrame {
                 name,
-                routine.arguments(),
-                inputs,
-                |parser| {
-                    super::validate_stored_type_inputs(parser, storage, txid, dependencies.view())
-                },
-                |statement| super::expand_outer_table_stars(statement, storage, txid, arena),
-            )?;
-            super::super::exec::check_called_sql_routine_result(
-                storage,
-                txid,
-                &program,
-                routine.kind,
-                super::super::exec::record_columns(
-                    routine.table_columns().unwrap_or(&[]),
-                    routine.parameters(),
+                body,
+                statement: core::cell::Cell::new(0),
+                inlining: attempt,
+            };
+            let program = startup.run(|| {
+                super::parse_stored_routine_function_program(
+                    routine.body_kind,
+                    body,
                     arena,
-                )?,
-                routine.arguments(),
-                super::RoutineResultContract::stored(storage, txid, routine, arena)?,
-                super::stored_routine_path(storage, routine, txid)
-                    .map(|path| (path, dependencies.view())),
-                arena,
-            )?;
+                    super::RoutineResultContract::stored(storage, txid, routine, arena)?,
+                    name,
+                    routine.arguments(),
+                    inputs,
+                    |parser| {
+                        super::validate_stored_type_inputs(
+                            parser,
+                            storage,
+                            txid,
+                            dependencies.view(),
+                        )
+                    },
+                    |statement| super::expand_outer_table_stars(statement, storage, txid, arena),
+                )
+            })?;
+            let check_final_statement = || -> Result<(), SqlError> {
+                super::super::exec::check_called_sql_routine_result(
+                    storage,
+                    txid,
+                    &program,
+                    routine.kind,
+                    super::super::exec::record_columns(
+                        routine.table_columns().unwrap_or(&[]),
+                        routine.parameters(),
+                        arena,
+                    )?,
+                    routine.arguments(),
+                    super::RoutineResultContract::stored(storage, txid, routine, arena)?,
+                    super::stored_routine_path(storage, routine, txid)
+                        .map(|path| (path, dependencies.view())),
+                    arena,
+                )
+            };
+            let single = program.preceding.is_empty();
+            if single {
+                let checking = crate::sql::error_context::SqlFunctionFrame {
+                    name,
+                    body,
+                    statement: core::cell::Cell::new(1),
+                    inlining: attempt,
+                };
+                checking.run_program(&program, check_final_statement)?;
+            }
+            let inlined = inlining
+                && single
+                && matches!(program.result, super::RoutineFunctionResult::Query(_));
+            let frame = crate::sql::error_context::SqlFunctionFrame {
+                name,
+                body,
+                statement: core::cell::Cell::new(1),
+                inlining: if inlined {
+                    crate::sql::error_context::SqlFunctionInlining::Inlined
+                } else {
+                    crate::sql::error_context::SqlFunctionInlining::Executed
+                },
+            };
             let access = super::routine_program_access(&program);
             let sequences = hooks.sequences;
             if access == super::RoutineProgramAccess::Engine
@@ -6700,6 +6774,7 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                             statement_arena,
                             tref.func_source_position.get(),
                             input_collation,
+                            inlining,
                         )?
                         .ok_or_else(|| {
                             sql_err!(
@@ -6736,46 +6811,70 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                     )),
                 };
             }
-            for query in program.preceding {
-                let super::RoutinePrelude::Statement(statement) = query else {
-                    let super::RoutinePrelude::Forbidden(statement) = query else {
-                        unreachable!("routine prelude has two variants");
+            return frame.run_program(&program, || -> Result<&'a [&'a [u8]], SqlError> {
+                for (index, query) in program.preceding.iter().enumerate() {
+                    frame.statement.set(index + 1);
+                    let super::RoutinePrelude::Statement(statement) = query else {
+                        let super::RoutinePrelude::Forbidden(statement) = query else {
+                            unreachable!("routine prelude has two variants");
+                        };
+                        return Err(super::routine_forbidden_statement_error(statement));
                     };
-                    return Err(super::routine_forbidden_statement_error(statement));
-                };
-                let query = match statement {
-                    crate::sql::ast::Stmt::Select(query) => super::RoutineQuery::Select(query),
-                    crate::sql::ast::Stmt::SetQuery(query) => super::RoutineQuery::Set(query),
+                    let query = match statement {
+                        crate::sql::ast::Stmt::Select(query) => super::RoutineQuery::Select(query),
+                        crate::sql::ast::Stmt::SetQuery(query) => super::RoutineQuery::Set(query),
+                        _ => unreachable!("mutable table routine was classified before execution"),
+                    };
+                    super::execute_bound_routine_query(
+                        &query,
+                        storage,
+                        routine_slot,
+                        routine,
+                        txid,
+                        arena,
+                        &routine_params[..routine.argument_count],
+                        false,
+                        sequences,
+                        &mut |_| Ok(()),
+                    )?;
+                }
+                frame.statement.set(program.preceding.len() + 1);
+                if !program.preceding.is_empty() {
+                    check_final_statement()?;
+                }
+                let result_query = match program.result {
+                    super::RoutineFunctionResult::Empty => return Ok(&[]),
+                    super::RoutineFunctionResult::Query(query) => query,
+                    super::RoutineFunctionResult::Void(statement) => match statement {
+                        crate::sql::ast::Stmt::Select(query) => arena
+                            .alloc(super::RoutineQuery::Select(query))
+                            .map_err(|_| arena_full())?,
+                        crate::sql::ast::Stmt::SetQuery(query) => arena
+                            .alloc(super::RoutineQuery::Set(query))
+                            .map_err(|_| arena_full())?,
+                        _ => unreachable!("mutable table routine was classified before execution"),
+                    },
                     _ => unreachable!("mutable table routine was classified before execution"),
                 };
-                super::execute_bound_routine_query(
-                    &query,
-                    storage,
-                    routine_slot,
-                    routine,
-                    txid,
-                    arena,
-                    &routine_params[..routine.argument_count],
-                    false,
-                    sequences,
-                    &mut |_| Ok(()),
-                )?;
-            }
-            let result_query = match program.result {
-                super::RoutineFunctionResult::Empty => return Ok(&[]),
-                super::RoutineFunctionResult::Query(query) => query,
-                super::RoutineFunctionResult::Void(statement) => match statement {
-                    crate::sql::ast::Stmt::Select(query) => arena
-                        .alloc(super::RoutineQuery::Select(query))
-                        .map_err(|_| arena_full())?,
-                    crate::sql::ast::Stmt::SetQuery(query) => arena
-                        .alloc(super::RoutineQuery::Set(query))
-                        .map_err(|_| arena_full())?,
-                    _ => unreachable!("mutable table routine was classified before execution"),
-                },
-                _ => unreachable!("mutable table routine was classified before execution"),
-            };
-            if scalar_result == Some(ColType::Void) {
+                if scalar_result == Some(ColType::Void) {
+                    super::execute_bound_routine_query(
+                        result_query,
+                        storage,
+                        routine_slot,
+                        routine,
+                        txid,
+                        arena,
+                        &routine_params[..routine.argument_count],
+                        false,
+                        sequences,
+                        &mut |_| Ok(()),
+                    )?;
+                    return Ok(&[]);
+                }
+                const EMPTY: &[u8] = &[];
+                let mut rows: *mut &[u8] = core::ptr::null_mut();
+                let mut len = 0usize;
+                let mut cap = 0usize;
                 super::execute_bound_routine_query(
                     result_query,
                     storage,
@@ -6786,76 +6885,61 @@ fn table_func_base_rows_outer<'a, C: ColumnLookup<'a>>(
                     &routine_params[..routine.argument_count],
                     false,
                     sequences,
-                    &mut |_| Ok(()),
-                )?;
-                return Ok(&[]);
-            }
-            const EMPTY: &[u8] = &[];
-            let mut rows: *mut &[u8] = core::ptr::null_mut();
-            let mut len = 0usize;
-            let mut cap = 0usize;
-            super::execute_bound_routine_query(
-                result_query,
-                storage,
-                routine_slot,
-                routine,
-                txid,
-                arena,
-                &routine_params[..routine.argument_count],
-                false,
-                sequences,
-                // A routine's detached results are formed anew.
-                &mut |values| {
-                    let expected_columns = table_columns.map_or(1, <[_]>::len);
-                    if values.len() != expected_columns {
-                        return Err(super::routine_result_width_mismatch(
-                            super::RoutineResultContract::stored(storage, txid, routine, arena)?
+                    // A routine's detached results are formed anew.
+                    &mut |values| {
+                        let expected_columns = table_columns.map_or(1, <[_]>::len);
+                        if values.len() != expected_columns {
+                            return Err(super::routine_result_width_mismatch(
+                                super::RoutineResultContract::stored(
+                                    storage, txid, routine, arena,
+                                )?
                                 .name(),
-                            table_columns.is_none(),
-                            values.len(),
-                            expected_columns,
-                        ));
-                    }
-                    let encoded = if let Some(output) = table_columns {
-                        let mut cast = [Datum::Null; MAX_COLUMNS];
-                        for (slot, column) in output.iter().enumerate() {
-                            cast[slot] = crate::sql::eval::cast_to(
-                                crate::sql::exec::detach_routine_datum(values[slot], arena)?,
-                                column.ctype,
+                                table_columns.is_none(),
+                                values.len(),
+                                expected_columns,
+                            ));
+                        }
+                        let encoded = if let Some(output) = table_columns {
+                            let mut cast = [Datum::Null; MAX_COLUMNS];
+                            for (slot, column) in output.iter().enumerate() {
+                                cast[slot] = crate::sql::eval::cast_to(
+                                    crate::sql::exec::detach_routine_datum(values[slot], arena)?,
+                                    column.ctype,
+                                    arena,
+                                )?;
+                            }
+                            crate::sql::exec::encode_projected_pub(&cast[..output.len()], arena)?
+                        } else {
+                            let value = crate::sql::exec::detach_routine_datum(values[0], arena)?;
+                            let value = crate::sql::eval::cast_to(
+                                value,
+                                scalar_result.expect("set routine result"),
                                 arena,
                             )?;
+                            crate::sql::exec::encode_projected_pub(&[value], arena)?
+                        };
+                        if len == cap {
+                            let new_cap = if cap == 0 { 8 } else { cap * 2 };
+                            let fresh = arena
+                                .alloc_slice_with(new_cap, |_| EMPTY)
+                                .map_err(|_| arena_full())?;
+                            if len > 0 {
+                                let prior = unsafe { core::slice::from_raw_parts(rows, len) };
+                                fresh[..len].copy_from_slice(prior);
+                            }
+                            rows = fresh.as_mut_ptr();
+                            cap = new_cap;
                         }
-                        crate::sql::exec::encode_projected_pub(&cast[..output.len()], arena)?
-                    } else {
-                        let value = crate::sql::exec::detach_routine_datum(values[0], arena)?;
-                        let value = crate::sql::eval::cast_to(
-                            value,
-                            scalar_result.expect("set routine result"),
-                            arena,
-                        )?;
-                        crate::sql::exec::encode_projected_pub(&[value], arena)?
-                    };
-                    if len == cap {
-                        let new_cap = if cap == 0 { 8 } else { cap * 2 };
-                        let fresh = arena
-                            .alloc_slice_with(new_cap, |_| EMPTY)
-                            .map_err(|_| arena_full())?;
-                        if len > 0 {
-                            let prior = unsafe { core::slice::from_raw_parts(rows, len) };
-                            fresh[..len].copy_from_slice(prior);
-                        }
-                        rows = fresh.as_mut_ptr();
-                        cap = new_cap;
-                    }
-                    unsafe { rows.add(len).write(encoded) };
-                    len += 1;
-                    Ok(())
-                },
-            )?;
-            return Ok(if len == 0 {
-                &[]
-            } else {
-                unsafe { core::slice::from_raw_parts(rows, len) }
+                        unsafe { rows.add(len).write(encoded) };
+                        len += 1;
+                        Ok(())
+                    },
+                )?;
+                Ok(if len == 0 {
+                    &[]
+                } else {
+                    unsafe { core::slice::from_raw_parts(rows, len) }
+                })
             });
         }
         if args.len() != 2 && args.len() != 3 {
@@ -7853,6 +7937,7 @@ fn json_table_behavior<'a, C: ColumnLookup<'a>>(
 #[allow(clippy::too_many_arguments)]
 fn rows_from_base_rows_outer<'a, C: ColumnLookup<'a>>(
     functions: &'a [TableRef<'a>],
+    site: TableFunctionSite,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
@@ -7890,6 +7975,11 @@ fn rows_from_base_rows_outer<'a, C: ColumnLookup<'a>>(
         }
         rows_by_function[index] = table_func_rows_outer(
             function,
+            if functions.len() == 1 {
+                site
+            } else {
+                TableFunctionSite::Other
+            },
             storage,
             txid,
             arena,

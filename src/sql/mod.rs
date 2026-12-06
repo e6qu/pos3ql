@@ -22860,46 +22860,47 @@ impl Engine {
             origin,
             RoutineBodyInputOrigin::Procedure | RoutineBodyInputOrigin::CallSite(Some(_))
         );
-        let (key, reserved) = if routine.body_kind == crate::storage::RoutineBodyKind::String {
-            let canonical = match routine_input_identity::canonical(
-                &self.shared.storage,
-                routine,
-                input_collation,
-                type_inputs::RoutineInputKind::Sql,
-                txn.txid,
-                arena,
-            ) {
-                Ok(canonical) => canonical,
-                Err(error) => return Ok(Err(error)),
+        let (mut key, mut reserved) =
+            if routine.body_kind == crate::storage::RoutineBodyKind::String {
+                let canonical = match routine_input_identity::canonical(
+                    &self.shared.storage,
+                    routine,
+                    input_collation,
+                    type_inputs::RoutineInputKind::Sql,
+                    txn.txid,
+                    arena,
+                ) {
+                    Ok(canonical) => canonical,
+                    Err(error) => return Ok(Err(error)),
+                };
+                let admission = match sqlprep.routine_inputs.runtime_routine_key(
+                    type_inputs::RoutineInputKind::Sql,
+                    routine_oid,
+                    routine.version,
+                    canonical,
+                    |validity| match validity {
+                        Some(validity) => validity.matches(&self.shared.storage, txn.txid),
+                        None => Err(sql_err!(
+                            sqlstate::INTERNAL_ERROR,
+                            "SQL routine input plan has no validity image"
+                        )),
+                    },
+                    |bytes| self.shared.storage.freeze_runtime_input_key(bytes),
+                ) {
+                    Ok(admission) => admission,
+                    Err(error) => return Ok(Err(error)),
+                };
+                source = admission.key.source;
+                (Some(admission.key), admission.reserved)
+            } else {
+                (
+                    (located && parent != Owner::Unlocated).then_some(Key {
+                        owner: parent,
+                        source,
+                    }),
+                    None,
+                )
             };
-            let admission = match sqlprep.routine_inputs.runtime_routine_key(
-                type_inputs::RoutineInputKind::Sql,
-                routine_oid,
-                routine.version,
-                canonical,
-                |validity| match validity {
-                    Some(validity) => validity.matches(&self.shared.storage, txn.txid),
-                    None => Err(sql_err!(
-                        sqlstate::INTERNAL_ERROR,
-                        "SQL routine input plan has no validity image"
-                    )),
-                },
-                |bytes| self.shared.storage.freeze_runtime_input_key(bytes),
-            ) {
-                Ok(admission) => admission,
-                Err(error) => return Ok(Err(error)),
-            };
-            source = admission.key.source;
-            (Some(admission.key), admission.reserved)
-        } else {
-            (
-                (located && parent != Owner::Unlocated).then_some(Key {
-                    owner: parent,
-                    source,
-                }),
-                None,
-            )
-        };
         let prior = match key
             .filter(|_| reserved.is_none())
             .map(|key| match sequence::replayed_input_plan()? {
@@ -22938,6 +22939,12 @@ impl Engine {
                     parser.capture_type_inputs();
                     let mut dependencies =
                         self.shared.storage.empty_stored_query_dependencies(arena)?;
+                    // PostgreSQL analyses each statement only when the call
+                    // reaches it, after the statements before it ran, so a
+                    // statement that cannot be analysed yet fails there, in
+                    // its own context; until then the plan's validity is
+                    // unknown.
+                    let mut unanalysed = None;
                     while let Some(statement) = parser
                         .next_stmt()
                         .map_err(|error| parse_error_to_sql(&error))?
@@ -22949,14 +22956,37 @@ impl Engine {
                             txn.txid,
                             arena,
                         )?;
-                        query::collect_runtime_statement(
+                        if unanalysed.is_some() {
+                            continue;
+                        }
+                        if let Err(error) = query::collect_runtime_statement(
                             &statement,
                             &self.shared.storage,
                             txn.txid,
                             &mut dependencies,
                             arena,
                             None,
-                        )?;
+                        ) {
+                            if error.sqlstate.internal_control().is_some() {
+                                return Err(error);
+                            }
+                            unanalysed = Some(error);
+                        }
+                    }
+                    if let Some(error) = unanalysed {
+                        // Checked type inputs need a plan whose validity is
+                        // known before the body runs.
+                        if parser.type_input_candidates().iter().any(|candidate| {
+                            type_inputs::candidate_target_oid(
+                                &self.shared.storage,
+                                txn.txid,
+                                candidate,
+                            )
+                            .is_some()
+                        }) {
+                            return Err(error);
+                        }
+                        return Ok((parser, false));
                     }
                     if let Some(plan) = reserved {
                         let validity = self.shared.storage.capture_runtime_input_validity(
@@ -22966,10 +22996,19 @@ impl Engine {
                         )?;
                         sqlprep.routine_inputs.set_plan_validity(plan, validity)?;
                     }
-                    Ok(parser)
+                    Ok((parser, true))
                 })();
                 match parsed {
-                    Ok(parsed) => parser = Some(parsed),
+                    Ok((parsed, true)) => parser = Some(parsed),
+                    Ok((parsed, false)) => {
+                        if let Some(plan) = reserved.take()
+                            && let Err(error) = sqlprep.routine_inputs.abandon(plan)
+                        {
+                            return Ok(Err(error));
+                        }
+                        key = None;
+                        parser = Some(parsed);
+                    }
                     Err(error) => {
                         if let Some(plan) = reserved
                             && let Err(abandon_error) = sqlprep.routine_inputs.abandon(plan)
@@ -23405,6 +23444,7 @@ impl Engine {
             execution,
             suspended,
             pending.constant_arguments,
+            pending.from_item_inlining,
         ))
     }
 

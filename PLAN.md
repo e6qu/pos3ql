@@ -860,6 +860,12 @@ server under load and checks recovery.
   the committed row in READ COMMITTED, 40001 in REPEATABLE READ, 40P01 for
   exactly one of two crossed lockers, and concurrent increments kept, all
   with four workers.
+- [x] A sequence value's generation rises with every change and is
+  journaled and checkpointed with it, so recovery keeps the newest value a
+  commit journaled: a transaction that read an older image and commits
+  after one that journaled a newer one no longer moves `last_value` below
+  an id a committed row holds after `kill -9`, as the SQL worker stress
+  found under parallel commits.
 - [x] Run DML writers side by side. `INSERT`, `UPDATE`, `DELETE`, `MERGE`,
   data-modifying `WITH` and locking queries run as writing statements in
   shared steps. What only an exclusive step may do (a volatile call other

@@ -11092,7 +11092,7 @@ struct SequenceCheckpointIter<'a> {
 }
 
 impl Iterator for SequenceCheckpointIter<'_> {
-    type Item = (usize, SequenceDef, i64, bool, i64);
+    type Item = (usize, SequenceDef, SequenceValueImage);
 
     fn next(&mut self) -> Option<Self::Item> {
         let catalog = self.catalog.lock().expect("sequence catalog lock poisoned");
@@ -11103,9 +11103,12 @@ impl Iterator for SequenceCheckpointIter<'_> {
         Some((
             slot,
             definition,
-            value.last_value,
-            value.is_called,
-            value.log_count,
+            SequenceValueImage {
+                last_value: value.last_value,
+                is_called: value.is_called,
+                log_count: value.log_count,
+                generation: value.generation,
+            },
         ))
     }
 }
@@ -13704,8 +13707,24 @@ struct SequenceValue {
     /// The value changed since it was last journaled. Sequence advances remain
     /// nontransactional when the surrounding transaction rolls back.
     dirty: bool,
+    /// Rises with every change of the value, and is journaled with it:
+    /// replay skips an advance older than the image it already holds, since
+    /// transactions journal the images they read in commit order, not in the
+    /// order the images changed.
     generation: u64,
+    /// `generation` came from the journal or a checkpoint, not from a
+    /// definition change replay recomputed, so replay may compare with it.
+    journaled: bool,
     staged_generation: Option<(u32, u64)>,
+}
+
+/// A sequence's durable value state, as a checkpoint keeps it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SequenceValueImage {
+    pub(crate) last_value: i64,
+    pub(crate) is_called: bool,
+    pub(crate) log_count: i64,
+    pub(crate) generation: u64,
 }
 
 impl SequenceValue {
@@ -13716,6 +13735,7 @@ impl SequenceValue {
             log_count: 0,
             dirty: false,
             generation: 0,
+            journaled: false,
             staged_generation: None,
         }
     }
@@ -13733,6 +13753,14 @@ impl SequenceValues {
             committed: SequenceValue::initial(value),
             pending: SequenceValue::initial(value),
         }
+    }
+
+    /// A generation above both images', for a value an edit replaces.
+    pub(super) fn next_generation(&self) -> u64 {
+        self.committed
+            .generation
+            .max(self.pending.generation)
+            .saturating_add(1)
     }
 }
 
@@ -30767,12 +30795,12 @@ impl Storage {
 
     pub(crate) fn checkpoint_sequences_with_slots(
         &self,
-    ) -> impl Iterator<Item = (usize, SequenceDef, i64, bool, i64)> + '_ {
+    ) -> impl Iterator<Item = (usize, SequenceDef, SequenceValueImage)> + '_ {
         SequenceCheckpointIter {
             catalog: &self.sequence_catalog,
             next_slot: 0,
         }
-        .filter(|(_, value, _, _, _)| {
+        .filter(|(_, value, _)| {
             value.ddl_state.committed_exists()
                 && value.persistence != RelationPersistence::Temporary
         })
@@ -48857,23 +48885,18 @@ impl Storage {
         }
     }
 
-    pub(crate) fn restore_sequence_value_image(
-        &mut self,
-        slot: usize,
-        last_value: i64,
-        is_called: bool,
-        log_count: i64,
-    ) {
+    pub(crate) fn restore_sequence_value_image(&mut self, slot: usize, image: SequenceValueImage) {
         let catalog = self
             .sequence_catalog
             .get_mut()
             .expect("sequence catalog lock poisoned");
         catalog.values[slot].committed = SequenceValue {
-            last_value,
-            is_called,
-            log_count,
+            last_value: image.last_value,
+            is_called: image.is_called,
+            log_count: image.log_count,
             dirty: false,
-            generation: 0,
+            generation: image.generation,
+            journaled: true,
             staged_generation: None,
         };
     }
@@ -48885,8 +48908,7 @@ impl Storage {
         position: CatalogPosition,
         schema: &str,
         name: &str,
-        last: i64,
-        is_called: bool,
+        image: SequenceValueImage,
         transaction: u32,
     ) -> Result<(), SqlError> {
         let slot = self.sequence_replay_slot(position, schema, name, transaction)?;
@@ -48903,12 +48925,18 @@ impl Storage {
         } else {
             &mut catalog.values[slot].committed
         };
+        // A transaction that read an older image may commit after one that
+        // journaled a newer one.
+        if value.journaled && image.generation < value.generation {
+            return Ok(());
+        }
         *value = SequenceValue {
-            last_value: last,
-            is_called,
-            log_count: 0,
+            last_value: image.last_value,
+            is_called: image.is_called,
+            log_count: image.log_count,
             dirty: false,
-            generation: 0,
+            generation: image.generation,
+            journaled: true,
             staged_generation: None,
         };
         Ok(())

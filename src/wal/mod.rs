@@ -47,7 +47,7 @@ pub(crate) fn thread_commit_lsn() -> Option<u64> {
 
 /// On-disk record header length shared by recovery and logical decoding.
 pub(crate) const HEADER_LEN: usize = 24;
-pub(crate) const RECORD_VERSION: u8 = 37;
+pub(crate) const RECORD_VERSION: u8 = 38;
 
 /// One contiguous, committed journal range ready for immutable publication.
 /// Construction is private to the journal, so callers cannot pair an LSN with
@@ -2631,6 +2631,8 @@ pub(crate) enum WalOp<'a> {
         name: &'a str,
         last: i64,
         is_called: bool,
+        /// The image's generation: replay keeps the newest image it reads.
+        generation: u64,
     },
     /// Clears every unlogged table and resets every unlogged sequence after an
     /// unclean startup. The operation is global because recovery has already
@@ -5017,7 +5019,7 @@ fn encoded_payload_len(operation: &WalOp) -> usize {
             new_name,
         } => 1 + name.len() + 1 + schema.len() + 1 + new_schema.len() + 1 + new_name.len(),
         WalOp::SequenceAdvance { schema, name, .. } => {
-            10 + 1 + name.len() + 1 + schema.len() + 8 + 1
+            10 + 1 + name.len() + 1 + schema.len() + 8 + 1 + 8
         }
         WalOp::ResetUnloggedRelations => 0,
         WalOp::Comment {
@@ -7097,12 +7099,14 @@ fn append_payload(buffer: &mut FixedBuf, operation: &WalOp) -> bool {
             name,
             last,
             is_called,
+            generation,
         } => {
             buffer.append(&identity.encode())
                 && name_bytes(buffer, name)
                 && name_bytes(buffer, schema)
                 && buffer.append(&last.to_le_bytes())
                 && buffer.append(&[u8::from(*is_called)])
+                && buffer.append(&generation.to_le_bytes())
         }
         WalOp::ResetUnloggedRelations => true,
         WalOp::Comment {
@@ -10882,12 +10886,15 @@ fn decode_op_inner<'a>(
             at += 8;
             let is_called = stored_boolean(*payload.get(at)?)?;
             at += 1;
+            let generation = u64::from_le_bytes(payload.get(at..at + 8)?.try_into().unwrap());
+            at += 8;
             (at == payload.len()).then_some(WalOp::SequenceAdvance {
                 identity,
                 schema,
                 name,
                 last,
                 is_called,
+                generation,
             })
         }),
         KIND_RESET_UNLOGGED_RELATIONS => {
@@ -17457,6 +17464,7 @@ mod tests {
                     name: "s",
                     last: 42,
                     is_called: true,
+                    generation: 7,
                 },
             )
             .unwrap();

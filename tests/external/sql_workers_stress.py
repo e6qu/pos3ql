@@ -262,8 +262,12 @@ def verify(port, clients, context):
                 f"{context}: client {index} committed {committed[index]} "
                 f"transactions, stored {counts[index]}"
             )
-        if any(value > last_value for value in mine.values()):
-            raise SystemExit(f"{context}: a stored id exceeds the sequence's last value")
+        beyond = sorted(value for value in mine.values() if value > last_value)
+        if beyond:
+            raise SystemExit(
+                f"{context}: client {index} stored ids {beyond[:10]} above the "
+                f"sequence's last value {last_value}"
+            )
     return rows
 
 

@@ -3602,7 +3602,7 @@ fn sequence_values_slot_reuse_and_replay_reject_stale_creation_and_receipts() {
         assert!(storage.sequence_value_image_for(replacement, 0).3);
         assert_eq!(
             storage
-                .apply_sequence_advance(old_position, "public", "new_serial", 99, true, 0)
+                .apply_sequence_advance(old_position, "public", "new_serial", crate::storage::SequenceValueImage { last_value: 99, is_called: true, log_count: 0, generation: 1 }, 0)
                 .unwrap_err()
                 .sqlstate,
             sqlstate::DATA_EXCEPTION
@@ -3610,9 +3610,29 @@ fn sequence_values_slot_reuse_and_replay_reject_stale_creation_and_receipts() {
         assert_eq!(storage.sequence_value_for(replacement, 0), (3, true));
         storage.clear_sequence_value_dirty(replacement, 11);
         assert!(!storage.sequence_value_image_for(replacement, 0).3);
-        storage.restore_sequence_value_image(replacement, 14, true, 0);
+        storage.restore_sequence_value_image(
+            replacement,
+            crate::storage::SequenceValueImage {
+                last_value: 14,
+                is_called: true,
+                log_count: 0,
+                generation: 20,
+            },
+        );
         assert_eq!(storage.sequence_value_for(replacement, 0), (14, true));
         assert!(!storage.sequence_value_image_for(replacement, 0).3);
+        // A commit that journaled an image older than the one replay holds
+        // leaves it; a newer or equal one replaces it.
+        let position = storage.sequence_position(replacement);
+        storage
+            .apply_sequence_advance(position, "public", "new_serial", crate::storage::SequenceValueImage { last_value: 13, is_called: true, log_count: 0, generation: 19 }, 0)
+            .unwrap();
+        assert_eq!(storage.sequence_value_for(replacement, 0), (14, true));
+        storage
+            .apply_sequence_advance(position, "public", "new_serial", crate::storage::SequenceValueImage { last_value: 15, is_called: true, log_count: 0, generation: 21 }, 0)
+            .unwrap();
+        assert_eq!(storage.sequence_value_for(replacement, 0), (15, true));
+        assert_eq!(storage.sequence_value_image_for(replacement, 0).4, 21);
     });
 }
 

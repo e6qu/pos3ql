@@ -8525,6 +8525,7 @@ impl Engine {
                     name: name.as_str(),
                     last,
                     is_called,
+                    generation,
                 },
             ) {
                 self.rollback_txn(txn, guc);
@@ -35920,13 +35921,18 @@ fn replay_transaction_batches(
                             name,
                             last,
                             is_called,
+                            generation,
                         } => {
                             storage.apply_sequence_advance(
                                 identity,
                                 schema,
                                 name,
-                                last,
-                                is_called,
+                                crate::storage::SequenceValueImage {
+                                    last_value: last,
+                                    is_called,
+                                    log_count: 0,
+                                    generation,
+                                },
                                 transaction_id,
                             )?;
                         }
@@ -37677,8 +37683,20 @@ fn apply_wal_op(
             name,
             last,
             is_called,
+            generation,
         } => {
-            storage.apply_sequence_advance(identity, schema, name, last, is_called, 0)?;
+            storage.apply_sequence_advance(
+                identity,
+                schema,
+                name,
+                crate::storage::SequenceValueImage {
+                    last_value: last,
+                    is_called,
+                    log_count: 0,
+                    generation,
+                },
+                0,
+            )?;
         }
         WalOp::ResetUnloggedRelations => storage.reset_unlogged_relations()?,
         WalOp::RestoreDomain(payload) | WalOp::RestoreTypedDomain(payload) => {

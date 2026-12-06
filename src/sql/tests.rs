@@ -36225,6 +36225,7 @@ fn sequence_wal_recovery_rejects_wrong_names_slots_and_reused_lifetimes() {
                 name: "serial_replay",
                 last: 81,
                 is_called: true,
+                generation: 1,
             },
             work,
         )
@@ -36251,6 +36252,7 @@ fn sequence_wal_recovery_rejects_wrong_names_slots_and_reused_lifetimes() {
                         name,
                         last: 99,
                         is_called: true,
+                        generation: 2,
                     },
                     work
                 )

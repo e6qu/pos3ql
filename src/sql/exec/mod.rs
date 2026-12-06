@@ -66631,7 +66631,7 @@ pub fn alter_sequence(
             );
             return sql_fail(e);
         }
-        let (last, is_called) = storage.sequence_value_for(slot, txn.txid);
+        let (last, is_called, _, _, generation) = storage.sequence_value_image_for(slot, txn.txid);
         let lsn = storage.bump_lsn();
         if let Err(e) = wal.stage_reserved(
             txn.txid,
@@ -66642,6 +66642,7 @@ pub fn alter_sequence(
                 name: sname.as_str(),
                 last,
                 is_called,
+                generation,
             },
         ) {
             storage.finish_sequence_change(
@@ -107456,7 +107457,8 @@ fn alter_table_relation(
                     );
                     return sql_fail(error);
                 }
-                let (last, is_called) = storage.sequence_value_for(alteration.slot, txn.txid);
+                let (last, is_called, _, _, generation) =
+                    storage.sequence_value_image_for(alteration.slot, txn.txid);
                 let lsn = storage.bump_lsn();
                 if let Err(error) = wal.stage_reserved(
                     txn.txid,
@@ -107467,6 +107469,7 @@ fn alter_table_relation(
                         name: sequence.name.as_str(),
                         last,
                         is_called,
+                        generation,
                     },
                 ) {
                     storage.finish_sequence_change(
@@ -110231,7 +110234,8 @@ fn alter_table_relation(
                 storage.finish_sequence_change(prior, crate::storage::CatalogDdlDecision::Rollback);
                 return sql_fail(error);
             }
-            let (last, is_called) = storage.sequence_value_for(alteration.slot, txn.txid);
+            let (last, is_called, _, _, generation) =
+                storage.sequence_value_image_for(alteration.slot, txn.txid);
             let lsn = storage.bump_lsn();
             if let Err(error) = wal.stage_reserved(
                 txn.txid,
@@ -110242,6 +110246,7 @@ fn alter_table_relation(
                     name: sequence.name.as_str(),
                     last,
                     is_called,
+                    generation,
                 },
             ) {
                 storage.finish_sequence_change(prior, crate::storage::CatalogDdlDecision::Rollback);

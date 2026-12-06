@@ -11428,16 +11428,10 @@ fn drop_table_kind_with_columns(
                     if let Err(e) = wal_result {
                         return sql_fail(e);
                     }
-                    let dropped = match storage.drop_table_in(index, txn.txid) {
-                        Ok(undo) => undo,
-                        Err(error) => return sql_fail(error),
-                    };
-                    if let Err(e) = txn.record_table_drop(storage, dropped) {
-                        return sql_fail(e);
+                    // A table's indexes go with it (DropTable replay drops them too).
+                    if let Err(error) = drop_table_slot(storage, wal, txn, index) {
+                        return sql_fail(error);
                     }
-                    // A table's indexes are dropped with it (no separate journal
-                    // record; DropTable replay re-applies this).
-                    storage.drop_indexes_for(index, txn.txid);
                 }
                 _ if statement.if_exists => {
                     // PostgreSQL's skip notice carries SQLSTATE 00000.
@@ -20372,14 +20366,10 @@ pub(crate) fn drop_schema(
                     ) {
                         return sql_fail(error);
                     }
-                    let dropped = match storage.drop_table_in(*table, txn.txid) {
-                        Ok(undo) => undo,
-                        Err(error) => return sql_fail(error),
-                    };
-                    if let Err(error) = txn.record_table_drop(storage, dropped) {
+                    // A table's indexes go with it (DropTable replay drops them too).
+                    if let Err(error) = drop_table_slot(storage, wal, txn, *table) {
                         return sql_fail(error);
                     }
-                    storage.drop_indexes_for(*table, txn.txid);
                     let lsn = storage.bump_lsn();
                     if let Err(error) = wal.stage_reserved(
                         txn.txid,
@@ -20749,14 +20739,10 @@ pub(crate) fn drop_schema(
                     ) {
                         return sql_fail(error);
                     }
-                    let dropped = match storage.drop_table_in(*t, txn.txid) {
-                        Ok(undo) => undo,
-                        Err(error) => return sql_fail(error),
-                    };
-                    if let Err(e) = txn.record_table_drop(storage, dropped) {
-                        return sql_fail(e);
+                    // A table's indexes go with it (DropTable replay drops them too).
+                    if let Err(error) = drop_table_slot(storage, wal, txn, *t) {
+                        return sql_fail(error);
                     }
-                    storage.drop_indexes_for(*t, txn.txid);
                 }
             }
         }
@@ -20859,46 +20845,7 @@ fn remove_schema_from_publications(
             .copy_within(index + 1..definition.schema_count, index);
         definition.schema_count -= 1;
         definition.schemas[definition.schema_count] = u8::MAX;
-        let (slot, prior) = storage.alter_publication(name.as_str(), definition, txn.txid)?;
-        let lsn = storage.bump_lsn();
-        if let Err(error) = wal.stage_reserved(
-            txn.txid,
-            lsn,
-            &WalOp::AlterPublication {
-                name: name.as_str(),
-                all_tables: definition.all_tables,
-                tables: definition.tables,
-                table_column_masks: crate::wal::WalColumnSets::Captured(
-                    &definition.table_column_masks[..definition.table_count],
-                ),
-                table_include_descendants: definition.table_include_descendants,
-                table_filter_sql: definition
-                    .table_filters
-                    .materialize_sql(definition.table_count),
-                table_count: definition.table_count,
-                schemas: definition.schemas,
-                schema_count: definition.schema_count,
-                publish_insert: definition.publish_insert,
-                publish_update: definition.publish_update,
-                publish_delete: definition.publish_delete,
-                publish_truncate: definition.publish_truncate,
-                publish_via_partition_root: definition.publish_via_partition_root,
-                publish_generated_columns: definition.publish_generated_columns,
-            },
-        ) {
-            storage.rollback_publication_alter(slot, prior);
-            return Err(error);
-        }
-        if let Err(error) = txn.record_ddl(
-            storage,
-            super::txn::DdlUndo::PublicationAltered {
-                slot: slot as u32,
-                prior,
-            },
-        ) {
-            storage.rollback_publication_alter(slot, prior);
-            return Err(error);
-        }
+        stage_publication_definition(storage, wal, txn, name.as_str(), definition)?;
     }
     Ok(())
 }
@@ -65942,14 +65889,10 @@ pub(crate) fn drop_materialized_view(
             ) {
                 return sql_fail(error);
             }
-            let dropped = match storage.drop_table_in(idx, txn.txid) {
-                Ok(undo) => undo,
-                Err(error) => return sql_fail(error),
-            };
-            if let Err(e) = txn.record_table_drop(storage, dropped) {
-                return sql_fail(e);
+            // A table's indexes go with it (DropTable replay drops them too).
+            if let Err(error) = drop_table_slot(storage, wal, txn, idx) {
+                return sql_fail(error);
             }
-            storage.drop_indexes_for(idx, txn.txid);
             // Drop the matview catalog entry.
             let lsn = storage.bump_lsn();
             if let Err(e) = wal.stage_reserved(
@@ -71550,66 +71493,131 @@ fn stage_publication_column_drop_dependencies(
                 table_definition.name.as_str()
             ));
         }
-        let name = publication.name_for(txn.txid);
-        let mut filters = definition
-            .table_filters
-            .materialize_sql(definition.table_count);
-        definition
-            .tables
-            .copy_within(member + 1..definition.table_count, member);
-        definition
-            .table_column_masks
-            .copy_within(member + 1..definition.table_count, member);
-        definition
-            .table_include_descendants
-            .copy_within(member + 1..definition.table_count, member);
-        filters.copy_within(member + 1..definition.table_count, member);
-        definition.table_count -= 1;
-        definition.tables[definition.table_count] = u16::MAX;
-        definition.table_column_masks[definition.table_count] = ColumnSet::EMPTY;
-        definition.table_include_descendants[definition.table_count] = false;
-        filters[definition.table_count] = StackStr::new();
-        definition.table_filters =
-            crate::storage::PublicationFilters::from_sql(&filters[..definition.table_count])?;
-        let (altered_slot, prior) =
-            storage.alter_publication(name.as_str(), definition, txn.txid)?;
-        let lsn = storage.bump_lsn();
-        if let Err(error) = wal.stage_reserved(
-            txn.txid,
-            lsn,
-            &WalOp::AlterPublication {
-                name: name.as_str(),
-                all_tables: definition.all_tables,
-                tables: definition.tables,
-                table_column_masks: crate::wal::WalColumnSets::Captured(
-                    &definition.table_column_masks[..definition.table_count],
-                ),
-                table_include_descendants: definition.table_include_descendants,
-                table_filter_sql: filters,
-                table_count: definition.table_count,
-                schemas: definition.schemas,
-                schema_count: definition.schema_count,
-                publish_insert: definition.publish_insert,
-                publish_update: definition.publish_update,
-                publish_delete: definition.publish_delete,
-                publish_truncate: definition.publish_truncate,
-                publish_via_partition_root: definition.publish_via_partition_root,
-                publish_generated_columns: definition.publish_generated_columns,
-            },
-        ) {
-            storage.rollback_publication_alter(altered_slot, prior);
-            return Err(error);
-        }
-        if let Err(error) = txn.record_ddl(
+        remove_publication_member(&mut definition, member)?;
+        stage_publication_definition(
             storage,
-            super::txn::DdlUndo::PublicationAltered {
-                slot: altered_slot as u32,
-                prior,
-            },
-        ) {
-            storage.rollback_publication_alter(altered_slot, prior);
-            return Err(error);
+            wal,
+            txn,
+            publication.name_for(txn.txid).as_str(),
+            definition,
+        )?;
+    }
+    Ok(())
+}
+
+/// Removes the `member`th table from `definition`, with its column list,
+/// descendant choice and row filter.
+fn remove_publication_member(
+    definition: &mut crate::storage::PublicationDefinition,
+    member: usize,
+) -> Result<(), SqlError> {
+    let mut filters = definition
+        .table_filters
+        .materialize_sql(definition.table_count);
+    definition
+        .tables
+        .copy_within(member + 1..definition.table_count, member);
+    definition
+        .table_column_masks
+        .copy_within(member + 1..definition.table_count, member);
+    definition
+        .table_include_descendants
+        .copy_within(member + 1..definition.table_count, member);
+    filters.copy_within(member + 1..definition.table_count, member);
+    definition.table_count -= 1;
+    definition.tables[definition.table_count] = u16::MAX;
+    definition.table_column_masks[definition.table_count] = ColumnSet::EMPTY;
+    definition.table_include_descendants[definition.table_count] = false;
+    filters[definition.table_count] = StackStr::new();
+    definition.table_filters =
+        crate::storage::PublicationFilters::from_sql(&filters[..definition.table_count])?;
+    Ok(())
+}
+
+/// Makes `definition` publication `name`'s definition in `txn`, with its
+/// journal record and undo.
+fn stage_publication_definition(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    name: &str,
+    definition: crate::storage::PublicationDefinition,
+) -> Result<(), SqlError> {
+    let (slot, prior) = storage.alter_publication(name, definition, txn.txid)?;
+    let lsn = storage.bump_lsn();
+    if let Err(error) = wal.stage_reserved(
+        txn.txid,
+        lsn,
+        &WalOp::AlterPublication {
+            name,
+            all_tables: definition.all_tables,
+            tables: definition.tables,
+            table_column_masks: crate::wal::WalColumnSets::Captured(
+                &definition.table_column_masks[..definition.table_count],
+            ),
+            table_include_descendants: definition.table_include_descendants,
+            table_filter_sql: definition
+                .table_filters
+                .materialize_sql(definition.table_count),
+            table_count: definition.table_count,
+            schemas: definition.schemas,
+            schema_count: definition.schema_count,
+            publish_insert: definition.publish_insert,
+            publish_update: definition.publish_update,
+            publish_delete: definition.publish_delete,
+            publish_truncate: definition.publish_truncate,
+            publish_via_partition_root: definition.publish_via_partition_root,
+            publish_generated_columns: definition.publish_generated_columns,
+        },
+    ) {
+        storage.rollback_publication_alter(slot, prior);
+        return Err(error);
+    }
+    if let Err(error) = txn.record_ddl(
+        storage,
+        super::txn::DdlUndo::PublicationAltered {
+            slot: slot as u32,
+            prior,
+        },
+    ) {
+        storage.rollback_publication_alter(slot, prior);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Drops table `table` in `txn` with its indexes, and removes it from every
+/// publication that lists it, as PostgreSQL drops its `pg_publication_rel`
+/// rows with it: a later table in the same catalog slot is no member.
+fn drop_table_slot(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    table: usize,
+) -> Result<(), SqlError> {
+    let dropped = storage.drop_table_in(table, txn.txid)?;
+    txn.record_table_drop(storage, dropped)?;
+    storage.drop_indexes_for(table, txn.txid);
+    for slot in 0..storage.publication_count() {
+        let publication = storage.publication_at(slot);
+        if !publication.visible_to(txn.txid) {
+            continue;
         }
+        let mut definition = publication.definition_for(txn.txid);
+        let Some(member) = definition.tables[..definition.table_count]
+            .iter()
+            .position(|member| usize::from(*member) == table)
+        else {
+            continue;
+        };
+        remove_publication_member(&mut definition, member)?;
+        stage_publication_definition(
+            storage,
+            wal,
+            txn,
+            publication.name_for(txn.txid).as_str(),
+            definition,
+        )?;
     }
     Ok(())
 }
@@ -72662,9 +72670,7 @@ fn drop_matview_slot(
         crate::storage::RowTypeRelation::Table(table),
         |_| false,
     )?;
-    let dropped = storage.drop_table_in(table, txn.txid)?;
-    txn.record_table_drop(storage, dropped)?;
-    storage.drop_indexes_for(table, txn.txid);
+    drop_table_slot(storage, wal, txn, table)?;
     let lsn = storage.bump_lsn();
     wal.stage_reserved(
         txn.txid,

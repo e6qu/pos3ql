@@ -270,3 +270,18 @@ CREATE PUBLICATION r38 FOR TABLE w WHERE (a = ANY (ARRAY[1, 2]) AND c LIKE 'x%' 
 CREATE PUBLICATION r39 FOR TABLE w WHERE (a::bigint > -1 AND abs(b) > 0 AND (a > 0) IS TRUE);
 CREATE PUBLICATION r40 FOR TABLE w WHERE (j->>'x' = 'y' AND d::date > '2020-01-01');
 SELECT pubname, rowfilter FROM pg_publication_tables WHERE pubname LIKE 'r%' ORDER BY 1;
+-- Dropping a table removes it from its publications: a table created after
+-- it in its place is no member. A rolled back drop keeps the membership.
+CREATE TABLE gone (a int);
+CREATE PUBLICATION pgone FOR TABLE gone WHERE (a > 0);
+BEGIN;
+DROP TABLE gone;
+ROLLBACK;
+SELECT pubname, tablename, rowfilter FROM pg_publication_tables WHERE pubname = 'pgone';
+DROP TABLE gone;
+SELECT pubname, tablename FROM pg_publication_tables WHERE pubname = 'pgone';
+CREATE TABLE gone (a int);
+INSERT INTO gone VALUES (1);
+UPDATE gone SET a = 2;
+SELECT pubname, tablename FROM pg_publication_tables WHERE pubname = 'pgone';
+DROP PUBLICATION pgone;

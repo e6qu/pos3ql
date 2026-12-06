@@ -126,9 +126,21 @@ those workflows, not every library feature.
 - `LIKE` of a view or composite type copies their columns, as PostgreSQL
   does: names, types and collations, never `NOT NULL`. `INCLUDING DEFAULTS`
   also copies a view column's default (`ALTER VIEW v ALTER COLUMN d SET
-  DEFAULT 42`), and `INCLUDING COMMENTS` the column comments. Renaming an
-  index's column (`ALTER TABLE i RENAME COLUMN`) fails with `0A000`, because
-  pos3ql names an index's columns after their keys.
+  DEFAULT 42`), and `INCLUDING COMMENTS` the column comments.
+- An index's column names (`pg_attribute.attname` of the index, shown by
+  `\d index`) are chosen when the index is made and kept after that, as in
+  PostgreSQL: renaming a table column leaves them alone, and `ALTER TABLE
+  i RENAME COLUMN a TO b` renames one, as do `ALTER TYPE ... RENAME
+  ATTRIBUTE`, `ALTER VIEW`, `ALTER MATERIALIZED VIEW` and `ALTER FOREIGN
+  TABLE ... RENAME COLUMN` naming the index. Partition and `LIKE`
+  copies of an index take its names. A table keeps at most 256 renamed index
+  column names; one more fails with `54000` (`table "t" keeps more than 256
+  renamed index column names`).
+- `ALTER INDEX` takes the subcommands PostgreSQL allows on an index, in a
+  list: `ALTER INDEX i SET (fillfactor = 70), ALTER COLUMN 2 SET STATISTICS
+  100`. Index storage parameters such as `fillfactor` and
+  `deduplicate_items` are listed in `reloptions` exactly as written and in
+  the order written, like a table's.
 - A TOAST table, such as `pg_toast.pg_toast_1255` for `pg_proc`, can be named
   and read, and is listed in `pg_class` with its index. It is always empty,
   because pos3ql keeps long values its own way (see
@@ -739,9 +751,9 @@ those workflows, not every library feature.
   moved (`781`). A unique btree build sorts keys with PostgreSQL's quicksort
   in physical order and names the first equal pair PostgreSQL compares; a
   build whose keys outgrow the statement arena fails with `54000`.
-- A table's or materialized view's `fillfactor` and `autovacuum_enabled` keep
-  the order they were set in (`927`); pos3ql runs no autovacuum, so either
-  value holds. Other heap storage parameters fail with `22023`.
+- A table's or materialized view's storage parameters keep the spelling and
+  order they were set in (`927`, `1038`); pos3ql runs no autovacuum, so only
+  `fillfactor` changes how rows are stored.
 - A `DROP TABLE ... CASCADE` drops every referencing foreign key in one
   statement (`898`); a transaction that changes one relation in more than
   `max_catalog_versions_per_object` statements fails with that named capacity

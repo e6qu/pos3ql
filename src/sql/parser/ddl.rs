@@ -24,20 +24,20 @@ use crate::sql::ast::{
     CreateTextSearchParser, CreateTextSearchTemplate, CreateTransform, CreateTrigger, DomainCheck,
     EventTriggerEvent, Expr, ExtensionMemberIdentity, ExtensionRelationKind, ForeignDataHandler,
     ForeignDataValidator, ForeignOption, ForeignOptionAction, ForeignSchemaSelection, ForeignUser,
-    ImportForeignSchema, IndexAccessMethod, IndexBuildMode, IndexStorageOptionNames,
-    IndexStorageOptions, IndexTargetScope, OperatorClassMember, OperatorFamilyMember,
-    OperatorFamilyMemberIdentity, OperatorIdentity, OperatorOperands, PartitionBound,
-    PartitionClause, PartitionStrategy, PolicyCommand, PolicyExpression, PolicyIdentity,
-    PolicyPermissiveness, PolicyRole, PublicationDescendants, PublicationOperations,
-    PublicationTarget, RelationPersistence, RelationStorageOptions, RoleOptions, RoutineArgument,
-    RoutineArgumentMode, RoutineArgumentType, RoutineCreateKind, RoutineIdentity, RoutineParallel,
-    RoutineResultColumn, RoutineTargetKind, RuleAction, RuleEvent, RuleMode, SchemaAuthorization,
-    SchemaName, SourcePosition, StatisticsExpression, StatisticsKey, StatisticsKeys,
-    StatisticsKinds, StatisticsName, StatisticsTarget, SubscriptionBehavior, SubscriptionConnect,
-    SubscriptionOptions, SubscriptionOrigin, SubscriptionSlotName, SubscriptionSlotPlan,
-    SubscriptionStreaming, SubscriptionSynchronousCommit, TableAccessMethod, TableMembership,
-    TablespaceOptionNames, TablespaceOptions, TextSearchConfigurationSource, TextSearchObjectKind,
-    TextSearchOption, TransformFunction, TriggerEvent, TriggerIdentity, TriggerKind, TriggerTiming,
+    ImportForeignSchema, IndexAccessMethod, IndexBuildMode, IndexTargetScope, OperatorClassMember,
+    OperatorFamilyMember, OperatorFamilyMemberIdentity, OperatorIdentity, OperatorOperands,
+    PartitionBound, PartitionClause, PartitionStrategy, PolicyCommand, PolicyExpression,
+    PolicyIdentity, PolicyPermissiveness, PolicyRole, PublicationDescendants,
+    PublicationOperations, PublicationTarget, RelationPersistence, RelationStorageOptions,
+    RoleOptions, RoutineArgument, RoutineArgumentMode, RoutineArgumentType, RoutineCreateKind,
+    RoutineIdentity, RoutineParallel, RoutineResultColumn, RoutineTargetKind, RuleAction,
+    RuleEvent, RuleMode, SchemaAuthorization, SchemaName, SourcePosition, StatisticsExpression,
+    StatisticsKey, StatisticsKeys, StatisticsKinds, StatisticsName, StatisticsTarget,
+    SubscriptionBehavior, SubscriptionConnect, SubscriptionOptions, SubscriptionOrigin,
+    SubscriptionSlotName, SubscriptionSlotPlan, SubscriptionStreaming,
+    SubscriptionSynchronousCommit, TableAccessMethod, TableMembership, TablespaceOptionNames,
+    TablespaceOptions, TextSearchConfigurationSource, TextSearchObjectKind, TextSearchOption,
+    TransformFunction, TriggerEvent, TriggerIdentity, TriggerKind, TriggerTiming,
     TriggerTransitionTables, ViewSecurity, ViewSecurityBarrier,
 };
 use crate::sql::eval::sqlstate;
@@ -905,32 +905,11 @@ impl<'a> Parser<'a> {
                 action: AlterIndexAction::Rename(self.col_ident("new index name")?),
             });
         }
-        let action = if self.eat_ident("set")? {
-            if self.eat_ident("tablespace")? {
-                AlterIndexAction::SetTablespace(self.any_ident("tablespace name")?)
-            } else {
-                self.expect_op("(")?;
-                let options = self.index_storage_options()?;
-                self.expect_op(")")?;
-                AlterIndexAction::SetOptions(options)
-            }
-        } else if self.eat_ident("reset")? {
-            self.expect_op("(")?;
-            let options = self.index_storage_option_names()?;
-            self.expect_op(")")?;
-            AlterIndexAction::ResetOptions(options)
-        } else if self.eat_ident("alter")? {
-            let _ = self.eat_ident("column")?;
-            let column = self.seq_int()?;
-            let column = u16::try_from(column)
-                .map_err(|_| self.err_here("index column number is out of range"))?;
-            self.expect_ident("set")?;
-            self.expect_ident("statistics")?;
-            let target = self.seq_int()?;
-            let target = i16::try_from(target)
-                .map_err(|_| self.err_here("statistics target is out of range"))?;
-            AlterIndexAction::SetStatistics { column, target }
-        } else if self.eat_ident("attach")? {
+        if self.peeked == Tok::Ident("owner") && self.lookahead(3)? != Tok::Op(",") {
+            return self.alter_owner(crate::sql::ast::AlterOwnerKind::Index, name, if_exists);
+        }
+        let action = if self.peeked == Tok::Ident("attach") {
+            self.advance()?;
             self.expect_ident("partition")?;
             AlterIndexAction::AttachPartition(self.qual_name("partition index name")?)
         } else if self.peeked == Tok::Ident("depends") || self.peeked == Tok::Ident("no") {
@@ -946,7 +925,13 @@ impl<'a> Parser<'a> {
                 enabled,
             }
         } else {
-            return Err(self.syntax_error_here());
+            // PostgreSQL's `ALTER INDEX` takes `ALTER TABLE`'s subcommands,
+            // but not `SET SCHEMA`.
+            if self.peeked == Tok::Ident("set") && self.lookahead(1)? == Tok::Ident("schema") {
+                self.advance()?;
+                return Err(self.syntax_error_here());
+            }
+            AlterIndexAction::TableActions(self.alter_view_table_actions(name, if_exists)?)
         };
         Ok(Stmt::AlterIndex {
             name,
@@ -6046,11 +6031,11 @@ impl<'a> Parser<'a> {
         let nulls_not_distinct = self.unique_nulls_not_distinct()?;
         let options = if self.eat_ident("with")? {
             self.expect_op("(")?;
-            let options = self.index_storage_options()?;
+            let options = self.written_reloptions()?.written;
             self.expect_op(")")?;
             options
         } else {
-            IndexStorageOptions::DEFAULT
+            &[]
         };
         let tablespace = if self.eat_ident("tablespace")? {
             Some(self.any_ident("tablespace name")?)
@@ -6238,213 +6223,6 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(options)
-    }
-
-    fn index_storage_options(&mut self) -> Result<IndexStorageOptions, ParseError> {
-        let mut options = IndexStorageOptions::DEFAULT;
-        if self.peeked == Tok::Op(")") {
-            return Ok(options);
-        }
-        loop {
-            let option = self.any_ident("index storage parameter")?;
-            let _ = self.eat_op("=")?;
-            if option.eq_ignore_ascii_case("fillfactor") {
-                if options.fillfactor.is_some() {
-                    return Err(self.err_here("parameter \"fillfactor\" specified more than once"));
-                }
-                let value = self.integer_reloption("fillfactor", 10, 100)?;
-                options.fillfactor = Some(value as u8);
-            } else if option.eq_ignore_ascii_case("deduplicate_items") {
-                if options.deduplicate_items.is_some() {
-                    return Err(
-                        self.err_here("parameter \"deduplicate_items\" specified more than once")
-                    );
-                }
-                options.deduplicate_items = Some(self.index_storage_boolean()?);
-            } else if option.eq_ignore_ascii_case("pages_per_range") {
-                if options.pages_per_range.is_some() {
-                    return Err(
-                        self.err_here("parameter \"pages_per_range\" specified more than once")
-                    );
-                }
-                let value = self.integer_reloption("pages_per_range", 1, 131_072)?;
-                options.pages_per_range = Some(value as u32);
-            } else if option.eq_ignore_ascii_case("autosummarize") {
-                if options.autosummarize.is_some() {
-                    return Err(
-                        self.err_here("parameter \"autosummarize\" specified more than once")
-                    );
-                }
-                options.autosummarize = Some(self.index_storage_boolean()?);
-            } else if option.eq_ignore_ascii_case("buffering") {
-                if options.buffering.is_some() {
-                    return Err(self.err_here("parameter \"buffering\" specified more than once"));
-                }
-                let raw = match self.peeked {
-                    Tok::Ident(raw) | Tok::Str(raw) => raw,
-                    _ => return Err(self.err_here("invalid value for enum option \"buffering\"")),
-                };
-                options.buffering = Some(if raw.eq_ignore_ascii_case("auto") {
-                    crate::sql::ast::GistBuffering::Auto
-                } else if raw.eq_ignore_ascii_case("on") {
-                    crate::sql::ast::GistBuffering::On
-                } else if raw.eq_ignore_ascii_case("off") {
-                    crate::sql::ast::GistBuffering::Off
-                } else {
-                    return Err(ParseError {
-                        at: self.peek_at,
-                        message: stack_format!(
-                            super::PARSE_MESSAGE_BYTES,
-                            "invalid value for enum option \"buffering\": {}",
-                            raw
-                        ),
-                        sqlstate: sqlstate::INVALID_PARAMETER_VALUE,
-                        cursor: None,
-                        hint: None,
-                        near: None,
-                        detail: None,
-                    });
-                });
-                self.advance()?;
-            } else if option.eq_ignore_ascii_case("fastupdate") {
-                if options.fastupdate.is_some() {
-                    return Err(self.err_here("parameter \"fastupdate\" specified more than once"));
-                }
-                options.fastupdate = Some(self.index_storage_boolean()?);
-            } else if option.eq_ignore_ascii_case("gin_pending_list_limit") {
-                if options.gin_pending_list_limit.is_some() {
-                    return Err(self.err_here(
-                        "parameter \"gin_pending_list_limit\" specified more than once",
-                    ));
-                }
-                let value = self.integer_reloption("gin_pending_list_limit", 64, i32::MAX)?;
-                options.gin_pending_list_limit = Some(value as u32);
-            } else {
-                return Err(ParseError {
-                    at: self.peek_at,
-                    message: stack_format!(
-                        super::PARSE_MESSAGE_BYTES,
-                        "unrecognized parameter \"{}\"",
-                        option
-                    ),
-                    sqlstate: sqlstate::INVALID_PARAMETER_VALUE,
-                    cursor: None,
-                    hint: None,
-                    near: None,
-                    detail: None,
-                });
-            }
-            if !self.eat_op(",")? {
-                break;
-            }
-        }
-        Ok(options)
-    }
-
-    fn index_storage_boolean(&mut self) -> Result<bool, ParseError> {
-        let raw = match self.peeked {
-            Tok::Ident(raw) | Tok::Str(raw) | Tok::Num(raw) => raw,
-            _ => return Err(self.err_here("parameter requires a boolean value")),
-        };
-        let value = if ["1", "t", "tr", "tru", "true", "y", "ye", "yes", "on"]
-            .iter()
-            .any(|candidate| raw.eq_ignore_ascii_case(candidate))
-        {
-            true
-        } else if [
-            "0", "f", "fa", "fal", "fals", "false", "n", "no", "of", "off",
-        ]
-        .iter()
-        .any(|candidate| raw.eq_ignore_ascii_case(candidate))
-        {
-            false
-        } else {
-            return Err(self.err_here("parameter requires a boolean value"));
-        };
-        self.advance()?;
-        Ok(value)
-    }
-
-    fn index_storage_option_names(&mut self) -> Result<IndexStorageOptionNames, ParseError> {
-        let mut names = IndexStorageOptionNames::EMPTY;
-        loop {
-            let option = self.any_ident("index storage parameter")?;
-            let flag = if option.eq_ignore_ascii_case("fillfactor") {
-                &mut names.fillfactor
-            } else if option.eq_ignore_ascii_case("deduplicate_items") {
-                &mut names.deduplicate_items
-            } else if option.eq_ignore_ascii_case("pages_per_range") {
-                &mut names.pages_per_range
-            } else if option.eq_ignore_ascii_case("autosummarize") {
-                &mut names.autosummarize
-            } else if option.eq_ignore_ascii_case("buffering") {
-                &mut names.buffering
-            } else if option.eq_ignore_ascii_case("fastupdate") {
-                &mut names.fastupdate
-            } else if option.eq_ignore_ascii_case("gin_pending_list_limit") {
-                &mut names.gin_pending_list_limit
-            } else {
-                return Err(ParseError {
-                    at: self.peek_at,
-                    message: stack_format!(
-                        super::PARSE_MESSAGE_BYTES,
-                        "unrecognized parameter \"{}\"",
-                        option
-                    ),
-                    sqlstate: sqlstate::INVALID_PARAMETER_VALUE,
-                    cursor: None,
-                    hint: None,
-                    near: None,
-                    detail: None,
-                });
-            };
-            if core::mem::replace(flag, true) {
-                return Err(self.err_here("index storage parameter specified more than once"));
-            }
-            if !self.eat_op(",")? {
-                break;
-            }
-        }
-        Ok(names)
-    }
-
-    /// An integer storage parameter value, checked as PostgreSQL's
-    /// `parse_one_reloption` checks it: `parse_int` (decimal, octal, hex or a
-    /// rounded fraction), then the option's bounds.
-    pub(super) fn integer_reloption(
-        &mut self,
-        name: &str,
-        minimum: i32,
-        maximum: i32,
-    ) -> Result<i32, ParseError> {
-        let text = self.reloption_value()?;
-        let error = |message: core::fmt::Arguments<'_>, detail| ParseError {
-            at: self.peek_at,
-            message: stack_format!(super::PARSE_MESSAGE_BYTES, "{}", message),
-            sqlstate: sqlstate::INVALID_PARAMETER_VALUE,
-            cursor: None,
-            hint: None,
-            near: None,
-            detail,
-        };
-        let Some(value) = crate::storage::reloptions::parse_int_option(text) else {
-            return Err(error(
-                format_args!("invalid value for integer option \"{name}\": {text}"),
-                None,
-            ));
-        };
-        if !(minimum..=maximum).contains(&value) {
-            let detail = match name {
-                "fillfactor" => "Valid values are between \"10\" and \"100\".",
-                "pages_per_range" => "Valid values are between \"1\" and \"131072\".",
-                _ => "Valid values are between \"64\" and \"2147483647\".",
-            };
-            return Err(error(
-                format_args!("value {text} out of bounds for option \"{name}\""),
-                Some(detail),
-            ));
-        }
-        Ok(value)
     }
 
     /// PostgreSQL's `def_arg` for a storage parameter, as the text

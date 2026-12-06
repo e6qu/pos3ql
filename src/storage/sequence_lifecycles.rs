@@ -271,7 +271,8 @@ impl Storage {
             is_called,
             log_count: 0,
             dirty: alteration.restart.is_some(),
-            generation: sequence_values.pending.generation.wrapping_add(1),
+            generation: sequence_values.next_generation(),
+            journaled: false,
             staged_generation: None,
         };
         owners.catalog.definitions[slot].pending_definition = Some(PendingSequenceDefinition {
@@ -348,7 +349,10 @@ impl Storage {
         let definition = old.definition_for(transaction);
         owners.catalog.definitions[slot] = definition;
         let values = &mut owners.catalog.values[slot];
+        let generation = values.next_generation();
         values.committed = values.pending;
+        values.committed.generation = generation;
+        values.committed.journaled = false;
         values.committed.dirty = false;
         values.committed.staged_generation = None;
         values.pending.dirty = false;
@@ -391,7 +395,10 @@ impl Storage {
         let values = &mut owners.catalog.values[slot];
         // RESTART owns a temporary value image; ordinary advances survive rollback.
         if !current.restarted {
+            let generation = values.next_generation();
             values.committed = values.pending;
+            values.committed.generation = generation;
+            values.committed.journaled = false;
         }
         if let Some(prior) = undo.prior {
             // An ordinary edit must carry issued values through every earlier
@@ -410,7 +417,8 @@ impl Storage {
                 is_called,
                 log_count,
                 dirty: false,
-                generation: values.pending.generation.wrapping_add(1),
+                generation: values.next_generation(),
+                journaled: false,
                 staged_generation: None,
             };
         } else {

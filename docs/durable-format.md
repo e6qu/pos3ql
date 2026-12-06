@@ -18,8 +18,8 @@ old prefix's objects as disposable. Application schema changes follow
 
 | Object | Identity | Read | Write | Notes |
 |---|---|---:|---:|---|
-| Checkpoint manifest | `pos3ql-manifest-v52` | yes | yes | Only accepted manifest; every other header is rejected before its references are used. |
-| Journal record | Version `37` at header byte 17; bytes 18–23 are zero | yes | yes | Other versions are rejected even when the checksum is valid. |
+| Checkpoint manifest | `pos3ql-manifest-v53` | yes | yes | Only accepted manifest; every other header is rejected before its references are used. |
+| Journal record | Version `38` at header byte 17; bytes 18–23 are zero | yes | yes | Other versions are rejected even when the checksum is valid. |
 | Immutable block | Header bytes 5–7: `02 00 00` | yes | yes | Identity is SHA-256 of `pos3ql:block:v1\0`, the one-byte block type, then payload; the LSN is provenance, excluded from identity. |
 | Empty checkpoint root | `pos3ql-empty-manifest-v1` | yes | yes | Fences an as-yet unpublished manifest root. |
 | Commit head | `pos3ql-commit-head-v1` | yes | yes | Names the immutable commit chain and the publishing process's writer token. |
@@ -225,7 +225,7 @@ inserts a missing writer.
 | Record | Contents and rules |
 |---|---|
 | `table2` | Slot, creation stamp, hexadecimal checked-input image, name. Internal large-object page table keeps its reserved slot and stamp zero. |
-| `sq7`, `rtn2` | Sequence / routine slot and creation stamp. A routine's language code is 0 (SQL), 1 (PL/pgSQL), 2 (internal aggregate) or 16 plus a native routine code for a `LANGUAGE C` routine bound to built-in postgres_fdw code (0 handler, 1 validator, 2 and 3 `get_connections` 1.1 and 1.2, 4 `disconnect`, 5 `disconnect_all`). Such a handler's `fdw_handler` result persists as type code 250. |
+| `sq8`, `rtn2` | Sequence / routine slot and creation stamp. A routine's language code is 0 (SQL), 1 (PL/pgSQL), 2 (internal aggregate) or 16 plus a native routine code for a `LANGUAGE C` routine bound to built-in postgres_fdw code (0 handler, 1 validator, 2 and 3 `get_connections` 1.1 and 1.2, 4 `disconnect`, 5 `disconnect_all`). Such a handler's `fdw_handler` result persists as type code 250. |
 | `fdw2` | Foreign-data wrapper slot, creation stamp, owner, handler and validator `pg_proc` OIDs (0 for none), name and options. |
 | `xpk`, `xsc` | Available extension packages and their version scripts, numbered after the packages built into the binary (`$system`'s postgres_fdw), which are never persisted. |
 | `mv6` | Materialized-view catalog position and backing-table position. |
@@ -544,7 +544,10 @@ stored: pos3ql keeps no compressed or out-of-line forms. Journal version `36`,
 manifest `pos3ql-manifest-v51` and immutable block format `02 00 00`
 removed the form record that earlier rows carried after a length word with bit
 31 set; earlier versions are rejected. Journal version `37` and manifest
-`pos3ql-manifest-v52` carry every heap storage parameter as written.
+`pos3ql-manifest-v52` carry every heap storage parameter as written. Journal
+version `38` and manifest `pos3ql-manifest-v53` carry index storage
+parameters as written and each sequence value's generation, which replay
+uses to keep the newest image a commit journaled.
 
 ### Saved SQL and values
 

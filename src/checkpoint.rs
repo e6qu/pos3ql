@@ -218,7 +218,7 @@ fn parse_writer_fence(bytes: &[u8]) -> Result<(&str, WriterToken), &'static str>
     Ok((state, token))
 }
 
-pub(crate) const MANIFEST_HEADER: &str = "pos3ql-manifest-v52";
+pub(crate) const MANIFEST_HEADER: &str = "pos3ql-manifest-v53";
 
 struct ManifestMetadata {
     lsn: u64,
@@ -6510,6 +6510,36 @@ impl Checkpointer {
                         };
                     definition.n_inline_key_names += 1;
                 }
+                Some("index_column_name") => {
+                    let Some((_, _, definition, _)) = pending_def.as_mut() else {
+                        return Err(CheckpointSetupError::Corrupt(
+                            "index column name outside table",
+                        ));
+                    };
+                    let created_at: u64 = parse_field(words.next(), "index identity")?;
+                    let index = crate::storage::RelationIdentity::parse(created_at)
+                        .ok_or(CheckpointSetupError::Corrupt("invalid index identity"))?;
+                    let attribute: u16 = parse_field(words.next(), "index column number")?;
+                    let name = decode_hex_name(
+                        words
+                            .next()
+                            .ok_or(CheckpointSetupError::Corrupt("index column name missing"))?,
+                    )?;
+                    if words.next().is_some() {
+                        return Err(CheckpointSetupError::Corrupt("malformed index column name"));
+                    }
+                    if definition.index_column_name(index, attribute).is_some() {
+                        return Err(CheckpointSetupError::Corrupt("duplicate index column name"));
+                    }
+                    definition
+                        .set_index_column_name(index, attribute, Some(sql_name(&name)?))
+                        .map_err(|_| {
+                            CheckpointSetupError::Corrupt("too many index column names")
+                        })?;
+                    if !definition.index_column_names_are_valid() {
+                        return Err(CheckpointSetupError::Corrupt("invalid index column name"));
+                    }
+                }
                 Some("implicit_index") => {
                     let Some((_, _, definition, _)) = pending_def.as_mut() else {
                         return Err(CheckpointSetupError::Corrupt(
@@ -8338,7 +8368,7 @@ impl Checkpointer {
                     finish_pending(storage, &mut slot_of, &mut pending_def)?;
                     load_policy(storage, line)?;
                 }
-                Some("sq7") => {
+                Some("sq8") => {
                     finish_pending(storage, &mut slot_of, &mut pending_def)?;
                     let read_hex = |w: Option<&str>, what: &'static str| {
                         w.ok_or(CheckpointSetupError::Corrupt(what))
@@ -8376,6 +8406,7 @@ impl Checkpointer {
                     let last_value: i64 = parse_field(words.next(), "sequence last")?;
                     let is_called: u8 = parse_field(words.next(), "sequence is_called")?;
                     let log_count: i64 = parse_field(words.next(), "sequence log_count")?;
+                    let generation: u64 = parse_field(words.next(), "sequence generation")?;
                     if cycle > 1 || is_called > 1 || log_count < 0 {
                         return Err(CheckpointSetupError::Corrupt(
                             "invalid sequence value image",
@@ -8454,9 +8485,12 @@ impl Checkpointer {
                         .finish_sequence_change(slot, crate::storage::CatalogDdlDecision::Commit);
                     storage.restore_sequence_value_image(
                         slot.slot(),
-                        last_value,
-                        is_called != 0,
-                        log_count,
+                        crate::storage::SequenceValueImage {
+                            last_value,
+                            is_called: is_called != 0,
+                            log_count,
+                            generation,
+                        },
                     );
                 }
                 Some("dom8") => {
@@ -9562,17 +9596,15 @@ impl Checkpointer {
                         };
                     }
                     let tablespace: u16 = parse_field(words.next(), "idx tablespace")?;
-                    let fillfactor = match parse_field(words.next(), "idx fillfactor")? {
-                        0 => None,
-                        value @ 10..=100 => Some(value),
-                        _ => return Err(CheckpointSetupError::Corrupt("bad index fillfactor")),
-                    };
-                    let deduplicate_items = match parse_field(words.next(), "idx deduplicate")? {
-                        0 => None,
-                        1 => Some(false),
-                        2 => Some(true),
-                        _ => return Err(CheckpointSetupError::Corrupt("bad index deduplicate")),
-                    };
+                    let options = decode_manifest_hex_bytes(words.next().ok_or(
+                        CheckpointSetupError::Corrupt("idx storage parameters missing"),
+                    )?)?;
+                    let options = crate::storage::IndexStorageOptions::decode(&options)
+                        .filter(|(_, used)| *used == options.len())
+                        .map(|(options, _)| options)
+                        .ok_or(CheckpointSetupError::Corrupt(
+                            "invalid index storage parameters",
+                        ))?;
                     let statistics_count: usize =
                         parse_field(words.next(), "idx statistics count")?;
                     if statistics_count != n_cols {
@@ -9616,48 +9648,6 @@ impl Checkpointer {
                             "invalid or partitioned index cannot be replica identity",
                         ));
                     }
-                    let pages_per_range = match words.next() {
-                        None => None,
-                        Some(value) => match parse_field(Some(value), "idx pages per range")? {
-                            0 => None,
-                            value @ 1..=131_072 => Some(value),
-                            _ => {
-                                return Err(CheckpointSetupError::Corrupt(
-                                    "bad index pages per range",
-                                ));
-                            }
-                        },
-                    };
-                    let autosummarize =
-                        if pages_per_range.is_some() || words.clone().next().is_some() {
-                            match parse_field(words.next(), "idx autosummarize")? {
-                                0 => None,
-                                1 => Some(false),
-                                2 => Some(true),
-                                _ => {
-                                    return Err(CheckpointSetupError::Corrupt(
-                                        "bad index autosummarize",
-                                    ));
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                    let buffering = if words
-                        .clone()
-                        .next()
-                        .is_some_and(|word| word.starts_with("gb"))
-                    {
-                        match words.next().and_then(|word| word.strip_prefix("gb")) {
-                            Some("0") => None,
-                            Some("1") => Some(crate::sql::ast::GistBuffering::Auto),
-                            Some("2") => Some(crate::sql::ast::GistBuffering::On),
-                            Some("3") => Some(crate::sql::ast::GistBuffering::Off),
-                            _ => return Err(CheckpointSetupError::Corrupt("bad gist buffering")),
-                        }
-                    } else {
-                        None
-                    };
                     let mut operator_class_options =
                         [crate::storage::IndexOperatorClassOptions::DEFAULT;
                             crate::storage::MAX_INDEX_COLS];
@@ -9756,42 +9746,6 @@ impl Checkpointer {
                             }
                         }
                     }
-                    let (fastupdate, gin_pending_list_limit) = if words
-                        .clone()
-                        .next()
-                        .is_some_and(|word| word.starts_with("gi"))
-                    {
-                        let encoded = words
-                            .next()
-                            .and_then(|word| word.strip_prefix("gi"))
-                            .ok_or(CheckpointSetupError::Corrupt("bad gin options"))?;
-                        let (fast, limit) = encoded
-                            .split_once(',')
-                            .ok_or(CheckpointSetupError::Corrupt("bad gin options"))?;
-                        let fastupdate = match fast {
-                            "0" => None,
-                            "1" => Some(false),
-                            "2" => Some(true),
-                            _ => return Err(CheckpointSetupError::Corrupt("bad gin fastupdate")),
-                        };
-                        let gin_pending_list_limit = match limit {
-                            "-" => None,
-                            value => {
-                                let value = value.parse::<u32>().map_err(|_| {
-                                    CheckpointSetupError::Corrupt("bad gin pending list limit")
-                                })?;
-                                if !(64..=i32::MAX as u32).contains(&value) {
-                                    return Err(CheckpointSetupError::Corrupt(
-                                        "bad gin pending list limit",
-                                    ));
-                                }
-                                Some(value)
-                            }
-                        };
-                        (fastupdate, gin_pending_list_limit)
-                    } else {
-                        (None, None)
-                    };
                     let mut unsummarized_ranges =
                         [0u64; crate::storage::MAX_BRIN_UNSUMMARIZED_RANGES];
                     let mut unsummarized_count = 0usize;
@@ -9926,15 +9880,7 @@ impl Checkpointer {
                                 unique: unique != 0,
                                 mutable: crate::storage::IndexMutableDefinition {
                                     tablespace,
-                                    options: crate::storage::IndexStorageOptions {
-                                        fillfactor,
-                                        deduplicate_items,
-                                        pages_per_range,
-                                        autosummarize,
-                                        buffering,
-                                        fastupdate,
-                                        gin_pending_list_limit,
-                                    },
+                                    options,
                                     statistics,
                                     parent: (parent != u16::MAX).then_some(parent),
                                     kind,
@@ -11760,6 +11706,17 @@ impl Checkpointer {
                     ),
                 )?;
             }
+            for kept in definition.index_column_names() {
+                write_manifest(
+                    &mut self.manifest_output,
+                    format_args!(
+                        "index_column_name {} {} {}",
+                        kept.index.created_at(),
+                        kept.attribute,
+                        ManifestName(kept.name.as_str())
+                    ),
+                )?;
+            }
             if slot != storage.large_object_page_table() {
                 for (position, identity) in definition.table_index_identities().enumerate() {
                     let identity = identity.ok_or_else(|| {
@@ -12511,9 +12468,7 @@ impl Checkpointer {
         // Sequences: hex schema/name, then the numeric parameters and the live
         // value state. A sequence stores no rows, so
         // this line is its whole durable form.
-        for (sequence_slot, seq, last_value, is_called, log_count) in
-            storage.checkpoint_sequences_with_slots()
-        {
+        for (sequence_slot, seq, value) in storage.checkpoint_sequences_with_slots() {
             write_database_context(
                 &mut self.manifest_output,
                 &mut database_context,
@@ -12567,7 +12522,7 @@ impl Checkpointer {
             write_manifest(
                 &mut self.manifest_output,
                 format_args!(
-                    "sq7 {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+                    "sq8 {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
                     sequence_slot,
                     seq.created_at,
                     hschema.as_str(),
@@ -12580,9 +12535,10 @@ impl Checkpointer {
                     seq.start_value,
                     seq.cache,
                     u8::from(seq.cycle),
-                    last_value,
-                    u8::from(is_called),
-                    log_count,
+                    value.last_value,
+                    u8::from(value.is_called),
+                    value.log_count,
+                    value.generation,
                     owner_schema.as_str(),
                     owner_table.as_str(),
                     owner_column.as_str(),
@@ -13690,38 +13646,11 @@ impl Checkpointer {
                 );
             }
             let mutable = index.mutable;
-            let fillfactor = mutable.options.fillfactor.unwrap_or(0);
-            let deduplicate = match mutable.options.deduplicate_items {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
-            };
             let kind = mutable.kind.code();
-            let pages_per_range = mutable.options.pages_per_range.unwrap_or(0);
-            let autosummarize = match mutable.options.autosummarize {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
-            };
-            let buffering = match mutable.options.buffering {
-                None => 0,
-                Some(crate::sql::ast::GistBuffering::Auto) => 1,
-                Some(crate::sql::ast::GistBuffering::On) => 2,
-                Some(crate::sql::ast::GistBuffering::Off) => 3,
-            };
-            let fastupdate = match mutable.options.fastupdate {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
-            };
-            let gin_pending_list_limit = mutable.options.gin_pending_list_limit.map_or_else(
-                || StackStr::<16>::from_str("-"),
-                |value| StackStr::<16>::from_str(stack_format!(16, "{value}").as_str()),
-            );
             write_manifest(
                 &mut self.manifest_output,
                 format_args!(
-                    "idx {} {} {} {} {} {} {} {}{} {} {} {} {} {} {} {} {} {}{} {}{}{}{} {} {} {} {}{} {} {} {} {} {} {} gb{} bo{} gi{},{}{}{}",
+                    "idx {} {} {} {} {} {} {} {}{} {} {} {} {} {} {} {} {} {}{} {}{}{}{} {} {} {}{} {} {} {} {} bo{}{}{}",
                     index.created_at,
                     match index.relation {
                         crate::storage::IndexRelationSource::Table => 0,
@@ -13755,22 +13684,16 @@ impl Checkpointer {
                     operator_classes.as_str(),
                     resolved_operator_classes.as_str(),
                     mutable.tablespace,
-                    fillfactor,
-                    deduplicate,
+                    ManifestIndexOptions(&mutable.options),
                     index.n_cols,
                     statistics.as_str(),
                     mutable.parent.unwrap_or(u16::MAX),
                     kind,
                     u8::from(mutable.clustered),
                     u8::from(mutable.replica_identity),
-                    pages_per_range,
-                    autosummarize,
-                    buffering,
                     operator_class_options.as_str(),
-                    fastupdate,
-                    gin_pending_list_limit.as_str(),
                     maintenance_suffix.as_str(),
-                    ManifestIndexDependencies(index.expression_dependencies()),
+                    ManifestIndexDependencies(index.expression_dependencies())
                 ),
             )?;
         }
@@ -13955,7 +13878,7 @@ impl Checkpointer {
                 slot: slot as u16,
             })?;
         }
-        for (slot, _, _, _, _) in storage.checkpoint_sequences_with_slots() {
+        for (slot, _, _) in storage.checkpoint_sequences_with_slots() {
             write_owner(crate::storage::AccessObject {
                 class: crate::storage::AccessClass::Sequence,
                 slot: slot as u16,
@@ -18800,6 +18723,7 @@ fn finish_pending(
                 || definition.has_toast != expected.has_toast
                 || definition.toast_index_identity != expected.toast_index_identity
                 || definition.inline_key_names() != expected.inline_key_names()
+                || definition.index_column_names() != expected.index_column_names()
                 || definition
                     .columns()
                     .iter()
@@ -20280,6 +20204,22 @@ struct ManifestInputBytes<'a>(&'a [u8]);
 
 /// ` xd <count> <hex>...`: an index's expression dependencies in their
 /// journal encoding, or nothing when it has none.
+/// An index's storage parameters as one hex word.
+struct ManifestIndexOptions<'a>(&'a crate::storage::IndexStorageOptions);
+
+impl core::fmt::Display for ManifestIndexOptions<'_> {
+    fn fmt(&self, output: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0
+            .encode(|bytes| {
+                bytes
+                    .iter()
+                    .all(|byte| write!(output, "{byte:02x}").is_ok())
+            })
+            .then_some(())
+            .ok_or(core::fmt::Error)
+    }
+}
+
 struct ManifestIndexDependencies<'a>(&'a [crate::storage::ExpressionDependency]);
 
 impl core::fmt::Display for ManifestIndexDependencies<'_> {
@@ -21748,7 +21688,7 @@ mod stored_dependency_tests {
             )
             .unwrap();
         let manifest = format!(
-            "pos3ql-manifest-v52\nlsn 7\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nvix 0 1 0 0 - {} 1 7\ntypes_end\nend\n",
+            "pos3ql-manifest-v53\nlsn 7\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nvix 0 1 0 0 - {} 1 7\ntypes_end\nend\n",
             index_gc_hex(old.roster)
         );
         // Two backups and two readers share the same graph at the four-block limit.
@@ -22997,7 +22937,7 @@ mod stored_dependency_tests {
             );
             let empty_list =
                 b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
-            let manifest = b"pos3ql-manifest-v52\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n";
+            let manifest = b"pos3ql-manifest-v53\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n";
             let body: &[u8] = match phase {
                 "rows" | "index" => &root_body,
                 "manifest" => manifest,
@@ -23128,7 +23068,7 @@ mod stored_dependency_tests {
         let mut budget = Budget::new(Checkpointer::budget_bytes(&config));
         let mut checkpoint = Checkpointer::new(&config, &mut budget).unwrap();
         assert_eq!(budget.remaining(), 0);
-        let manifest = b"pos3ql-manifest-v52\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n";
+        let manifest = b"pos3ql-manifest-v53\nlsn 0\nnext_rowid 1\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n";
         for index in 0..65 {
             checkpoint
                 .client
@@ -23742,7 +23682,7 @@ mod stored_dependency_tests {
                     let mut budget = Budget::new(bytes);
                     let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
                     let mut checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
-                    let mut manifest = String::from("pos3ql-manifest-v52\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\n");
+                    let mut manifest = String::from("pos3ql-manifest-v53\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\n");
                     for (oid, name) in [(first_oid, first_name), (second_oid, second_name)] {
                         let encoded = name
                             .as_bytes()
@@ -23768,7 +23708,7 @@ mod stored_dependency_tests {
                     let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
                     let mut checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
                     assert!(matches!(checkpointer.load_manifest_text(&mut storage,
-                        "pos3ql-manifest-v52\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nsset 73616d706c65 6669727374\nsset 73616d706c65 7365636f6e64\ntypes_end\nend\n"),
+                        "pos3ql-manifest-v53\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nsset 73616d706c65 6669727374\nsset 73616d706c65 7365636f6e64\ntypes_end\nend\n"),
                         Err(CheckpointSetupError::Corrupt("duplicate system setting record"))));
                     assert_eq!(storage.system_settings().find(|(_, image)| image.live).unwrap().1
                         .value.as_str(), "first");
@@ -23777,7 +23717,7 @@ mod stored_dependency_tests {
                     let mut budget = Budget::new(bytes);
                     let mut storage = Storage::new(&config, &mut budget, 0).unwrap();
                     let mut checkpointer = Checkpointer::new(&config, &mut budget).unwrap();
-                    let manifest = format!("pos3ql-manifest-v52\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nptx 10 1 2 0 5 10 6669727374\nptx {transaction_id} 1 2 0 5 10 {gid}\ntypes_end\nend\n");
+                    let manifest = format!("pos3ql-manifest-v53\nlsn 0\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nptx 10 1 2 0 5 10 6669727374\nptx {transaction_id} 1 2 0 5 10 {gid}\ntypes_end\nend\n");
                     match checkpointer.load_manifest_text(&mut storage, &manifest) {
                         Err(CheckpointSetupError::ObjectStore(message)) => {
                             assert!(message.contains("duplicate prepared transaction catalog identity"));
@@ -23992,7 +23932,7 @@ mod stored_dependency_tests {
                 "pos3ql-manifest-v48",
                 "pos3ql-manifest-v49",
                 "pos3ql-manifest-v50",
-                "pos3ql-manifest-v52 trailing",
+                "pos3ql-manifest-v53 trailing",
             ] {
                 let rejected = stack_format!(512, "{header}\n{body}");
                 assert!(matches!(
@@ -24074,11 +24014,11 @@ mod stored_dependency_tests {
 
     #[test]
     fn backup_commit_floor_includes_prepared_transactions_and_logical_slots() {
-        let manifest = b"pos3ql-manifest-v52\nlsn 100\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nptx 7 41 50 0 5 10 78\nrslot 736c6f74 60 70 0\ntypes_end\nend\n";
+        let manifest = b"pos3ql-manifest-v53\nlsn 100\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nptx 7 41 50 0 5 10 78\nrslot 736c6f74 60 70 0\ntypes_end\nend\n";
         assert_eq!(manifest_lsn(manifest).unwrap(), 100);
         assert_eq!(manifest_commit_retention_floor(manifest).unwrap(), 40);
 
-        let slot_only = b"pos3ql-manifest-v52\nlsn 100\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nrslot 736c6f74 60 70 0\ntypes_end\nend\n";
+        let slot_only = b"pos3ql-manifest-v53\nlsn 100\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\nrslot 736c6f74 60 70 0\ntypes_end\nend\n";
         assert_eq!(manifest_commit_retention_floor(slot_only).unwrap(), 60);
     }
 
@@ -24492,7 +24432,7 @@ mod stored_dependency_tests {
         let mut manifest = FixedBuf::new(&mut budget, "manifest", 1024).unwrap();
         manifest
             .append(
-                b"pos3ql-manifest-v52\nlsn 7\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n",
+                b"pos3ql-manifest-v53\nlsn 7\nnext_rowid 2\nlatest_transaction_id 1\nnext_lo_oid -\ncatalog_sequence 0\nrole_sequence 16384\nwriter 00000000000000000000000000000001\ntypes_end\nend\n",
             );
         let before = manifest.readable().to_vec();
         retag_manifest_root(&mut manifest, replacement).unwrap();

@@ -2386,6 +2386,7 @@ fn event_trigger_tag(statement: &Stmt<'_>) -> Option<&'static str> {
             ast::AlterOwnerKind::Type => "ALTER TYPE",
             ast::AlterOwnerKind::Domain => "ALTER DOMAIN",
             ast::AlterOwnerKind::Table => "ALTER TABLE",
+            ast::AlterOwnerKind::Index => "ALTER INDEX",
             ast::AlterOwnerKind::ForeignTable => "ALTER FOREIGN TABLE",
             ast::AlterOwnerKind::View => "ALTER VIEW",
             ast::AlterOwnerKind::MaterializedView => "ALTER MATERIALIZED VIEW",
@@ -8524,6 +8525,7 @@ impl Engine {
                     name: name.as_str(),
                     last,
                     is_called,
+                    generation,
                 },
             ) {
                 self.rollback_txn(txn, guc);
@@ -28357,7 +28359,7 @@ impl Engine {
                         nulls_not_distinct: *nulls_not_distinct,
                         predicate: *predicate,
                         predicate_text: *predicate_text,
-                        options: *options,
+                        options,
                         tablespace: (*tablespace).or_else(|| {
                             (!default_tablespace.as_str().is_empty())
                                 .then_some(default_tablespace.as_str())
@@ -34358,7 +34360,7 @@ pub(crate) fn requalify_schema_element<'a>(
             nulls_not_distinct: *nulls_not_distinct,
             predicate: *predicate,
             predicate_text: *predicate_text,
-            options: *options,
+            options,
             tablespace: *tablespace,
             unique: *unique,
         },
@@ -35919,13 +35921,18 @@ fn replay_transaction_batches(
                             name,
                             last,
                             is_called,
+                            generation,
                         } => {
                             storage.apply_sequence_advance(
                                 identity,
                                 schema,
                                 name,
-                                last,
-                                is_called,
+                                crate::storage::SequenceValueImage {
+                                    last_value: last,
+                                    is_called,
+                                    log_count: 0,
+                                    generation,
+                                },
                                 transaction_id,
                             )?;
                         }
@@ -37676,8 +37683,20 @@ fn apply_wal_op(
             name,
             last,
             is_called,
+            generation,
         } => {
-            storage.apply_sequence_advance(identity, schema, name, last, is_called, 0)?;
+            storage.apply_sequence_advance(
+                identity,
+                schema,
+                name,
+                crate::storage::SequenceValueImage {
+                    last_value: last,
+                    is_called,
+                    log_count: 0,
+                    generation,
+                },
+                0,
+            )?;
         }
         WalOp::ResetUnloggedRelations => storage.reset_unlogged_relations()?,
         WalOp::RestoreDomain(payload) | WalOp::RestoreTypedDomain(payload) => {

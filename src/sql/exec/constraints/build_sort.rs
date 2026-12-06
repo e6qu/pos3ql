@@ -697,7 +697,7 @@ pub(crate) fn btree_build_layout(
         LayoutKey::Index(index) => index
             .mutable
             .options
-            .fillfactor
+            .fillfactor()
             .unwrap_or(DEFAULT_FILLFACTOR),
     };
     let mut count = 0u64;

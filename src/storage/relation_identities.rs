@@ -13,6 +13,9 @@ pub(crate) const FIRST_RELATION_OID: i32 = super::OidBand::Relation.base();
 pub(crate) struct RelationIdentity(NonZeroU32);
 
 impl RelationIdentity {
+    /// The first relation generation, an empty slot's placeholder.
+    pub(crate) const FIRST: Self = Self(NonZeroU32::MIN);
+
     pub(crate) fn parse(created_at: u64) -> Option<Self> {
         if created_at > MAX_RELATION_GENERATION {
             return None;

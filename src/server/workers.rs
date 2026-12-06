@@ -316,15 +316,17 @@ fn work(shared: &'static Shared, index: usize) {
             // so the step outlives every use here.
             let exclusive =
                 shared.active.load(Ordering::Acquire) == 1 || unsafe { (*step).exclusive(item) };
+            let run = || {
+                crate::sql::step_gate::run_step(!exclusive, || unsafe {
+                    (*step).run(index, item);
+                })
+            };
             if exclusive {
                 let _gate = shared.gate.write().expect("execution gate poisoned");
-                unsafe { (*step).run(index, item) };
+                run();
             } else {
                 let _gate = shared.gate.read().expect("execution gate poisoned");
-                let _shared = crate::sql::step_gate::SharedStep::enter();
-                unsafe { (*step).run(index, item) };
-                // No key claim outlives its step.
-                crate::storage::key_claims::release_all();
+                run();
                 worker.shared_steps.fetch_add(1, Ordering::Relaxed);
             }
         }));

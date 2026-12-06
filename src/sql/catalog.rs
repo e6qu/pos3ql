@@ -9553,6 +9553,25 @@ pub(crate) fn schema_name_by_oid(
     }
 }
 
+/// Whether the schema an object lookup names explicitly exists
+/// (`LookupExplicitNamespace`): `pg_temp` is the session's temporary schema
+/// once it has one.
+pub(crate) fn explicit_namespace_exists(storage: &Storage, txid: u32, name: &str) -> bool {
+    if name == "pg_temp" {
+        return current_temporary_namespace_oid(storage, txid) != 0;
+    }
+    schema_oid_by_name(storage, txid, name).is_some()
+}
+
+/// The error for a schema an object lookup names that does not exist.
+pub(crate) fn missing_namespace(name: &str) -> SqlError {
+    sql_err!(
+        sqlstate::INVALID_SCHEMA_NAME,
+        "schema \"{}\" does not exist",
+        name
+    )
+}
+
 pub(crate) fn schema_oid_by_name(storage: &Storage, txid: u32, name: &str) -> Option<i32> {
     match name {
         "pg_catalog" => Some(PG_CATALOG_NS_OID),
@@ -21053,10 +21072,27 @@ fn pg_publication_tables<'a>(
                     text(output_definition.schema.as_str(), arena)?,
                     text(output_definition.name.as_str(), arena)?,
                     attributes,
+                    // `pg_get_expr(qual, relid)`, as the view definition
+                    // writes it.
                     match row_filter {
                         Some(filter) => {
-                            let rendered = stack_format!(66, "({filter})");
-                            text(rendered.as_str(), arena)?
+                            let node = expressions::bind(
+                                filter,
+                                expressions::Kind::Expression,
+                                Some(&output_definition),
+                                arena,
+                            )?;
+                            match expression_def_text(
+                                storage,
+                                txid,
+                                node.as_str(),
+                                user_table_oid(storage, output),
+                                false,
+                                arena,
+                            )? {
+                                Some(rendered) => text(rendered, arena)?,
+                                None => Datum::Null,
+                            }
                         }
                         None => Datum::Null,
                     },

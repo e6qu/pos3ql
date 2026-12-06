@@ -386,10 +386,10 @@ fn sorted_and_paged_projection_effects(external: bool) {
     );
     session.success(&mut engine, "ROLLBACK", true);
     let status = crate::mem::guard::forbid_alloc(|| {
-        engine.execute_simple_from(
+        engine.execute_simple_from_steps(
             waiting_query,
             0,
-            &other.arena,
+            &mut other.arena,
             &mut other.transaction,
             &mut other.pool,
             &mut other.cursors,

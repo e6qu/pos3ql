@@ -723,14 +723,18 @@ those workflows, not every library feature.
   `json[b]_to_record[set]` family.
 - A SQL function whose body is one expression is inlined as PostgreSQL's
   `inline_function` does; [query planning](query-planning.md) gives the rules.
-- An index key or predicate may call a PL/pgSQL function
-  (`differential_exact/755`): a utility statement (`CREATE INDEX`, `REINDEX`,
-  `CLUSTER`, `VACUUM`, `ANALYZE`, `ALTER TABLE`, `CREATE TABLE AS`,
-  materialized view population) runs such calls and restarts replaying their
-  results; a function's notice is raised once per row and index (`833`);
-  `REINDEX TABLE` builds indexes one at a time in OID order. An index whose
-  expression no longer resolves after `ALTER COLUMN ... TYPE` fails with
-  `function rw(bigint) does not exist` and its hint (`863`).
+- Unlike PostgreSQL, pos3ql refuses an index or exclusion constraint whose
+  key or predicate reaches a PL/pgSQL function or a data-modifying SQL
+  function, directly, through an operator or cast, or through the body of an
+  SQL function it calls: `CREATE INDEX ON t (k(a))` fails with `0A000`
+  (`index expressions cannot call function k(integer)`). A `CREATE OR
+  REPLACE FUNCTION` after which an existing index would reach one fails too
+  (`index "i" would call function k(integer)`). pos3ql computes index keys
+  outside statements as well, in checkpoints, reads of spilled rows and
+  recovery, where those functions cannot run. `REINDEX TABLE` builds indexes
+  one at a time in OID order. An index whose expression no longer resolves
+  after `ALTER COLUMN ... TYPE` fails with `function rw(bigint) does not
+  exist` and its hint (`863`).
 - Collations: conflicting explicit `COLLATE` clauses fail at analysis
   (`assign_collations`, `832`); an unknown collation (`42704`, or `3F000` for a
   missing schema) and a `COLLATE` on a type without collation (`42804`) fail at

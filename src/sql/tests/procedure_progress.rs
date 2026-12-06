@@ -24,10 +24,10 @@ fn resume_procedure_wait(
     output_mark.truncate_unsent(&mut writer.send);
     writer.arena.recycle_front();
     crate::mem::guard::forbid_alloc(|| {
-        engine.execute_simple_from(
+        engine.execute_simple_from_steps(
             sql,
             completed_statements,
-            &writer.arena,
+            &mut writer.arena,
             &mut writer.transaction,
             &mut writer.pool,
             &mut writer.cursors,
@@ -406,10 +406,10 @@ fn procedure_storage_reads_yield_after_commit() {
             advance(&mut engine);
             let previous = engine.replace_read_owner(Some(owner));
             let result = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     sql,
                     completed_statements,
-                    &writer.arena,
+                    &mut writer.arena,
                     &mut writer.transaction,
                     &mut writer.pool,
                     &mut writer.cursors,
@@ -537,10 +537,10 @@ fn procedure_wait_failures_release_saved_frames() {
             output_mark.truncate_unsent(&mut writer.send);
             writer.arena.recycle_front();
             let status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     sql,
                     completed_statements,
-                    &writer.arena,
+                    &mut writer.arena,
                     &mut writer.transaction,
                     &mut writer.pool,
                     &mut writer.cursors,
@@ -680,10 +680,10 @@ fn both_protocols_resume_procedures_after_commit() {
                 let mut responder = Responder::new(&mut writer.send);
                 if !extended {
                     return engine
-                        .execute_simple_from(
+                        .execute_simple_from_steps(
                             sql,
                             skip,
-                            &writer.arena,
+                            &mut writer.arena,
                             &mut writer.transaction,
                             &mut writer.pool,
                             &mut writer.cursors,
@@ -695,9 +695,9 @@ fn both_protocols_resume_procedures_after_commit() {
                         .unwrap();
                 }
                 match engine
-                    .execute_extended(
+                    .execute_extended_steps(
                         sql,
-                        &writer.arena,
+                        &mut writer.arena,
                         &[],
                         &[],
                         &mut writer.transaction,

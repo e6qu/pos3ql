@@ -393,6 +393,7 @@ fn exchange(
     reported: &str,
     visit: &mut dyn FnMut(SqlEvent<'_>) -> Result<(), SqlError>,
 ) -> Result<u8, SqlError> {
+    crate::sql::step_gate::assert_commit_owner("a remote command");
     let mut client = storage.foreign_client(lease)?;
     if client.is_broken() {
         return Err(lost_connection());
@@ -701,6 +702,9 @@ fn enter_session(
     txid: u32,
     server: &RemoteServer,
 ) -> Result<ForeignSessionLease, SqlError> {
+    // Remote commands reach another server, so a shared step stops before
+    // the first: a rerun would send them twice.
+    crate::sql::step_gate::require_exclusive()?;
     let (lease, start) = storage.reserve_foreign_session(
         txid,
         server.key,
@@ -2718,17 +2722,19 @@ impl<'a> ForeignInsertBatches<'a> {
         let pending = self.pending[index]
             .as_mut()
             .expect("a flushed batch target exists");
-        let rows = core::mem::take(&mut pending.rows);
-        let used = core::mem::take(&mut pending.used);
+        // The rows stay queued until sent: a statement that waits before the
+        // remote INSERT keeps them for its resumption.
         let inserted = send_insert_batch(
             storage,
             txid,
             pending.table,
-            &pending.buffer[..used],
-            rows,
+            &pending.buffer[..pending.used],
+            pending.rows,
             pending.on_conflict_do_nothing,
             arena,
         )?;
+        let rows = core::mem::take(&mut pending.rows);
+        pending.used = 0;
         self.skipped += (rows as u64).saturating_sub(inserted);
         Ok(())
     }

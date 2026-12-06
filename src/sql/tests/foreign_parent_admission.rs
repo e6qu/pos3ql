@@ -56,10 +56,10 @@ fn foreign_child_catalog_edits_wait_for_the_parent_before_recording_effects() {
         writer.send.clear();
         writer.arena.reset();
         let first = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 child_edit,
                 0,
-                &writer.arena,
+                &mut writer.arena,
                 &mut writer.transaction,
                 &mut writer.pool,
                 &mut writer.cursors,
@@ -88,10 +88,10 @@ fn foreign_child_catalog_edits_wait_for_the_parent_before_recording_effects() {
         blocker.success(&mut engine, "ROLLBACK", true);
         writer.arena.reset();
         let completed = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 child_edit,
                 0,
-                &writer.arena,
+                &mut writer.arena,
                 &mut writer.transaction,
                 &mut writer.pool,
                 &mut writer.cursors,

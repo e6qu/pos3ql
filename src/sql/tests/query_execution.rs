@@ -228,10 +228,10 @@ fn cold_cursor_fetch(
         advance(&mut engine);
         let previous = engine.replace_read_owner(Some(owner));
         let result = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 &fetch,
                 0,
-                &session.arena,
+                &mut session.arena,
                 &mut session.transaction,
                 &mut session.pool,
                 &mut session.cursors,

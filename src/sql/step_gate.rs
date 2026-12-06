@@ -34,11 +34,12 @@ thread_local! {
     static WRITER: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Marks the calling thread's step shared until the guard drops.
-pub(crate) struct SharedStep(());
+/// Marks the calling thread's step shared until the guard drops; only
+/// [`run_step`] enters one.
+struct SharedStep(());
 
 impl SharedStep {
-    pub(crate) fn enter() -> Self {
+    fn enter() -> Self {
         SHARED.with(|shared| {
             assert!(!shared.get(), "shared steps do not nest");
             shared.set(true);
@@ -51,6 +52,18 @@ impl Drop for SharedStep {
     fn drop(&mut self) {
         SHARED.with(|shared| shared.set(false));
     }
+}
+
+/// Runs one step in the gate mode its worker admitted it in: a shared step
+/// marks the thread until it ends, and none of its key claims outlives it.
+pub(crate) fn run_step<R>(shared: bool, step: impl FnOnce() -> R) -> R {
+    if !shared {
+        return step();
+    }
+    let _shared = SharedStep::enter();
+    let result = step();
+    crate::storage::key_claims::release_all();
+    result
 }
 
 /// Whether the calling thread runs a shared step.

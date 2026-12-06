@@ -5782,7 +5782,20 @@ pub(crate) enum IndexBindingOperation {
 #[derive(Clone, Copy)]
 pub(crate) enum ValueCacheRebuild {
     Committed,
-    Existing { transaction: u32 },
+    Existing {
+        transaction: u32,
+    },
+    /// The bindings `REINDEX INDEX` rebuilds for the index created at
+    /// `created_at`.
+    Index {
+        transaction: u32,
+        created_at: u64,
+    },
+    /// A change that leaves every key as it was (marking the clustered
+    /// index) keeps each binding that still matches its index.
+    Unchanged {
+        transaction: u32,
+    },
 }
 
 struct BindingVersion {
@@ -18726,6 +18739,74 @@ impl<F: Fn(&IndexDef) -> bool> Iterator for IndexIter<'_, F> {
             }
         }
         None
+    }
+}
+
+/// How many indexes one catalog pass of [`OidOrderedIndexes`] orders.
+const OID_ORDER_BATCH: usize = 32;
+
+/// The indexes `accept` selects in relation OID order, as PostgreSQL's
+/// `RelationGetIndexList` lists a table's indexes: each catalog pass keeps
+/// the smallest OIDs after the last one yielded, so a reused catalog slot
+/// does not change the order indexes are maintained or checked in.
+struct OidOrderedIndexes<'a, F> {
+    catalog: &'a Mutex<FixedVec<IndexDef>>,
+    accept: F,
+    /// (relation OID, catalog slot), ascending, of the current pass.
+    batch: [(i32, usize); OID_ORDER_BATCH],
+    len: usize,
+    at: usize,
+    after: Option<i32>,
+    exhausted: bool,
+}
+
+impl<F: Fn(&IndexDef) -> bool> Iterator for OidOrderedIndexes<'_, F> {
+    type Item = IndexDef;
+    fn next(&mut self) -> Option<Self::Item> {
+        let catalog = self.catalog.lock().expect("index catalog lock poisoned");
+        loop {
+            if self.at < self.len {
+                let (oid, slot) = self.batch[self.at];
+                self.at += 1;
+                self.after = Some(oid);
+                match catalog.get(slot) {
+                    Some(definition)
+                        if (self.accept)(definition) && definition.relation_oid() == oid =>
+                    {
+                        return Some(*definition);
+                    }
+                    _ => continue,
+                }
+            }
+            if self.exhausted {
+                return None;
+            }
+            let mut len = 0;
+            let mut more = false;
+            for (slot, definition) in catalog.iter().enumerate() {
+                if !(self.accept)(definition) {
+                    continue;
+                }
+                let oid = definition.relation_oid();
+                if self.after.is_some_and(|after| oid <= after) {
+                    continue;
+                }
+                let position = self.batch[..len].partition_point(|(kept, _)| *kept < oid);
+                if len == OID_ORDER_BATCH {
+                    more = true;
+                    if position == len {
+                        continue;
+                    }
+                    len -= 1;
+                }
+                self.batch.copy_within(position..len, position + 1);
+                self.batch[position] = (oid, slot);
+                len += 1;
+            }
+            self.len = len;
+            self.at = 0;
+            self.exhausted = !more;
+        }
     }
 }
 
@@ -41742,6 +41823,34 @@ impl Storage {
 
     /// Freeze each final pending row's index hashes before durability. Retried
     /// commits reuse the same owned result while row and binding identities match.
+    /// Whether an index of `table` has an expression key or a predicate,
+    /// which preparing a written row's commit keys evaluates.
+    pub(crate) fn has_computed_index_keys(&self, table: usize, transaction: u32) -> bool {
+        self.indexes_for_slot(table, transaction).any(|index| {
+            index.predicate.is_some()
+                || index.expressions[..index.n_cols]
+                    .iter()
+                    .any(Option::is_some)
+        })
+    }
+
+    /// Prepares the commit keys of the rows `touched` lists from `from` on,
+    /// in tables with computed index keys, each under its row's identifier,
+    /// so a statement's own routine log keeps the calls they make.
+    pub(crate) fn prepare_touched_row_keys(
+        &self,
+        transaction: u32,
+        touched: &[(u32, u64, PendingWriteUndo)],
+    ) -> Result<(), SqlError> {
+        for &(table, rowid, _) in touched {
+            let table = table as usize;
+            if self.has_computed_index_keys(table, transaction) {
+                self.prepare_commit_row_keys(transaction, core::iter::once((table, rowid)))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_commit_row_keys(
         &self,
         transaction: u32,
@@ -42039,15 +42148,7 @@ impl Storage {
         let result = self.with_row_bytes(table_index, rowid, home, |bytes| {
             let mut values = [Datum::Null; MAX_COLUMNS];
             rowenc::decode(bytes, &schema[..n_columns], &mut values)?;
-            crate::sql::query::index_key_calls::with_key_row(rowid, || {
-                self.values_enforcer_hashes_for(
-                    &arena,
-                    selection,
-                    bindings,
-                    &values[..n_columns],
-                    out,
-                )
-            })
+            self.values_enforcer_hashes_for(&arena, selection, bindings, &values[..n_columns], out)
         });
         // SAFETY: callers receive only hashes and binding ordinals; expression
         // evaluation cannot retain values allocated above this row-local mark.
@@ -42151,8 +42252,6 @@ impl Storage {
         let index;
         let key = if let Some(created_at) = enforcer.index_created_at {
             index = selection.index(self, created_at)?;
-            let index_name = index.name_for(evaluation_txid);
-            let index_oid = index_name.as_str();
             if let Some(source) = index.predicate {
                 let predicate = crate::sql::exec::expression_bindings::bound_index_expression(
                     source.as_str(),
@@ -42162,16 +42261,14 @@ impl Storage {
                     evaluation_txid,
                     arena,
                 )?;
-                if !crate::sql::query::index_key_calls::with_key_index(index_oid, || {
-                    crate::sql::exec::constraints::index_predicate_matches(
-                        self,
-                        evaluation_txid,
-                        selection.definition(),
-                        values,
-                        predicate,
-                        arena,
-                    )
-                })? {
+                if !crate::sql::exec::constraints::index_predicate_matches(
+                    self,
+                    evaluation_txid,
+                    selection.definition(),
+                    values,
+                    predicate,
+                    arena,
+                )? {
                     return visit(None, values, enforcer);
                 }
             }
@@ -42190,17 +42287,15 @@ impl Storage {
                     );
                 }
             }
-            crate::sql::query::index_key_calls::with_key_index(index_oid, || {
-                crate::sql::exec::constraints::index_key_values(
-                    self,
-                    evaluation_txid,
-                    selection.definition(),
-                    values,
-                    &index.columns[..index.n_cols],
-                    &expressions[..index.n_cols],
-                    arena,
-                )
-            })?
+            crate::sql::exec::constraints::index_key_values(
+                self,
+                evaluation_txid,
+                selection.definition(),
+                values,
+                &index.columns[..index.n_cols],
+                &expressions[..index.n_cols],
+                arena,
+            )?
         } else {
             return Self::with_plain_value_binding_values(enforcer, values, visit);
         };
@@ -44283,8 +44378,19 @@ impl Storage {
         // Maintenance replaces an existing cache, not its owning SQL shape.
         // A committed cache must keep reading committed rows even when the
         // caller has private row updates; pending shapes retain their undo.
+        let rows = match context {
+            ValueCacheRebuild::Index { created_at, .. } => {
+                key_preparation::EnforcerRows::RebuildIndex(created_at)
+            }
+            ValueCacheRebuild::Unchanged { .. } => key_preparation::EnforcerRows::ReusePrepared,
+            ValueCacheRebuild::Committed | ValueCacheRebuild::Existing { .. } => {
+                key_preparation::EnforcerRows::Rebuild
+            }
+        };
         let txid = match context {
-            ValueCacheRebuild::Existing { transaction } => {
+            ValueCacheRebuild::Existing { transaction }
+            | ValueCacheRebuild::Index { transaction, .. }
+            | ValueCacheRebuild::Unchanged { transaction } => {
                 let owner = self.tables[table_index]
                     .publication_read()
                     .enforcer_transaction;
@@ -44298,12 +44404,7 @@ impl Storage {
             }
             ValueCacheRebuild::Committed => None,
         };
-        self.build_enforcers_visible(
-            table_index,
-            txid,
-            key_preparation::EnforcerRows::Rebuild,
-            None,
-        )
+        self.build_enforcers_visible(table_index, txid, rows, None)
     }
 
     fn build_enforcers_visible(
@@ -44729,7 +44830,19 @@ impl Storage {
                 .push_reserved(true)
                 .expect("reserved binding population count");
         }
-        if matches!(rows, key_preparation::EnforcerRows::ReusePrepared) {
+        let reused = |wanted: &WantedBinding| match rows {
+            key_preparation::EnforcerRows::ReusePrepared => true,
+            key_preparation::EnforcerRows::RebuildIndex(created_at) => wanted
+                .index_created_at
+                .is_some_and(|index| index != created_at),
+            key_preparation::EnforcerRows::Rebuild
+            | key_preparation::EnforcerRows::RebuildRecovered => false,
+        };
+        if matches!(
+            rows,
+            key_preparation::EnforcerRows::ReusePrepared
+                | key_preparation::EnforcerRows::RebuildIndex(_)
+        ) {
             let mut used = self
                 .metadata_pool
                 .lease(n_published)
@@ -44740,6 +44853,9 @@ impl Storage {
             }
             let mut count = 0;
             for (position, wanted) in want[..n_want].iter().enumerate() {
+                if !reused(wanted) {
+                    continue;
+                }
                 let Some((slot, enforcer)) =
                     published[..n_published]
                         .iter()
@@ -56055,14 +56171,22 @@ impl Storage {
         });
         // The table test runs first and before the iterator copies a
         // definition: a catalog pass asks this of every table.
-        self.matching_indexes(move |x| {
-            x.table_binding
-                .is_some_and(|binding| Some(binding.source) == selected)
-                && x.database == current_database()
-                && x.visible_to(txid)
-                && matches!(x.relation, IndexRelationSource::Table)
-        })
-        .filter_map(move |(_, index)| self.project_index_binding(index, txid))
+        OidOrderedIndexes {
+            catalog: &self.index_catalog,
+            accept: move |x: &IndexDef| {
+                x.table_binding
+                    .is_some_and(|binding| Some(binding.source) == selected)
+                    && x.database == current_database()
+                    && x.visible_to(txid)
+                    && matches!(x.relation, IndexRelationSource::Table)
+            },
+            batch: [(0, 0); OID_ORDER_BATCH],
+            len: 0,
+            at: 0,
+            after: None,
+            exhausted: false,
+        }
+        .filter_map(move |index| self.project_index_binding(index, txid))
     }
 
     pub(crate) fn retain_index_command_source(

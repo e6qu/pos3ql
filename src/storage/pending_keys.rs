@@ -15,8 +15,10 @@
 //! for it holding the hash of that version's key. Releasing the version
 //! (commit, rollback, savepoint rollback, table removal) removes its entries,
 //! under the same row-version ownership as the version itself. Callers
-//! re-verify every candidate against the row's newest bytes: a shared hash or
-//! an older version's entry is only a false positive.
+//! re-verify every candidate against the row's bytes: a shared hash or an
+//! older version's entry is only a false positive. A reader of newest images
+//! ([`Storage::for_each_pending_key_change`]) skips rows whose newest
+//! version holds no entry with the hash.
 //!
 //! A registration is complete when every row's newest pending image has its
 //! entry. The first probe of a key creates the registration and completes it
@@ -435,6 +437,20 @@ impl PendingKeyIndex {
         false
     }
 
+    /// Whether the version whose entries start at `head` holds `hash` for
+    /// registration `id`.
+    pub(super) fn version_holds(&self, head: u32, id: u32, hash: u64) -> bool {
+        let mut cursor = head;
+        while let Some(index) = unlink(cursor) {
+            let node = &self.nodes[index];
+            if node.registration == id && node.hash == hash {
+                return true;
+            }
+            cursor = node.version_next;
+        }
+        false
+    }
+
     /// Adds `rowid`'s key hash for registration `id` to the version whose
     /// entries start at `head`.
     pub(super) fn insert(
@@ -639,20 +655,15 @@ impl Storage {
         let mark = arena.mark();
         let result = match key {
             EvaluatedKey::Index(created_at) => match selection.find_index(self, created_at)? {
-                Some(index) => {
-                    let name = index.name_for(transaction);
-                    crate::sql::query::index_key_calls::with_key_index(name.as_str(), || {
-                        crate::sql::exec::constraints::unique_index_entry_hash(
-                            self,
-                            transaction,
-                            definition,
-                            &index,
-                            values,
-                            &arena,
-                        )
-                    })
-                    .map(Some)
-                }
+                Some(index) => crate::sql::exec::constraints::unique_index_entry_hash(
+                    self,
+                    transaction,
+                    definition,
+                    &index,
+                    values,
+                    &arena,
+                )
+                .map(Some),
                 None => Ok(None),
             },
             EvaluatedKey::Exclusion(name) => {
@@ -733,6 +744,33 @@ impl Storage {
                 keys: Some(keys),
             });
         }
+    }
+
+    /// Whether the newest pending version of `rowid` holds an entry with
+    /// `hash` for `signature`. A registration no longer maintained (a writer
+    /// retired it meanwhile) cannot tell, so every row counts.
+    pub(super) fn newest_pending_holds_key(
+        &self,
+        signature: &PendingKeySignature,
+        rowid: u64,
+        hash: u64,
+    ) -> bool {
+        let (versions, rows) = row_ownership::acquire(|| {
+            Ok((
+                self.row_versions.try_read_for_batch()?,
+                self.tables[signature.table].rows.try_read_for_batch()?,
+            ))
+        });
+        let Some(PendingKeyRegistration::Complete(id)) = versions.pending_keys.lookup(signature)
+        else {
+            return true;
+        };
+        let Some(slot) = rows.get(&rowid).and_then(|state| state.pending.tail) else {
+            return false;
+        };
+        versions
+            .pending_keys
+            .version_holds(versions.pending_row_versions[slot].keys, id, hash)
     }
 
     /// Visits, once each and in rowid order, every row with a pending version

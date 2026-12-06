@@ -12775,17 +12775,22 @@ mod tests {
                 ));
             },
         );
+        // PostgreSQL's grammar takes a column list and a row filter in
+        // `DROP`; execution refuses them.
         for source in [
-            "CREATE PUBLICATION changes FOR TABLE ONLY parent *",
             "ALTER PUBLICATION changes DROP TABLE parent (id)",
             "ALTER PUBLICATION changes DROP TABLE parent WHERE (id > 0)",
         ] {
             let mut budget = Budget::new(1 << 20);
-            let arena =
-                Arena::new(&mut budget, "invalid publication descendants", 1 << 18).unwrap();
+            let arena = Arena::new(&mut budget, "publication drop details", 1 << 18).unwrap();
             let mut parser = Parser::new(source, &arena).unwrap();
-            assert!(parser.next_stmt().is_err(), "{source}");
+            assert!(parser.next_stmt().is_ok(), "{source}");
         }
+        let mut budget = Budget::new(1 << 20);
+        let arena = Arena::new(&mut budget, "invalid publication descendants", 1 << 18).unwrap();
+        let mut parser =
+            Parser::new("CREATE PUBLICATION changes FOR TABLE ONLY parent *", &arena).unwrap();
+        assert!(parser.next_stmt().is_err());
     }
 
     #[test]

@@ -113,6 +113,15 @@ impl OwnedInputDefinition {
     }
 }
 
+/// [`InputVolatile`], with a drawn generator state retained by the frame's
+/// owner.
+#[derive(Clone, Copy)]
+enum OwnedInputVolatile {
+    Untouched,
+    Kept(usize),
+    Drawn(ArenaHandle<crate::sql::guc::PrngState>),
+}
+
 #[derive(Clone, Copy)]
 enum OwnedInputState {
     Pending,
@@ -120,6 +129,7 @@ enum OwnedInputState {
         bytes: ArenaSliceHandle<u8>,
         next_input: usize,
         next_invocation: usize,
+        next_volatile: OwnedInputVolatile,
         next_call: usize,
         replay: Option<ArenaHandle<super::super::super::sequence::StatementReplayCursor>>,
     },
@@ -165,6 +175,7 @@ impl OwnedInputFrame {
                 value,
                 next_input,
                 next_invocation,
+                next_volatile,
                 next_call,
                 replay,
             } => {
@@ -187,6 +198,13 @@ impl OwnedInputFrame {
                     bytes,
                     next_input,
                     next_invocation,
+                    next_volatile: match next_volatile {
+                        InputVolatile::Untouched => OwnedInputVolatile::Untouched,
+                        InputVolatile::Kept(position) => OwnedInputVolatile::Kept(position),
+                        InputVolatile::Drawn(state) => {
+                            OwnedInputVolatile::Drawn(arena.retain(*state).map_err(|_| full())?)
+                        }
+                    },
                     next_call,
                     replay: replay
                         .map(|cursor| arena.retain(*cursor).map_err(|_| full()))
@@ -220,12 +238,22 @@ impl OwnedInputFrame {
                 bytes,
                 next_input,
                 next_invocation,
+                next_volatile,
                 next_call,
                 replay,
             } => InputState::Value {
                 value: InputValue::Retained(bytes),
                 next_input,
                 next_invocation,
+                next_volatile: match next_volatile {
+                    OwnedInputVolatile::Untouched => InputVolatile::Untouched,
+                    OwnedInputVolatile::Kept(position) => InputVolatile::Kept(position),
+                    OwnedInputVolatile::Drawn(handle) => InputVolatile::Drawn(
+                        output
+                            .alloc(source.retained(handle).ok_or_else(changed)?)
+                            .map_err(|_| full())?,
+                    ),
+                },
                 next_call,
                 replay: replay
                     .map(|handle| {
@@ -294,6 +322,7 @@ mod ownership_tests {
                             value: InputValue::Evaluated(&datum),
                             next_input: 7,
                             next_invocation: 3,
+                            next_volatile: InputVolatile::Kept(5),
                             next_call: 9,
                             replay: None,
                         },
@@ -323,13 +352,17 @@ mod ownership_tests {
                         value: InputValue::Retained(bytes),
                         next_input,
                         next_invocation,
+                        next_volatile: InputVolatile::Kept(next_volatile),
                         next_call,
                         replay,
                     } = frame.state
                     else {
                         panic!("input state changed")
                     };
-                    assert_eq!((next_input, next_invocation, next_call), (7, 3, 9));
+                    assert_eq!(
+                        (next_input, next_invocation, next_volatile, next_call),
+                        (7, 3, 5, 9)
+                    );
                     assert!(replay.is_none());
                     let bytes = target.retained_slice_mut(bytes).unwrap();
                     assert_eq!(

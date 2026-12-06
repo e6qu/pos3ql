@@ -352,10 +352,50 @@ pub(crate) fn deparse_expression<'a>(
     destination: Destination,
     arena: &'a Arena,
 ) -> Result<Option<&'a str>, SqlError> {
+    write_destination(context, expression, destination, Output::new(arena))
+}
+
+/// [`deparse`] in PostgreSQL's indented layout (`PRETTYFLAG_INDENT`), the
+/// one `pg_get_expr` prints in: a `CASE` starts its own lines.
+pub(crate) fn deparse_indented<'a>(
+    context: &Context<'_>,
+    source: &str,
+    destination: Destination,
+    arena: &'a Arena,
+) -> Result<Option<&'a str>, SqlError> {
+    let Ok(expression) = crate::sql::parser::parse_expr(source, arena) else {
+        return Ok(None);
+    };
     let mut output = Output::new(arena);
+    output.layout = true;
+    write_destination(context, expression, destination, output)
+}
+
+fn write_destination<'a>(
+    context: &Context<'_>,
+    expression: &Expr<'_>,
+    destination: Destination,
+    mut output: Output<'a>,
+) -> Result<Option<&'a str>, SqlError> {
     match destination {
         Destination::Assignment(target) => context.assigned(expression, target, &mut output)?,
-        Destination::Condition => context.write(expression, Some(oid::BOOL), &mut output)?,
+        Destination::Condition => {
+            // A condition over a domain of boolean reaches boolean by an
+            // implicit relabeling, which PostgreSQL prints only inside an
+            // operator's or function's arguments.
+            let expected = if matches!(expression, Expr::Str(_) | Expr::Null)
+                || context.type_of(expression)?.is_none_or(|natural| {
+                    context
+                        .storage
+                        .domain_base_type_for_oid(natural, context.txid)
+                        .is_none_or(|base| base != ColType::Bool)
+                }) {
+                Some(oid::BOOL)
+            } else {
+                None
+            };
+            context.write(expression, expected, &mut output)?
+        }
         Destination::Value => context.write(expression, None, &mut output)?,
     }
     Ok(output.supported.then(|| output.text.as_str()))

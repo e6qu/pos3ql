@@ -527,6 +527,10 @@ struct Properties {
     context_dependent: bool,
     forbidden: bool,
     known: bool,
+    /// A routine applied is one a user created.
+    user_routine: bool,
+    /// An operator applied is one a user created.
+    user_operator: bool,
 }
 
 impl Properties {
@@ -539,6 +543,8 @@ impl Properties {
         context_dependent: false,
         forbidden: false,
         known: true,
+        user_routine: false,
+        user_operator: false,
     };
     const UNKNOWN: Self = Self {
         volatility: 2,
@@ -558,6 +564,8 @@ impl Properties {
         self.context_dependent |= other.context_dependent;
         self.forbidden |= other.forbidden;
         self.known &= other.known;
+        self.user_routine |= other.user_routine;
+        self.user_operator |= other.user_operator;
     }
 
     fn folded(mut self) -> Self {
@@ -577,6 +585,12 @@ pub(crate) struct ArgumentFacts {
 }
 
 impl ArgumentFacts {
+    /// Whether the argument folds to a constant, as `evaluate_function`
+    /// requires of every argument.
+    pub(crate) fn is_constant(&self) -> bool {
+        self.constant.is_some()
+    }
+
     pub(super) fn constant<'a>(
         self,
         arena: &'a Arena,
@@ -1014,16 +1028,16 @@ pub(crate) fn accepted(
 /// inlined bodies enclose the call, which are never inlined again.
 /// `inline_function` analyses a quoted body of one statement with the
 /// call's arguments as parameters: a `$n` no argument answers fails there,
-/// at the `$` in the body and `during inlining`. A body of other statement
-/// counts runs as its own statements instead.
+/// at the `$` in `body`, the text of the call's frame. A body of other
+/// statement counts runs as its own statements instead.
 pub(crate) fn reject_undefined_body_parameter(
     routine: &RoutineDef,
+    body: &str,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     if routine.body_kind != crate::storage::RoutineBodyKind::String {
         return Ok(());
     }
-    let body = routine.body.as_str();
     let name = routine.name.as_str();
     let mark = arena.mark();
     let undefined = (|| {
@@ -1042,27 +1056,14 @@ pub(crate) fn reject_undefined_body_parameter(
     let Some((index, at)) = undefined else {
         return Ok(());
     };
-    let frame = crate::sql::error_context::SqlFunctionFrame {
-        name,
-        body,
-        statement: core::cell::Cell::new(1),
-        inlining: crate::sql::error_context::SqlFunctionInlining::Inlining,
-    };
-    crate::sql::error_context::within(&frame, || {
-        Err(crate::sql::error_position::with_internal_source(
-            body,
-            || {
-                crate::sql::error_position::at_subject(
-                    sql_err!(
-                        sqlstate::UNDEFINED_PARAMETER,
-                        "there is no parameter ${}",
-                        index
-                    ),
-                    &body[at..at + 1],
-                )
-            },
-        ))
-    })
+    Err(crate::sql::error_position::at_subject(
+        sql_err!(
+            sqlstate::UNDEFINED_PARAMETER,
+            "there is no parameter ${}",
+            index
+        ),
+        &body[at..at + 1],
+    ))
 }
 
 pub(crate) fn inline_call<'a>(
@@ -1352,13 +1353,65 @@ pub(crate) fn inline_call<'a>(
     let facts = facts.as_slice();
     // `evaluate_function` folds a strict call with a NULL argument to NULL
     // before `inline_function` analyses the body.
-    if !(routine.attributes.strict && facts.iter().any(|fact| fact.known_null)) {
-        reject_undefined_body_parameter(&routine, arena)?;
-    }
-    // A strict function with a NULL argument folds to NULL instead.
     if routine.attributes.strict && facts.iter().any(|fact| fact.known_null) {
         return Ok(Inlining::Kept);
     }
+    let stored_body = arena
+        .alloc_str(routine.body.as_str())
+        .map_err(|_| crate::sql::eval::arena_full())?;
+    let body = if routine.body_kind == crate::storage::RoutineBodyKind::Return {
+        let mut text = crate::mem::arena::ArenaString::new(arena);
+        core::fmt::Write::write_fmt(&mut text, format_args!("SELECT {}", routine.body.as_str()))
+            .map_err(|_| crate::sql::eval::arena_full())?;
+        text.as_str()
+    } else {
+        stored_body
+    };
+    let routine_name = arena
+        .alloc_str(routine.name.as_str())
+        .map_err(|_| crate::sql::eval::arena_full())?;
+    // The body's analysis and checks report `during inlining`, positioned
+    // in the quoted body PostgreSQL parses.
+    let frame = crate::sql::error_context::SqlFunctionFrame {
+        name: routine_name,
+        body: stored_body,
+        statement: core::cell::Cell::new(0),
+        inlining: crate::sql::error_context::SqlFunctionInlining::Inlining,
+    };
+    frame.run(|| {
+        reject_undefined_body_parameter(&routine, stored_body, arena)?;
+        inline_body(
+            &routine,
+            slot,
+            function_oid,
+            (routine_name, body, stored_body),
+            (args, &mapping[..args.len()], inputs, facts),
+            columns,
+            storage,
+            txid,
+            arena,
+        )
+    })
+}
+
+/// The part of [`inline_call`] that analyses the body of `routine`, called
+/// with the converted arguments `facts` for its `inputs`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the body's analysis reads the resolved call and its converted arguments"
+)]
+fn inline_body<'a>(
+    routine: &RoutineDef,
+    slot: usize,
+    function_oid: i32,
+    (routine_name, body, stored_body): (&'a str, &'a str, &'a str),
+    (args, mapping, inputs, facts): (&'a [&'a Expr<'a>], &[u8], &[&'a Expr<'a>], &[ArgumentFacts]),
+    columns: &dyn ColTypeResolver,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<crate::sql::eval::Inlining<'a>, SqlError> {
+    use crate::sql::eval::Inlining;
     let RoutineKind::Function { result } = routine.kind else {
         return Ok(Inlining::Kept);
     };
@@ -1368,21 +1421,9 @@ pub(crate) fn inline_call<'a>(
     if crate::sql::catalog::is_polymorphic_pseudo_type(result_oid) {
         return Ok(Inlining::Kept);
     }
-    let body = if routine.body_kind == crate::storage::RoutineBodyKind::Return {
-        let mut text = crate::mem::arena::ArenaString::new(arena);
-        core::fmt::Write::write_fmt(&mut text, format_args!("SELECT {}", routine.body.as_str()))
-            .map_err(|_| crate::sql::eval::arena_full())?;
-        text.as_str()
-    } else {
-        arena
-            .alloc_str(routine.body.as_str())
-            .map_err(|_| crate::sql::eval::arena_full())?
-    };
-    let routine_name = arena
-        .alloc_str(routine.name.as_str())
-        .map_err(|_| crate::sql::eval::arena_full())?;
     let mut parser = crate::sql::parser::Parser::new(body, arena)
         .and_then(|parser| parser.with_routine_parameters(routine_name, routine.arguments()))
+        .and_then(|mut parser| parser.record_source_copies().map(|()| parser))
         .map_err(|error| crate::sql::parse_error_to_sql(&error))?;
     parser.capture_type_inputs();
     let mut statements = crate::mem::arena::ArenaList::new(arena);
@@ -1394,6 +1435,7 @@ pub(crate) fn inline_call<'a>(
             .push(statement)
             .map_err(|_| crate::sql::eval::arena_full())?;
     }
+    crate::sql::error_position::set_internal_copies(body, parser.source_copies());
     // A literal of a user-defined type, whose input may run a routine, was
     // checked once as the call's planner inputs; the call keeps them.
     let user_input = user_type_inputs(&parser, storage, txid)
@@ -1423,7 +1465,7 @@ pub(crate) fn inline_call<'a>(
             statement,
             storage,
             slot,
-            &routine,
+            routine,
             txid,
             arena,
             &[],
@@ -1440,7 +1482,7 @@ pub(crate) fn inline_call<'a>(
     let input_collation = call_collation(
         args,
         &mapping[..args.len()],
-        &routine,
+        routine,
         columns,
         storage,
         txid,
@@ -1467,7 +1509,7 @@ pub(crate) fn inline_call<'a>(
             arena,
             body_columns: &body_columns,
         };
-        let accepted = accepted(&routine, statements, facts, &context)?;
+        let accepted = accepted(routine, statements, facts, &context)?;
         let source = if accepted {
             infer_routine_argument_oid(expression, &body_columns)?
         } else {
@@ -1533,9 +1575,12 @@ pub(crate) fn inline_call<'a>(
         expression: substituted,
         oid: function_oid,
         name: routine_name,
-        body: arena
-            .alloc_str(routine.body.as_str())
-            .map_err(|_| crate::sql::eval::arena_full())?,
+        body: stored_body,
+        copies: if core::ptr::eq(body, stored_body) {
+            parser.source_copies()
+        } else {
+            &[]
+        },
     }))
 }
 
@@ -1795,127 +1840,165 @@ pub(crate) fn inline_set_returning_call<'a>(
     let routine_name = arena
         .alloc_str(routine.name.as_str())
         .map_err(|_| crate::sql::eval::arena_full())?;
-    let mut parser = crate::sql::parser::Parser::new(body, arena)
-        .and_then(|parser| parser.with_routine_parameters(routine_name, routine.arguments()))
-        .map_err(|error| crate::sql::parse_error_to_sql(&error))?;
-    let mut statements = crate::mem::arena::ArenaList::new(arena);
-    while let Some(statement) = parser
-        .next_stmt()
-        .map_err(|error| crate::sql::parse_error_to_sql(&error))?
-    {
-        statements
-            .push(statement)
-            .map_err(|_| crate::sql::eval::arena_full())?;
-    }
-    let mut statements = statements.as_slice();
-    // A `BEGIN ATOMIC` body names the objects it was bound to when created.
-    if routine.body_kind == crate::storage::RoutineBodyKind::Atomic
-        && let [statement] = statements
-    {
-        let bound = crate::sql::query::bind_stored_routine_statement(
-            statement,
-            storage,
-            slot,
-            &routine,
-            txid,
-            arena,
-            &[],
-        )?;
-        statements = core::slice::from_ref(bound);
-    }
-    let [Stmt::Select(select)] = statements else {
-        return Ok(SetInlining::Kept);
+    // `inline_set_returning_function` parses and analyses the body `during
+    // inlining`.
+    let frame = crate::sql::error_context::SqlFunctionFrame {
+        name: routine_name,
+        body,
+        statement: core::cell::Cell::new(0),
+        inlining: crate::sql::error_context::SqlFunctionInlining::Inlining,
     };
-    if !select.locking.is_empty() {
-        return Ok(SetInlining::Kept);
-    }
-    let Some(select) = substitute_select(select, inputs, arena)? else {
-        return Ok(SetInlining::Kept);
-    };
-    // The item's own columns, which the body must return unchanged
-    // (`check_sql_fn_retval` would otherwise coerce them).
-    let from = crate::sql::ast::FromClause {
-        base: *item,
-        joins: &[],
-    };
-    let scope = crate::sql::query::QueryScope::resolve_schema(storage, &from, txid, arena, None)?;
-    let Some(declared) = scope.defs.get(0) else {
-        return Ok(SetInlining::Kept);
-    };
-    let output = crate::sql::query::describe_derived_definition(
-        storage, &select, "", None, txid, arena, None,
-    )?;
-    if output.n_columns != declared.n_columns {
-        return Ok(SetInlining::Kept);
-    }
-    // `check_sql_fn_retval` coerces a column of another type to the declared
-    // one at the top of the target list, where the plan does not print it.
-    let mut select = select;
-    if output
-        .columns()
-        .iter()
-        .zip(declared.columns())
-        .any(|(body, column)| body.ctype != column.ctype)
-    {
-        if select.items.len() != declared.n_columns || select.set_body.is_some() {
-            return Ok(SetInlining::Kept);
-        }
-        let items = arena
-            .alloc_slice_copy(select.items)
-            .map_err(|_| crate::sql::eval::arena_full())?;
-        for ((item, body), column) in items
-            .iter_mut()
-            .zip(output.columns())
-            .zip(declared.columns())
+    frame.run(|| {
+        let mut parser = crate::sql::parser::Parser::new(body, arena)
+            .and_then(|parser| parser.with_routine_parameters(routine_name, routine.arguments()))
+            .and_then(|mut parser| parser.record_source_copies().map(|()| parser))
+            .map_err(|error| crate::sql::parse_error_to_sql(&error))?;
+        let mut statements = crate::mem::arena::ArenaList::new(arena);
+        while let Some(statement) = parser
+            .next_stmt()
+            .map_err(|error| crate::sql::parse_error_to_sql(&error))?
         {
-            if body.ctype == column.ctype {
-                continue;
-            }
-            let SelectItem::Expr { expression, .. } = item else {
-                return Ok(SetInlining::Kept);
-            };
-            if column.user_type.is_some() {
-                return Ok(SetInlining::Kept);
-            }
-            *expression = arena
-                .alloc(Expr::Cast {
-                    source_position: ast::SourcePosition::UNKNOWN,
-                    operand: expression,
-                    type_name: column.ctype.name(),
-                    type_mod: -1,
-                    binding: CastBinding::Resolve,
-                    context: ast::CastContext::Assignment,
-                })
+            statements
+                .push(statement)
                 .map_err(|_| crate::sql::eval::arena_full())?;
         }
-        select.items = items;
-    }
-    let names: &'a mut [&'a str] = arena
-        .alloc_slice_with(declared.n_columns, |_| "")
-        .map_err(|_| crate::sql::eval::arena_full())?;
-    for (name, column) in names.iter_mut().zip(declared.columns()) {
-        *name = arena
-            .alloc_str(column.name.as_str())
+        crate::sql::error_position::set_internal_copies(body, parser.source_copies());
+        crate::sql::error_context::blame_statement(1);
+        let mut statements = statements.as_slice();
+        // A `BEGIN ATOMIC` body names the objects it was bound to when created.
+        if routine.body_kind == crate::storage::RoutineBodyKind::Atomic
+            && let [statement] = statements
+        {
+            let bound = crate::sql::query::bind_stored_routine_statement(
+                statement,
+                storage,
+                slot,
+                &routine,
+                txid,
+                arena,
+                &[],
+            )?;
+            statements = core::slice::from_ref(bound);
+        }
+        let [Stmt::Select(select)] = statements else {
+            return Ok(SetInlining::Kept);
+        };
+        if !select.locking.is_empty() {
+            return Ok(SetInlining::Kept);
+        }
+        let Some(select) = substitute_select(select, inputs, arena)? else {
+            return Ok(SetInlining::Kept);
+        };
+        // The item's own columns, which the body must return unchanged
+        // (`check_sql_fn_retval` would otherwise coerce them).
+        let from = crate::sql::ast::FromClause {
+            base: *item,
+            joins: &[],
+        };
+        let scope =
+            crate::sql::query::QueryScope::resolve_schema(storage, &from, txid, arena, None)?;
+        let Some(declared) = scope.defs.get(0) else {
+            return Ok(SetInlining::Kept);
+        };
+        let output = crate::sql::query::describe_derived_definition(
+            storage, &select, "", None, txid, arena, None,
+        )?;
+        if output.n_columns != declared.n_columns {
+            return Ok(SetInlining::Kept);
+        }
+        // `check_sql_fn_retval` coerces a column of another type to the declared
+        // one at the top of the target list, where the plan does not print it.
+        let mut select = select;
+        if output
+            .columns()
+            .iter()
+            .zip(declared.columns())
+            .any(|(body, column)| body.ctype != column.ctype)
+        {
+            if select.items.len() != declared.n_columns || select.set_body.is_some() {
+                return Ok(SetInlining::Kept);
+            }
+            let items = arena
+                .alloc_slice_copy(select.items)
+                .map_err(|_| crate::sql::eval::arena_full())?;
+            for ((item, body), column) in items
+                .iter_mut()
+                .zip(output.columns())
+                .zip(declared.columns())
+            {
+                if body.ctype == column.ctype {
+                    continue;
+                }
+                let SelectItem::Expr { expression, .. } = item else {
+                    return Ok(SetInlining::Kept);
+                };
+                if column.user_type.is_some() {
+                    return Ok(SetInlining::Kept);
+                }
+                *expression = arena
+                    .alloc(Expr::Cast {
+                        source_position: ast::SourcePosition::UNKNOWN,
+                        operand: expression,
+                        type_name: column.ctype.name(),
+                        type_mod: -1,
+                        binding: CastBinding::Resolve,
+                        context: ast::CastContext::Assignment,
+                    })
+                    .map_err(|_| crate::sql::eval::arena_full())?;
+            }
+            select.items = items;
+        }
+        let names: &'a mut [&'a str] = arena
+            .alloc_slice_with(declared.n_columns, |_| "")
             .map_err(|_| crate::sql::eval::arena_full())?;
-    }
-    let select = arena
-        .alloc(select)
-        .map_err(|_| crate::sql::eval::arena_full())?;
-    let inlined = arena
-        .alloc(ast::TableRef {
-            schema: None,
-            table: "",
-            alias: Some(item.alias.unwrap_or(item.table)),
-            subquery: Some(select),
-            func_args: None,
-            func_argument_names: &[],
-            func_variadic: false,
-            rows_from: None,
-            col_alias: Some(names),
-            ..*item
+        for (name, column) in names.iter_mut().zip(declared.columns()) {
+            *name = arena
+                .alloc_str(column.name.as_str())
+                .map_err(|_| crate::sql::eval::arena_full())?;
+        }
+        let select = arena
+            .alloc(select)
+            .map_err(|_| crate::sql::eval::arena_full())?;
+        let inlined = arena
+            .alloc(ast::TableRef {
+                schema: None,
+                table: "",
+                alias: Some(item.alias.unwrap_or(item.table)),
+                subquery: Some(select),
+                func_args: None,
+                func_argument_names: &[],
+                func_variadic: false,
+                rows_from: None,
+                col_alias: Some(names),
+                ..*item
+            })
+            .map_err(|_| crate::sql::eval::arena_full())?;
+        Ok(SetInlining::Inlined(inlined))
+    })
+}
+
+/// Whether PostgreSQL's planner tries to inline a call of `routine` with
+/// `arguments` that is the only function of a FROM item without `WITH
+/// ORDINALITY` (`inline_set_returning_function`). It then parses the body
+/// and analyses a single statement `during inlining`, and a single `SELECT`
+/// runs as part of the calling query, adding no context line.
+pub(crate) fn attempts_set_returning_inlining(
+    routine: &RoutineDef,
+    arguments: &[&Expr<'_>],
+    storage: &Storage,
+    txid: u32,
+) -> bool {
+    routine.language == RoutineLanguage::Sql
+        && routine.kind.is_set_returning()
+        && routine.kind.function_result() != Some(ColType::Void)
+        && !routine.attributes.strict
+        && routine.attributes.volatility != RoutineVolatility::Volatile
+        && !routine.attributes.security_definer
+        && routine.configs().is_empty()
+        && arguments.iter().all(|argument| {
+            !argument.contains_subquery()
+                && !crate::sql::query::expression_contains_volatile(argument, storage, txid, false)
         })
-        .map_err(|_| crate::sql::eval::arena_full())?;
-    Ok(SetInlining::Inlined(inlined))
 }
 
 /// `select` with each parameter of the SQL function whose body it is
@@ -2397,6 +2480,7 @@ fn procedure_properties(oid: i32, storage: &Storage, txid: u32) -> Properties {
                 .map(f64::from_bits)
                 .unwrap_or(100.0),
             forbidden: !matches!(routine.kind, RoutineKind::Function { .. }),
+            user_routine: true,
             ..Properties::EMPTY
         };
     }
@@ -2505,6 +2589,7 @@ fn operator_properties(
             return Ok(Properties::UNKNOWN);
         };
         let mut properties = procedure_properties(oid, storage, txid);
+        properties.user_operator = true;
         for (actual, expected) in [
             (left, operator.signature.left),
             (right, operator.signature.right),
@@ -2532,6 +2617,16 @@ fn operator_properties(
     if schema.is_some_and(|schema| schema != "pg_catalog") {
         return Ok(Properties::UNKNOWN);
     }
+    // A built-in operator applies to a domain's base type, which the
+    // domain value relabels to.
+    let base = |oid: Option<i32>| {
+        oid.map(|oid| {
+            storage
+                .domain_base_type_for_oid(oid, txid)
+                .map_or(oid, ColType::oid)
+        })
+    };
+    let (left, right) = (base(left), base(right));
     let Some(oid) = catalog::builtin_operator_procedure(name, left, right) else {
         return Ok(Properties::UNKNOWN);
     };
@@ -2592,6 +2687,65 @@ fn expression_properties(
         )?);
         Ok(())
     })?;
+    match node_properties(expression, columns, storage, txid, arena, depth, analysis)? {
+        NodeProperties::Own(own) => properties.include(own),
+        NodeProperties::Whole(whole) => return Ok(whole),
+    }
+    Ok(properties.folded())
+}
+
+/// The routines one node of a publication row filter applies, as
+/// PostgreSQL's `check_simple_rowfilter_expr_walker` judges them.
+pub(crate) struct NodeRoutines {
+    /// The node applies an operator a user created.
+    pub(crate) user_operator: bool,
+    /// A function the node calls is user-defined or not immutable
+    /// (`contain_mutable_or_user_functions_checker`). A node whose
+    /// implementation is unknown counts as one.
+    pub(crate) mutable_or_user_function: bool,
+}
+
+/// [`NodeRoutines`] of `expression`'s own node, its children aside.
+pub(crate) fn node_routines(
+    expression: &Expr<'_>,
+    columns: &dyn ColTypeResolver,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+) -> Result<NodeRoutines, SqlError> {
+    let (NodeProperties::Own(properties) | NodeProperties::Whole(properties)) = node_properties(
+        expression,
+        columns,
+        storage,
+        txid,
+        arena,
+        0,
+        Analysis::Planner,
+    )?;
+    Ok(NodeRoutines {
+        user_operator: properties.user_operator,
+        mutable_or_user_function: properties.volatility > 0
+            || properties.user_routine
+            || !properties.known,
+    })
+}
+
+/// The properties a node contributes beyond its children, or the whole
+/// expression's when the node has no known implementation to judge.
+enum NodeProperties {
+    Own(Properties),
+    Whole(Properties),
+}
+
+fn node_properties(
+    expression: &Expr<'_>,
+    columns: &dyn ColTypeResolver,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+    depth: usize,
+    analysis: Analysis,
+) -> Result<NodeProperties, SqlError> {
     let type_of = |expression: &Expr<'_>| infer_routine_argument_oid(expression, columns);
     let own = match expression {
         Expr::Null
@@ -2746,10 +2900,10 @@ fn expression_properties(
                 .routine_result_for_oid(type_of(array)?, txid)
                 .map(|result| result.ctype)
             else {
-                return Ok(Properties::UNKNOWN);
+                return Ok(NodeProperties::Whole(Properties::UNKNOWN));
             };
             let Some(name) = operator.operator_name() else {
-                return Ok(Properties::UNKNOWN);
+                return Ok(NodeProperties::Whole(Properties::UNKNOWN));
             };
             let mut comparison = operator_properties(
                 storage,
@@ -2774,7 +2928,7 @@ fn expression_properties(
         } => {
             let mut oids = [0; crate::storage::MAX_ROUTINE_ARGUMENTS];
             if args.len() > oids.len() {
-                return Ok(Properties::UNKNOWN);
+                return Ok(NodeProperties::Whole(Properties::UNKNOWN));
             }
             for (output, argument) in oids.iter_mut().zip(*args) {
                 *output = type_of(argument)?;
@@ -2841,7 +2995,7 @@ fn expression_properties(
                             let Some(mapping) =
                                 routine.call_input_mapping(argument_names, args.len(), *variadic)
                             else {
-                                return Ok(Properties::UNKNOWN);
+                                return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                             };
                             for (actual, input) in oids.iter().zip(mapping) {
                                 let input = usize::from(input);
@@ -2849,7 +3003,7 @@ fn expression_properties(
                                 let expanded = !*variadic && routine.parameter_for_input(input).is_some_and(|parameter| matches!(parameter.mode, crate::storage::RoutineParameterMode::Variadic { .. }));
                                 let target = if expanded {
                                     let ColType::Array(element) = argument.ctype else {
-                                        return Ok(Properties::UNKNOWN);
+                                        return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                                     };
                                     element.element_oid()
                                 } else {
@@ -2858,7 +3012,7 @@ fn expression_properties(
                                         argument.user_type,
                                         txid,
                                     ) else {
-                                        return Ok(Properties::UNKNOWN);
+                                        return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                                     };
                                     target
                                 };
@@ -2884,10 +3038,10 @@ fn expression_properties(
                                     .filter(|(_, parameter)| parameter.mode.is_input())
                                     .nth(input)
                                 else {
-                                    return Ok(Properties::UNKNOWN);
+                                    return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                                 };
                                 let Some(source) = parameter.mode.default_sql() else {
-                                    return Ok(Properties::UNKNOWN);
+                                    return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                                 };
                                 let dependencies =
                                     storage.snapshot_routine_dependencies_for(slot, txid, arena)?;
@@ -2905,7 +3059,7 @@ fn expression_properties(
                                     argument.user_type,
                                     txid,
                                 ) else {
-                                    return Ok(Properties::UNKNOWN);
+                                    return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                                 };
                                 result.include(expression_properties(
                                     default,
@@ -2957,7 +3111,7 @@ fn expression_properties(
                                 args.len(),
                                 *variadic,
                             ) else {
-                                return Ok(Properties::UNKNOWN);
+                                return Ok(NodeProperties::Whole(Properties::UNKNOWN));
                             };
                             if let Some(defaults) = declaration.defaults {
                                 let defaults =
@@ -2998,8 +3152,7 @@ fn expression_properties(
             }
         }
     };
-    properties.include(own);
-    Ok(properties.folded())
+    Ok(NodeProperties::Own(own))
 }
 
 /// PostgreSQL's `CheckMutability` for an index key or predicate: the
@@ -3040,6 +3193,9 @@ fn inlined_body_properties(
         return Ok(None);
     }
     let facts = argument_facts(arguments, columns, storage, txid, arena)?;
+    let stored_body = arena
+        .alloc_str(routine.body.as_str())
+        .map_err(|_| crate::sql::eval::arena_full())?;
     // A `RETURN` body is the expression of one `SELECT`, as it runs.
     let body = if routine.body_kind == crate::storage::RoutineBodyKind::Return {
         let mut text = crate::mem::arena::ArenaString::new(arena);
@@ -3047,63 +3203,87 @@ fn inlined_body_properties(
             .map_err(|_| crate::sql::eval::arena_full())?;
         text.as_str()
     } else {
-        arena
-            .alloc_str(routine.body.as_str())
-            .map_err(|_| crate::sql::eval::arena_full())?
+        stored_body
     };
     let name = arena
         .alloc_str(routine.name.as_str())
         .map_err(|_| crate::sql::eval::arena_full())?;
-    let mut parser = crate::sql::parser::Parser::new(body, arena)
-        .and_then(|parser| parser.with_routine_parameters(name, routine.arguments()))
-        .map_err(|error| crate::sql::parse_error_to_sql(&error))?;
-    let mut statements = crate::mem::arena::ArenaList::new(arena);
-    while let Some(statement) = parser
-        .next_stmt()
-        .map_err(|error| crate::sql::parse_error_to_sql(&error))?
-    {
-        statements
-            .push(statement)
-            .map_err(|_| crate::sql::eval::arena_full())?;
-    }
-    let statements = statements.as_slice();
-    let catalog = crate::sql::query::storage_catalog(storage, arena, txid);
-    let _parameters = crate::sql::exec::enter_routine_parameter_types(
-        routine.arguments(),
-        Some(&catalog),
-        ast::Collation::None,
-    )?;
-    let body_columns = crate::sql::exec::CatalogCols {
-        remote_ctid: false,
-        definition: None,
-        alias: None,
-        output_aliases: &[],
-        storage,
-        txid,
-        arena,
+    // `expression_planner` simplifies the call as the planner does: an
+    // IMMUTABLE function called with constants runs, any other has its body
+    // analysed for inlining, which names the call in an error's context.
+    let evaluated = routine.attributes.volatility == RoutineVolatility::Immutable
+        && facts.iter().all(ArgumentFacts::is_constant);
+    let frame = crate::sql::error_context::SqlFunctionFrame {
+        name,
+        body: stored_body,
+        statement: core::cell::Cell::new(0),
+        inlining: if evaluated {
+            crate::sql::error_context::SqlFunctionInlining::Executed
+        } else {
+            crate::sql::error_context::SqlFunctionInlining::Inlining
+        },
     };
-    let context = Context {
-        storage,
-        txid,
-        arena,
-        body_columns: &body_columns,
-    };
-    if !accepted(routine, statements, facts, &context)? {
-        return Ok(None);
-    }
-    let Some(expression) = simple_expression(statements) else {
-        return Ok(None);
-    };
-    expression_properties(
-        expression,
-        &body_columns,
-        storage,
-        txid,
-        arena,
-        depth + 1,
-        Analysis::Mutability,
-    )
-    .map(Some)
+    frame.run(|| {
+        let mut parser = crate::sql::parser::Parser::new(body, arena)
+            .and_then(|parser| parser.with_routine_parameters(name, routine.arguments()))
+            .and_then(|mut parser| parser.record_source_copies().map(|()| parser))
+            .map_err(|error| crate::sql::parse_error_to_sql(&error))?;
+        let mut statements = crate::mem::arena::ArenaList::new(arena);
+        while let Some(statement) = parser
+            .next_stmt()
+            .map_err(|error| crate::sql::parse_error_to_sql(&error))?
+        {
+            statements
+                .push(statement)
+                .map_err(|_| crate::sql::eval::arena_full())?;
+        }
+        crate::sql::error_position::set_internal_copies(body, parser.source_copies());
+        crate::sql::error_context::blame_statement(1);
+        let statements = statements.as_slice();
+        let catalog = crate::sql::query::storage_catalog(storage, arena, txid);
+        let _parameters = crate::sql::exec::enter_routine_parameter_types(
+            routine.arguments(),
+            Some(&catalog),
+            ast::Collation::None,
+        )?;
+        let body_columns = crate::sql::exec::CatalogCols {
+            remote_ctid: false,
+            definition: None,
+            alias: None,
+            output_aliases: &[],
+            storage,
+            txid,
+            arena,
+        };
+        let context = Context {
+            storage,
+            txid,
+            arena,
+            body_columns: &body_columns,
+        };
+        if !evaluated
+            && simple_expression(statements).is_none()
+            && let [statement] = statements
+        {
+            crate::sql::exec::analyse_sql_function_statement(storage, txid, statement, arena)?;
+        }
+        if !accepted(routine, statements, facts, &context)? {
+            return Ok(None);
+        }
+        let Some(expression) = simple_expression(statements) else {
+            return Ok(None);
+        };
+        expression_properties(
+            expression,
+            &body_columns,
+            storage,
+            txid,
+            arena,
+            depth + 1,
+            Analysis::Mutability,
+        )
+        .map(Some)
+    })
 }
 
 fn syntax_properties(

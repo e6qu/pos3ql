@@ -74,6 +74,16 @@ pub(crate) trait Frame {
     fn is_statement_query(&self) -> bool {
         false
     }
+
+    /// Whether this frame is the planner simplifying the query of the frame
+    /// outside it, as `inline_function` does.
+    fn plans(&self) -> bool {
+        false
+    }
+
+    /// Marks the error being recorded as raised while planning this frame's
+    /// query.
+    fn mark_planned(&self) {}
 }
 
 /// A dynamic query (`EXECUTE`) whose text is known once its string has been
@@ -135,6 +145,10 @@ impl Frame for DynamicQueryFrame {
 
     fn is_statement_query(&self) -> bool {
         true
+    }
+
+    fn mark_planned(&self) {
+        self.planned();
     }
 }
 
@@ -214,6 +228,10 @@ impl Frame for QueryFrame<'_> {
     fn is_statement_query(&self) -> bool {
         true
     }
+
+    fn mark_planned(&self) {
+        self.planned();
+    }
 }
 
 /// A SQL-language function's body: `SQL function "f" statement N`, or
@@ -239,9 +257,51 @@ pub(crate) enum SqlFunctionInlining {
     Inlining,
 }
 
+impl SqlFunctionFrame<'_> {
+    /// Runs `run`, which parses, analyses or runs the body, with this frame
+    /// active, recording the context of an error it returns. While the call
+    /// has a frame, the body is the text its analysis errors are positioned
+    /// in: PostgreSQL's SQL function error callbacks turn such a cursor into
+    /// one in the body, reported as the internal query.
+    pub(crate) fn run<T>(&self, run: impl FnOnce() -> Result<T, SqlError>) -> Result<T, SqlError> {
+        self.run_parsed(&[], run)
+    }
+
+    /// [`Self::run`] for a body the parser read from this frame's text,
+    /// recording its copied tokens in `copies`.
+    pub(crate) fn run_parsed<T>(
+        &self,
+        copies: &[crate::sql::error_position::SourceCopy],
+        run: impl FnOnce() -> Result<T, SqlError>,
+    ) -> Result<T, SqlError> {
+        within(self, || {
+            if self.inlining == SqlFunctionInlining::Inlined {
+                run()
+            } else {
+                crate::sql::error_position::with_internal_parsed_source(self.body, copies, run)
+            }
+        })
+    }
+
+    /// [`Self::run_parsed`] for `program`, parsed from this frame's text
+    /// unless it is the `SELECT` written around a `RETURN` body.
+    pub(crate) fn run_program<T>(
+        &self,
+        program: &crate::sql::query::RoutineFunctionProgram<'_>,
+        run: impl FnOnce() -> Result<T, SqlError>,
+    ) -> Result<T, SqlError> {
+        let parsed_here = core::ptr::eq(program.source, self.body);
+        self.run_parsed(if parsed_here { program.copies } else { &[] }, run)
+    }
+}
+
 impl Frame for SqlFunctionFrame<'_> {
     fn blame_statement(&self, index: usize) {
         self.statement.set(index);
+    }
+
+    fn plans(&self) -> bool {
+        self.inlining == SqlFunctionInlining::Inlining
     }
 
     fn query(&self) -> Option<&str> {
@@ -779,11 +839,19 @@ fn write_frames(
         pending_line: false,
     };
     let mut internal = None;
+    let mut planning = false;
     let mut node = HEAD.with(Cell::get);
     while !node.is_null() {
         // Every linked node and frame outlives its link (see `with_frame`).
         let current = unsafe { &*node };
         let frame = unsafe { &*current.frame };
+        // The planner's frames end at the query being planned.
+        if frame.plans() {
+            planning = true;
+        } else if planning {
+            frame.mark_planned();
+            planning = false;
+        }
         let positioned = match (position, frame.query()) {
             (Some(at), Some(query)) => {
                 internal = Some((query as *const str, at));

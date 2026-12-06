@@ -1180,6 +1180,68 @@ impl Engine {
             Ok(value) => value,
             Err(error) => return Ok(Err(error)),
         };
+        // PostgreSQL runs an IMMUTABLE function called with constants at
+        // plan time (`evaluate_function`), and otherwise parses the body and
+        // analyses a body of one statement as it tries to inline the call
+        // (`inline_function`). Either reports a cursor in the body as the
+        // internal query, naming the statement or `during inlining`; the
+        // calls in an inlined body are simplified within that context.
+        let evaluated = routine.attributes.volatility
+            == crate::storage::RoutineVolatility::Immutable
+            && candidate
+                .arguments
+                .iter()
+                .all(inline::ArgumentFacts::is_constant);
+        let frame = crate::sql::error_context::SqlFunctionFrame {
+            name: routine.name.as_str(),
+            body,
+            statement: core::cell::Cell::new(0),
+            inlining: if evaluated {
+                crate::sql::error_context::SqlFunctionInlining::Executed
+            } else {
+                crate::sql::error_context::SqlFunctionInlining::Inlining
+            },
+        };
+        // The frame records the context of a SQL error; a full send buffer
+        // passes through unchanged.
+        let outcome = frame.run(|| {
+            match self.attempt_inline(
+                candidate, &routine, key, body, evaluated, arena, txn, sqlprep, cursors, guc,
+                responder, ancestors,
+            ) {
+                Ok(Ok(())) => Ok(Ok(())),
+                Ok(Err(error)) => Err(error),
+                Err(full) => Ok(Err(full)),
+            }
+        });
+        match outcome {
+            Ok(Ok(())) => Ok(Ok(())),
+            Ok(Err(full)) => Err(full),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
+    /// The parse, analysis and inlining checks of an inline attempt, run
+    /// within the call's frame.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "an inline attempt must retain its transaction, lexical owner and routine ancestry across checked-input waits"
+    )]
+    fn attempt_inline<'a>(
+        &mut self,
+        candidate: Candidate<'a>,
+        routine: &crate::storage::RoutineDef,
+        key: Key,
+        body: &'a str,
+        evaluated: bool,
+        arena: &'a Arena,
+        txn: &mut TxnState,
+        sqlprep: &mut SqlPreparedPool,
+        cursors: &mut CursorPool,
+        guc: &GucState,
+        responder: &mut Responder,
+        ancestors: &[i32],
+    ) -> Result<Result<(), SqlError>, WireFull> {
         let existing =
             match super::sequence::replayed_input_plan().and_then(|replayed| match replayed {
                 Some(plan) => sqlprep.routine_inputs.lookup_replayed(plan, key).map(Some),
@@ -1204,6 +1266,7 @@ impl Engine {
                 .map_err(|_| super::eval::arena_full())?;
             let mut parser = Parser::new(body, arena)
                 .and_then(|parser| parser.with_routine_parameters(name, routine.arguments()))
+                .and_then(|mut parser| parser.record_source_copies().map(|()| parser))
                 .map_err(|error| super::parse_error_to_sql(&error))?;
             parser.capture_type_inputs();
             parser.set_type_inputs(bindings);
@@ -1216,6 +1279,7 @@ impl Engine {
                     .push(statement)
                     .map_err(|_| super::eval::arena_full())?;
             }
+            super::error_position::set_internal_copies(body, parser.source_copies());
             Ok((parser, statements.as_slice()))
         };
         let raw = if existing.is_none() || matches!(&existing, Some(Lookup::Waiting(_))) {
@@ -1226,6 +1290,8 @@ impl Engine {
         } else {
             None
         };
+        // Parsing is startup; analysis is the body's first statement.
+        crate::sql::error_context::blame_statement(1);
         let discovery = (|| {
             if let Some((parser, statements)) = &raw
                 && statements.len() == 1
@@ -1287,7 +1353,7 @@ impl Engine {
                     .finish_inline_attempt(plan, InlineDisposition::Rejected)?;
                 return Ok((false, statements));
             }
-            inline::reject_undefined_body_parameter(&routine, arena)?;
+            inline::reject_undefined_body_parameter(routine, body, arena)?;
             type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
             let catalog = query::storage_catalog(&self.shared.storage, arena, txn.txid);
             let _parameters = super::exec::enter_routine_parameter_types(
@@ -1304,24 +1370,28 @@ impl Engine {
                 txid: txn.txid,
                 arena,
             };
-            let mut argument_oids = [0; crate::storage::MAX_ROUTINE_ARGUMENTS];
-            if candidate.arguments.len() <= argument_oids.len() {
-                for (target, argument) in argument_oids.iter_mut().zip(candidate.arguments) {
-                    *target = argument.type_oid;
-                }
+            if inline::simple_expression(statements).is_some() {
+                // `inline_function` checks the result of a body it can
+                // inline. It analyses any other body of one statement before
+                // giving up, and that body's result is checked as it runs.
                 super::exec::check_inlined_polymorphic_result(
                     &self.shared.storage,
                     txn.txid,
-                    &routine,
-                    &argument_oids[..candidate.arguments.len()],
+                    routine,
                     body,
                     &statements[0],
-                    inline::simple_expression(statements).is_some(),
+                    arena,
+                )?;
+            } else if !evaluated {
+                super::exec::analyse_sql_function_statement(
+                    &self.shared.storage,
+                    txn.txid,
+                    &statements[0],
                     arena,
                 )?;
             }
             let accepted = inline::accepted(
-                &routine,
+                routine,
                 statements,
                 candidate.arguments,
                 &inline::Context {
@@ -1395,53 +1465,19 @@ impl Engine {
                 Ok(value) => value,
                 Err(_) => return Ok(Err(super::eval::arena_full())),
             };
-            // PostgreSQL runs an IMMUTABLE function called with constants at
-            // plan time, and folds the inlined body of any other call with
-            // constants; either names the function in its error context.
-            let constant_arguments = known.iter().all(|known| *known);
-            let frame = crate::sql::error_context::SqlFunctionFrame {
-                name: routine.name.as_str(),
-                body,
-                statement: core::cell::Cell::new(1),
-                inlining: if !constant_arguments {
-                    crate::sql::error_context::SqlFunctionInlining::Inlined
-                } else if routine.attributes.volatility
-                    == crate::storage::RoutineVolatility::Immutable
-                {
-                    crate::sql::error_context::SqlFunctionInlining::Executed
-                } else {
-                    crate::sql::error_context::SqlFunctionInlining::Inlining
-                },
-            };
-            let known = &*known;
-            // The frame records the context of a SQL error; a full send buffer
-            // passes through unchanged.
-            let outcome =
-                crate::sql::error_context::within(&frame, || {
-                    match with_inline_parameters(values, known, || {
-                        for statement in statements {
-                            let result = type_input_plans::with_owner(prepared.owner, || {
-                                self.prepare_planner_inputs_under(
-                                    statement, None, arena, txn, sqlprep, cursors, guc, responder,
-                                    ancestry,
-                                )
-                            })?;
-                            if result.is_err() {
-                                return Ok(result);
-                            }
-                        }
-                        Ok(Ok(()))
-                    }) {
-                        Ok(Ok(())) => Ok(Ok(())),
-                        Ok(Err(error)) => Err(error),
-                        Err(full) => Ok(Err(full)),
+            return with_inline_parameters(values, known, || {
+                for statement in statements {
+                    let result = type_input_plans::with_owner(prepared.owner, || {
+                        self.prepare_planner_inputs_under(
+                            statement, None, arena, txn, sqlprep, cursors, guc, responder, ancestry,
+                        )
+                    })?;
+                    if result.is_err() {
+                        return Ok(result);
                     }
-                });
-            return match outcome {
-                Ok(Ok(())) => Ok(Ok(())),
-                Ok(Err(full)) => Err(full),
-                Err(error) => Ok(Err(error)),
-            };
+                }
+                Ok(Ok(()))
+            });
         }
         Ok(Ok(()))
     }

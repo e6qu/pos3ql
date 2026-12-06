@@ -32,10 +32,10 @@ fn resume(
 ) -> ExecutionStatus {
     writer.arena.recycle_front();
     crate::mem::guard::forbid_alloc(|| {
-        engine.execute_simple_from(
+        engine.execute_simple_from_steps(
             sql,
             completed_statements,
-            &writer.arena,
+            &mut writer.arena,
             &mut writer.transaction,
             &mut writer.pool,
             &mut writer.cursors,
@@ -342,10 +342,10 @@ fn run_protocol(
     crate::mem::guard::forbid_alloc(|| {
         let mut responder = Responder::new(&mut writer.send);
         if !extended {
-            return engine.execute_simple_from(
+            return engine.execute_simple_from_steps(
                 sql,
                 completed_statements,
-                &writer.arena,
+                &mut writer.arena,
                 &mut writer.transaction,
                 &mut writer.pool,
                 &mut writer.cursors,
@@ -356,9 +356,9 @@ fn run_protocol(
             );
         }
         engine
-            .execute_extended(
+            .execute_extended_steps(
                 sql,
-                &writer.arena,
+                &mut writer.arena,
                 &[],
                 &[],
                 &mut writer.transaction,
@@ -1082,10 +1082,25 @@ fn kept_subquery_replays_when_statement_resumes_in_another_workspace() {
     );
     writer.send.clear();
     writer.arena.reset();
-    let mut status = {
-        let _shared = crate::sql::step_gate::SharedStep::enter();
-        run_protocol(&mut engine, &mut writer, SQL, false, 0, false)
-    };
+    // The shared step's stop returns here, so the test picks the workspace
+    // each resumption runs in.
+    let mut status = crate::sql::step_gate::run_step(true, || {
+        crate::mem::guard::forbid_alloc(|| {
+            engine.execute_simple_from(
+                SQL,
+                0,
+                &writer.arena,
+                &mut writer.transaction,
+                &mut writer.pool,
+                &mut writer.cursors,
+                &writer.guc,
+                &mut Responder::new(&mut writer.send),
+                writer.connection_id,
+                false,
+            )
+        })
+    })
+    .unwrap();
     let mut workspace = usize::try_from(writer.connection_id).unwrap() % 2;
     let mut stops = 0;
     while let ExecutionStatus::Blocked {

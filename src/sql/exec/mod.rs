@@ -1787,6 +1787,8 @@ mod copy_batch;
 mod copy_transition;
 mod partition_insert;
 mod partition_update;
+mod publication_filter;
+pub(crate) mod replica_identity;
 mod schema;
 pub(crate) use copy_transition::CopyTransitionRows;
 pub(super) use schema::rename as stage_schema_rename;
@@ -1836,7 +1838,7 @@ mod numeric_loops;
 mod set_rows;
 mod transition_rows;
 pub(super) use call_environment::CallEnvironment;
-pub(crate) use call_environment::{MaintenancePath, maintenance_path_active};
+pub(crate) use call_environment::MaintenancePath;
 mod function_execution;
 mod procedure_execution;
 mod sql_function_execution;
@@ -1845,7 +1847,8 @@ pub(super) use function_execution::{FunctionOutput, SuspendedFunction};
 pub(super) use procedure_execution::SuspendedProcedure;
 pub(super) use sql_function_execution::execute_sql_function;
 pub(crate) use sql_function_execution::{
-    check_inlined_polymorphic_result, check_polymorphic_sql_result, sql_function_inlining,
+    check_inlined_polymorphic_result, check_polymorphic_result, polymorphic_scalar_result,
+    routine_analysed_while_inlining, routine_result_check_inlining, sql_function_inlining,
 };
 mod engine_triggers;
 mod plpgsql_conditions;
@@ -1893,6 +1896,7 @@ mod ddl;
 pub(crate) mod dependency_report;
 pub(crate) mod expression_bindings;
 mod index_column_names;
+mod index_engine_calls;
 pub(crate) mod maintenance_reports;
 pub(crate) mod resource_usage;
 use ddl::{add_unique_key, attach_constraints, build_column, build_def};
@@ -1904,6 +1908,7 @@ pub(crate) mod constraints;
 mod extended_statistics_build;
 mod foreign_key_clones;
 mod foreign_key_equality;
+pub(crate) mod table_rewrite;
 use constraints::{
     ConstraintRow, ParsedChecks, apply_fk_parent_actions, check_index_tuple_sizes,
     enforce_row_constraints, parse_checks, parse_generated, referenced_key_changed,
@@ -8525,12 +8530,12 @@ fn next_auto_value<'x>(
     clippy::large_enum_variant,
     reason = "the fixed arbiter array is bounded and cannot allocate after startup"
 )]
-pub(crate) enum Arbiter<'a> {
+pub(crate) enum Arbiter {
     Any(Option<DeferrableArbiter>),
     /// `ON CONSTRAINT` naming an immediate exclusion constraint (DO NOTHING
     /// only), by position in the definition's exclusions.
     Exclusion(usize),
-    Keys(KeyArbiters<'a>),
+    Keys(KeyArbiters),
 }
 
 /// The most unique indexes one `ON CONFLICT` target infers.
@@ -8595,28 +8600,26 @@ fn first_deferrable_index<Definition0: crate::storage::DefinitionBacking>(
     first
 }
 
-/// One unique key an `ON CONFLICT` arbitrates on.
+/// One unique key an `ON CONFLICT` arbitrates on, by its index's OID; its
+/// plain key columns find a partition's clone of a constraint key.
 #[derive(Clone, Copy)]
-struct KeyArbiter<'a> {
+struct KeyArbiter {
     /// The index's OID, the order PostgreSQL checks arbiters in.
     oid: i32,
     columns: [u16; crate::storage::MAX_INDEX_COLS],
-    expressions: [Option<&'a Expr<'a>>; crate::storage::MAX_INDEX_COLS],
     n_columns: usize,
     nulls_not_distinct: bool,
-    /// A partial index's predicate: only rows it admits conflict.
-    predicate: Option<&'a Expr<'a>>,
 }
 
 /// Every unique key `infer_arbiter_indexes` infers for a target: a row
 /// conflicts when it equals another on any of them.
 #[derive(Clone, Copy)]
-pub(crate) struct KeyArbiters<'a> {
-    keys: [Option<KeyArbiter<'a>>; MAX_KEY_ARBITERS],
+pub(crate) struct KeyArbiters {
+    keys: [Option<KeyArbiter>; MAX_KEY_ARBITERS],
     deferrable: Option<DeferrableArbiter>,
 }
 
-impl<'a> KeyArbiters<'a> {
+impl KeyArbiters {
     const fn empty() -> Self {
         Self {
             keys: [None; MAX_KEY_ARBITERS],
@@ -8624,7 +8627,7 @@ impl<'a> KeyArbiters<'a> {
         }
     }
 
-    fn one(key: KeyArbiter<'a>) -> Self {
+    fn one(key: KeyArbiter) -> Self {
         let mut keys = [None; MAX_KEY_ARBITERS];
         keys[0] = Some(key);
         Self {
@@ -8653,7 +8656,7 @@ impl<'a> KeyArbiters<'a> {
         self
     }
 
-    fn push(&mut self, key: KeyArbiter<'a>) -> Result<(), SqlError> {
+    fn push(&mut self, key: KeyArbiter) -> Result<(), SqlError> {
         let free = self
             .keys
             .iter_mut()
@@ -8669,12 +8672,12 @@ impl<'a> KeyArbiters<'a> {
         Ok(())
     }
 
-    fn iter(&self) -> impl Iterator<Item = &KeyArbiter<'a>> {
+    fn iter(&self) -> impl Iterator<Item = &KeyArbiter> {
         self.keys.iter().flatten()
     }
 }
 
-impl<'a> Arbiter<'a> {
+impl Arbiter {
     fn for_physical<
         Definition0: crate::storage::DefinitionBacking,
         Definition1: crate::storage::DefinitionBacking,
@@ -8707,14 +8710,24 @@ impl<'a> Arbiter<'a> {
                         })?,
                 )
             }
+            // A partition arbitrates on its clones of the inferred keys.
             Self::Keys(arbiters) => {
                 let mut mapped = KeyArbiters {
                     deferrable: arbiters.deferrable,
                     ..KeyArbiters::empty()
                 };
                 for key in arbiters.iter() {
+                    let columns = remap_columns(physical, logical, &key.columns[..key.n_columns])?;
                     mapped.push(KeyArbiter {
-                        columns: remap_columns(physical, logical, &key.columns[..key.n_columns])?,
+                        oid: partition_key_oid(
+                            storage,
+                            logical,
+                            physical,
+                            key,
+                            &columns[..key.n_columns],
+                            txid,
+                        )?,
+                        columns,
                         ..*key
                     })?;
                 }
@@ -8724,30 +8737,76 @@ impl<'a> Arbiter<'a> {
     }
 }
 
+/// The OID of `physical`'s clone of `key`, a unique key of its partitioned
+/// ancestor `logical` whose columns are `columns` in `physical`: the
+/// partition index attached to `key`'s index, or, for a constraint, the
+/// partition's oldest constraint key on those columns, which PostgreSQL
+/// clones before the partition's own keys.
+fn partition_key_oid<
+    Definition0: crate::storage::DefinitionBacking,
+    Definition1: crate::storage::DefinitionBacking,
+>(
+    storage: &Storage,
+    logical: &crate::storage::TableDefinition<Definition0>,
+    physical: &crate::storage::TableDefinition<Definition1>,
+    key: &KeyArbiter,
+    columns: &[u16],
+    txid: u32,
+) -> Result<i32, SqlError> {
+    let missing = || {
+        sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "partition \"{}\" has no clone of unique index {}",
+            physical.name.as_str(),
+            key.oid
+        )
+    };
+    if storage
+        .unique_indexes_for(logical.schema.as_str(), logical.name.as_str(), txid)
+        .any(|index| index.relation_oid() == key.oid)
+    {
+        for index in
+            storage.unique_indexes_for(physical.schema.as_str(), physical.name.as_str(), txid)
+        {
+            let mut parent = index.mutable_for(txid).parent;
+            while let Some(ancestor) =
+                parent.and_then(|slot| storage.index_visible_to(usize::from(slot), txid))
+            {
+                if ancestor.relation_oid() == key.oid {
+                    return Ok(index.relation_oid());
+                }
+                parent = ancestor.mutable_for(txid).parent;
+            }
+        }
+        return Err(missing());
+    }
+    let mut oldest: Option<i32> = None;
+    let mut consider = |oid: i32| oldest = Some(oldest.map_or(oid, |oldest| oldest.min(oid)));
+    if !key.nulls_not_distinct
+        && let [column] = columns
+        && physical.columns()[usize::from(*column)].unique
+    {
+        consider(arbiter_oid(
+            physical.column_index_identity(usize::from(*column)),
+        ));
+    }
+    for unique in physical.uniques() {
+        if unique.columns() == columns
+            && unique.kind.nulls_not_distinct() == key.nulls_not_distinct
+            && !unique.timing.is_deferrable()
+        {
+            consider(arbiter_oid(unique.index_identity));
+        }
+    }
+    oldest.ok_or_else(missing)
+}
+
 pub(crate) fn same_index_expression(stored: &str, target: &str) -> bool {
     let target = target.trim();
     stored == target
         || (target.starts_with('(')
             && target.ends_with(')')
             && stored == target[1..target.len() - 1].trim())
-}
-
-/// An exclusion constraint consulted by an `ON CONFLICT` arbiter, with the
-/// proposed row's element values.
-#[derive(Clone, Copy)]
-struct ExclusionArbiter<'e, 'a> {
-    scan: constraints::ExclusionScan<'e, 'a>,
-    predicate: Option<&'a Expr<'a>>,
-    keys: constraints::ExclusionKeys<'a>,
-}
-
-#[derive(Clone, Copy)]
-struct PartialArbiter<'a> {
-    columns: [u16; crate::storage::MAX_INDEX_COLS],
-    expressions: [Option<&'a Expr<'a>>; crate::storage::MAX_INDEX_COLS],
-    n_columns: usize,
-    nulls_not_distinct: bool,
-    predicate: Option<&'a Expr<'a>>,
 }
 
 /// The unique keys an `ON CONFLICT (...) [WHERE ...]` target infers, as
@@ -8762,44 +8821,43 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
     columns: &[u16],
     txid: u32,
     arena: &'a Arena,
-) -> Result<KeyArbiters<'a>, SqlError> {
+) -> Result<KeyArbiters, SqlError> {
     let mut arbiters = KeyArbiters::empty();
     let expression_targets = || oc.target.iter().filter(|target| target.column.is_none());
     let same = |keys: &[u16]| {
         keys.iter().all(|key| columns.contains(key)) && columns.iter().all(|key| keys.contains(key))
     };
-    let plain = |oid: i32, keys: &[u16], nulls_not_distinct: bool| {
+    let key = |oid: i32, keys: &[u16], nulls_not_distinct: bool| {
         let mut held = [0u16; crate::storage::MAX_INDEX_COLS];
         held[..keys.len()].copy_from_slice(keys);
         KeyArbiter {
             oid,
             columns: held,
-            expressions: [None; crate::storage::MAX_INDEX_COLS],
             n_columns: keys.len(),
             nulls_not_distinct,
-            predicate: None,
         }
     };
     if expression_targets().next().is_none() {
         for (column, metadata) in def.columns().iter().enumerate() {
             if metadata.unique && same(&[column as u16]) {
-                arbiters.push(plain(
+                arbiters.push(key(
                     arbiter_oid(def.column_index_identity(column)),
                     &[column as u16],
                     false,
                 ))?;
             }
         }
-        for key in def.uniques() {
-            if !same(key.columns()) {
+        for unique in def.uniques() {
+            if !same(unique.columns()) {
                 continue;
             }
-            let oid = arbiter_oid(key.index_identity);
-            if key.timing.is_deferrable() {
+            let oid = arbiter_oid(unique.index_identity);
+            if unique.timing.is_deferrable() {
                 // Inferred all the same: the executor refuses it.
-                arbiters.deferrable = DeferrableArbiter::first(arbiters.deferrable, oid, key.name);
+                arbiters.deferrable =
+                    DeferrableArbiter::first(arbiters.deferrable, oid, unique.name);
             } else {
-                arbiters.push(plain(oid, key.columns(), key.kind.nulls_not_distinct()))?;
+                arbiters.push(key(oid, unique.columns(), unique.kind.nulls_not_distinct()))?;
             }
         }
     }
@@ -8838,64 +8896,31 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
             }
             continue;
         }
-        let predicate = match (index.predicate, oc.target_where) {
-            (None, _) => None,
-            (Some(_), None) => continue,
-            (Some(source), Some(target_where)) => {
-                let Some(table) = table else {
-                    continue;
-                };
-                let stored =
-                    crate::sql::parser::parse_expr(source.as_str(), arena).map_err(|_| {
-                        sql_err!(
-                            sqlstate::INTERNAL_ERROR,
-                            "stored index predicate does not parse"
-                        )
-                    })?;
-                let table_definition = storage.table_def(table, txid);
-                let mut resolve = |expression: &Expr<'a>| match expression {
-                    Expr::Column { name, .. } => def.column_index(name),
-                    _ => None,
-                };
-                if !crate::sql::query::predicate_is_implied(
-                    stored,
-                    &[Some(target_where)],
-                    &table_definition,
-                    &mut resolve,
-                ) {
-                    continue;
-                }
-                Some(expression_bindings::bound_index_expression(
-                    source.as_str(),
-                    storage,
-                    &index,
-                    crate::storage::ExpressionOwner::IndexPredicate,
-                    txid,
-                    arena,
-                )?)
-            }
-        };
-        let mut bound = [None; crate::storage::MAX_INDEX_COLS];
-        for (position, source) in expressions.iter().enumerate() {
-            if let Some(source) = source {
-                bound[position] = Some(expression_bindings::bound_index_expression(
-                    source.as_str(),
-                    storage,
-                    &index,
-                    crate::storage::ExpressionOwner::IndexKey(position as u8),
-                    txid,
-                    arena,
-                )?);
+        if let Some(source) = index.predicate {
+            let (Some(table), Some(target_where)) = (table, oc.target_where) else {
+                continue;
+            };
+            let stored = crate::sql::parser::parse_expr(source.as_str(), arena).map_err(|_| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "stored index predicate does not parse"
+                )
+            })?;
+            let table_definition = storage.table_def(table, txid);
+            let mut resolve = |expression: &Expr<'a>| match expression {
+                Expr::Column { name, .. } => def.column_index(name),
+                _ => None,
+            };
+            if !crate::sql::query::predicate_is_implied(
+                stored,
+                &[Some(target_where)],
+                &table_definition,
+                &mut resolve,
+            ) {
+                continue;
             }
         }
-        arbiters.push(KeyArbiter {
-            oid: index.relation_oid(),
-            columns: index.columns,
-            expressions: bound,
-            n_columns: index.n_cols,
-            nulls_not_distinct: index.nulls_not_distinct,
-            predicate,
-        })?;
+        arbiters.push(key(index.relation_oid(), keys, index.nulls_not_distinct))?;
     }
     Ok(arbiters.before_deferrable())
 }
@@ -8903,10 +8928,10 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
 /// Resolves `ON CONSTRAINT name` to the named UNIQUE/PRIMARY KEY; a
 /// deferrable one is refused at the first row the statement checks.
 /// A unique index is inferable by its definition but is not a constraint.
-fn arbiter_by_name<'a, Definition0: crate::storage::DefinitionBacking>(
+fn arbiter_by_name<Definition0: crate::storage::DefinitionBacking>(
     def: &crate::storage::TableDefinition<Definition0>,
     name: &str,
-) -> Option<KeyArbiters<'a>> {
+) -> Option<KeyArbiters> {
     let mut cols = [0u16; crate::storage::MAX_INDEX_COLS];
     for uk in def.uniques() {
         if uk.name.as_str() == name {
@@ -8919,10 +8944,8 @@ fn arbiter_by_name<'a, Definition0: crate::storage::DefinitionBacking>(
             return Some(KeyArbiters::one(KeyArbiter {
                 oid,
                 columns: cols,
-                expressions: [None; crate::storage::MAX_INDEX_COLS],
                 n_columns: n,
                 nulls_not_distinct: uk.kind.nulls_not_distinct(),
-                predicate: None,
             }));
         }
     }
@@ -8936,16 +8959,13 @@ fn arbiter_by_name<'a, Definition0: crate::storage::DefinitionBacking>(
             return Some(KeyArbiters::one(KeyArbiter {
                 oid: arbiter_oid(def.column_index_identity(i)),
                 columns: cols,
-                expressions: [None; crate::storage::MAX_INDEX_COLS],
                 n_columns: 1,
                 nulls_not_distinct: false,
-                predicate: None,
             }));
         }
     }
     None
 }
-
 /// PostgreSQL's refusal of a deferrable unique or exclusion constraint as an
 /// `ON CONFLICT` arbiter.
 fn deferrable_arbiter<Definition0: crate::storage::DefinitionBacking>(
@@ -8974,7 +8994,7 @@ pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking
     oc: &super::ast::OnConflict<'a>,
     txid: u32,
     arena: &'a Arena,
-) -> Result<Arbiter<'a>, SqlError> {
+) -> Result<Arbiter, SqlError> {
     if let Some(assignments) = oc.update {
         for (name, expression) in assignments {
             let column = def.column_index(name).ok_or_else(|| {
@@ -9081,7 +9101,7 @@ pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking
     Ok(Arbiter::Any(first_deferrable_index(storage, def, txid)))
 }
 
-impl Arbiter<'_> {
+impl Arbiter {
     /// The deferrable arbiter a row reaches when no earlier one conflicts.
     fn deferrable(&self) -> Option<DeferrableArbiter> {
         match self {
@@ -9105,401 +9125,205 @@ struct ConflictRow<'arena> {
     bytes: &'arena [u8],
 }
 
-/// Captures the matched current row before releasing its original byte owner.
-/// Ordinary query snapshots do not govern unique-key conflict detection.
-#[allow(clippy::too_many_arguments)]
+/// Finds the row an arbiter of `ON CONFLICT` finds the proposed row `values`
+/// in conflict with, as PostgreSQL's `ExecCheckIndexConstraints` does: the
+/// table's unique and exclusion indexes are visited in OID order, and each
+/// arbiter among them tests its predicate on the proposed row, computes that
+/// row's key once and probes for rows holding the key, computing the key of
+/// only the rows the probe names (see [`constraints::for_each_key_holder`]).
+/// The first conflict ends the search; a row another transaction is
+/// changing waits for it. The matched row's current bytes are captured.
+/// Ordinary query snapshots do not govern conflict detection.
 fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
     table_index: usize,
     def: &crate::storage::TableDefinition<Definition0>,
-    schema: &[ColType],
-    values: &[Datum],
-    arbiter: &Arbiter<'a>,
+    values: &[Datum<'a>],
+    arbiter: &Arbiter,
     txid: u32,
     arena: &'a Arena,
 ) -> Result<Option<ConflictRow<'a>>, SqlError> {
-    let partial_count = storage
-        .unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid)
-        .filter(|index| index.mutable_for(txid).immediate)
-        .filter(|index| {
-            index.predicate.is_some()
-                || index.expressions[..index.n_cols]
-                    .iter()
-                    .any(Option::is_some)
-        })
-        .count();
-    let partial = arena
-        .alloc_slice_with(partial_count, |_| None::<PartialArbiter<'a>>)
-        .map_err(|_| crate::sql::eval::arena_full())?;
-    let mut next_partial = 0usize;
-    let partial_checked = |oid: i32| match arbiter {
-        Arbiter::Any(deferrable) => DeferrableArbiter::precedes(*deferrable, oid),
-        Arbiter::Exclusion(_) | Arbiter::Keys(_) => true,
-    };
-    for index in storage
-        .unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid)
-        .filter(|index| index.mutable_for(txid).immediate && partial_checked(index.relation_oid()))
-    {
-        if index.predicate.is_none()
-            && index.expressions[..index.n_cols]
-                .iter()
-                .all(Option::is_none)
-        {
-            continue;
+    use core::ops::ControlFlow;
+    // The probes and the proposed row's publication are one step for other
+    // writers of this table, as its unique checks are.
+    storage.claim_table_keys(table_index)?;
+    let mut found = None;
+    let mut hit = |holder: &constraints::KeyHolder<'_>| -> Result<ControlFlow<()>, SqlError> {
+        if let Some(pending) = holder.pending.filter(|pending| pending.txid != txid) {
+            storage.wait_for_transaction(txid, pending.txid)?;
+            return Err(sql_err!(
+                sqlstate::INTERNAL_LOCK_WAIT,
+                "statement is waiting for a concurrent conflict-row writer"
+            ));
         }
-        let mut columns = [0u16; crate::storage::MAX_INDEX_COLS];
-        columns[..index.n_cols].copy_from_slice(&index.columns[..index.n_cols]);
-        let mut expressions = [None; crate::storage::MAX_INDEX_COLS];
-        for (position, source) in index.expressions.iter().enumerate().take(index.n_cols) {
-            if let Some(source) = source {
-                expressions[position] = Some(expression_bindings::bound_index_expression(
-                    source.as_str(),
+        let origin = match holder.snapshot.committed_lsn() {
+            Some(lsn) => ConflictRowOrigin::Committed(lsn),
+            None => ConflictRowOrigin::OwnCommand(
+                holder
+                    .pending
+                    .ok_or_else(|| {
+                        sql_err!(
+                            sqlstate::INTERNAL_ERROR,
+                            "conflict row has no owning command"
+                        )
+                    })?
+                    .cid,
+            ),
+        };
+        let bytes = arena.alloc_slice_copy(holder.bytes).map_err(|_| {
+            sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "ON CONFLICT row exceeds the statement arena"
+            )
+        })?;
+        found = Some(ConflictRow {
+            rowid: holder.rowid,
+            selected: PhysicalRow::local(table_index, holder.rowid, holder.snapshot),
+            origin,
+            bytes,
+        });
+        Ok(ControlFlow::Break(()))
+    };
+    // Whether the unique index `oid` arbitrates; a deferrable one never
+    // does, as the search stops at the first.
+    let arbitrates = |oid: i32, deferrable: bool| match arbiter {
+        Arbiter::Any(first) => !deferrable && DeferrableArbiter::precedes(*first, oid),
+        Arbiter::Exclusion(_) => false,
+        Arbiter::Keys(arbiters) => arbiters.iter().any(|key| key.oid == oid),
+    };
+    let mut flow = ControlFlow::Continue(());
+    constraints::for_each_row_key(storage, def, txid, &mut |key| {
+        if flow.is_break() {
+            return Ok(());
+        }
+        flow = match key {
+            constraints::RowKey::Column(column) => {
+                if !arbitrates(arbiter_oid(def.column_index_identity(column)), false) {
+                    return Ok(());
+                }
+                constraints::for_each_column_key_holder(
                     storage,
-                    &index,
-                    crate::storage::ExpressionOwner::IndexKey(position as u8),
+                    table_index,
+                    def,
+                    values,
+                    &[column as u16],
+                    false,
+                    None,
                     txid,
                     arena,
-                )?);
-            }
-        }
-        let predicate = match index.predicate {
-            Some(source) => Some(expression_bindings::bound_index_expression(
-                source.as_str(),
-                storage,
-                &index,
-                crate::storage::ExpressionOwner::IndexPredicate,
-                txid,
-                arena,
-            )?),
-            None => None,
-        };
-        partial[next_partial] = Some(PartialArbiter {
-            columns,
-            expressions,
-            n_columns: index.n_cols,
-            nulls_not_distinct: index.nulls_not_distinct,
-            predicate,
-        });
-        next_partial += 1;
-    }
-    // The exclusion constraints this arbiter consults, each parsed once.
-    let exclusion_arbiters = arena
-        .alloc_slice_with(def.n_exclusions, |_| None::<ExclusionArbiter<'_, 'a>>)
-        .map_err(|_| crate::sql::eval::arena_full())?;
-    for (position, (slot, exclusion)) in exclusion_arbiters
-        .iter_mut()
-        .zip(def.exclusions())
-        .enumerate()
-    {
-        let consulted = match arbiter {
-            Arbiter::Any(deferrable) => {
-                !exclusion.timing.is_deferrable()
-                    && DeferrableArbiter::precedes(
-                        *deferrable,
-                        arbiter_oid(exclusion.index_identity),
-                    )
-            }
-            Arbiter::Exclusion(selected) => *selected == position,
-            Arbiter::Keys { .. } => false,
-        };
-        if !consulted {
-            continue;
-        }
-        let predicate = constraints::exclusion_predicate(storage, txid, def, exclusion, arena)?;
-        let scan = constraints::ExclusionScan::new(exclusion, storage, txid, def, arena)?;
-        let member = predicate.map_or(Ok(true), |predicate| {
-            constraints::index_predicate_matches(storage, txid, def, values, predicate, arena)
-        })?;
-        let keys = scan.keys(storage, txid, def, values, arena)?;
-        // A row outside the predicate or with a NULL element meets nothing.
-        if member && !keys[..exclusion.len()].iter().any(Datum::is_null) {
-            *slot = Some(ExclusionArbiter {
-                scan,
-                predicate,
-                keys,
-            });
-        }
-    }
-    let exclusion_arbiters = &*exclusion_arbiters;
-    let exclusion_hit = |other: &[Datum<'_>]| -> Result<bool, SqlError> {
-        for arbiter in exclusion_arbiters.iter().flatten() {
-            if let Some(predicate) = arbiter.predicate
-                && !constraints::index_predicate_matches(
-                    storage, txid, def, other, predicate, arena,
+                    &mut hit,
                 )?
-            {
-                continue;
             }
-            let other_keys = arbiter.scan.keys(storage, txid, def, other, arena)?;
-            if arbiter
-                .scan
-                .conflicts(storage, txid, &arbiter.keys, &other_keys, arena)?
-            {
-                return Ok(true);
+            constraints::RowKey::Table(unique) => {
+                if !arbitrates(
+                    arbiter_oid(unique.index_identity),
+                    unique.timing.is_deferrable(),
+                ) {
+                    return Ok(());
+                }
+                constraints::for_each_column_key_holder(
+                    storage,
+                    table_index,
+                    def,
+                    values,
+                    unique.columns(),
+                    unique.kind.nulls_not_distinct(),
+                    None,
+                    txid,
+                    arena,
+                    &mut hit,
+                )?
             }
-        }
-        Ok(false)
-    };
-    let mut found = None;
-    let read = storage.validation_read();
-    read.for_each_row_state(
-        storage,
-        table_index,
-        &mut |rowid: u64, state: crate::storage::RowRead<'_>| {
-            use core::ops::ControlFlow;
-            crate::sql::query::check_timeout()?;
-            let pending = state.pending_last();
-            let Some(home) = read.visible_row_home(storage, table_index, rowid, state, txid)?
-            else {
-                return Ok(ControlFlow::Continue(()));
-            };
-            let origin = match home.snapshot().committed_lsn() {
-                Some(lsn) => ConflictRowOrigin::Committed(lsn),
-                None => ConflictRowOrigin::OwnCommand(
-                    pending
-                        .filter(|pending| pending.txid == txid)
-                        .ok_or_else(|| {
-                            sql_err!(
-                                sqlstate::INTERNAL_ERROR,
-                                "conflict row has no owning command"
-                            )
-                        })?
-                        .cid,
-                ),
-            };
-            let selected = PhysicalRow::local(table_index, rowid, home.snapshot());
-            let matched = storage.with_row_bytes(table_index, rowid, home, |bytes| {
-                // Index expression results never escape this evaluation. Original
-                // bytes belong to a heap owner or spill scratch outside the arena.
-                let mark = arena.mark();
-                let hit = (|| -> Result<bool, SqlError> {
-                    let mut other = [Datum::Null; MAX_COLUMNS];
-                    rowenc::decode(bytes, schema, &mut other)?;
-                    let key_hit = |cols: &[u16], nulls_not_distinct: bool| {
-                        for &column in cols {
-                            let column = column as usize;
-                            if values[column].is_null() || other[column].is_null() {
-                                if nulls_not_distinct
-                                    && values[column].is_null()
-                                    && other[column].is_null()
-                                {
-                                    continue;
-                                }
-                                return Ok(false);
-                            }
-                            if !compare_datums_collated(
-                                storage,
-                                txid,
-                                def.columns()[column].collation,
-                                &values[column],
-                                &other[column],
-                            )?
-                            .is_eq()
-                            {
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
-                    };
-                    match arbiter {
-                        // A named/inferred arbiter conflicts on its own columns only.
-                        Arbiter::Keys(arbiters) => {
-                            for KeyArbiter {
-                                columns,
-                                expressions,
-                                n_columns,
-                                nulls_not_distinct,
-                                predicate,
-                                ..
-                            } in arbiters.iter()
-                            {
-                                let hit = if let Some(predicate) = predicate
-                                    && !(crate::sql::exec::constraints::index_predicate_matches(
-                                        storage, txid, def, values, predicate, arena,
-                                    )?
-                                        && crate::sql::exec::constraints::index_predicate_matches(
-                                            storage, txid, def, &other, predicate, arena,
-                                        )?) {
-                                    false
-                                } else if expressions[..*n_columns].iter().all(Option::is_none) {
-                                    key_hit(&columns[..*n_columns], *nulls_not_distinct)?
-                                } else {
-                                    let keys = crate::sql::exec::constraints::index_key_values(
-                                        storage,
-                                        txid,
-                                        def,
-                                        values,
-                                        &columns[..*n_columns],
-                                        &expressions[..*n_columns],
-                                        arena,
-                                    )?;
-                                    let other_keys =
-                                        crate::sql::exec::constraints::index_key_values(
-                                            storage,
-                                            txid,
-                                            def,
-                                            &other,
-                                            &columns[..*n_columns],
-                                            &expressions[..*n_columns],
-                                            arena,
-                                        )?;
-                                    let collations =
-                                        crate::sql::exec::constraints::index_key_collations(
-                                            storage,
-                                            txid,
-                                            def,
-                                            &columns[..*n_columns],
-                                            &expressions[..*n_columns],
-                                            arena,
-                                        )?;
-                                    crate::sql::exec::constraints::key_values_equal(
-                                        storage,
-                                        txid,
-                                        &collations[..*n_columns],
-                                        &keys[..*n_columns],
-                                        &other_keys[..*n_columns],
-                                        *nulls_not_distinct,
-                                    )?
-                                };
-                                if hit {
-                                    return Ok(true);
-                                }
-                            }
-                            Ok(false)
-                        }
-                        Arbiter::Exclusion(_) => exclusion_hit(&other),
-                        // No target (DO NOTHING): any unique violation is a conflict.
-                        Arbiter::Any(deferrable) => {
-                            let checked = |oid: i32| DeferrableArbiter::precedes(*deferrable, oid);
-                            if exclusion_hit(&other)? {
-                                return Ok(true);
-                            }
-                            for (i, c) in def.columns().iter().enumerate() {
-                                if c.unique
-                                    && checked(arbiter_oid(def.column_index_identity(i)))
-                                    && key_hit(&[i as u16], false)?
-                                {
-                                    return Ok(true);
-                                }
-                            }
-                            for uk in def.uniques() {
-                                if !uk.timing.is_deferrable()
-                                    && checked(arbiter_oid(uk.index_identity))
-                                    && key_hit(uk.columns(), uk.kind.nulls_not_distinct())?
-                                {
-                                    return Ok(true);
-                                }
-                            }
-                            for index in storage
-                                .unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid)
-                                .filter(|index| {
-                                    index.mutable_for(txid).immediate
-                                        && checked(index.relation_oid())
-                                })
-                            {
-                                if index.predicate.is_none()
-                                    && index.expressions[..index.n_cols]
-                                        .iter()
-                                        .all(Option::is_none)
-                                    && key_hit(
-                                        &index.columns[..index.n_cols],
-                                        index.nulls_not_distinct,
-                                    )?
-                                {
-                                    return Ok(true);
-                                }
-                            }
-                            for partial_index in partial.iter().flatten() {
-                                let candidate_member =
-                                    partial_index.predicate.map_or(Ok(true), |predicate| {
-                                        crate::sql::exec::constraints::index_predicate_matches(
-                                            storage, txid, def, values, predicate, arena,
-                                        )
-                                    })?;
-                                let other_member =
-                                    partial_index.predicate.map_or(Ok(true), |predicate| {
-                                        crate::sql::exec::constraints::index_predicate_matches(
-                                            storage, txid, def, &other, predicate, arena,
-                                        )
-                                    })?;
-                                let candidate_keys =
-                                    crate::sql::exec::constraints::index_key_values(
-                                        storage,
-                                        txid,
-                                        def,
-                                        values,
-                                        &partial_index.columns[..partial_index.n_columns],
-                                        &partial_index.expressions[..partial_index.n_columns],
-                                        arena,
-                                    )?;
-                                let other_keys = crate::sql::exec::constraints::index_key_values(
-                                    storage,
-                                    txid,
-                                    def,
-                                    &other,
-                                    &partial_index.columns[..partial_index.n_columns],
-                                    &partial_index.expressions[..partial_index.n_columns],
-                                    arena,
-                                )?;
-                                let collations =
-                                    crate::sql::exec::constraints::index_key_collations(
-                                        storage,
-                                        txid,
-                                        def,
-                                        &partial_index.columns[..partial_index.n_columns],
-                                        &partial_index.expressions[..partial_index.n_columns],
-                                        arena,
-                                    )?;
-                                if candidate_member
-                                    && other_member
-                                    && crate::sql::exec::constraints::key_values_equal(
-                                        storage,
-                                        txid,
-                                        &collations[..partial_index.n_columns],
-                                        &candidate_keys[..partial_index.n_columns],
-                                        &other_keys[..partial_index.n_columns],
-                                        partial_index.nulls_not_distinct,
-                                    )?
-                                {
-                                    return Ok(true);
-                                }
-                            }
-                            Ok(false)
-                        }
+            constraints::RowKey::Index(index) => {
+                if !arbitrates(index.relation_oid(), !index.mutable_for(txid).immediate) {
+                    return Ok(());
+                }
+                match constraints::EvaluatedIndexKey::of(storage, txid, def, index, arena)? {
+                    None => constraints::for_each_column_key_holder(
+                        storage,
+                        table_index,
+                        def,
+                        values,
+                        &index.columns[..index.n_cols],
+                        index.nulls_not_distinct,
+                        None,
+                        txid,
+                        arena,
+                        &mut hit,
+                    )?,
+                    Some(key) => {
+                        let Some(keys) = key.row_key(storage, txid, def, values, arena)? else {
+                            return Ok(());
+                        };
+                        let keys = &keys[..index.n_cols];
+                        let Some(hash) =
+                            constraints::index_entry_key_hash(storage, txid, index, keys)?
+                        else {
+                            return Ok(());
+                        };
+                        constraints::for_each_key_holder(
+                            storage,
+                            table_index,
+                            def,
+                            constraints::KeyProbe::Index(&key),
+                            keys,
+                            hash,
+                            None,
+                            txid,
+                            arena,
+                            &mut hit,
+                        )?
                     }
-                })();
-                // SAFETY: only a Boolean or owned error escapes expression work.
-                unsafe { arena.rewind_to(mark) };
-                if !hit? {
-                    return Ok(None);
                 }
-                if let Some(pending) = pending.filter(|pending| pending.txid != txid) {
-                    storage.wait_for_transaction(txid, pending.txid)?;
-                    return Err(sql_err!(
-                        sqlstate::INTERNAL_LOCK_WAIT,
-                        "statement is waiting for a concurrent conflict-row writer"
-                    ));
-                }
-                let retained = arena.alloc_slice_copy(bytes).map_err(|_| {
-                    sql_err!(
-                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                        "ON CONFLICT row exceeds the statement arena"
-                    )
-                })?;
-                Ok(Some(&*retained))
-            })?;
-            if let Some(bytes) = matched {
-                found = Some(ConflictRow {
-                    rowid,
-                    selected,
-                    origin,
-                    bytes,
-                });
-                return Ok(ControlFlow::Break(()));
             }
-            Ok(ControlFlow::Continue(()))
-        },
-    )?;
+            constraints::RowKey::Exclusion(position) => {
+                let exclusion = &def.exclusions()[position];
+                let consulted = match arbiter {
+                    Arbiter::Any(first) => {
+                        !exclusion.timing.is_deferrable()
+                            && DeferrableArbiter::precedes(
+                                *first,
+                                arbiter_oid(exclusion.index_identity),
+                            )
+                    }
+                    Arbiter::Exclusion(selected) => *selected == position,
+                    Arbiter::Keys(_) => false,
+                };
+                if !consulted {
+                    return Ok(());
+                }
+                let predicate =
+                    constraints::exclusion_predicate(storage, txid, def, exclusion, arena)?;
+                let scan = constraints::ExclusionScan::new(exclusion, storage, txid, def, arena)?;
+                if let Some(predicate) = predicate
+                    && !constraints::exclusion_predicate_holds(
+                        storage, txid, def, predicate, values, arena,
+                    )?
+                {
+                    return Ok(());
+                }
+                let keys = scan.keys(storage, txid, def, values, arena)?;
+                let Some(hash) = scan.entry_hash(storage, txid, &keys)? else {
+                    return Ok(());
+                };
+                constraints::for_each_exclusion_conflict(
+                    storage,
+                    table_index,
+                    def,
+                    &scan,
+                    &keys,
+                    hash,
+                    predicate,
+                    None,
+                    txid,
+                    arena,
+                    Some(storage.validation_read()),
+                    &mut |holder, _| hit(holder),
+                )?
+            }
+        };
+        Ok(())
+    })?;
     Ok(found)
 }
 
@@ -9763,7 +9587,7 @@ fn handle_conflict<
     on_conflict: &Option<super::ast::OnConflict<'a>>,
     inserted: ColumnSet,
     alias: Option<&'a str>,
-    arbiter: &Arbiter<'a>,
+    arbiter: &Arbiter,
     checks: &ParsedChecks,
     view_check: Option<ViewCheck<'a>>,
     row_security_using: Option<super::query::RowSecurityPlan<'a>>,
@@ -9783,16 +9607,8 @@ where
     let Some(oc) = on_conflict else {
         return Ok(ConflictOutcome::Store);
     };
-    let Some(conflict) = find_conflict(
-        storage,
-        table_index,
-        def,
-        schema,
-        values,
-        arbiter,
-        txn.txid,
-        arena,
-    )?
+    let Some(conflict) =
+        find_conflict(storage, table_index, def, values, arbiter, txn.txid, arena)?
     else {
         if let Some(deferrable) = arbiter.deferrable() {
             return Err(deferrable_arbiter(def, deferrable.name));
@@ -11612,16 +11428,10 @@ fn drop_table_kind_with_columns(
                     if let Err(e) = wal_result {
                         return sql_fail(e);
                     }
-                    let dropped = match storage.drop_table_in(index, txn.txid) {
-                        Ok(undo) => undo,
-                        Err(error) => return sql_fail(error),
-                    };
-                    if let Err(e) = txn.record_table_drop(storage, dropped) {
-                        return sql_fail(e);
+                    // A table's indexes go with it (DropTable replay drops them too).
+                    if let Err(error) = drop_table_slot(storage, wal, txn, index) {
+                        return sql_fail(error);
                     }
-                    // A table's indexes are dropped with it (no separate journal
-                    // record; DropTable replay re-applies this).
-                    storage.drop_indexes_for(index, txn.txid);
                 }
                 _ if statement.if_exists => {
                     // PostgreSQL's skip notice carries SQLSTATE 00000.
@@ -11811,7 +11621,8 @@ pub fn alter_schema(
             if !storage.has_current_database_create_privilege(role, txn.txid) {
                 return sql_fail(sql_err!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied for database"
+                    "permission denied for database {}",
+                    storage.current_database_name(txn.txid).as_str()
                 ));
             }
             if new_name.starts_with("pg_") {
@@ -20555,14 +20366,10 @@ pub(crate) fn drop_schema(
                     ) {
                         return sql_fail(error);
                     }
-                    let dropped = match storage.drop_table_in(*table, txn.txid) {
-                        Ok(undo) => undo,
-                        Err(error) => return sql_fail(error),
-                    };
-                    if let Err(error) = txn.record_table_drop(storage, dropped) {
+                    // A table's indexes go with it (DropTable replay drops them too).
+                    if let Err(error) = drop_table_slot(storage, wal, txn, *table) {
                         return sql_fail(error);
                     }
-                    storage.drop_indexes_for(*table, txn.txid);
                     let lsn = storage.bump_lsn();
                     if let Err(error) = wal.stage_reserved(
                         txn.txid,
@@ -20932,14 +20739,10 @@ pub(crate) fn drop_schema(
                     ) {
                         return sql_fail(error);
                     }
-                    let dropped = match storage.drop_table_in(*t, txn.txid) {
-                        Ok(undo) => undo,
-                        Err(error) => return sql_fail(error),
-                    };
-                    if let Err(e) = txn.record_table_drop(storage, dropped) {
-                        return sql_fail(e);
+                    // A table's indexes go with it (DropTable replay drops them too).
+                    if let Err(error) = drop_table_slot(storage, wal, txn, *t) {
+                        return sql_fail(error);
                     }
-                    storage.drop_indexes_for(*t, txn.txid);
                 }
             }
         }
@@ -21042,46 +20845,7 @@ fn remove_schema_from_publications(
             .copy_within(index + 1..definition.schema_count, index);
         definition.schema_count -= 1;
         definition.schemas[definition.schema_count] = u8::MAX;
-        let (slot, prior) = storage.alter_publication(name.as_str(), definition, txn.txid)?;
-        let lsn = storage.bump_lsn();
-        if let Err(error) = wal.stage_reserved(
-            txn.txid,
-            lsn,
-            &WalOp::AlterPublication {
-                name: name.as_str(),
-                all_tables: definition.all_tables,
-                tables: definition.tables,
-                table_column_masks: crate::wal::WalColumnSets::Captured(
-                    &definition.table_column_masks[..definition.table_count],
-                ),
-                table_include_descendants: definition.table_include_descendants,
-                table_filter_sql: definition
-                    .table_filters
-                    .materialize_sql(definition.table_count),
-                table_count: definition.table_count,
-                schemas: definition.schemas,
-                schema_count: definition.schema_count,
-                publish_insert: definition.publish_insert,
-                publish_update: definition.publish_update,
-                publish_delete: definition.publish_delete,
-                publish_truncate: definition.publish_truncate,
-                publish_via_partition_root: definition.publish_via_partition_root,
-                publish_generated_columns: definition.publish_generated_columns,
-            },
-        ) {
-            storage.rollback_publication_alter(slot, prior);
-            return Err(error);
-        }
-        if let Err(error) = txn.record_ddl(
-            storage,
-            super::txn::DdlUndo::PublicationAltered {
-                slot: slot as u32,
-                prior,
-            },
-        ) {
-            storage.rollback_publication_alter(slot, prior);
-            return Err(error);
-        }
+        stage_publication_definition(storage, wal, txn, name.as_str(), definition)?;
     }
     Ok(())
 }
@@ -21089,19 +20853,19 @@ fn remove_schema_from_publications(
 /// CREATE PUBLICATION records a transaction-owned catalog entry and its
 /// complete initial selection before the commit record makes it visible.
 #[allow(clippy::too_many_arguments)]
-pub fn create_publication(
+pub fn create_publication<'a>(
     storage: &Storage,
     wal: &Wal,
     txn: &mut super::txn::TxnState,
     name: &str,
     all_tables: bool,
-    tables: &[PublicationTarget],
+    tables: &[PublicationTarget<'a>],
     schemas: &[&str],
     publish: crate::sql::ast::PublicationOperations,
     publish_via_partition_root: bool,
     publish_generated_columns: crate::sql::ast::PublishGeneratedColumns,
     responder: &mut Responder,
-    arena: &Arena,
+    arena: &'a Arena,
 ) -> Outcome {
     if all_tables && (!tables.is_empty() || !schemas.is_empty()) {
         return sql_fail(sql_err!(
@@ -21119,13 +20883,33 @@ pub fn create_publication(
     if !superuser && !storage.has_current_database_create_privilege(role, txn.txid) {
         return sql_fail(sql_err!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
-            "permission denied for database"
+            "permission denied for database {}",
+            storage.current_database_name(txn.txid).as_str()
         ));
     }
     if all_tables && !superuser {
         return sql_fail(sql_err!(
             sqlstate::INSUFFICIENT_PRIVILEGE,
-            "must be superuser to create a FOR ALL TABLES publication"
+            "must be superuser to create FOR ALL TABLES publication"
+        ));
+    }
+    if storage.publication_definition(name, txn.txid).is_some() {
+        return sql_fail(sql_err!(
+            sqlstate::DUPLICATE_OBJECT,
+            "publication \"{}\" already exists",
+            name
+        ));
+    }
+    // Schemas resolve as the statement names them, before any table opens.
+    let named_schemas = match publication_schemas(storage, txn.txid, schemas) {
+        Ok(schemas) => schemas,
+        Err(error) => return sql_fail(error),
+    };
+    let (schema_members, schema_count) = (named_schemas.members, named_schemas.count);
+    if named_schemas.named() && !superuser {
+        return sql_fail(sql_err!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "must be superuser to create FOR TABLES IN SCHEMA publication"
         ));
     }
     let (members, table_column_masks, table_include_descendants, table_filter_sql, table_count) =
@@ -21133,30 +20917,18 @@ pub fn create_publication(
             storage,
             txn.txid,
             tables,
-            publish.update || publish.delete,
+            PublicationMemberContext {
+                publication: name,
+                publish_via_partition_root,
+                publishes_schema: named_schemas.named(),
+                existing: None,
+            },
             arena,
         ) {
             Ok(members) => members,
             Err(error) => return sql_fail(error),
         };
-    if let Err(error) = validate_partitioned_publication_features(
-        storage,
-        txn.txid,
-        name,
-        &members[..table_count],
-        &table_column_masks[..table_count],
-        &table_filter_sql[..table_count],
-        publish_via_partition_root,
-    ) {
-        return sql_fail(error);
-    }
-    let schema_members = match publication_schemas(storage, txn.txid, schemas) {
-        Ok(schemas) => schemas,
-        Err(error) => return sql_fail(error),
-    };
-    if let Err(error) =
-        validate_publication_target_mix(&table_column_masks[..table_count], schemas.len())
-    {
+    if let Err(error) = require_publishable_schemas(storage, txn.txid, name, &named_schemas, None) {
         return sql_fail(error);
     }
     let name = match SqlName::parse(name) {
@@ -21172,7 +20944,7 @@ pub fn create_publication(
             table_column_masks: &table_column_masks[..table_count],
             table_include_descendants: &table_include_descendants[..table_count],
             table_filter_sql: &table_filter_sql[..table_count],
-            schemas: &schema_members[..schemas.len()],
+            schemas: &schema_members[..schema_count],
             publish_insert: publish.insert,
             publish_update: publish.update,
             publish_delete: publish.delete,
@@ -21201,7 +20973,7 @@ pub fn create_publication(
                     table_filter_sql,
                     table_count,
                     schemas: schema_members,
-                    schema_count: schemas.len(),
+                    schema_count,
                     publish_insert: publish.insert,
                     publish_update: publish.update,
                     publish_delete: publish.delete,
@@ -21228,28 +21000,21 @@ pub fn create_publication(
     }
 }
 
+/// The schemas a publication statement names, resolved in order; a schema
+/// named twice counts once (`ObjectsInPublicationToOids`).
 fn publication_schemas(
     storage: &Storage,
     txid: u32,
     schemas: &[&str],
-) -> Result<[u8; crate::storage::MAX_PUBLICATION_SCHEMAS], SqlError> {
+) -> Result<PublicationSchemas, SqlError> {
     let mut members = [u8::MAX; crate::storage::MAX_PUBLICATION_SCHEMAS];
-    if schemas.is_empty() {
-        return Ok(members);
-    }
-    let role = storage.current_role_slot(txid).ok_or_else(|| {
-        sql_err!(
-            sqlstate::INSUFFICIENT_PRIVILEGE,
-            "current role is not present in the role catalog"
-        )
-    })?;
-    if txid != 0 && !storage.role(role).attributes_to(txid).superuser {
-        return Err(sql_err!(
-            sqlstate::INSUFFICIENT_PRIVILEGE,
-            "must be superuser to publish schemas"
-        ));
-    }
-    for (index, name) in schemas.iter().enumerate() {
+    let mut count = 0;
+    let mut builtin = None;
+    for name in schemas {
+        if let Some(schema) = BUILTIN_SCHEMAS.iter().find(|schema| **schema == *name) {
+            builtin = builtin.or(Some(*schema));
+            continue;
+        }
         let Some(slot) = storage.find_schema_visible(name, txid) else {
             return Err(sql_err!(
                 sqlstate::INVALID_SCHEMA_NAME,
@@ -21257,16 +21022,81 @@ fn publication_schemas(
                 name
             ));
         };
-        if members[..index].contains(&(slot as u8)) {
+        if members[..count].contains(&(slot as u8)) {
+            continue;
+        }
+        if count == members.len() {
             return Err(sql_err!(
-                sqlstate::DUPLICATE_OBJECT,
-                "schema \"{}\" is listed more than once",
-                name
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "too many schemas in publication"
             ));
         }
-        members[index] = slot as u8;
+        members[count] = slot as u8;
+        count += 1;
     }
-    Ok(members)
+    Ok(PublicationSchemas {
+        members,
+        count,
+        builtin,
+    })
+}
+
+/// The schemas a publication statement names: stored schemas by slot, and
+/// the first built-in schema, which no publication can hold.
+struct PublicationSchemas {
+    members: [u8; crate::storage::MAX_PUBLICATION_SCHEMAS],
+    count: usize,
+    builtin: Option<&'static str>,
+}
+
+impl PublicationSchemas {
+    fn named(&self) -> bool {
+        self.count != 0 || self.builtin.is_some()
+    }
+}
+
+const BUILTIN_SCHEMAS: [&str; 3] = ["pg_catalog", "pg_toast", "information_schema"];
+
+/// `publication_add_schema`'s checks of each schema added: not already a
+/// member of `existing`, and not a system schema.
+fn require_publishable_schemas(
+    storage: &Storage,
+    txid: u32,
+    publication: &str,
+    schemas: &PublicationSchemas,
+    existing: Option<&crate::storage::PublicationDefinition>,
+) -> Result<(), SqlError> {
+    for schema in &schemas.members[..schemas.count] {
+        let name = storage.schema_def_for(usize::from(*schema), txid).name;
+        if existing
+            .is_some_and(|existing| existing.schemas[..existing.schema_count].contains(schema))
+        {
+            return Err(sql_err!(
+                sqlstate::DUPLICATE_OBJECT,
+                "schema \"{}\" is already member of publication \"{}\"",
+                name.as_str(),
+                publication
+            ));
+        }
+    }
+    match schemas.builtin {
+        None => Ok(()),
+        Some(name @ ("pg_catalog" | "pg_toast")) => Err(crate::sql::error_position::with_detail(
+            sql_err!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "cannot add schema \"{}\" to publication",
+                name
+            ),
+            format_args!("This operation is not supported for system schemas."),
+        )),
+        // PostgreSQL publishes information_schema's tables; pos3ql's are
+        // built in and never change.
+        Some(name) => Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "publishing tables in schema \"{}\" is not supported",
+            name
+        )),
+    }
 }
 
 pub fn drop_publication(
@@ -22520,14 +22350,14 @@ pub(crate) fn drop_subscription(
 /// Applies one fully parsed publication definition change.  The storage layer
 /// stages it by transaction id; WAL carries the complete resulting definition
 /// so recovery has no dependence on the prior catalog image.
-pub fn alter_publication(
+pub fn alter_publication<'a>(
     storage: &Storage,
     wal: &Wal,
     txn: &mut super::txn::TxnState,
     name: &str,
-    action: crate::sql::ast::AlterPublicationAction<'_>,
+    action: crate::sql::ast::AlterPublicationAction<'a>,
     responder: &mut Responder,
-    arena: &Arena,
+    arena: &'a Arena,
 ) -> Outcome {
     let Some((slot, current)) = storage.publication_definition(name, txn.txid) else {
         return sql_fail(sql_err!(
@@ -22606,7 +22436,8 @@ pub fn alter_publication(
             if !superuser && !storage.has_current_database_create_privilege(new_owner, txn.txid) {
                 return sql_fail(sql_err!(
                     sqlstate::INSUFFICIENT_PRIVILEGE,
-                    "permission denied for database"
+                    "permission denied for database {}",
+                    storage.current_database_name(txn.txid).as_str()
                 ));
             }
             if !superuser
@@ -22651,6 +22482,13 @@ pub fn alter_publication(
             publish_via_partition_root,
             publish_generated_columns,
         } => {
+            if !current.all_tables
+                && publish_via_partition_root == Some(false)
+                && let Err(error) =
+                    require_partitioned_members_without_root(storage, txn.txid, name, &current)
+            {
+                return sql_fail(error);
+            }
             if let Some(operations) = publish {
                 definition.publish_insert = operations.insert;
                 definition.publish_update = operations.update;
@@ -22664,170 +22502,190 @@ pub fn alter_publication(
                 definition.publish_generated_columns = generated.into();
             }
         }
-        crate::sql::ast::AlterPublicationAction::SetTargets { tables, schemas } => {
-            if current.all_tables {
-                return sql_fail(sql_err!(
-                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    "publication \"{}\" is defined as FOR ALL TABLES",
-                    name
-                ));
+        crate::sql::ast::AlterPublicationAction::SetTargets { tables, schemas }
+        | crate::sql::ast::AlterPublicationAction::AddTargets { tables, schemas } => {
+            let adding = matches!(
+                action,
+                crate::sql::ast::AlterPublicationAction::AddTargets { .. }
+            );
+            let named_schemas = match publication_schemas(storage, txn.txid, schemas) {
+                Ok(schemas) => schemas,
+                Err(error) => return sql_fail(error),
+            };
+            let (schema_members, schema_count) = (named_schemas.members, named_schemas.count);
+            if named_schemas.named() {
+                match current_role_is_superuser(storage, txn.txid) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return sql_fail(sql_err!(
+                            sqlstate::INSUFFICIENT_PRIVILEGE,
+                            "must be superuser to add or set schemas"
+                        ));
+                    }
+                    Err(error) => return sql_fail(error),
+                }
+            }
+            if let Err(error) = require_named_member_publication(
+                name,
+                current.all_tables,
+                tables.len(),
+                named_schemas.named(),
+            ) {
+                return sql_fail(error);
             }
             let (members, masks, descendants, filters, count) = match publication_members(
                 storage,
                 txn.txid,
                 tables,
-                definition.publish_update || definition.publish_delete,
+                PublicationMemberContext {
+                    publication: name,
+                    publish_via_partition_root: current.publish_via_partition_root,
+                    publishes_schema: named_schemas.named()
+                        || (adding && current.schema_count != 0),
+                    existing: adding.then_some(&current),
+                },
                 arena,
             ) {
                 Ok(members) => members,
                 Err(error) => return sql_fail(error),
             };
-            definition.tables = members;
-            definition.table_column_masks = masks;
-            definition.table_include_descendants = descendants;
-            definition_filter_sql = filters;
-            definition.table_count = count;
-            let schema_members = match publication_schemas(storage, txn.txid, schemas) {
-                Ok(schemas) => schemas,
-                Err(error) => return sql_fail(error),
-            };
-            if let Err(error) = validate_publication_target_mix(&masks[..count], schemas.len()) {
-                return sql_fail(error);
-            }
-            definition.schemas = schema_members;
-            definition.schema_count = schemas.len();
-        }
-        crate::sql::ast::AlterPublicationAction::AddTargets { tables, schemas } => {
-            if current.all_tables {
-                return sql_fail(sql_err!(
-                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    "publication \"{}\" is defined as FOR ALL TABLES",
-                    name
-                ));
-            }
-            let (members, masks, descendants, filters, count) = match publication_members(
-                storage,
-                txn.txid,
-                tables,
-                definition.publish_update || definition.publish_delete,
-                arena,
-            ) {
-                Ok(members) => members,
-                Err(error) => return sql_fail(error),
-            };
-            if definition.table_count + count > crate::storage::MAX_PUBLICATION_TABLES {
-                return sql_fail(sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "too many tables in publication (limit {})",
-                    crate::storage::MAX_PUBLICATION_TABLES
-                ));
-            }
-            if let Err(error) = validate_publication_target_mix(
-                &masks[..count],
-                definition.schema_count + schemas.len(),
-            ) {
-                return sql_fail(error);
-            }
-            if let Err(error) = validate_publication_target_mix(
-                &definition.table_column_masks[..definition.table_count],
-                schemas.len(),
-            ) {
-                return sql_fail(error);
-            }
-            for (index, table) in members[..count].iter().enumerate() {
-                if definition.tables[..definition.table_count].contains(table) {
+            if adding {
+                if definition.table_count + count > crate::storage::MAX_PUBLICATION_TABLES {
                     return sql_fail(sql_err!(
-                        sqlstate::DUPLICATE_OBJECT,
-                        "relation is already in publication \"{}\"",
-                        name
+                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        "too many tables in publication (limit {})",
+                        crate::storage::MAX_PUBLICATION_TABLES
                     ));
                 }
-                definition.tables[definition.table_count] = *table;
-                definition.table_column_masks[definition.table_count] = masks[index];
-                definition.table_include_descendants[definition.table_count] = descendants[index];
-                definition_filter_sql[definition.table_count] = filters[index];
-                definition.table_count += 1;
-            }
-            let schema_members = match publication_schemas(storage, txn.txid, schemas) {
-                Ok(schemas) => schemas,
-                Err(error) => return sql_fail(error),
-            };
-            if definition.schema_count + schemas.len() > crate::storage::MAX_PUBLICATION_SCHEMAS {
-                return sql_fail(sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "too many schemas in publication"
-                ));
-            }
-            for schema in &schema_members[..schemas.len()] {
-                if definition.schemas[..definition.schema_count].contains(schema) {
-                    return sql_fail(sql_err!(
-                        sqlstate::DUPLICATE_OBJECT,
-                        "schema is already in publication \"{}\"",
-                        name
+                if named_schemas.named()
+                    && definition.table_column_masks[..definition.table_count]
+                        .iter()
+                        .any(|columns| !columns.is_empty())
+                {
+                    return sql_fail(crate::sql::error_position::with_detail(
+                        sql_err!(
+                            sqlstate::INVALID_PARAMETER_VALUE,
+                            "cannot add schema to publication \"{}\"",
+                            name
+                        ),
+                        format_args!(
+                            "Schemas cannot be added if any tables that specify a column list are already part of the publication."
+                        ),
                     ));
                 }
-                definition.schemas[definition.schema_count] = *schema;
-                definition.schema_count += 1;
+                if let Err(error) = require_publishable_schemas(
+                    storage,
+                    txn.txid,
+                    name,
+                    &named_schemas,
+                    Some(&current),
+                ) {
+                    return sql_fail(error);
+                }
+                if definition.schema_count + schema_count > crate::storage::MAX_PUBLICATION_SCHEMAS
+                {
+                    return sql_fail(sql_err!(
+                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        "too many schemas in publication"
+                    ));
+                }
+                for index in 0..count {
+                    definition.tables[definition.table_count] = members[index];
+                    definition.table_column_masks[definition.table_count] = masks[index];
+                    definition.table_include_descendants[definition.table_count] =
+                        descendants[index];
+                    definition_filter_sql[definition.table_count] = filters[index];
+                    definition.table_count += 1;
+                }
+                for schema in &schema_members[..schema_count] {
+                    definition.schemas[definition.schema_count] = *schema;
+                    definition.schema_count += 1;
+                }
+            } else {
+                if let Err(error) =
+                    require_publishable_schemas(storage, txn.txid, name, &named_schemas, None)
+                {
+                    return sql_fail(error);
+                }
+                definition.tables = members;
+                definition.table_column_masks = masks;
+                definition.table_include_descendants = descendants;
+                definition_filter_sql = filters;
+                definition.table_count = count;
+                definition.schemas = schema_members;
+                definition.schema_count = schema_count;
             }
         }
         crate::sql::ast::AlterPublicationAction::DropTargets { tables, schemas } => {
-            if tables.iter().any(|table| !table.columns.is_empty()) {
-                return sql_fail(sql_err!(
-                    sqlstate::SYNTAX_ERROR,
-                    "ALTER PUBLICATION DROP TABLE does not accept a column list"
-                ));
+            let named_schemas = match publication_schemas(storage, txn.txid, schemas) {
+                Ok(schemas) => schemas,
+                Err(error) => return sql_fail(error),
+            };
+            let (schema_members, schema_count) = (named_schemas.members, named_schemas.count);
+            if let Err(error) = require_named_member_publication(
+                name,
+                current.all_tables,
+                tables.len(),
+                named_schemas.named(),
+            ) {
+                return sql_fail(error);
             }
-            if current.all_tables {
-                return sql_fail(sql_err!(
-                    sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
-                    "publication \"{}\" is defined as FOR ALL TABLES",
-                    name
-                ));
-            }
-            let (members, _, _, _, count) =
-                match publication_members(storage, txn.txid, tables, false, arena) {
-                    Ok(members) => members,
-                    Err(error) => return sql_fail(error),
-                };
-            for table in &members[..count] {
+            let (opened, count) = match open_publication_tables(storage, txn.txid, tables) {
+                Ok(opened) => opened,
+                Err(error) => return sql_fail(error),
+            };
+            // `PublicationDropTables`.
+            for entry in &opened[..count] {
+                let table = &tables[entry.target];
+                if !table.columns.is_empty() {
+                    return sql_fail(sql_err!(
+                        sqlstate::SYNTAX_ERROR,
+                        "column list must not be specified in ALTER PUBLICATION ... DROP"
+                    ));
+                }
                 let Some(index) = definition.tables[..definition.table_count]
                     .iter()
-                    .position(|member| member == table)
+                    .position(|member| usize::from(*member) == entry.slot)
                 else {
                     return sql_fail(sql_err!(
                         sqlstate::UNDEFINED_OBJECT,
-                        "relation is not part of publication \"{}\"",
-                        name
+                        "relation \"{}\" is not part of the publication",
+                        storage.table_def(entry.slot, txn.txid).name.as_str()
                     ));
                 };
-                definition
-                    .tables
-                    .copy_within(index + 1..definition.table_count, index);
+                if table.filter.is_some() {
+                    return sql_fail(sql_err!(
+                        sqlstate::SYNTAX_ERROR,
+                        "cannot use a WHERE clause when removing a table from a publication"
+                    ));
+                }
+                let end = definition.table_count;
+                definition.tables.copy_within(index + 1..end, index);
                 definition
                     .table_column_masks
-                    .copy_within(index + 1..definition.table_count, index);
+                    .copy_within(index + 1..end, index);
                 definition
                     .table_include_descendants
-                    .copy_within(index + 1..definition.table_count, index);
+                    .copy_within(index + 1..end, index);
+                definition_filter_sql.copy_within(index + 1..end, index);
                 definition.table_count -= 1;
                 definition.tables[definition.table_count] = u16::MAX;
                 definition.table_column_masks[definition.table_count] = ColumnSet::EMPTY;
                 definition.table_include_descendants[definition.table_count] = false;
                 definition_filter_sql[definition.table_count] = StackStr::new();
             }
-            let schema_members = match publication_schemas(storage, txn.txid, schemas) {
-                Ok(schemas) => schemas,
-                Err(error) => return sql_fail(error),
-            };
-            for schema in &schema_members[..schemas.len()] {
+            for schema in &schema_members[..schema_count] {
                 let Some(index) = definition.schemas[..definition.schema_count]
                     .iter()
                     .position(|member| member == schema)
                 else {
                     return sql_fail(sql_err!(
                         sqlstate::UNDEFINED_OBJECT,
-                        "schema is not part of publication \"{}\"",
-                        name
+                        "tables from schema \"{}\" are not part of the publication",
+                        storage
+                            .schema_def_for(usize::from(*schema), txn.txid)
+                            .name
+                            .as_str()
                     ));
                 };
                 definition
@@ -22835,6 +22693,13 @@ pub fn alter_publication(
                     .copy_within(index + 1..definition.schema_count, index);
                 definition.schema_count -= 1;
                 definition.schemas[definition.schema_count] = u8::MAX;
+            }
+            if let Some(schema) = named_schemas.builtin {
+                return sql_fail(sql_err!(
+                    sqlstate::UNDEFINED_OBJECT,
+                    "tables from schema \"{}\" are not part of the publication",
+                    schema
+                ));
             }
         }
     }
@@ -22844,20 +22709,6 @@ pub fn alter_publication(
         Ok(filters) => filters,
         Err(error) => return sql_fail(error),
     };
-    if let Err(error) = validate_partitioned_publication_features(
-        storage,
-        txn.txid,
-        name,
-        &definition.tables[..definition.table_count],
-        &definition.table_column_masks[..definition.table_count],
-        &definition_filter_sql[..definition.table_count],
-        definition.publish_via_partition_root,
-    ) {
-        return sql_fail(error);
-    }
-    if let Err(error) = validate_publication_replica_identity(storage, &definition, txn.txid) {
-        return sql_fail(error);
-    }
     let (slot, prior) = match storage.alter_publication(name, definition, txn.txid) {
         Ok(result) => result,
         Err(error) => return sql_fail(error),
@@ -22911,273 +22762,411 @@ type PublicationMembers = (
     usize,
 );
 
-fn validate_publication_target_mix(
-    column_masks: &[ColumnSet],
-    schema_count: usize,
+/// One table a publication statement names, once opened
+/// (PostgreSQL's `OpenTableList`).
+#[derive(Clone, Copy)]
+struct OpenedPublicationTable {
+    slot: usize,
+    /// The statement's table entry it came from.
+    target: usize,
+    /// Its ordinary inheritance descendants join it, with its row filter
+    /// and column list.
+    recurse: bool,
+}
+
+type OpenedPublicationTables = (
+    [OpenedPublicationTable; crate::storage::MAX_PUBLICATION_TABLES],
+    usize,
+);
+
+/// How a statement adding tables to a publication sees the publication.
+#[derive(Clone, Copy)]
+struct PublicationMemberContext<'p> {
+    publication: &'p str,
+    publish_via_partition_root: bool,
+    /// The publication holds or gains `TABLES IN SCHEMA` members.
+    publishes_schema: bool,
+    /// `ALTER PUBLICATION ... ADD`: the definition whose members cannot be
+    /// added again.
+    existing: Option<&'p crate::storage::PublicationDefinition>,
+}
+
+/// The relation a publication names, opened as PostgreSQL's `table_openrv`
+/// does and refused when it is not a table (`check_publication_add_relation`).
+fn open_publication_relation(
+    storage: &Storage,
+    txid: u32,
+    relation: crate::sql::ast::QualName<'_>,
+) -> Result<usize, SqlError> {
+    let refused = |detail: &str| {
+        crate::sql::error_position::with_detail(
+            sql_err!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "cannot add relation \"{}\" to publication",
+                relation.name
+            ),
+            format_args!("{detail}"),
+        )
+    };
+    match storage.resolve_relation(relation.schema, relation.name, txid) {
+        Some(crate::storage::ResolvedRelation::Table(slot)) => Ok(slot),
+        Some(crate::storage::ResolvedRelation::View(_)) => {
+            Err(refused("This operation is not supported for views."))
+        }
+        Some(crate::storage::ResolvedRelation::Catalog) => Err(refused(
+            "This operation is not supported for system tables.",
+        )),
+        None => Err(sql_err!(
+            sqlstate::UNDEFINED_TABLE,
+            "relation \"{}\" does not exist",
+            relation.name
+        )),
+    }
+}
+
+/// PostgreSQL's `OpenTableList`: opens each named table once. A table named
+/// again, itself or as an inheritance descendant of a table named with its
+/// descendants, is dropped, unless either names a row filter or a column
+/// list, which would conflict.
+fn open_publication_tables(
+    storage: &Storage,
+    txid: u32,
+    tables: &[PublicationTarget<'_>],
+) -> Result<OpenedPublicationTables, SqlError> {
+    let mut opened = [OpenedPublicationTable {
+        slot: 0,
+        target: 0,
+        recurse: false,
+    }; crate::storage::MAX_PUBLICATION_TABLES];
+    let mut count = 0;
+    for (index, table) in tables.iter().enumerate() {
+        let slot = open_publication_relation(storage, txid, table.relation)?;
+        let check = |relation: usize, opened: &[OpenedPublicationTable]| {
+            let mut covered = false;
+            let mut filtered = table.filter.is_some();
+            let mut listed = !table.columns.is_empty();
+            for entry in opened {
+                if entry.slot == relation
+                    || (entry.recurse && storage.relation_descends_from(relation, entry.slot, txid))
+                {
+                    covered = true;
+                    filtered |= tables[entry.target].filter.is_some();
+                    listed |= !tables[entry.target].columns.is_empty();
+                }
+            }
+            if !covered {
+                return Ok(false);
+            }
+            // PostgreSQL names the table being opened, even for its descendant.
+            let name = storage.table_def(slot, txid).name;
+            if filtered {
+                return Err(sql_err!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "conflicting or redundant WHERE clauses for table \"{}\"",
+                    name.as_str()
+                ));
+            }
+            if listed {
+                return Err(sql_err!(
+                    sqlstate::DUPLICATE_OBJECT,
+                    "conflicting or redundant column lists for table \"{}\"",
+                    name.as_str()
+                ));
+            }
+            Ok(true)
+        };
+        if check(slot, &opened[..count])? {
+            continue;
+        }
+        let recurse = table.descendants == crate::sql::ast::PublicationDescendants::Include
+            && !storage.table_def(slot, txid).partition.is_partitioned();
+        if recurse {
+            for child in 0..storage.table_count() {
+                if storage.relation_descends_from(child, slot, txid) {
+                    check(child, &opened[..count])?;
+                }
+            }
+        }
+        if count == opened.len() {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "too many tables in publication (limit {})",
+                crate::storage::MAX_PUBLICATION_TABLES
+            ));
+        }
+        opened[count] = OpenedPublicationTable {
+            slot,
+            target: index,
+            recurse,
+        };
+        count += 1;
+    }
+    Ok((opened, count))
+}
+
+/// The tables a publication statement adds, checked in PostgreSQL's order:
+/// every row filter (`TransformPubWhereClauses`), then every column list's
+/// place (`CheckPubRelationColumnList`), then each table's ownership,
+/// membership, kind and column list (`PublicationAddTables`).
+fn publication_members<'a>(
+    storage: &Storage,
+    txid: u32,
+    tables: &[PublicationTarget<'a>],
+    context: PublicationMemberContext<'_>,
+    arena: &'a Arena,
+) -> Result<PublicationMembers, SqlError> {
+    let (opened, count) = open_publication_tables(storage, txid, tables)?;
+    let opened = &opened[..count];
+    let mut members = [u16::MAX; crate::storage::MAX_PUBLICATION_TABLES];
+    let mut masks = [ColumnSet::EMPTY; crate::storage::MAX_PUBLICATION_TABLES];
+    let mut descendants = [false; crate::storage::MAX_PUBLICATION_TABLES];
+    let mut filters = [StackStr::new(); crate::storage::MAX_PUBLICATION_TABLES];
+    for (index, entry) in opened.iter().enumerate() {
+        let table = &tables[entry.target];
+        let Some(filter) = table.filter else {
+            continue;
+        };
+        let definition = storage.table_def(entry.slot, txid);
+        if !context.publish_via_partition_root && definition.partition.is_partitioned() {
+            return Err(crate::sql::error_position::with_detail(
+                sql_err!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "cannot use publication WHERE clause for relation \"{}\"",
+                    definition.name.as_str()
+                ),
+                format_args!(
+                    "WHERE clause cannot be used for a partitioned table when publish_via_partition_root is false."
+                ),
+            ));
+        }
+        let Some(filter_text) = table.filter_text else {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "publication filter lost its source"
+            ));
+        };
+        let stored = publication_filter::analyse_publication_filter(
+            filter,
+            filter_text,
+            entry.slot,
+            &definition,
+            storage,
+            txid,
+            arena,
+        )?;
+        use core::fmt::Write as _;
+        if write!(filters[index], "{stored}").is_err() || filters[index].is_truncated() {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "publication row filter exceeds {} bytes",
+                crate::storage::PUBLICATION_FILTER_SQL_MAX
+            ));
+        }
+    }
+    for entry in opened {
+        if tables[entry.target].columns.is_empty() {
+            continue;
+        }
+        let definition = storage.table_def(entry.slot, txid);
+        let detail = if context.publishes_schema {
+            "Column lists cannot be specified in publications containing FOR TABLES IN SCHEMA elements."
+        } else if !context.publish_via_partition_root && definition.partition.is_partitioned() {
+            "Column lists cannot be specified for partitioned tables when publish_via_partition_root is false."
+        } else {
+            continue;
+        };
+        return Err(crate::sql::error_position::with_detail(
+            sql_err!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "cannot use column list for relation \"{}.{}\" in publication \"{}\"",
+                definition.schema.as_str(),
+                definition.name.as_str(),
+                context.publication
+            ),
+            format_args!("{detail}"),
+        ));
+    }
+    for (index, entry) in opened.iter().enumerate() {
+        let table = &tables[entry.target];
+        storage.require_owner(storage.table_access_object(entry.slot, txid), txid, "table")?;
+        require_publishable_member(storage, txid, entry.slot, context)?;
+        masks[index] = publication_column_list(storage, txid, entry.slot, table.columns)?;
+        if entry.recurse {
+            for child in 0..storage.table_count() {
+                if storage.relation_descends_from(child, entry.slot, txid) {
+                    require_publishable_member(storage, txid, child, context)?;
+                }
+            }
+        }
+        members[index] = entry.slot as u16;
+        descendants[index] = table.descendants == crate::sql::ast::PublicationDescendants::Include;
+    }
+    Ok((members, masks, descendants, filters, count))
+}
+
+/// `publication_add_relation`'s checks of one table: not already a member
+/// of the publication it is added to, and a permanent local table.
+fn require_publishable_member(
+    storage: &Storage,
+    txid: u32,
+    slot: usize,
+    context: PublicationMemberContext<'_>,
 ) -> Result<(), SqlError> {
-    if schema_count != 0 && column_masks.iter().any(|mask| !mask.is_empty()) {
+    let definition = storage.table_def(slot, txid);
+    if let Some(existing) = context.existing
+        && replica_identity::relation_member(storage, existing, slot, txid).is_some()
+    {
         return Err(sql_err!(
-            sqlstate::FEATURE_NOT_SUPPORTED,
-            "cannot specify a column list when publishing tables in a schema"
+            sqlstate::DUPLICATE_OBJECT,
+            "relation \"{}\" is already member of publication \"{}\"",
+            definition.name.as_str(),
+            context.publication
+        ));
+    }
+    let detail = if definition.kind == crate::storage::TableKind::Foreign {
+        "This operation is not supported for foreign tables."
+    } else {
+        match definition.persistence {
+            crate::storage::RelationPersistence::Permanent => return Ok(()),
+            crate::storage::RelationPersistence::Temporary => {
+                "This operation is not supported for temporary tables."
+            }
+            crate::storage::RelationPersistence::Unlogged => {
+                "This operation is not supported for unlogged tables."
+            }
+        }
+    };
+    Err(crate::sql::error_position::with_detail(
+        sql_err!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "cannot add relation \"{}\" to publication",
+            definition.name.as_str()
+        ),
+        format_args!("{detail}"),
+    ))
+}
+
+/// `pub_collist_validate`: the columns of a publication column list.
+fn publication_column_list(
+    storage: &Storage,
+    txid: u32,
+    slot: usize,
+    names: &[&str],
+) -> Result<ColumnSet, SqlError> {
+    let definition = storage.table_def(slot, txid);
+    let mut columns = ColumnSet::EMPTY;
+    for &name in names {
+        let Some(column) = definition.column_index(name) else {
+            if ["tableoid", "cmax", "xmax", "cmin", "xmin", "ctid"].contains(&name) {
+                return Err(sql_err!(
+                    sqlstate::INVALID_COLUMN_REFERENCE,
+                    "cannot use system column \"{}\" in publication column list",
+                    name
+                ));
+            }
+            return Err(sql_err!(
+                sqlstate::UNDEFINED_COLUMN,
+                "column \"{}\" of relation \"{}\" does not exist",
+                name,
+                definition.name.as_str()
+            ));
+        };
+        if definition.columns()[column].default.is_virtual() {
+            return Err(sql_err!(
+                sqlstate::INVALID_COLUMN_REFERENCE,
+                "cannot use virtual generated column \"{}\" in publication column list",
+                name
+            ));
+        }
+        if columns.contains(column) {
+            return Err(sql_err!(
+                sqlstate::DUPLICATE_OBJECT,
+                "duplicate column \"{}\" in publication column list",
+                name
+            ));
+        }
+        columns.insert(column);
+    }
+    Ok(columns)
+}
+
+/// Whether the current role is a superuser.
+fn current_role_is_superuser(storage: &Storage, txid: u32) -> Result<bool, SqlError> {
+    let role = storage.current_role_slot(txid).ok_or_else(|| {
+        sql_err!(
+            sqlstate::INSUFFICIENT_PRIVILEGE,
+            "current role is not present in the role catalog"
+        )
+    })?;
+    Ok(storage.role(role).attributes_to(txid).superuser)
+}
+
+/// `ALTER PUBLICATION ... SET (publish_via_partition_root = false)`: no
+/// partitioned member may keep a row filter or a column list.
+fn require_partitioned_members_without_root(
+    storage: &Storage,
+    txid: u32,
+    publication: &str,
+    definition: &crate::storage::PublicationDefinition,
+) -> Result<(), SqlError> {
+    for (index, table) in definition.tables[..definition.table_count]
+        .iter()
+        .enumerate()
+    {
+        let filtered = !definition.table_filters.get(index).is_empty();
+        let listed = !definition.table_column_masks[index].is_empty();
+        if !filtered && !listed {
+            continue;
+        }
+        let member = storage.table_def(usize::from(*table), txid);
+        if !member.partition.is_partitioned() {
+            continue;
+        }
+        let error = sql_err!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "cannot set parameter \"publish_via_partition_root\" to false for publication \"{}\"",
+            publication
+        );
+        let what = if filtered {
+            "a WHERE clause"
+        } else {
+            "a column list"
+        };
+        return Err(crate::sql::error_position::with_detail(
+            error,
+            format_args!(
+                "The publication contains {} for partitioned table \"{}\", which is not allowed when \"publish_via_partition_root\" is false.",
+                what,
+                member.name.as_str()
+            ),
         ));
     }
     Ok(())
 }
 
-fn validate_partitioned_publication_features<const N: usize>(
-    storage: &Storage,
-    txid: u32,
+/// `CheckAlterPublication`: a `FOR ALL TABLES` publication names no tables
+/// or schemas.
+fn require_named_member_publication(
     publication: &str,
-    tables: &[u16],
-    column_masks: &[ColumnSet],
-    filters: &[StackStr<N>],
-    publish_via_partition_root: bool,
+    all_tables: bool,
+    tables: usize,
+    schemas: bool,
 ) -> Result<(), SqlError> {
-    if publish_via_partition_root {
+    if !all_tables || (tables == 0 && !schemas) {
         return Ok(());
     }
-    for ((table, column_mask), filter) in tables.iter().zip(column_masks).zip(filters) {
-        let definition = storage.table_def(usize::from(*table), txid);
-        if !definition.partition.is_partitioned() {
-            continue;
-        }
-        if !filter.is_empty() {
-            return Err(sql_err!(
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "cannot use publication WHERE clause for relation \"{}\" when publish_via_partition_root is false",
-                definition.name.as_str()
-            ));
-        }
-        if !column_mask.is_empty() {
-            return Err(sql_err!(
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "cannot use column list for relation \"{}.{}\" in publication \"{}\" when publish_via_partition_root is false",
-                definition.schema.as_str(),
-                definition.name.as_str(),
-                publication
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn publication_members(
-    storage: &Storage,
-    txid: u32,
-    tables: &[PublicationTarget],
-    require_replica_identity: bool,
-    arena: &Arena,
-) -> Result<PublicationMembers, SqlError> {
-    let mut members = [u16::MAX; crate::storage::MAX_PUBLICATION_TABLES];
-    let mut masks = [ColumnSet::EMPTY; crate::storage::MAX_PUBLICATION_TABLES];
-    let mut descendants = [false; crate::storage::MAX_PUBLICATION_TABLES];
-    let mut filters = [StackStr::new(); crate::storage::MAX_PUBLICATION_TABLES];
-    for (index, table) in tables.iter().enumerate() {
-        let Some(crate::storage::ResolvedRelation::Table(slot)) =
-            storage.resolve_relation(table.relation.schema, table.relation.name, txid)
-        else {
-            return Err(sql_err!(
-                sqlstate::UNDEFINED_TABLE,
-                "relation \"{}\" does not exist",
-                table.relation.name
-            ));
-        };
-        storage.require_owner(storage.table_access_object(slot, txid), txid, "table")?;
-        if members[..index].contains(&(slot as u16)) {
-            return Err(sql_err!(
-                sqlstate::DUPLICATE_OBJECT,
-                "relation \"{}\" is listed more than once",
-                table.relation.name
-            ));
-        }
-        let definition = storage.table_def(slot, txid);
-        if definition.persistence != crate::storage::RelationPersistence::Permanent {
-            return Err(sql_err!(
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "cannot add relation \"{}\" to publication",
-                table.relation.name
-            ));
-        }
-        let mut mask = ColumnSet::EMPTY;
-        for (column_index, column_name) in table.columns.iter().enumerate() {
-            let Some(column) = definition.column_index(column_name) else {
-                return Err(crate::sql::error_position::at_reference(
-                    sql_err!(
-                        sqlstate::UNDEFINED_COLUMN,
-                        "column \"{}\" of relation \"{}\" does not exist",
-                        column_name,
-                        table.relation.name
-                    ),
-                    column_name,
-                ));
-            };
-            if mask.contains(column) {
-                return Err(sql_err!(
-                    sqlstate::DUPLICATE_COLUMN,
-                    "column \"{}\" is listed more than once",
-                    column_name
-                ));
-            }
-            mask.insert(column);
-            debug_assert!(column_index < crate::storage::MAX_COLUMNS);
-        }
-        if require_replica_identity {
-            validate_publication_column_mask(storage, slot, mask, txid)?;
-        }
-        if let Some(filter) = table.filter {
-            if filter
-                .contains_nonimmutable_function_with(&|name| {
-                    storage.builtin_routine_name_is_nonimmutable(name, txid)
-                })
-                .is_some()
-            {
-                crate::sql::eval::stash_diagnostic(
-                    Some(crate::sql::eval::DiagnosticText::copy(
-                        "User-defined or built-in mutable functions are not allowed.",
-                    )),
-                    None,
-                );
-                return Err(sql_err!(
-                    sqlstate::FEATURE_NOT_SUPPORTED,
-                    "invalid publication WHERE expression"
-                ));
-            }
-            let referenced = crate::sql::exec::ddl::check_referenced_columns(filter, &definition)?;
-            let (type_oid, _) =
-                describe::infer_type_catalog(filter, Some(&definition), storage, txid, arena)?;
-            if type_oid != ColType::Bool.oid() {
-                return Err(sql_err!(
-                    sqlstate::DATATYPE_MISMATCH,
-                    "argument of WHERE must be type boolean, not {}",
-                    ColType::from_oid(type_oid).map_or("unknown", |ty| ty.name())
-                ));
-            }
-            if require_replica_identity
-                && replica_identity_columns(storage, slot, txid)?
-                    .is_none_or(|identity| !referenced.difference(identity).is_empty())
-            {
-                return Err(sql_err!(
-                    sqlstate::INVALID_PARAMETER_VALUE,
-                    "publication row filter must use only replica identity columns"
-                ));
-            }
-            let Some(filter_text) = table.filter_text else {
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "publication filter lost its source"
-                ));
-            };
-            use core::fmt::Write as _;
-            write!(filters[index], "{filter_text}").map_err(|_| {
-                sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "publication row filter exceeds {} bytes",
-                    crate::storage::PUBLICATION_FILTER_SQL_MAX
-                )
-            })?;
-            if filters[index].is_truncated() {
-                return Err(sql_err!(
-                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                    "publication row filter exceeds {} bytes",
-                    crate::storage::PUBLICATION_FILTER_SQL_MAX
-                ));
-            }
-        }
-        members[index] = slot as u16;
-        masks[index] = mask;
-        descendants[index] = matches!(
-            table.descendants,
-            crate::sql::ast::PublicationDescendants::Include
-        );
-    }
-    Ok((members, masks, descendants, filters, tables.len()))
-}
-
-fn validate_publication_replica_identity(
-    storage: &Storage,
-    definition: &crate::storage::PublicationDefinition,
-    txid: u32,
-) -> Result<(), SqlError> {
-    if !definition.publish_update && !definition.publish_delete {
-        return Ok(());
-    }
-    for (table, mask) in definition.tables[..definition.table_count]
-        .iter()
-        .zip(&definition.table_column_masks[..definition.table_count])
-    {
-        validate_publication_column_mask(storage, *table as usize, *mask, txid)?;
-    }
-    Ok(())
-}
-
-fn validate_publication_column_mask(
-    storage: &Storage,
-    table_slot: usize,
-    mask: ColumnSet,
-    txid: u32,
-) -> Result<(), SqlError> {
-    if mask.is_empty() {
-        return Ok(());
-    }
-    let identity = replica_identity_columns(storage, table_slot, txid)?;
-    if let Some(identity) = identity
-        && identity.difference(mask).is_empty()
-    {
-        return Ok(());
-    }
-    Err(sql_err!(
-        sqlstate::INVALID_PARAMETER_VALUE,
-        "publication column list must include the replica identity"
+    Err(crate::sql::error_position::with_detail(
+        sql_err!(
+            sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
+            "publication \"{}\" is defined as FOR ALL TABLES",
+            publication
+        ),
+        if schemas {
+            format_args!("Schemas cannot be added to or dropped from FOR ALL TABLES publications.")
+        } else {
+            format_args!("Tables cannot be added to or dropped from FOR ALL TABLES publications.")
+        },
     ))
-}
-
-fn replica_identity_columns(
-    storage: &Storage,
-    table_slot: usize,
-    txid: u32,
-) -> Result<Option<ColumnSet>, SqlError> {
-    let definition = storage.table_def(table_slot, txid);
-    let all_columns = ColumnSet::all(definition.n_columns);
-    match definition.replica_identity {
-        crate::storage::ReplicaIdentityMode::Nothing => Ok(None),
-        crate::storage::ReplicaIdentityMode::Full => Ok(Some(all_columns)),
-        crate::storage::ReplicaIdentityMode::Default => {
-            let mut identity = ColumnSet::EMPTY;
-            for (index, column) in definition.columns().iter().enumerate() {
-                if column.primary {
-                    identity.insert(index);
-                }
-            }
-            Ok((!identity.is_empty()).then_some(identity))
-        }
-        crate::storage::ReplicaIdentityMode::Index => {
-            if let Some(key) = definition.key_index_marks.replica_identity {
-                return Ok(definition.key_index_columns(key));
-            }
-            let mut identity = None;
-            for index_slot in 0..storage.index_count() {
-                let Some(index) = storage.index_visible_to(index_slot, txid) else {
-                    continue;
-                };
-                if storage.index_table_slot_to(index_slot, txid) != Some(table_slot)
-                    || !index.mutable_for(txid).replica_identity
-                {
-                    continue;
-                }
-                let mut columns = ColumnSet::EMPTY;
-                for column in index.columns[..index.n_cols].iter().copied() {
-                    columns.insert(usize::from(column));
-                }
-                if identity.replace(columns).is_some() {
-                    return Err(sql_err!(
-                        sqlstate::INTERNAL_ERROR,
-                        "relation has more than one replica identity index"
-                    ));
-                }
-            }
-            Ok(identity)
-        }
-    }
 }
 
 /// The user-supplied portion of CREATE VIEW, grouped to keep execution's
@@ -25057,7 +25046,7 @@ fn validate_trigger_when(
     level: TriggerLevel,
     events: TriggerEvents,
     source: &str,
-) -> Result<(), SqlError> {
+) -> Result<Option<&'static str>, SqlError> {
     let expression = super::parser::parse_expr(source, arena)?;
     if expression.contains_subquery() {
         let (positioned, copies) = super::parser::parse_positioned_expression(source, arena)?;
@@ -25182,10 +25171,19 @@ fn validate_trigger_when(
     } else {
         super::eval::expression_type_identity(expression, &NoColumns, &hooks)?.record_field_oid()
     };
-    if type_oid != ColType::Bool.oid() {
-        return Err(sql_err!(
-            sqlstate::DATATYPE_MISMATCH,
-            "trigger WHEN condition must be type boolean"
+    if let Err(error) = ddl::require_boolean_condition(expression, type_oid, "WHEN", storage, txid)
+    {
+        // The error points into the condition, which is parsed again with
+        // its positions.
+        let (positioned, copies) = super::parser::parse_positioned_expression(source, arena)?;
+        return Err(crate::sql::error_position::with_analysis_of_parsed(
+            source,
+            Some(copies),
+            || {
+                ddl::require_boolean_condition(positioned, type_oid, "WHEN", storage, txid)
+                    .err()
+                    .unwrap_or(error)
+            },
         ));
     }
     // Unknown literals convert to their operands' types as PostgreSQL's
@@ -25212,7 +25210,7 @@ fn validate_trigger_when(
             arena,
         )?;
     }
-    Ok(())
+    Ok(ddl::constant_condition_text(expression))
 }
 
 fn dml_column_uses_outer(
@@ -48652,7 +48650,7 @@ pub fn create_trigger(
     let when = match trigger.when {
         Some(source) => {
             // The condition is analysed in the statement's text.
-            if let Err(error) = crate::sql::error_position::with_analysis_in(source, || {
+            let analysed = crate::sql::error_position::with_analysis_in(source, || {
                 validate_trigger_when(
                     storage,
                     txn.txid,
@@ -48665,9 +48663,12 @@ pub fn create_trigger(
                     events,
                     source,
                 )
-            }) {
-                return sql_fail(error);
-            }
+            });
+            // A literal condition is kept as the boolean PostgreSQL reads.
+            let source = match analysed {
+                Ok(constant) => constant.unwrap_or(source),
+                Err(error) => return sql_fail(error),
+            };
             match crate::storage::trigger_when_stackstr(source) {
                 Ok(source) => Some(source),
                 Err(error) => return sql_fail(error),
@@ -48993,8 +48994,13 @@ fn policy_wal_roles<'a>(
 fn policy_expression_source(
     expression: Option<crate::sql::ast::PolicyExpression<'_>>,
 ) -> Result<Option<crate::util::StackStr<{ crate::storage::POLICY_EXPRESSION_MAX }>>, SqlError> {
+    // A literal condition is kept as the boolean PostgreSQL reads.
     expression
-        .map(|expression| crate::storage::policy_expression(expression.source))
+        .map(|expression| {
+            crate::storage::policy_expression(
+                ddl::constant_condition_text(expression.expression).unwrap_or(expression.source),
+            )
+        })
         .transpose()
 }
 
@@ -49050,6 +49056,7 @@ fn validate_policy_definition(
     let mut sql = crate::util::StackStr::<2304>::new();
     sql.write_str("SELECT ").map_err(|_| arena_full())?;
     let mut expressions = 0usize;
+    let mut parsed = [None; 2];
     let mut query_inputs = ArenaList::new(arena);
     for (index, source) in [definition.using.as_ref(), definition.with_check.as_ref()]
         .into_iter()
@@ -49095,6 +49102,7 @@ fn validate_policy_definition(
                 .map_err(|_| arena_full())?;
         }
         write!(sql, "({})", source.as_str()).map_err(|_| arena_full())?;
+        parsed[expressions] = Some(expression);
         expressions += 1;
     }
     if expressions == 0 {
@@ -49126,13 +49134,11 @@ fn validate_policy_definition(
     .inspect_err(|error| {
         crate::sql::error_position::take_position(error);
     })?;
-    for column in &columns[..count] {
-        if column.type_oid != crate::sql::types::oid::BOOL {
-            return Err(sql_err!(
-                sqlstate::DATATYPE_MISMATCH,
-                "policy expression must return type boolean"
-            ));
-        }
+    for (column, expression) in columns[..count].iter().zip(parsed.into_iter().flatten()) {
+        ddl::require_boolean_condition(expression, column.type_oid, "POLICY", storage, txid)
+            .inspect_err(|error| {
+                crate::sql::error_position::take_position(error);
+            })?;
     }
     let mut dependencies = super::query::collect_query_dependencies(
         sql,
@@ -55775,72 +55781,10 @@ pub(crate) fn check_sql_routine_result(
         }
     };
     let mut described = [ColDesc::new("", 0, 0); MAX_PROJ];
-    let count = match program.result {
-        super::query::RoutineFunctionResult::Query(super::query::RoutineQuery::Select(select)) => {
-            let select = match stored {
-                Some((path, dependencies)) => super::query::expand_stored_query(
-                    select,
-                    storage,
-                    txid,
-                    path,
-                    dependencies,
-                    arena,
-                )?,
-                None => super::query::expand_ctes(select, storage, txid, arena)?,
-            };
-            super::query::describe_select(
-                select,
-                storage,
-                txid,
-                arena,
-                &mut described,
-                DescriptionTarget::Sql,
-                None,
-            )?
-        }
-        super::query::RoutineFunctionResult::Query(super::query::RoutineQuery::Set(query)) => {
-            match stored {
-                Some((path, dependencies)) => super::query::describe_stored_set_query(
-                    storage,
-                    txid,
-                    query,
-                    (path, dependencies),
-                    &mut described,
-                    arena,
-                )?,
-                None => super::query::describe_set_query(
-                    storage,
-                    txid,
-                    query,
-                    &mut described,
-                    arena,
-                    DescriptionTarget::Sql,
-                )?,
-            }
-        }
-        super::query::RoutineFunctionResult::DataModification(statement) => {
-            let statement = match stored {
-                Some((path, dependencies)) => super::query::expand_stored_statement_exec(
-                    statement,
-                    storage,
-                    txid,
-                    path,
-                    dependencies,
-                    arena,
-                    &[],
-                )?,
-                None => statement,
-            };
-            describe_data_modification_columns(
-                storage,
-                statement,
-                arena,
-                txid,
-                &mut described,
-                DescriptionTarget::Sql,
-            )?
-        }
-        _ => return Ok(()),
+    let Some(count) =
+        describe_routine_result(storage, txid, program.result, stored, &mut described, arena)?
+    else {
+        return Ok(());
     };
     let actual = |index: usize| match described[index].type_oid {
         oid::UNKNOWN => oid::TEXT,
@@ -55912,6 +55856,130 @@ pub(crate) fn check_sql_routine_result(
         ));
     }
     Ok(())
+}
+
+/// Describes the columns `result`, a SQL function body's final statement,
+/// returns into `described`: the statement's parse analysis. `None` when the
+/// statement returns no checked rows.
+fn describe_routine_result<'a>(
+    storage: &'a Storage,
+    txid: u32,
+    result: super::query::RoutineFunctionResult<'a>,
+    stored: Option<StoredRoutineBinding<'_>>,
+    described: &mut [ColDesc<'a>],
+    arena: &'a Arena,
+) -> Result<Option<usize>, SqlError> {
+    Ok(Some(match result {
+        super::query::RoutineFunctionResult::Query(super::query::RoutineQuery::Select(select)) => {
+            let select = match stored {
+                Some((path, dependencies)) => super::query::expand_stored_query(
+                    select,
+                    storage,
+                    txid,
+                    path,
+                    dependencies,
+                    arena,
+                )?,
+                None => super::query::expand_ctes(select, storage, txid, arena)?,
+            };
+            super::query::describe_select(
+                select,
+                storage,
+                txid,
+                arena,
+                described,
+                DescriptionTarget::Sql,
+                None,
+            )?
+        }
+        super::query::RoutineFunctionResult::Query(super::query::RoutineQuery::Set(query)) => {
+            match stored {
+                Some((path, dependencies)) => super::query::describe_stored_set_query(
+                    storage,
+                    txid,
+                    query,
+                    (path, dependencies),
+                    described,
+                    arena,
+                )?,
+                None => super::query::describe_set_query(
+                    storage,
+                    txid,
+                    query,
+                    described,
+                    arena,
+                    DescriptionTarget::Sql,
+                )?,
+            }
+        }
+        super::query::RoutineFunctionResult::DataModification(statement) => {
+            let statement = match stored {
+                Some((path, dependencies)) => super::query::expand_stored_statement_exec(
+                    statement,
+                    storage,
+                    txid,
+                    path,
+                    dependencies,
+                    arena,
+                    &[],
+                )?,
+                None => statement,
+            };
+            describe_data_modification_columns(
+                storage,
+                statement,
+                arena,
+                txid,
+                described,
+                DescriptionTarget::Sql,
+            )?
+        }
+        _ => return Ok(None),
+    }))
+}
+
+/// PostgreSQL's parse analysis of `statement`, the one statement of a SQL
+/// function body the planner tries to inline (`inline_function`), which it
+/// runs before it finds the body is not a plain expression.
+pub(crate) fn analyse_sql_function_statement<'a>(
+    storage: &'a Storage,
+    txid: u32,
+    statement: &'a Stmt<'a>,
+    arena: &'a Arena,
+) -> Result<(), SqlError> {
+    let result = match statement {
+        Stmt::Select(select) => super::query::RoutineFunctionResult::Query(
+            arena
+                .alloc(super::query::RoutineQuery::Select(select))
+                .map_err(|_| super::query::arena_full_pub())?,
+        ),
+        Stmt::SetQuery(query) => super::query::RoutineFunctionResult::Query(
+            arena
+                .alloc(super::query::RoutineQuery::Set(query))
+                .map_err(|_| super::query::arena_full_pub())?,
+        ),
+        statement => super::query::RoutineFunctionResult::DataModification(statement),
+    };
+    analyse_sql_function_result(storage, txid, result, arena)
+}
+
+/// [`analyse_sql_function_statement`] for a parsed body's final statement.
+pub(crate) fn analyse_sql_function_result<'a>(
+    storage: &'a Storage,
+    txid: u32,
+    result: super::query::RoutineFunctionResult<'a>,
+    arena: &'a Arena,
+) -> Result<(), SqlError> {
+    let result = match result {
+        super::query::RoutineFunctionResult::Void(statement) => {
+            return analyse_sql_function_statement(storage, txid, statement, arena);
+        }
+        super::query::RoutineFunctionResult::Forbidden(_)
+        | super::query::RoutineFunctionResult::Empty => return Ok(()),
+        result => result,
+    };
+    let mut described = [ColDesc::new("", 0, 0); MAX_PROJ];
+    describe_routine_result(storage, txid, result, None, &mut described, arena).map(|_| ())
 }
 
 #[expect(
@@ -56726,6 +56794,10 @@ pub(crate) fn create_routine(
         if let Err(error) = txn.record_routine_change(storage, created) {
             return sql_fail(error);
         }
+    }
+    // A body an index's SQL function reaches may now call PL/pgSQL.
+    if let Err(error) = index_engine_calls::require_engine_free_indexes(storage, txn.txid, arena) {
+        return sql_fail(error);
     }
     let new_object = Storage::routine_access_object(slot);
     if replaced.is_none()
@@ -59048,6 +59120,11 @@ pub fn alter_routine(
         return sql_fail(error);
     }
     if let Err(error) = txn.record_routine_change(storage, prior) {
+        return sql_fail(error);
+    }
+    // An index's SQL function names its calls: a renamed or moved routine
+    // may be the one a name now selects.
+    if let Err(error) = index_engine_calls::require_engine_free_indexes(storage, txn.txid, arena) {
         return sql_fail(error);
     }
     responder.command_complete(match kind {
@@ -65812,14 +65889,10 @@ pub(crate) fn drop_materialized_view(
             ) {
                 return sql_fail(error);
             }
-            let dropped = match storage.drop_table_in(idx, txn.txid) {
-                Ok(undo) => undo,
-                Err(error) => return sql_fail(error),
-            };
-            if let Err(e) = txn.record_table_drop(storage, dropped) {
-                return sql_fail(e);
+            // A table's indexes go with it (DropTable replay drops them too).
+            if let Err(error) = drop_table_slot(storage, wal, txn, idx) {
+                return sql_fail(error);
             }
-            storage.drop_indexes_for(idx, txn.txid);
             // Drop the matview catalog entry.
             let lsn = storage.bump_lsn();
             if let Err(e) = wal.stage_reserved(
@@ -71420,66 +71493,131 @@ fn stage_publication_column_drop_dependencies(
                 table_definition.name.as_str()
             ));
         }
-        let name = publication.name_for(txn.txid);
-        let mut filters = definition
-            .table_filters
-            .materialize_sql(definition.table_count);
-        definition
-            .tables
-            .copy_within(member + 1..definition.table_count, member);
-        definition
-            .table_column_masks
-            .copy_within(member + 1..definition.table_count, member);
-        definition
-            .table_include_descendants
-            .copy_within(member + 1..definition.table_count, member);
-        filters.copy_within(member + 1..definition.table_count, member);
-        definition.table_count -= 1;
-        definition.tables[definition.table_count] = u16::MAX;
-        definition.table_column_masks[definition.table_count] = ColumnSet::EMPTY;
-        definition.table_include_descendants[definition.table_count] = false;
-        filters[definition.table_count] = StackStr::new();
-        definition.table_filters =
-            crate::storage::PublicationFilters::from_sql(&filters[..definition.table_count])?;
-        let (altered_slot, prior) =
-            storage.alter_publication(name.as_str(), definition, txn.txid)?;
-        let lsn = storage.bump_lsn();
-        if let Err(error) = wal.stage_reserved(
-            txn.txid,
-            lsn,
-            &WalOp::AlterPublication {
-                name: name.as_str(),
-                all_tables: definition.all_tables,
-                tables: definition.tables,
-                table_column_masks: crate::wal::WalColumnSets::Captured(
-                    &definition.table_column_masks[..definition.table_count],
-                ),
-                table_include_descendants: definition.table_include_descendants,
-                table_filter_sql: filters,
-                table_count: definition.table_count,
-                schemas: definition.schemas,
-                schema_count: definition.schema_count,
-                publish_insert: definition.publish_insert,
-                publish_update: definition.publish_update,
-                publish_delete: definition.publish_delete,
-                publish_truncate: definition.publish_truncate,
-                publish_via_partition_root: definition.publish_via_partition_root,
-                publish_generated_columns: definition.publish_generated_columns,
-            },
-        ) {
-            storage.rollback_publication_alter(altered_slot, prior);
-            return Err(error);
-        }
-        if let Err(error) = txn.record_ddl(
+        remove_publication_member(&mut definition, member)?;
+        stage_publication_definition(
             storage,
-            super::txn::DdlUndo::PublicationAltered {
-                slot: altered_slot as u32,
-                prior,
-            },
-        ) {
-            storage.rollback_publication_alter(altered_slot, prior);
-            return Err(error);
+            wal,
+            txn,
+            publication.name_for(txn.txid).as_str(),
+            definition,
+        )?;
+    }
+    Ok(())
+}
+
+/// Removes the `member`th table from `definition`, with its column list,
+/// descendant choice and row filter.
+fn remove_publication_member(
+    definition: &mut crate::storage::PublicationDefinition,
+    member: usize,
+) -> Result<(), SqlError> {
+    let mut filters = definition
+        .table_filters
+        .materialize_sql(definition.table_count);
+    definition
+        .tables
+        .copy_within(member + 1..definition.table_count, member);
+    definition
+        .table_column_masks
+        .copy_within(member + 1..definition.table_count, member);
+    definition
+        .table_include_descendants
+        .copy_within(member + 1..definition.table_count, member);
+    filters.copy_within(member + 1..definition.table_count, member);
+    definition.table_count -= 1;
+    definition.tables[definition.table_count] = u16::MAX;
+    definition.table_column_masks[definition.table_count] = ColumnSet::EMPTY;
+    definition.table_include_descendants[definition.table_count] = false;
+    filters[definition.table_count] = StackStr::new();
+    definition.table_filters =
+        crate::storage::PublicationFilters::from_sql(&filters[..definition.table_count])?;
+    Ok(())
+}
+
+/// Makes `definition` publication `name`'s definition in `txn`, with its
+/// journal record and undo.
+fn stage_publication_definition(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    name: &str,
+    definition: crate::storage::PublicationDefinition,
+) -> Result<(), SqlError> {
+    let (slot, prior) = storage.alter_publication(name, definition, txn.txid)?;
+    let lsn = storage.bump_lsn();
+    if let Err(error) = wal.stage_reserved(
+        txn.txid,
+        lsn,
+        &WalOp::AlterPublication {
+            name,
+            all_tables: definition.all_tables,
+            tables: definition.tables,
+            table_column_masks: crate::wal::WalColumnSets::Captured(
+                &definition.table_column_masks[..definition.table_count],
+            ),
+            table_include_descendants: definition.table_include_descendants,
+            table_filter_sql: definition
+                .table_filters
+                .materialize_sql(definition.table_count),
+            table_count: definition.table_count,
+            schemas: definition.schemas,
+            schema_count: definition.schema_count,
+            publish_insert: definition.publish_insert,
+            publish_update: definition.publish_update,
+            publish_delete: definition.publish_delete,
+            publish_truncate: definition.publish_truncate,
+            publish_via_partition_root: definition.publish_via_partition_root,
+            publish_generated_columns: definition.publish_generated_columns,
+        },
+    ) {
+        storage.rollback_publication_alter(slot, prior);
+        return Err(error);
+    }
+    if let Err(error) = txn.record_ddl(
+        storage,
+        super::txn::DdlUndo::PublicationAltered {
+            slot: slot as u32,
+            prior,
+        },
+    ) {
+        storage.rollback_publication_alter(slot, prior);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Drops table `table` in `txn` with its indexes, and removes it from every
+/// publication that lists it, as PostgreSQL drops its `pg_publication_rel`
+/// rows with it: a later table in the same catalog slot is no member.
+fn drop_table_slot(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    table: usize,
+) -> Result<(), SqlError> {
+    let dropped = storage.drop_table_in(table, txn.txid)?;
+    txn.record_table_drop(storage, dropped)?;
+    storage.drop_indexes_for(table, txn.txid);
+    for slot in 0..storage.publication_count() {
+        let publication = storage.publication_at(slot);
+        if !publication.visible_to(txn.txid) {
+            continue;
         }
+        let mut definition = publication.definition_for(txn.txid);
+        let Some(member) = definition.tables[..definition.table_count]
+            .iter()
+            .position(|member| usize::from(*member) == table)
+        else {
+            continue;
+        };
+        remove_publication_member(&mut definition, member)?;
+        stage_publication_definition(
+            storage,
+            wal,
+            txn,
+            publication.name_for(txn.txid).as_str(),
+            definition,
+        )?;
     }
     Ok(())
 }
@@ -72532,9 +72670,7 @@ fn drop_matview_slot(
         crate::storage::RowTypeRelation::Table(table),
         |_| false,
     )?;
-    let dropped = storage.drop_table_in(table, txn.txid)?;
-    txn.record_table_drop(storage, dropped)?;
-    storage.drop_indexes_for(table, txn.txid);
+    drop_table_slot(storage, wal, txn, table)?;
     let lsn = storage.bump_lsn();
     wal.stage_reserved(
         txn.txid,
@@ -74281,7 +74417,6 @@ fn rewrite_table_publication_column_references<Definition0: crate::storage::Defi
         }
         definition.table_filters =
             crate::storage::PublicationFilters::from_sql(&filters[..definition.table_count])?;
-        validate_publication_replica_identity(storage, &definition, txn.txid)?;
         let name = publication.name_for(txn.txid);
         let (altered_slot, prior) =
             storage.alter_publication(name.as_str(), definition, txn.txid)?;
@@ -76617,7 +76752,7 @@ pub fn create_index(
     storage: &Storage,
     wal: &Wal,
     txn: &mut super::txn::TxnState,
-    command: CreateIndexCommand<'_>,
+    mut command: CreateIndexCommand<'_>,
     arena: &Arena,
     responder: &mut Responder,
 ) -> Outcome {
@@ -76693,11 +76828,16 @@ pub fn create_index(
             Ok(value) => value,
             Err(error) => return sql_fail(error),
         };
-        if type_oid != crate::sql::types::oid::BOOL {
-            return sql_fail(sql_err!(
-                sqlstate::DATATYPE_MISMATCH,
-                "argument of WHERE must be type boolean"
-            ));
+        if let Err(error) = crate::sql::error_position::with_analysis(|| {
+            ddl::require_boolean_condition(
+                predicate_expression,
+                type_oid,
+                "WHERE",
+                storage,
+                txn.txid,
+            )
+        }) {
+            return sql_fail(error);
         }
         if let Err(error) = ddl::require_immutable_index_expression(
             predicate_expression,
@@ -76708,6 +76848,14 @@ pub fn create_index(
             arena,
         ) {
             return sql_fail(error);
+        }
+        // A literal predicate is kept as the boolean constant PostgreSQL
+        // coerces it to; a true one leaves the index whole.
+        if ddl::predicate_is_constant_true(predicate_expression) {
+            command.predicate = None;
+            command.predicate_text = None;
+        } else if let Some(text) = ddl::constant_condition_text(predicate_expression) {
+            command.predicate_text = Some(text);
         }
     }
     if command.columns.is_empty() || command.columns.len() > MAX_INDEX_COLS {
@@ -77791,6 +77939,128 @@ enum IndexRowValidation {
     Reindex { selected: Option<i32> },
 }
 
+/// Whether `index` reads a column in `retyped`, the columns of `new_def` an
+/// `ALTER COLUMN TYPE` changes. PostgreSQL parses such an index's definition
+/// (`pg_get_indexdef`) again over the new column types, so a key expression
+/// or predicate that no longer resolves fails here, positioned in that text.
+fn index_over_retyped_columns<B: crate::storage::DefinitionBacking>(
+    storage: &Storage,
+    index: &crate::storage::IndexDef,
+    source: &TableDef,
+    new_def: &crate::storage::TableDefinition<B>,
+    retyped: ColumnSet,
+    txid: u32,
+    arena: &Arena,
+) -> Result<bool, SqlError> {
+    if retyped.is_empty() {
+        return Ok(false);
+    }
+    let mark = arena.mark();
+    let result = (|| {
+        let mut read = ColumnSet::EMPTY;
+        let plain = index.columns[..index.n_cols]
+            .iter()
+            .zip(&index.expressions[..index.n_cols])
+            .filter(|(_, expression)| expression.is_none())
+            .map(|(column, _)| *column)
+            .chain(
+                index.include_columns[..index.n_include_cols]
+                    .iter()
+                    .copied(),
+            );
+        for column in plain {
+            if let Some(column) = source
+                .columns()
+                .get(usize::from(column))
+                .and_then(|column| new_def.column_index(column.name.as_str()))
+            {
+                read.insert(column);
+            }
+        }
+        let owners = index.expressions[..index.n_cols]
+            .iter()
+            .enumerate()
+            .filter_map(|(position, text)| {
+                text.map(|text| {
+                    (
+                        crate::storage::ExpressionOwner::IndexKey(position as u8),
+                        text,
+                    )
+                })
+            })
+            .chain(
+                index
+                    .predicate
+                    .map(|text| (crate::storage::ExpressionOwner::IndexPredicate, text)),
+            );
+        for (owner, text) in owners {
+            let expression = expression_bindings::bound_index_expression(
+                text.as_str(),
+                storage,
+                index,
+                owner,
+                txid,
+                arena,
+            )?;
+            read |= check_referenced_columns(expression, new_def)?;
+        }
+        if !read.intersects(retyped) {
+            return Ok(false);
+        }
+        let parse_failed =
+            |error: crate::sql::parser::ParseError| crate::sql::parse_error_to_sql(&error);
+        let oid = crate::sql::catalog::explicit_index_oid(index);
+        let text = crate::sql::catalog::index_def_text(storage, txid, oid, 0, false, arena)?
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "a retyped index has no definition"
+                )
+            })?;
+        let mut parser = crate::sql::parser::Parser::new(text, arena).map_err(parse_failed)?;
+        let Some(crate::sql::ast::Stmt::CreateIndex {
+            columns, predicate, ..
+        }) = parser.next_stmt().map_err(parse_failed)?
+        else {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a retyped index's definition is not CREATE INDEX"
+            ));
+        };
+        crate::sql::error_position::with_redefinition_source(text, parser.source_copies(), || {
+            let catalog = CatalogCols {
+                remote_ctid: false,
+                definition: Some(crate::storage::RelationDefinition::from_definition(new_def)),
+                alias: None,
+                output_aliases: &[],
+                storage,
+                txid,
+                arena,
+            };
+            let mut dependencies = storage.empty_stored_query_dependencies(arena)?;
+            for expression in columns
+                .iter()
+                .map(|column| column.expression)
+                .chain(predicate)
+            {
+                crate::sql::query::collect_runtime_expression(
+                    expression,
+                    storage,
+                    txid,
+                    &mut dependencies,
+                    arena,
+                    &catalog,
+                )
+                .map_err(|error| crate::sql::error_position::expression_error(error, expression))?;
+            }
+            Ok(true)
+        })
+    })();
+    // SAFETY: the result is a value; only the binding scratch ends here.
+    unsafe { arena.rewind_to(mark) };
+    result
+}
+
 /// Validates the rows an index build reads: one scan checks each row's index
 /// tuple sizes and counts the table, then each selected key is built in
 /// index OID order, as PostgreSQL builds a table's indexes. A unique key
@@ -78337,9 +78607,15 @@ fn scan_index_rows(
             |rowid: u64, values: &[Datum], position: (u64, usize)| -> Result<(), SqlError> {
                 let row_mark = arena.mark();
                 let heap = constraints::HeapTuple::Stored(position);
-                let result = crate::sql::query::index_key_calls::with_key_row(rowid, || {
-                    check_index_tuple_sizes(storage, &definition, values, only, heap, txid, arena)
-                })
+                let result = check_index_tuple_sizes(
+                    storage,
+                    &definition,
+                    values,
+                    only.map_or(constraints::IndexSizes::All, constraints::IndexSizes::Index),
+                    heap,
+                    txid,
+                    arena,
+                )
                 .and_then(|()| check(rowid, schema, values));
                 // SAFETY: validation returns only an owned error or success; key
                 // values and parsed expressions are consumed before returning.
@@ -80953,16 +81229,11 @@ pub fn drop_index(
             if let Err(error) = storage.require_owner(object, txn.txid, "index") {
                 return sql_fail(error);
             }
+            // A replica identity index may go; the table keeps `USING INDEX`
+            // with no index, as PostgreSQL's `relreplident` does.
             let definition = storage
                 .index_visible_to(slot, txn.txid)
                 .expect("resolved index is visible");
-            if definition.mutable_for(txn.txid).replica_identity {
-                return sql_fail(sql_err!(
-                    sqlstate::DEPENDENT_OBJECTS_STILL_EXIST,
-                    "cannot drop index \"{}\" because it is used as replica identity",
-                    name.name
-                ));
-            }
             // An attached partition's index, even a constraint's, goes only
             // with its parent index.
             if let Some(parent) = definition.mutable_for(txn.txid).parent {
@@ -81289,12 +81560,21 @@ fn rebuild_reindex_table_cache(
         storage.write_relation_counts(table, statistics, true)?;
     }
     storage.mark_value_bindings_dirty(table);
-    storage.rebuild_value_caches(
-        table,
-        crate::storage::ValueCacheRebuild::Existing {
+    // `REINDEX INDEX` computes its index's keys only.
+    let rebuild = match selected.and_then(|oid| {
+        (0..storage.index_count())
+            .filter_map(|slot| storage.index_visible_to(slot, txn.txid))
+            .find(|index| index.relation_oid() == oid)
+    }) {
+        Some(index) => crate::storage::ValueCacheRebuild::Index {
+            transaction: txn.txid,
+            created_at: index.created_at,
+        },
+        None => crate::storage::ValueCacheRebuild::Existing {
             transaction: txn.txid,
         },
-    )?;
+    };
+    storage.rebuild_value_caches(table, rebuild)?;
     for index_slot in 0..storage.index_count() {
         let Some(index) = storage.index_visible_to(index_slot, txn.txid) else {
             continue;
@@ -82464,7 +82744,7 @@ fn set_clustered_index(
     }
     storage.rebuild_value_caches(
         table,
-        crate::storage::ValueCacheRebuild::Existing {
+        crate::storage::ValueCacheRebuild::Unchanged {
             transaction: txn.txid,
         },
     )
@@ -85391,6 +85671,13 @@ fn apply_replication_delete_row(
         }
         crate::sql::lock::LockDecision::Skipped => unreachable!("apply delete waits for its row"),
     }
+    replica_identity::check_replica_identity(
+        storage,
+        row_table,
+        replica_identity::ReplicatedChange::Delete,
+        txn.txid,
+        arena,
+    )?;
 
     let bytes = row.bytes();
     let mut schema = [ColType::Bool; MAX_COLUMNS];
@@ -85533,6 +85820,13 @@ pub(crate) fn apply_replication_update(
         crate::sql::lock::LockDecision::Skipped => unreachable!("apply update waits for its row"),
     }
     storage.require_subscription_target(row_table, txn.txid)?;
+    replica_identity::check_replica_identity(
+        storage,
+        row_table,
+        replica_identity::ReplicatedChange::Update,
+        txn.txid,
+        arena,
+    )?;
 
     let mapping = crate::storage::RelationColumnMap::new(logical_definition, definition, arena)?;
     let mut schema = [ColType::Bool; MAX_COLUMNS];
@@ -89818,6 +90112,40 @@ fn merge_target<'a>(
                 MergeAction::DoNothing => 0,
             }
     });
+    // Each result relation must allow every action's change, checked in
+    // the actions' order.
+    let mut replicated = [replica_identity::ReplicatedChange::Update; 2];
+    let mut replicated_count = 0;
+    for when in statement.whens {
+        let change = match when.action() {
+            MergeAction::Update(_) => replica_identity::ReplicatedChange::Update,
+            MergeAction::Delete => replica_identity::ReplicatedChange::Delete,
+            MergeAction::Insert { .. } | MergeAction::DoNothing => continue,
+        };
+        if !replicated[..replicated_count].contains(&change) {
+            replicated[replicated_count] = change;
+            replicated_count += 1;
+        }
+    }
+    if let Err(error) = replica_identity::check_write_target(
+        storage,
+        replica_identity::WriteTarget {
+            table: table_index,
+            inheritance: statement.target_inheritance,
+            definition: def,
+            alias: Some(statement.target_alias.unwrap_or(statement.target.name)),
+            // Unmatched target rows that reach an action keep every member.
+            condition: (!join_plan.preserves_target).then_some(statement.on),
+            joined: true,
+        },
+        &replicated[..replicated_count],
+        params,
+        seq_session,
+        txn.txid,
+        arena,
+    ) {
+        return sql_fail(error);
+    }
     // A resumed attempt continues a row phase whose statement triggers ran.
     let resuming = progress
         .as_ref()
@@ -93140,7 +93468,7 @@ fn finish_insert_row<'a, 'outer, 'snapshot, Definition0: crate::storage::Definit
     values: &mut [Datum<'a>; MAX_COLUMNS],
     generated: &constraints::ParsedDefaults<'a>,
     statement: &Insert<'a>,
-    arbiter: &Arbiter<'a>,
+    arbiter: &Arbiter,
     checks: &ParsedChecks<'a>,
     insert_check: Option<super::query::RowSecurityPlan<'a>>,
     view_check: Option<ViewCheck<'a>>,
@@ -93177,6 +93505,22 @@ where
             let table_index = row_target.table();
             let logical_definition = definition;
             let definition = physical_definition;
+            // The partition a row is routed to must allow the update its
+            // conflict may make (`ExecInitPartitionInfo`).
+            if table_index != logical_table_index
+                && statement
+                    .on_conflict
+                    .is_some_and(|conflict| conflict.update.is_some())
+                && let Err(error) = replica_identity::check_replica_identity(
+                    storage,
+                    table_index,
+                    replica_identity::ReplicatedChange::Update,
+                    txn.txid,
+                    arena,
+                )
+            {
+                return Ok(Err(error));
+            }
             let leaf_checks;
             let checks = if table_index == logical_table_index {
                 checks
@@ -93198,7 +93542,9 @@ where
                 &leaf_generated
             };
             let leaf_arbiter;
-            let arbiter = if mapping.is_some() {
+            // A partition arbitrates on its own indexes, even with the
+            // parent's column layout.
+            let arbiter = if table_index != logical_table_index {
                 leaf_arbiter =
                     match arbiter.for_physical(storage, logical_definition, definition, txn.txid) {
                         Ok(arbiter) => arbiter,
@@ -95930,6 +96276,19 @@ where
     } else {
         None
     };
+    // `ON CONFLICT DO UPDATE` may update the target; a partition is checked
+    // when a row is routed to it.
+    if conflict_update_columns.is_some()
+        && let Err(error) = replica_identity::check_replica_identity(
+            storage,
+            table_index,
+            replica_identity::ReplicatedChange::Update,
+            txn.txid,
+            arena,
+        )
+    {
+        return sql_fail(error);
+    }
     // A resumed attempt continues a row phase whose statement triggers ran.
     let resuming = progress
         .as_ref()
@@ -98492,6 +98851,24 @@ pub(crate) fn update<'a>(
             ));
         }
     }
+    if let Err(error) = replica_identity::check_write_target(
+        storage,
+        replica_identity::WriteTarget {
+            table: table_index,
+            inheritance: statement.inheritance,
+            definition: def,
+            alias: statement.alias,
+            condition: statement.where_clause,
+            joined: statement.from.is_some(),
+        },
+        &[replica_identity::ReplicatedChange::Update],
+        params,
+        seq_session,
+        txn.txid,
+        arena,
+    ) {
+        return sql_fail(error);
+    }
     // postgres_fdw sends a whole UPDATE of one foreign table when every
     // condition and assigned value ships; the server reports its rows.
     let fresh = progress
@@ -100308,6 +100685,24 @@ pub(crate) fn delete<'a>(
         Err(error) => return sql_fail(error),
     };
     let statement = &folded;
+    if let Err(error) = replica_identity::check_write_target(
+        storage,
+        replica_identity::WriteTarget {
+            table: table_index,
+            inheritance: statement.inheritance,
+            definition: def,
+            alias: statement.alias,
+            condition: statement.where_clause,
+            joined: statement.using.is_some(),
+        },
+        &[replica_identity::ReplicatedChange::Delete],
+        params,
+        seq_session,
+        txn.txid,
+        arena,
+    ) {
+        return sql_fail(error);
+    }
     // postgres_fdw sends a whole DELETE of one foreign table when every
     // condition ships; the server reports the rows it removed.
     let fresh = progress
@@ -106390,6 +106785,20 @@ impl AlterTree {
     }
 }
 
+/// PostgreSQL fires `table_rewrite` here, before the table's rows are copied
+/// and after every subcommand was checked. A statement whose owner fires
+/// events stops here until the event has fired.
+fn reach_table_rewrite(storage: &Storage, table: usize, reason: i32) -> Result<(), SqlError> {
+    if reason == 0 {
+        return Ok(());
+    }
+    super::query::reach_event_firing(super::query::EventFiring::TableRewrite {
+        relation_oid: crate::sql::catalog::user_table_oid(storage, table),
+        reason,
+    })
+    .map(|_| ())
+}
+
 /// Every rewrite identity comes from this same retained byte source.
 pub(crate) fn capture_alter_rewrite_rows<'arena>(
     storage: &Storage,
@@ -106660,6 +107069,16 @@ fn alter_table_relation(
         }
         return sql_ok();
     }
+
+    // PostgreSQL's reasons to rewrite this table (`AlteredTableInfo.rewrite`),
+    // which the `table_rewrite` event reports: zero when PostgreSQL copies no
+    // row and so computes no index key again. pos3ql's own row rewrite
+    // (`has_rewrite` below) is broader.
+    let pg_rewrite_reason =
+        match table_rewrite::rewrite_reason(storage, txn.txid, &def, statement.actions, arena) {
+            Ok(reason) => reason,
+            Err(error) => return sql_fail(error),
+        };
 
     let identity_mode_restriction = if def.partition.attachment.is_some() {
         Some("cannot change identity column of a partition")
@@ -107365,6 +107784,9 @@ fn alter_table_relation(
                 _ => unreachable!("metadata-only ALTER action"),
             }
         }
+        if let Err(error) = reach_table_rewrite(storage, table_index, pg_rewrite_reason) {
+            return sql_fail(error);
+        }
         let mut mapping = [None; MAX_COLUMNS];
         let mut wal_mapping = [u16::MAX; MAX_COLUMNS];
         for column in 0..def.n_columns {
@@ -107765,8 +108187,9 @@ fn alter_table_relation(
                 if new_def.column_index(to).is_some() {
                     return sql_fail(sql_err!(
                         sqlstate::DUPLICATE_COLUMN,
-                        "column \"{}\" already exists",
-                        to
+                        "column \"{}\" of relation \"{}\" already exists",
+                        to,
+                        def.name.as_str()
                     ));
                 }
                 let to = match SqlName::parse(to) {
@@ -107816,8 +108239,9 @@ fn alter_table_relation(
                     }
                     return sql_fail(sql_err!(
                         sqlstate::DUPLICATE_COLUMN,
-                        "column \"{}\" already exists",
-                        c.name
+                        "column \"{}\" of relation \"{}\" already exists",
+                        c.name,
+                        def.name.as_str()
                     ));
                 }
                 if new_def.n_columns == crate::storage::MAX_RELATION_COLUMNS {
@@ -108621,6 +109045,29 @@ fn alter_table_relation(
                 collation_position,
                 using,
             } => {
+                // `transformAlterTableStmt` analyses USING over the table as
+                // it stands before any subcommand runs.
+                if let Some(using) = using {
+                    let mut missing = None;
+                    using.for_each_column(&mut |name| {
+                        if missing.is_none()
+                            && def.column_index(name).is_none()
+                            && name != def.name.as_str()
+                        {
+                            missing = Some(crate::sql::error_position::at_subject(
+                                sql_err!(
+                                    sqlstate::UNDEFINED_COLUMN,
+                                    "column \"{}\" does not exist",
+                                    name
+                                ),
+                                name,
+                            ));
+                        }
+                    });
+                    if let Some(error) = missing {
+                        return sql_fail(error);
+                    }
+                }
                 let Some(i) = new_def.column_index(column) else {
                     return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
@@ -109609,6 +110056,9 @@ fn alter_table_relation(
         return sql_fail(error);
     }
 
+    if let Err(error) = reach_table_rewrite(storage, table_index, pg_rewrite_reason) {
+        return sql_fail(error);
+    }
     let has_rewrite = added_any || dropped_any || retyped_any || generated_changed;
     let original_rows = if has_rewrite {
         match capture_alter_rewrite_rows(storage, ddl_read, table_index, txn.txid, scratch, arena) {
@@ -109758,6 +110208,9 @@ fn alter_table_relation(
         Ok(g) => g,
         Err(e) => return sql_fail(e),
     };
+    // A restarted attempt reads the volatile values (a `random()` default,
+    // a `USING clock_timestamp()`) the first one computed for each row.
+    let kept_values = super::query::keep_volatile_values();
     for i in 0..rewritten_rows {
         let (_, rowid, snapshot) = scratch[i].local_parts();
         let image = {
@@ -109951,6 +110404,7 @@ fn alter_table_relation(
         };
         rewritten_images[i] = Some(image);
     }
+    drop(kept_values);
 
     // Identity backfill uses its newly created sequence, but identity columns
     // expose no ordinary DEFAULT expression in the stored catalog shape.
@@ -109971,12 +110425,18 @@ fn alter_table_relation(
     if has_rewrite {
         let images = &rewritten_images;
         // The rewritten images are in the copied heap's order.
+        // Each image keeps its row's identifier, under which the rebuilt
+        // indexes evaluate its keys once.
         let mut rows = |_: bool, visit: &mut constraints::BuildRowVisit<'_>| {
-            for image in images.iter() {
+            for (image, row) in images.iter().zip(scratch.iter()) {
                 let bytes = image.as_ref().expect("rewritten input retained");
                 let mut values = [Datum::Null; MAX_COLUMNS];
                 rowenc::decode(bytes, new_schema, &mut values)?;
-                visit(0, &values[..new_def.n_columns], bytes.len())?;
+                visit(
+                    row.local_parts().1,
+                    &values[..new_def.n_columns],
+                    bytes.len(),
+                )?;
             }
             Ok(())
         };
@@ -109984,11 +110444,15 @@ fn alter_table_relation(
         // rebuilt index does.
         let mut exclusion = |position: usize| {
             let mut rows = |_: bool, visit: &mut constraints::BuildRowVisit<'_>| {
-                for image in images.iter() {
+                for (image, row) in images.iter().zip(scratch.iter()) {
                     let bytes = image.as_ref().expect("rewritten input retained");
                     let mut values = [Datum::Null; MAX_COLUMNS];
                     rowenc::decode(bytes, new_schema, &mut values)?;
-                    visit(0, &values[..new_def.n_columns], bytes.len())?;
+                    visit(
+                        row.local_parts().1,
+                        &values[..new_def.n_columns],
+                        bytes.len(),
+                    )?;
                 }
                 Ok(())
             };
@@ -110008,25 +110472,68 @@ fn alter_table_relation(
                 retyped.insert(column);
             }
         }
+        // PostgreSQL defines each index over a retyped column again before
+        // it rewrites the table, so an expression that no longer resolves
+        // fails before any key is computed. It then builds the indexes one
+        // at a time in OID order, the defined-again ones last, and the
+        // whole-table pass after reads the kept results.
+        let mut order = crate::mem::arena::ArenaList::new(arena);
+        let index_source = storage.table_def(table_index, txn.txid);
+        for index in storage.indexes_for(new_def.schema.as_str(), new_def.name.as_str(), txn.txid) {
+            if !index.mutable_for(txn.txid).kind.live() {
+                continue;
+            }
+            match index_over_retyped_columns(
+                storage,
+                &index,
+                &index_source,
+                &new_def,
+                retyped,
+                txn.txid,
+                arena,
+            ) {
+                Ok(redefined) => {
+                    let oid = crate::sql::catalog::explicit_index_oid(&index);
+                    if order.push((redefined, oid)).is_err() {
+                        return sql_fail(arena_full());
+                    }
+                }
+                Err(error) => return sql_fail(error),
+            }
+        }
+        drop(index_source);
+        let order = match order.as_mut_slice() {
+            Ok(order) => order,
+            Err(_) => return sql_fail(arena_full()),
+        };
+        order.sort_unstable();
         let _maintenance = match MaintenancePath::enter(storage, txn.txid) {
             Ok(scope) => scope,
             Err(error) => return sql_fail(error),
         };
-        // The rebuilt indexes evaluate their keys over the rewritten rows.
-        let mut rewritten = 0u64;
-        if let Err(error) = rows(true, &mut |_, values, _| {
-            rewritten += 1;
-            constraints::check_index_tuple_sizes(
-                storage,
-                &new_def,
-                values,
-                None,
-                constraints::HeapTuple::Stored(constraints::scan_position(rewritten)),
-                txn.txid,
-                arena,
-            )
-        }) {
-            return sql_fail(error);
+        // Without a rewrite PostgreSQL keeps each index as it is and computes
+        // no key: the indexed values are unchanged.
+        let passes = order
+            .iter()
+            .map(|(_, oid)| Some(*oid))
+            .chain([None])
+            .filter(|_| pg_rewrite_reason != 0);
+        for only in passes {
+            let mut rewritten = 0u64;
+            if let Err(error) = rows(true, &mut |_, values, _| {
+                rewritten += 1;
+                constraints::check_index_tuple_sizes(
+                    storage,
+                    &new_def,
+                    values,
+                    only.map_or(constraints::IndexSizes::All, constraints::IndexSizes::Index),
+                    constraints::HeapTuple::Stored(constraints::scan_position(rewritten)),
+                    txn.txid,
+                    arena,
+                )
+            }) {
+                return sql_fail(error);
+            }
         }
         for phase in [
             constraints::RebuildPhase::Kept,
@@ -112115,6 +112622,40 @@ fn dml_pruned_leaves<'a, Definition0: crate::storage::DefinitionBacking>(
     txid: u32,
     arena: &'a Arena,
 ) -> Result<&'a [usize], SqlError> {
+    dml_leaves_at(
+        crate::sql::query::partition_prune::PruneStage::Scan,
+        storage,
+        table_index,
+        inheritance,
+        def,
+        alias,
+        where_clause,
+        params,
+        hooks,
+        joined,
+        txid,
+        arena,
+    )
+}
+
+/// The members of a write target that pruning keeps under `where_clause`
+/// with the values `stage` knows. At `Startup` they are PostgreSQL's result
+/// relations, which the executor checks before any row is read.
+#[allow(clippy::too_many_arguments)]
+fn dml_leaves_at<'a, Definition0: crate::storage::DefinitionBacking>(
+    stage: crate::sql::query::partition_prune::PruneStage,
+    storage: &Storage,
+    table_index: usize,
+    inheritance: crate::sql::ast::RelationInheritance,
+    def: &crate::storage::TableDefinition<Definition0>,
+    alias: Option<&str>,
+    where_clause: Option<&'a Expr<'a>>,
+    params: &[Datum<'a>],
+    hooks: &super::eval::EvalHooks<'_, 'a>,
+    joined: bool,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<&'a [usize], SqlError> {
     use crate::sql::query::partition_prune;
     if inheritance == crate::sql::ast::RelationInheritance::Only
         || !partition_prune::expands(storage, table_index, txid)
@@ -112140,7 +112681,7 @@ fn dml_pruned_leaves<'a, Definition0: crate::storage::DefinitionBacking>(
         table_index,
         partition_prune::conjuncts(where_clause, arena)?,
         &values,
-        partition_prune::PruneStage::Scan,
+        stage,
         arena,
     )?
     .leaves)

@@ -29,6 +29,11 @@ pub(super) mod input_progress;
 pub(crate) use backward_scan::{select_scans_backward, set_query_scans_backward};
 pub(crate) mod index_key_calls;
 mod invocation_results;
+mod statement_events;
+pub(crate) use statement_events::{
+    EventFiring, FiringReached, event_firings_armed, keep_volatile_values, reach_event_firing,
+    volatile_value,
+};
 mod suspended_invocations;
 pub(crate) use invocation_results::OwnedRoutineResult;
 use invocation_results::{RoutineInvocationResult, RoutineResults};
@@ -973,8 +978,9 @@ use aggregate::{AggState, fold_aggregates};
 
 mod srf;
 pub(crate) use srf::{
-    builtin_set_routine_name, column_definition_list_present, describe_derived_definition,
-    expression_has_project_set, is_srf_name as is_builtin_set_routine, table_func_rows_outer,
+    TableFunctionSite, builtin_set_routine_name, column_definition_list_present,
+    describe_derived_definition, expression_has_project_set, is_srf_name as is_builtin_set_routine,
+    table_func_rows_outer,
 };
 use srf::{find_srf, has_project_set, prepare_project_set, table_func_def, table_func_def_outer};
 
@@ -1159,6 +1165,8 @@ pub(crate) struct PendingRoutineInvocation {
     pub target: PendingRoutineTarget,
     /// Every argument the call site wrote folds to a constant.
     pub constant_arguments: bool,
+    /// The planner tries to inline the call as the function of a FROM item.
+    pub from_item_inlining: bool,
     arguments: crate::mem::arena::FrozenArenaSliceHandle<u8>,
     pub argument_count: usize,
     pub source_position: Option<InvocationSite>,
@@ -2118,7 +2126,9 @@ pub(crate) struct SuspendedRoutineCall {
 pub(crate) struct RoutineInvocationState {
     pub(super) suspended: RefCell<Option<SuspendedRoutineCall>>,
     pub(super) execution: RoutineExecution,
-    unowned_values: Cell<bool>,
+    /// The call position where this attempt computed its first volatile
+    /// value nothing keeps: running the statement again recomputes it.
+    unowned_values: Cell<Option<usize>>,
     next: Cell<usize>,
     /// Where each attempt starts replaying: past the calls and saved inputs
     /// of steps that finished before an attempt ran their `AFTER` work.
@@ -2161,11 +2171,6 @@ pub(crate) struct RoutineInvocationState {
     /// Only calls that need the engine (PL/pgSQL bodies) go through this
     /// log; a utility statement runs other routines where it evaluates.
     engine_calls_only: bool,
-    /// Engine calls made while evaluating index keys, kept by key site.
-    key_calls: Cell<index_key_calls::KeyCalls>,
-    /// The engine is running a collected index key call, whose result
-    /// goes to [`Self::key_calls`].
-    completing_key_call: Cell<bool>,
     /// Where the first trigger firing that ran without the engine and
     /// changed the transaction started, since the attempt or its current
     /// row began. A later call in the row must not run after a rollback that
@@ -2174,6 +2179,20 @@ pub(crate) struct RoutineInvocationState {
     /// The firing that starts at this log position runs on the engine, so
     /// its effects are logged and stay visible to the calls after it.
     engine_firing: Cell<Option<usize>>,
+    /// The event trigger firings a utility statement's attempts stop for.
+    events: Cell<statement_events::EventFirings>,
+    /// Volatile built-in values a utility statement's rewrite computed.
+    volatile: RefCell<statement_events::KeptVolatileValues>,
+    /// The attempts keep each volatile built-in value, since one ran again
+    /// after computing values it did not keep.
+    keeps_volatile: Cell<bool>,
+    /// The session's generator was restored to run the statement again, and
+    /// no routine has run since: replayed inputs restore the generator past
+    /// the draws they stand for.
+    restored_random: Cell<bool>,
+    /// The session's random generator before the first volatile value the
+    /// statement computed without keeping it.
+    statement_random: Cell<Option<crate::sql::guc::PrngState>>,
 }
 
 /// What a statement keeps of its foreign scans across attempts.
@@ -2471,6 +2490,8 @@ pub(crate) fn without_routine_invocations<R>(execute: impl FnOnce() -> R) -> R {
 pub(crate) struct InvocationPosition {
     calls: usize,
     inputs: usize,
+    /// The kept volatile values the steps before used.
+    volatile: usize,
 }
 
 /// Runs the evaluation of the uncorrelated subquery `node` whose value the
@@ -2620,6 +2641,15 @@ pub(crate) fn with_active_routine_invocations<R>(
                 &*(arena as *const Arena),
             )
         }))
+    })
+}
+
+/// Whether the running statement replays its routine calls by their order
+/// (a data-changing statement), not only the engine calls of a utility
+/// statement.
+pub(crate) fn routine_calls_replay_by_order() -> bool {
+    with_active_routine_invocations(|active| {
+        active.is_some_and(|(invocations, _)| !invocations.engine_calls_only)
     })
 }
 
@@ -2783,11 +2813,43 @@ pub(crate) fn protect_statement_effects() {
     });
 }
 
-pub(crate) fn record_unowned_value() {
-    if !input_progress::owns_value() {
+/// How a statement whose attempt stopped runs again.
+#[derive(Clone, Copy)]
+pub(crate) enum Replay {
+    /// The pending routine runs, then the statement.
+    Run,
+    /// The statement runs again keeping its volatile values, from the
+    /// session's random generator state `random`; the routine runs later.
+    KeepingVolatileValues { random: crate::sql::guc::PrngState },
+}
+
+/// Records the session's random generator in the active log before its
+/// statement computes the first volatile value nothing keeps.
+fn record_statement_random() -> Result<(), SqlError> {
+    if input_progress::owns_value() {
+        return Ok(());
+    }
+    let missing = with_active_routine_invocations(|context| {
+        context.is_some_and(|(calls, _)| calls.statement_random.get().is_none())
+    });
+    if missing {
+        let random = crate::sql::guc::with_active_state(|guc| Ok(guc.random_state()))?;
         with_active_routine_invocations(|context| {
             if let Some((calls, _)) = context {
-                calls.unowned_values.set(true);
+                calls.statement_random.set(Some(random));
+            }
+        });
+    }
+    Ok(())
+}
+
+fn record_unowned_value() {
+    if !input_progress::owns_value() {
+        with_active_routine_invocations(|context| {
+            if let Some((calls, _)) = context
+                && calls.unowned_values.get().is_none()
+            {
+                calls.unowned_values.set(Some(calls.next.get()));
             }
         });
     }
@@ -2798,11 +2860,12 @@ impl RoutineInvocationState {
         Self {
             suspended: RefCell::new(None),
             execution,
-            unowned_values: Cell::new(false),
+            unowned_values: Cell::new(None),
             next: Cell::new(0),
             first: Cell::new(InvocationPosition {
                 calls: 0,
                 inputs: 0,
+                volatile: 0,
             }),
             pending: Cell::new(None),
             pending_replay: Cell::new(None),
@@ -2821,10 +2884,13 @@ impl RoutineInvocationState {
             foreign: Cell::new(None),
             pending_restricted: Cell::new(false),
             engine_calls_only: false,
-            key_calls: Cell::new(index_key_calls::KeyCalls::new()),
-            completing_key_call: Cell::new(false),
             inline_firing: Cell::new(None),
             engine_firing: Cell::new(None),
+            events: Cell::new(statement_events::EventFirings::UNARMED),
+            volatile: RefCell::new(statement_events::KeptVolatileValues::new()),
+            keeps_volatile: Cell::new(false),
+            restored_random: Cell::new(false),
+            statement_random: Cell::new(None),
         }
     }
 
@@ -2837,8 +2903,12 @@ impl RoutineInvocationState {
         }
     }
 
+    /// Whether a call of `routine` goes through this state. An index key
+    /// evaluates its SQL functions directly, as it does outside statements,
+    /// so a key is the same wherever it is computed.
     fn resolves(&self, routine: &crate::storage::RoutineDef) -> bool {
-        !self.engine_calls_only || routine.language == crate::storage::RoutineLanguage::PlPgSql
+        (!self.engine_calls_only && !index_key_calls::evaluating_key_now())
+            || routine.language == crate::storage::RoutineLanguage::PlPgSql
     }
 
     /// Holds the statement's output until it completes: a data-modifying
@@ -2941,6 +3011,7 @@ impl RoutineInvocationState {
                 .set(super::sequence::begin_replay_cursor()?);
             self.pending.set(Some(PendingRoutineInvocation {
                 constant_arguments: false,
+                from_item_inlining: false,
                 plan_owner: super::type_input_plans::owner()?,
                 source_position: None,
                 input_collation: super::ast::Collation::None,
@@ -3193,6 +3264,15 @@ impl RoutineInvocationState {
     /// input log restarting at its beginning would rewind the calls too.
     pub(crate) fn begin_attempts_here(&self) {
         self.first.set(self.position());
+        self.begin_volatile_values();
+    }
+
+    /// An attempt's values: what an earlier attempt or a finished step
+    /// computed is not computed again, so neither its unkept values nor the
+    /// generator state before them bear on running again.
+    fn begin_volatile_values(&self) {
+        self.unowned_values.set(None);
+        self.statement_random.set(None);
     }
 
     pub(crate) fn require_arena(&self, arena: &Arena) -> Result<(), SqlError> {
@@ -3210,19 +3290,39 @@ impl RoutineInvocationState {
         self.results.borrow().len() != 0 || self.suspended.borrow().is_some()
     }
 
-    pub(crate) fn require_replay(&self) -> Result<(), SqlError> {
-        if self.unowned_values.get() {
-            return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "expression restart requires owned volatile values"
-            ));
+    /// Whether the statement may run again: the pending routine runs now,
+    /// or, when the attempt computed volatile values it did not keep after
+    /// every routine that ran, the statement runs again from the session's
+    /// generator state before the first of them, keeping every such value,
+    /// and the routine runs when an attempt reaches it again. A routine that
+    /// may have read a value no log keeps refuses.
+    pub(crate) fn require_replay(&self) -> Result<Replay, SqlError> {
+        let Some(unowned_at) = self.unowned_values.get() else {
+            self.restored_random.set(false);
+            return Ok(Replay::Run);
+        };
+        // Every routine that ran was reached before the first such value, so
+        // none of them read it.
+        if let Some(random) = self.statement_random.get()
+            && !self.keeps_volatile.get()
+            && self.results.borrow().len() <= unowned_at
+        {
+            self.keeps_volatile.set(true);
+            self.restored_random.set(true);
+            self.unowned_values.set(None);
+            return Ok(Replay::KeepingVolatileValues { random });
         }
-        Ok(())
+        Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "expression restart requires owned volatile values"
+        ))
     }
 
     pub(crate) fn begin_attempt(&self) {
-        self.begin_key_attempt();
+        self.begin_statement_events_attempt();
         let first = self.first.get();
+        self.begin_volatile_values();
+        self.volatile.borrow_mut().seek(first.volatile);
         self.next.set(first.calls);
         self.attempt.set(self.attempt.get().wrapping_add(1));
         self.pending.set(None);
@@ -3249,6 +3349,7 @@ impl RoutineInvocationState {
         let pending = || -> Result<PendingRoutineInvocation, SqlError> {
             Ok(PendingRoutineInvocation {
                 constant_arguments: call_arguments_constant(),
+                from_item_inlining: false,
                 plan_owner: super::type_input_plans::owner()?,
                 source_position,
                 input_collation,
@@ -3267,15 +3368,7 @@ impl RoutineInvocationState {
                 argument_count: arguments.len(),
             })
         };
-        match self.key_call(statement_arena, pending)? {
-            index_key_calls::KeyCall::Unkeyed => {}
-            index_key_calls::KeyCall::Kept(value) => {
-                return Ok(Some(value.scalar(statement_arena, query_arena)?));
-            }
-            index_key_calls::KeyCall::Placeholder => {
-                return Ok(Some(Datum::Null));
-            }
-        }
+        index_key_calls::refuse_key_call(routine)?;
         let ordinal = self.next.get();
         self.next.set(ordinal + 1);
         if ordinal < self.results.borrow().len() {
@@ -3331,6 +3424,7 @@ impl RoutineInvocationState {
             .set(super::sequence::begin_replay_cursor()?);
         self.pending.set(Some(PendingRoutineInvocation {
             constant_arguments: call_arguments_constant(),
+            from_item_inlining: false,
             plan_owner: super::type_input_plans::owner()?,
             source_position: input_progress::invocation_site(),
             input_collation: super::ast::Collation::None,
@@ -3407,6 +3501,7 @@ impl RoutineInvocationState {
                 access: super::eval::RoutineCallAccess::Caller,
                 target: PendingRoutineTarget::Trigger(firing.call),
                 constant_arguments: false,
+                from_item_inlining: false,
                 arguments: PendingRoutineInvocation::capture_arguments(arguments, statement_arena)?,
                 argument_count: arguments.len(),
             }));
@@ -3474,6 +3569,7 @@ impl RoutineInvocationState {
         InvocationPosition {
             calls: self.next.get(),
             inputs: self.inputs.position(),
+            volatile: self.volatile.borrow().position(),
         }
     }
 
@@ -3488,6 +3584,7 @@ impl RoutineInvocationState {
         }
         self.next.set(position.calls);
         self.inputs.seek(position.inputs);
+        self.volatile.borrow_mut().seek(position.volatile);
         Ok(())
     }
 
@@ -3519,18 +3616,6 @@ impl RoutineInvocationState {
     ) -> Result<(), SqlError> {
         self.require_arena(arena)?;
         value.validate(arena)?;
-        if self.completing_key_call.get() {
-            let OwnedRoutineResult::Scalar(value) = value else {
-                return Err(sql_err!(
-                    sqlstate::INTERNAL_ERROR,
-                    "an index key call returned rows"
-                ));
-            };
-            let mut calls = self.key_calls.get();
-            calls.complete_collected(arena, value)?;
-            self.key_calls.set(calls);
-            return Ok(());
-        }
         let replay = super::sequence::finish_replay_cursor(self.pending_replay.take(), scratch)?;
         self.results
             .borrow_mut()
@@ -3545,6 +3630,7 @@ impl RoutineInvocationState {
         statement_arena: &Arena,
         source_position: Option<usize>,
         input_collation: super::ast::Collation,
+        from_item_inlining: bool,
     ) -> Result<Option<invocation_results::ResultBytes>, SqlError> {
         self.require_arena(statement_arena)?;
         let ordinal = self.next.get();
@@ -3568,6 +3654,7 @@ impl RoutineInvocationState {
             .set(super::sequence::begin_replay_cursor()?);
         self.pending.set(Some(PendingRoutineInvocation {
             constant_arguments: call_arguments_constant(),
+            from_item_inlining,
             plan_owner: super::type_input_plans::owner()?,
             source_position: source_position.map(InvocationSite::Expression),
             input_collation,
@@ -3629,6 +3716,8 @@ pub(crate) struct RoutineFunctionProgram<'a> {
     pub source: &'a str,
     pub preceding: &'a [RoutinePrelude<'a>],
     pub result: RoutineFunctionResult<'a>,
+    /// Where the parser's copied tokens were written in `source`.
+    pub copies: &'a [super::error_position::SourceCopy],
 }
 
 /// What a SQL-language body's final statement must produce.
@@ -3806,6 +3895,7 @@ pub(crate) fn parse_routine_function_program<'a>(
 ) -> Result<RoutineFunctionProgram<'a>, SqlError> {
     let mut parser = super::parser::Parser::new(body, arena)
         .and_then(|parser| parser.with_routine_parameters(routine_name, parameters))
+        .and_then(|mut parser| parser.record_source_copies().map(|()| parser))
         .map_err(|error| super::error_position::body_parse_error(&error, body))?;
     parser.set_type_inputs(inputs);
     if analysed {
@@ -3819,6 +3909,9 @@ pub(crate) fn parse_routine_function_program<'a>(
         let statement = parser
             .next_stmt()
             .map_err(|error| super::error_position::body_parse_error(&error, body))?;
+        // A call positions the body's analysis errors in the body, whose
+        // folded and quoted names the parser copied.
+        super::error_position::set_internal_copies(body, parser.source_copies());
         let Some(statement) = statement else { break };
         if let Some((index, at)) = parser.take_undefined_parameter() {
             // PostgreSQL analyses each statement in turn; at a call the
@@ -3886,6 +3979,7 @@ pub(crate) fn parse_routine_function_program<'a>(
             source: body,
             preceding: &[],
             result: RoutineFunctionResult::Empty,
+            copies: parser.source_copies(),
         });
     };
     let result = if let Some(declared) = declared {
@@ -3927,6 +4021,7 @@ pub(crate) fn parse_routine_function_program<'a>(
         source: body,
         preceding,
         result,
+        copies: parser.source_copies(),
     })
 }
 
@@ -4007,6 +4102,16 @@ pub(crate) enum RoutineProgramAccess {
     ReadOnly,
     Sequences,
     Engine,
+}
+
+/// Whether an SQL function's statement runs only on the routine engine: one
+/// that is not a query, or a query with a data-modifying `WITH`.
+pub(crate) fn statement_needs_engine(statement: &Stmt<'_>) -> bool {
+    match statement {
+        Stmt::Select(select) => select.with.iter().any(|cte| cte.dml.is_some()),
+        Stmt::SetQuery(query) => query.with.iter().any(|cte| cte.dml.is_some()),
+        _ => true,
+    }
 }
 
 pub(crate) fn routine_program_access(program: &RoutineFunctionProgram<'_>) -> RoutineProgramAccess {
@@ -5718,56 +5823,113 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 self.routine_workspace,
             )?
         };
-        let function_program = parse_stored_routine_function_program(
-            routine.body_kind,
-            routine.body.as_str(),
-            self.routine_workspace,
-            RoutineResultContract::stored(
+        // PostgreSQL parses the whole body `during startup`, then prepares
+        // each statement as the call reaches it: the final statement's
+        // analysis and result check run once the statements before it ran.
+        let startup = crate::sql::error_context::SqlFunctionFrame {
+            name: routine.name.as_str(),
+            body: routine.body.as_str(),
+            statement: core::cell::Cell::new(0),
+            inlining: crate::sql::error_context::SqlFunctionInlining::Executed,
+        };
+        let function_program = startup.run(|| {
+            parse_stored_routine_function_program(
+                routine.body_kind,
+                routine.body.as_str(),
+                self.routine_workspace,
+                RoutineResultContract::stored(
+                    self.storage,
+                    self.txid,
+                    routine,
+                    self.routine_workspace,
+                )?,
+                routine.name.as_str(),
+                routine.arguments(),
+                inputs,
+                |parser| {
+                    validate_stored_type_inputs(
+                        parser,
+                        self.storage,
+                        self.txid,
+                        dependencies.view(),
+                    )
+                },
+                |statement| {
+                    expand_outer_table_stars(
+                        statement,
+                        self.storage,
+                        self.txid,
+                        self.routine_workspace,
+                    )
+                },
+            )
+        })?;
+        let check_final_statement = || -> Result<(), SqlError> {
+            super::exec::check_called_sql_routine_result(
                 self.storage,
                 self.txid,
+                &function_program,
+                routine.kind,
+                super::exec::record_columns(
+                    routine.table_columns().unwrap_or(&[]),
+                    routine.parameters(),
+                    self.routine_workspace,
+                )?,
+                routine.arguments(),
+                RoutineResultContract::stored(
+                    self.storage,
+                    self.txid,
+                    routine,
+                    self.routine_workspace,
+                )?,
+                stored_routine_path(self.storage, routine, self.txid)
+                    .map(|path| (path, dependencies.view())),
+                self.routine_workspace,
+            )?;
+            match super::exec::polymorphic_scalar_result(self.storage, self.txid, routine) {
+                Some(resolved) => super::exec::check_polymorphic_result(
+                    self.storage,
+                    self.txid,
+                    resolved,
+                    &function_program,
+                    self.routine_workspace,
+                ),
+                None => Ok(()),
+            }
+        };
+        if function_program.preceding.is_empty() {
+            if super::exec::routine_analysed_while_inlining(
                 routine,
-                self.routine_workspace,
-            )?,
-            routine.name.as_str(),
-            routine.arguments(),
-            inputs,
-            |parser| {
-                validate_stored_type_inputs(parser, self.storage, self.txid, dependencies.view())
-            },
-            |statement| {
-                expand_outer_table_stars(statement, self.storage, self.txid, self.routine_workspace)
-            },
-        )?;
-        super::exec::check_polymorphic_sql_result(
-            self.storage,
-            self.txid,
-            routine,
-            arguments,
-            routine.body.as_str(),
-            &function_program,
-            self.routine_workspace,
-        )?;
-        super::exec::check_called_sql_routine_result(
-            self.storage,
-            self.txid,
-            &function_program,
-            routine.kind,
-            super::exec::record_columns(
-                routine.table_columns().unwrap_or(&[]),
-                routine.parameters(),
-                self.routine_workspace,
-            )?,
-            routine.arguments(),
-            RoutineResultContract::stored(
-                self.storage,
-                self.txid,
-                routine,
-                self.routine_workspace,
-            )?,
-            stored_routine_path(self.storage, routine, self.txid)
-                .map(|path| (path, dependencies.view())),
-            self.routine_workspace,
-        )?;
+                &function_program,
+                call_arguments_constant(),
+            ) {
+                let analysing = crate::sql::error_context::SqlFunctionFrame {
+                    name: routine.name.as_str(),
+                    body: routine.body.as_str(),
+                    statement: core::cell::Cell::new(1),
+                    inlining: crate::sql::error_context::SqlFunctionInlining::Inlining,
+                };
+                analysing.run_program(&function_program, || {
+                    super::exec::analyse_sql_function_result(
+                        self.storage,
+                        self.txid,
+                        function_program.result,
+                        self.routine_workspace,
+                    )
+                })?;
+            }
+            let checking = crate::sql::error_context::SqlFunctionFrame {
+                name: routine.name.as_str(),
+                body: routine.body.as_str(),
+                statement: core::cell::Cell::new(1),
+                inlining: super::exec::routine_result_check_inlining(
+                    routine,
+                    &function_program,
+                    call_arguments_constant(),
+                ),
+            };
+            checking.run_program(&function_program, check_final_statement)?;
+        }
         let program_access = routine_program_access(&function_program);
         if program_access == RoutineProgramAccess::Engine {
             return Err(sql_err!(
@@ -5796,7 +5958,7 @@ impl StorageCatalog<'_, '_, '_, '_> {
                 call_arguments_constant(),
             ),
         };
-        let output = crate::sql::error_context::within(&frame, || {
+        let output = frame.run_program(&function_program, || {
             super::sequence::with_statement_context(|context| {
                 if program_access == RoutineProgramAccess::Sequences && context.is_none() {
                     return Err(sql_err!(
@@ -5849,6 +6011,9 @@ impl StorageCatalog<'_, '_, '_, '_> {
                     )?;
                 }
                 frame.statement.set(function_program.preceding.len() + 1);
+                if !function_program.preceding.is_empty() {
+                    check_final_statement()?;
+                }
                 let mut result = None;
                 let result_query = match function_program.result {
                     RoutineFunctionResult::Query(result_query) => result_query,
@@ -7264,12 +7429,21 @@ impl super::eval::CatalogAccess for StorageCatalog<'_, '_, '_, '_> {
                                 arena,
                             )?
                             .map(|evaluation| evaluation.value)
-                            .ok_or_else(|| {
-                                sql_err!(
+                            .ok_or_else(|| match schema {
+                                Some(schema)
+                                    if !super::catalog::explicit_namespace_exists(
+                                        self.storage,
+                                        self.txid,
+                                        schema,
+                                    ) =>
+                                {
+                                    super::catalog::missing_namespace(schema)
+                                }
+                                _ => sql_err!(
                                     sqlstate::UNDEFINED_FUNCTION,
                                     "operator does not exist: {}",
                                     name
-                                )
+                                ),
                             });
                     }
                 };
@@ -19547,6 +19721,14 @@ impl CatalogScopeCols<'_, '_, '_, '_> {
 }
 
 impl super::exec::ColTypeResolver for CatalogScopeCols<'_, '_, '_, '_> {
+    fn schema_exists(&self, name: &str) -> Option<bool> {
+        Some(super::catalog::explicit_namespace_exists(
+            self.storage,
+            self.txid,
+            name,
+        ))
+    }
+
     fn validate_enum_input_literal(&self, text: &str, target_oid: i32) -> Result<(), SqlError> {
         super::catalog::validate_enum_input_literal(
             self.storage,

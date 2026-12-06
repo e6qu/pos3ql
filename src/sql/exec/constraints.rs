@@ -7,6 +7,8 @@
 //! it came from, since CASCADE deletes and SET NULL updates are ordinary
 //! writes on another table.
 
+use core::ops::ControlFlow;
+
 use crate::mem::arena::Arena;
 use crate::sql::ast::Expr;
 use crate::sql::eval::{
@@ -906,7 +908,7 @@ pub(crate) fn exclusion_entry_hash<'a>(
 }
 
 /// Whether an exclusion constraint's `predicate` selects `row`.
-fn exclusion_predicate_holds(
+pub(crate) fn exclusion_predicate_holds(
     storage: &Storage,
     txid: u32,
     def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
@@ -926,7 +928,13 @@ fn exclusion_predicate_holds(
         alias: None,
     };
     Ok(matches!(
-        eval_full(predicate, arena, &[], &context, &hooks)?,
+        crate::sql::query::index_key_calls::evaluating_key(|| eval_full(
+            predicate,
+            arena,
+            &[],
+            &context,
+            &hooks
+        ))?,
         Datum::Bool(true)
     ))
 }
@@ -1032,6 +1040,14 @@ impl<'e, 'a> ExclusionScan<'e, 'a> {
             }
         }
         Ok(scan)
+    }
+
+    /// The constraint's expression elements.
+    pub(crate) fn expressions(&self) -> impl Iterator<Item = &'a Expr<'a>> + '_ {
+        self.expressions[..self.exclusion.len()]
+            .iter()
+            .flatten()
+            .copied()
     }
 
     /// `row`'s element values, in the order `def` lays out its columns.
@@ -1253,46 +1269,6 @@ pub(crate) fn index_build_exclusion_violation<'a>(
     }
 }
 
-/// Whether the row `rowid`'s committed key equals `values` under this index's
-/// NULL-equality rule.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "value-index probe context is explicit"
-)]
-fn committed_key_matches(
-    storage: &Storage,
-    table_index: usize,
-    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
-    _schema: &[ColType],
-    columns: &[u16],
-    values: &[Datum],
-    nulls_not_distinct: bool,
-    rowid: u64,
-    txid: u32,
-) -> Result<bool, SqlError> {
-    let decoder =
-        crate::storage::RelationRowDecoder::new(def, &storage.table_def(table_index, txid))?;
-    let Some(state) = storage.row_state(table_index, rowid)? else {
-        return Ok(false);
-    };
-    let Some(home) = storage.committed_row_home(table_index, rowid, state)? else {
-        return Ok(false);
-    };
-    storage.with_row_bytes(table_index, rowid, home, |bytes| {
-        let mut other = [Datum::Null; MAX_COLUMNS];
-        decoder.decode(bytes, &mut other)?;
-        key_equal(
-            storage,
-            txid,
-            def,
-            columns,
-            values,
-            &other,
-            nulls_not_distinct,
-        )
-    })
-}
-
 /// Whether both keys are equal under the index's NULL-equality rule.
 fn key_equal(
     storage: &Storage,
@@ -1366,28 +1342,6 @@ fn encoded_key_equal(
         )?
         .is_eq()
         {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-pub(crate) fn key_values_equal(
-    storage: &Storage,
-    txid: u32,
-    collations: &[crate::sql::ast::Collation],
-    values: &[Datum],
-    other: &[Datum],
-    nulls_not_distinct: bool,
-) -> Result<bool, SqlError> {
-    for (index, (value, other_value)) in values.iter().zip(other).enumerate() {
-        if value.is_null() || other_value.is_null() {
-            if nulls_not_distinct && value.is_null() && other_value.is_null() {
-                continue;
-            }
-            return Ok(false);
-        }
-        if !compare_datums_collated(storage, txid, collations[index], value, other_value)?.is_eq() {
             return Ok(false);
         }
     }
@@ -1540,7 +1494,7 @@ pub(crate) fn index_key_values<'a>(
     for (position, expression) in expressions.iter().enumerate() {
         keys[position] = match expression {
             Some(expression) => {
-                crate::sql::query::index_key_calls::at_key_position(position as u8, || {
+                crate::sql::query::index_key_calls::evaluating_key(|| {
                     eval_full(
                         expression,
                         arena,
@@ -1723,35 +1677,46 @@ pub(crate) fn index_entry_key_hash(
 
 /// Visits the committed rows value binding `binding` of a table names for
 /// `hash`, once the probe has finished: no row is read while the binding's
-/// durable block is borrowed. Returns false when the binding is incomplete.
+/// durable block is borrowed. A candidate the probe read a stored key for (a
+/// durable generation, or the overlay of later commits) is kept only when
+/// `keep` accepts that key, and is visited as inexact: a durable generation
+/// may name a row by a key an image a later commit replaced held. A
+/// candidate of the resident map holds `hash` in its current committed image.
+/// Returns false when the binding is incomplete.
 fn for_each_binding_candidate(
     storage: &Storage,
     table_index: usize,
     binding: usize,
     hash: u64,
     arena: &Arena,
-    each: &mut dyn FnMut(u64) -> Result<(), SqlError>,
+    keep: &mut dyn FnMut(&[u8]) -> Result<bool, SqlError>,
+    each: &mut dyn FnMut(u64, bool) -> Result<ControlFlow<()>, SqlError>,
 ) -> Result<bool, SqlError> {
     let mut count = 0usize;
-    if !storage.probe_value_binding(table_index, binding, hash, |_, _| {
-        count += 1;
+    if !storage.probe_value_binding(table_index, binding, hash, |_, key| {
+        if key.map_or(Ok(true), &mut *keep)? {
+            count += 1;
+        }
         Ok(())
     })? {
         return Ok(false);
     }
-    let rowids = arena
-        .alloc_slice_with(count, |_| 0u64)
+    let candidates = arena
+        .alloc_slice_with(count, |_| (0u64, false))
         .map_err(|_| crate::sql::eval::arena_full())?;
     let mut fill = 0usize;
-    let complete = storage.probe_value_binding(table_index, binding, hash, |rowid, _| {
+    let complete = storage.probe_value_binding(table_index, binding, hash, |rowid, key| {
+        if !key.map_or(Ok(true), &mut *keep)? {
+            return Ok(());
+        }
         // The table's key claim keeps commits from changing the binding.
-        let slot = rowids.get_mut(fill).ok_or_else(|| {
+        let slot = candidates.get_mut(fill).ok_or_else(|| {
             sql_err!(
                 sqlstate::INTERNAL_ERROR,
                 "an index binding changed while its candidates were read"
             )
         })?;
-        *slot = rowid;
+        *slot = (rowid, key.is_none());
         fill += 1;
         Ok(())
     })?;
@@ -1761,19 +1726,401 @@ fn for_each_binding_candidate(
             "an index binding changed while its candidates were read"
         ));
     }
-    for &rowid in rowids.iter() {
-        each(rowid)?;
+    for &(rowid, exact) in candidates.iter() {
+        if each(rowid, exact)?.is_break() {
+            break;
+        }
     }
     Ok(true)
 }
 
-/// Enforces a unique index whose key holds expressions or whose predicate
-/// selects its rows, or that compares with its own collations or operator
-/// classes. Committed rows come from the index's value binding when it has
-/// the key, else from the authoritative row walk; pending rows come from the
-/// pending key index under the index's evaluated key. Each candidate's
-/// predicate and key are evaluated again and compared under the index's
-/// equality.
+/// A unique index whose key holds expressions or whose predicate selects its
+/// rows, or that compares with its own collations or operator classes: its
+/// key is evaluated for each row it compares.
+pub(crate) struct EvaluatedIndexKey<'i, 'a> {
+    pub(crate) index: &'i crate::storage::IndexDef,
+    expressions: [Option<&'a Expr<'a>>; crate::storage::MAX_INDEX_COLS],
+    expression_texts: [Option<&'a str>; crate::storage::MAX_INDEX_COLS],
+    classes: [crate::storage::IndexOperatorClass; crate::storage::MAX_INDEX_COLS],
+    predicate: Option<&'a Expr<'a>>,
+}
+
+impl<'i, 'a> EvaluatedIndexKey<'i, 'a> {
+    /// The evaluated key of unique index `index` of `def`, or `None` when the
+    /// index compares plain columns as the table does: those keys are checked
+    /// as plain column keys.
+    pub(crate) fn of(
+        storage: &Storage,
+        txid: u32,
+        def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+        index: &'i crate::storage::IndexDef,
+        arena: &'a Arena,
+    ) -> Result<Option<Self>, SqlError> {
+        let mut expressions = [None; crate::storage::MAX_INDEX_COLS];
+        let mut expression_texts = [None; crate::storage::MAX_INDEX_COLS];
+        for (position, source) in index.expressions.iter().enumerate().take(index.n_cols) {
+            if let Some(source) = source {
+                let source = arena
+                    .alloc_str(source.as_str())
+                    .map_err(|_| crate::sql::eval::arena_full())?;
+                expression_texts[position] = Some(source);
+                expressions[position] = Some(super::expression_bindings::bound_index_expression(
+                    source,
+                    storage,
+                    index,
+                    crate::storage::ExpressionOwner::IndexKey(position as u8),
+                    txid,
+                    arena,
+                )?);
+            }
+        }
+        let resolved = resolve_index_operator_classes(index)?;
+        let custom = resolved[..index.n_cols]
+            .iter()
+            .any(|class| matches!(class, Some(crate::storage::IndexOperatorClass::Catalog(_))));
+        let custom_collation =
+            index.columns[..index.n_cols]
+                .iter()
+                .enumerate()
+                .any(|(position, column)| {
+                    index.collations[position] != def.columns()[*column as usize].collation
+                });
+        if !(custom
+            || custom_collation
+            || index.predicate.is_some()
+            || expressions[..index.n_cols].iter().any(Option::is_some))
+        {
+            return Ok(None);
+        }
+        let predicate = index
+            .predicate
+            .map(|source| {
+                super::expression_bindings::bound_index_expression(
+                    source.as_str(),
+                    storage,
+                    index,
+                    crate::storage::ExpressionOwner::IndexPredicate,
+                    txid,
+                    arena,
+                )
+            })
+            .transpose()?;
+        let mut classes = [crate::storage::IndexOperatorClass::Btree(
+            crate::sql::types::BtreeOperatorClass::Int4,
+        ); crate::storage::MAX_INDEX_COLS];
+        for position in 0..index.n_cols {
+            classes[position] = resolved[position].expect("index operator class resolved");
+        }
+        Ok(Some(Self {
+            index,
+            expressions,
+            expression_texts,
+            classes,
+            predicate,
+        }))
+    }
+
+    fn columns(&self) -> &'i [u16] {
+        &self.index.columns[..self.index.n_cols]
+    }
+
+    fn expressions(&self) -> &[Option<&'a Expr<'a>>] {
+        &self.expressions[..self.index.n_cols]
+    }
+
+    /// `row`'s key, its predicate tested first as PostgreSQL's executor
+    /// tests it: `None` when the row is outside the predicate.
+    pub(crate) fn row_key(
+        &self,
+        storage: &Storage,
+        txid: u32,
+        def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+        row: &[Datum<'a>],
+        arena: &'a Arena,
+    ) -> Result<Option<[Datum<'a>; crate::storage::MAX_INDEX_COLS]>, SqlError> {
+        if let Some(predicate) = self.predicate
+            && !index_predicate_matches(storage, txid, def, row, predicate, arena)?
+        {
+            return Ok(None);
+        }
+        index_key_values(
+            storage,
+            txid,
+            def,
+            row,
+            self.columns(),
+            self.expressions(),
+            arena,
+        )
+        .map(Some)
+    }
+}
+
+/// A unique key a row is probed under: plain columns compared as the table
+/// compares them, or a unique index's evaluated key.
+#[derive(Clone, Copy)]
+pub(crate) enum KeyProbe<'k, 'i, 'a> {
+    Columns {
+        columns: &'k [u16],
+        nulls_not_distinct: bool,
+    },
+    Index(&'k EvaluatedIndexKey<'i, 'a>),
+}
+
+/// A row a key probe found holding the probed key.
+pub(crate) struct KeyHolder<'b> {
+    pub(crate) rowid: u64,
+    /// The row's newest uncommitted change, by this transaction or another.
+    pub(crate) pending: Option<crate::storage::PendingChange>,
+    /// The version compared: the latest committed one, or the newest
+    /// pending one (whose `committed_lsn` is `None`).
+    pub(crate) snapshot: crate::storage::RowSnapshot,
+    pub(crate) bytes: &'b [u8],
+}
+
+impl KeyProbe<'_, '_, '_> {
+    /// Whether the decoded row `other` holds `candidate`: a written row for
+    /// plain columns, an evaluated key for an index. An index's predicate is
+    /// tested on `other` only when `outside_index`: a row the probe read
+    /// without its index entry.
+    #[allow(clippy::too_many_arguments)]
+    fn holds(
+        &self,
+        storage: &Storage,
+        txid: u32,
+        def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+        candidate: &[Datum],
+        other: &[Datum],
+        outside_index: bool,
+        arena: &Arena,
+    ) -> Result<bool, SqlError> {
+        match self {
+            Self::Columns {
+                columns,
+                nulls_not_distinct,
+            } => key_equal(
+                storage,
+                txid,
+                def,
+                columns,
+                candidate,
+                other,
+                *nulls_not_distinct,
+            ),
+            Self::Index(key) => {
+                count_key_candidate();
+                if outside_index
+                    && let Some(predicate) = key.predicate
+                    && !index_predicate_matches(storage, txid, def, other, predicate, arena)?
+                {
+                    return Ok(false);
+                }
+                let n = key.index.n_cols;
+                let other_keys = index_key_values(
+                    storage,
+                    txid,
+                    def,
+                    other,
+                    key.columns(),
+                    key.expressions(),
+                    arena,
+                )?;
+                index_key_values_equal(
+                    &IndexKeyEquality {
+                        storage,
+                        txid,
+                        collations: &key.index.collations[..n],
+                        operator_classes: &key.classes[..n],
+                        nulls_not_distinct: key.index.nulls_not_distinct,
+                        arena,
+                    },
+                    candidate,
+                    &other_keys[..n],
+                )
+            }
+        }
+    }
+}
+
+/// Visits each row other than `self_rowid` that holds `candidate` under
+/// `probe`, until `visit` breaks: `candidate` is the written row for plain
+/// columns and its evaluated key, which hashes to `hash`, for an index.
+/// Committed rows come from the key's value binding when it serves the key,
+/// else from the authoritative row walk; the transaction's own changes and
+/// other transactions' pending rows come from the pending key index. An
+/// index's key is evaluated only for the rows these name, and its predicate
+/// only for rows the walk or a stored generation reads. The caller holds the
+/// table's key claim.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_key_holder(
+    storage: &Storage,
+    table_index: usize,
+    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    probe: KeyProbe<'_, '_, '_>,
+    candidate: &[Datum],
+    hash: u64,
+    self_rowid: Option<u64>,
+    txid: u32,
+    arena: &Arena,
+    visit: &mut dyn FnMut(&KeyHolder<'_>) -> Result<ControlFlow<()>, SqlError>,
+) -> Result<ControlFlow<()>, SqlError> {
+    let decoder =
+        crate::storage::RelationRowDecoder::new(def, &storage.table_def(table_index, txid))?;
+    let (columns, nulls_not_distinct, has_null) = match probe {
+        KeyProbe::Columns {
+            columns,
+            nulls_not_distinct,
+        } => (
+            columns,
+            nulls_not_distinct,
+            columns
+                .iter()
+                .any(|&column| candidate[column as usize].is_null()),
+        ),
+        KeyProbe::Index(key) => (
+            key.columns(),
+            key.index.nulls_not_distinct,
+            candidate.iter().any(Datum::is_null),
+        ),
+    };
+    let physical_columns =
+        super::remap_columns(&storage.table_def(table_index, txid), def, columns)?;
+    // Compares a row read at `home` and visits it when it holds the key.
+    let mut compare = |rowid: u64,
+                       pending: Option<crate::storage::PendingChange>,
+                       home: crate::storage::VisibleRowHome,
+                       outside_index: bool|
+     -> Result<ControlFlow<()>, SqlError> {
+        let snapshot = home.snapshot();
+        storage.with_row_bytes(table_index, rowid, home, |bytes| {
+            let mut other = [Datum::Null; MAX_COLUMNS];
+            decoder.decode(bytes, &mut other)?;
+            // The other row's key never outlives its comparison.
+            let mark = arena.mark();
+            let held = probe.holds(storage, txid, def, candidate, &other, outside_index, arena);
+            // SAFETY: only a Boolean or an owned error escapes.
+            unsafe { arena.rewind_to(mark) };
+            if !held? {
+                return Ok(ControlFlow::Continue(()));
+            }
+            visit(&KeyHolder {
+                rowid,
+                pending,
+                snapshot,
+                bytes,
+            })
+        })
+    };
+    let pending_definition = storage.has_pending_table_def(table_index, txid);
+    // A rewrite made every row this transaction's own: the pending pass
+    // reads them all.
+    if !(pending_definition && storage.pending_table_rows_rewritten(table_index, txid)) {
+        // A binding omits NULL keys and holds the committed table shape.
+        let binding = if pending_definition || has_null {
+            None
+        } else {
+            match probe {
+                KeyProbe::Columns { .. } => storage
+                    .value_binding_for_columns(table_index, &physical_columns[..columns.len()]),
+                KeyProbe::Index(key) => {
+                    storage.value_binding_for_index(table_index, key.index.created_at)
+                }
+            }
+        };
+        let mut flow = ControlFlow::Continue(());
+        let served = match binding {
+            Some(binding) => for_each_binding_candidate(
+                storage,
+                table_index,
+                binding,
+                hash,
+                arena,
+                &mut |encoded| match probe {
+                    KeyProbe::Columns { .. } => encoded_key_equal(
+                        storage,
+                        txid,
+                        def,
+                        columns,
+                        candidate,
+                        encoded,
+                        nulls_not_distinct,
+                    ),
+                    KeyProbe::Index(_) => Ok(true),
+                },
+                &mut |rowid, exact| {
+                    // Own writes supersede the committed key; the pending pass
+                    // reads their current key.
+                    if Some(rowid) == self_rowid
+                        || storage.row_has_own_pending(table_index, rowid, txid)
+                    {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    let Some(state) = storage.row_state(table_index, rowid)? else {
+                        return Ok(ControlFlow::Continue(()));
+                    };
+                    let pending = state.pending_last();
+                    let Some(home) = storage.committed_row_home(table_index, rowid, state)? else {
+                        return Ok(ControlFlow::Continue(()));
+                    };
+                    flow = compare(rowid, pending, home, !exact)?;
+                    Ok(flow)
+                },
+            )?,
+            None => false,
+        };
+        if !served {
+            storage.validation_read().for_each_row_state(
+                storage,
+                table_index,
+                &mut |rowid, state| {
+                    let pending = state.pending_last();
+                    if Some(rowid) == self_rowid
+                        || pending.is_some_and(|change| change.txid == txid)
+                    {
+                        return Ok(ControlFlow::Continue(()));
+                    }
+                    let Some(home) =
+                        storage.uniqueness_row_home(table_index, rowid, state, txid)?
+                    else {
+                        return Ok(ControlFlow::Continue(()));
+                    };
+                    flow = compare(rowid, pending, home, true)?;
+                    Ok(flow)
+                },
+            )?;
+        }
+        if flow.is_break() {
+            return Ok(flow);
+        }
+    }
+    let signature = match probe {
+        KeyProbe::Columns { .. } => crate::storage::PendingKeySignature::new(
+            table_index,
+            &physical_columns[..columns.len()],
+        )?,
+        KeyProbe::Index(key) => crate::storage::PendingKeySignature::evaluated(
+            table_index,
+            crate::storage::EvaluatedKey::Index(key.index.created_at),
+        ),
+    };
+    let mut flow = ControlFlow::Continue(());
+    storage.for_each_pending_key_change(&signature, txid, hash, &mut |rowid, pending, image| {
+        if Some(rowid) == self_rowid {
+            return Ok(ControlFlow::Continue(()));
+        }
+        // A pending delete has no key.
+        let Some(image) = image else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        flow = compare(rowid, Some(pending), image, false)?;
+        Ok(flow)
+    })?;
+    Ok(flow)
+}
+
+/// Enforces a unique index whose key [`EvaluatedIndexKey`] evaluates:
+/// a row holding the written row's key is a unique violation, or a wait for
+/// another transaction that is writing it.
 #[allow(clippy::too_many_arguments)]
 fn enforce_expression_index_uniqueness<'a>(
     storage: &Storage,
@@ -1782,436 +2129,142 @@ fn enforce_expression_index_uniqueness<'a>(
     values: &[Datum<'a>],
     self_rowid: Option<u64>,
     txid: u32,
-    index: &crate::storage::IndexDef,
-    columns: &[u16],
-    expressions: &[Option<&'a Expr<'a>>],
-    expression_texts: &[Option<&str>],
-    collations: &[crate::sql::ast::Collation],
-    operator_classes: &[crate::storage::IndexOperatorClass],
-    nulls_not_distinct: bool,
+    key: &EvaluatedIndexKey<'_, 'a>,
     name: SqlName,
-    predicate: Option<&'a Expr<'a>>,
-    duplicate: DuplicateKey,
     arena: &'a Arena,
 ) -> Result<(), SqlError> {
-    if duplicate == DuplicateKey::Write {
-        // The check and the publication of the checked row are one step for
-        // other writers of this table.
-        storage.claim_table_keys(table_index)?;
-    }
-    let decoder =
-        crate::storage::RelationRowDecoder::new(def, &storage.table_def(table_index, txid))?;
-    if let Some(predicate) = predicate
-        && !index_predicate_matches(storage, txid, def, values, predicate, arena)?
-    {
-        return Ok(());
-    }
-    let keys = index_key_values(storage, txid, def, values, columns, expressions, arena)?;
-    let Some(hash) = index_entry_key_hash(storage, txid, index, &keys[..columns.len()])? else {
-        return Ok(());
-    };
-    let violation = || {
-        index_key_violation(
-            storage,
-            table_index,
-            txid,
-            def,
-            name,
-            columns,
-            expressions,
-            expression_texts,
-            &keys[..columns.len()],
-            duplicate,
-            arena,
-        )
-    };
-    let matches = |other: &[Datum]| -> Result<bool, SqlError> {
-        count_key_candidate();
-        if let Some(predicate) = predicate
-            && !index_predicate_matches(storage, txid, def, other, predicate, arena)?
-        {
-            return Ok(false);
-        }
-        let other_keys = index_key_values(storage, txid, def, other, columns, expressions, arena)?;
-        index_key_values_equal(
-            &IndexKeyEquality {
-                storage,
-                txid,
-                collations,
-                operator_classes,
-                nulls_not_distinct,
-                arena,
-            },
-            &keys[..columns.len()],
-            &other_keys[..columns.len()],
-        )
-    };
-    // The binding omits NULL keys and holds the committed table shape.
-    let binding = (!keys[..columns.len()].iter().any(Datum::is_null)
-        && !storage.has_pending_table_def(table_index, txid))
-    .then(|| storage.value_binding_for_index(table_index, index.created_at))
-    .flatten();
-    let served = match binding {
-        Some(binding) => {
-            for_each_binding_candidate(storage, table_index, binding, hash, arena, &mut |rowid| {
-                // Own writes supersede the committed key; the pending pass
-                // reads their current key.
-                if Some(rowid) == self_rowid
-                    || storage.row_has_own_pending(table_index, rowid, txid)
-                {
-                    return Ok(());
-                }
-                let Some(state) = storage.row_state(table_index, rowid)? else {
-                    return Ok(());
-                };
-                let Some(home) = storage.committed_row_home(table_index, rowid, state)? else {
-                    return Ok(());
-                };
-                let matched = storage.with_row_bytes(table_index, rowid, home, |bytes| {
-                    let mut other = [Datum::Null; MAX_COLUMNS];
-                    decoder.decode(bytes, &mut other)?;
-                    matches(&other)
-                })?;
-                if matched {
-                    return Err(violation());
-                }
-                Ok(())
-            })?
-        }
-        None => false,
-    };
-    if !served {
-        // The pending pass reads the rows this transaction changed.
-        storage.validation_read().for_each_row_state(
-            storage,
-            table_index,
-            &mut |rowid, state| {
-                use core::ops::ControlFlow;
-                if Some(rowid) == self_rowid
-                    || state
-                        .pending_last()
-                        .is_some_and(|change| change.txid == txid)
-                {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                let Some(home) = storage.uniqueness_row_home(table_index, rowid, state, txid)?
-                else {
-                    return Ok(ControlFlow::Continue(()));
-                };
-                let matched = storage.with_row_bytes(table_index, rowid, home, |bytes| {
-                    let mut other = [Datum::Null; MAX_COLUMNS];
-                    decoder.decode(bytes, &mut other)?;
-                    matches(&other)
-                })?;
-                if matched {
-                    return Err(violation());
-                }
-                Ok(ControlFlow::Continue(()))
-            },
-        )?;
-    }
-    let signature = crate::storage::PendingKeySignature::evaluated(
-        table_index,
-        crate::storage::EvaluatedKey::Index(index.created_at),
-    );
-    storage.for_each_pending_key_change(&signature, txid, hash, &mut |rowid, pending, image| {
-        use core::ops::ControlFlow;
-        if Some(rowid) == self_rowid {
-            return Ok(ControlFlow::Continue(()));
-        }
-        let Some(image) = image else {
-            return Ok(ControlFlow::Continue(()));
-        };
-        let matched = storage.with_row_bytes(table_index, rowid, image, |bytes| {
-            let mut other = [Datum::Null; MAX_COLUMNS];
-            decoder.decode(bytes, &mut other)?;
-            matches(&other)
-        })?;
-        if !matched {
-            return Ok(ControlFlow::Continue(()));
-        }
-        if pending.txid != txid {
-            storage.wait_for_transaction(txid, pending.txid)?;
-            return Err(sql_err!(
-                sqlstate::INTERNAL_LOCK_WAIT,
-                "statement is waiting for a concurrent unique-key writer"
-            ));
-        }
-        Err(violation())
-    })?;
-    Ok(())
-}
-
-/// The shared uniqueness enforcement for one key (a single-column flag, a
-/// table-level key, or a unique index). Committed collisions raise 23505; a
-/// collision against another transaction's pending image waits for it. The
-/// committed side is served by the value index when the table carries an
-/// enforcer for these columns (an O(1) probe); keys without that accelerator
-/// use the authoritative row scan. The pending side probes the pending key
-/// index, which names every row whose newest pending image may hold the key.
-/// The index definition controls whether a NULL key is distinct.
-#[allow(clippy::too_many_arguments)]
-fn enforce_key_uniqueness(
-    storage: &Storage,
-    table_index: usize,
-    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
-    schema: &[ColType],
-    values: &[Datum],
-    self_rowid: Option<u64>,
-    txid: u32,
-    columns: &[u16],
-    nulls_not_distinct: bool,
-    name: SqlName,
-    duplicate: DuplicateKey,
-) -> Result<(), SqlError> {
-    let has_null = columns.iter().any(|&c| values[c as usize].is_null());
-    if !nulls_not_distinct && has_null {
-        return Ok(());
-    }
     // The check and the publication of the checked row are one step for
     // other writers of this table.
     storage.claim_table_keys(table_index)?;
-    let hash = hash_key_catalog(storage, txid, values, columns)?;
-    let physical_columns =
-        super::remap_columns(&storage.table_def(table_index, txid), def, columns)?;
-    let pending =
-        crate::storage::PendingKeySignature::new(table_index, &physical_columns[..columns.len()])?;
-    if storage.has_pending_table_def(table_index, txid) {
-        if !storage.pending_table_rows_rewritten(table_index, txid) {
-            committed_scan_uniqueness(
-                storage,
-                table_index,
-                schema,
-                columns,
-                nulls_not_distinct,
-                values,
-                self_rowid,
-                txid,
-                def,
-                name,
-                duplicate,
-            )?;
-        }
-        return pending_key_uniqueness(
-            storage,
-            table_index,
-            &pending,
-            hash,
-            columns,
-            nulls_not_distinct,
-            values,
-            self_rowid,
-            txid,
-            def,
-            name,
-            duplicate,
-        );
-    }
-
-    let mut result: Result<(), SqlError> = Ok(());
-    // Value caches omit NULL keys because normal UNIQUE indexes never need to
-    // compare them. NULLS NOT DISTINCT makes those keys authoritative, so scan
-    // their bounded durable row set instead of treating a cache miss as proof.
-    let served = if nulls_not_distinct && has_null {
-        false
-    } else {
-        storage.probe_value(
-            table_index,
-            &physical_columns[..columns.len()],
-            hash,
-            |rowid, encoded_key| {
-                if result.is_err() || Some(rowid) == self_rowid {
-                    return Ok(());
-                }
-                // Own writes supersede the cached committed key. The pending
-                // pass below compares their current key without reentering the
-                // object reader while a durable index block is borrowed.
-                if storage.row_has_own_pending(table_index, rowid, txid) {
-                    return Ok(());
-                }
-                let matched = match encoded_key {
-                    Some(encoded) => encoded_key_equal(
-                        storage,
-                        txid,
-                        def,
-                        columns,
-                        values,
-                        encoded,
-                        nulls_not_distinct,
-                    ),
-                    None => committed_key_matches(
-                        storage,
-                        table_index,
-                        def,
-                        schema,
-                        columns,
-                        values,
-                        nulls_not_distinct,
-                        rowid,
-                        txid,
-                    ),
-                };
-                match matched {
-                    Ok(true) => {
-                        result = Err(unique_violation(
-                            storage,
-                            table_index,
-                            txid,
-                            duplicate,
-                            name,
-                            def,
-                            columns,
-                            values,
-                        ))
-                    }
-                    Ok(false) => {}
-                    Err(e) => result = Err(e),
-                }
-                Ok(())
-            },
-        )?
+    let Some(keys) = key.row_key(storage, txid, def, values, arena)? else {
+        return Ok(());
     };
-    result?;
-    if !served {
-        committed_scan_uniqueness(
-            storage,
-            table_index,
-            schema,
-            columns,
-            nulls_not_distinct,
-            values,
-            self_rowid,
-            txid,
-            def,
-            name,
-            duplicate,
-        )?;
-    }
-    pending_key_uniqueness(
+    let n = key.index.n_cols;
+    let Some(hash) = index_entry_key_hash(storage, txid, key.index, &keys[..n])? else {
+        return Ok(());
+    };
+    // A holder is an error, so the visit never breaks.
+    let _ = for_each_key_holder(
         storage,
         table_index,
-        &pending,
+        def,
+        KeyProbe::Index(key),
+        &keys[..n],
         hash,
-        columns,
-        nulls_not_distinct,
-        values,
         self_rowid,
         txid,
-        def,
-        name,
-        duplicate,
-    )
-}
-
-/// The committed-image check when a key has no value-cache binding: a full
-/// scan of committed rows preserves the authoritative uniqueness verdict.
-#[allow(clippy::too_many_arguments)]
-fn committed_scan_uniqueness(
-    storage: &Storage,
-    table_index: usize,
-    _schema: &[ColType],
-    columns: &[u16],
-    nulls_not_distinct: bool,
-    values: &[Datum],
-    self_rowid: Option<u64>,
-    txid: u32,
-    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
-    name: SqlName,
-    duplicate: DuplicateKey,
-) -> Result<(), SqlError> {
-    let decoder =
-        crate::storage::RelationRowDecoder::new(def, &storage.table_def(table_index, txid))?;
-    storage
-        .validation_read()
-        .for_each_row_state(storage, table_index, &mut |rowid, state| {
-            use core::ops::ControlFlow;
-            if Some(rowid) == self_rowid {
-                return Ok(ControlFlow::Continue(()));
-            }
-            let Some(home) = storage.uniqueness_row_home(table_index, rowid, state, txid)? else {
-                return Ok(ControlFlow::Continue(()));
-            };
-            let matched = storage.with_row_bytes(table_index, rowid, home, |bytes| {
-                let mut other = [Datum::Null; MAX_COLUMNS];
-                decoder.decode(bytes, &mut other)?;
-                key_equal(
-                    storage,
-                    txid,
-                    def,
-                    columns,
-                    values,
-                    &other,
-                    nulls_not_distinct,
-                )
-            })?;
-            if matched {
-                return Err(unique_violation(
-                    storage,
-                    table_index,
-                    txid,
-                    duplicate,
-                    name,
-                    def,
-                    columns,
-                    values,
-                ));
-            }
-            Ok(ControlFlow::Continue(()))
-        })?;
-    Ok(())
-}
-
-/// Checks a candidate against the pending images — the writes not yet
-/// committed — that the pending key index names for its key's hash. A pending
-/// collision from another transaction parks behind its owner; from this one,
-/// it is 23505.
-#[allow(clippy::too_many_arguments)]
-fn pending_key_uniqueness(
-    storage: &Storage,
-    table_index: usize,
-    key: &crate::storage::PendingKeySignature,
-    hash: u64,
-    columns: &[u16],
-    nulls_not_distinct: bool,
-    values: &[Datum],
-    self_rowid: Option<u64>,
-    txid: u32,
-    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
-    name: SqlName,
-    duplicate: DuplicateKey,
-) -> Result<(), SqlError> {
-    let decoder =
-        crate::storage::RelationRowDecoder::new(def, &storage.table_def(table_index, txid))?;
-    storage.for_each_pending_key_change(key, txid, hash, &mut |rowid, pending, image| {
-        use core::ops::ControlFlow;
-        if Some(rowid) == self_rowid {
-            return Ok(ControlFlow::Continue(()));
-        }
-        let Some(image) = image else {
-            return Ok(ControlFlow::Continue(())); // a pending delete has no key
-        };
-        let matched = storage.with_row_bytes(table_index, rowid, image, |bytes| {
-            let mut other = [Datum::Null; MAX_COLUMNS];
-            decoder.decode(bytes, &mut other)?;
-            key_equal(
-                storage,
-                txid,
-                def,
-                columns,
-                values,
-                &other,
-                nulls_not_distinct,
-            )
-        })?;
-        if matched {
-            if pending.txid != txid {
+        arena,
+        &mut |holder| {
+            if let Some(pending) = holder.pending
+                && pending.txid != txid
+                && holder.snapshot.committed_lsn().is_none()
+            {
                 storage.wait_for_transaction(txid, pending.txid)?;
                 return Err(sql_err!(
                     sqlstate::INTERNAL_LOCK_WAIT,
                     "statement is waiting for a concurrent unique-key writer"
                 ));
             }
-            return Err(unique_violation(
+            Err(index_key_violation(
+                storage,
+                table_index,
+                txid,
+                def,
+                name,
+                key.columns(),
+                key.expressions(),
+                &key.expression_texts[..n],
+                &keys[..n],
+                DuplicateKey::Write,
+                arena,
+            ))
+        },
+    )?;
+    Ok(())
+}
+
+/// Visits each row other than `self_rowid` that holds `values`' key on
+/// plain `columns` (see [`for_each_key_holder`]), until `visit` breaks. A
+/// NULL keeps the key distinct unless `nulls_not_distinct`. A key that can
+/// collide claims the table's keys first: the check and the publication of
+/// the checked row are one step for other writers of this table.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_column_key_holder(
+    storage: &Storage,
+    table_index: usize,
+    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    values: &[Datum],
+    columns: &[u16],
+    nulls_not_distinct: bool,
+    self_rowid: Option<u64>,
+    txid: u32,
+    arena: &Arena,
+    visit: &mut dyn FnMut(&KeyHolder<'_>) -> Result<ControlFlow<()>, SqlError>,
+) -> Result<ControlFlow<()>, SqlError> {
+    if !nulls_not_distinct && columns.iter().any(|&c| values[c as usize].is_null()) {
+        return Ok(ControlFlow::Continue(()));
+    }
+    storage.claim_table_keys(table_index)?;
+    let hash = hash_key_catalog(storage, txid, values, columns)?;
+    for_each_key_holder(
+        storage,
+        table_index,
+        def,
+        KeyProbe::Columns {
+            columns,
+            nulls_not_distinct,
+        },
+        values,
+        hash,
+        self_rowid,
+        txid,
+        arena,
+        visit,
+    )
+}
+
+/// The shared uniqueness enforcement for one key (a single-column flag, a
+/// table-level key, or a unique index on plain columns). Committed
+/// collisions raise 23505; a collision against another transaction's pending
+/// image waits for it. The index definition controls whether a NULL key is
+/// distinct.
+#[allow(clippy::too_many_arguments)]
+fn enforce_key_uniqueness(
+    storage: &Storage,
+    table_index: usize,
+    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    values: &[Datum],
+    self_rowid: Option<u64>,
+    txid: u32,
+    columns: &[u16],
+    nulls_not_distinct: bool,
+    name: SqlName,
+    duplicate: DuplicateKey,
+    arena: &Arena,
+) -> Result<(), SqlError> {
+    // A holder is an error, so the visit never breaks.
+    let _ = for_each_column_key_holder(
+        storage,
+        table_index,
+        def,
+        values,
+        columns,
+        nulls_not_distinct,
+        self_rowid,
+        txid,
+        arena,
+        &mut |holder| {
+            if let Some(pending) = holder.pending
+                && pending.txid != txid
+                && holder.snapshot.committed_lsn().is_none()
+            {
+                storage.wait_for_transaction(txid, pending.txid)?;
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_LOCK_WAIT,
+                    "statement is waiting for a concurrent unique-key writer"
+                ));
+            }
+            Err(unique_violation(
                 storage,
                 table_index,
                 txid,
@@ -2220,10 +2273,9 @@ fn pending_key_uniqueness(
                 def,
                 columns,
                 values,
-            ));
-        }
-        Ok(ControlFlow::Continue(()))
-    })?;
+            ))
+        },
+    )?;
     Ok(())
 }
 
@@ -2240,23 +2292,20 @@ pub(crate) fn index_predicate_matches(
         catalog: Some(&catalog),
         ..crate::sql::eval::NO_HOOKS
     };
-    let matched = crate::sql::query::index_key_calls::at_key_position(
-        crate::sql::query::index_key_calls::KeySite::PREDICATE,
-        || {
-            eval_full(
-                predicate,
-                arena,
-                crate::sql::eval::NO_PARAMS,
-                &RowCtx {
-                    table_oid: None,
-                    def: crate::storage::RelationDefinition::from_definition(def),
-                    values,
-                    alias: None,
-                },
-                &hooks,
-            )
-        },
-    )?;
+    let matched = crate::sql::query::index_key_calls::evaluating_key(|| {
+        eval_full(
+            predicate,
+            arena,
+            crate::sql::eval::NO_PARAMS,
+            &RowCtx {
+                table_oid: None,
+                def: crate::storage::RelationDefinition::from_definition(def),
+                values,
+                alias: None,
+            },
+            &hooks,
+        )
+    })?;
     match matched {
         Datum::Bool(value) => Ok(value),
         Datum::Null => Ok(false),
@@ -2270,7 +2319,7 @@ pub(crate) fn index_predicate_matches(
 
 /// A unique or exclusion constraint a row must satisfy, named by its
 /// position in the table definition or by its unique index.
-enum RowKey<'d> {
+pub(crate) enum RowKey<'d> {
     /// A single-column `UNIQUE` or `PRIMARY KEY` column flag.
     Column(usize),
     /// A table-level `UNIQUE` or `PRIMARY KEY` constraint.
@@ -2281,12 +2330,90 @@ enum RowKey<'d> {
     Index(&'d crate::storage::IndexDef),
 }
 
+impl RowKey<'_> {
+    /// The OID of the key's index. A key this statement is adding has no
+    /// index yet; its index will be the table's newest, so it sorts last.
+    pub(crate) fn index_oid<B: crate::storage::DefinitionBacking>(
+        &self,
+        def: &crate::storage::TableDefinition<B>,
+    ) -> i32 {
+        let identity = match *self {
+            Self::Column(column) => def.column_index_identity(column),
+            Self::Table(key) => key.index_identity,
+            Self::Exclusion(position) => def.exclusions()[position].index_identity,
+            Self::Index(index) => return crate::sql::catalog::explicit_index_oid(index),
+        };
+        identity.map_or(i32::MAX, crate::storage::RelationIdentity::oid)
+    }
+}
+
+/// Which keys of a row a size check forms.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexSizes {
+    /// Every key: the constraint keys over plain columns, then each index.
+    All,
+    /// Only the constraint keys over plain columns, which call no routine.
+    Constraints,
+    /// The index with this OID.
+    Index(i32),
+}
+
+/// Forms a written row's index keys in index OID order, each before the
+/// uniqueness of any later key is checked, as PostgreSQL's executor forms
+/// each index's entry and inserts it before the next index's: a key that
+/// fails first stops the row before a later key's routines run.
+#[derive(Default)]
+pub(crate) struct IndexKeyOrder {
+    after: Option<i32>,
+    done: bool,
+}
+
+impl IndexKeyOrder {
+    /// Forms the keys of the indexes up to OID `through`, or of every
+    /// remaining index.
+    fn through(
+        &mut self,
+        storage: &Storage,
+        def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+        values: &[Datum],
+        through: Option<i32>,
+        txid: u32,
+        arena: &Arena,
+    ) -> Result<(), SqlError> {
+        while !self.done {
+            let next = storage
+                .indexes_for(def.schema.as_str(), def.name.as_str(), txid)
+                .filter(|index| index.mutable_for(txid).kind.live())
+                .map(|index| crate::sql::catalog::explicit_index_oid(&index))
+                .find(|oid| self.after.is_none_or(|after| *oid > after));
+            let Some(oid) = next else {
+                self.done = true;
+                break;
+            };
+            if through.is_some_and(|through| oid > through) {
+                break;
+            }
+            check_index_tuple_sizes(
+                storage,
+                def,
+                values,
+                IndexSizes::Index(oid),
+                HeapTuple::New,
+                txid,
+                arena,
+            )?;
+            self.after = Some(oid);
+        }
+        Ok(())
+    }
+}
+
 /// Visits every unique and exclusion constraint of `def` in index OID order,
 /// the order PostgreSQL's executor inserts index entries and so checks them:
 /// a row that violates two constraints names the one with the older index.
 /// Constraint keys come from the definition; unique indexes from the index
 /// catalog, scanned once per index visited plus once more.
-fn for_each_row_key<'d, B: crate::storage::DefinitionBacking>(
+pub(crate) fn for_each_row_key<'d, B: crate::storage::DefinitionBacking>(
     storage: &Storage,
     def: &'d crate::storage::TableDefinition<B>,
     txid: u32,
@@ -2365,6 +2492,7 @@ fn check_row_keys(
     txid: u32,
     mut txn: Option<&mut TxnState>,
     expressions: &ParsedChecks,
+    order: &mut IndexKeyOrder,
     arena: &Arena,
 ) -> Result<(), SqlError> {
     let self_rowid = row.excluded();
@@ -2416,7 +2544,7 @@ fn check_row_keys(
         }
         Err(error)
     };
-    for_each_row_key(storage, def, txid, &mut |key| match key {
+    let mut check_row_key = |key: RowKey<'_>| match key {
         RowKey::Column(_) | RowKey::Table(_) | RowKey::Index(_) if existing => Ok(()),
         RowKey::Column(column) => {
             let name = def.column_key_name(column).ok_or_else(|| {
@@ -2429,7 +2557,6 @@ fn check_row_keys(
                 storage,
                 table_index,
                 def,
-                schema,
                 values,
                 self_rowid,
                 txid,
@@ -2437,6 +2564,7 @@ fn check_row_keys(
                 false,
                 name,
                 duplicate,
+                arena,
             )
         }
         RowKey::Table(key) => {
@@ -2444,7 +2572,6 @@ fn check_row_keys(
                 storage,
                 table_index,
                 def,
-                schema,
                 values,
                 self_rowid,
                 txid,
@@ -2452,6 +2579,7 @@ fn check_row_keys(
                 key.kind.nulls_not_distinct(),
                 key.name,
                 duplicate,
+                arena,
             );
             if key.timing.is_deferrable() {
                 defer_on_conflict(key.name, key.recheck, checked)
@@ -2492,13 +2620,16 @@ fn check_row_keys(
             storage,
             table_index,
             def,
-            schema,
             values,
             self_rowid,
             txid,
             arena,
             index,
         ),
+    };
+    for_each_row_key(storage, def, txid, &mut |key| {
+        order.through(storage, def, values, Some(key.index_oid(def)), txid, arena)?;
+        check_row_key(key)
     })
 }
 
@@ -2741,7 +2872,7 @@ pub(crate) fn check_index_tuple_sizes(
     storage: &Storage,
     def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
     values: &[Datum],
-    only: Option<i32>,
+    only: IndexSizes,
     heap: HeapTuple,
     txid: u32,
     arena: &Arena,
@@ -2758,7 +2889,7 @@ fn check_index_tuple_sizes_inner(
     storage: &Storage,
     def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
     values: &[Datum],
-    only: Option<i32>,
+    only: IndexSizes,
     heap: HeapTuple,
     txid: u32,
     arena: &Arena,
@@ -2792,7 +2923,7 @@ fn check_index_tuple_sizes_inner(
             }
         }))
     };
-    if only.is_none() {
+    if matches!(only, IndexSizes::All | IndexSizes::Constraints) {
         let btree_key = |columns: &[u16], name: SqlName| -> Result<(), SqlError> {
             let mut entry = [Datum::Null; crate::storage::MAX_INDEX_COLS];
             let mut hints = [None; crate::storage::MAX_INDEX_COLS];
@@ -2831,7 +2962,11 @@ fn check_index_tuple_sizes_inner(
     let index_source = storage.table_def(table_slot, txid);
     for index in storage.indexes_for(def.schema.as_str(), def.name.as_str(), txid) {
         if !index.mutable_for(txid).kind.live()
-            || only.is_some_and(|only| crate::sql::catalog::explicit_index_oid(&index) != only)
+            || match only {
+                IndexSizes::All => false,
+                IndexSizes::Constraints => true,
+                IndexSizes::Index(only) => crate::sql::catalog::explicit_index_oid(&index) != only,
+            }
         {
             continue;
         }
@@ -2882,8 +3017,6 @@ fn check_index_tuple_sizes_inner(
                 )
             })? as u16;
         }
-        let index_name = index.name_for(txid);
-        let index_oid = index_name.as_str();
         if let Some(source) = index.predicate {
             let predicate = super::expression_bindings::bound_index_expression(
                 source.as_str(),
@@ -2893,9 +3026,7 @@ fn check_index_tuple_sizes_inner(
                 txid,
                 arena,
             )?;
-            if !crate::sql::query::index_key_calls::with_key_index(index_oid, || {
-                index_predicate_matches(storage, txid, def, values, predicate, arena)
-            })? {
+            if !index_predicate_matches(storage, txid, def, values, predicate, arena)? {
                 continue;
             }
         }
@@ -2912,17 +3043,15 @@ fn check_index_tuple_sizes_inner(
                 )?);
             }
         }
-        let key = crate::sql::query::index_key_calls::with_key_index(index_oid, || {
-            index_key_values(
-                storage,
-                txid,
-                def,
-                values,
-                &columns[..index.n_cols],
-                &expressions[..index.n_cols],
-                arena,
-            )
-        })?;
+        let key = index_key_values(
+            storage,
+            txid,
+            def,
+            values,
+            &columns[..index.n_cols],
+            &expressions[..index.n_cols],
+            arena,
+        )?;
         if index.method == crate::sql::ast::IndexAccessMethod::Btree {
             // A btree entry holds its key, then its included columns.
             let width = index.n_cols + index.n_include_cols;
@@ -2942,7 +3071,7 @@ fn check_index_tuple_sizes_inner(
                 storage,
                 table_slot,
                 def,
-                index_name.as_str(),
+                index.name_for(txid).as_str(),
                 &entry[..width],
                 &hints[..width],
                 heap,
@@ -2965,113 +3094,44 @@ fn check_unique_index(
     storage: &Storage,
     table_index: usize,
     def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
-    schema: &[ColType],
     values: &[Datum],
     self_rowid: Option<u64>,
     txid: u32,
     arena: &Arena,
     index: &crate::storage::IndexDef,
 ) -> Result<(), SqlError> {
-    {
-        if !index.mutable_for(txid).immediate {
-            // The constraint's own timing controls checks. A detached REINDEX
-            // replacement has no check trigger until the atomic link swap.
-            return Ok(());
-        }
-        let icols = &index.columns[..index.n_cols];
-        let index_name = index.name_for(txid);
-        let name = index_name;
-        let mut expressions = [None; crate::storage::MAX_INDEX_COLS];
-        let mut expression_texts = [None; crate::storage::MAX_INDEX_COLS];
-        for (position, source) in index.expressions.iter().enumerate().take(index.n_cols) {
-            if let Some(source) = source {
-                let source = arena
-                    .alloc_str(source.as_str())
-                    .map_err(|_| crate::sql::eval::arena_full())?;
-                expression_texts[position] = Some(source);
-                expressions[position] = Some(super::expression_bindings::bound_index_expression(
-                    source,
-                    storage,
-                    index,
-                    crate::storage::ExpressionOwner::IndexKey(position as u8),
-                    txid,
-                    arena,
-                )?);
-            }
-        }
-        let resolved = resolve_index_operator_classes(index)?;
-        let custom = resolved[..index.n_cols]
-            .iter()
-            .any(|class| matches!(class, Some(crate::storage::IndexOperatorClass::Catalog(_))));
-        let custom_collation =
-            index.columns[..index.n_cols]
-                .iter()
-                .enumerate()
-                .any(|(position, column)| {
-                    index.collations[position] != def.columns()[*column as usize].collation
-                });
-        if custom
-            || custom_collation
-            || index.predicate.is_some()
-            || index.expressions[..index.n_cols]
-                .iter()
-                .any(Option::is_some)
-        {
-            let predicate = index
-                .predicate
-                .map(|source| {
-                    super::expression_bindings::bound_index_expression(
-                        source.as_str(),
-                        storage,
-                        index,
-                        crate::storage::ExpressionOwner::IndexPredicate,
-                        txid,
-                        arena,
-                    )
-                })
-                .transpose()?;
-            let mut classes = [crate::storage::IndexOperatorClass::Btree(
-                crate::sql::types::BtreeOperatorClass::Int4,
-            ); crate::storage::MAX_INDEX_COLS];
-            for position in 0..index.n_cols {
-                classes[position] = resolved[position].expect("index operator class resolved");
-            }
-            enforce_expression_index_uniqueness(
-                storage,
-                table_index,
-                def,
-                values,
-                self_rowid,
-                txid,
-                index,
-                icols,
-                &expressions[..index.n_cols],
-                &expression_texts[..index.n_cols],
-                &index.collations[..index.n_cols],
-                &classes[..index.n_cols],
-                index.nulls_not_distinct,
-                name,
-                predicate,
-                DuplicateKey::Write,
-                arena,
-            )?;
-            return Ok(());
-        }
-        enforce_key_uniqueness(
+    if !index.mutable_for(txid).immediate {
+        // The constraint's own timing controls checks. A detached REINDEX
+        // replacement has no check trigger until the atomic link swap.
+        return Ok(());
+    }
+    let name = index.name_for(txid);
+    match EvaluatedIndexKey::of(storage, txid, def, index, arena)? {
+        Some(key) => enforce_expression_index_uniqueness(
             storage,
             table_index,
             def,
-            schema,
             values,
             self_rowid,
             txid,
-            icols,
+            &key,
+            name,
+            arena,
+        ),
+        None => enforce_key_uniqueness(
+            storage,
+            table_index,
+            def,
+            values,
+            self_rowid,
+            txid,
+            &index.columns[..index.n_cols],
             index.nulls_not_distinct,
             name,
             DuplicateKey::Write,
-        )?;
+            arena,
+        ),
     }
-    Ok(())
 }
 
 /// Pre-parsed CHECK predicates for a statement, aligned with `def.checks()`.
@@ -3385,7 +3445,16 @@ pub(crate) fn enforce_row_keys(
     checks: &ParsedChecks,
     arena: &Arena,
 ) -> Result<(), SqlError> {
-    check_index_tuple_sizes(storage, def, values, None, HeapTuple::New, txid, arena)?;
+    check_index_tuple_sizes(
+        storage,
+        def,
+        values,
+        IndexSizes::Constraints,
+        HeapTuple::New,
+        txid,
+        arena,
+    )?;
+    let mut order = IndexKeyOrder::default();
     let constraint_table = storage
         .find_visible(def.schema.as_str(), def.name.as_str(), txid)
         .unwrap_or(table_index);
@@ -3412,6 +3481,7 @@ pub(crate) fn enforce_row_keys(
                 txid,
                 txn.as_deref_mut(),
                 checks,
+                &mut order,
                 arena,
             )?;
         }
@@ -3427,9 +3497,11 @@ pub(crate) fn enforce_row_keys(
             txid,
             txn.as_deref_mut(),
             checks,
+            &mut order,
             arena,
         )?;
     }
+    order.through(storage, def, values, None, txid, arena)?;
     check_or_defer_fk_child(
         storage,
         table_index,
@@ -3672,15 +3744,9 @@ fn enforce_exclusion_constraint_in<'a>(
         // step for other writers of this table.
         storage.claim_table_keys(table_index)?;
     }
-    let decoder =
-        crate::storage::RelationRowDecoder::new(def, &storage.table_def(table_index, txid))?;
-    let predicate_holds = |row: &[Datum]| -> Result<bool, SqlError> {
-        match predicate {
-            Some(predicate) => exclusion_predicate_holds(storage, txid, def, predicate, row, arena),
-            None => Ok(true),
-        }
-    };
-    if !predicate_holds(values)? {
+    if let Some(predicate) = predicate
+        && !exclusion_predicate_holds(storage, txid, def, predicate, values, arena)?
+    {
         return Ok(());
     }
     let scan = ExclusionScan::new(exclusion, storage, txid, def, arena)?;
@@ -3688,31 +3754,20 @@ fn enforce_exclusion_constraint_in<'a>(
     let Some(hash) = scan.entry_hash(storage, txid, &keys)? else {
         return Ok(());
     };
-    let visit = |rowid: u64, state: crate::storage::RowRead<'_>| {
-        use core::ops::ControlFlow;
-        if self_rowid == Some(rowid) {
-            return Ok(ControlFlow::Continue(()));
-        }
-        let home = match read {
-            Some(read) => read.visible_row_home(storage, table_index, rowid, state, txid)?,
-            None => storage.visible_row_home(table_index, rowid, state, txid)?,
-        };
-        let Some(home) = home else {
-            return Ok(ControlFlow::Continue(()));
-        };
-        let row_mark = arena.mark();
-        let conflicts = storage.with_row_bytes(table_index, rowid, home, |bytes| {
-            count_key_candidate();
-            let mut other = [Datum::Null; MAX_COLUMNS];
-            decoder.decode(bytes, &mut other)?;
-            let other = &other[..def.n_columns];
-            if !predicate_holds(other)? {
-                return Ok(false);
-            }
-            let other_keys = scan.keys(storage, txid, def, other, arena)?;
-            if !scan.conflicts(storage, txid, &keys, &other_keys, arena)? {
-                return Ok(false);
-            }
+    // A conflict is an error, so the visit never breaks.
+    let _ = for_each_exclusion_conflict(
+        storage,
+        table_index,
+        def,
+        &scan,
+        &keys,
+        hash,
+        predicate,
+        self_rowid,
+        txid,
+        arena,
+        read,
+        &mut |_, other_keys| {
             scan.stash_conflict(
                 duplicate,
                 storage,
@@ -3720,29 +3775,99 @@ fn enforce_exclusion_constraint_in<'a>(
                 table_index,
                 def,
                 &keys,
-                &other_keys,
+                other_keys,
                 arena,
             )?;
-            Ok(true)
-        });
-        // SAFETY: the other row's keys and description were consumed above.
-        unsafe { arena.rewind_to(row_mark) };
-        if conflicts? {
-            return Err(exclusion_violation(duplicate, exclusion.name));
+            Err(exclusion_violation(duplicate, exclusion.name))
+        },
+    )?;
+    Ok(())
+}
+
+/// Receives a conflicting row and its exclusion elements.
+pub(crate) type ExclusionConflictVisit<'v> =
+    dyn FnMut(&KeyHolder<'_>, &ExclusionKeys<'_>) -> Result<ControlFlow<()>, SqlError> + 'v;
+
+/// Visits each row other than `self_rowid` that conflicts under `scan`
+/// with `keys`, a written row's elements hashing to `hash`, until `found`
+/// breaks; `found` also receives the row's elements. Rows sharing the
+/// equality elements are found by their hash: rows whose visible version is
+/// this transaction's newest pending one through the pending key index,
+/// every other row through the value binding on those columns, else a walk
+/// of the table. Rows are read through `read` (the latest committed version
+/// and every own change), or the statement's snapshot without one. The
+/// elements of a row `found` breaks at stay in the arena.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_exclusion_conflict<'a>(
+    storage: &Storage,
+    table_index: usize,
+    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    scan: &ExclusionScan<'_, 'a>,
+    keys: &ExclusionKeys<'a>,
+    hash: u64,
+    predicate: Option<&Expr>,
+    self_rowid: Option<u64>,
+    txid: u32,
+    arena: &'a Arena,
+    read: Option<ValidationRead>,
+    found: &mut ExclusionConflictVisit<'_>,
+) -> Result<ControlFlow<()>, SqlError> {
+    let decoder =
+        crate::storage::RelationRowDecoder::new(def, &storage.table_def(table_index, txid))?;
+    let mut visit = |rowid: u64, state: crate::storage::RowRead<'_>| {
+        if self_rowid == Some(rowid) {
+            return Ok(ControlFlow::Continue(()));
         }
-        Ok(ControlFlow::Continue(()))
+        let pending = state.pending_last();
+        let home = match read {
+            Some(read) => read.visible_row_home(storage, table_index, rowid, state, txid)?,
+            None => storage.visible_row_home(table_index, rowid, state, txid)?,
+        };
+        let Some(home) = home else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        let snapshot = home.snapshot();
+        storage.with_row_bytes(table_index, rowid, home, |bytes| {
+            count_key_candidate();
+            let mut other = [Datum::Null; MAX_COLUMNS];
+            decoder.decode(bytes, &mut other)?;
+            let other = &other[..def.n_columns];
+            let row_mark = arena.mark();
+            let flow = (|| {
+                if let Some(predicate) = predicate
+                    && !exclusion_predicate_holds(storage, txid, def, predicate, other, arena)?
+                {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                let other_keys = scan.keys(storage, txid, def, other, arena)?;
+                if !scan.conflicts(storage, txid, keys, &other_keys, arena)? {
+                    return Ok(ControlFlow::Continue(()));
+                }
+                found(
+                    &KeyHolder {
+                        rowid,
+                        pending,
+                        snapshot,
+                        bytes,
+                    },
+                    &other_keys,
+                )
+            })();
+            if !matches!(flow, Ok(ControlFlow::Break(()))) {
+                // SAFETY: the other row's elements and description were
+                // consumed above; only an owned error escapes.
+                unsafe { arena.rewind_to(row_mark) };
+            }
+            flow
+        })
     };
-    // Rows sharing the written row's equality elements are found by their
-    // hash: rows whose visible version is this transaction's newest pending
-    // one through the pending key index, every other row through the value
-    // binding on those columns, else a walk of the table.
     let own_snapshot = match read {
         Some(_) => crate::storage::SNAPSHOT_ALL,
         None => storage.read_snapshot(),
     };
     let pending_seen =
         |change: crate::storage::PendingChange| change.txid == txid && change.cid < own_snapshot;
-    let binding = match exclusion.equality_columns(def.columns()) {
+    let binding = match scan.exclusion.equality_columns(def.columns()) {
         Some((columns, n)) if !storage.has_pending_table_def(table_index, txid) => {
             let physical =
                 super::remap_columns(&storage.table_def(table_index, txid), def, &columns[..n])?;
@@ -3750,47 +3875,56 @@ fn enforce_exclusion_constraint_in<'a>(
         }
         _ => None,
     };
+    let mut flow = ControlFlow::Continue(());
     let served = match binding {
-        Some(binding) => {
-            for_each_binding_candidate(storage, table_index, binding, hash, arena, &mut |rowid| {
+        Some(binding) => for_each_binding_candidate(
+            storage,
+            table_index,
+            binding,
+            hash,
+            arena,
+            &mut |_| Ok(true),
+            &mut |rowid, _| {
                 if let Some(state) = storage.row_state(table_index, rowid)?
                     && !state.pending_last().is_some_and(pending_seen)
                 {
-                    // A conflict is an error; the visit never stops.
-                    let flow = visit(rowid, state)?;
-                    debug_assert!(flow.is_continue());
+                    flow = visit(rowid, state)?;
                 }
-                Ok(())
-            })?
-        }
+                Ok(flow)
+            },
+        )?,
         None => false,
     };
     if !served {
         let mut others = |rowid, state: crate::storage::RowRead<'_>| {
             if state.pending_last().is_some_and(pending_seen) {
-                return Ok(core::ops::ControlFlow::Continue(()));
+                return Ok(ControlFlow::Continue(()));
             }
-            visit(rowid, state)
+            flow = visit(rowid, state)?;
+            Ok(flow)
         };
         match read {
             Some(read) => read.for_each_row_state(storage, table_index, &mut others)?,
             None => storage.for_each_row_state(table_index, &mut others)?,
         }
     }
+    if flow.is_break() {
+        return Ok(flow);
+    }
     let signature = crate::storage::PendingKeySignature::evaluated(
         table_index,
-        crate::storage::EvaluatedKey::Exclusion(exclusion.name),
+        crate::storage::EvaluatedKey::Exclusion(scan.exclusion.name),
     );
     storage.for_each_pending_key_change(&signature, txid, hash, &mut |rowid, pending, _| {
         if !pending_seen(pending) {
-            return Ok(core::ops::ControlFlow::Continue(()));
+            return Ok(ControlFlow::Continue(()));
         }
-        match storage.row_state(table_index, rowid)? {
-            Some(state) => visit(rowid, state),
-            None => Ok(core::ops::ControlFlow::Continue(())),
+        if let Some(state) = storage.row_state(table_index, rowid)? {
+            flow = visit(rowid, state)?;
         }
+        Ok(flow)
     })?;
-    Ok(())
+    Ok(flow)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4440,7 +4574,6 @@ pub(crate) fn validate_constraint_obligation(
                     storage,
                     row_table,
                     &definition,
-                    schema,
                     values,
                     Some(rowid),
                     txid,
@@ -4448,6 +4581,7 @@ pub(crate) fn validate_constraint_obligation(
                     key.kind.nulls_not_distinct(),
                     key.name,
                     DuplicateKey::Write,
+                    arena,
                 )?;
             } else if let Some(foreign_key) = foreign_key {
                 if foreign_key.validation.enforced()

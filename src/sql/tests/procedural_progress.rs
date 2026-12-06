@@ -1254,10 +1254,10 @@ fn retained_write_completion_keeps_returning_rows_and_trigger_effects_through_lo
                 output_mark.truncate_unsent(&mut writer.send);
                 writer.arena.recycle_front();
                 status = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         sql,
                         completed_statements,
-                        &writer.arena,
+                        &mut writer.arena,
                         &mut writer.transaction,
                         &mut writer.pool,
                         &mut writer.cursors,
@@ -1282,10 +1282,10 @@ fn retained_write_completion_keeps_returning_rows_and_trigger_effects_through_lo
             output_mark.truncate_unsent(&mut writer.send);
             writer.arena.recycle_front();
             status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     sql,
                     completed_statements,
-                    &writer.arena,
+                    &mut writer.arena,
                     &mut writer.transaction,
                     &mut writer.pool,
                     &mut writer.cursors,
@@ -1398,10 +1398,10 @@ fn retained_write_completion_keeps_lock_calls_around_completed_nested_functions(
                 output_mark.truncate_unsent(&mut writer.send);
                 writer.arena.recycle_front();
                 status = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         write,
                         completed_statements,
-                        &writer.arena,
+                        &mut writer.arena,
                         &mut writer.transaction,
                         &mut writer.pool,
                         &mut writer.cursors,
@@ -1607,10 +1607,10 @@ fn retained_nested_write_completion_returns_once_to_its_waiting_parent() {
                     output_mark.truncate_unsent(&mut writer.send);
                     writer.arena.recycle_front();
                     status = crate::mem::guard::forbid_alloc(|| {
-                        engine.execute_simple_from(
+                        engine.execute_simple_from_steps(
                             sql,
                             completed_statements,
-                            &writer.arena,
+                            &mut writer.arena,
                             &mut writer.transaction,
                             &mut writer.pool,
                             &mut writer.cursors,
@@ -1705,10 +1705,10 @@ fn retained_nested_write_completion_keeps_dynamic_returned_records_and_bindings(
                 output_mark.truncate_unsent(&mut writer.send);
                 writer.arena.recycle_front();
                 status = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         write,
                         completed_statements,
-                        &writer.arena,
+                        &mut writer.arena,
                         &mut writer.transaction,
                         &mut writer.pool,
                         &mut writer.cursors,

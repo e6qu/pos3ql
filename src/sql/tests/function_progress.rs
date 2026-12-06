@@ -21,10 +21,10 @@ fn resume_function_progress_wait(
     output_mark.truncate_unsent(&mut writer.send);
     writer.arena.recycle_front();
     crate::mem::guard::forbid_alloc(|| {
-        engine.execute_simple_from(
+        engine.execute_simple_from_steps(
             sql,
             completed_statements,
-            &writer.arena,
+            &mut writer.arena,
             &mut writer.transaction,
             &mut writer.pool,
             &mut writer.cursors,
@@ -266,7 +266,7 @@ fn sql_row_callbacks_see_their_parent_write() {
 }
 
 #[test]
-fn sql_result_restarts_reject_unowned_volatile_values_and_keep_owned_arguments() {
+fn sql_result_restarts_keep_volatile_values_and_owned_arguments() {
     for (label, ctype, value) in [
         ("random", "double precision", "random()"),
         ("clock", "timestamp with time zone", "clock_timestamp()"),
@@ -283,28 +283,30 @@ fn sql_result_restarts_reject_unowned_volatile_values_and_keep_owned_arguments()
                 INSERT INTO nonce_audit VALUES(0); SELECT {value} $$; \
             CREATE FUNCTION owned_nonce(p {ctype}) RETURNS checked_nonce LANGUAGE SQL AS $$ \
                 INSERT INTO nonce_audit VALUES(1); SELECT p $$"),true);
-        let error = writer.execute(&mut engine, "SELECT * FROM unowned_nonce()", true);
+        // The domain check's PL/pgSQL call runs the statement again, which
+        // keeps the value it computed: the value is the one the seed gives.
+        let seeded =
+            |writer: &mut ConfiguredTransactionSession, engine: &mut Engine, query: &str| {
+                data_rows(&writer.success(engine, &format!("SELECT setseed(0.5); {query}"), true))
+            };
+        let nonce = seeded(&mut writer, &mut engine, "SELECT * FROM unowned_nonce()");
+        assert_eq!(nonce.len(), 2, "{label}: {nonce:?}");
+        if label == "random" {
+            assert_eq!(nonce, seeded(&mut writer, &mut engine, "SELECT random()"));
+        }
         assert_eq!(
-            error_sqlstates(&error),
-            ["0A000"],
-            "{label}: {}",
-            String::from_utf8_lossy(&error)
-        );
-        assert!(
-            String::from_utf8_lossy(&error)
-                .contains("expression restart requires owned volatile values")
-        );
-        assert_eq!(
-            data_rows(&writer.success(&mut engine, "SELECT count(*) FROM nonce_audit", true)),
+            data_rows(&writer.success(&mut engine, "SELECT n FROM nonce_audit", true)),
             ["0"]
         );
         assert_eq!(
             data_rows(&writer.success(
                 &mut engine,
-                &format!("SELECT owned_nonce({value}) IS NOT NULL; SELECT n FROM nonce_audit"),
+                &format!(
+                    "SELECT owned_nonce({value}) IS NOT NULL; SELECT n FROM nonce_audit ORDER BY n"
+                ),
                 true
             )),
-            ["t", "1"]
+            ["t", "0", "1"]
         );
         drop((writer, engine));
         std::fs::remove_dir_all(config.data_dir).unwrap();
@@ -657,10 +659,10 @@ fn function_bodies_keep_arguments_locals_writes_and_sequences_through_repeated_w
                 output_mark.truncate_unsent(&mut writer.send);
                 writer.arena.recycle_front();
                 status = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         sql,
                         completed_statements,
-                        &writer.arena,
+                        &mut writer.arena,
                         &mut writer.transaction,
                         &mut writer.pool,
                         &mut writer.cursors,
@@ -685,10 +687,10 @@ fn function_bodies_keep_arguments_locals_writes_and_sequences_through_repeated_w
             output_mark.truncate_unsent(&mut writer.send);
             writer.arena.recycle_front();
             let status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     sql,
                     completed_statements,
-                    &writer.arena,
+                    &mut writer.arena,
                     &mut writer.transaction,
                     &mut writer.pool,
                     &mut writer.cursors,
@@ -789,10 +791,10 @@ fn paused_functions_keep_the_selected_body_handler_loop_and_settings() {
                 output_mark.truncate_unsent(&mut writer.send);
                 writer.arena.recycle_front();
                 status = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         sql,
                         completed_statements,
-                        &writer.arena,
+                        &mut writer.arena,
                         &mut writer.transaction,
                         &mut writer.pool,
                         &mut writer.cursors,
@@ -880,10 +882,10 @@ fn paused_function_capacity_failure_rolls_back_and_returns_its_reservations() {
             output_mark.truncate_unsent(&mut writer.send);
             writer.arena.recycle_front();
             let status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     sql,
                     completed_statements,
-                    &writer.arena,
+                    &mut writer.arena,
                     &mut writer.transaction,
                     &mut writer.pool,
                     &mut writer.cursors,
@@ -972,10 +974,10 @@ fn paused_positional_functions_keep_record_array_and_null_domain_arguments() {
             output_mark.truncate_unsent(&mut writer.send);
             writer.arena.recycle_front();
             status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     sql,
                     completed_statements,
-                    &writer.arena,
+                    &mut writer.arena,
                     &mut writer.transaction,
                     &mut writer.pool,
                     &mut writer.cursors,
@@ -1050,10 +1052,10 @@ fn paused_function_converts_its_return_before_restoring_the_callers_timezone() {
         output_mark.truncate_unsent(&mut writer.send);
         writer.arena.recycle_front();
         let status = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 sql,
                 completed_statements,
-                &writer.arena,
+                &mut writer.arena,
                 &mut writer.transaction,
                 &mut writer.pool,
                 &mut writer.cursors,
@@ -1168,10 +1170,10 @@ fn paused_initializers_and_domain_checks_retain_their_child_calls_and_values() {
                 output_mark.truncate_unsent(&mut writer.send);
                 writer.arena.recycle_front();
                 status = crate::mem::guard::forbid_alloc(|| {
-                    engine.execute_simple_from(
+                    engine.execute_simple_from_steps(
                         sql,
                         completed_statements,
-                        &writer.arena,
+                        &mut writer.arena,
                         &mut writer.transaction,
                         &mut writer.pool,
                         &mut writer.cursors,
@@ -1355,10 +1357,10 @@ fn expression_waits_resume_procedural_statements() {
             output_mark.truncate_unsent(&mut writer.send);
             writer.arena.recycle_front();
             let status = crate::mem::guard::forbid_alloc(|| {
-                engine.execute_simple_from(
+                engine.execute_simple_from_steps(
                     sql,
                     completed_statements,
-                    &writer.arena,
+                    &mut writer.arena,
                     &mut writer.transaction,
                     &mut writer.pool,
                     &mut writer.cursors,

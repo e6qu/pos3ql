@@ -2699,6 +2699,16 @@ impl GucState {
         Ok(())
     }
 
+    /// The session's random generator, to restore with
+    /// [`Self::restore_random_state`] when a statement runs again.
+    pub(crate) fn random_state(&self) -> PrngState {
+        self.random.get()
+    }
+
+    pub(crate) fn restore_random_state(&self, state: PrngState) {
+        self.random.set(state);
+    }
+
     fn initialized_random_state(&self) -> Result<PrngState, SqlError> {
         let mut state = self.random.get();
         if !state.initialized {

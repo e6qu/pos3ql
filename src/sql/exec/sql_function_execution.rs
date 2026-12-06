@@ -43,6 +43,13 @@ struct SqlSource {
     /// PostgreSQL's planner runs an IMMUTABLE function called with constant
     /// arguments instead of inlining it.
     planned_with_constants: bool,
+    /// The planner tries to inline the call as the function of a FROM item
+    /// (`inline_set_returning_function`): it parses the body and analyses a
+    /// single statement `during inlining`, and a single `SELECT` then runs
+    /// as part of the calling query.
+    from_item_inlining: bool,
+    /// The type a polymorphic scalar result resolves to for this call.
+    polymorphic_result: Option<i32>,
     /// A volatile function's statements read the catalog as it is when they
     /// run; others read it under the calling statement's snapshot.
     catalog_reads: query::CatalogReads,
@@ -53,7 +60,23 @@ impl SqlSource {
         &self,
         program: &query::RoutineFunctionProgram<'_>,
     ) -> crate::sql::error_context::SqlFunctionInlining {
+        if self.from_item_inlining
+            && program.preceding.is_empty()
+            && matches!(program.result, query::RoutineFunctionResult::Query(_))
+        {
+            return crate::sql::error_context::SqlFunctionInlining::Inlined;
+        }
         choose_inlining(self.planned_with_constants, self.inlinable, program)
+    }
+
+    /// How the planner treats the call while it parses the body and
+    /// prepares a single statement.
+    fn preparation(&self) -> crate::sql::error_context::SqlFunctionInlining {
+        if self.from_item_inlining {
+            crate::sql::error_context::SqlFunctionInlining::Inlining
+        } else {
+            crate::sql::error_context::SqlFunctionInlining::Executed
+        }
     }
 }
 
@@ -107,16 +130,15 @@ impl SqlSource {
         let name = arena
             .alloc_str(self.name.as_str())
             .map_err(|_| query::arena_full_pub())?;
-        // PostgreSQL parses the whole body `during startup`, then checks the
-        // final statement's result as it prepares that statement, or while
-        // the planner inlines a call of a plain expression body.
+        // PostgreSQL parses the whole body `during startup`, then prepares
+        // each statement as the call reaches it.
         let startup = crate::sql::error_context::SqlFunctionFrame {
             name,
             body: text,
             statement: core::cell::Cell::new(0),
-            inlining: crate::sql::error_context::SqlFunctionInlining::Executed,
+            inlining: self.preparation(),
         };
-        let program = crate::sql::error_context::within(&startup, || {
+        let program = startup.run(|| {
             query::parse_stored_routine_function_program(
                 self.body_kind,
                 text,
@@ -137,39 +159,81 @@ impl SqlSource {
                 |statement| query::expand_outer_table_stars(statement, storage, transaction, arena),
             )
         })?;
-        let checking = crate::sql::error_context::SqlFunctionFrame {
-            name,
-            body: text,
-            statement: core::cell::Cell::new(program.preceding.len() + 1),
-            inlining: if !self.planned_with_constants
-                && self.inline_attempted
-                && inlined_by_postgresql(&program)
+        // A single statement is prepared before anything runs, possibly by
+        // the planner's attempt to inline the call; a later final statement
+        // once the statements before it ran.
+        if program.preceding.is_empty() {
+            if !self.from_item_inlining
+                && analysed_while_inlining(
+                    self.planned_with_constants,
+                    self.inline_attempted,
+                    self.body_kind,
+                    &program,
+                )
             {
-                crate::sql::error_context::SqlFunctionInlining::Inlining
-            } else {
-                crate::sql::error_context::SqlFunctionInlining::Executed
-            },
-        };
-        crate::sql::error_context::within(&checking, || {
-            super::check_called_sql_routine_result(
-                storage,
-                transaction,
-                &program,
-                self.kind,
-                &self.columns,
-                &self.parameters,
-                self.result_contract(storage, transaction, arena)?,
-                self.stored
-                    .as_ref()
-                    .map(|stored| (stored.path, stored.view())),
-                arena,
-            )
-        })?;
+                let analysing = crate::sql::error_context::SqlFunctionFrame {
+                    name,
+                    body: text,
+                    statement: core::cell::Cell::new(1),
+                    inlining: crate::sql::error_context::SqlFunctionInlining::Inlining,
+                };
+                analysing.run_program(&program, || {
+                    super::analyse_sql_function_result(storage, transaction, program.result, arena)
+                })?;
+            }
+            let checking = crate::sql::error_context::SqlFunctionFrame {
+                name,
+                body: text,
+                statement: core::cell::Cell::new(1),
+                inlining: if self.from_item_inlining {
+                    self.preparation()
+                } else {
+                    result_check_inlining(
+                        self.planned_with_constants,
+                        self.inline_attempted,
+                        &program,
+                    )
+                },
+            };
+            checking.run_program(&program, || {
+                self.check_final_statement(storage, transaction, &program, arena)
+            })?;
+        }
         Ok(ParsedSource {
             text,
             inputs,
             program,
         })
+    }
+
+    /// The final statement's preparation: its analysis and the check of its
+    /// result against the declaration (`check_sql_fn_retval`).
+    fn check_final_statement(
+        &self,
+        storage: &Storage,
+        transaction: u32,
+        program: &query::RoutineFunctionProgram<'_>,
+        arena: &Arena,
+    ) -> Result<(), SqlError> {
+        super::check_called_sql_routine_result(
+            storage,
+            transaction,
+            program,
+            self.kind,
+            &self.columns,
+            &self.parameters,
+            self.result_contract(storage, transaction, arena)?,
+            self.stored
+                .as_ref()
+                .map(|stored| (stored.path, stored.view())),
+            arena,
+        )?;
+        match self.polymorphic_result {
+            Some(resolved) => {
+                check_polymorphic_result(storage, transaction, resolved, program, arena)
+            }
+            None => Ok(()),
+        }
     }
 
     fn bind_statement<'a>(
@@ -598,16 +662,14 @@ impl SqlExecution {
             statement: core::cell::Cell::new(0),
             inlining,
         };
-        let result = crate::sql::error_context::within(&frame, || {
-            crate::sql::error_position::with_internal_source(parsed.text, || {
-                type_input_plans::with_owner(self.source.owner, || {
-                    type_inputs::with_source(
-                        self.source.input_source,
-                        parsed.text,
-                        parsed.inputs,
-                        || self.execute_body(parsed, arguments, context, &frame),
-                    )
-                })
+        let result = frame.run_program(&parsed.program, || {
+            type_input_plans::with_owner(self.source.owner, || {
+                type_inputs::with_source(
+                    self.source.input_source,
+                    parsed.text,
+                    parsed.inputs,
+                    || self.execute_body(parsed, arguments, context, &frame),
+                )
             })
         });
         context.txn.write_completion_boundary = prior;
@@ -625,6 +687,20 @@ impl SqlExecution {
             frame.statement.set(self.step + 1);
             self.enter_step()?;
             let final_step = self.step == parsed.program.preceding.len();
+            // A later final statement is prepared once the statements before
+            // it ran (a single one was prepared before the call started).
+            if final_step
+                && !parsed.program.preceding.is_empty()
+                && self.command.is_none()
+                && self.pending_query.is_none()
+            {
+                self.source.check_final_statement(
+                    context.storage(),
+                    context.txn.txid,
+                    &parsed.program,
+                    context.arena,
+                )?;
+            }
             let mut command = if let Some(command) = self.command.take() {
                 match command.resume(context.txn) {
                     Ok(command) => command,
@@ -1164,6 +1240,7 @@ pub(in crate::sql) fn execute_sql_function<'a>(
     policy: query::RoutineExecution,
     suspended: &mut Option<SuspendedFunction>,
     constant_arguments: bool,
+    from_item_inlining: bool,
 ) -> Result<FunctionOutput<'a>, SqlError> {
     let controls = &engine.storage.execution_control;
     let rows = &engine.storage.row_work;
@@ -1290,6 +1367,12 @@ pub(in crate::sql) fn execute_sql_function<'a>(
                 inlinable: inlinable_declaration(routine),
                 inline_attempted: inline_attempted(routine),
                 planned_with_constants: planned_with_constants(routine, constant_arguments),
+                from_item_inlining,
+                polymorphic_result: polymorphic_scalar_result(
+                    context.storage(),
+                    context.txn.txid,
+                    routine,
+                ),
                 catalog_reads: if routine.attributes.volatility
                     == crate::storage::RoutineVolatility::Volatile
                 {
@@ -1319,15 +1402,6 @@ pub(in crate::sql) fn execute_sql_function<'a>(
         .source
         .parse(context.storage(), context.txn.txid, arena)?;
     let arguments = state[0].arguments.decode(arena)?;
-    check_polymorphic_sql_result(
-        context.storage(),
-        context.txn.txid,
-        routine,
-        arguments,
-        parsed.text,
-        &parsed.program,
-        arena,
-    )?;
     let result = state[0].execute(&parsed, arguments, &mut context);
     if policy == query::RoutineExecution::Retained
         && result.as_ref().is_err_and(control_flow::is_execution_wait)
@@ -1340,52 +1414,74 @@ pub(in crate::sql) fn execute_sql_function<'a>(
     result
 }
 
-/// PostgreSQL's `check_sql_fn_retval` for a function declared to return a
-/// polymorphic type, once this call's arguments resolve it, and for any other
-/// scalar result: an inlinable body fails `during inlining`, any other at its
-/// final statement.
-pub(crate) fn check_polymorphic_sql_result<'a>(
-    storage: &Storage,
-    txid: u32,
+/// The frame that names a failure preparing a body's single statement: the
+/// planner's attempt to inline the call checks the result of a plain
+/// expression body `during inlining`; otherwise the call prepares its first
+/// statement. An IMMUTABLE function called with constants runs at plan time.
+pub(crate) fn result_check_inlining(
+    planned_with_constants: bool,
+    inline_attempted: bool,
+    program: &query::RoutineFunctionProgram<'_>,
+) -> crate::sql::error_context::SqlFunctionInlining {
+    if !planned_with_constants && inline_attempted && inlined_by_postgresql(program) {
+        crate::sql::error_context::SqlFunctionInlining::Inlining
+    } else {
+        crate::sql::error_context::SqlFunctionInlining::Executed
+    }
+}
+
+/// Whether the planner's attempt to inline a call analyses a single
+/// statement it then finds is not a plain expression: `inline_function`
+/// analyses the statement of any one-statement quoted body `during
+/// inlining` before it looks at its shape.
+pub(crate) fn analysed_while_inlining(
+    planned_with_constants: bool,
+    inline_attempted: bool,
+    body_kind: crate::storage::RoutineBodyKind,
+    program: &query::RoutineFunctionProgram<'_>,
+) -> bool {
+    !planned_with_constants
+        && inline_attempted
+        && body_kind == crate::storage::RoutineBodyKind::String
+        && program.preceding.is_empty()
+        && !inlined_by_postgresql(program)
+}
+
+/// [`analysed_while_inlining`] for a call of `routine`.
+pub(crate) fn routine_analysed_while_inlining(
     routine: &crate::storage::RoutineDef,
-    arguments: &[Datum<'_>],
-    body: &str,
-    program: &query::RoutineFunctionProgram<'a>,
-    arena: &'a Arena,
-) -> Result<(), SqlError> {
-    if routine.kind.is_set_returning() || arguments.len() > crate::storage::MAX_ROUTINE_ARGUMENTS {
-        return Ok(());
-    }
-    let mut argument_oids = [0; crate::storage::MAX_ROUTINE_ARGUMENTS];
-    for (target, argument) in argument_oids.iter_mut().zip(arguments) {
-        *target = argument.type_oid();
-    }
-    check_polymorphic_result(
-        storage,
-        txid,
-        routine,
-        &argument_oids[..arguments.len()],
-        body,
+    program: &query::RoutineFunctionProgram<'_>,
+    constant_arguments: bool,
+) -> bool {
+    analysed_while_inlining(
+        planned_with_constants(routine, constant_arguments),
+        inline_attempted(routine),
+        routine.body_kind,
         program,
-        inlined_by_postgresql(program),
-        arena,
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "SQL function check context")]
-fn check_polymorphic_result<'a>(
+/// [`result_check_inlining`] for a call of `routine`.
+pub(crate) fn routine_result_check_inlining(
+    routine: &crate::storage::RoutineDef,
+    program: &query::RoutineFunctionProgram<'_>,
+    constant_arguments: bool,
+) -> crate::sql::error_context::SqlFunctionInlining {
+    result_check_inlining(
+        planned_with_constants(routine, constant_arguments),
+        inline_attempted(routine),
+        program,
+    )
+}
+
+/// The type a call of `routine` resolves a polymorphic scalar result to,
+/// which PostgreSQL's `check_sql_fn_retval` checks the body against at the
+/// call; `None` for any other result, which CREATE checked.
+pub(crate) fn polymorphic_scalar_result(
     storage: &Storage,
     txid: u32,
     routine: &crate::storage::RoutineDef,
-    argument_oids: &[i32],
-    body: &str,
-    program: &query::RoutineFunctionProgram<'a>,
-    inlined: bool,
-    arena: &'a Arena,
-) -> Result<(), SqlError> {
-    let _ = argument_oids;
-    // Other results are checked at CREATE and by the called-routine check;
-    // a polymorphic one only resolves with a call's argument types.
+) -> Option<i32> {
     let polymorphic = routine
         .function_result_contract()
         .is_some_and(|result| result.polymorphic_type().is_some())
@@ -1393,9 +1489,6 @@ fn check_polymorphic_result<'a>(
             .arguments()
             .iter()
             .any(|argument| argument.polymorphic_type().is_some());
-    if !polymorphic {
-        return Ok(());
-    }
     // A polymorphic call runs an instance whose result is already resolved.
     let scalar = routine.kind.function_result().is_some_and(|result| {
         !matches!(
@@ -1403,49 +1496,39 @@ fn check_polymorphic_result<'a>(
             ColType::Composite(_) | ColType::Record | ColType::Void
         )
     });
-    let Some(resolved) = scalar
-        .then(|| storage.routine_function_result_oid(routine, txid))
-        .flatten()
-    else {
-        return Ok(());
-    };
+    if routine.kind.is_set_returning() || !polymorphic || !scalar {
+        return None;
+    }
+    storage.routine_function_result_oid(routine, txid)
+}
+
+/// Checks the final statement of `program` returns `resolved`, the type
+/// [`polymorphic_scalar_result`] gave the call.
+pub(crate) fn check_polymorphic_result(
+    storage: &Storage,
+    txid: u32,
+    resolved: i32,
+    program: &query::RoutineFunctionProgram<'_>,
+    arena: &Arena,
+) -> Result<(), SqlError> {
     let declared = crate::sql::catalog::format_type_name(storage, txid, resolved)?;
-    let frame = crate::sql::error_context::SqlFunctionFrame {
-        name: routine.name.as_str(),
-        body,
-        // PostgreSQL 18 checks the final query as it prepares that statement.
-        statement: core::cell::Cell::new(program.preceding.len() + 1),
-        inlining: if inlined && inline_attempted(routine) {
-            crate::sql::error_context::SqlFunctionInlining::Inlining
-        } else {
-            crate::sql::error_context::SqlFunctionInlining::Executed
-        },
-    };
-    crate::sql::error_context::within(&frame, || {
-        query::check_routine_scalar_result(
-            program,
-            resolved,
-            declared.as_str(),
-            storage,
-            txid,
-            arena,
-        )
-    })
+    query::check_routine_scalar_result(program, resolved, declared.as_str(), storage, txid, arena)
 }
 
 /// The planner's inlining attempt for a call of `routine` checks a
-/// polymorphic result as PostgreSQL's `inline_function` does.
-#[expect(clippy::too_many_arguments, reason = "planner inlining context")]
+/// polymorphic result of `statement`, the body, as PostgreSQL's
+/// `inline_function` does.
 pub(crate) fn check_inlined_polymorphic_result<'a>(
     storage: &Storage,
     txid: u32,
     routine: &crate::storage::RoutineDef,
-    argument_oids: &[i32],
     body: &'a str,
     statement: &'a crate::sql::ast::Stmt<'a>,
-    inlinable: bool,
     arena: &'a Arena,
 ) -> Result<(), SqlError> {
+    let Some(resolved) = polymorphic_scalar_result(storage, txid, routine) else {
+        return Ok(());
+    };
     let query = match statement {
         crate::sql::ast::Stmt::Select(select) => query::RoutineQuery::Select(select),
         crate::sql::ast::Stmt::SetQuery(set) => query::RoutineQuery::Set(set),
@@ -1454,20 +1537,12 @@ pub(crate) fn check_inlined_polymorphic_result<'a>(
     let program = query::RoutineFunctionProgram {
         source: body,
         preceding: &[],
+        copies: &[],
         result: query::RoutineFunctionResult::Query(
             arena.alloc(query).map_err(|_| query::arena_full_pub())?,
         ),
     };
-    check_polymorphic_result(
-        storage,
-        txid,
-        routine,
-        argument_oids,
-        body,
-        &program,
-        inlinable,
-        arena,
-    )
+    check_polymorphic_result(storage, txid, resolved, &program, arena)
 }
 
 fn response_full(_: WireFull) -> SqlError {

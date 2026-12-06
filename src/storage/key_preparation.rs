@@ -6,6 +6,9 @@ pub(super) enum EnforcerRows {
     Rebuild,
     ReusePrepared,
     RebuildRecovered,
+    /// Rebuilds every binding but other indexes' expression or partial
+    /// ones, whose keys `REINDEX INDEX` does not compute.
+    RebuildIndex(u64),
 }
 
 pub(super) struct ValueKeyPreparation {

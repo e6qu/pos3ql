@@ -519,7 +519,11 @@ fn expression_start(expression: &crate::sql::ast::Expr<'_>) -> Option<(usize, So
         Expr::IsNull { operand, .. }
         | Expr::Collate { operand, .. }
         | Expr::InList { operand, .. }
-        | Expr::Like { operand, .. } => expression_start(operand),
+        | Expr::Like { operand, .. }
+        | Expr::Match { operand, .. }
+        | Expr::AnyAll { operand, .. }
+        | Expr::InSubquery { operand, .. }
+        | Expr::QuantifiedSubquery { operand, .. } => expression_start(operand),
         // A field selection or subscript starts with its base expression.
         Expr::Field { base, .. } | Expr::Subscript { base, .. } | Expr::Slice { base, .. } => {
             expression_start(base)
@@ -937,6 +941,23 @@ pub(crate) fn expression_error(
                 }
             }
         }
+        // An operator's explicit schema is looked up at the operator.
+        Expr::Call {
+            name,
+            source_position,
+            ..
+        } if state == sqlstate::INVALID_SCHEMA_NAME
+            && crate::sql::ast::catalog_operator_call(name)
+                .and_then(|(schema, _)| schema)
+                .is_some_and(|schema| {
+                    message
+                        .strip_prefix("schema \"")
+                        .and_then(|rest| rest.strip_suffix("\" does not exist"))
+                        == Some(schema)
+                }) =>
+        {
+            at_parsed_offset(error, source_position.get())
+        }
         // NULLIF's equality operator is resolved at the call.
         Expr::Call {
             name: "nullif",
@@ -1266,6 +1287,32 @@ fn with_internal_source_from<R>(
                 offset_base,
                 copies_base: 0,
                 internal: true,
+            })
+        }),
+        ANALYZED.with(|flag| flag.replace(true)),
+    );
+    run()
+}
+
+/// Runs `run` with `text`, a catalog definition a statement parses again
+/// (an index `ALTER COLUMN TYPE` defines again), parsed with `copies`, as
+/// the source analysis errors are positioned in. PostgreSQL reports such a
+/// position as the statement's cursor, though it counts in `text`.
+pub(crate) fn with_redefinition_source<R>(
+    text: &str,
+    copies: &[SourceCopy],
+    run: impl FnOnce() -> R,
+) -> R {
+    let _scope = SourceScope(
+        SOURCE.with(|source| {
+            source.replace(Source {
+                text: text.as_ptr(),
+                len: text.len(),
+                copies: copies.as_ptr(),
+                copies_len: copies.len(),
+                offset_base: 0,
+                copies_base: 0,
+                internal: false,
             })
         }),
         ANALYZED.with(|flag| flag.replace(true)),

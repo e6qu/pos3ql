@@ -1806,6 +1806,12 @@ impl TxnState {
                 && !self.commits_shared()
     }
 
+    /// Whether a connection's next step in this transaction must run alone,
+    /// given the wait its statement parked on, if any.
+    pub(crate) fn next_step_needs_exclusive(&self, parked: Option<super::StatementWait>) -> bool {
+        parked == Some(super::StatementWait::ExclusiveStep) || self.needs_exclusive_step()
+    }
+
     /// Every step of the transaction was shared, so it changed at most rows
     /// it owns, and no trigger event waits for the commit: it commits in a
     /// shared step under the commit lock. A serializable transaction that
@@ -3767,6 +3773,7 @@ impl TxnState {
                 "row definition selection belongs to another transaction"
             ));
         }
+        let stores_image = image.is_some();
         let written = storage.write_pending_image(target, rowid, command, image, statistics);
         // The row is published (or not written): other writers' key checks
         // of the table may proceed.
@@ -3775,6 +3782,13 @@ impl TxnState {
         if let Err(error) = self.touch(target.table() as u32, rowid, undo) {
             storage.restore_pending(target.table(), rowid, self.txid, undo);
             return Err(error);
+        }
+        // A data-changing statement prepares the row's commit keys as it
+        // stores the row, as PostgreSQL computes index keys, so an error a
+        // key raises comes from that row's write.
+        if stores_image && crate::sql::query::routine_calls_replay_by_order() {
+            let at = self.touched().len() - 1;
+            storage.prepare_touched_row_keys(self.txid, &self.touched()[at..])?;
         }
         Ok(undo)
     }

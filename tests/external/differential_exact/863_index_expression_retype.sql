@@ -1,8 +1,8 @@
 -- ALTER COLUMN TYPE rebuilds an index whose expression calls a function with
 -- the old column type: the call no longer resolves, as when the index is
 -- parsed again, and the statement fails with PostgreSQL's error.
-CREATE FUNCTION rw863(integer) RETURNS integer IMMUTABLE LANGUAGE plpgsql
-  AS $$BEGIN RETURN $1 + 1; END$$;
+CREATE FUNCTION rw863(integer) RETURNS integer IMMUTABLE LANGUAGE sql
+  AS $$SELECT $1 + 1$$;
 CREATE FUNCTION sq863(integer) RETURNS integer IMMUTABLE LANGUAGE sql
   AS $$SELECT $1 * 2$$;
 CREATE TABLE t863 (a integer, b integer);

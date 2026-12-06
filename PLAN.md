@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 11 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 14 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -557,6 +557,30 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   memtable entry and checkpoint image) so that checkpoints, spilled-row
   reads, recovery and unique-violation checks read them rather than
   computing them again.
+- [x] An error in an SQL function's body carries PostgreSQL's context: the
+  body is the internal query with a `LINE n:` caret (folded and quoted names
+  too), and the context line is `during startup`, `statement N` or `during
+  inlining`, chosen as `evaluate_function`, `inline_function` and
+  `inline_set_returning_function` choose. A later statement is analysed only
+  after the earlier ones ran. A set-returning function in `FROM` reports
+  `during inlining`, or no context once inlined, unless it is strict,
+  volatile or `WITH ORDINALITY`; index builds, defaults, `CHECK` constraints
+  and triggers report the planner's context. `OPERATOR(schema.op)` looks only
+  in its schema: `3F000` for an unknown one, and `42883` names the qualified
+  operator (it failed with `42P13`). Fixtures 755 and 1126.
+- [ ] A nested SQL function call inside an SQL function's statement is folded
+  with the outer call's arguments as constants in PostgreSQL, so `1/$1` with
+  `$1 = 0` fails in planning `during inlining` of the inner function under
+  the outer `statement 1`; pos3ql evaluates it per row and reports only the
+  outer context. Statements of SQL functions need the arguments installed as
+  custom-plan parameters.
+- [ ] A PL/pgSQL function's name in a context line is fixed when PostgreSQL
+  compiles it (also at `CREATE FUNCTION`), under the search path then;
+  pos3ql formats it when the error is raised, so under another search path
+  it prints `public.plf(integer)` where PostgreSQL prints `plf(integer)`.
+- [ ] After planning a PL/pgSQL expression fails, PostgreSQL runs it on the
+  non-simple path, so a later runtime error carries its `PL/pgSQL
+  assignment` or expression line; pos3ql omits that line.
 - [x] Publications check the replica identity as a statement runs, as
   PostgreSQL's `CheckCmdReplicaIdentity` does: `UPDATE` or `DELETE` of a
   published table without one fails with `55000` (`cannot update table "t"

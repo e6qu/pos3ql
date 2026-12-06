@@ -5664,6 +5664,9 @@ pub struct InlinedCall<'a> {
     pub(crate) oid: i32,
     pub(crate) name: &'a str,
     pub(crate) body: &'a str,
+    /// Where the parser's copied tokens of the inlined expression were
+    /// written in `body`.
+    pub(crate) copies: &'a [crate::sql::error_position::SourceCopy],
 }
 
 /// A function whose inlined body [`fold`] is folding: `inline_function`
@@ -6351,7 +6354,6 @@ fn fold<'a>(
                 )?;
             }
             // `simplify_function`: a call no constant folding settled is
-
             // replaced by its SQL function's body when `inline_function`
             // accepts it, and the body folds in its place, under the
             // function's `during inlining` context.
@@ -6386,9 +6388,8 @@ fn fold<'a>(
                             statement: core::cell::Cell::new(0),
                             inlining: crate::sql::error_context::SqlFunctionInlining::Inlining,
                         };
-                        return crate::sql::error_context::within(&frame, || {
-                            fold(call.expression, arena, inner)
-                        });
+                        return frame
+                            .run_parsed(call.copies, || fold(call.expression, arena, inner));
                     }
                 }
             }
@@ -8111,6 +8112,15 @@ fn literal_operand_error<'a>(
     }
 }
 
+/// An operator as an error names it: with the schema it was qualified with
+/// (`OPERATOR(public.+)`), as PostgreSQL's `NameListToString` writes it.
+pub(crate) fn written_operator(schema: Option<&str>, symbol: &str) -> crate::util::StackStr<260> {
+    match schema {
+        Some(schema) => crate::stack_format!(260, "{}.{}", schema, symbol),
+        None => crate::stack_format!(260, "{}", symbol),
+    }
+}
+
 /// Completes the signature of a [`function_argument_mismatch`] raised by a
 /// call with several arguments, naming every argument's type as PostgreSQL's
 /// `function f(type, ...) does not exist` does.
@@ -8163,6 +8173,12 @@ fn complete_function_mismatch<'a>(
         },
         _ => None,
     };
+    let schema = match expression {
+        Expr::Call { name, .. } => {
+            super::ast::catalog_operator_call(name).and_then(|(schema, _)| schema)
+        }
+        _ => None,
+    };
     if let Some((symbol, left, right)) = operator {
         let named = error
             .message
@@ -8171,21 +8187,30 @@ fn complete_function_mismatch<'a>(
             .filter(|_| error.sqlstate == sqlstate::UNDEFINED_FUNCTION);
         let left_type = left.map(type_of);
         let right_type = type_of(right);
+        // A signature named without the operator's written schema.
+        let unqualified = match left_type {
+            Some(left_type) => crate::stack_format!(260, "{left_type} {symbol} {right_type}"),
+            None => crate::stack_format!(260, "{symbol} {right_type}"),
+        };
         if let Some(named) = named
-            && (named == symbol || Some(named) == left_type || named == right_type)
+            && (named == symbol
+                || Some(named) == left_type
+                || named == right_type
+                || (schema.is_some() && named == unqualified.as_str()))
         {
+            let written = written_operator(schema, symbol);
             return match left_type {
                 Some(left_type) => sql_err!(
                     sqlstate::UNDEFINED_FUNCTION,
                     "operator does not exist: {} {} {}",
                     left_type,
-                    symbol,
+                    written.as_str(),
                     right_type
                 ),
                 None => sql_err!(
                     sqlstate::UNDEFINED_FUNCTION,
                     "operator does not exist: {} {}",
-                    symbol,
+                    written.as_str(),
                     right_type
                 ),
             };

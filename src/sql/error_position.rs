@@ -937,6 +937,23 @@ pub(crate) fn expression_error(
                 }
             }
         }
+        // An operator's explicit schema is looked up at the operator.
+        Expr::Call {
+            name,
+            source_position,
+            ..
+        } if state == sqlstate::INVALID_SCHEMA_NAME
+            && crate::sql::ast::catalog_operator_call(name)
+                .and_then(|(schema, _)| schema)
+                .is_some_and(|schema| {
+                    message
+                        .strip_prefix("schema \"")
+                        .and_then(|rest| rest.strip_suffix("\" does not exist"))
+                        == Some(schema)
+                }) =>
+        {
+            at_parsed_offset(error, source_position.get())
+        }
         // NULLIF's equality operator is resolved at the call.
         Expr::Call {
             name: "nullif",

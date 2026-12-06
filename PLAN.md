@@ -593,7 +593,8 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   checks and messages; a row filter is coerced to boolean, then refused for
   user-defined types, mutable or user-defined functions and other nodes
   PostgreSQL refuses, positioned at the node. Dropping a replica identity
-  index is allowed. `information_schema` in `FOR TABLES IN SCHEMA` is
+  index is allowed. Dropping a table removes it from its publications; a
+  table created later in its catalog slot was a member. `information_schema` in `FOR TABLES IN SCHEMA` is
   refused with `0A000`, as pos3ql cannot store built-in schema membership.
   Fixture 1125.
 - [x] Index, exclusion constraint, `CHECK`, policy, rule and trigger `WHEN`

@@ -285,3 +285,6 @@ INSERT INTO gone VALUES (1);
 UPDATE gone SET a = 2;
 SELECT pubname, tablename FROM pg_publication_tables WHERE pubname = 'pgone';
 DROP PUBLICATION pgone;
+-- The fixture leaves no publication behind.
+DROP PUBLICATION d1, d17, r32, r33, r34, r35, r36, r37, r38, r39;
+SELECT count(*) FROM pg_publication;

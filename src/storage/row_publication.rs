@@ -331,7 +331,9 @@ impl Storage {
             }
             definition.schema(&mut schema)
         };
-        let keys = self.prepare_pending_keys(table, txid, image, &schema[..columns])?;
+        let keys = crate::sql::query::index_key_calls::with_key_row(rowid, || {
+            self.prepare_pending_keys(table, txid, image, &schema[..columns])
+        })?;
         let resident = self.resident_row_state(table, rowid)?;
         if let Some(owner) = resident
             .as_ref()

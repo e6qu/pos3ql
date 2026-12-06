@@ -29,6 +29,11 @@ pub(super) mod input_progress;
 pub(crate) use backward_scan::{select_scans_backward, set_query_scans_backward};
 pub(crate) mod index_key_calls;
 mod invocation_results;
+mod statement_events;
+pub(crate) use statement_events::{
+    EventFiring, FiringReached, event_firings_armed, keep_volatile_values, reach_event_firing,
+    volatile_value,
+};
 mod suspended_invocations;
 pub(crate) use invocation_results::OwnedRoutineResult;
 use invocation_results::{RoutineInvocationResult, RoutineResults};
@@ -2118,7 +2123,9 @@ pub(crate) struct SuspendedRoutineCall {
 pub(crate) struct RoutineInvocationState {
     pub(super) suspended: RefCell<Option<SuspendedRoutineCall>>,
     pub(super) execution: RoutineExecution,
-    unowned_values: Cell<bool>,
+    /// The call position where this attempt computed its first volatile
+    /// value nothing keeps: running the statement again recomputes it.
+    unowned_values: Cell<Option<usize>>,
     next: Cell<usize>,
     /// Where each attempt starts replaying: past the calls and saved inputs
     /// of steps that finished before an attempt ran their `AFTER` work.
@@ -2174,6 +2181,16 @@ pub(crate) struct RoutineInvocationState {
     /// The firing that starts at this log position runs on the engine, so
     /// its effects are logged and stay visible to the calls after it.
     engine_firing: Cell<Option<usize>>,
+    /// The event trigger firings a utility statement's attempts stop for.
+    events: Cell<statement_events::EventFirings>,
+    /// Volatile built-in values a utility statement's rewrite computed.
+    volatile: RefCell<statement_events::KeptVolatileValues>,
+    /// The attempts keep each volatile built-in value, since one ran again
+    /// after computing values it did not keep.
+    keeps_volatile: Cell<bool>,
+    /// The session's random generator before the first volatile value the
+    /// statement computed without keeping it.
+    statement_random: Cell<Option<crate::sql::guc::PrngState>>,
 }
 
 /// What a statement keeps of its foreign scans across attempts.
@@ -2471,6 +2488,8 @@ pub(crate) fn without_routine_invocations<R>(execute: impl FnOnce() -> R) -> R {
 pub(crate) struct InvocationPosition {
     calls: usize,
     inputs: usize,
+    /// The kept volatile values the steps before used.
+    volatile: usize,
 }
 
 /// Runs the evaluation of the uncorrelated subquery `node` whose value the
@@ -2620,6 +2639,14 @@ pub(crate) fn with_active_routine_invocations<R>(
                 &*(arena as *const Arena),
             )
         }))
+    })
+}
+
+/// Whether the running statement replays its routine calls by their order
+/// (a data-changing statement), not by index key site.
+pub(crate) fn routine_calls_replay_by_order() -> bool {
+    with_active_routine_invocations(|active| {
+        active.is_some_and(|(invocations, _)| !invocations.engine_calls_only)
     })
 }
 
@@ -2783,11 +2810,43 @@ pub(crate) fn protect_statement_effects() {
     });
 }
 
-pub(crate) fn record_unowned_value() {
-    if !input_progress::owns_value() {
+/// How a statement whose attempt stopped runs again.
+#[derive(Clone, Copy)]
+pub(crate) enum Replay {
+    /// The pending routine runs, then the statement.
+    Run,
+    /// The statement runs again keeping its volatile values, from the
+    /// session's random generator state `random`; the routine runs later.
+    KeepingVolatileValues { random: crate::sql::guc::PrngState },
+}
+
+/// Records the session's random generator in the active log before its
+/// statement computes the first volatile value nothing keeps.
+fn record_statement_random() -> Result<(), SqlError> {
+    if input_progress::owns_value() {
+        return Ok(());
+    }
+    let missing = with_active_routine_invocations(|context| {
+        context.is_some_and(|(calls, _)| calls.statement_random.get().is_none())
+    });
+    if missing {
+        let random = crate::sql::guc::with_active_state(|guc| Ok(guc.random_state()))?;
         with_active_routine_invocations(|context| {
             if let Some((calls, _)) = context {
-                calls.unowned_values.set(true);
+                calls.statement_random.set(Some(random));
+            }
+        });
+    }
+    Ok(())
+}
+
+fn record_unowned_value() {
+    if !input_progress::owns_value() {
+        with_active_routine_invocations(|context| {
+            if let Some((calls, _)) = context
+                && calls.unowned_values.get().is_none()
+            {
+                calls.unowned_values.set(Some(calls.next.get()));
             }
         });
     }
@@ -2798,11 +2857,12 @@ impl RoutineInvocationState {
         Self {
             suspended: RefCell::new(None),
             execution,
-            unowned_values: Cell::new(false),
+            unowned_values: Cell::new(None),
             next: Cell::new(0),
             first: Cell::new(InvocationPosition {
                 calls: 0,
                 inputs: 0,
+                volatile: 0,
             }),
             pending: Cell::new(None),
             pending_replay: Cell::new(None),
@@ -2825,6 +2885,10 @@ impl RoutineInvocationState {
             completing_key_call: Cell::new(false),
             inline_firing: Cell::new(None),
             engine_firing: Cell::new(None),
+            events: Cell::new(statement_events::EventFirings::UNARMED),
+            volatile: RefCell::new(statement_events::KeptVolatileValues::new()),
+            keeps_volatile: Cell::new(false),
+            statement_random: Cell::new(None),
         }
     }
 
@@ -3193,6 +3257,15 @@ impl RoutineInvocationState {
     /// input log restarting at its beginning would rewind the calls too.
     pub(crate) fn begin_attempts_here(&self) {
         self.first.set(self.position());
+        self.begin_volatile_values();
+    }
+
+    /// An attempt's values: what an earlier attempt or a finished step
+    /// computed is not computed again, so neither its unkept values nor the
+    /// generator state before them bear on running again.
+    fn begin_volatile_values(&self) {
+        self.unowned_values.set(None);
+        self.statement_random.set(None);
     }
 
     pub(crate) fn require_arena(&self, arena: &Arena) -> Result<(), SqlError> {
@@ -3210,19 +3283,38 @@ impl RoutineInvocationState {
         self.results.borrow().len() != 0 || self.suspended.borrow().is_some()
     }
 
-    pub(crate) fn require_replay(&self) -> Result<(), SqlError> {
-        if self.unowned_values.get() {
-            return Err(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "expression restart requires owned volatile values"
-            ));
+    /// Whether the statement may run again: the pending routine runs now,
+    /// or, when the attempt computed volatile values it did not keep after
+    /// every routine that ran, the statement runs again from the session's
+    /// generator state before the first of them, keeping every such value,
+    /// and the routine runs when an attempt reaches it again. A routine that
+    /// may have read a value no log keeps refuses.
+    pub(crate) fn require_replay(&self) -> Result<Replay, SqlError> {
+        let Some(unowned_at) = self.unowned_values.get() else {
+            return Ok(Replay::Run);
+        };
+        // Every routine that ran was reached before the first such value, so
+        // none of them read it.
+        if let Some(random) = self.statement_random.get()
+            && !self.keeps_volatile.get()
+            && self.results.borrow().len() <= unowned_at
+        {
+            self.keeps_volatile.set(true);
+            self.unowned_values.set(None);
+            return Ok(Replay::KeepingVolatileValues { random });
         }
-        Ok(())
+        Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "expression restart requires owned volatile values"
+        ))
     }
 
     pub(crate) fn begin_attempt(&self) {
         self.begin_key_attempt();
+        self.begin_statement_events_attempt();
         let first = self.first.get();
+        self.begin_volatile_values();
+        self.volatile.borrow_mut().seek(first.volatile);
         self.next.set(first.calls);
         self.attempt.set(self.attempt.get().wrapping_add(1));
         self.pending.set(None);
@@ -3274,6 +3366,26 @@ impl RoutineInvocationState {
             }
             index_key_calls::KeyCall::Placeholder => {
                 return Ok(Some(Datum::Null));
+            }
+            index_key_calls::KeyCall::Repeat(ordinal) => {
+                if ordinal >= self.results.borrow().len() {
+                    return Err(sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "an index key repeated a call that has no result"
+                    ));
+                }
+                let saved = invocation_results::result_at(
+                    &self.results.borrow(),
+                    statement_arena,
+                    ordinal,
+                )?;
+                let OwnedRoutineResult::Scalar(value) = saved.value else {
+                    return Err(sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "an index key call changed from a table source to a scalar expression"
+                    ));
+                };
+                return value.scalar(statement_arena, query_arena).map(Some);
             }
         }
         let ordinal = self.next.get();
@@ -3474,6 +3586,7 @@ impl RoutineInvocationState {
         InvocationPosition {
             calls: self.next.get(),
             inputs: self.inputs.position(),
+            volatile: self.volatile.borrow().position(),
         }
     }
 
@@ -3488,6 +3601,7 @@ impl RoutineInvocationState {
         }
         self.next.set(position.calls);
         self.inputs.seek(position.inputs);
+        self.volatile.borrow_mut().seek(position.volatile);
         Ok(())
     }
 

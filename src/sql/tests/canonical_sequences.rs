@@ -546,10 +546,10 @@ fn sequence_advances_from_another_transaction_survive_cold_commit_retries() {
                     .unwrap();
             }
             engine
-                .execute_simple_from(
+                .execute_simple_from_steps(
                     query,
                     completed_statements,
-                    &session.arena,
+                    &mut session.arena,
                     &mut session.transaction,
                     &mut session.pool,
                     &mut session.cursors,

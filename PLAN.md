@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 10 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 13 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -467,6 +467,50 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [x] `ON CONFLICT DO NOTHING` without a target checks its arbiters in index
   order, so a deferrable constraint no longer raises `55000` for a row an
   earlier arbiter skips; `ALTER CONSTRAINT` reads its attribute lists (1070).
+- [x] `ON CONFLICT` probes its arbiters as PostgreSQL's
+  `ExecCheckIndexConstraints` does: in index OID order, testing a partial
+  index's predicate and computing the proposed row's key once, then
+  computing an existing row's key only for rows the key's value binding or
+  the pending key index names, and stopping at the first conflict. Other
+  indexes are not consulted, and a partition arbitrates on its own clones of
+  the inferred keys even when its columns match the parent's. A unique
+  expression index whose key calls a PL/pgSQL function now catches a
+  committed duplicate: keys prepared at commit from a placeholder value are
+  prepared again (1122).
+- [ ] Probe expression and partial exclusion constraints, and NULL keys of
+  `NULLS NOT DISTINCT` indexes, through a value binding. No binding holds
+  those keys today, so `ON CONFLICT` and the write checks read every row and
+  call the key and predicate functions of rows PostgreSQL's index never
+  returns.
+- [x] An `ALTER TABLE` rewrite computes each row's volatile value once
+  (`random()`, `clock_timestamp()`, `gen_random_uuid()` in a default or
+  `USING`), also when a PL/pgSQL index key or default makes the statement
+  run again, which failed with `0A000` (`expression restart requires owned
+  volatile values`); `random()` after `setseed` gives PostgreSQL's values.
+  The writes of PL/pgSQL calls a utility statement made before it ran again
+  are kept (they were rolled back). `table_rewrite` fires where and why
+  PostgreSQL rewrites: a new column with a volatile default, a stored
+  generated, identity or `serial` column or a domain with constraints (2),
+  a retype changing stored values (4), a persistence change (1), another
+  access method (8), ORed, for each partition and inheritance child, after
+  the subcommands are checked; `ddl_command_start` fires once per
+  statement, before the calls its attempts make. A `USING` naming a missing
+  column fails before the rewrite, at the column. Adding or renaming to an
+  existing column names its relation (1123).
+- [x] A statement that runs again for a PL/pgSQL call (an index key, a
+  default, a select list) after computing volatile values (`random()`,
+  `clock_timestamp()`) no longer raises `0A000` (`expression restart requires
+  owned volatile values`) when no routine that ran could have read them: it
+  runs again from the session's generator state before the first of them,
+  keeping each value from then on, so every value is computed once and
+  `setseed` gives PostgreSQL's values (`INSERT INTO t (a) VALUES (1), (2)`
+  with a `random()` default and a PL/pgSQL key, `CREATE TABLE AS SELECT
+  random(), f(a)`). Fixture 1121.
+- [ ] A utility statement a routine body runs (`DO $$ BEGIN ALTER TABLE t
+  ...; END $$`, `CREATE INDEX` alike) whose index key calls a PL/pgSQL
+  function raises `0A000` (`PL/pgSQL functions require a resumable query
+  executor`); its `table_rewrite` triggers fire before it runs, for every
+  table it rewrites.
 
 **Messages, notices and positions:**
 
@@ -487,13 +531,46 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   (`UPDATE t SET a = 1/0 WHERE ''::tsquery IS NOT NULL`), and reading a
   stored view, default, rule or policy raises none, as PostgreSQL stores the
   converted constant. Fixture 1108.
-- [ ] Index key calls: a key whose calls nest restarts once per build, not
-  per row; `REINDEX INDEX`, writes and table rewrites stop repeating the
-  other indexes' key notices; a partial unique index's predicate and key
-  calls interleave as in PostgreSQL. Today an `INSERT` computes an
-  expression key twice per row (a `RAISE NOTICE` in its function is
-  repeated), `UPDATE t SET a = a` computes keys PostgreSQL's HOT check
-  skips, and `ALTER TABLE ... TYPE` rebuilds each expression key three times.
+- [x] Index keys that call PL/pgSQL run once per row and index, in
+  PostgreSQL's order. `INSERT`, `COPY` and `UPDATE` compute a row's keys as it
+  is stored, each index in OID order (a reused catalog slot no longer changes
+  it), each key checked before the next index's is computed, so a row an
+  earlier unique key rejects runs no later key's routines; `CREATE INDEX`, `REINDEX`, `VACUUM FULL`, `CLUSTER` and `ALTER TABLE`
+  rewrites build index by index, a partial index's predicate before its key
+  for each row. Marking the clustered index computes no key. `ALTER COLUMN
+  TYPE` parses each affected index's definition again before the rewrite, so
+  `function k4(bigint) does not exist` comes before any key call, positioned
+  in that definition as PostgreSQL positions it. A key's nested routine calls
+  match. An expression's function that no longer resolves names its argument
+  types (`function k(bigint) does not exist`), not `does not exist for these
+  argument types`. Fixture 1121. Two differences remain, both client-visible
+  only through a key function's side effects: an `UPDATE` that changes no
+  indexed column computes its keys, as PostgreSQL does when the row's page
+  has no room for a HOT update (page fill is pos3ql's own); and `CLUSTER`
+  runs no sort comparisons through the key function, as its sort is internal.
+- [ ] An `ALTER TABLE` PostgreSQL does not rewrite (`ADD COLUMN c int DEFAULT
+  5`, `DROP COLUMN`, a binary-coercible retype) computes no index key there,
+  but pos3ql rewrites the rows itself and rebuilds each value binding, which
+  computes every expression key once. The rows keep their identifiers and
+  indexed values, so the bindings can be kept: the pending table definition
+  must record that its rewrite kept the indexed values, and binding
+  preparation and row publication must then reuse each binding whose
+  columns are unchanged.
+- [ ] A volatile built-in evaluated while a routine call's inputs are
+  prepared (`round(random()::numeric, 6)` beside a PL/pgSQL `f(a)` in a
+  select list) is computed again each time the statement runs again, so
+  after `setseed` its values differ from PostgreSQL's. The input log keeps a
+  value only for the call an attempt stops in, and replays it whole, skipping
+  every value computed while preparing it; the log must record which of
+  those values a replayed input stands for, so the statement can keep the
+  others and restore the generator around them.
+- [ ] A unique violation on an expression key computes the existing row's key
+  once to confirm the match, where PostgreSQL compares the key stored in its
+  index: value bindings keep key hashes, not keys. Storing the expression keys
+  of PL/pgSQL-calling indexes would remove the call.
+- [ ] Each row restarts the statement once when a partial index's predicate
+  calls PL/pgSQL, since its key cannot be known until the predicate has run;
+  the notices match, but a large build does one restart per qualifying row.
 - [ ] Parse converts the literals of `CREATE TABLE AS` and `DECLARE` (their
   queries are parsed from text when they run, so their notices and analysis
   errors arrive at Execute today). A utility statement's type modifier
@@ -1084,9 +1161,20 @@ server under load and checks recovery.
 - [x] Report configured and parked workers, per-worker busy time and steps,
   and reload successes and failures in `/metrics`; `SHOW sql_workers` and
   `SHOW max_sql_workers` return the values in effect.
-- [ ] Run the `sql::` statement corpus through shared steps in the unit
+- [x] Run the `sql::` statement corpus through shared steps in the unit
   suite, so a statement that reaches an exclusive-only action from a shared
-  step fails locally, not first in the multi-worker differential runs.
+  step fails locally, not first in the multi-worker differential runs. The
+  fixture helpers run each simple-query and Bind/Execute request as workers
+  run a connection's steps (`src/sql/tests/worker_steps.rs`): the gate mode
+  comes from the connection's own rule (`TxnState::next_step_needs_exclusive`),
+  the step runs through the workers' `step_gate::run_step`, and a stop for an
+  exclusive step drops the attempt's output and reruns, or resumes, the
+  statement exclusively with the arena a connection keeps. The run found two
+  bugs, now fixed: a foreign-table scan or write sent its remote commands
+  from a shared step and sent them again when the statement reran (remote
+  sessions now stop a shared step first, and remote commands assert an
+  exclusive step or the commit lock), and a batched foreign `INSERT` that
+  waited before sending a full batch dropped the queued rows.
 - [ ] Tests: every correctness gate (differential corpora, drivers,
   regression schedule, MVCC comparison, empty-cache recovery) runs with
   several workers (done for `run.sh` and `differential.sh` servers; the

@@ -14,6 +14,17 @@
 //! collected. When the attempt ends, the engine runs the collected calls in
 //! their order and the statement restarts, so a build needs as many
 //! attempts as its keys nest calls, not one per row.
+//!
+//! A partial index's predicate decides whether its row's key is computed,
+//! and PostgreSQL calls the two in turn, row by row. A predicate that read
+//! a placeholder leaves its key unknown, so every later call waits for the
+//! next attempt too: such a build restarts once per row.
+//!
+//! A data-changing statement replays its calls by their order instead. Its
+//! row's key is evaluated by its size check, its uniqueness checks and its
+//! storage write, each with the row's identifier: the first evaluation of a
+//! key in an attempt makes its calls, and each later one reads the results
+//! the first one logged.
 
 use super::*;
 
@@ -47,6 +58,9 @@ std::thread_local! {
     static ROW: Cell<Option<u64>> = const { Cell::new(None) };
     /// The index whose keys are being evaluated.
     static INDEX: Cell<Option<u64>> = const { Cell::new(None) };
+    /// A predicate in this attempt read a placeholder: the calls after it
+    /// wait, since its key's calls, if any, come first.
+    static PREDICATE_UNKNOWN: Cell<bool> = const { Cell::new(false) };
 }
 
 struct RestoreCell(
@@ -64,6 +78,19 @@ impl Drop for RestoreCell {
 pub(crate) fn with_key_row<R>(rowid: u64, run: impl FnOnce() -> R) -> R {
     let _restore = RestoreCell(&ROW, ROW.with(|cell| cell.replace(Some(rowid))));
     run()
+}
+
+/// Evaluating keys of one row, until dropped.
+pub(crate) struct KeyRow {
+    _restore: RestoreCell,
+}
+
+impl KeyRow {
+    pub(crate) fn enter(rowid: u64) -> Self {
+        Self {
+            _restore: RestoreCell(&ROW, ROW.with(|cell| cell.replace(Some(rowid)))),
+        }
+    }
 }
 
 /// An index's identity for its keys' sites: its name, which, unlike its
@@ -132,16 +159,24 @@ fn with_key_site<R>(site: KeySite, evaluate: impl FnOnce() -> R) -> R {
             tainted: false,
         }))
     }));
-    evaluate()
+    let result = evaluate();
+    if site.position == KeySite::PREDICATE
+        && ACTIVE.with(Cell::get).is_some_and(|active| active.tainted)
+    {
+        PREDICATE_UNKNOWN.with(|unknown| unknown.set(true));
+    }
+    result
 }
 
 /// A kept call: its site, its ordinal within the key, its result once the
-/// engine ran it, and the next entry of its hash bucket.
+/// engine ran it (or, replaying by order, its place in the statement's log),
+/// and the next entry of its hash bucket.
 #[derive(Clone, Copy)]
 struct Entry {
     site: KeySite,
     call: u16,
     value: Option<invocation_results::ResultBytes>,
+    ordinal: usize,
     next: u32,
 }
 
@@ -167,6 +202,8 @@ pub(crate) struct KeyCalls {
     /// This attempt deferred a call that may read a placeholder; later
     /// calls wait too, so the engine runs calls in the statement's order.
     deferred: bool,
+    /// Replaying by order, the attempt the entries belong to.
+    attempt: u64,
 }
 
 fn full() -> SqlError {
@@ -206,7 +243,16 @@ impl KeyCalls {
             collected: crate::mem::arena::RetainedList::new(),
             running: 0,
             deferred: false,
+            attempt: 0,
         }
+    }
+
+    /// Forgets every entry, keeping the lists' memory for the next attempt.
+    fn clear(&mut self, arena: &Arena) -> Result<(), SqlError> {
+        self.entries.truncate(0);
+        self.buckets
+            .with_mut_slice(arena, |buckets| buckets.fill(NO_ENTRY))
+            .map_err(slice_error)
     }
 
     fn find(&self, arena: &Arena, site: KeySite, call: u16) -> Result<Option<u32>, SqlError> {
@@ -245,6 +291,7 @@ impl KeyCalls {
                     site,
                     call,
                     value: None,
+                    ordinal: 0,
                     next: NO_ENTRY,
                 },
             )
@@ -338,6 +385,9 @@ pub(crate) enum KeyCall {
     Kept(invocation_results::ResultBytes),
     /// The value is not known in this attempt; the call reads NULL.
     Placeholder,
+    /// An earlier evaluation of the key in this attempt made the call: its
+    /// result is the statement log's entry at this ordinal.
+    Repeat(usize),
 }
 
 impl RoutineInvocationState {
@@ -348,12 +398,12 @@ impl RoutineInvocationState {
         statement_arena: &Arena,
         pending: impl FnOnce() -> Result<PendingRoutineInvocation, SqlError>,
     ) -> Result<KeyCall, SqlError> {
-        if !self.engine_calls_only {
-            return Ok(KeyCall::Unkeyed);
-        }
         let Some(mut active) = ACTIVE.with(Cell::get) else {
             return Ok(KeyCall::Unkeyed);
         };
+        if !self.engine_calls_only {
+            return self.ordered_key_call(statement_arena, active);
+        }
         let call = active.calls;
         active.calls = active.calls.checked_add(1).ok_or_else(full)?;
         let tainted = active.tainted;
@@ -377,6 +427,9 @@ impl RoutineInvocationState {
         // A call after a placeholder may read it: it waits for a later
         // attempt, and so does every call after it, which keeps the calls'
         // order. A call already collected waits for the engine.
+        if PREDICATE_UNKNOWN.with(Cell::get) {
+            calls.deferred = true;
+        }
         if tainted && found.is_none() {
             calls.deferred = true;
         } else if !calls.deferred && found.is_none() {
@@ -397,8 +450,47 @@ impl RoutineInvocationState {
         Ok(KeyCall::Placeholder)
     }
 
+    /// Resolves a call at the active key site of a statement that replays
+    /// its calls by order: the key's first evaluation in the attempt makes
+    /// the call at the log's next ordinal, a later one repeats its result.
+    fn ordered_key_call(
+        &self,
+        statement_arena: &Arena,
+        mut active: ActiveSite,
+    ) -> Result<KeyCall, SqlError> {
+        let call = active.calls;
+        active.calls = active.calls.checked_add(1).ok_or_else(full)?;
+        ACTIVE.with(|slot| slot.set(Some(active)));
+        let mut calls = self.key_calls.get();
+        let attempt = self.attempt.get();
+        if calls.attempt != attempt {
+            calls.clear(statement_arena)?;
+            calls.attempt = attempt;
+        }
+        if let Some(at) = calls.find(statement_arena, active.site, call)? {
+            let entry = calls
+                .entries
+                .get(statement_arena, at as usize)
+                .map_err(slice_error)?
+                .ok_or_else(|| slice_error(crate::mem::arena::ArenaSliceError::Stale))?;
+            self.key_calls.set(calls);
+            return Ok(KeyCall::Repeat(entry.ordinal));
+        }
+        let at = calls.insert(statement_arena, active.site, call)?;
+        let ordinal = self.next.get();
+        calls
+            .entries
+            .with_mut_slice(statement_arena, |entries| {
+                entries[at as usize].ordinal = ordinal;
+            })
+            .map_err(slice_error)?;
+        self.key_calls.set(calls);
+        Ok(KeyCall::Unkeyed)
+    }
+
     /// Starts an attempt, which may collect calls again.
     pub(super) fn begin_key_attempt(&self) {
+        PREDICATE_UNKNOWN.with(|unknown| unknown.set(false));
         let mut calls = self.key_calls.get();
         calls.deferred = false;
         self.key_calls.set(calls);

@@ -8511,7 +8511,9 @@ fn eval_full_unpositioned<'a>(
         } else {
             expression
         };
-        let unowned_value = if !super::query::input_progress::owns_value()
+        // A volatile built-in no journal replays: its identity, by name and
+        // arity, for the statement keeping its value across attempts.
+        let unowned_call = if !super::query::input_progress::owns_value()
             && super::query::with_active_routine_invocations(|context| context.is_some())
             && let Expr::Call {
                 name,
@@ -8554,9 +8556,9 @@ fn eval_full_unpositioned<'a>(
                         | "pg_try_advisory_xact_lock_shared"
                         | "pg_advisory_unlock_all"
                 ) || super::engine_intrinsic_result_type(base.as_str(), args.len()).is_some());
-            !journaled
+            (!journaled).then(|| volatile_call_identity(base.as_str(), args.len()))
         } else {
-            false
+            None
         };
         let run = || {
             let _query_inputs = matches!(
@@ -8580,29 +8582,39 @@ fn eval_full_unpositioned<'a>(
             if hooks.srf_index.is_some()
                 && super::query::is_builtin_set_routine(name)
                 && args.iter().all(|argument| matches!(argument, Expr::Param(_))));
-        let result = if matches!(expression, Expr::Call { .. })
-            && !bound_set_row
-            && routine_input_handoff(expression, hooks.catalog)
-        {
-            super::query::input_progress::call(arena, || {
-                let _inputs = super::query::input_progress::enter();
+        let compute = || {
+            if matches!(expression, Expr::Call { .. })
+                && !bound_set_row
+                && routine_input_handoff(expression, hooks.catalog)
+            {
+                super::query::input_progress::call(arena, || {
+                    let _inputs = super::query::input_progress::enter();
+                    run()
+                })
+            } else {
                 run()
-            })
-        } else {
-            run()
+            }
         };
-        if unowned_value && result.is_ok() {
-            // Deferred engine calls have no value yet. Only a completed,
-            // unsaved value makes a later expression restart unsafe.
-            super::query::record_unowned_value();
+        match unowned_call {
+            Some(call) => super::query::volatile_value(call, arena, compute),
+            None => compute(),
         }
-        result
     };
     super::query::input_progress::value(
         super::query::input_progress::expression_site(expression),
         arena,
         evaluate,
     )
+}
+
+/// A volatile built-in call's identity among a statement's kept values: its
+/// name and argument count (FNV-1a).
+fn volatile_call_identity(name: &str, arity: usize) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.bytes().chain((arity as u64).to_le_bytes()) {
+        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 pub(crate) fn bound_literal_value<'a>(

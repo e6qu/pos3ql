@@ -1273,6 +1273,32 @@ fn with_internal_source_from<R>(
     run()
 }
 
+/// Runs `run` with `text`, a catalog definition a statement parses again
+/// (an index `ALTER COLUMN TYPE` defines again), parsed with `copies`, as
+/// the source analysis errors are positioned in. PostgreSQL reports such a
+/// position as the statement's cursor, though it counts in `text`.
+pub(crate) fn with_redefinition_source<R>(
+    text: &str,
+    copies: &[SourceCopy],
+    run: impl FnOnce() -> R,
+) -> R {
+    let _scope = SourceScope(
+        SOURCE.with(|source| {
+            source.replace(Source {
+                text: text.as_ptr(),
+                len: text.len(),
+                copies: copies.as_ptr(),
+                copies_len: copies.len(),
+                offset_base: 0,
+                copies_base: 0,
+                internal: false,
+            })
+        }),
+        ANALYZED.with(|flag| flag.replace(true)),
+    );
+    run()
+}
+
 /// Where a verbatim copy of a piece of statement text lives. Positioning
 /// compares addresses only, so the copy need not be borrowed meanwhile.
 #[derive(Clone, Copy)]

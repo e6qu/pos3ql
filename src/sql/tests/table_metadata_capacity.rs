@@ -359,9 +359,9 @@ fn commit_admission_waits_preserve_defaults_triggers_and_command_responses() {
             let mut responder = Responder::new(&mut session.send);
             if extended {
                 match engine
-                    .execute_extended(
+                    .execute_extended_steps(
                         text,
-                        &session.arena,
+                        &mut session.arena,
                         &[],
                         &[],
                         &mut session.transaction,
@@ -383,10 +383,10 @@ fn commit_admission_waits_preserve_defaults_triggers_and_command_responses() {
                 }
             } else {
                 engine
-                    .execute_simple_from(
+                    .execute_simple_from_steps(
                         text,
                         completed,
-                        &session.arena,
+                        &mut session.arena,
                         &mut session.transaction,
                         &mut session.pool,
                         &mut session.cursors,
@@ -643,10 +643,10 @@ fn prepared_resolution_installs_admitted_metadata_with_no_free_lease() {
         session.send.clear();
         session.arena.reset();
         let status = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 "COMMIT PREPARED 'metadata-admitted'",
                 0,
-                &session.arena,
+                &mut session.arena,
                 &mut session.transaction,
                 &mut session.pool,
                 &mut session.cursors,
@@ -676,10 +676,10 @@ fn prepared_resolution_installs_admitted_metadata_with_no_free_lease() {
         engine.commit_wal().unwrap();
         session.arena.reset();
         let status = crate::mem::guard::forbid_alloc(|| {
-            engine.execute_simple_from(
+            engine.execute_simple_from_steps(
                 "COMMIT PREPARED 'metadata-admitted'",
                 0,
-                &session.arena,
+                &mut session.arena,
                 &mut session.transaction,
                 &mut session.pool,
                 &mut session.cursors,
@@ -898,10 +898,10 @@ fn commit_admission_rewinds_generated_wal_after_repeated_cold_row_waits() {
                     .unwrap();
             }
             engine
-                .execute_simple_from(
+                .execute_simple_from_steps(
                     query,
                     completed_statements,
-                    &session.arena,
+                    &mut session.arena,
                     &mut session.transaction,
                     &mut session.pool,
                     &mut session.cursors,

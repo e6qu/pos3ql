@@ -32,10 +32,10 @@ fn run(
     }
     let mut responder = Responder::new(&mut session.send);
     engine
-        .execute_simple_from(
+        .execute_simple_from_steps(
             sql,
             0,
-            &session.arena,
+            &mut session.arena,
             &mut session.transaction,
             &mut session.pool,
             &mut session.cursors,

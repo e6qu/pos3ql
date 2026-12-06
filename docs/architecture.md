@@ -86,9 +86,9 @@ steps finish and then runs alone.
 
 A shared step that reaches something only an exclusive step may do (a
 volatile function other than a sequence function, a routine the statement
-calls, a utility command in a trigger body, a statement other than those
-above, or a protocol message other than a query message or Terminate)
-stops before it. A read reruns exclusively, as it would after a storage wait: it
+calls, a utility command in a trigger body, a foreign table's first remote
+command, a statement other than those above, or a protocol message other
+than a query message or Terminate) stops before it. A read reruns exclusively, as it would after a storage wait: it
 has had no effect, writes nothing to the client until it ends, and every
 effect asserts it runs exclusively or in a writing statement. A writing
 statement instead parks where it stopped, as after a row-lock wait, and
@@ -99,7 +99,9 @@ deadlock. The stop sits where each such action starts, not in the protocol
 handler: every journaled statement effect (preparing routine inputs, a
 function call, a cursor, a dynamic plan) and PL/pgSQL's first load in a
 session stop a shared read there, whether a simple query, a Bind or an
-Execute reached them; a writing statement owns them.
+Execute reached them; a writing statement owns them. The library's SQL
+fixtures run their requests in such steps too, so a missed stop fails a
+unit test.
 
 Each worker runs a step on its own engine handle. What a step's statements
 leave on the handle for their connection (a parked statement's protocol

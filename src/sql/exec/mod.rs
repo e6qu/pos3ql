@@ -1904,6 +1904,7 @@ pub(crate) mod constraints;
 mod extended_statistics_build;
 mod foreign_key_clones;
 mod foreign_key_equality;
+pub(crate) mod table_rewrite;
 use constraints::{
     ConstraintRow, ParsedChecks, apply_fk_parent_actions, check_index_tuple_sizes,
     enforce_row_constraints, parse_checks, parse_generated, referenced_key_changed,
@@ -106390,6 +106391,20 @@ impl AlterTree {
     }
 }
 
+/// PostgreSQL fires `table_rewrite` here, before the table's rows are copied
+/// and after every subcommand was checked. A statement whose owner fires
+/// events stops here until the event has fired.
+fn reach_table_rewrite(storage: &Storage, table: usize, reason: i32) -> Result<(), SqlError> {
+    if reason == 0 {
+        return Ok(());
+    }
+    super::query::reach_event_firing(super::query::EventFiring::TableRewrite {
+        relation_oid: crate::sql::catalog::user_table_oid(storage, table),
+        reason,
+    })
+    .map(|_| ())
+}
+
 /// Every rewrite identity comes from this same retained byte source.
 pub(crate) fn capture_alter_rewrite_rows<'arena>(
     storage: &Storage,
@@ -106660,6 +106675,16 @@ fn alter_table_relation(
         }
         return sql_ok();
     }
+
+    // PostgreSQL's reasons to rewrite this table (`AlteredTableInfo.rewrite`),
+    // which the `table_rewrite` event reports: zero when PostgreSQL copies no
+    // row and so computes no index key again. pos3ql's own row rewrite
+    // (`has_rewrite` below) is broader.
+    let pg_rewrite_reason =
+        match table_rewrite::rewrite_reason(storage, txn.txid, &def, statement.actions, arena) {
+            Ok(reason) => reason,
+            Err(error) => return sql_fail(error),
+        };
 
     let identity_mode_restriction = if def.partition.attachment.is_some() {
         Some("cannot change identity column of a partition")
@@ -107365,6 +107390,9 @@ fn alter_table_relation(
                 _ => unreachable!("metadata-only ALTER action"),
             }
         }
+        if let Err(error) = reach_table_rewrite(storage, table_index, pg_rewrite_reason) {
+            return sql_fail(error);
+        }
         let mut mapping = [None; MAX_COLUMNS];
         let mut wal_mapping = [u16::MAX; MAX_COLUMNS];
         for column in 0..def.n_columns {
@@ -107765,8 +107793,9 @@ fn alter_table_relation(
                 if new_def.column_index(to).is_some() {
                     return sql_fail(sql_err!(
                         sqlstate::DUPLICATE_COLUMN,
-                        "column \"{}\" already exists",
-                        to
+                        "column \"{}\" of relation \"{}\" already exists",
+                        to,
+                        def.name.as_str()
                     ));
                 }
                 let to = match SqlName::parse(to) {
@@ -107816,8 +107845,9 @@ fn alter_table_relation(
                     }
                     return sql_fail(sql_err!(
                         sqlstate::DUPLICATE_COLUMN,
-                        "column \"{}\" already exists",
-                        c.name
+                        "column \"{}\" of relation \"{}\" already exists",
+                        c.name,
+                        def.name.as_str()
                     ));
                 }
                 if new_def.n_columns == crate::storage::MAX_RELATION_COLUMNS {
@@ -108621,6 +108651,29 @@ fn alter_table_relation(
                 collation_position,
                 using,
             } => {
+                // `transformAlterTableStmt` analyses USING over the table as
+                // it stands before any subcommand runs.
+                if let Some(using) = using {
+                    let mut missing = None;
+                    using.for_each_column(&mut |name| {
+                        if missing.is_none()
+                            && def.column_index(name).is_none()
+                            && name != def.name.as_str()
+                        {
+                            missing = Some(crate::sql::error_position::at_subject(
+                                sql_err!(
+                                    sqlstate::UNDEFINED_COLUMN,
+                                    "column \"{}\" does not exist",
+                                    name
+                                ),
+                                name,
+                            ));
+                        }
+                    });
+                    if let Some(error) = missing {
+                        return sql_fail(error);
+                    }
+                }
                 let Some(i) = new_def.column_index(column) else {
                     return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
@@ -109609,6 +109662,9 @@ fn alter_table_relation(
         return sql_fail(error);
     }
 
+    if let Err(error) = reach_table_rewrite(storage, table_index, pg_rewrite_reason) {
+        return sql_fail(error);
+    }
     let has_rewrite = added_any || dropped_any || retyped_any || generated_changed;
     let original_rows = if has_rewrite {
         match capture_alter_rewrite_rows(storage, ddl_read, table_index, txn.txid, scratch, arena) {
@@ -109758,6 +109814,9 @@ fn alter_table_relation(
         Ok(g) => g,
         Err(e) => return sql_fail(e),
     };
+    // A restarted attempt reads the volatile values (a `random()` default,
+    // a `USING clock_timestamp()`) the first one computed for each row.
+    let kept_values = super::query::keep_volatile_values();
     for i in 0..rewritten_rows {
         let (_, rowid, snapshot) = scratch[i].local_parts();
         let image = {
@@ -109951,6 +110010,7 @@ fn alter_table_relation(
         };
         rewritten_images[i] = Some(image);
     }
+    drop(kept_values);
 
     // Identity backfill uses its newly created sequence, but identity columns
     // expose no ordinary DEFAULT expression in the stored catalog shape.

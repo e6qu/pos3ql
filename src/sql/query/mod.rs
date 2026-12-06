@@ -29,6 +29,11 @@ pub(super) mod input_progress;
 pub(crate) use backward_scan::{select_scans_backward, set_query_scans_backward};
 pub(crate) mod index_key_calls;
 mod invocation_results;
+mod statement_events;
+pub(crate) use statement_events::{
+    EventFiring, FiringReached, event_firings_armed, keep_volatile_values, reach_event_firing,
+    volatile_value,
+};
 mod suspended_invocations;
 pub(crate) use invocation_results::OwnedRoutineResult;
 use invocation_results::{RoutineInvocationResult, RoutineResults};
@@ -2174,6 +2179,10 @@ pub(crate) struct RoutineInvocationState {
     /// The firing that starts at this log position runs on the engine, so
     /// its effects are logged and stay visible to the calls after it.
     engine_firing: Cell<Option<usize>>,
+    /// The event trigger firings a utility statement's attempts stop for.
+    events: Cell<statement_events::EventFirings>,
+    /// Volatile built-in values a utility statement's rewrite computed.
+    volatile: RefCell<statement_events::KeptVolatileValues>,
 }
 
 /// What a statement keeps of its foreign scans across attempts.
@@ -2783,7 +2792,7 @@ pub(crate) fn protect_statement_effects() {
     });
 }
 
-pub(crate) fn record_unowned_value() {
+fn record_unowned_value() {
     if !input_progress::owns_value() {
         with_active_routine_invocations(|context| {
             if let Some((calls, _)) = context {
@@ -2825,6 +2834,8 @@ impl RoutineInvocationState {
             completing_key_call: Cell::new(false),
             inline_firing: Cell::new(None),
             engine_firing: Cell::new(None),
+            events: Cell::new(statement_events::EventFirings::UNARMED),
+            volatile: RefCell::new(statement_events::KeptVolatileValues::new()),
         }
     }
 
@@ -3222,6 +3233,7 @@ impl RoutineInvocationState {
 
     pub(crate) fn begin_attempt(&self) {
         self.begin_key_attempt();
+        self.begin_statement_events_attempt();
         let first = self.first.get();
         self.next.set(first.calls);
         self.attempt.set(self.attempt.get().wrapping_add(1));

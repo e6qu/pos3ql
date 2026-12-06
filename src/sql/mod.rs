@@ -2543,167 +2543,6 @@ impl<'a> EventTriggerInvocation<'a> {
     }
 }
 
-fn table_rewrite_target(
-    statement: &Stmt<'_>,
-    storage: &Storage,
-    txid: u32,
-) -> Option<(usize, i32)> {
-    let Stmt::AlterTable(alter) = statement else {
-        return None;
-    };
-    let Some(crate::storage::ResolvedRelation::Table(slot)) =
-        storage.resolve_relation(alter.table.schema, alter.table.name, txid)
-    else {
-        return None;
-    };
-    let definition = storage.table_def(slot, txid);
-    alter
-        .actions
-        .iter()
-        .any(|action| {
-            let ast::AlterAction::AlterColumnType {
-                column,
-                type_name,
-                type_mod,
-                using,
-                ..
-            } = action
-            else {
-                return false;
-            };
-            let Some(column) = definition.column_index(column) else {
-                return false;
-            };
-            let Some(target) = types::ColType::from_sql_name(type_name) else {
-                return false;
-            };
-            let source = definition.columns()[column];
-            alter_column_requires_rewrite(
-                source.ctype,
-                source.type_mod,
-                source.name.as_str(),
-                target,
-                *type_mod,
-                *using,
-            )
-        })
-        .then_some((slot, 4))
-}
-
-fn alter_column_requires_rewrite(
-    source: types::ColType,
-    source_type_mod: i32,
-    column: &str,
-    target: types::ColType,
-    target_type_mod: i32,
-    using: Option<&Expr<'_>>,
-) -> bool {
-    let (expression_type, expression_type_mod) = match using {
-        Some(expression) => {
-            match relabelled_column_type(expression, column, source, source_type_mod) {
-                Some(result) => result,
-                None => return true,
-            }
-        }
-        None => (source, source_type_mod),
-    };
-    type_change_requires_rewrite(expression_type, target)
-        || typmod_change_requires_rewrite(target, expression_type_mod, target_type_mod)
-}
-
-fn relabelled_column_type(
-    expression: &Expr<'_>,
-    column: &str,
-    source: types::ColType,
-    source_type_mod: i32,
-) -> Option<(types::ColType, i32)> {
-    match expression {
-        Expr::Column { name, .. } if name.eq_ignore_ascii_case(column) => {
-            Some((source, source_type_mod))
-        }
-        Expr::Cast {
-            operand,
-            type_name,
-            type_mod,
-            ..
-        } => {
-            let (from, from_type_mod) =
-                relabelled_column_type(operand, column, source, source_type_mod)?;
-            let to = types::ColType::from_sql_name(type_name)?;
-            (!type_change_requires_rewrite(from, to)
-                && !typmod_change_requires_rewrite(to, from_type_mod, *type_mod))
-            .then_some((to, *type_mod))
-        }
-        Expr::Collate { operand, .. } => {
-            relabelled_column_type(operand, column, source, source_type_mod)
-        }
-        _ => None,
-    }
-}
-
-fn type_change_requires_rewrite(source: types::ColType, target: types::ColType) -> bool {
-    use types::ColType::*;
-    if source == target {
-        return false;
-    }
-    let oid_reference = |ctype| {
-        matches!(
-            ctype,
-            Oid | Regtype
-                | Regproc
-                | Regprocedure
-                | Regoper
-                | Regoperator
-                | Regclass
-                | Regnamespace
-                | Regrole
-        )
-    };
-    !matches!(
-        (source, target),
-        (Text, Varchar)
-            | (Varchar, Text)
-            | (Cidr, Inet)
-            | (Regproc, Regprocedure)
-            | (Regprocedure, Regproc)
-            | (Regoper, Regoperator)
-            | (Regoperator, Regoper)
-    ) && !(source == Int4 && oid_reference(target))
-        && !(target == Int4 && oid_reference(source))
-        && !(source == Oid && oid_reference(target))
-        && !(target == Oid && oid_reference(source))
-}
-
-fn typmod_change_requires_rewrite(ctype: types::ColType, old: i32, new: i32) -> bool {
-    use types::TypeMod;
-    let (old, new) = (TypeMod::decode(ctype, old), TypeMod::decode(ctype, new));
-    match (old, new) {
-        (old, new) if old == new => false,
-        (_, TypeMod::None) => false,
-        (TypeMod::None, _) => true,
-        (TypeMod::Length(old), TypeMod::Length(new)) => new < old,
-        (TypeMod::BitLength(old), TypeMod::BitLength(new)) => {
-            let base = match ctype {
-                types::ColType::Array(element) => element.to_coltype(),
-                scalar => scalar,
-            };
-            !matches!(base, types::ColType::Bit { varying: true }) || new < old
-        }
-        (
-            TypeMod::NumericPS {
-                precision: old_precision,
-                scale: old_scale,
-            },
-            TypeMod::NumericPS {
-                precision: new_precision,
-                scale: new_scale,
-            },
-        ) => new_scale != old_scale || new_precision < old_precision,
-        (TypeMod::TemporalPrecision(old), TypeMod::TemporalPrecision(new)) => new < old,
-        _ => true,
-    }
-}
-
 pub(crate) const SUPPORTED_EVENT_TRIGGER_TAGS: &[&str] = &[
     "ALTER AGGREGATE",
     "ALTER COLLATION",
@@ -25661,22 +25500,8 @@ impl Engine {
         {
             return Ok(Err(error));
         }
-        if let Some((slot, reason)) =
-            table_rewrite_target(statement, &self.shared.storage, txn.txid)
-            && let Err(error) = self.fire_event_triggers(
-                EventTriggerInvocation::TableRewrite {
-                    relation_oid: catalog::user_table_oid(&self.shared.storage, slot),
-                    reason,
-                },
-                EventTriggerExecution {
-                    txn,
-                    sqlprep,
-                    cursors,
-                    guc,
-                    arena,
-                    responder,
-                },
-            )
+        if let Err(error) =
+            self.fire_table_rewrites_before(statement, txn, sqlprep, cursors, guc, arena, responder)
         {
             return Ok(Err(error));
         }
@@ -26282,6 +26107,122 @@ impl Engine {
         }
     }
 
+    /// Whether a `table_rewrite` event trigger fires for `statement`.
+    fn table_rewrite_triggers(&self, statement: &Stmt<'_>, txn: &TxnState, guc: &GucState) -> bool {
+        matches!(statement, Stmt::AlterTable(_))
+            && has_event_trigger(
+                &self.shared.storage,
+                txn,
+                guc,
+                ast::EventTriggerEvent::TableRewrite,
+                EventTriggerInvocation::TableRewrite {
+                    relation_oid: 0,
+                    reason: 0,
+                }
+                .tag(),
+            )
+    }
+
+    /// Fires the event triggers a utility statement's attempt stopped for,
+    /// after its rollback, and records the firing for later attempts.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the triggers run with the statement's execution services"
+    )]
+    fn fire_pending_event(
+        &mut self,
+        statement: &Stmt<'_>,
+        firing: query::EventFiring,
+        invocations: &query::RoutineInvocationState,
+        arena: &Arena,
+        txn: &mut TxnState,
+        sqlprep: &mut SqlPreparedPool,
+        cursors: &mut cursor::CursorPool,
+        guc: &GucState,
+        responder: &mut Responder,
+    ) -> Result<(), SqlError> {
+        let invocation = match firing {
+            query::EventFiring::DdlCommandStart => EventTriggerInvocation::DdlCommandStart {
+                tag: event_trigger_tag(statement).ok_or_else(|| {
+                    sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "a statement without an event trigger tag stopped for ddl_command_start"
+                    )
+                })?,
+            },
+            query::EventFiring::TableRewrite {
+                relation_oid,
+                reason,
+            } => EventTriggerInvocation::TableRewrite {
+                relation_oid,
+                reason,
+            },
+        };
+        self.fire_event_triggers(
+            invocation,
+            EventTriggerExecution {
+                txn,
+                sqlprep,
+                cursors,
+                guc,
+                arena,
+                responder,
+            },
+        )?;
+        let rewrite_triggers = self.table_rewrite_triggers(statement, txn, guc);
+        invocations.complete_event(arena, arena, rewrite_triggers)
+    }
+
+    /// Fires `table_rewrite` for every table `statement` rewrites, before it
+    /// runs, where the statement cannot stop at each rewrite for the event
+    /// (a statement a routine body runs).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the triggers run with the statement's execution services"
+    )]
+    fn fire_table_rewrites_before(
+        &mut self,
+        statement: &Stmt<'_>,
+        txn: &mut TxnState,
+        sqlprep: &mut SqlPreparedPool,
+        cursors: &mut cursor::CursorPool,
+        guc: &GucState,
+        arena: &Arena,
+        responder: &mut Responder,
+    ) -> Result<(), SqlError> {
+        let Stmt::AlterTable(alter) = statement else {
+            return Ok(());
+        };
+        if !self.table_rewrite_triggers(statement, txn, guc) {
+            return Ok(());
+        }
+        let mut targets = ArenaList::new(arena);
+        exec::table_rewrite::rewrite_targets(
+            &self.shared.storage,
+            txn.txid,
+            alter,
+            arena,
+            &mut |slot, reason| targets.push((slot, reason)).map_err(|_| eval::arena_full()),
+        )?;
+        for &(slot, reason) in targets.as_slice() {
+            self.fire_event_triggers(
+                EventTriggerInvocation::TableRewrite {
+                    relation_oid: catalog::user_table_oid(&self.shared.storage, slot),
+                    reason,
+                },
+                EventTriggerExecution {
+                    txn,
+                    sqlprep,
+                    cursors,
+                    guc,
+                    arena,
+                    responder,
+                },
+            )?;
+        }
+        Ok(())
+    }
+
     /// Runs a utility statement whose expressions are evaluated outside a
     /// query (index builds, table rewrites, materialized view population,
     /// `ANALYZE`) so that a routine needing the engine, such as a PL/pgSQL
@@ -26309,18 +26250,23 @@ impl Engine {
         snapshot_lease: &mut Option<crate::storage::StatementSnapshotLease>,
     ) -> Result<Result<(), SqlError>, WireFull> {
         let invocations = query::RoutineInvocationState::for_engine_calls(arena);
+        // Event triggers run on the engine too: the attempts stop where
+        // PostgreSQL fires them, and they fire between attempts.
+        invocations.arm_event_firings(self.table_rewrite_triggers(statement, txn, guc));
         let replay = match sequence::begin_replay_cursor() {
             Ok(replay) => replay,
             Err(error) => return Ok(Err(error)),
         };
-        let mark = txn.statement_mark(
-            self.shared.wal.stage_mark(txn.txid),
-            self.shared.storage.lock_mark(),
-        );
         loop {
             if let Err(error) = sequence::rewind_replay_cursor(replay) {
                 return Ok(Err(error));
             }
+            // Each attempt starts after the calls and firings the earlier
+            // ones completed, whose effects its rollback keeps.
+            let mark = txn.statement_mark(
+                self.shared.wal.stage_mark(txn.txid),
+                self.shared.storage.lock_mark(),
+            );
             invocations.begin_attempt();
             let output_mark = responder.attempt_mark();
             let outcome = query::with_routine_invocation_scope(
@@ -26375,6 +26321,25 @@ impl Engine {
             }
             if let Err(error) = responder.restart_attempt(output_mark) {
                 return Ok(Err(error));
+            }
+            if let Some(firing) = invocations.take_pending_event() {
+                if txn.owns_statement_mark(mark) {
+                    self.rollback_waiting_statement(txn, mark);
+                }
+                if let Err(error) = self.fire_pending_event(
+                    statement,
+                    firing,
+                    &invocations,
+                    arena,
+                    txn,
+                    sqlprep,
+                    cursors,
+                    guc,
+                    responder,
+                ) {
+                    return Ok(Err(error));
+                }
+                continue;
             }
             let Some(pending) = invocations.take_pending() else {
                 return Ok(Err(sql_err!(
@@ -26614,38 +26579,42 @@ impl Engine {
             self.shared.storage.assign_transaction_identity(txn.txid);
         }
         let event_tag = event_trigger_tag(statement);
+        // Under a utility statement's replay the attempt stops here for its
+        // owner to fire `ddl_command_start` once, and each table rewrite
+        // stops for `table_rewrite`; elsewhere they fire here.
         if let Some(tag) = event_tag
             && txn.concurrent_index.is_none()
-            && let Err(error) = self.fire_event_triggers(
-                EventTriggerInvocation::DdlCommandStart { tag },
-                EventTriggerExecution {
-                    txn,
-                    sqlprep,
-                    cursors,
-                    guc,
-                    arena,
-                    responder,
-                },
+            && has_event_trigger(
+                &self.shared.storage,
+                txn,
+                guc,
+                ast::EventTriggerEvent::DdlCommandStart,
+                tag,
             )
         {
-            return Ok(Err(error));
+            let fire_here = match query::reach_event_firing(query::EventFiring::DdlCommandStart) {
+                Ok(reached) => reached == query::FiringReached::Unarmed,
+                Err(error) => return Ok(Err(error)),
+            };
+            if fire_here
+                && let Err(error) = self.fire_event_triggers(
+                    EventTriggerInvocation::DdlCommandStart { tag },
+                    EventTriggerExecution {
+                        txn,
+                        sqlprep,
+                        cursors,
+                        guc,
+                        arena,
+                        responder,
+                    },
+                )
+            {
+                return Ok(Err(error));
+            }
         }
-        if let Some((slot, reason)) =
-            table_rewrite_target(statement, &self.shared.storage, txn.txid)
-            && let Err(error) = self.fire_event_triggers(
-                EventTriggerInvocation::TableRewrite {
-                    relation_oid: catalog::user_table_oid(&self.shared.storage, slot),
-                    reason,
-                },
-                EventTriggerExecution {
-                    txn,
-                    sqlprep,
-                    cursors,
-                    guc,
-                    arena,
-                    responder,
-                },
-            )
+        if !query::event_firings_armed()
+            && let Err(error) = self
+                .fire_table_rewrites_before(statement, txn, sqlprep, cursors, guc, arena, responder)
         {
             return Ok(Err(error));
         }

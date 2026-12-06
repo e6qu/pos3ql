@@ -467,6 +467,33 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [x] `ON CONFLICT DO NOTHING` without a target checks its arbiters in index
   order, so a deferrable constraint no longer raises `55000` for a row an
   earlier arbiter skips; `ALTER CONSTRAINT` reads its attribute lists (1070).
+- [x] An `ALTER TABLE` rewrite computes each row's volatile value once
+  (`random()`, `clock_timestamp()`, `gen_random_uuid()` in a default or
+  `USING`), also when a PL/pgSQL index key or default makes the statement
+  run again, which failed with `0A000` (`expression restart requires owned
+  volatile values`); `random()` after `setseed` gives PostgreSQL's values.
+  The writes of PL/pgSQL calls a utility statement made before it ran again
+  are kept (they were rolled back). `table_rewrite` fires where and why
+  PostgreSQL rewrites: a new column with a volatile default, a stored
+  generated, identity or `serial` column or a domain with constraints (2),
+  a retype changing stored values (4), a persistence change (1), another
+  access method (8), ORed, for each partition and inheritance child, after
+  the subcommands are checked; `ddl_command_start` fires once per
+  statement, before the calls its attempts make. A `USING` naming a missing
+  column fails before the rewrite, at the column. Adding or renaming to an
+  existing column names its relation (1123).
+- [ ] `CREATE TABLE AS` whose query calls a volatile built-in and a PL/pgSQL
+  function (`SELECT random(), f(a) FROM t`) raises `0A000` (`expression
+  restart requires owned volatile values`). Keeping every volatile value as
+  the `ALTER TABLE` rewrite does would bound such a query's rows by statement
+  memory even when it never runs again; the values must be kept only once a
+  restart is known, with the first attempt run again under kept values and
+  `setseed`'s generator state restored.
+- [ ] A utility statement a routine body runs (`DO $$ BEGIN ALTER TABLE t
+  ...; END $$`, `CREATE INDEX` alike) whose index key calls a PL/pgSQL
+  function raises `0A000` (`PL/pgSQL functions require a resumable query
+  executor`); its `table_rewrite` triggers fire before it runs, for every
+  table it rewrites.
 
 **Messages, notices and positions:**
 

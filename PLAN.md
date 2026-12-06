@@ -487,13 +487,29 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   (`UPDATE t SET a = 1/0 WHERE ''::tsquery IS NOT NULL`), and reading a
   stored view, default, rule or policy raises none, as PostgreSQL stores the
   converted constant. Fixture 1108.
-- [ ] Index key calls: a key whose calls nest restarts once per build, not
-  per row; `REINDEX INDEX`, writes and table rewrites stop repeating the
-  other indexes' key notices; a partial unique index's predicate and key
-  calls interleave as in PostgreSQL. Today an `INSERT` computes an
-  expression key twice per row (a `RAISE NOTICE` in its function is
-  repeated), `UPDATE t SET a = a` computes keys PostgreSQL's HOT check
-  skips, and `ALTER TABLE ... TYPE` rebuilds each expression key three times.
+- [x] Index keys that call PL/pgSQL run once per row and index, in
+  PostgreSQL's order. `INSERT`, `COPY` and `UPDATE` compute a row's keys as it
+  is stored, each index in OID order (a reused catalog slot no longer changes
+  it); `CREATE INDEX`, `REINDEX`, `VACUUM FULL`, `CLUSTER` and `ALTER TABLE`
+  rewrites build index by index, a partial index's predicate before its key
+  for each row. Marking the clustered index computes no key. `ALTER COLUMN
+  TYPE` parses each affected index's definition again before the rewrite, so
+  `function k4(bigint) does not exist` comes before any key call, positioned
+  in that definition as PostgreSQL positions it. A key's nested routine calls
+  match. An expression's function that no longer resolves names its argument
+  types (`function k(bigint) does not exist`), not `does not exist for these
+  argument types`. Fixture 1121. Two differences remain, both client-visible
+  only through a key function's side effects: an `UPDATE` that changes no
+  indexed column computes its keys, as PostgreSQL does when the row's page
+  has no room for a HOT update (page fill is pos3ql's own); and `CLUSTER`
+  runs no sort comparisons through the key function, as its sort is internal.
+- [ ] A unique violation on an expression key computes the existing row's key
+  once to confirm the match, where PostgreSQL compares the key stored in its
+  index: value bindings keep key hashes, not keys. Storing the expression keys
+  of PL/pgSQL-calling indexes would remove the call.
+- [ ] Each row restarts the statement once when a partial index's predicate
+  calls PL/pgSQL, since its key cannot be known until the predicate has run;
+  the notices match, but a large build does one restart per qualifying row.
 - [ ] Parse converts the literals of `CREATE TABLE AS` and `DECLARE` (their
   queries are parsed from text when they run, so their notices and analysis
   errors arrive at Execute today). A utility statement's type modifier

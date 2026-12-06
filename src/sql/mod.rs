@@ -26161,17 +26161,7 @@ impl Engine {
         for at in from..txn.touched().len() {
             let (table, rowid, _) = txn.touched()[at];
             let table = table as usize;
-            if !self
-                .shared
-                .storage
-                .indexes_for_slot(table, txn.txid)
-                .any(|index| {
-                    index.predicate.is_some()
-                        || index.expressions[..index.n_cols]
-                            .iter()
-                            .any(Option::is_some)
-                })
-            {
+            if !self.shared.storage.has_computed_index_keys(table, txn.txid) {
                 continue;
             }
             let invocations = query::RoutineInvocationState::for_engine_calls(arena);
@@ -26323,10 +26313,11 @@ impl Engine {
             }
             invocations.begin_attempt();
             let output_mark = responder.attempt_mark();
+            let touched_before = txn.touched().len();
             let outcome = query::with_routine_invocation_scope(
                 Some(query::RoutineInvocationContext::new(&invocations, arena)),
                 || {
-                    self.execute_stmt_with_snapshot(
+                    let outcome = self.execute_stmt_with_snapshot(
                         statement,
                         arena,
                         params,
@@ -26339,7 +26330,14 @@ impl Engine {
                         reset_workspace,
                         None,
                         snapshot_lease,
-                    )
+                    )?;
+                    // The rows the statement wrote prepare their commit keys
+                    // in its log, whose calls their index builds already made.
+                    Ok(outcome.and_then(|()| {
+                        self.shared
+                            .storage
+                            .prepare_touched_row_keys(txn.txid, &txn.touched()[touched_before..])
+                    }))
                 },
             )?;
             // Index key calls the attempt collected run before anything

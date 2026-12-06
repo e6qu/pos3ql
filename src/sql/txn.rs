@@ -3773,6 +3773,7 @@ impl TxnState {
                 "row definition selection belongs to another transaction"
             ));
         }
+        let stores_image = image.is_some();
         let written = storage.write_pending_image(target, rowid, command, image, statistics);
         // The row is published (or not written): other writers' key checks
         // of the table may proceed.
@@ -3781,6 +3782,14 @@ impl TxnState {
         if let Err(error) = self.touch(target.table() as u32, rowid, undo) {
             storage.restore_pending(target.table(), rowid, self.txid, undo);
             return Err(error);
+        }
+        // A data-changing statement prepares the row's commit keys as it
+        // stores the row, as PostgreSQL computes index keys: under the row's
+        // identifier, so they repeat the calls its checks made instead of
+        // calling again when the statement ends.
+        if stores_image && crate::sql::query::routine_calls_replay_by_order() {
+            let at = self.touched().len() - 1;
+            storage.prepare_touched_row_keys(self.txid, &self.touched()[at..])?;
         }
         Ok(undo)
     }

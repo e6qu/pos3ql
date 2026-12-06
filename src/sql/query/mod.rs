@@ -2623,6 +2623,14 @@ pub(crate) fn with_active_routine_invocations<R>(
     })
 }
 
+/// Whether the running statement replays its routine calls by their order
+/// (a data-changing statement), not by index key site.
+pub(crate) fn routine_calls_replay_by_order() -> bool {
+    with_active_routine_invocations(|active| {
+        active.is_some_and(|(invocations, _)| !invocations.engine_calls_only)
+    })
+}
+
 thread_local! {
     static ACTIVE_READ_EFFECTS: Cell<Option<core::ptr::NonNull<crate::checkpoint::AtomicBlockReadScope>>> = const { Cell::new(None) };
     /// Counts effects in both storage modes, so a caller can tell whether a
@@ -3274,6 +3282,26 @@ impl RoutineInvocationState {
             }
             index_key_calls::KeyCall::Placeholder => {
                 return Ok(Some(Datum::Null));
+            }
+            index_key_calls::KeyCall::Repeat(ordinal) => {
+                if ordinal >= self.results.borrow().len() {
+                    return Err(sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "an index key repeated a call that has no result"
+                    ));
+                }
+                let saved = invocation_results::result_at(
+                    &self.results.borrow(),
+                    statement_arena,
+                    ordinal,
+                )?;
+                let OwnedRoutineResult::Scalar(value) = saved.value else {
+                    return Err(sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "an index key call changed from a table source to a scalar expression"
+                    ));
+                };
+                return value.scalar(statement_arena, query_arena).map(Some);
             }
         }
         let ordinal = self.next.get();

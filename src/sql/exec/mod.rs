@@ -77791,6 +77791,128 @@ enum IndexRowValidation {
     Reindex { selected: Option<i32> },
 }
 
+/// Whether `index` reads a column in `retyped`, the columns of `new_def` an
+/// `ALTER COLUMN TYPE` changes. PostgreSQL parses such an index's definition
+/// (`pg_get_indexdef`) again over the new column types, so a key expression
+/// or predicate that no longer resolves fails here, positioned in that text.
+fn index_over_retyped_columns<B: crate::storage::DefinitionBacking>(
+    storage: &Storage,
+    index: &crate::storage::IndexDef,
+    source: &TableDef,
+    new_def: &crate::storage::TableDefinition<B>,
+    retyped: ColumnSet,
+    txid: u32,
+    arena: &Arena,
+) -> Result<bool, SqlError> {
+    if retyped.is_empty() {
+        return Ok(false);
+    }
+    let mark = arena.mark();
+    let result = (|| {
+        let mut read = ColumnSet::EMPTY;
+        let plain = index.columns[..index.n_cols]
+            .iter()
+            .zip(&index.expressions[..index.n_cols])
+            .filter(|(_, expression)| expression.is_none())
+            .map(|(column, _)| *column)
+            .chain(
+                index.include_columns[..index.n_include_cols]
+                    .iter()
+                    .copied(),
+            );
+        for column in plain {
+            if let Some(column) = source
+                .columns()
+                .get(usize::from(column))
+                .and_then(|column| new_def.column_index(column.name.as_str()))
+            {
+                read.insert(column);
+            }
+        }
+        let owners = index.expressions[..index.n_cols]
+            .iter()
+            .enumerate()
+            .filter_map(|(position, text)| {
+                text.map(|text| {
+                    (
+                        crate::storage::ExpressionOwner::IndexKey(position as u8),
+                        text,
+                    )
+                })
+            })
+            .chain(
+                index
+                    .predicate
+                    .map(|text| (crate::storage::ExpressionOwner::IndexPredicate, text)),
+            );
+        for (owner, text) in owners {
+            let expression = expression_bindings::bound_index_expression(
+                text.as_str(),
+                storage,
+                index,
+                owner,
+                txid,
+                arena,
+            )?;
+            read |= check_referenced_columns(expression, new_def)?;
+        }
+        if !read.intersects(retyped) {
+            return Ok(false);
+        }
+        let parse_failed =
+            |error: crate::sql::parser::ParseError| crate::sql::parse_error_to_sql(&error);
+        let oid = crate::sql::catalog::explicit_index_oid(index);
+        let text = crate::sql::catalog::index_def_text(storage, txid, oid, 0, false, arena)?
+            .ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "a retyped index has no definition"
+                )
+            })?;
+        let mut parser = crate::sql::parser::Parser::new(text, arena).map_err(parse_failed)?;
+        let Some(crate::sql::ast::Stmt::CreateIndex {
+            columns, predicate, ..
+        }) = parser.next_stmt().map_err(parse_failed)?
+        else {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a retyped index's definition is not CREATE INDEX"
+            ));
+        };
+        crate::sql::error_position::with_redefinition_source(text, parser.source_copies(), || {
+            let catalog = CatalogCols {
+                remote_ctid: false,
+                definition: Some(crate::storage::RelationDefinition::from_definition(new_def)),
+                alias: None,
+                output_aliases: &[],
+                storage,
+                txid,
+                arena,
+            };
+            let mut dependencies = storage.empty_stored_query_dependencies(arena)?;
+            for expression in columns
+                .iter()
+                .map(|column| column.expression)
+                .chain(predicate)
+            {
+                crate::sql::query::collect_runtime_expression(
+                    expression,
+                    storage,
+                    txid,
+                    &mut dependencies,
+                    arena,
+                    &catalog,
+                )
+                .map_err(|error| crate::sql::error_position::expression_error(error, expression))?;
+            }
+            Ok(true)
+        })
+    })();
+    // SAFETY: the result is a value; only the binding scratch ends here.
+    unsafe { arena.rewind_to(mark) };
+    result
+}
+
 /// Validates the rows an index build reads: one scan checks each row's index
 /// tuple sizes and counts the table, then each selected key is built in
 /// index OID order, as PostgreSQL builds a table's indexes. A unique key
@@ -81289,12 +81411,21 @@ fn rebuild_reindex_table_cache(
         storage.write_relation_counts(table, statistics, true)?;
     }
     storage.mark_value_bindings_dirty(table);
-    storage.rebuild_value_caches(
-        table,
-        crate::storage::ValueCacheRebuild::Existing {
+    // `REINDEX INDEX` computes its index's keys only.
+    let rebuild = match selected.and_then(|oid| {
+        (0..storage.index_count())
+            .filter_map(|slot| storage.index_visible_to(slot, txn.txid))
+            .find(|index| index.relation_oid() == oid)
+    }) {
+        Some(index) => crate::storage::ValueCacheRebuild::Index {
+            transaction: txn.txid,
+            created_at: index.created_at,
+        },
+        None => crate::storage::ValueCacheRebuild::Existing {
             transaction: txn.txid,
         },
-    )?;
+    };
+    storage.rebuild_value_caches(table, rebuild)?;
     for index_slot in 0..storage.index_count() {
         let Some(index) = storage.index_visible_to(index_slot, txn.txid) else {
             continue;
@@ -82464,7 +82595,7 @@ fn set_clustered_index(
     }
     storage.rebuild_value_caches(
         table,
-        crate::storage::ValueCacheRebuild::Existing {
+        crate::storage::ValueCacheRebuild::Unchanged {
             transaction: txn.txid,
         },
     )
@@ -109971,12 +110102,18 @@ fn alter_table_relation(
     if has_rewrite {
         let images = &rewritten_images;
         // The rewritten images are in the copied heap's order.
+        // Each image keeps its row's identifier, under which the rebuilt
+        // indexes evaluate its keys once.
         let mut rows = |_: bool, visit: &mut constraints::BuildRowVisit<'_>| {
-            for image in images.iter() {
+            for (image, row) in images.iter().zip(scratch.iter()) {
                 let bytes = image.as_ref().expect("rewritten input retained");
                 let mut values = [Datum::Null; MAX_COLUMNS];
                 rowenc::decode(bytes, new_schema, &mut values)?;
-                visit(0, &values[..new_def.n_columns], bytes.len())?;
+                visit(
+                    row.local_parts().1,
+                    &values[..new_def.n_columns],
+                    bytes.len(),
+                )?;
             }
             Ok(())
         };
@@ -109984,11 +110121,15 @@ fn alter_table_relation(
         // rebuilt index does.
         let mut exclusion = |position: usize| {
             let mut rows = |_: bool, visit: &mut constraints::BuildRowVisit<'_>| {
-                for image in images.iter() {
+                for (image, row) in images.iter().zip(scratch.iter()) {
                     let bytes = image.as_ref().expect("rewritten input retained");
                     let mut values = [Datum::Null; MAX_COLUMNS];
                     rowenc::decode(bytes, new_schema, &mut values)?;
-                    visit(0, &values[..new_def.n_columns], bytes.len())?;
+                    visit(
+                        row.local_parts().1,
+                        &values[..new_def.n_columns],
+                        bytes.len(),
+                    )?;
                 }
                 Ok(())
             };
@@ -110008,25 +110149,63 @@ fn alter_table_relation(
                 retyped.insert(column);
             }
         }
+        // PostgreSQL defines each index over a retyped column again before
+        // it rewrites the table, so an expression that no longer resolves
+        // fails before any key is computed. It then builds the indexes one
+        // at a time in OID order, the defined-again ones last, and the
+        // whole-table pass after reads the kept results.
+        let mut order = crate::mem::arena::ArenaList::new(arena);
+        let index_source = storage.table_def(table_index, txn.txid);
+        for index in storage.indexes_for(new_def.schema.as_str(), new_def.name.as_str(), txn.txid) {
+            if !index.mutable_for(txn.txid).kind.live() {
+                continue;
+            }
+            match index_over_retyped_columns(
+                storage,
+                &index,
+                &index_source,
+                &new_def,
+                retyped,
+                txn.txid,
+                arena,
+            ) {
+                Ok(redefined) => {
+                    let oid = crate::sql::catalog::explicit_index_oid(&index);
+                    if order.push((redefined, oid)).is_err() {
+                        return sql_fail(arena_full());
+                    }
+                }
+                Err(error) => return sql_fail(error),
+            }
+        }
+        drop(index_source);
+        let order = match order.as_mut_slice() {
+            Ok(order) => order,
+            Err(_) => return sql_fail(arena_full()),
+        };
+        order.sort_unstable();
         let _maintenance = match MaintenancePath::enter(storage, txn.txid) {
             Ok(scope) => scope,
             Err(error) => return sql_fail(error),
         };
-        // The rebuilt indexes evaluate their keys over the rewritten rows.
-        let mut rewritten = 0u64;
-        if let Err(error) = rows(true, &mut |_, values, _| {
-            rewritten += 1;
-            constraints::check_index_tuple_sizes(
-                storage,
-                &new_def,
-                values,
-                None,
-                constraints::HeapTuple::Stored(constraints::scan_position(rewritten)),
-                txn.txid,
-                arena,
-            )
-        }) {
-            return sql_fail(error);
+        for only in order.iter().map(|(_, oid)| Some(*oid)).chain([None]) {
+            let mut rewritten = 0u64;
+            if let Err(error) = rows(true, &mut |rowid, values, _| {
+                rewritten += 1;
+                crate::sql::query::index_key_calls::with_key_row(rowid, || {
+                    constraints::check_index_tuple_sizes(
+                        storage,
+                        &new_def,
+                        values,
+                        only,
+                        constraints::HeapTuple::Stored(constraints::scan_position(rewritten)),
+                        txn.txid,
+                        arena,
+                    )
+                })
+            }) {
+                return sql_fail(error);
+            }
         }
         for phase in [
             constraints::RebuildPhase::Kept,

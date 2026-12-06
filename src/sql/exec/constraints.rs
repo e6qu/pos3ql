@@ -1801,12 +1801,17 @@ fn enforce_expression_index_uniqueness<'a>(
     }
     let decoder =
         crate::storage::RelationRowDecoder::new(def, &storage.table_def(table_index, txid))?;
+    let index_name = index.name_for(txid);
     if let Some(predicate) = predicate
-        && !index_predicate_matches(storage, txid, def, values, predicate, arena)?
+        && !crate::sql::query::index_key_calls::with_key_index(index_name.as_str(), || {
+            index_predicate_matches(storage, txid, def, values, predicate, arena)
+        })?
     {
         return Ok(());
     }
-    let keys = index_key_values(storage, txid, def, values, columns, expressions, arena)?;
+    let keys = crate::sql::query::index_key_calls::with_key_index(index_name.as_str(), || {
+        index_key_values(storage, txid, def, values, columns, expressions, arena)
+    })?;
     let Some(hash) = index_entry_key_hash(storage, txid, index, &keys[..columns.len()])? else {
         return Ok(());
     };
@@ -3385,6 +3390,11 @@ pub(crate) fn enforce_row_keys(
     checks: &ParsedChecks,
     arena: &Arena,
 ) -> Result<(), SqlError> {
+    // The row's keys are evaluated here and again by its storage write, both
+    // under its identifier, so the later evaluations repeat no call.
+    let _key_row = row
+        .stored()
+        .map(crate::sql::query::index_key_calls::KeyRow::enter);
     check_index_tuple_sizes(storage, def, values, None, HeapTuple::New, txid, arena)?;
     let constraint_table = storage
         .find_visible(def.schema.as_str(), def.name.as_str(), txid)

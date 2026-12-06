@@ -4796,11 +4796,19 @@ fn record_routine_call(
     ) {
         crate::storage::RoutineCallSelection::Stored(slot) => slot,
         crate::storage::RoutineCallSelection::Builtin { .. } => return Ok(()),
-        crate::storage::RoutineCallSelection::Ambiguous => {
-            return Err(sql_err!(
-                sqlstate::AMBIGUOUS_FUNCTION,
-                "function {} is not unique",
-                name
+        selection @ (crate::storage::RoutineCallSelection::Ambiguous
+        | crate::storage::RoutineCallSelection::Absent) => {
+            let failure = if matches!(selection, crate::storage::RoutineCallSelection::Absent) {
+                crate::sql::exec::FunctionLookupFailure::Missing
+            } else {
+                crate::sql::exec::FunctionLookupFailure::Ambiguous
+            };
+            return Err(crate::sql::exec::function_lookup_error(
+                name,
+                argument_oids,
+                argument_names,
+                failure,
+                resolver,
             ));
         }
         crate::storage::RoutineCallSelection::WrongKind { is_procedure } => {
@@ -4808,13 +4816,6 @@ fn record_routine_call(
                 sqlstate::WRONG_OBJECT_TYPE,
                 "{} {} cannot be used in a function call",
                 if is_procedure { "procedure" } else { "routine" },
-                name
-            ));
-        }
-        crate::storage::RoutineCallSelection::Absent => {
-            return Err(sql_err!(
-                sqlstate::UNDEFINED_FUNCTION,
-                "function {} does not exist for these argument types",
                 name
             ));
         }

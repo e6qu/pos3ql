@@ -6510,6 +6510,36 @@ impl Checkpointer {
                         };
                     definition.n_inline_key_names += 1;
                 }
+                Some("index_column_name") => {
+                    let Some((_, _, definition, _)) = pending_def.as_mut() else {
+                        return Err(CheckpointSetupError::Corrupt(
+                            "index column name outside table",
+                        ));
+                    };
+                    let created_at: u64 = parse_field(words.next(), "index identity")?;
+                    let index = crate::storage::RelationIdentity::parse(created_at)
+                        .ok_or(CheckpointSetupError::Corrupt("invalid index identity"))?;
+                    let attribute: u16 = parse_field(words.next(), "index column number")?;
+                    let name = decode_hex_name(
+                        words
+                            .next()
+                            .ok_or(CheckpointSetupError::Corrupt("index column name missing"))?,
+                    )?;
+                    if words.next().is_some() {
+                        return Err(CheckpointSetupError::Corrupt("malformed index column name"));
+                    }
+                    if definition.index_column_name(index, attribute).is_some() {
+                        return Err(CheckpointSetupError::Corrupt("duplicate index column name"));
+                    }
+                    definition
+                        .set_index_column_name(index, attribute, Some(sql_name(&name)?))
+                        .map_err(|_| {
+                            CheckpointSetupError::Corrupt("too many index column names")
+                        })?;
+                    if !definition.index_column_names_are_valid() {
+                        return Err(CheckpointSetupError::Corrupt("invalid index column name"));
+                    }
+                }
                 Some("implicit_index") => {
                     let Some((_, _, definition, _)) = pending_def.as_mut() else {
                         return Err(CheckpointSetupError::Corrupt(
@@ -9562,17 +9592,15 @@ impl Checkpointer {
                         };
                     }
                     let tablespace: u16 = parse_field(words.next(), "idx tablespace")?;
-                    let fillfactor = match parse_field(words.next(), "idx fillfactor")? {
-                        0 => None,
-                        value @ 10..=100 => Some(value),
-                        _ => return Err(CheckpointSetupError::Corrupt("bad index fillfactor")),
-                    };
-                    let deduplicate_items = match parse_field(words.next(), "idx deduplicate")? {
-                        0 => None,
-                        1 => Some(false),
-                        2 => Some(true),
-                        _ => return Err(CheckpointSetupError::Corrupt("bad index deduplicate")),
-                    };
+                    let options = decode_manifest_hex_bytes(words.next().ok_or(
+                        CheckpointSetupError::Corrupt("idx storage parameters missing"),
+                    )?)?;
+                    let options = crate::storage::IndexStorageOptions::decode(&options)
+                        .filter(|(_, used)| *used == options.len())
+                        .map(|(options, _)| options)
+                        .ok_or(CheckpointSetupError::Corrupt(
+                            "invalid index storage parameters",
+                        ))?;
                     let statistics_count: usize =
                         parse_field(words.next(), "idx statistics count")?;
                     if statistics_count != n_cols {
@@ -9616,48 +9644,6 @@ impl Checkpointer {
                             "invalid or partitioned index cannot be replica identity",
                         ));
                     }
-                    let pages_per_range = match words.next() {
-                        None => None,
-                        Some(value) => match parse_field(Some(value), "idx pages per range")? {
-                            0 => None,
-                            value @ 1..=131_072 => Some(value),
-                            _ => {
-                                return Err(CheckpointSetupError::Corrupt(
-                                    "bad index pages per range",
-                                ));
-                            }
-                        },
-                    };
-                    let autosummarize =
-                        if pages_per_range.is_some() || words.clone().next().is_some() {
-                            match parse_field(words.next(), "idx autosummarize")? {
-                                0 => None,
-                                1 => Some(false),
-                                2 => Some(true),
-                                _ => {
-                                    return Err(CheckpointSetupError::Corrupt(
-                                        "bad index autosummarize",
-                                    ));
-                                }
-                            }
-                        } else {
-                            None
-                        };
-                    let buffering = if words
-                        .clone()
-                        .next()
-                        .is_some_and(|word| word.starts_with("gb"))
-                    {
-                        match words.next().and_then(|word| word.strip_prefix("gb")) {
-                            Some("0") => None,
-                            Some("1") => Some(crate::sql::ast::GistBuffering::Auto),
-                            Some("2") => Some(crate::sql::ast::GistBuffering::On),
-                            Some("3") => Some(crate::sql::ast::GistBuffering::Off),
-                            _ => return Err(CheckpointSetupError::Corrupt("bad gist buffering")),
-                        }
-                    } else {
-                        None
-                    };
                     let mut operator_class_options =
                         [crate::storage::IndexOperatorClassOptions::DEFAULT;
                             crate::storage::MAX_INDEX_COLS];
@@ -9756,42 +9742,6 @@ impl Checkpointer {
                             }
                         }
                     }
-                    let (fastupdate, gin_pending_list_limit) = if words
-                        .clone()
-                        .next()
-                        .is_some_and(|word| word.starts_with("gi"))
-                    {
-                        let encoded = words
-                            .next()
-                            .and_then(|word| word.strip_prefix("gi"))
-                            .ok_or(CheckpointSetupError::Corrupt("bad gin options"))?;
-                        let (fast, limit) = encoded
-                            .split_once(',')
-                            .ok_or(CheckpointSetupError::Corrupt("bad gin options"))?;
-                        let fastupdate = match fast {
-                            "0" => None,
-                            "1" => Some(false),
-                            "2" => Some(true),
-                            _ => return Err(CheckpointSetupError::Corrupt("bad gin fastupdate")),
-                        };
-                        let gin_pending_list_limit = match limit {
-                            "-" => None,
-                            value => {
-                                let value = value.parse::<u32>().map_err(|_| {
-                                    CheckpointSetupError::Corrupt("bad gin pending list limit")
-                                })?;
-                                if !(64..=i32::MAX as u32).contains(&value) {
-                                    return Err(CheckpointSetupError::Corrupt(
-                                        "bad gin pending list limit",
-                                    ));
-                                }
-                                Some(value)
-                            }
-                        };
-                        (fastupdate, gin_pending_list_limit)
-                    } else {
-                        (None, None)
-                    };
                     let mut unsummarized_ranges =
                         [0u64; crate::storage::MAX_BRIN_UNSUMMARIZED_RANGES];
                     let mut unsummarized_count = 0usize;
@@ -9926,15 +9876,7 @@ impl Checkpointer {
                                 unique: unique != 0,
                                 mutable: crate::storage::IndexMutableDefinition {
                                     tablespace,
-                                    options: crate::storage::IndexStorageOptions {
-                                        fillfactor,
-                                        deduplicate_items,
-                                        pages_per_range,
-                                        autosummarize,
-                                        buffering,
-                                        fastupdate,
-                                        gin_pending_list_limit,
-                                    },
+                                    options,
                                     statistics,
                                     parent: (parent != u16::MAX).then_some(parent),
                                     kind,
@@ -11757,6 +11699,17 @@ impl Checkpointer {
                         "inline_key_name {} {}",
                         key.attribute,
                         ManifestName(key.name.as_str())
+                    ),
+                )?;
+            }
+            for kept in definition.index_column_names() {
+                write_manifest(
+                    &mut self.manifest_output,
+                    format_args!(
+                        "index_column_name {} {} {}",
+                        kept.index.created_at(),
+                        kept.attribute,
+                        ManifestName(kept.name.as_str())
                     ),
                 )?;
             }
@@ -13690,38 +13643,11 @@ impl Checkpointer {
                 );
             }
             let mutable = index.mutable;
-            let fillfactor = mutable.options.fillfactor.unwrap_or(0);
-            let deduplicate = match mutable.options.deduplicate_items {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
-            };
             let kind = mutable.kind.code();
-            let pages_per_range = mutable.options.pages_per_range.unwrap_or(0);
-            let autosummarize = match mutable.options.autosummarize {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
-            };
-            let buffering = match mutable.options.buffering {
-                None => 0,
-                Some(crate::sql::ast::GistBuffering::Auto) => 1,
-                Some(crate::sql::ast::GistBuffering::On) => 2,
-                Some(crate::sql::ast::GistBuffering::Off) => 3,
-            };
-            let fastupdate = match mutable.options.fastupdate {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
-            };
-            let gin_pending_list_limit = mutable.options.gin_pending_list_limit.map_or_else(
-                || StackStr::<16>::from_str("-"),
-                |value| StackStr::<16>::from_str(stack_format!(16, "{value}").as_str()),
-            );
             write_manifest(
                 &mut self.manifest_output,
                 format_args!(
-                    "idx {} {} {} {} {} {} {} {}{} {} {} {} {} {} {} {} {} {}{} {}{}{}{} {} {} {} {}{} {} {} {} {} {} {} gb{} bo{} gi{},{}{}{}",
+                    "idx {} {} {} {} {} {} {} {}{} {} {} {} {} {} {} {} {} {}{} {}{}{}{} {} {} {}{} {} {} {} {} bo{}{}{}",
                     index.created_at,
                     match index.relation {
                         crate::storage::IndexRelationSource::Table => 0,
@@ -13755,22 +13681,16 @@ impl Checkpointer {
                     operator_classes.as_str(),
                     resolved_operator_classes.as_str(),
                     mutable.tablespace,
-                    fillfactor,
-                    deduplicate,
+                    ManifestIndexOptions(&mutable.options),
                     index.n_cols,
                     statistics.as_str(),
                     mutable.parent.unwrap_or(u16::MAX),
                     kind,
                     u8::from(mutable.clustered),
                     u8::from(mutable.replica_identity),
-                    pages_per_range,
-                    autosummarize,
-                    buffering,
                     operator_class_options.as_str(),
-                    fastupdate,
-                    gin_pending_list_limit.as_str(),
                     maintenance_suffix.as_str(),
-                    ManifestIndexDependencies(index.expression_dependencies()),
+                    ManifestIndexDependencies(index.expression_dependencies())
                 ),
             )?;
         }
@@ -18800,6 +18720,7 @@ fn finish_pending(
                 || definition.has_toast != expected.has_toast
                 || definition.toast_index_identity != expected.toast_index_identity
                 || definition.inline_key_names() != expected.inline_key_names()
+                || definition.index_column_names() != expected.index_column_names()
                 || definition
                     .columns()
                     .iter()
@@ -20280,6 +20201,22 @@ struct ManifestInputBytes<'a>(&'a [u8]);
 
 /// ` xd <count> <hex>...`: an index's expression dependencies in their
 /// journal encoding, or nothing when it has none.
+/// An index's storage parameters as one hex word.
+struct ManifestIndexOptions<'a>(&'a crate::storage::IndexStorageOptions);
+
+impl core::fmt::Display for ManifestIndexOptions<'_> {
+    fn fmt(&self, output: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0
+            .encode(|bytes| {
+                bytes
+                    .iter()
+                    .all(|byte| write!(output, "{byte:02x}").is_ok())
+            })
+            .then_some(())
+            .ok_or(core::fmt::Error)
+    }
+}
+
 struct ManifestIndexDependencies<'a>(&'a [crate::storage::ExpressionDependency]);
 
 impl core::fmt::Display for ManifestIndexDependencies<'_> {

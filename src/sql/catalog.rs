@@ -10043,6 +10043,9 @@ fn composite_type_oid(storage: &Storage, schema: &str, name: &str, txid: u32) ->
 #[derive(Clone, Copy)]
 struct IdxInfo {
     oid: i32,
+    /// The index's durable identity, which keeps its renamed column names;
+    /// `None` for a TOAST index.
+    identity: Option<crate::storage::RelationIdentity>,
     table_oid: i32,
     table_slot: usize,
     table_database: crate::storage::DatabaseOid,
@@ -10261,7 +10264,8 @@ fn visit_indexes(
             continue;
         }
         let toid = user_table_oid(storage, slot);
-        let mk = |oid: i32,
+        let mk = |identity: crate::storage::RelationIdentity,
+                  oid: i32,
                   columns: &[u16],
                   expression_keys: [bool; crate::storage::MAX_INDEX_COLS],
                   include_columns: &[u16],
@@ -10302,6 +10306,7 @@ fn visit_indexes(
             }
             let mut info = IdxInfo {
                 oid,
+                identity: Some(identity),
                 table_oid: toid,
                 table_slot: slot,
                 table_database: def.identity().database,
@@ -10376,10 +10381,12 @@ fn visit_indexes(
                         .expect("admitted inline key has a name")
                         .as_str(),
                 );
+                let identity = def
+                    .column_index_identity(ci)
+                    .expect("admitted inline index has an identity");
                 visit(mk(
-                    def.column_index_identity(ci)
-                        .expect("admitted inline index has an identity")
-                        .oid(),
+                    identity,
+                    identity.oid(),
                     &[ci as u16],
                     [false; crate::storage::MAX_INDEX_COLS],
                     &[],
@@ -10403,10 +10410,12 @@ fn visit_indexes(
                         .expect("admitted inline key has a name")
                         .as_str(),
                 );
+                let identity = def
+                    .column_index_identity(ci)
+                    .expect("admitted inline index has an identity");
                 visit(mk(
-                    def.column_index_identity(ci)
-                        .expect("admitted inline index has an identity")
-                        .oid(),
+                    identity,
+                    identity.oid(),
                     &[ci as u16],
                     [false; crate::storage::MAX_INDEX_COLS],
                     &[],
@@ -10433,10 +10442,12 @@ fn visit_indexes(
             if listed {
                 continue;
             }
+            let identity = uk
+                .index_identity
+                .expect("admitted unique index has an identity");
             visit(mk(
-                uk.index_identity
-                    .expect("admitted unique index has an identity")
-                    .oid(),
+                identity,
+                identity.oid(),
                 uk.columns(),
                 [false; crate::storage::MAX_INDEX_COLS],
                 &[],
@@ -10477,11 +10488,12 @@ fn visit_indexes(
                 descending[position] = options.descending;
                 nulls_first[position] = options.nulls_first;
             }
+            let identity = exclusion
+                .index_identity
+                .expect("admitted exclusion index has an identity");
             let mut info = mk(
-                exclusion
-                    .index_identity
-                    .expect("admitted exclusion index has an identity")
-                    .oid(),
+                identity,
+                identity.oid(),
                 &columns[..exclusion.len()],
                 expression_keys,
                 &[],
@@ -10549,6 +10561,8 @@ fn visit_indexes(
                     })
                 });
             let mut info = mk(
+                crate::storage::RelationIdentity::parse(index.created_at)
+                    .expect("admitted index has a durable identity"),
                 explicit_index_oid(&index),
                 &index.columns[..index.n_cols],
                 index.expressions.map(|expression| expression.is_some()),
@@ -11002,6 +11016,7 @@ fn bound_index_source<'a>(
 fn empty_index() -> IdxInfo {
     IdxInfo {
         oid: 0,
+        identity: None,
         table_oid: 0,
         table_slot: 0,
         table_database: crate::storage::DatabaseOid::POSTGRES,
@@ -18650,68 +18665,34 @@ fn write_index_target<Definition0: crate::storage::DefinitionBacking>(
     write_identifier(out, table.name.as_str());
 }
 
+/// `flatten_reloptions`: each value bare when it would read back as the same
+/// identifier, otherwise as a string literal.
 fn write_index_storage_options(
     out: &mut impl core::fmt::Write,
     definition: Option<crate::storage::IndexMutableDefinition>,
 ) {
-    let Some(definition) = definition else {
+    let Some(definition) = definition.filter(|definition| !definition.options.is_empty()) else {
         return;
     };
-    if definition.options.fillfactor.is_none()
-        && definition.options.deduplicate_items.is_none()
-        && definition.options.pages_per_range.is_none()
-        && definition.options.autosummarize.is_none()
-        && definition.options.buffering.is_none()
-        && definition.options.fastupdate.is_none()
-        && definition.options.gin_pending_list_limit.is_none()
-    {
-        return;
-    }
     let _ = out.write_str(" WITH (");
-    let mut separator = "";
-    if let Some(fillfactor) = definition.options.fillfactor {
-        let _ = write!(out, "fillfactor='{fillfactor}'");
-        separator = ", ";
-    }
-    if let Some(deduplicate) = definition.options.deduplicate_items {
-        let _ = write!(
-            out,
-            "{separator}deduplicate_items={}",
-            if deduplicate { "on" } else { "off" }
-        );
-        separator = ", ";
-    }
-    if let Some(pages_per_range) = definition.options.pages_per_range {
-        let _ = write!(out, "{separator}pages_per_range='{pages_per_range}'");
-        separator = ", ";
-    }
-    if let Some(autosummarize) = definition.options.autosummarize {
-        let _ = write!(
-            out,
-            "{separator}autosummarize={}",
-            if autosummarize { "on" } else { "off" }
-        );
-        separator = ", ";
-    }
-    if let Some(buffering) = definition.options.buffering {
-        let value = match buffering {
-            crate::sql::ast::GistBuffering::Auto => "auto",
-            crate::sql::ast::GistBuffering::On => "on",
-            crate::sql::ast::GistBuffering::Off => "off",
-        };
-        let _ = write!(out, "{separator}buffering='{value}'");
-        separator = ", ";
-    }
-    if let Some(fastupdate) = definition.options.fastupdate {
-        let _ = write!(
-            out,
-            "{separator}fastupdate={}",
-            if fastupdate { "on" } else { "off" }
-        );
-        separator = ", ";
-    }
-    if let Some(limit) = definition.options.gin_pending_list_limit {
-        let _ = write!(out, "{separator}gin_pending_list_limit='{limit}'");
+    for (position, entry) in definition.options.listed().iter().enumerate() {
+        if position > 0 {
+            let _ = out.write_str(", ");
+        }
+        let _ = write!(out, "{}=", entry.option().name());
+        let value = entry.written();
+        if super::eval::args::ident_needs_quotes(value) {
+            let _ = out.write_char('\'');
+            for character in value.chars() {
+                if character == '\'' {
+                    let _ = out.write_char('\'');
+                }
+                let _ = out.write_char(character);
+            }
+            let _ = out.write_char('\'');
+        } else {
+            let _ = out.write_str(value);
+        }
     }
     let _ = out.write_str(")");
 }
@@ -18784,11 +18765,17 @@ pub fn index_def_text<'a>(
             arena,
         )?));
     }
-    let indices = collect_indexes(storage, txid, TableSelection::All, arena)?;
-    for info in indices {
-        if info.oid != oid {
-            continue;
-        }
+    // Only the named index is kept: the others' copies would grow the
+    // arena with every call, as `pg_indexes` makes one per index.
+    let mark = arena.mark();
+    let found = collect_indexes(storage, txid, TableSelection::All, arena)?
+        .iter()
+        .find(|info| info.oid == oid)
+        .copied();
+    // SAFETY: `found` is a copy; nothing else allocated since `mark` is kept.
+    unsafe { arena.rewind_to(mark) };
+    if let Some(info) = found {
+        let info = &info;
         let def = storage.table_def(info.table_slot, txid);
         let col_name = |ci: usize| def.columns()[info.columns[ci] as usize].name.as_str();
         if col != 0 {
@@ -18954,10 +18941,92 @@ pub fn index_def_text<'a>(
     Ok(None)
 }
 
-/// The names of an index's attributes, as `ChooseIndexColumnNames` chose
-/// them.
+/// One index's column names, as a rename of them or of its table's
+/// columns reads them.
+#[derive(Clone, Copy)]
+pub(crate) struct IndexColumnSet {
+    pub(crate) oid: i32,
+    pub(crate) identity: crate::storage::RelationIdentity,
+    pub(crate) table_slot: usize,
+    pub(crate) name: StackStr<64>,
+    /// The partitioned index this one is attached to.
+    pub(crate) parent_oid: Option<i32>,
+    pub(crate) partitioned: bool,
+    /// The names its attributes have.
+    pub(crate) names: super::exec::IndexColumnNames,
+    /// The names its keys give its attributes as they read now.
+    pub(crate) derived: super::exec::IndexColumnNames,
+}
+
+/// The column names of the indexes of table `table`, or of every table.
+pub(crate) fn index_column_sets<'a>(
+    storage: &Storage,
+    txid: u32,
+    table: Option<usize>,
+    arena: &'a Arena,
+) -> Result<&'a [IndexColumnSet], SqlError> {
+    let selection = table.map_or(TableSelection::All, TableSelection::Table);
+    let indexes = collect_indexes(storage, txid, selection, arena)?;
+    let sets = arena
+        .alloc_slice_with(indexes.len(), |_| IndexColumnSet {
+            oid: 0,
+            identity: crate::storage::RelationIdentity::FIRST,
+            table_slot: 0,
+            name: StackStr::new(),
+            parent_oid: None,
+            partitioned: false,
+            names: super::exec::IndexColumnNames::new(),
+            derived: super::exec::IndexColumnNames::new(),
+        })
+        .map_err(|_| arena_full())?;
+    for (set, info) in sets.iter_mut().zip(indexes) {
+        let Some(identity) = info.identity else {
+            continue;
+        };
+        let definition = storage.table_def(info.table_slot, txid);
+        let mark = arena.mark();
+        let names = index_attribute_names(storage, info, &definition, txid, arena);
+        let derived = derived_index_attribute_names(storage, info, &definition, txid, arena);
+        // SAFETY: the names are owned; only their parsing scratch ends here.
+        unsafe { arena.rewind_to(mark) };
+        *set = IndexColumnSet {
+            oid: info.oid,
+            identity,
+            table_slot: info.table_slot,
+            name: info.name,
+            parent_oid: info.index_parent_oid,
+            partitioned: info.kind.is_partitioned(),
+            names: names?,
+            derived: derived?,
+        };
+    }
+    Ok(sets)
+}
+
+/// The names of an index's attributes: those `ChooseIndexColumnNames`
+/// chose, or the names a rename gave them.
 #[inline(never)]
 fn index_attribute_names(
+    storage: &Storage,
+    info: &IdxInfo,
+    table: &crate::storage::TableDef,
+    txid: u32,
+    arena: &Arena,
+) -> Result<super::exec::IndexColumnNames, SqlError> {
+    let mut names = derived_index_attribute_names(storage, info, table, txid, arena)?;
+    if let Some(identity) = info.identity {
+        for kept in table.index_column_names() {
+            if kept.index == identity {
+                names.replace(usize::from(kept.attribute) - 1, kept.name.as_str());
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// The names `ChooseIndexColumnNames` gives an index's keys as they read
+/// now, which its kept names replace.
+fn derived_index_attribute_names(
     storage: &Storage,
     info: &IdxInfo,
     table: &crate::storage::TableDef,
@@ -23379,81 +23448,21 @@ fn index_reloptions<'a>(
     definition: Option<crate::storage::IndexMutableDefinition>,
     arena: &'a Arena,
 ) -> Result<Datum<'a>, SqlError> {
-    let Some(definition) = definition else {
+    let Some(definition) = definition.filter(|definition| !definition.options.is_empty()) else {
         return Ok(Datum::Null);
     };
-    let mut values = [Datum::Null; 4];
-    let mut count = 0;
-    if let Some(fillfactor) = definition.options.fillfactor {
-        values[count] = text(stack_format!(32, "fillfactor={fillfactor}").as_str(), arena)?;
-        count += 1;
-    }
-    if let Some(deduplicate) = definition.options.deduplicate_items {
-        values[count] = text(
-            if deduplicate {
-                "deduplicate_items=on"
-            } else {
-                "deduplicate_items=off"
-            },
+    let listed = definition.options.listed();
+    let mut values = [Datum::Null; crate::storage::INDEX_OPTION_COUNT];
+    for (value, entry) in values.iter_mut().zip(listed) {
+        *value = text(
+            stack_format!(64, "{}={}", entry.option().name(), entry.written()).as_str(),
             arena,
         )?;
-        count += 1;
     }
-    if let Some(pages_per_range) = definition.options.pages_per_range {
-        values[count] = text(
-            stack_format!(40, "pages_per_range={pages_per_range}").as_str(),
-            arena,
-        )?;
-        count += 1;
-    }
-    if let Some(autosummarize) = definition.options.autosummarize {
-        values[count] = text(
-            if autosummarize {
-                "autosummarize=on"
-            } else {
-                "autosummarize=off"
-            },
-            arena,
-        )?;
-        count += 1;
-    }
-    if let Some(buffering) = definition.options.buffering {
-        values[count] = text(
-            match buffering {
-                crate::sql::ast::GistBuffering::Auto => "buffering=auto",
-                crate::sql::ast::GistBuffering::On => "buffering=on",
-                crate::sql::ast::GistBuffering::Off => "buffering=off",
-            },
-            arena,
-        )?;
-        count += 1;
-    }
-    if let Some(fastupdate) = definition.options.fastupdate {
-        values[count] = text(
-            if fastupdate {
-                "fastupdate=on"
-            } else {
-                "fastupdate=off"
-            },
-            arena,
-        )?;
-        count += 1;
-    }
-    if let Some(limit) = definition.options.gin_pending_list_limit {
-        values[count] = text(
-            stack_format!(48, "gin_pending_list_limit={limit}").as_str(),
-            arena,
-        )?;
-        count += 1;
-    }
-    if count == 0 {
-        Ok(Datum::Null)
-    } else {
-        Ok(Datum::Array {
-            element: super::types::ArrElem::Text,
-            raw: super::array::build(&values[..count], arena)?,
-        })
-    }
+    Ok(Datum::Array {
+        element: super::types::ArrElem::Text,
+        raw: super::array::build(&values[..listed.len()], arena)?,
+    })
 }
 
 fn pg_constraint<'a>(

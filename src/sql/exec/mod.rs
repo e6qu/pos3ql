@@ -1892,9 +1892,10 @@ pub(crate) use projected::{pack_projected_rows_into, projected_rows_len};
 mod ddl;
 pub(crate) mod dependency_report;
 pub(crate) mod expression_bindings;
+mod index_column_names;
 pub(crate) mod maintenance_reports;
 pub(crate) mod resource_usage;
-use ddl::{add_unique_key, attach_constraints, auto_key_name, build_column, build_def};
+use ddl::{add_unique_key, attach_constraints, build_column, build_def};
 pub(crate) use ddl::{check_referenced_columns, visit_expression_variables};
 
 mod alter_type_rebuild;
@@ -2678,16 +2679,27 @@ fn create_table_kind(
         };
     def = TableDefBuilder::from_definition(&storage.table_def(created_slot, txn.txid));
     if let Some(attachment) = def.partition.attachment
-        && let Err(error) = ensure_partition_indexes(
+        && let Err(error) = index_column_names::keep_copied_key_names(
             storage,
             wal,
             txn,
-            usize::from(attachment.parent),
             created_slot,
-            PartitionJoin::Create,
-            Some(&declared),
+            usize::from(attachment.parent),
+            &[],
             arena,
         )
+        .and_then(|()| {
+            ensure_partition_indexes(
+                storage,
+                wal,
+                txn,
+                usize::from(attachment.parent),
+                created_slot,
+                PartitionJoin::Create,
+                Some(&declared),
+                arena,
+            )
+        })
     {
         return sql_fail(error);
     }
@@ -4697,14 +4709,32 @@ pub(crate) fn alter_foreign_table(
     runtime: ForeignTableAlterRuntime<'_>,
     responder: &mut Responder,
 ) -> Outcome {
-    alter_foreign_table_as(
+    let arena = runtime.arena;
+    alter_then_change_owner(
         storage,
-        wal,
         txn,
-        statement,
-        runtime,
+        crate::sql::ast::AlterOwnerKind::ForeignTable,
+        &statement.table,
+        statement.if_exists,
+        statement.actions,
+        arena,
         responder,
         "ALTER FOREIGN TABLE",
+        |txn, actions, responder| {
+            let statement = AlterTable {
+                actions,
+                ..*statement
+            };
+            alter_foreign_table_as(
+                storage,
+                wal,
+                txn,
+                &statement,
+                runtime,
+                responder,
+                "ALTER FOREIGN TABLE",
+            )
+        },
     )
 }
 
@@ -4752,7 +4782,24 @@ fn alter_foreign_table_as(
                     statement.table.name
                 ));
             }
-            None => return sql_fail(missing_relation(storage, &statement.table, txn.txid)),
+            None => {
+                if let [AlterAction::RenameColumn { from, to }] = statement.actions
+                    && let Some(outcome) = rename_named_index_column(
+                        storage,
+                        wal,
+                        txn,
+                        &statement.table,
+                        from,
+                        to,
+                        arena,
+                        responder,
+                        tag,
+                    )
+                {
+                    return outcome;
+                }
+                return sql_fail(missing_relation(storage, &statement.table, txn.txid));
+            }
         };
     if let Err(error) = storage.require_owner(
         storage.table_access_object(table, txn.txid),
@@ -5099,16 +5146,39 @@ fn build_partitioned_table_def(
                 column.not_null_validated = true;
             }
             partition_column_options(storage, &mut def, statement.columns, txid, arena)?;
-            for index in 0..def.n_uniques {
+            // Each key's index is cloned with its parent's column names.
+            let inherited_keys = def.n_uniques;
+            for column in 0..def.n_columns {
+                if let Some(names) = index_column_names::renamed_inline_key_names(
+                    storage,
+                    txid,
+                    parent_slot,
+                    &parent_def,
+                    column,
+                    arena,
+                )? {
+                    index_column_names::add_renamed_inline_key_copy(
+                        storage, txid, &mut def, column, &names, None,
+                    )?;
+                }
+            }
+            for index in 0..inherited_keys {
                 let constraint = def.uniques[index];
-                def.uniques[index].name = auto_key_name(
+                let names = index_column_names::key_index_names(
+                    storage,
+                    txid,
+                    parent_slot,
+                    &constraint,
+                    arena,
+                )?;
+                def.uniques[index].name = ddl::auto_key_name_from(
                     storage,
                     &def,
-                    if constraint.kind.is_primary() {
-                        &[]
+                    names.iter().take(if constraint.kind.is_primary() {
+                        0
                     } else {
-                        constraint.columns()
-                    },
+                        constraint.n_cols
+                    }),
                     if constraint.kind.is_primary() {
                         "pkey"
                     } else {
@@ -7730,7 +7800,8 @@ fn copy_like_constraints(
 ) -> Result<(), SqlError> {
     for like in statement.likes {
         let LikeSource::Table {
-            definition: source, ..
+            slot: source_slot,
+            definition: source,
         } = like_source(storage, like, txid)?
         else {
             continue;
@@ -7754,16 +7825,35 @@ fn copy_like_constraints(
             }
         }
         if like.indexes {
+            // A copied key is named from its source index's column names.
+            for (column, flags) in source.columns().iter().enumerate() {
+                let Some(names) = index_column_names::renamed_inline_key_names(
+                    storage,
+                    txid,
+                    source_slot,
+                    &source,
+                    column,
+                    arena,
+                )?
+                else {
+                    continue;
+                };
+                if let Some(copy) = def.column_index(flags.name.as_str()) {
+                    index_column_names::add_renamed_inline_key_copy(
+                        storage, txid, def, copy, &names, None,
+                    )?;
+                }
+            }
             for key in &source.uniques[..source.n_uniques] {
                 let columns = remap_columns(def, &source, &key.columns[..key.n_cols])?;
-                let name = auto_key_name(
+                let names =
+                    index_column_names::key_index_names(storage, txid, source_slot, key, arena)?;
+                let name = ddl::auto_key_name_from(
                     storage,
                     def,
-                    if key.kind.is_primary() {
-                        &[]
-                    } else {
-                        &columns[..key.n_cols]
-                    },
+                    names
+                        .iter()
+                        .take(if key.kind.is_primary() { 0 } else { key.n_cols }),
                     if key.kind.is_primary() { "pkey" } else { "key" },
                     txid,
                     None,
@@ -7870,6 +7960,7 @@ struct CopiedIndex {
     unique: bool,
     source_schema: SqlName,
     source_name: SqlName,
+    names: IndexColumnNames,
     expression_dependencies:
         [crate::storage::ExpressionDependency; crate::storage::MAX_INDEX_EXPRESSION_DEPENDENCIES],
     n_expression_dependencies: u8,
@@ -7898,6 +7989,7 @@ impl CopiedIndex {
         unique: false,
         source_schema: SqlName::EMPTY,
         source_name: SqlName::EMPTY,
+        names: IndexColumnNames::EMPTY,
         expression_dependencies: [crate::storage::ExpressionDependency::EMPTY;
             crate::storage::MAX_INDEX_EXPRESSION_DEPENDENCIES],
         n_expression_dependencies: 0,
@@ -7927,6 +8019,22 @@ fn copy_like_indexes<Definition0: crate::storage::DefinitionBacking>(
             continue;
         };
         let source_def = (*source_def).clone();
+        let source_slot = storage
+            .find_visible(
+                source_def.schema.as_str(),
+                source_def.name.as_str(),
+                txn.txid,
+            )
+            .expect("LIKE source table is visible");
+        index_column_names::keep_copied_key_names(
+            storage,
+            wal,
+            txn,
+            table_slot,
+            source_slot,
+            &[],
+            arena,
+        )?;
         let source_index_count = storage
             .indexes_for(
                 source_def.schema.as_str(),
@@ -7974,6 +8082,15 @@ fn copy_like_indexes<Definition0: crate::storage::DefinitionBacking>(
                 unique: index.unique,
                 source_schema: index.schema,
                 source_name: index.name_for(txn.txid),
+                names: index_column_names::source_index_names(
+                    storage,
+                    txn.txid,
+                    source_slot,
+                    crate::storage::RelationIdentity::parse(index.created_at).ok_or_else(|| {
+                        sql_err!(sqlstate::INTERNAL_ERROR, "copied index has no identity")
+                    })?,
+                    arena,
+                )?,
                 expression_dependencies: index.expression_dependencies,
                 n_expression_dependencies: index.n_expression_dependencies,
             };
@@ -7983,16 +8100,7 @@ fn copy_like_indexes<Definition0: crate::storage::DefinitionBacking>(
             let columns = remap_columns(def, &source, &index.columns[..index.n_cols])?;
             let include_columns =
                 remap_columns(def, &source, &index.include_columns[..index.n_include_cols])?;
-            // `generateClonedIndexStmt` keeps the source index's column names.
-            let name = copied_index_name(
-                storage,
-                def,
-                &index.expressions[..index.n_cols],
-                &columns[..index.n_cols],
-                &include_columns[..index.n_include_cols],
-                txn.txid,
-                arena,
-            )?;
+            let name = copied_index_name(storage, def, &index.names, txn.txid)?;
             let slot = storage.create_index(
                 IndexDef {
                     database: storage.current_database_oid(),
@@ -8035,6 +8143,15 @@ fn copy_like_indexes<Definition0: crate::storage::DefinitionBacking>(
                 txn.txid,
             )?;
             finish_index_creation(storage, wal, txn, slot, table_slot, arena)?;
+            index_column_names::keep_copied_names(
+                storage,
+                wal,
+                txn,
+                table_slot,
+                slot,
+                &index.names,
+                arena,
+            )?;
             if like.comments {
                 copy_comment_if_present(
                     storage,
@@ -12059,6 +12176,60 @@ pub(crate) fn alter_materialized_view(
     seq_session: &crate::sql::guc::SeqSession,
     responder: &mut Responder,
 ) -> Outcome {
+    let crate::sql::ast::AlterMaterializedViewAction::TableActions(actions) = action else {
+        return alter_materialized_view_listed(
+            storage,
+            wal,
+            txn,
+            scratch,
+            name,
+            if_exists,
+            action,
+            arena,
+            seq_session,
+            responder,
+        );
+    };
+    alter_then_change_owner(
+        storage,
+        txn,
+        crate::sql::ast::AlterOwnerKind::MaterializedView,
+        &name,
+        if_exists,
+        actions,
+        arena,
+        responder,
+        "ALTER MATERIALIZED VIEW",
+        |txn, actions, responder| {
+            alter_materialized_view_listed(
+                storage,
+                wal,
+                txn,
+                scratch,
+                name,
+                if_exists,
+                crate::sql::ast::AlterMaterializedViewAction::TableActions(actions),
+                arena,
+                seq_session,
+                responder,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn alter_materialized_view_listed(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    scratch: &mut DmlScratch,
+    name: QualName<'_>,
+    if_exists: bool,
+    action: crate::sql::ast::AlterMaterializedViewAction<'_>,
+    arena: &Arena,
+    seq_session: &crate::sql::guc::SeqSession,
+    responder: &mut Responder,
+) -> Outcome {
     let table = match storage.resolve_relation(name.schema, name.name, txn.txid) {
         Some(crate::storage::ResolvedRelation::Table(table))
             if storage.matview_slot_for_table(table, txn.txid).is_some() =>
@@ -12072,15 +12243,35 @@ pub(crate) fn alter_materialized_view(
                 name.name
             ));
         }
-        None if if_exists => {
-            responder.notice(
-                sqlstate::SUCCESSFUL_COMPLETION,
-                stack_format!(160, "relation \"{}\" does not exist, skipping", name.name).as_str(),
-            )?;
-            responder.command_complete("ALTER MATERIALIZED VIEW")?;
-            return sql_ok();
+        None => {
+            if let crate::sql::ast::AlterMaterializedViewAction::TableActions(
+                [AlterAction::RenameColumn { from, to }],
+            ) = action
+                && let Some(outcome) = rename_named_index_column(
+                    storage,
+                    wal,
+                    txn,
+                    &name,
+                    from,
+                    to,
+                    arena,
+                    responder,
+                    "ALTER MATERIALIZED VIEW",
+                )
+            {
+                return outcome;
+            }
+            if if_exists {
+                responder.notice(
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    stack_format!(160, "relation \"{}\" does not exist, skipping", name.name)
+                        .as_str(),
+                )?;
+                responder.command_complete("ALTER MATERIALIZED VIEW")?;
+                return sql_ok();
+            }
+            return sql_fail(missing_relation(storage, &name, txn.txid));
         }
-        None => return sql_fail(missing_relation(storage, &name, txn.txid)),
     };
     let action = match action {
         crate::sql::ast::AlterMaterializedViewAction::RenameTo(name) => {
@@ -12171,6 +12362,25 @@ pub(super) fn alter_owner_target(
             class: AccessClass::Domain,
             slot: slot as u16,
         }),
+        AlterOwnerKind::Index => {
+            let Some(relation) =
+                crate::sql::catalog::named_relation(storage, txid, name.schema, name.name)
+            else {
+                return Ok(None);
+            };
+            if let Some(error) =
+                alter_relation_error(relation, name.name, AlterObject::Index, AlterForm::Other)
+            {
+                return Err(error);
+            }
+            match storage.resolve_index_slot(name.schema, name.name, txid) {
+                Some(slot) => Some(AccessObject {
+                    class: AccessClass::Index,
+                    slot: slot as u16,
+                }),
+                None => return Err(builtin_relation_change(name.name)),
+            }
+        }
         AlterOwnerKind::Table | AlterOwnerKind::ForeignTable => match relation() {
             Some(crate::storage::ResolvedRelation::Table(slot)) => {
                 let definition = storage.table_def(slot, txid);
@@ -12267,6 +12477,7 @@ pub fn alter_owner(
         AlterOwnerKind::Type => ("type", "ALTER TYPE"),
         AlterOwnerKind::Domain => ("domain", "ALTER DOMAIN"),
         AlterOwnerKind::Table => ("table", "ALTER TABLE"),
+        AlterOwnerKind::Index => ("index", "ALTER INDEX"),
         AlterOwnerKind::ForeignTable => ("foreign table", "ALTER FOREIGN TABLE"),
         AlterOwnerKind::View => ("view", "ALTER VIEW"),
         AlterOwnerKind::MaterializedView => ("materialized view", "ALTER MATERIALIZED VIEW"),
@@ -12277,11 +12488,26 @@ pub fn alter_owner(
         Ok(object) => object,
         Err(error) => return sql_fail(error),
     };
+    // A relation's owner changes through `AlterTableStmt`, which names a
+    // missing one a relation, whatever the statement's kind.
+    let relation = !matches!(
+        kind,
+        AlterOwnerKind::Schema
+            | AlterOwnerKind::Type
+            | AlterOwnerKind::Domain
+            | AlterOwnerKind::Statistics
+    );
     let Some(object) = object else {
         if if_exists {
             responder.notice(
                 sqlstate::SUCCESSFUL_COMPLETION,
-                stack_format!(160, "{} \"{}\" does not exist, skipping", noun, name.name).as_str(),
+                stack_format!(
+                    160,
+                    "{} \"{}\" does not exist, skipping",
+                    if relation { "relation" } else { noun },
+                    name.name
+                )
+                .as_str(),
             )?;
             responder.command_complete(tag)?;
             return sql_ok();
@@ -12301,7 +12527,6 @@ pub fn alter_owner(
                 )
                 .error()
             }
-            AlterOwnerKind::Sequence => undefined_kind("sequence", name.name),
             AlterOwnerKind::Statistics => sql_err!(
                 sqlstate::UNDEFINED_OBJECT,
                 "statistics object \"{}\" does not exist",
@@ -37763,7 +37988,7 @@ fn execute_bound_plpgsql_utility<'a>(
                             nulls_not_distinct: *nulls_not_distinct,
                             predicate: *predicate,
                             predicate_text: *predicate_text,
-                            options: *options,
+                            options,
                             tablespace: (*tablespace).or_else(|| {
                                 (!default_tablespace.as_str().is_empty())
                                     .then_some(default_tablespace.as_str())
@@ -59905,6 +60130,7 @@ fn alter_action_support(action: &AlterAction<'_>) -> (&'static str, bool, bool, 
         | AlterAction::RenameColumn { .. }
         | AlterAction::SetSchema(_) => ("", true, true, true),
         AlterAction::RenameConstraint { .. } => ("RENAME CONSTRAINT", true, true, true),
+        AlterAction::Owner(_) => ("OWNER TO", true, true, true),
         AlterAction::SetForeignOptions(_) => ("OPTIONS", false, false, true),
         AlterAction::SetColumnForeignOptions { .. } => {
             ("ALTER COLUMN ... OPTIONS", false, false, true)
@@ -60407,6 +60633,7 @@ pub(crate) fn require_alter_actions_supported(
                 action,
                 AlterAction::RenameTable(_)
                     | AlterAction::RenameColumn { .. }
+                    | AlterAction::Owner(_)
                     | AlterAction::SetStatistics { .. }
                     | AlterAction::SetStorageOptions(_)
                     | AlterAction::ResetStorageOptions(_)
@@ -60624,7 +60851,27 @@ pub fn alter_view(
     arena: &Arena,
     responder: &mut Responder,
 ) -> Outcome {
-    alter_view_inner(storage, wal, txn, command, arena, responder, true)
+    let crate::sql::ast::AlterViewAction::TableActions(actions) = command.action else {
+        return alter_view_inner(storage, wal, txn, command, arena, responder, true);
+    };
+    alter_then_change_owner(
+        storage,
+        txn,
+        crate::sql::ast::AlterOwnerKind::View,
+        &command.name,
+        command.if_exists,
+        actions,
+        arena,
+        responder,
+        "ALTER VIEW",
+        |txn, actions, responder| {
+            let command = AlterViewCommand {
+                action: crate::sql::ast::AlterViewAction::TableActions(actions),
+                ..command
+            };
+            alter_view_inner(storage, wal, txn, command, arena, responder, true)
+        },
+    )
 }
 
 fn alter_view_inner(
@@ -60649,11 +60896,23 @@ fn alter_view_inner(
             _ => None,
         })
     else {
-        if if_exists
-            && storage
-                .resolve_relation(name.schema, name.name, txn.txid)
-                .is_none()
+        if let AlterViewAction::RenameColumn { from, to } = action
+            && let Some(outcome) = rename_named_index_column(
+                storage,
+                wal,
+                txn,
+                &name,
+                from,
+                to,
+                arena,
+                responder,
+                "ALTER VIEW",
+            )
         {
+            return outcome;
+        }
+        let named = crate::sql::catalog::named_relation(storage, txn.txid, name.schema, name.name);
+        if if_exists && named.is_none() {
             responder.notice(
                 sqlstate::SUCCESSFUL_COMPLETION,
                 stack_format!(160, "relation \"{}\" does not exist, skipping", name.name).as_str(),
@@ -60663,16 +60922,14 @@ fn alter_view_inner(
             }
             return sql_ok();
         }
-        return sql_fail(
-            match storage.resolve_relation(name.schema, name.name, txn.txid) {
-                Some(_) => sql_err!(
-                    sqlstate::WRONG_OBJECT_TYPE,
-                    "\"{}\" is not a view",
-                    name.name
-                ),
-                None => missing_relation(storage, &name, txn.txid),
-            },
-        );
+        return sql_fail(match named {
+            Some(_) => sql_err!(
+                sqlstate::WRONG_OBJECT_TYPE,
+                "\"{}\" is not a view",
+                name.name
+            ),
+            None => missing_relation(storage, &name, txn.txid),
+        });
     };
     let edit_target = match storage.prepare_view_edit(slot, txn.txid) {
         Ok(selected) => selected,
@@ -72343,16 +72600,6 @@ pub(crate) enum AlterTypeTarget {
     RelationColumn,
 }
 
-/// pos3ql names an index's columns after their keys and cannot rename them,
-/// as PostgreSQL's `ALTER TABLE index RENAME COLUMN` does.
-fn index_column_rename_error(name: &str) -> SqlError {
-    sql_err!(
-        sqlstate::FEATURE_NOT_SUPPORTED,
-        "renaming a column of index \"{}\" is not supported",
-        name
-    )
-}
-
 pub(crate) fn alter_type_target(
     storage: &Storage,
     name: &QualName,
@@ -72398,9 +72645,6 @@ pub(crate) fn alter_type_target(
         }
         if relation.system {
             return Err(system_catalog_error(name.name));
-        }
-        if relation.kind.is_index() {
-            return Err(index_column_rename_error(name.name));
         }
     } else {
         if relation.system {
@@ -75344,32 +75588,16 @@ fn generated_index_name<Definition0: crate::storage::DefinitionBacking>(
     generated_index_name_for_columns(storage, table, &names, txid)
 }
 
-/// The generated name of an index copied onto `def`, from the source
-/// index's keys mapped to `def`'s columns.
+/// The generated name of an index copied onto `def`: `generateClonedIndexStmt`
+/// names its columns as the source index's are named.
 #[inline(never)]
 fn copied_index_name<Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
     def: &crate::storage::TableDefinition<Definition0>,
-    expressions: &[Option<StackStr<{ crate::storage::INDEX_EXPRESSION_MAX }>>],
-    columns: &[u16],
-    include_columns: &[u16],
+    names: &IndexColumnNames,
     txid: u32,
-    arena: &Arena,
 ) -> Result<SqlName, SqlError> {
-    let mut names = IndexColumnNames::new();
-    for (expression, column) in expressions.iter().zip(columns) {
-        match expression {
-            Some(expression) => {
-                let parsed = crate::sql::parser::parse_expr(expression.as_str(), arena)?;
-                names.push(index_expression_column_name(parsed))?;
-            }
-            None => names.push(def.columns()[usize::from(*column)].name.as_str())?,
-        }
-    }
-    for column in include_columns {
-        names.push(def.columns()[usize::from(*column)].name.as_str())?;
-    }
-    generated_index_name_for_columns(storage, def, &names, txid)
+    generated_index_name_for_columns(storage, def, names, txid)
 }
 
 /// PostgreSQL's `FigureIndexColname`: the name a select list would give the
@@ -75383,17 +75611,20 @@ pub(crate) fn index_expression_column_name<'a>(expression: &Expr<'a>) -> &'a str
 
 /// PostgreSQL's `ChooseIndexColumnNames`: the key and INCLUDE column names
 /// of an index, with the first free numeric suffix appended to a repeat.
+#[derive(Clone, Copy)]
 pub(crate) struct IndexColumnNames {
     names: [StackStr<64>; crate::storage::MAX_INDEX_COLS],
     count: usize,
 }
 
 impl IndexColumnNames {
+    pub(crate) const EMPTY: Self = Self {
+        names: [StackStr::new(); crate::storage::MAX_INDEX_COLS],
+        count: 0,
+    };
+
     pub(crate) fn new() -> Self {
-        Self {
-            names: [StackStr::new(); crate::storage::MAX_INDEX_COLS],
-            count: 0,
-        }
+        Self::EMPTY
     }
 
     pub(crate) fn push(&mut self, name: &str) -> Result<(), SqlError> {
@@ -75428,6 +75659,35 @@ impl IndexColumnNames {
 
     pub(crate) fn get(&self, index: usize) -> &str {
         self.names[index].as_str()
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        self.names[..self.count].iter().map(StackStr::as_str)
+    }
+
+    /// Appends `name` as it is, as a name chosen before.
+    pub(crate) fn push_verbatim(&mut self, name: &str) -> Result<(), SqlError> {
+        if self.count == crate::storage::MAX_INDEX_COLS {
+            return Err(sql_err!(
+                sqlstate::TOO_MANY_COLUMNS,
+                "cannot use more than {} columns in an index",
+                crate::storage::MAX_INDEX_COLS
+            ));
+        }
+        self.names[self.count] = StackStr::from_str(name);
+        self.count += 1;
+        Ok(())
+    }
+
+    /// Gives attribute `index` the name a rename chose for it.
+    pub(crate) fn replace(&mut self, index: usize, name: &str) {
+        if index < self.count {
+            self.names[index] = StackStr::from_str(name);
+        }
     }
 
     /// `ChooseIndexNameAddition`: the names joined by `_`, cut at 63 bytes.
@@ -76345,89 +76605,9 @@ pub struct CreateIndexCommand<'a> {
     pub nulls_not_distinct: bool,
     pub predicate: Option<&'a Expr<'a>>,
     pub predicate_text: Option<&'a str>,
-    pub options: crate::sql::ast::IndexStorageOptions,
+    pub options: &'a [crate::sql::ast::WrittenReloption<'a>],
     pub tablespace: Option<&'a str>,
     pub unique: bool,
-}
-
-fn validate_index_storage_options(
-    method: crate::sql::ast::IndexAccessMethod,
-    options: crate::sql::ast::IndexStorageOptions,
-) -> Result<(), SqlError> {
-    let unsupported = match method {
-        crate::sql::ast::IndexAccessMethod::Btree => options
-            .pages_per_range
-            .map(|_| "pages_per_range")
-            .or_else(|| options.autosummarize.map(|_| "autosummarize"))
-            .or_else(|| options.buffering.map(|_| "buffering"))
-            .or_else(|| options.fastupdate.map(|_| "fastupdate"))
-            .or_else(|| {
-                options
-                    .gin_pending_list_limit
-                    .map(|_| "gin_pending_list_limit")
-            }),
-        crate::sql::ast::IndexAccessMethod::Hash => options
-            .deduplicate_items
-            .map(|_| "deduplicate_items")
-            .or_else(|| options.pages_per_range.map(|_| "pages_per_range"))
-            .or_else(|| options.autosummarize.map(|_| "autosummarize"))
-            .or_else(|| options.buffering.map(|_| "buffering"))
-            .or_else(|| options.fastupdate.map(|_| "fastupdate"))
-            .or_else(|| {
-                options
-                    .gin_pending_list_limit
-                    .map(|_| "gin_pending_list_limit")
-            }),
-        crate::sql::ast::IndexAccessMethod::Brin => options
-            .fillfactor
-            .map(|_| "fillfactor")
-            .or_else(|| options.deduplicate_items.map(|_| "deduplicate_items"))
-            .or_else(|| options.buffering.map(|_| "buffering"))
-            .or_else(|| options.fastupdate.map(|_| "fastupdate"))
-            .or_else(|| {
-                options
-                    .gin_pending_list_limit
-                    .map(|_| "gin_pending_list_limit")
-            }),
-        crate::sql::ast::IndexAccessMethod::Gist => options
-            .deduplicate_items
-            .map(|_| "deduplicate_items")
-            .or_else(|| options.pages_per_range.map(|_| "pages_per_range"))
-            .or_else(|| options.autosummarize.map(|_| "autosummarize"))
-            .or_else(|| options.fastupdate.map(|_| "fastupdate"))
-            .or_else(|| {
-                options
-                    .gin_pending_list_limit
-                    .map(|_| "gin_pending_list_limit")
-            }),
-        crate::sql::ast::IndexAccessMethod::Gin => options
-            .fillfactor
-            .map(|_| "fillfactor")
-            .or_else(|| options.deduplicate_items.map(|_| "deduplicate_items"))
-            .or_else(|| options.pages_per_range.map(|_| "pages_per_range"))
-            .or_else(|| options.autosummarize.map(|_| "autosummarize"))
-            .or_else(|| options.buffering.map(|_| "buffering")),
-        crate::sql::ast::IndexAccessMethod::SpGist => options
-            .deduplicate_items
-            .map(|_| "deduplicate_items")
-            .or_else(|| options.pages_per_range.map(|_| "pages_per_range"))
-            .or_else(|| options.autosummarize.map(|_| "autosummarize"))
-            .or_else(|| options.buffering.map(|_| "buffering"))
-            .or_else(|| options.fastupdate.map(|_| "fastupdate"))
-            .or_else(|| {
-                options
-                    .gin_pending_list_limit
-                    .map(|_| "gin_pending_list_limit")
-            }),
-    };
-    match unsupported {
-        Some(name) => Err(sql_err!(
-            sqlstate::INVALID_PARAMETER_VALUE,
-            "unrecognized parameter \"{}\"",
-            name
-        )),
-        None => Ok(()),
-    }
 }
 
 /// CREATE INDEX publishes one typed catalog definition and validates every
@@ -76543,179 +76723,41 @@ pub fn create_index(
             MAX_INDEX_COLS
         ));
     }
-    if let Err(error) = validate_index_storage_options(command.method, command.options) {
-        return sql_fail(error);
+    // `DefineIndex`: the method's capabilities, then its storage options,
+    // then each key's ordering (`ComputeIndexAttrs`).
+    let method = command.method;
+    let unsupported = |feature: &str| {
+        sql_fail(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "access method \"{}\" does not support {}",
+            method.name(),
+            feature
+        ))
+    };
+    use crate::sql::ast::IndexAccessMethod as Method;
+    if command.unique && method != Method::Btree {
+        return unsupported("unique indexes");
     }
-    if command.method == crate::sql::ast::IndexAccessMethod::Hash {
-        if command.unique {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"hash\" does not support unique indexes"
-            ));
-        }
-        if command.columns.len() != 1 {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"hash\" does not support multicolumn indexes"
-            ));
-        }
-        if command.columns[0].ordering_specified {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"hash\" does not support ASC/DESC options"
-            ));
-        }
-        if command.columns[0].nulls_order_specified {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"hash\" does not support NULLS FIRST/LAST options"
-            ));
-        }
-        if !command.include_columns.is_empty() {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"hash\" does not support included columns"
-            ));
-        }
-        if command.options.deduplicate_items.is_some() {
-            return sql_fail(sql_err!(
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "unrecognized parameter \"deduplicate_items\""
-            ));
-        }
+    if !command.include_columns.is_empty()
+        && !matches!(method, Method::Btree | Method::Gist | Method::SpGist)
+    {
+        return unsupported("included columns");
     }
-    if command.method == crate::sql::ast::IndexAccessMethod::Brin {
-        if command.unique {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"brin\" does not support unique indexes"
-            ));
-        }
-        if command
-            .columns
-            .iter()
-            .any(|column| column.ordering_specified)
-        {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"brin\" does not support ASC/DESC options"
-            ));
-        }
-        if command
-            .columns
-            .iter()
-            .any(|column| column.nulls_order_specified)
-        {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"brin\" does not support NULLS FIRST/LAST options"
-            ));
-        }
-        if !command.include_columns.is_empty() {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"brin\" does not support included columns"
-            ));
-        }
-        if command.options.fillfactor.is_some() {
-            return sql_fail(sql_err!(
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "unrecognized parameter \"fillfactor\""
-            ));
-        }
-        if command.options.deduplicate_items.is_some() {
-            return sql_fail(sql_err!(
-                sqlstate::INVALID_PARAMETER_VALUE,
-                "unrecognized parameter \"deduplicate_items\""
-            ));
-        }
+    if command.columns.len() > 1 && matches!(method, Method::Hash | Method::SpGist) {
+        return unsupported("multicolumn indexes");
     }
-    if command.method == crate::sql::ast::IndexAccessMethod::Gist {
-        if command.unique {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"gist\" does not support unique indexes"
-            ));
-        }
-        if command
-            .columns
-            .iter()
-            .any(|column| column.ordering_specified)
-        {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"gist\" does not support ASC/DESC options"
-            ));
-        }
-        if command
-            .columns
-            .iter()
-            .any(|column| column.nulls_order_specified)
-        {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"gist\" does not support NULLS FIRST/LAST options"
-            ));
-        }
-    }
-    if command.method == crate::sql::ast::IndexAccessMethod::Gin {
-        if command.unique {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"gin\" does not support unique indexes"
-            ));
-        }
-        if command
-            .columns
-            .iter()
-            .any(|column| column.ordering_specified)
-        {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"gin\" does not support ASC/DESC options"
-            ));
-        }
-        if command
-            .columns
-            .iter()
-            .any(|column| column.nulls_order_specified)
-        {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"gin\" does not support NULLS FIRST/LAST options"
-            ));
-        }
-        if !command.include_columns.is_empty() {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"gin\" does not support included columns"
-            ));
-        }
-    }
-    if command.method == crate::sql::ast::IndexAccessMethod::SpGist {
-        if command.unique {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"spgist\" does not support unique indexes"
-            ));
-        }
-        if command.columns.len() != 1 {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"spgist\" does not support multicolumn indexes"
-            ));
-        }
-        if command.columns[0].ordering_specified {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"spgist\" does not support ASC/DESC options"
-            ));
-        }
-        if command.columns[0].nulls_order_specified {
-            return sql_fail(sql_err!(
-                sqlstate::FEATURE_NOT_SUPPORTED,
-                "access method \"spgist\" does not support NULLS FIRST/LAST options"
-            ));
+    let options = match crate::storage::IndexStorageOptions::created(command.options, method) {
+        Ok(options) => options,
+        Err(error) => return sql_fail(error),
+    };
+    if method != Method::Btree {
+        for column in command.columns {
+            if column.ordering_specified {
+                return unsupported("ASC/DESC options");
+            }
+            if column.nulls_order_specified {
+                return unsupported("NULLS FIRST/LAST options");
+            }
         }
     }
     let mut columns = [0u16; MAX_INDEX_COLS];
@@ -77402,15 +77444,7 @@ pub fn create_index(
         unique: command.unique,
         mutable: crate::storage::IndexMutableDefinition {
             tablespace,
-            options: crate::storage::IndexStorageOptions {
-                fillfactor: command.options.fillfactor,
-                deduplicate_items: command.options.deduplicate_items,
-                pages_per_range: command.options.pages_per_range,
-                autosummarize: command.options.autosummarize,
-                buffering: command.options.buffering,
-                fastupdate: command.options.fastupdate,
-                gin_pending_list_limit: command.options.gin_pending_list_limit,
-            },
+            options,
             kind: if tdef.partition.is_partitioned() {
                 crate::storage::IndexKind::Partitioned {
                     valid: command.scope == crate::sql::ast::IndexTargetScope::Recurse,
@@ -78710,21 +78744,18 @@ fn ensure_partition_index_in(
             &copy.expressions[..copy.n_cols],
         )?;
     }
-    let mark = arena.mark();
-    let name = copied_index_name(
+    let names = index_column_names::source_index_names(
         storage,
-        &table,
-        &copy.expressions[..copy.n_cols],
-        &copy.columns[..copy.n_cols],
-        &copy.include_columns[..copy.n_include_cols],
         txn.txid,
+        parent_table,
+        crate::storage::RelationIdentity::parse(parent.created_at)
+            .ok_or_else(|| sql_err!(sqlstate::INTERNAL_ERROR, "index has no identity"))?,
         arena,
-    );
-    // SAFETY: the name is an owned `SqlName`; its parsing scratch ends here.
-    unsafe { arena.rewind_to(mark) };
-    let name = name?;
+    )?;
+    let name = copied_index_name(storage, &table, &names, txn.txid)?;
     let slot = storage.create_index(IndexDef { name, ..copy }, txn.txid)?;
     finish_index_creation(storage, wal, txn, slot, partition, arena)?;
+    index_column_names::keep_copied_names(storage, wal, txn, partition, slot, &names, arena)?;
     if table.partition.is_partitioned() {
         ensure_partition_index_children(
             storage,
@@ -79072,157 +79103,90 @@ pub fn alter_index(
                 return sql_fail(error);
             }
         }
-        crate::sql::ast::AlterIndexAction::SetOptions(options) => {
-            if let Err(error) = validate_index_storage_options(method, options) {
-                return sql_fail(error);
-            }
+        crate::sql::ast::AlterIndexAction::SetOptions(written) => {
             let mut definition = storage
                 .index_visible_to(slot, txn.txid)
                 .expect("resolved index is visible")
                 .mutable_for(txn.txid);
-            if let Some(fillfactor) = options.fillfactor {
-                definition.options.fillfactor = Some(fillfactor);
-            }
-            if let Some(deduplicate_items) = options.deduplicate_items {
-                definition.options.deduplicate_items = Some(deduplicate_items);
-            }
-            if let Some(pages_per_range) = options.pages_per_range {
-                definition.options.pages_per_range = Some(pages_per_range);
-            }
-            if let Some(autosummarize) = options.autosummarize {
-                definition.options.autosummarize = Some(autosummarize);
-            }
-            if let Some(buffering) = options.buffering {
-                definition.options.buffering = Some(buffering);
-            }
-            if let Some(fastupdate) = options.fastupdate {
-                definition.options.fastupdate = Some(fastupdate);
-            }
-            if let Some(limit) = options.gin_pending_list_limit {
-                definition.options.gin_pending_list_limit = Some(limit);
-            }
+            definition.options = match definition.options.set(written, method) {
+                Ok(options) => options,
+                Err(error) => return sql_fail(error),
+            };
             if let Err(error) = stage_index_definition(storage, wal, txn, slot, definition) {
                 return sql_fail(error);
             }
         }
-        crate::sql::ast::AlterIndexAction::ResetOptions(options) => {
-            let invalid = match method {
-                crate::sql::ast::IndexAccessMethod::Btree => options
-                    .pages_per_range
-                    .then_some("pages_per_range")
-                    .or(options.autosummarize.then_some("autosummarize"))
-                    .or(options.buffering.then_some("buffering"))
-                    .or(options.fastupdate.then_some("fastupdate"))
-                    .or(options
-                        .gin_pending_list_limit
-                        .then_some("gin_pending_list_limit")),
-                crate::sql::ast::IndexAccessMethod::Hash => options
-                    .deduplicate_items
-                    .then_some("deduplicate_items")
-                    .or(options.pages_per_range.then_some("pages_per_range"))
-                    .or(options.autosummarize.then_some("autosummarize"))
-                    .or(options.buffering.then_some("buffering"))
-                    .or(options.fastupdate.then_some("fastupdate"))
-                    .or(options
-                        .gin_pending_list_limit
-                        .then_some("gin_pending_list_limit")),
-                crate::sql::ast::IndexAccessMethod::Brin => options
-                    .fillfactor
-                    .then_some("fillfactor")
-                    .or(options.deduplicate_items.then_some("deduplicate_items"))
-                    .or(options.buffering.then_some("buffering"))
-                    .or(options.fastupdate.then_some("fastupdate"))
-                    .or(options
-                        .gin_pending_list_limit
-                        .then_some("gin_pending_list_limit")),
-                crate::sql::ast::IndexAccessMethod::Gist => options
-                    .deduplicate_items
-                    .then_some("deduplicate_items")
-                    .or(options.pages_per_range.then_some("pages_per_range"))
-                    .or(options.autosummarize.then_some("autosummarize"))
-                    .or(options.fastupdate.then_some("fastupdate"))
-                    .or(options
-                        .gin_pending_list_limit
-                        .then_some("gin_pending_list_limit")),
-                crate::sql::ast::IndexAccessMethod::Gin => options
-                    .fillfactor
-                    .then_some("fillfactor")
-                    .or(options.deduplicate_items.then_some("deduplicate_items"))
-                    .or(options.pages_per_range.then_some("pages_per_range"))
-                    .or(options.autosummarize.then_some("autosummarize"))
-                    .or(options.buffering.then_some("buffering")),
-                crate::sql::ast::IndexAccessMethod::SpGist => options
-                    .deduplicate_items
-                    .then_some("deduplicate_items")
-                    .or(options.pages_per_range.then_some("pages_per_range"))
-                    .or(options.autosummarize.then_some("autosummarize"))
-                    .or(options.buffering.then_some("buffering"))
-                    .or(options.fastupdate.then_some("fastupdate"))
-                    .or(options
-                        .gin_pending_list_limit
-                        .then_some("gin_pending_list_limit")),
-            };
-            if let Some(name) = invalid {
-                return sql_fail(sql_err!(
-                    sqlstate::INVALID_PARAMETER_VALUE,
-                    "unrecognized parameter \"{}\"",
-                    name
-                ));
-            }
+        // `RESET` drops the options it names; one the index lacks, or its
+        // method does not take, changes nothing.
+        crate::sql::ast::AlterIndexAction::ResetOptions(written) => {
             let mut definition = storage
                 .index_visible_to(slot, txn.txid)
                 .expect("resolved index is visible")
                 .mutable_for(txn.txid);
-            if options.fillfactor {
-                definition.options.fillfactor = None;
-            }
-            if options.deduplicate_items {
-                definition.options.deduplicate_items = None;
-            }
-            if options.pages_per_range {
-                definition.options.pages_per_range = None;
-            }
-            if options.autosummarize {
-                definition.options.autosummarize = None;
-            }
-            if options.buffering {
-                definition.options.buffering = None;
-            }
-            if options.fastupdate {
-                definition.options.fastupdate = None;
-            }
-            if options.gin_pending_list_limit {
-                definition.options.gin_pending_list_limit = None;
-            }
+            definition.options = match definition.options.reset(written) {
+                Ok(options) => options,
+                Err(error) => return sql_fail(error),
+            };
             if let Err(error) = stage_index_definition(storage, wal, txn, slot, definition) {
                 return sql_fail(error);
             }
         }
         crate::sql::ast::AlterIndexAction::SetStatistics { column, target } => {
+            let target = match statistics_target(target, responder)? {
+                Ok(target) => target,
+                Err(error) => return sql_fail(error),
+            };
             let index = storage
                 .index_visible_to(slot, txn.txid)
                 .expect("resolved index is visible");
-            let position = usize::from(column).checked_sub(1);
-            let Some(position) = position.filter(|position| *position < index.n_cols) else {
-                return sql_fail(sql_err!(
-                    sqlstate::UNDEFINED_COLUMN,
-                    "column number {} of relation \"{}\" does not exist",
-                    column,
-                    index.name_for(txn.txid).as_str()
-                ));
+            let index_name = index.name_for(txn.txid);
+            let names = match crate::storage::RelationIdentity::parse(index.created_at)
+                .ok_or_else(|| sql_err!(sqlstate::INTERNAL_ERROR, "index has no identity"))
+                .and_then(|identity| {
+                    index_column_names::source_index_names(
+                        storage, txn.txid, table, identity, arena,
+                    )
+                }) {
+                Ok(names) => names,
+                Err(error) => return sql_fail(error),
             };
-            if index.expressions[position].is_none() {
+            let position = match column {
+                crate::sql::ast::StatisticsColumn::Number(number) => usize::from(number)
+                    .checked_sub(1)
+                    .filter(|position| *position < names.len())
+                    .ok_or_else(|| {
+                        sql_err!(
+                            sqlstate::UNDEFINED_COLUMN,
+                            "column number {} of relation \"{}\" does not exist",
+                            number,
+                            index_name.as_str()
+                        )
+                    }),
+                crate::sql::ast::StatisticsColumn::Name(name) => (0..names.len())
+                    .find(|&position| names.get(position) == name)
+                    .ok_or_else(|| undefined_relation_column(name, index_name.as_str())),
+            };
+            let position = match position {
+                Ok(position) => position,
+                Err(error) => return sql_fail(error),
+            };
+            if position >= index.n_cols {
                 return sql_fail(sql_err!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
-                    "cannot alter statistics on non-expression column of index \"{}\"",
-                    index.name_for(txn.txid).as_str()
+                    "cannot alter statistics on included column \"{}\" of index \"{}\"",
+                    names.get(position),
+                    index_name.as_str()
                 ));
             }
-            if !(-1..=10_000).contains(&target) {
-                return sql_fail(sql_err!(
-                    sqlstate::INVALID_PARAMETER_VALUE,
-                    "statistics target {} is too low or too high",
-                    target
+            if index.expressions[position].is_none() {
+                return sql_fail(crate::sql::error_position::with_hint(
+                    sql_err!(
+                        sqlstate::FEATURE_NOT_SUPPORTED,
+                        "cannot alter statistics on non-expression column \"{}\" of index \"{}\"",
+                        names.get(position),
+                        index_name.as_str()
+                    ),
+                    "Alter statistics on table column instead.",
                 ));
             }
             let mut definition = index.mutable_for(txn.txid);
@@ -79230,6 +79194,9 @@ pub fn alter_index(
             if let Err(error) = stage_index_definition(storage, wal, txn, slot, definition) {
                 return sql_fail(error);
             }
+        }
+        crate::sql::ast::AlterIndexAction::TableActions(_) => {
+            unreachable!("ALTER INDEX subcommand lists run through alter_index_actions")
         }
         crate::sql::ast::AlterIndexAction::AttachPartition(child_name) => {
             let child_schema = child_name.schema.unwrap_or(schema.as_str());
@@ -79498,6 +79465,52 @@ pub fn alter_tables_tablespace(
     }
     responder.command_complete("ALTER TABLE")?;
     sql_ok()
+}
+
+/// `ATExecSetStatistics`'s target: `-1` is the default, a negative one is
+/// too low, and one above 10000 is lowered with a warning.
+fn statistics_target(
+    target: i32,
+    responder: &mut Responder,
+) -> Result<Result<i16, SqlError>, WireFull> {
+    const MAX_STATISTICS_TARGET: i32 = 10_000;
+    if target == -1 {
+        return Ok(Ok(-1));
+    }
+    if target < 0 {
+        return Ok(Err(sql_err!(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            "statistics target {} is too low",
+            target
+        )));
+    }
+    if target > MAX_STATISTICS_TARGET {
+        responder.warning(
+            sqlstate::INVALID_PARAMETER_VALUE,
+            stack_format!(
+                64,
+                "lowering statistics target to {}",
+                MAX_STATISTICS_TARGET
+            )
+            .as_str(),
+        )?;
+        return Ok(Ok(MAX_STATISTICS_TARGET as i16));
+    }
+    Ok(Ok(target as i16))
+}
+
+/// A table's column by name: PostgreSQL refers to a column by number only
+/// in an index.
+fn statistics_column<'s>(
+    column: crate::sql::ast::StatisticsColumn<'s>,
+) -> Result<&'s str, SqlError> {
+    match column {
+        crate::sql::ast::StatisticsColumn::Name(name) => Ok(name),
+        crate::sql::ast::StatisticsColumn::Number(_) => Err(sql_err!(
+            sqlstate::FEATURE_NOT_SUPPORTED,
+            "cannot refer to non-index column by number"
+        )),
+    }
 }
 
 fn stage_table_definition(
@@ -103304,8 +103317,106 @@ enum ColSource<'a> {
     FillDefault(usize),
 }
 
+/// `OWNER TO` within a subcommand list, which PostgreSQL runs in its last
+/// pass: `rest` runs the other subcommands, then each owner change runs, all
+/// under one completion. Without `OWNER TO`, `rest` runs the list as is.
+#[allow(clippy::too_many_arguments)]
+fn alter_then_change_owner<'s>(
+    storage: &Storage,
+    txn: &mut TxnState,
+    kind: crate::sql::ast::AlterOwnerKind,
+    name: &QualName,
+    if_exists: bool,
+    actions: &[AlterAction<'s>],
+    arena: &Arena,
+    responder: &mut Responder,
+    tag: &'static str,
+    rest: impl FnOnce(&mut TxnState, &[AlterAction<'s>], &mut Responder) -> Outcome,
+) -> Outcome {
+    let owner = |action: &AlterAction<'_>| matches!(action, AlterAction::Owner(_));
+    if !actions.iter().any(owner) {
+        return rest(txn, actions, responder);
+    }
+    let mut kept = actions.iter().filter(|action| !owner(action)).copied();
+    let others = match arena.alloc_slice_with(
+        actions.len() - actions.iter().filter(|action| owner(action)).count(),
+        |_| kept.next().expect("counted subcommand"),
+    ) {
+        Ok(others) => &*others,
+        Err(_) => return sql_fail(crate::sql::eval::arena_full()),
+    };
+    let roles = actions.iter().filter_map(|action| match action {
+        AlterAction::Owner(role) => Some(*role),
+        _ => None,
+    });
+    // A missing relation reports once, as the statement's first step does.
+    if crate::sql::catalog::named_relation(storage, txn.txid, name.schema, name.name).is_none() {
+        return match (others.is_empty(), roles.clone().next()) {
+            (false, _) | (true, None) => rest(txn, others, responder),
+            (true, Some(role)) => alter_owner(storage, txn, kind, name, role, if_exists, responder),
+        };
+    }
+    if !others.is_empty() {
+        let outcome =
+            responder.without_command_complete(|responder| rest(txn, others, responder))?;
+        if outcome.is_err() {
+            return Ok(outcome);
+        }
+    }
+    for role in roles {
+        let outcome = responder.without_command_complete(|responder| {
+            alter_owner(storage, txn, kind, name, role, if_exists, responder)
+        })?;
+        if outcome.is_err() {
+            return Ok(outcome);
+        }
+    }
+    responder.command_complete(tag)?;
+    sql_ok()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn alter_table(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    scratch: &mut DmlScratch,
+    statement: &AlterTable,
+    arena: &Arena,
+    seq_session: &crate::sql::guc::SeqSession,
+    responder: &mut Responder,
+) -> Outcome {
+    alter_then_change_owner(
+        storage,
+        txn,
+        crate::sql::ast::AlterOwnerKind::Table,
+        &statement.table,
+        statement.if_exists,
+        statement.actions,
+        arena,
+        responder,
+        "ALTER TABLE",
+        |txn, actions, responder| {
+            let statement = AlterTable {
+                actions,
+                ..*statement
+            };
+            alter_table_listed(
+                storage,
+                wal,
+                txn,
+                scratch,
+                &statement,
+                arena,
+                seq_session,
+                responder,
+            )
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn alter_table_listed(
     storage: &Storage,
     wal: &Wal,
     txn: &mut TxnState,
@@ -104355,7 +104466,30 @@ fn inherit_partition_constraints<Definition0: crate::storage::DefinitionBacking>
                     existing.kind == crate::storage::UniqueKeyKind::UniqueNullsDistinct
                 }
         });
-        if !equivalent_key {
+        let renamed =
+            match storage.find_visible(parent.schema.as_str(), parent.name.as_str(), transaction) {
+                Some(parent_slot) if !equivalent_key && !child.columns[index].unique => {
+                    index_column_names::renamed_inline_key_names(
+                        storage,
+                        transaction,
+                        parent_slot,
+                        parent,
+                        parent_index,
+                        arena,
+                    )?
+                }
+                _ => None,
+            };
+        if let Some(names) = renamed {
+            index_column_names::add_renamed_inline_key_copy(
+                storage,
+                transaction,
+                child,
+                index,
+                &names,
+                Some(child_slot),
+            )?;
+        } else if !equivalent_key {
             child.columns[index].unique |= expected.unique;
             child.columns[index].primary |= expected.primary;
         }
@@ -104406,14 +104540,32 @@ fn inherit_partition_constraints<Definition0: crate::storage::DefinitionBacking>
         // A new key has its own recheck trigger, enabled `ORIGIN`.
         inherited.recheck = crate::storage::TriggerEnabled::Origin;
         inherited.columns = columns;
-        inherited.name = auto_key_name(
+        // The clone takes its parent index's column names; a key the parent
+        // gains in this statement has its columns' own.
+        let parent_slot =
+            storage.find_visible(parent.schema.as_str(), parent.name.as_str(), transaction);
+        let names = match (parent_slot, constraint.index_identity) {
+            (Some(parent_slot), Some(_)) => Some(index_column_names::key_index_names(
+                storage,
+                transaction,
+                parent_slot,
+                constraint,
+                arena,
+            )?),
+            _ => None,
+        };
+        let width = if constraint.kind.is_primary() {
+            0
+        } else {
+            constraint.n_cols
+        };
+        inherited.name = ddl::auto_key_name_from(
             storage,
             child,
-            if constraint.kind.is_primary() {
-                &[]
-            } else {
-                &columns[..constraint.n_cols]
-            },
+            (0..width).map(|position| match &names {
+                Some(names) => names.get(position),
+                None => child.columns[usize::from(columns[position])].name.as_str(),
+            }),
             if constraint.kind.is_primary() {
                 "pkey"
             } else {
@@ -105232,6 +105384,21 @@ fn alter_partition_attachment(
     }
     let mut new_def = TableDefBuilder::from_definition(&child_def);
     let attaching = parsed_bound.is_some();
+    // The key indexes the partition has before attaching keep their names;
+    // those cloned from its parent's take theirs.
+    let existing_keys = match arena.alloc_slice_with(
+        child_def.implicit_index_identities().flatten().count(),
+        |_| crate::storage::RelationIdentity::FIRST,
+    ) {
+        Ok(existing) => existing,
+        Err(_) => return sql_fail(arena_full()),
+    };
+    for (slot, identity) in existing_keys
+        .iter_mut()
+        .zip(child_def.implicit_index_identities().flatten())
+    {
+        *slot = identity;
+    }
     if let Some(bound) = parsed_bound {
         if child_def.partition.attachment.is_some() {
             return sql_fail(sql_err!(
@@ -105794,16 +105961,27 @@ fn alter_partition_attachment(
         }
     }
     if attaching
-        && let Err(error) = ensure_partition_indexes(
+        && let Err(error) = index_column_names::keep_copied_key_names(
             storage,
             wal,
             txn,
-            parent,
             child,
-            PartitionJoin::Attach,
-            None,
+            parent,
+            existing_keys,
             arena,
         )
+        .and_then(|()| {
+            ensure_partition_indexes(
+                storage,
+                wal,
+                txn,
+                parent,
+                child,
+                PartitionJoin::Attach,
+                None,
+                arena,
+            )
+        })
     {
         return sql_fail(error);
     }
@@ -107018,10 +107196,18 @@ fn alter_table_relation(
                     }
                 }
                 AlterAction::SetStatistics { column, target } => {
+                    let column = match statistics_column(*column) {
+                        Ok(column) => column,
+                        Err(error) => return sql_fail(error),
+                    };
+                    let target = match statistics_target(*target, responder)? {
+                        Ok(target) => target,
+                        Err(error) => return sql_fail(error),
+                    };
                     let Some(column) = new_def.column_index(column) else {
                         return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                     };
-                    new_def.columns[column].statistics_target = *target;
+                    new_def.columns[column].statistics_target = target;
                 }
                 AlterAction::SetStatisticsOptions { column, options } => {
                     let Some(column) = new_def.column_index(column) else {
@@ -107346,6 +107532,21 @@ fn alter_table_relation(
         return sql_fail(error);
     }
 
+    // An index keeps the column names it has through a rename of the
+    // table's columns.
+    let index_names = if statement
+        .actions
+        .iter()
+        .any(|action| matches!(action, AlterAction::RenameColumn { .. }))
+    {
+        match index_column_names::index_names_before(storage, txn.txid, table_index, arena) {
+            Ok(names) => names,
+            Err(error) => return sql_fail(error),
+        }
+    } else {
+        &[]
+    };
+
     // Build the new definition and the composed per-column rewrite source.
     // Names resolve against the running definition, so an ADD CONSTRAINT can
     // reference a column ADDed earlier in the pass-ordered list.
@@ -107390,6 +107591,7 @@ fn alter_table_relation(
         }
         match action {
             AlterAction::SetSchema(_) => unreachable!("SET SCHEMA is a standalone action"),
+            AlterAction::Owner(_) => unreachable!("OWNER TO runs after the other subcommands"),
             AlterAction::SetForeignOptions(_) | AlterAction::SetColumnForeignOptions { .. } => {
                 return sql_fail(sql_err!(
                     sqlstate::FEATURE_NOT_SUPPORTED,
@@ -108369,10 +108571,18 @@ fn alter_table_relation(
                 }
             }
             AlterAction::SetStatistics { column, target } => {
+                let column = match statistics_column(*column) {
+                    Ok(column) => column,
+                    Err(error) => return sql_fail(error),
+                };
+                let target = match statistics_target(*target, responder)? {
+                    Ok(target) => target,
+                    Err(error) => return sql_fail(error),
+                };
                 let Some(i) = new_def.column_index(column) else {
                     return sql_fail(undefined_relation_column(column, new_def.name.as_str()));
                 };
-                new_def.columns[i].statistics_target = *target;
+                new_def.columns[i].statistics_target = target;
             }
             AlterAction::SetStatisticsOptions { column, options } => {
                 let Some(i) = new_def.column_index(column) else {
@@ -110455,6 +110665,18 @@ fn alter_table_relation(
         return sql_fail(error);
     }
     if let Err(error) = storage.prepare_table_definition_enforcers(row_write_target) {
+        return sql_fail(error);
+    }
+    if !index_names.is_empty()
+        && let Err(error) = index_column_names::keep_names_through_rename(
+            storage,
+            wal,
+            txn,
+            table_index,
+            index_names,
+            arena,
+        )
+    {
         return sql_fail(error);
     }
     // A command's own table rebuilds what its retyped columns carry; a
@@ -117508,20 +117730,40 @@ fn alter_table_other_relation(
                 responder,
                 "ALTER TABLE",
             ),
-            [AlterAction::RenameColumn { .. }] => sql_fail(index_column_rename_error(name)),
-            actions => {
-                match require_alter_actions_supported(actions, AlterRelationKind::Index, name) {
+            [AlterAction::RenameColumn { from, to }] => {
+                match crate::sql::catalog::index_maintenance_target(
+                    storage,
+                    txn.txid,
+                    statement.table.schema,
+                    name,
+                ) {
+                    Ok(Some(target)) => index_column_names::rename_index_column(
+                        storage,
+                        wal,
+                        txn,
+                        target,
+                        statement.only,
+                        from,
+                        to,
+                        arena,
+                        responder,
+                        "ALTER TABLE",
+                    ),
+                    Ok(None) => sql_fail(missing_relation(storage, &statement.table, txn.txid)),
                     Err(error) => sql_fail(error),
-                    Ok(()) => sql_fail(crate::sql::error_position::with_hint(
-                        sql_err!(
-                            sqlstate::FEATURE_NOT_SUPPORTED,
-                            "ALTER TABLE on index \"{}\" is not supported",
-                            name
-                        ),
-                        "Use ALTER INDEX instead.",
-                    )),
                 }
             }
+            actions => alter_index_actions(
+                storage,
+                wal,
+                txn,
+                &statement.table,
+                statement.if_exists,
+                actions,
+                arena,
+                responder,
+                "ALTER TABLE",
+            ),
         },
         Kind::View => {
             match require_alter_actions_supported(statement.actions, AlterRelationKind::View, name)
@@ -117532,6 +117774,105 @@ fn alter_table_other_relation(
         }
         _ => sql_fail(builtin_relation_change(name)),
     })
+}
+
+/// The `ALTER TABLE` subcommands of `ALTER TABLE` or `ALTER INDEX` naming
+/// index `name`, run in order as one command, as `AlterTable` runs them.
+#[allow(clippy::too_many_arguments)]
+fn alter_index_actions(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    name: &QualName,
+    if_exists: bool,
+    actions: &[AlterAction<'_>],
+    arena: &Arena,
+    responder: &mut Responder,
+    tag: &'static str,
+) -> Outcome {
+    use crate::sql::ast::AlterIndexAction;
+    if let Err(error) =
+        require_alter_actions_supported(actions, AlterRelationKind::Index, name.name)
+    {
+        return sql_fail(error);
+    }
+    for action in actions {
+        let index_action = match *action {
+            AlterAction::RenameTable(new_name) => AlterIndexAction::Rename(new_name),
+            AlterAction::SetTablespace(tablespace) => AlterIndexAction::SetTablespace(tablespace),
+            AlterAction::SetStatistics { column, target } => {
+                AlterIndexAction::SetStatistics { column, target }
+            }
+            AlterAction::SetStorageOptions(options) => {
+                AlterIndexAction::SetOptions(options.written)
+            }
+            AlterAction::ResetStorageOptions(options) => {
+                AlterIndexAction::ResetOptions(options.written)
+            }
+            AlterAction::RenameColumn { from, to } => {
+                return match crate::sql::catalog::index_maintenance_target(
+                    storage,
+                    txn.txid,
+                    name.schema,
+                    name.name,
+                ) {
+                    Ok(Some(target)) => index_column_names::rename_index_column(
+                        storage, wal, txn, target, false, from, to, arena, responder, tag,
+                    ),
+                    Ok(None) => sql_fail(missing_relation(storage, name, txn.txid)),
+                    Err(error) => sql_fail(error),
+                };
+            }
+            _ => unreachable!("an index takes only the subcommands checked above"),
+        };
+        let outcome = responder.without_command_complete(|responder| {
+            alter_index(
+                storage,
+                wal,
+                txn,
+                name,
+                if_exists,
+                index_action,
+                arena,
+                responder,
+                tag,
+            )
+        })?;
+        if outcome.is_err() {
+            return Ok(outcome);
+        }
+    }
+    responder.command_complete(tag)?;
+    sql_ok()
+}
+
+/// `RENAME COLUMN` of `ALTER VIEW`, `ALTER MATERIALIZED VIEW` or `ALTER
+/// FOREIGN TABLE` naming an index, which `renameatt` renames whatever the
+/// statement's kind; `None` when `name` is no index.
+#[allow(clippy::too_many_arguments)]
+fn rename_named_index_column(
+    storage: &Storage,
+    wal: &Wal,
+    txn: &mut TxnState,
+    name: &QualName,
+    from: &str,
+    to: &str,
+    arena: &Arena,
+    responder: &mut Responder,
+    tag: &'static str,
+) -> Option<Outcome> {
+    let target = match crate::sql::catalog::index_maintenance_target(
+        storage,
+        txn.txid,
+        name.schema,
+        name.name,
+    ) {
+        Ok(target) => target?,
+        Err(error) => return Some(sql_fail(error)),
+    };
+    Some(index_column_names::rename_index_column(
+        storage, wal, txn, target, false, from, to, arena, responder, tag,
+    ))
 }
 
 /// An `ALTER INDEX` statement.
@@ -117562,6 +117903,46 @@ pub(crate) fn alter_index_statement(
         action,
     } = command;
     let relation = crate::sql::catalog::named_relation(storage, txn.txid, name.schema, name.name);
+    if let crate::sql::ast::AlterIndexAction::TableActions(actions) = action
+        && relation.is_none_or(|relation| relation.kind.is_index() && !relation.system)
+    {
+        if relation.is_none() {
+            if if_exists {
+                responder.notice(
+                    sqlstate::SUCCESSFUL_COMPLETION,
+                    stack_format!(128, "relation \"{}\" does not exist, skipping", name.name)
+                        .as_str(),
+                )?;
+                responder.command_complete("ALTER INDEX")?;
+                return sql_ok();
+            }
+            return sql_fail(missing_relation(storage, name, txn.txid));
+        }
+        return alter_then_change_owner(
+            storage,
+            txn,
+            crate::sql::ast::AlterOwnerKind::Index,
+            name,
+            if_exists,
+            actions,
+            arena,
+            responder,
+            "ALTER INDEX",
+            |txn, actions, responder| {
+                alter_index_actions(
+                    storage,
+                    wal,
+                    txn,
+                    name,
+                    if_exists,
+                    actions,
+                    arena,
+                    responder,
+                    "ALTER INDEX",
+                )
+            },
+        );
+    }
     let Some(relation) = relation.filter(|relation| !relation.kind.is_index() || relation.system)
     else {
         return alter_index(

@@ -543,9 +543,12 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   TRIGGER` on a catalog is `42501`. `ALTER RULE ... RENAME` on a system view
   checks missing (`42704`), taken (`42710`) and ON SELECT (`42P17`) before
   refusing (`0A000`). Fixtures 1104, 1106 and 1112.
-- [ ] The `$n` context at a call of a polymorphic SQL function or one created
-  with `check_function_bodies = off` lacks PostgreSQL's `QUERY:`, caret and
-  `SQL function "f" during inlining` (or `statement 1`) line.
+- [x] A call PostgreSQL's planner may inline analyses a one-statement quoted
+  body with the call's arguments first, as `inline_function` does: a `$n`
+  no argument answers fails positioned in the body with `SQL function "f"
+  during inlining`, for a polymorphic function and one created with
+  `check_function_bodies = off`; a strict call with a NULL constant folds
+  first, and a `SECURITY DEFINER` one fails at `statement 1`. Fixture 1120.
 - [x] Typed `||` resolves through PostgreSQL's operator candidate selection
   before any row runs: `text || "char"`, `"char" || text`, `varchar ||
   "char"`, `"char" || name` and `"char" || "char"` are ambiguous (`42725`),
@@ -600,9 +603,30 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   TYPE`'s attribute actions name a relation as PostgreSQL's do (`relation "t"
   does not exist`, `"t" is not a composite type`), and `RENAME ATTRIBUTE`
   also renames a table's or view's column. Fixture 1116.
-- [ ] Renaming an index's column (`ALTER TABLE i RENAME COLUMN`, `ALTER TYPE
-  i RENAME ATTRIBUTE`): `0A000` today, since pos3ql names an index's columns
-  after their keys.
+- [x] An index names its columns once, from its keys or from the index it
+  copies, and keeps them when its table's columns are renamed. `ALTER TABLE`,
+  `TYPE ... RENAME ATTRIBUTE`, `VIEW`, `MATERIALIZED VIEW` and `FOREIGN
+  TABLE ... RENAME COLUMN` rename them, a partitioned index's attached
+  indexes' too (`ONLY` refuses as PostgreSQL does). Indexes and keys cloned
+  for partitions or copied by `LIKE INCLUDING INDEXES` take the source
+  index's names, and generated index and constraint names follow them;
+  `ALTER COLUMN TYPE` rebuilds an index with fresh names, while `REINDEX`,
+  `CLUSTER` and `VACUUM FULL` keep them. A table keeps at most 256 renamed
+  index column names. Fixture 1119.
+- [x] `ALTER INDEX` takes `ALTER TABLE`'s subcommand list (`ALTER [COLUMN]
+  n SET STATISTICS`, `SET|RESET (...)`, `SET TABLESPACE`, `OWNER TO`) with
+  PostgreSQL's errors for the rest; a statistics target names an index
+  column or its number, and is checked, warned about and lowered as
+  PostgreSQL does. Index storage parameters are checked per access method in
+  written order and kept as written (`{deduplicate_items=of,"fillfactor=  50
+  "}`), `CREATE INDEX ... WITH (deduplicate_items)` meaning true;
+  `pg_get_indexdef` quotes them as `flatten_reloptions` does, and keeps
+  only the named index's copy, so `pg_indexes` needs statement memory in
+  proportion to its rows, not their square. `OWNER TO`
+  joins any `ALTER TABLE|VIEW|MATERIALIZED VIEW|FOREIGN TABLE|INDEX`
+  subcommand list and runs last; `RENAME` and `SET SCHEMA` stay standalone.
+  A missing relation under `OWNER TO` is a relation, whatever the
+  statement's kind. Fixture 1119.
 - [x] `CLUSTER` reads PostgreSQL's option list (`CLUSTER (VERBOSE) t`) and
   `CLUSTER index ON table`; `USING` takes an unqualified index name and a
   missing one is `index "i" for table "t" does not exist`. A partitioned table

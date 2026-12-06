@@ -1287,6 +1287,7 @@ impl Engine {
                     .finish_inline_attempt(plan, InlineDisposition::Rejected)?;
                 return Ok((false, statements));
             }
+            inline::reject_undefined_body_parameter(&routine, arena)?;
             type_inputs::validate_restored(&parser, &self.shared.storage, txn.txid)?;
             let catalog = query::storage_catalog(&self.shared.storage, arena, txn.txid);
             let _parameters = super::exec::enter_routine_parameter_types(

@@ -542,6 +542,424 @@ fn check_namespaces(written: &[WrittenReloption<'_>]) -> Result<(), SqlError> {
     Ok(())
 }
 
+/// One index storage parameter, of the access methods' `amoptions`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexOption {
+    Fillfactor,
+    DeduplicateItems,
+    PagesPerRange,
+    Autosummarize,
+    Buffering,
+    Fastupdate,
+    GinPendingListLimit,
+}
+
+/// An index storage parameter's value, read from its written spelling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IndexOptionValue {
+    Integer(u32),
+    Boolean(bool),
+    Buffering(crate::sql::ast::GistBuffering),
+}
+
+impl IndexOption {
+    const ALL: [Self; 7] = [
+        Self::Fillfactor,
+        Self::DeduplicateItems,
+        Self::PagesPerRange,
+        Self::Autosummarize,
+        Self::Buffering,
+        Self::Fastupdate,
+        Self::GinPendingListLimit,
+    ];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Fillfactor => "fillfactor",
+            Self::DeduplicateItems => "deduplicate_items",
+            Self::PagesPerRange => "pages_per_range",
+            Self::Autosummarize => "autosummarize",
+            Self::Buffering => "buffering",
+            Self::Fastupdate => "fastupdate",
+            Self::GinPendingListLimit => "gin_pending_list_limit",
+        }
+    }
+
+    /// Whether indexes of `method` take the option.
+    const fn applies_to(self, method: crate::sql::ast::IndexAccessMethod) -> bool {
+        use crate::sql::ast::IndexAccessMethod as Method;
+        match self {
+            Self::Fillfactor => matches!(
+                method,
+                Method::Btree | Method::Hash | Method::Gist | Method::SpGist
+            ),
+            Self::DeduplicateItems => matches!(method, Method::Btree),
+            Self::PagesPerRange | Self::Autosummarize => matches!(method, Method::Brin),
+            Self::Buffering => matches!(method, Method::Gist),
+            Self::Fastupdate | Self::GinPendingListLimit => matches!(method, Method::Gin),
+        }
+    }
+
+    const fn code(self) -> u8 {
+        self as u8 + 1
+    }
+
+    fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(code.checked_sub(1)?)).copied()
+    }
+
+    /// `parse_one_reloption`'s reading of `value`.
+    fn parse(self, value: &str) -> Result<IndexOptionValue, SqlError> {
+        use crate::sql::ast::GistBuffering;
+        let name = self.name();
+        let integer = |minimum: i32, maximum: i32| {
+            let parsed = parse_int_option(value).ok_or_else(|| {
+                sql_err!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "invalid value for integer option \"{}\": {}",
+                    name,
+                    value
+                )
+            })?;
+            if !(minimum..=maximum).contains(&parsed) {
+                return Err(crate::sql::eval::with_detail(
+                    sql_err!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "value {} out of bounds for option \"{}\"",
+                        value,
+                        name
+                    ),
+                    format_args!("Valid values are between \"{minimum}\" and \"{maximum}\"."),
+                ));
+            }
+            Ok(IndexOptionValue::Integer(parsed as u32))
+        };
+        let boolean = || {
+            parse_reloption_bool(value)
+                .map(IndexOptionValue::Boolean)
+                .ok_or_else(|| {
+                    sql_err!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "invalid value for boolean option \"{}\": {}",
+                        name,
+                        value
+                    )
+                })
+        };
+        match self {
+            Self::Fillfactor => integer(10, 100),
+            Self::PagesPerRange => integer(1, 131_072),
+            Self::GinPendingListLimit => integer(64, i32::MAX),
+            Self::DeduplicateItems | Self::Autosummarize | Self::Fastupdate => boolean(),
+            Self::Buffering => [
+                ("auto", GistBuffering::Auto),
+                ("on", GistBuffering::On),
+                ("off", GistBuffering::Off),
+            ]
+            .into_iter()
+            .find(|(word, _)| word.eq_ignore_ascii_case(value))
+            .map(|(_, buffering)| IndexOptionValue::Buffering(buffering))
+            .ok_or_else(|| {
+                crate::sql::eval::with_detail(
+                    sql_err!(
+                        sqlstate::INVALID_PARAMETER_VALUE,
+                        "invalid value for enum option \"buffering\": {}",
+                        value
+                    ),
+                    format_args!("Valid values are \"on\", \"off\", and \"auto\"."),
+                )
+            }),
+        }
+    }
+}
+
+/// The number of index storage parameters.
+pub(crate) const INDEX_OPTION_COUNT: usize = IndexOption::ALL.len();
+
+/// An index storage parameter with its value as written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexReloption {
+    option: IndexOption,
+    value: IndexOptionValue,
+    len: u8,
+    bytes: [u8; RELOPTION_VALUE_MAX],
+}
+
+impl IndexReloption {
+    const EMPTY: Self = Self {
+        option: IndexOption::Fillfactor,
+        value: IndexOptionValue::Integer(0),
+        len: 0,
+        bytes: [0; RELOPTION_VALUE_MAX],
+    };
+
+    fn new(option: IndexOption, written: &str) -> Result<Self, SqlError> {
+        let value = option.parse(written)?;
+        if written.len() > RELOPTION_VALUE_MAX {
+            return Err(sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "storage parameter \"{}\" value exceeds {} bytes",
+                option.name(),
+                RELOPTION_VALUE_MAX
+            ));
+        }
+        let mut bytes = [0; RELOPTION_VALUE_MAX];
+        bytes[..written.len()].copy_from_slice(written.as_bytes());
+        Ok(Self {
+            option,
+            value,
+            len: written.len() as u8,
+            bytes,
+        })
+    }
+
+    pub const fn option(&self) -> IndexOption {
+        self.option
+    }
+
+    /// The value as written.
+    pub fn written(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..usize::from(self.len)])
+            .expect("index storage parameter values are checked text")
+    }
+}
+
+/// An index's storage parameters in `pg_class.reloptions` order: as written,
+/// with each later `ALTER INDEX ... SET` moving the options it sets to the end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndexStorageOptions {
+    entries: [IndexReloption; INDEX_OPTION_COUNT],
+    len: u8,
+}
+
+impl IndexStorageOptions {
+    pub const DEFAULT: Self = Self {
+        entries: [IndexReloption::EMPTY; INDEX_OPTION_COUNT],
+        len: 0,
+    };
+
+    pub fn listed(&self) -> &[IndexReloption] {
+        &self.entries[..usize::from(self.len)]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn value(&self, option: IndexOption) -> Option<IndexOptionValue> {
+        self.listed()
+            .iter()
+            .find(|entry| entry.option == option)
+            .map(|entry| entry.value)
+    }
+
+    fn integer(&self, option: IndexOption) -> Option<u32> {
+        match self.value(option)? {
+            IndexOptionValue::Integer(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    fn boolean(&self, option: IndexOption) -> Option<bool> {
+        match self.value(option)? {
+            IndexOptionValue::Boolean(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn fillfactor(&self) -> Option<u8> {
+        self.integer(IndexOption::Fillfactor)
+            .map(|value| value as u8)
+    }
+
+    pub fn deduplicate_items(&self) -> Option<bool> {
+        self.boolean(IndexOption::DeduplicateItems)
+    }
+
+    pub fn pages_per_range(&self) -> Option<u32> {
+        self.integer(IndexOption::PagesPerRange)
+    }
+
+    pub fn autosummarize(&self) -> Option<bool> {
+        self.boolean(IndexOption::Autosummarize)
+    }
+
+    pub fn buffering(&self) -> Option<crate::sql::ast::GistBuffering> {
+        match self.value(IndexOption::Buffering)? {
+            IndexOptionValue::Buffering(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    pub fn fastupdate(&self) -> Option<bool> {
+        self.boolean(IndexOption::Fastupdate)
+    }
+
+    pub fn gin_pending_list_limit(&self) -> Option<u32> {
+        self.integer(IndexOption::GinPendingListLimit)
+    }
+
+    /// Whether indexes of `method` take every listed option.
+    pub fn fits(&self, method: crate::sql::ast::IndexAccessMethod) -> bool {
+        self.listed()
+            .iter()
+            .all(|entry| entry.option.applies_to(method))
+    }
+
+    /// `CREATE INDEX ... WITH (...)`, which takes no namespace.
+    pub fn created(
+        written: &[WrittenReloption<'_>],
+        method: crate::sql::ast::IndexAccessMethod,
+    ) -> Result<Self, SqlError> {
+        if let Some(namespace) = written.iter().find_map(|entry| entry.namespace) {
+            return Err(sql_err!(
+                sqlstate::INVALID_PARAMETER_VALUE,
+                "unrecognized parameter namespace \"{}\"",
+                namespace
+            ));
+        }
+        let mut options = Self::DEFAULT;
+        options.append_checked(written.iter(), method)?;
+        Ok(options)
+    }
+
+    /// `ALTER INDEX ... SET (...)`: each option set leaves its place and
+    /// follows the options kept. A `toast.` option is dropped, since an
+    /// index has no TOAST table.
+    pub fn set(
+        &self,
+        written: &[WrittenReloption<'_>],
+        method: crate::sql::ast::IndexAccessMethod,
+    ) -> Result<Self, SqlError> {
+        check_namespaces(written)?;
+        let set = written.iter().filter(|entry| entry.namespace.is_none());
+        let mut options = Self::DEFAULT;
+        for entry in self.listed() {
+            if !set
+                .clone()
+                .any(|written| written.name == entry.option.name())
+            {
+                options.push(*entry)?;
+            }
+        }
+        options.append_checked(set, method)?;
+        Ok(options)
+    }
+
+    /// `ALTER INDEX ... RESET (...)`: a name the index does not list changes
+    /// nothing.
+    pub fn reset(&self, written: &[WrittenReloption<'_>]) -> Result<Self, SqlError> {
+        check_reset_values(written)?;
+        let mut options = Self::DEFAULT;
+        for entry in self.listed() {
+            if !written
+                .iter()
+                .any(|written| written.namespace.is_none() && written.name == entry.option.name())
+            {
+                options.push(*entry)?;
+            }
+        }
+        Ok(options)
+    }
+
+    fn push(&mut self, entry: IndexReloption) -> Result<(), SqlError> {
+        let slot = self
+            .entries
+            .get_mut(usize::from(self.len))
+            .ok_or_else(|| sql_err!(sqlstate::INTERNAL_ERROR, "too many storage parameters"))?;
+        *slot = entry;
+        self.len += 1;
+        Ok(())
+    }
+
+    /// `parseRelOptionsInternal` over the written options, in order, after
+    /// the options kept.
+    fn append_checked<'w, 'a: 'w>(
+        &mut self,
+        written: impl Iterator<Item = &'w WrittenReloption<'a>>,
+        method: crate::sql::ast::IndexAccessMethod,
+    ) -> Result<(), SqlError> {
+        for entry in written {
+            let Some(option) = IndexOption::ALL
+                .into_iter()
+                .find(|option| option.name() == entry.name && option.applies_to(method))
+            else {
+                return Err(sql_err!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "unrecognized parameter \"{}\"",
+                    entry.name
+                ));
+            };
+            if self.value(option).is_some() {
+                return Err(sql_err!(
+                    sqlstate::INVALID_PARAMETER_VALUE,
+                    "parameter \"{}\" specified more than once",
+                    entry.name
+                ));
+            }
+            self.push(IndexReloption::new(option, entry.value.unwrap_or("true"))?)?;
+        }
+        Ok(())
+    }
+
+    /// Options of `method` written `name=value`, as `CREATE INDEX` takes them.
+    #[cfg(test)]
+    pub(crate) fn written(
+        method: crate::sql::ast::IndexAccessMethod,
+        options: &[(&str, &str)],
+    ) -> Self {
+        let mut written = [WrittenReloption {
+            namespace: None,
+            name: "",
+            value: None,
+        }; INDEX_OPTION_COUNT];
+        for (entry, (name, value)) in written.iter_mut().zip(options) {
+            entry.name = name;
+            entry.value = Some(value);
+        }
+        Self::created(&written[..options.len()], method).expect("valid index options")
+    }
+
+    /// The image the journal and checkpoints keep: the count, then each
+    /// option's code, value length and value.
+    pub fn encode(&self, mut append: impl FnMut(&[u8]) -> bool) -> bool {
+        let mut ok = append(&[self.len]);
+        for entry in self.listed() {
+            ok &= append(&[entry.option.code(), entry.len]) && append(entry.written().as_bytes());
+        }
+        ok
+    }
+
+    pub fn encoded_len(&self) -> usize {
+        1 + self
+            .listed()
+            .iter()
+            .map(|entry| 2 + usize::from(entry.len))
+            .sum::<usize>()
+    }
+
+    /// The inverse of [`Self::encode`], and the bytes it read; `None` for an
+    /// image no index could have written.
+    pub fn decode(bytes: &[u8]) -> Option<(Self, usize)> {
+        let count = usize::from(*bytes.first()?);
+        let mut at = 1;
+        let mut options = Self::DEFAULT;
+        for _ in 0..count {
+            let option = IndexOption::from_code(*bytes.get(at)?)?;
+            let len = usize::from(*bytes.get(at + 1)?);
+            let value = core::str::from_utf8(bytes.get(at + 2..at + 2 + len)?).ok()?;
+            at += 2 + len;
+            if options.value(option).is_some() {
+                return None;
+            }
+            options
+                .push(IndexReloption::new(option, value).ok()?)
+                .ok()?;
+        }
+        Some((options, at))
+    }
+}
+
 /// `transformRelOptions`' check of a `RESET` list.
 pub(crate) fn check_reset_values(written: &[WrittenReloption<'_>]) -> Result<(), SqlError> {
     if written.iter().any(|entry| entry.value.is_some()) {
@@ -945,6 +1363,37 @@ fn hexadecimal_float(bytes: &[u8], start: usize) -> Option<(f64, usize)> {
 #[cfg(all(test, not(feature = "sql-fixture-suite")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn index_options_round_trip_as_written_and_reject_impossible_images() {
+        let options = IndexStorageOptions::written(
+            crate::sql::ast::IndexAccessMethod::Btree,
+            &[("deduplicate_items", "of"), ("fillfactor", "  50 ")],
+        );
+        let mut image = [0u8; 64];
+        let mut len = 0;
+        assert!(options.encode(|bytes| {
+            image[len..len + bytes.len()].copy_from_slice(bytes);
+            len += bytes.len();
+            true
+        }));
+        assert_eq!(len, options.encoded_len());
+        assert_eq!(
+            IndexStorageOptions::decode(&image[..len]),
+            Some((options, len))
+        );
+        let listed = options.listed();
+        assert_eq!((listed[0].written(), listed[1].written()), ("of", "  50 "));
+        // A truncated image, an unknown option and a repeated one.
+        assert!(IndexStorageOptions::decode(&image[..len - 1]).is_none());
+        let mut unknown = image;
+        unknown[1] = 0xff;
+        assert!(IndexStorageOptions::decode(&unknown[..len]).is_none());
+        let mut repeated = image;
+        let second = 1 + 2 + usize::from(image[2]);
+        repeated[second] = image[1];
+        assert!(IndexStorageOptions::decode(&repeated[..len]).is_none());
+    }
 
     fn written<'a>(
         namespace: Option<&'a str>,

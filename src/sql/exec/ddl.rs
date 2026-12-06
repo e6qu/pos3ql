@@ -2862,15 +2862,37 @@ pub(super) fn auto_key_name<Definition0: crate::storage::DefinitionBacking>(
     exclude: Option<usize>,
     class: crate::storage::GeneratedNameClass,
 ) -> Result<SqlName, SqlError> {
+    auto_key_name_from(
+        storage,
+        def,
+        columns
+            .iter()
+            .map(|&column| def.columns()[usize::from(column)].name.as_str()),
+        suffix,
+        transaction,
+        exclude,
+        class,
+    )
+}
+
+/// [`auto_key_name`] from the key index's column names, as a copied index
+/// takes them from the index it copies (`ChooseIndexColumnNames`).
+pub(super) fn auto_key_name_from<'n, Definition0: crate::storage::DefinitionBacking>(
+    storage: &Storage,
+    def: &crate::storage::TableDefinition<Definition0>,
+    names: impl Iterator<Item = &'n str>,
+    suffix: &str,
+    transaction: u32,
+    exclude: Option<usize>,
+    class: crate::storage::GeneratedNameClass,
+) -> Result<SqlName, SqlError> {
     use core::fmt::Write as _;
     let mut addition = StackStr::<128>::new();
-    for &column in columns {
+    for name in names {
         if !addition.is_empty() {
             addition.write_char('_').expect("fixed name writer");
         }
-        addition
-            .write_str(def.columns()[usize::from(column)].name.as_str())
-            .expect("fixed name writer");
+        addition.write_str(name).expect("fixed name writer");
         if addition.len() >= 64 {
             break;
         }

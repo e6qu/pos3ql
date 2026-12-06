@@ -443,7 +443,8 @@ pub enum CreateSchemaElement<'a> {
         nulls_not_distinct: bool,
         predicate: Option<&'a Expr<'a>>,
         predicate_text: Option<&'a str>,
-        options: IndexStorageOptions,
+        /// The written `WITH (...)` list, checked when the statement runs.
+        options: &'a [WrittenReloption<'a>],
         tablespace: Option<&'a str>,
         unique: bool,
     },
@@ -1141,7 +1142,8 @@ pub enum Stmt<'a> {
         /// Exact source retained for WAL and checkpoints; it is parsed again
         /// only at the catalog boundary that evaluates a row.
         predicate_text: Option<&'a str>,
-        options: IndexStorageOptions,
+        /// The written `WITH (...)` list, checked when the statement runs.
+        options: &'a [WrittenReloption<'a>],
         tablespace: Option<&'a str>,
         unique: bool,
     },
@@ -1840,15 +1842,31 @@ pub struct CompositeField<'a> {
 
 /// A parsed ALTER INDEX operation. Keeping the supported operation typed
 /// prevents execution from accepting an index alteration it cannot enact.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AlterIndexAction<'a> {
     Rename(&'a str),
     SetTablespace(&'a str),
-    SetOptions(IndexStorageOptions),
-    ResetOptions(IndexStorageOptionNames),
-    SetStatistics { column: u16, target: i16 },
+    SetOptions(&'a [WrittenReloption<'a>]),
+    ResetOptions(&'a [WrittenReloption<'a>]),
+    SetStatistics {
+        column: StatisticsColumn<'a>,
+        target: i32,
+    },
+    /// The `ALTER TABLE` subcommands PostgreSQL's `ALTER INDEX` takes.
+    TableActions(&'a [AlterAction<'a>]),
     AttachPartition(QualName<'a>),
-    ExtensionDependency { extension: &'a str, enabled: bool },
+    ExtensionDependency {
+        extension: &'a str,
+        enabled: bool,
+    },
+}
+
+/// The column `ALTER [COLUMN] ... SET STATISTICS` names: by name, or by
+/// number, which only an index's columns take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatisticsColumn<'a> {
+    Name(&'a str),
+    Number(u16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2006,19 +2024,6 @@ pub enum IndexTargetScope {
     Only,
 }
 
-/// B-tree relation options supported by every accepted index definition.
-/// `None` means PostgreSQL's default, not an executor-selected fallback.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IndexStorageOptions {
-    pub fillfactor: Option<u8>,
-    pub deduplicate_items: Option<bool>,
-    pub pages_per_range: Option<u32>,
-    pub autosummarize: Option<bool>,
-    pub buffering: Option<GistBuffering>,
-    pub fastupdate: Option<bool>,
-    pub gin_pending_list_limit: Option<u32>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GistBuffering {
     Auto,
@@ -2051,42 +2056,6 @@ impl IndexOperatorClassOptions<'_> {
             && self.false_positive_rate.is_none()
             && self.siglen.is_none()
     }
-}
-
-impl IndexStorageOptions {
-    pub const DEFAULT: Self = Self {
-        fillfactor: None,
-        deduplicate_items: None,
-        pages_per_range: None,
-        autosummarize: None,
-        buffering: None,
-        fastupdate: None,
-        gin_pending_list_limit: None,
-    };
-}
-
-/// ALTER INDEX RESET names. A bit is present only when the option was written.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct IndexStorageOptionNames {
-    pub fillfactor: bool,
-    pub deduplicate_items: bool,
-    pub pages_per_range: bool,
-    pub autosummarize: bool,
-    pub buffering: bool,
-    pub fastupdate: bool,
-    pub gin_pending_list_limit: bool,
-}
-
-impl IndexStorageOptionNames {
-    pub const EMPTY: Self = Self {
-        fillfactor: false,
-        deduplicate_items: false,
-        pages_per_range: false,
-        autosummarize: false,
-        buffering: false,
-        fastupdate: false,
-        gin_pending_list_limit: false,
-    };
 }
 
 /// Row-change operations a publication emits through logical replication.
@@ -3068,6 +3037,7 @@ pub enum AlterOwnerKind {
     Type,
     Domain,
     Table,
+    Index,
     ForeignTable,
     View,
     MaterializedView,
@@ -5761,6 +5731,9 @@ pub struct AlterTable<'a> {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum AlterAction<'a> {
     RenameTable(&'a str),
+    /// `OWNER TO role` within a subcommand list; alone it is
+    /// [`Stmt::AlterOwner`].
+    Owner(&'a str),
     /// ALTER TABLE ... SET SCHEMA new_schema.
     SetSchema(&'a str),
     SetForeignOptions(&'a [ForeignOptionAction<'a>]),
@@ -5831,11 +5804,12 @@ pub enum AlterAction<'a> {
     DropNotNull {
         column: &'a str,
     },
-    /// ALTER [COLUMN] col SET STATISTICS target. `-1` is PostgreSQL's
-    /// `DEFAULT` target and remains a valid stored value.
+    /// ALTER [COLUMN] col SET STATISTICS target, the column named or, of an
+    /// index, numbered. `-1` is PostgreSQL's `DEFAULT` target; the target is
+    /// checked as the statement runs.
     SetStatistics {
-        column: &'a str,
-        target: i16,
+        column: StatisticsColumn<'a>,
+        target: i32,
     },
     /// ALTER [COLUMN] col SET (n_distinct = …, n_distinct_inherited = …).
     SetStatisticsOptions {

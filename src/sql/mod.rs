@@ -2386,6 +2386,7 @@ fn event_trigger_tag(statement: &Stmt<'_>) -> Option<&'static str> {
             ast::AlterOwnerKind::Type => "ALTER TYPE",
             ast::AlterOwnerKind::Domain => "ALTER DOMAIN",
             ast::AlterOwnerKind::Table => "ALTER TABLE",
+            ast::AlterOwnerKind::Index => "ALTER INDEX",
             ast::AlterOwnerKind::ForeignTable => "ALTER FOREIGN TABLE",
             ast::AlterOwnerKind::View => "ALTER VIEW",
             ast::AlterOwnerKind::MaterializedView => "ALTER MATERIALIZED VIEW",
@@ -28357,7 +28358,7 @@ impl Engine {
                         nulls_not_distinct: *nulls_not_distinct,
                         predicate: *predicate,
                         predicate_text: *predicate_text,
-                        options: *options,
+                        options,
                         tablespace: (*tablespace).or_else(|| {
                             (!default_tablespace.as_str().is_empty())
                                 .then_some(default_tablespace.as_str())
@@ -34358,7 +34359,7 @@ pub(crate) fn requalify_schema_element<'a>(
             nulls_not_distinct: *nulls_not_distinct,
             predicate: *predicate,
             predicate_text: *predicate_text,
-            options: *options,
+            options,
             tablespace: *tablespace,
             unique: *unique,
         },

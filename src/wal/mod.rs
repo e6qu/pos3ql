@@ -1350,6 +1350,11 @@ fn table_payload_len<B: DefinitionBacking>(def: &TableDefinition<B>) -> usize {
         .map(|key| 2 + 1 + key.name.as_str().len())
         .sum::<usize>();
     n += 2 + def
+        .index_column_names()
+        .iter()
+        .map(|kept| 8 + 2 + 1 + kept.name.as_str().len())
+        .sum::<usize>();
+    n += 2 + def
         .fkey_clones()
         .iter()
         .map(|clone| {
@@ -1792,6 +1797,13 @@ fn append_table_payload<B: DefinitionBacking>(
     }
     for key in def.inline_key_names() {
         ok &= buffer.append(&key.attribute.to_le_bytes()) && name_bytes(buffer, key.name.as_str());
+    }
+    ok &= def.index_column_names_are_valid()
+        && buffer.append(&(def.n_index_column_names as u16).to_le_bytes());
+    for kept in def.index_column_names() {
+        ok &= buffer.append(&kept.index.created_at().to_le_bytes())
+            && buffer.append(&kept.attribute.to_le_bytes())
+            && name_bytes(buffer, kept.name.as_str());
     }
     ok &= buffer.append(&(def.n_fkey_clones as u16).to_le_bytes());
     for clone in def.fkey_clones() {
@@ -4379,6 +4391,7 @@ fn encoded_payload_len(operation: &WalOp) -> usize {
             expressions,
             operator_class_options,
             expression_dependencies,
+            definition,
             ..
         } => {
             crate::storage::IndexRelationSource::ENCODED_BYTES
@@ -4425,17 +4438,7 @@ fn encoded_payload_len(operation: &WalOp) -> usize {
                     .sum::<usize>()
                 + 3
                 + 2
-                + 2
-                + 1
-                + 1
-                + MAX_INDEX_COLS * 2
-                + 4
-                + 1
-                + 1
-                + 1
-                + 1
-                + 8
-                + 6
+                + index_definition_len(definition)
                 + 1
                 + expression_dependencies.encoded_len()
         }
@@ -4444,6 +4447,7 @@ fn encoded_payload_len(operation: &WalOp) -> usize {
         WalOp::AlterIndexDefinition {
             schema,
             name,
+            definition,
             expressions,
             predicate,
             ..
@@ -4451,14 +4455,7 @@ fn encoded_payload_len(operation: &WalOp) -> usize {
             1 + schema.len()
                 + 1
                 + name.len()
-                + 2
-                + 1
-                + 1
-                + MAX_INDEX_COLS * 2
-                + 4
-                + 4
-                + 8
-                + 6
+                + index_definition_len(definition)
                 + 4
                 + expressions
                     .iter()
@@ -5353,61 +5350,23 @@ fn append_index_definition(
     if definition.parent.is_some() != (parent != 0) {
         return false;
     }
-    let fillfactor = definition.options.fillfactor.unwrap_or(0);
-    let deduplicate = match definition.options.deduplicate_items {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    };
     let kind = definition.kind.code();
-    let mut ok = buffer.append(&definition.tablespace.to_le_bytes())
-        && buffer.append(&[fillfactor, deduplicate]);
+    let mut ok = buffer.append(&definition.tablespace.to_le_bytes());
     for statistic in definition.statistics {
         ok &= buffer.append(&statistic.to_le_bytes());
     }
     ok &= buffer.append(&parent.to_le_bytes());
-    ok &= buffer.append(&[
+    ok && buffer.append(&[
         kind,
         u8::from(definition.clustered),
         u8::from(definition.replica_identity),
         u8::from(definition.immediate),
-    ]);
-    let autosummarize = match definition.options.autosummarize {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    };
-    let fastupdate = match definition.options.fastupdate {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    };
-    ok && buffer.append(&[0xab])
-        && buffer.append(
-            &definition
-                .options
-                .pages_per_range
-                .unwrap_or(0)
-                .to_le_bytes(),
-        )
-        && buffer.append(&[autosummarize])
-        && buffer.append(&[
-            0xad,
-            match definition.options.buffering {
-                None => 0,
-                Some(crate::sql::ast::GistBuffering::Auto) => 1,
-                Some(crate::sql::ast::GistBuffering::On) => 2,
-                Some(crate::sql::ast::GistBuffering::Off) => 3,
-            },
-        ])
-        && buffer.append(&[0xae, fastupdate])
-        && buffer.append(
-            &definition
-                .options
-                .gin_pending_list_limit
-                .unwrap_or(0)
-                .to_le_bytes(),
-        )
+    ]) && definition.options.encode(|bytes| buffer.append(bytes))
+}
+
+/// The bytes [`append_index_definition`] writes.
+fn index_definition_len(definition: &crate::storage::IndexMutableDefinition) -> usize {
+    2 + MAX_INDEX_COLS * 2 + 4 + 4 + definition.options.encoded_len()
 }
 
 fn append_tablespace_options(
@@ -7983,19 +7942,6 @@ fn decode_index_definition(
 ) -> Option<(crate::storage::IndexMutableDefinition, Option<u64>)> {
     let tablespace = u16::from_le_bytes(payload.get(*at..*at + 2)?.try_into().ok()?);
     *at += 2;
-    let fillfactor = match *payload.get(*at)? {
-        0 => None,
-        value @ 10..=100 => Some(value),
-        _ => return None,
-    };
-    *at += 1;
-    let deduplicate_items = match *payload.get(*at)? {
-        0 => None,
-        1 => Some(false),
-        2 => Some(true),
-        _ => return None,
-    };
-    *at += 1;
     let mut statistics = [-1; MAX_INDEX_COLS];
     for statistic in &mut statistics {
         *statistic = i16::from_le_bytes(payload.get(*at..*at + 2)?.try_into().ok()?);
@@ -8026,68 +7972,15 @@ fn decode_index_definition(
         _ => return None,
     };
     *at += 1;
-    if payload.get(*at) != Some(&0xab) {
-        return None;
-    }
-    *at += 1;
-    let pages_per_range = match u32::from_le_bytes(payload.get(*at..*at + 4)?.try_into().ok()?) {
-        0 => None,
-        value @ 1..=131_072 => Some(value),
-        _ => return None,
-    };
-    *at += 4;
-    let autosummarize = match *payload.get(*at)? {
-        0 => None,
-        1 => Some(false),
-        2 => Some(true),
-        _ => return None,
-    };
-    *at += 1;
-    if payload.get(*at) != Some(&0xad) {
-        return None;
-    }
-    *at += 1;
-    let buffering = match *payload.get(*at)? {
-        0 => None,
-        1 => Some(crate::sql::ast::GistBuffering::Auto),
-        2 => Some(crate::sql::ast::GistBuffering::On),
-        3 => Some(crate::sql::ast::GistBuffering::Off),
-        _ => return None,
-    };
-    *at += 1;
-    if payload.get(*at) != Some(&0xae) {
-        return None;
-    }
-    *at += 1;
-    let fastupdate = match *payload.get(*at)? {
-        0 => None,
-        1 => Some(false),
-        2 => Some(true),
-        _ => return None,
-    };
-    *at += 1;
-    let gin_pending_list_limit =
-        match u32::from_le_bytes(payload.get(*at..*at + 4)?.try_into().ok()?) {
-            0 => None,
-            value @ 64..=2_147_483_647 => Some(value),
-            _ => return None,
-        };
-    *at += 4;
+    let (options, read) = crate::storage::IndexStorageOptions::decode(payload.get(*at..)?)?;
+    *at += read;
     if (clustered || replica_identity) && !matches!(kind, crate::storage::IndexKind::Ordinary) {
         return None;
     }
     Some((
         crate::storage::IndexMutableDefinition {
             tablespace,
-            options: crate::storage::IndexStorageOptions {
-                fillfactor,
-                deduplicate_items,
-                pages_per_range,
-                autosummarize,
-                buffering,
-                fastupdate,
-                gin_pending_list_limit,
-            },
+            options,
             statistics,
             parent: None,
             kind,
@@ -9177,6 +9070,25 @@ fn decode_op_inner<'a>(
                 def.n_inline_key_names += 1;
             }
             crate::storage::Storage::validate_inline_key_names(&def).ok()?;
+            let kept_names = usize::from(u16::from_le_bytes(
+                payload.get(at..at + 2)?.try_into().ok()?,
+            ));
+            at += 2;
+            if kept_names > crate::storage::MAX_INDEX_COLUMN_NAMES {
+                return None;
+            }
+            for kept in &mut def.index_column_names[..kept_names] {
+                let created_at = u64::from_le_bytes(payload.get(at..at + 8)?.try_into().ok()?);
+                at += 8;
+                kept.index = crate::storage::RelationIdentity::parse(created_at)?;
+                kept.attribute = u16::from_le_bytes(payload.get(at..at + 2)?.try_into().ok()?);
+                at += 2;
+                kept.name = SqlName::parse(take_name(&mut at)?).ok()?;
+            }
+            def.n_index_column_names = kept_names;
+            if !def.index_column_names_are_valid() {
+                return None;
+            }
             let clones = usize::from(u16::from_le_bytes(
                 payload.get(at..at + 2)?.try_into().ok()?,
             ));
@@ -16000,6 +15912,12 @@ mod tests {
             local: true,
         };
         def.has_toast = true;
+        def.set_index_column_name(
+            crate::storage::RelationIdentity::parse(9).unwrap(),
+            1,
+            Some(SqlName::parse("kept").unwrap()),
+        )
+        .unwrap();
         // Exercise every durable constraint state in one table record.
         let mut uk = UniqueKey::EMPTY;
         uk.name = SqlName::parse("t_id_v_key").unwrap();
@@ -16092,6 +16010,7 @@ mod tests {
             core::mem::size_of_val(&definition.inline_index_identities[..attributes]),
             core::mem::size_of_val(&definition.inline_constraint_identities[..attributes]),
             core::mem::size_of_val(definition.inline_key_names()),
+            core::mem::size_of_val(definition.index_column_names()),
             core::mem::size_of_val(definition.uniques()),
             core::mem::size_of_val(definition.checks()),
             core::mem::size_of_val(definition.fkeys()),
@@ -16103,13 +16022,13 @@ mod tests {
         .sum();
         let payload_bytes = table_payload_len(&definition);
         let mut budget = Budget::new(
-            crate::mem::lease_pool::LeasePool::budget_bytes(bytes, 11) + 2 * payload_bytes,
+            crate::mem::lease_pool::LeasePool::budget_bytes(bytes, 12) + 2 * payload_bytes,
         );
         let pool = crate::mem::lease_pool::LeasePool::new(
             &mut budget,
             crate::mem::lease_pool::Purpose::TABLE_METADATA,
             bytes,
-            11,
+            12,
         )
         .unwrap();
         let mut from_builder =
@@ -16137,6 +16056,10 @@ mod tests {
             assert_eq!(position, identity);
             assert_eq!(decoded.columns(), definition.columns());
             assert_eq!(decoded.inline_key_names(), definition.inline_key_names());
+            assert_eq!(
+                decoded.index_column_names(),
+                definition.index_column_names()
+            );
             assert!(
                 decoded
                     .constraint_identities()
@@ -18219,18 +18142,6 @@ mod tests {
         legacy[..options_at].copy_from_slice(&current[..options_at]);
         legacy[options_at..current.len() - removed].copy_from_slice(&current[method_at..]);
         assert!(decode_op(KIND_CREATE_INDEX, &legacy[..current.len() - removed]).is_none());
-
-        crate::mem::guard::forbid_alloc(|| {
-            for (marker, width) in [(0xab, 6), (0xad, 2), (0xae, 6)] {
-                let start = current
-                    .iter()
-                    .rposition(|byte| *byte == marker)
-                    .expect("encoded mutable index option marker");
-                legacy[..start].copy_from_slice(&current[..start]);
-                legacy[start..current.len() - width].copy_from_slice(&current[start + width..]);
-                assert!(decode_op(KIND_CREATE_INDEX, &legacy[..current.len() - width]).is_none());
-            }
-        });
     }
 
     #[test]
@@ -18311,10 +18222,10 @@ mod tests {
             predicate: None,
             unique: false,
             definition: crate::storage::IndexMutableDefinition {
-                options: crate::storage::IndexStorageOptions {
-                    buffering: Some(crate::sql::ast::GistBuffering::On),
-                    ..crate::storage::IndexStorageOptions::DEFAULT
-                },
+                options: crate::storage::IndexStorageOptions::written(
+                    crate::sql::ast::IndexAccessMethod::Gist,
+                    &[("buffering", "on")],
+                ),
                 ..crate::storage::IndexMutableDefinition::DEFAULT
             },
             parent: None,
@@ -18338,7 +18249,7 @@ mod tests {
         assert_eq!(resolved_operator_classes[0], Some(gist_class));
         assert_eq!(operator_class_options[0].siglen, Some(64));
         assert_eq!(
-            definition.options.buffering,
+            definition.options.buffering(),
             Some(crate::sql::ast::GistBuffering::On)
         );
     }
@@ -18351,21 +18262,20 @@ mod tests {
                 crate::storage::IndexOperatorClass::Gin(
                     crate::sql::types::GinOperatorClass::JsonbPath,
                 ),
-                crate::storage::IndexStorageOptions {
-                    fastupdate: Some(false),
-                    gin_pending_list_limit: Some(256),
-                    ..crate::storage::IndexStorageOptions::DEFAULT
-                },
+                crate::storage::IndexStorageOptions::written(
+                    crate::sql::ast::IndexAccessMethod::Gin,
+                    &[("fastupdate", "of"), ("gin_pending_list_limit", "256")],
+                ),
             ),
             (
                 crate::sql::ast::IndexAccessMethod::SpGist,
                 crate::storage::IndexOperatorClass::SpGist(
                     crate::sql::types::SpGistOperatorClass::KdPoint,
                 ),
-                crate::storage::IndexStorageOptions {
-                    fillfactor: Some(75),
-                    ..crate::storage::IndexStorageOptions::DEFAULT
-                },
+                crate::storage::IndexStorageOptions::written(
+                    crate::sql::ast::IndexAccessMethod::SpGist,
+                    &[("fillfactor", "75")],
+                ),
             ),
         ];
         for (method, class, options) in cases {

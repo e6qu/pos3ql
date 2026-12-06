@@ -108,6 +108,8 @@ fn alter_pass(action: &AlterAction) -> u8 {
         | AlterAction::ClearCluster
         | AlterAction::SetWithoutOids
         | AlterAction::SetTypeMembership(_) => 5,
+        // `AT_PASS_MISC`, the last.
+        AlterAction::Owner(_) => 6,
     }
 }
 
@@ -7480,7 +7482,7 @@ impl<'a> Parser<'a> {
             false
         };
         let name = self.qual_name("view name")?;
-        if self.peeked == Tok::Ident("owner") {
+        if self.peeked == Tok::Ident("owner") && self.lookahead(3)? != Tok::Op(",") {
             return self.alter_owner(AlterOwnerKind::View, name, if_exists);
         }
         let action = if self.eat_ident("rename")? {
@@ -7507,9 +7509,36 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `ALTER TABLE` subcommands written after `ALTER VIEW` or `ALTER
-    /// MATERIALIZED VIEW name`.
-    fn alter_view_table_actions(
+    /// PostgreSQL's `set_statistics_value`: `DEFAULT`, which is `-1`, or a
+    /// `SignedIconst`, checked as the statement runs.
+    pub(super) fn statistics_value(&mut self) -> Result<i32, ParseError> {
+        if self.eat_ident("default")? {
+            return Ok(-1);
+        }
+        let negative = match self.peeked {
+            Tok::Op("-") => {
+                self.advance()?;
+                true
+            }
+            Tok::Op("+") => {
+                self.advance()?;
+                false
+            }
+            _ => false,
+        };
+        let Tok::Num(text) = self.peeked else {
+            return Err(self.syntax_error_here());
+        };
+        let value = crate::sql::eval::parse_int_literal(text)
+            .and_then(|value| i32::try_from(value).ok())
+            .ok_or_else(|| self.syntax_error_here())?;
+        self.advance()?;
+        Ok(if negative { -value } else { value })
+    }
+
+    /// `ALTER TABLE` subcommands written after `ALTER VIEW`, `ALTER
+    /// MATERIALIZED VIEW` or `ALTER INDEX name`.
+    pub(super) fn alter_view_table_actions(
         &mut self,
         name: QualName<'a>,
         if_exists: bool,
@@ -7542,7 +7571,7 @@ impl<'a> Parser<'a> {
                 enabled,
             });
         }
-        if self.peeked == Tok::Ident("owner") {
+        if self.peeked == Tok::Ident("owner") && self.lookahead(3)? != Tok::Op(",") {
             return self.alter_owner(AlterOwnerKind::MaterializedView, name, if_exists);
         }
         let action = if self.eat_ident("rename")? {
@@ -7559,27 +7588,14 @@ impl<'a> Parser<'a> {
                     self.arena_slice(&[crate::sql::ast::AlterAction::RenameColumn { from, to }])?,
                 )
             }
+        } else if self.peeked == Tok::Ident("set") && self.lookahead(1)? == Tok::Ident("schema") {
+            self.advance()?;
+            self.advance()?;
+            crate::sql::ast::AlterMaterializedViewAction::SetSchema(self.col_ident("schema name")?)
         } else {
-            if self.peeked == Tok::Ident("set") {
-                self.expect_ident("set")?;
-                if self.eat_ident("schema")? {
-                    return Ok(Stmt::AlterMaterializedView {
-                        name,
-                        if_exists,
-                        action: crate::sql::ast::AlterMaterializedViewAction::SetSchema(
-                            self.col_ident("schema name")?,
-                        ),
-                    });
-                }
-                let action = self.alter_table_set_action()?;
-                crate::sql::ast::AlterMaterializedViewAction::TableActions(
-                    self.arena_slice(&[action])?,
-                )
-            } else {
-                crate::sql::ast::AlterMaterializedViewAction::TableActions(
-                    self.alter_view_table_actions(name, if_exists)?,
-                )
-            }
+            crate::sql::ast::AlterMaterializedViewAction::TableActions(
+                self.alter_view_table_actions(name, if_exists)?,
+            )
         };
         Ok(Stmt::AlterMaterializedView {
             name,
@@ -7684,7 +7700,7 @@ impl<'a> Parser<'a> {
         };
         let only = self.eat_ident("only")?;
         let table = self.qual_name("table name")?;
-        if self.peeked == Tok::Ident("owner") {
+        if self.peeked == Tok::Ident("owner") && self.lookahead(3)? != Tok::Op(",") {
             return self.alter_owner(
                 if foreign {
                     AlterOwnerKind::ForeignTable
@@ -7751,7 +7767,7 @@ impl<'a> Parser<'a> {
                 },
             ));
         }
-        if self.eat_ident("rename")? {
+        if buffer.as_slice().is_empty() && self.eat_ident("rename")? {
             let action = if self.eat_ident("to")? {
                 AlterAction::RenameTable(self.col_ident("new table name")?)
             } else if self.eat_ident("constraint")? {
@@ -8202,6 +8218,9 @@ impl<'a> Parser<'a> {
             Ok(AlterAction::SetForeignOptions(
                 self.alter_foreign_options()?,
             ))
+        } else if self.eat_ident("owner")? {
+            self.expect_ident("to")?;
+            Ok(AlterAction::Owner(self.any_ident("role name")?))
         } else if self.eat_ident("attach")? {
             self.expect_ident("partition")?;
             let child = self.qual_name("partition name")?;
@@ -8385,6 +8404,35 @@ impl<'a> Parser<'a> {
             // ALTER [COLUMN] col { SET DEFAULT e | DROP DEFAULT | SET NOT NULL
             // | DROP NOT NULL }.
             let _ = self.eat_ident("column")?;
+            // `ALTER [COLUMN] n SET STATISTICS t`: an index column by number.
+            if let Tok::Num(text) = self.peeked {
+                let at = self.peek_at;
+                let number = crate::sql::eval::parse_int_literal(text)
+                    .filter(|number| i32::try_from(*number).is_ok())
+                    .ok_or_else(|| self.syntax_error_here())?;
+                if !(1..=i64::from(i16::MAX)).contains(&number) {
+                    return Err(ParseError {
+                        at,
+                        message: stack_format!(
+                            PARSE_MESSAGE_BYTES,
+                            "column number must be in range from 1 to {}",
+                            i16::MAX
+                        ),
+                        sqlstate: sqlstate::INVALID_PARAMETER_VALUE,
+                        cursor: Some(at),
+                        hint: None,
+                        near: None,
+                        detail: None,
+                    });
+                }
+                self.advance()?;
+                self.expect_ident("set")?;
+                self.expect_ident("statistics")?;
+                return Ok(AlterAction::SetStatistics {
+                    column: crate::sql::ast::StatisticsColumn::Number(number as u16),
+                    target: self.statistics_value()?,
+                });
+            }
             let column = self.col_ident("column name")?;
             if self.eat_ident("options")? {
                 return Ok(AlterAction::SetColumnForeignOptions {
@@ -8415,15 +8463,10 @@ impl<'a> Parser<'a> {
                         value_text,
                     })
                 } else if self.eat_ident("statistics")? {
-                    let target = if self.eat_ident("default")? {
-                        -1
-                    } else {
-                        i16::try_from(self.seq_int()?)
-                            .ok()
-                            .filter(|target| (-1..=10_000).contains(target))
-                            .ok_or_else(|| self.err_here("statistics target is out of range"))?
-                    };
-                    Ok(AlterAction::SetStatistics { column, target })
+                    Ok(AlterAction::SetStatistics {
+                        column: crate::sql::ast::StatisticsColumn::Name(column),
+                        target: self.statistics_value()?,
+                    })
                 } else if self.eat_ident("storage")? {
                     match self.column_storage(true)? {
                         Some(storage) => Ok(AlterAction::SetStorage { column, storage }),
@@ -12883,7 +12926,7 @@ mod tests {
                 assert!(matches!(
                     actions[0],
                     crate::sql::ast::AlterAction::SetStatistics {
-                        column: "value",
+                        column: crate::sql::ast::StatisticsColumn::Name("value"),
                         target: 77
                     }
                 ));
@@ -13727,7 +13770,15 @@ mod tests {
                 ));
                 assert!(columns[1].collation.is_some());
                 assert_eq!(include_columns, ["payload"]);
-                assert_eq!(options.fillfactor, Some(80));
+                assert_eq!(options.len(), 2);
+                assert_eq!(
+                    (options[0].name, options[0].value),
+                    ("fillfactor", Some("80"))
+                );
+                assert_eq!(
+                    (options[1].name, options[1].value),
+                    ("deduplicate_items", Some("off"))
+                );
                 assert_eq!(tablespace, Some("fast"));
                 assert!(matches!(
                     parser.next_stmt().unwrap(),

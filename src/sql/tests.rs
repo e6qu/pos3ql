@@ -68014,7 +68014,7 @@ fn brin_indexes_drive_range_expression_dml_and_cold_object_scans() {
           ORDER BY attribute.attnum",
     ));
     assert!(catalog.iter().any(|row| {
-        row == "CREATE INDEX brin_events_sequence ON public.brin_events USING brin (sequence) WITH (pages_per_range='32', autosummarize=on)"
+        row == "CREATE INDEX brin_events_sequence ON public.brin_events USING brin (sequence) WITH (pages_per_range='32', autosummarize=yes)"
     }), "{catalog:?}");
     assert!(
         catalog.iter().any(|row| {
@@ -68057,7 +68057,7 @@ fn brin_indexes_drive_range_expression_dml_and_cold_object_scans() {
     assert!(
         catalog
             .iter()
-            .any(|row| { row == "brin|10104|{pages_per_range=32,autosummarize=on}" }),
+            .any(|row| { row == "brin|10104|{pages_per_range=32,autosummarize=yes}" }),
         "{catalog:?}"
     );
 

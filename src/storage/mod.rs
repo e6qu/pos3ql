@@ -7,6 +7,8 @@
 
 mod catalog_history;
 pub(crate) mod reloptions;
+pub(crate) use reloptions::INDEX_OPTION_COUNT;
+pub(crate) use reloptions::IndexStorageOptions;
 pub(crate) use reloptions::TableStorageOptions;
 mod system_extensions;
 pub(crate) use system_extensions::{NativeModule, NativeRoutine};
@@ -92,6 +94,7 @@ pub(crate) use expression_dependencies::{
     ExpressionDependency, ExpressionOwner, MAX_INDEX_EXPRESSION_DEPENDENCIES,
     MAX_TABLE_EXPRESSION_DEPENDENCIES, too_many_expression_dependencies,
 };
+mod index_column_names;
 mod inline_key_names;
 mod key_name_admission;
 mod restored_key_names;
@@ -137,6 +140,7 @@ pub(crate) use domain_validation::TypeUseRoot;
 mod oid_bands;
 pub(crate) use oid_bands::{FIRST_NORMAL_OBJECT_ID, OidBand};
 mod relation_identities;
+pub(crate) use index_column_names::{IndexColumnName, MAX_INDEX_COLUMN_NAMES};
 pub(crate) use relation_identities::{MAX_RELATION_GENERATION, RelationIdentity};
 mod relation_row_types;
 pub(crate) use relation_row_types::{RowTypeDefinition, RowTypeRelation};
@@ -2587,6 +2591,8 @@ pub struct TableDefinition<B: DefinitionBacking> {
         B::Slice<Option<ConstraintIdentity>, MAX_RELATION_COLUMNS>,
     pub(crate) inline_key_names: B::Slice<InlineKeyName, MAX_COLUMNS>,
     pub(crate) n_inline_key_names: usize,
+    pub(crate) index_column_names: B::Slice<IndexColumnName, MAX_INDEX_COLUMN_NAMES>,
+    pub(crate) n_index_column_names: usize,
     pub uniques: B::Slice<UniqueKey, MAX_UNIQUES>,
     pub n_uniques: usize,
     pub checks: B::Slice<CheckConstraint, MAX_CHECKS>,
@@ -3096,6 +3102,7 @@ impl<B: DefinitionBacking> TableDefinition<B> {
             n_columns: self.n_columns,
             not_null_name_edits: self.not_null_name_edits,
             n_inline_key_names: self.n_inline_key_names,
+            n_index_column_names: self.n_index_column_names,
             n_uniques: self.n_uniques,
             n_checks: self.n_checks,
             n_fkeys: self.n_fkeys,
@@ -3120,6 +3127,7 @@ impl<B: DefinitionBacking> TableDefinition<B> {
             inline_constraint_identities: &self.inline_constraint_identities.as_ref()
                 [..usize::from(self.attributes.count)],
             inline_key_names: &self.inline_key_names.as_ref()[..self.n_inline_key_names],
+            index_column_names: &self.index_column_names.as_ref()[..self.n_index_column_names],
             uniques: &self.uniques.as_ref()[..self.n_uniques],
             checks: &self.checks.as_ref()[..self.n_checks],
             fkeys: &self.fkeys.as_ref()[..self.n_fkeys],
@@ -3361,6 +3369,7 @@ impl TableDefBuilder {
         result.n_columns = source.n_columns;
         result.not_null_name_edits = source.not_null_name_edits;
         result.n_inline_key_names = source.n_inline_key_names;
+        result.n_index_column_names = source.n_index_column_names;
         result.n_uniques = source.n_uniques;
         result.n_checks = source.n_checks;
         result.n_fkeys = source.n_fkeys;
@@ -3387,6 +3396,8 @@ impl TableDefBuilder {
             .copy_from_slice(&source.inline_constraint_identities.as_ref()[..attribute_count]);
         result.inline_key_names[..source.n_inline_key_names]
             .copy_from_slice(source.inline_key_names());
+        result.index_column_names[..source.n_index_column_names]
+            .copy_from_slice(source.index_column_names());
         result.uniques[..source.n_uniques]
             .copy_from_slice(&source.uniques.as_ref()[..source.n_uniques]);
         result.checks[..source.n_checks]
@@ -3412,6 +3423,7 @@ impl TableDefBuilder {
         if self.n_columns > MAX_COLUMNS
             || attribute_count > MAX_RELATION_COLUMNS
             || self.n_inline_key_names > MAX_COLUMNS
+            || self.n_index_column_names > MAX_INDEX_COLUMN_NAMES
             || self.n_uniques > MAX_UNIQUES
             || self.n_checks > MAX_CHECKS
             || self.n_fkeys > MAX_FKEYS
@@ -3440,6 +3452,7 @@ impl TableDefBuilder {
             n_columns: self.n_columns,
             not_null_name_edits: self.not_null_name_edits,
             n_inline_key_names: self.n_inline_key_names,
+            n_index_column_names: self.n_index_column_names,
             n_uniques: self.n_uniques,
             n_checks: self.n_checks,
             n_fkeys: self.n_fkeys,
@@ -3485,6 +3498,9 @@ impl TableDefBuilder {
             fkey_clones: pool
                 .copy_slice(&self.fkey_clones[..self.n_fkey_clones])
                 .map_err(exhausted)?,
+            index_column_names: pool
+                .copy_slice(&self.index_column_names[..self.n_index_column_names])
+                .map_err(exhausted)?,
             exclusions: pool
                 .copy_slice(&self.exclusions[..self.n_exclusions])
                 .map_err(exhausted)?,
@@ -3523,6 +3539,8 @@ impl TableDefBuilder {
             inline_constraint_identities: [None; MAX_RELATION_COLUMNS],
             inline_key_names: [InlineKeyName::EMPTY; MAX_COLUMNS],
             n_inline_key_names: 0,
+            index_column_names: [IndexColumnName::EMPTY; MAX_INDEX_COLUMN_NAMES],
+            n_index_column_names: 0,
             uniques: [UniqueKey::EMPTY; MAX_UNIQUES],
             n_uniques: 0,
             checks: [CheckConstraint::EMPTY; MAX_CHECKS],
@@ -3572,6 +3590,8 @@ impl TableDef {
             inline_constraint_identities: crate::mem::lease_pool::SharedSlice::EMPTY,
             inline_key_names: crate::mem::lease_pool::SharedSlice::EMPTY,
             n_inline_key_names: 0,
+            index_column_names: crate::mem::lease_pool::SharedSlice::EMPTY,
+            n_index_column_names: 0,
             uniques: crate::mem::lease_pool::SharedSlice::EMPTY,
             n_uniques: 0,
             checks: crate::mem::lease_pool::SharedSlice::EMPTY,
@@ -3619,6 +3639,8 @@ impl TableDefView<'_> {
             inline_constraint_identities: &[],
             inline_key_names: &[],
             n_inline_key_names: 0,
+            index_column_names: &[],
+            n_index_column_names: 0,
             uniques: &[],
             n_uniques: 0,
             checks: &[],
@@ -14527,17 +14549,6 @@ impl Iterator for TablespaceIter<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IndexStorageOptions {
-    pub fillfactor: Option<u8>,
-    pub deduplicate_items: Option<bool>,
-    pub pages_per_range: Option<u32>,
-    pub autosummarize: Option<bool>,
-    pub buffering: Option<crate::sql::ast::GistBuffering>,
-    pub fastupdate: Option<bool>,
-    pub gin_pending_list_limit: Option<u32>,
-}
-
 /// Durable options for one BRIN operator class. PostgreSQL stores these on
 /// the index attribute, so they remain immutable with the key definition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14562,18 +14573,6 @@ impl IndexOperatorClassOptions {
             && self.false_positive_rate.is_none()
             && self.siglen.is_none()
     }
-}
-
-impl IndexStorageOptions {
-    pub const DEFAULT: Self = Self {
-        fillfactor: None,
-        deduplicate_items: None,
-        pages_per_range: None,
-        autosummarize: None,
-        buffering: None,
-        fastupdate: None,
-        gin_pending_list_limit: None,
-    };
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42437,7 +42436,7 @@ impl Storage {
         let pages_per_range = index
             .mutable_for(txid)
             .options
-            .pages_per_range
+            .pages_per_range()
             .unwrap_or(128);
         let table = self
             .index_table_slot_to(index_slot, txid)
@@ -55124,16 +55123,17 @@ impl Storage {
             .then(|| bounded_catalog_generation(def.created_at, MAX_INDEX_OID_GENERATION, "index"))
             .transpose()?;
         def.database = current_database();
+        if !def.mutable.options.fits(def.method) {
+            return Err(sql_err!(
+                sqlstate::INVALID_OBJECT_DEFINITION,
+                "index definition has storage parameters for another access method"
+            ));
+        }
         match def.method {
             crate::sql::ast::IndexAccessMethod::Btree => {
-                if def.mutable.options.pages_per_range.is_some()
-                    || def.mutable.options.autosummarize.is_some()
-                    || def.mutable.options.buffering.is_some()
-                    || def.mutable.options.fastupdate.is_some()
-                    || def.mutable.options.gin_pending_list_limit.is_some()
-                    || def.operator_class_options[..def.n_cols]
-                        .iter()
-                        .any(|options| !options.is_empty())
+                if def.operator_class_options[..def.n_cols]
+                    .iter()
+                    .any(|options| !options.is_empty())
                     || def.resolved_operator_classes[..def.n_cols]
                         .iter()
                         .any(|class| {
@@ -55157,12 +55157,6 @@ impl Storage {
             }
             crate::sql::ast::IndexAccessMethod::Hash => {
                 if def.unique
-                    || def.mutable.options.deduplicate_items.is_some()
-                    || def.mutable.options.pages_per_range.is_some()
-                    || def.mutable.options.autosummarize.is_some()
-                    || def.mutable.options.buffering.is_some()
-                    || def.mutable.options.fastupdate.is_some()
-                    || def.mutable.options.gin_pending_list_limit.is_some()
                     || def.n_cols != 1
                     || def.n_include_cols != 0
                     || def.descending[..def.n_cols].iter().any(|value| *value)
@@ -55182,15 +55176,10 @@ impl Storage {
             }
             crate::sql::ast::IndexAccessMethod::Brin => {
                 if def.unique
-                    || def.mutable.options.fillfactor.is_some()
-                    || def.mutable.options.deduplicate_items.is_some()
-                    || def.mutable.options.buffering.is_some()
-                    || def.mutable.options.fastupdate.is_some()
-                    || def.mutable.options.gin_pending_list_limit.is_some()
                     || def
                         .mutable
                         .options
-                        .pages_per_range
+                        .pages_per_range()
                         .is_some_and(|value| !(1..=131_072).contains(&value))
                     || def.n_include_cols != 0
                     || def.descending[..def.n_cols].iter().any(|value| *value)
@@ -55226,11 +55215,6 @@ impl Storage {
             }
             crate::sql::ast::IndexAccessMethod::Gist => {
                 if def.unique
-                    || def.mutable.options.deduplicate_items.is_some()
-                    || def.mutable.options.pages_per_range.is_some()
-                    || def.mutable.options.autosummarize.is_some()
-                    || def.mutable.options.fastupdate.is_some()
-                    || def.mutable.options.gin_pending_list_limit.is_some()
                     || def.descending[..def.n_cols].iter().any(|value| *value)
                     || def.nulls_first[..def.n_cols].iter().any(|value| *value)
                     || def.resolved_operator_classes[..def.n_cols]
@@ -55259,15 +55243,10 @@ impl Storage {
             }
             crate::sql::ast::IndexAccessMethod::Gin => {
                 if def.unique
-                    || def.mutable.options.fillfactor.is_some()
-                    || def.mutable.options.deduplicate_items.is_some()
-                    || def.mutable.options.pages_per_range.is_some()
-                    || def.mutable.options.autosummarize.is_some()
-                    || def.mutable.options.buffering.is_some()
                     || def
                         .mutable
                         .options
-                        .gin_pending_list_limit
+                        .gin_pending_list_limit()
                         .is_some_and(|value| !(64..=i32::MAX as u32).contains(&value))
                     || def.n_include_cols != 0
                     || def.descending[..def.n_cols].iter().any(|value| *value)
@@ -55287,12 +55266,6 @@ impl Storage {
             }
             crate::sql::ast::IndexAccessMethod::SpGist => {
                 if def.unique
-                    || def.mutable.options.deduplicate_items.is_some()
-                    || def.mutable.options.pages_per_range.is_some()
-                    || def.mutable.options.autosummarize.is_some()
-                    || def.mutable.options.buffering.is_some()
-                    || def.mutable.options.fastupdate.is_some()
-                    || def.mutable.options.gin_pending_list_limit.is_some()
                     || def.n_cols != 1
                     || def.descending[..def.n_cols].iter().any(|value| *value)
                     || def.nulls_first[..def.n_cols].iter().any(|value| *value)
@@ -55338,7 +55311,7 @@ impl Storage {
             let pages = (self.visible_row_count(table, txid)? as u64)
                 .div_ceil(128)
                 .max(1);
-            let pages_per_range = u64::from(def.mutable.options.pages_per_range.unwrap_or(128));
+            let pages_per_range = u64::from(def.mutable.options.pages_per_range().unwrap_or(128));
             pages.div_ceil(pages_per_range) * pages_per_range
         } else {
             0
@@ -55495,7 +55468,7 @@ impl Storage {
             Self::brin_entry_mut(&mut maintenance, i, self.brin_unsummarized_ranges_per_index);
         *state = BrinMaintenanceState {
             index_created_at: created_at,
-            pages_per_range: def.mutable.options.pages_per_range.unwrap_or(128),
+            pages_per_range: def.mutable.options.pages_per_range().unwrap_or(128),
             summarized_until_page: brin_summarized_until_page,
             ..BrinMaintenanceState::EMPTY
         };
@@ -55522,60 +55495,7 @@ impl Storage {
         txid: u32,
     ) -> Result<Option<PendingIndexDefinition>, SqlError> {
         let mut catalog = self.index_catalog();
-        let options_valid = match catalog[slot].method {
-            crate::sql::ast::IndexAccessMethod::Btree => {
-                definition.options.pages_per_range.is_none()
-                    && definition.options.autosummarize.is_none()
-                    && definition.options.buffering.is_none()
-                    && definition.options.fastupdate.is_none()
-                    && definition.options.gin_pending_list_limit.is_none()
-            }
-            crate::sql::ast::IndexAccessMethod::Hash => {
-                definition.options.deduplicate_items.is_none()
-                    && definition.options.pages_per_range.is_none()
-                    && definition.options.autosummarize.is_none()
-                    && definition.options.buffering.is_none()
-                    && definition.options.fastupdate.is_none()
-                    && definition.options.gin_pending_list_limit.is_none()
-            }
-            crate::sql::ast::IndexAccessMethod::Brin => {
-                definition.options.fillfactor.is_none()
-                    && definition.options.deduplicate_items.is_none()
-                    && definition.options.buffering.is_none()
-                    && definition.options.fastupdate.is_none()
-                    && definition.options.gin_pending_list_limit.is_none()
-                    && definition
-                        .options
-                        .pages_per_range
-                        .is_none_or(|value| (1..=131_072).contains(&value))
-            }
-            crate::sql::ast::IndexAccessMethod::Gist => {
-                definition.options.deduplicate_items.is_none()
-                    && definition.options.pages_per_range.is_none()
-                    && definition.options.autosummarize.is_none()
-                    && definition.options.fastupdate.is_none()
-                    && definition.options.gin_pending_list_limit.is_none()
-            }
-            crate::sql::ast::IndexAccessMethod::Gin => {
-                definition.options.fillfactor.is_none()
-                    && definition.options.deduplicate_items.is_none()
-                    && definition.options.pages_per_range.is_none()
-                    && definition.options.autosummarize.is_none()
-                    && definition.options.buffering.is_none()
-                    && definition
-                        .options
-                        .gin_pending_list_limit
-                        .is_none_or(|value| (64..=i32::MAX as u32).contains(&value))
-            }
-            crate::sql::ast::IndexAccessMethod::SpGist => {
-                definition.options.deduplicate_items.is_none()
-                    && definition.options.pages_per_range.is_none()
-                    && definition.options.autosummarize.is_none()
-                    && definition.options.buffering.is_none()
-                    && definition.options.fastupdate.is_none()
-                    && definition.options.gin_pending_list_limit.is_none()
-            }
-        };
+        let options_valid = definition.options.fits(catalog[slot].method);
         if !options_valid {
             return Err(sql_err!(
                 crate::sql::eval::sqlstate::INVALID_OBJECT_DEFINITION,

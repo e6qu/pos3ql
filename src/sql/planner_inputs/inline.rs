@@ -1012,6 +1012,59 @@ pub(crate) fn accepted(
 /// replaced by that expression with each parameter replaced by its argument,
 /// converted to the parameter's type. `active` names the functions whose
 /// inlined bodies enclose the call, which are never inlined again.
+/// `inline_function` analyses a quoted body of one statement with the
+/// call's arguments as parameters: a `$n` no argument answers fails there,
+/// at the `$` in the body and `during inlining`. A body of other statement
+/// counts runs as its own statements instead.
+pub(crate) fn reject_undefined_body_parameter(
+    routine: &RoutineDef,
+    arena: &Arena,
+) -> Result<(), SqlError> {
+    if routine.body_kind != crate::storage::RoutineBodyKind::String {
+        return Ok(());
+    }
+    let body = routine.body.as_str();
+    let name = routine.name.as_str();
+    let mark = arena.mark();
+    let undefined = (|| {
+        let mut parser = crate::sql::parser::Parser::new(body, arena)
+            .ok()?
+            .with_routine_parameters(name, routine.arguments())
+            .ok()?;
+        parser.limit_parameters(u32::try_from(routine.argument_count).unwrap_or(u32::MAX));
+        parser.next_stmt().ok()??;
+        let undefined = parser.take_undefined_parameter()?;
+        matches!(parser.next_stmt(), Ok(None)).then_some(undefined)
+    })();
+    // SAFETY: nothing allocated since `mark` outlives this function; the
+    // parameter's position is an offset into `body`.
+    unsafe { arena.rewind_to(mark) };
+    let Some((index, at)) = undefined else {
+        return Ok(());
+    };
+    let frame = crate::sql::error_context::SqlFunctionFrame {
+        name,
+        body,
+        statement: core::cell::Cell::new(1),
+        inlining: crate::sql::error_context::SqlFunctionInlining::Inlining,
+    };
+    crate::sql::error_context::within(&frame, || {
+        Err(crate::sql::error_position::with_internal_source(
+            body,
+            || {
+                crate::sql::error_position::at_subject(
+                    sql_err!(
+                        sqlstate::UNDEFINED_PARAMETER,
+                        "there is no parameter ${}",
+                        index
+                    ),
+                    &body[at..at + 1],
+                )
+            },
+        ))
+    })
+}
+
 pub(crate) fn inline_call<'a>(
     call: &'a Expr<'a>,
     columns: &dyn ColTypeResolver,
@@ -1297,6 +1350,11 @@ pub(crate) fn inline_call<'a>(
         }
     }
     let facts = facts.as_slice();
+    // `evaluate_function` folds a strict call with a NULL argument to NULL
+    // before `inline_function` analyses the body.
+    if !(routine.attributes.strict && facts.iter().any(|fact| fact.known_null)) {
+        reject_undefined_body_parameter(&routine, arena)?;
+    }
     // A strict function with a NULL argument folds to NULL instead.
     if routine.attributes.strict && facts.iter().any(|fact| fact.known_null) {
         return Ok(Inlining::Kept);

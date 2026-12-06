@@ -855,7 +855,7 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
         debug_assert!(keep || pulls(model));
         let params: &'a [Datum<'a>] = arena.alloc_slice_copy(params).map_err(|_| arena_full())?;
         let scope = model.scope(written);
-        let layout = JoinLayout::new(model, scope, arena)?;
+        let layout = JoinLayout::new(model, scope, params, hooks, arena)?;
         let output = OutputRow::new(model, written, arena)?;
         let block = instrument::current_block();
         let paths = model.plan.paths.len();

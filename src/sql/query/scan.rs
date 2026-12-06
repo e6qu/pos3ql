@@ -6784,6 +6784,12 @@ pub(super) fn join_key_collation(
 ) -> Option<Collation> {
     let left = scope.defs.get(left_table).expect("resolved").columns[left_column].collation;
     let right = scope.defs.get(right_table).expect("resolved").columns[right_column].collation;
+    collations_combine(left, right)
+}
+
+/// The collation an equality of sides collated `left` and `right` compares
+/// by, `None` when they conflict.
+pub(super) fn collations_combine(left: Collation, right: Collation) -> Option<Collation> {
     match (left, right) {
         _ if left == right => Some(left),
         (Collation::Default, other) | (other, Collation::Default) => Some(other),
@@ -6899,15 +6905,15 @@ pub(super) fn hash_join_keys<'a>(
 /// The equalities between an expression of the probe table and one of the
 /// build table that are not both plain columns (`s1.a = (s2.x + 1)`), as
 /// (probe, build) pairs: PostgreSQL hashes any such equality whose sides
-/// are non-volatile, read only their own relation and compare without a
-/// collation (`check_hashjoinable`).
+/// are non-volatile and read only their own relation (`check_hashjoinable`),
+/// with the collation the equality compares by.
 fn hash_join_expression_keys<'a>(
     columns: &super::CatalogScopeCols<'_, 'a, '_, '_>,
     on: Option<&'a Expr<'a>>,
     where_clause: Option<&'a Expr<'a>>,
     probe_t: usize,
     build_t: usize,
-) -> [Option<(&'a Expr<'a>, &'a Expr<'a>)>; 8] {
+) -> [Option<(&'a Expr<'a>, &'a Expr<'a>, Collation)>; 8] {
     let (scope, storage, txid) = (columns.scope, columns.storage, columns.txid);
     let mut found = [None; 8];
     let mut count = 0;
@@ -6957,14 +6963,31 @@ fn hash_join_expression_keys<'a>(
             let (Some(probe_type), Some(build_type)) = (side_type(probe), side_type(build)) else {
                 continue;
             };
-            if !join_key_types_compatible(probe_type, build_type)
-                || probe_type.is_collatable()
-                || build_type.is_collatable()
-            {
+            // Every collation is deterministic, so equal strings hash alike
+            // under the one the equality compares by; sides whose implicit
+            // collations conflict are left to the full condition, which
+            // reports the conflict.
+            let collation = |side: &Expr<'_>| {
+                scope
+                    .expression_collation(storage, columns.arena, side)
+                    .ok()
+            };
+            if !join_key_types_compatible(probe_type, build_type) {
                 continue;
             }
+            let collation = if probe_type.is_collatable() || build_type.is_collatable() {
+                match (collation(probe), collation(build)) {
+                    (Some(probe), Some(build)) => match collations_combine(probe, build) {
+                        Some(collation) => collation,
+                        None => continue,
+                    },
+                    _ => continue,
+                }
+            } else {
+                Collation::None
+            };
             if count < found.len() {
-                found[count] = Some((probe, build));
+                found[count] = Some((probe, build, collation));
                 count += 1;
             }
         }
@@ -7575,7 +7598,7 @@ pub(crate) fn select_hash_join_plan<'a>(
             txid,
             arena,
         };
-        for (probe, build) in
+        for (probe, build, collation) in
             hash_join_expression_keys(&columns, on, keyed_where, probe_table, build_table)
                 .into_iter()
                 .flatten()
@@ -7585,6 +7608,7 @@ pub(crate) fn select_hash_join_plan<'a>(
             }
             keys[key_count] = (usize::MAX, usize::MAX);
             key_expressions[key_count] = Some((probe, build));
+            key_collations[key_count] = collation;
             key_count += 1;
         }
     }

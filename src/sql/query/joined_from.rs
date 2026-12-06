@@ -1432,7 +1432,16 @@ pub(crate) fn joined_write_join<'a>(
                 super::scan::join_key_collation(&scope, (0, target_column), (1, source_column))
                     .is_some()
             }
-            _ => !(target_type.is_collatable() || source_type.is_collatable()),
+            // Every collation is deterministic, so equal strings hash alike
+            // under the one the equality compares by; sides whose implicit
+            // collations conflict are left to the general executor, which
+            // reports the conflict.
+            _ if target_type.is_collatable() || source_type.is_collatable() => {
+                let target_collation = scope.expression_collation(storage, arena, target_side)?;
+                let source_collation = scope.expression_collation(storage, arena, source_side)?;
+                super::scan::collations_combine(target_collation, source_collation).is_some()
+            }
+            _ => true,
         };
         if !hashable {
             return Ok(None);

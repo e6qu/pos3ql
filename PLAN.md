@@ -618,6 +618,13 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   predicate must call only immutable functions, as an index predicate's
   must (`random()` was accepted). A domain over boolean prints without a
   coercion. Fixtures 1123 and 1124.
+- [x] An expression of a relation an outer join null-extends reads that
+  relation's columns as NULL above the join, as PostgreSQL evaluates it
+  there: `mj1 FULL JOIN mj2 ON a = b JOIN mj3 ON c = coalesce(b, 3)` keeps
+  the row `(1, NULL, 3)` the join search's executor dropped, analyzed
+  tables or not. One that fails over the NULLs (`coalesce(b, 0) /
+  coalesce(b, 0)`) fails once a row is null-extended, and only then.
+  Fixture 1130.
 - [ ] An `ALTER TABLE` PostgreSQL does not rewrite (`ADD COLUMN c int DEFAULT
   5`, `DROP COLUMN`, a binary-coercible retype) computes no index key there,
   but pos3ql rewrites the rows itself and rebuilds each value binding, which
@@ -1420,6 +1427,25 @@ describes current behavior.
   as `count(j)`, with `int` and `numeric` keys, takes 0.4 s at 2,000 rows
   each, and `(SELECT a::numeric AS a FROM pa OFFSET 0) j JOIN pc USING (a)`
   1.6 s.
+- [x] Numeric, interval and `timetz` keys hash by value (scale-free
+  digits, the 30-day-month span, time and zone) where each hashed to one
+  constant: a join by `a::numeric` keys of 2,000-row tables takes 28 ms
+  (8 s before), and 2,000 inserts checked against a unique numeric index
+  0.12 s (1.5 s). Value-index generations written with the old hashes are
+  refused as an unsupported format. A join or joined write by text
+  expression keys (`a::text = b::text`) hashes them under the collation
+  the equality compares by (16 s to 27 ms at 2,000 rows); every collation
+  is deterministic, so equal strings hash alike (fixture 1130).
+- [ ] An `UPDATE ... FROM` or `DELETE ... USING` over tables never analyzed
+  hashes its FROM item only on plain column keys: an expression key
+  (`ta.a::text = tb.a::text`) scans the FROM item once per target row,
+  22 s at 2,000 rows each. The target hash plan must take expression keys,
+  as the SELECT hash plan does.
+- [ ] Tables are counted only by `ANALYZE`, `VACUUM` and index builds:
+  without autovacuum's analyze, `reltuples` stays `-1` and the join search
+  plans no join over such a table, which the general executor runs.
+  PostgreSQL's autovacuum analyzes a table once 50 rows plus 10% of it have
+  changed.
 - [x] A `WITH` query inside a subquery reads the columns of the query levels
   around it, materialized, inlined or recursive, in a select list, `WHERE`,
   `EXISTS`, `IN`, `LATERAL`, a nested subquery, `UPDATE` or `DELETE`: it

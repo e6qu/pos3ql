@@ -467,6 +467,21 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [x] `ON CONFLICT DO NOTHING` without a target checks its arbiters in index
   order, so a deferrable constraint no longer raises `55000` for a row an
   earlier arbiter skips; `ALTER CONSTRAINT` reads its attribute lists (1070).
+- [x] `ON CONFLICT` probes its arbiters as PostgreSQL's
+  `ExecCheckIndexConstraints` does: in index OID order, testing a partial
+  index's predicate and computing the proposed row's key once, then
+  computing an existing row's key only for rows the key's value binding or
+  the pending key index names, and stopping at the first conflict. Other
+  indexes are not consulted, and a partition arbitrates on its own clones of
+  the inferred keys even when its columns match the parent's. A unique
+  expression index whose key calls a PL/pgSQL function now catches a
+  committed duplicate: keys prepared at commit from a placeholder value are
+  prepared again (1122).
+- [ ] Probe expression and partial exclusion constraints, and NULL keys of
+  `NULLS NOT DISTINCT` indexes, through a value binding. No binding holds
+  those keys today, so `ON CONFLICT` and the write checks read every row and
+  call the key and predicate functions of rows PostgreSQL's index never
+  returns.
 
 **Messages, notices and positions:**
 
@@ -490,7 +505,8 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [x] Index keys that call PL/pgSQL run once per row and index, in
   PostgreSQL's order. `INSERT`, `COPY` and `UPDATE` compute a row's keys as it
   is stored, each index in OID order (a reused catalog slot no longer changes
-  it); `CREATE INDEX`, `REINDEX`, `VACUUM FULL`, `CLUSTER` and `ALTER TABLE`
+  it), each key checked before the next index's is computed, so a row an
+  earlier unique key rejects runs no later key's routines; `CREATE INDEX`, `REINDEX`, `VACUUM FULL`, `CLUSTER` and `ALTER TABLE`
   rewrites build index by index, a partial index's predicate before its key
   for each row. Marking the clustered index computes no key. `ALTER COLUMN
   TYPE` parses each affected index's definition again before the rewrite, so

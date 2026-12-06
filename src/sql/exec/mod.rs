@@ -8525,12 +8525,12 @@ fn next_auto_value<'x>(
     clippy::large_enum_variant,
     reason = "the fixed arbiter array is bounded and cannot allocate after startup"
 )]
-pub(crate) enum Arbiter<'a> {
+pub(crate) enum Arbiter {
     Any(Option<DeferrableArbiter>),
     /// `ON CONSTRAINT` naming an immediate exclusion constraint (DO NOTHING
     /// only), by position in the definition's exclusions.
     Exclusion(usize),
-    Keys(KeyArbiters<'a>),
+    Keys(KeyArbiters),
 }
 
 /// The most unique indexes one `ON CONFLICT` target infers.
@@ -8595,28 +8595,26 @@ fn first_deferrable_index<Definition0: crate::storage::DefinitionBacking>(
     first
 }
 
-/// One unique key an `ON CONFLICT` arbitrates on.
+/// One unique key an `ON CONFLICT` arbitrates on, by its index's OID; its
+/// plain key columns find a partition's clone of a constraint key.
 #[derive(Clone, Copy)]
-struct KeyArbiter<'a> {
+struct KeyArbiter {
     /// The index's OID, the order PostgreSQL checks arbiters in.
     oid: i32,
     columns: [u16; crate::storage::MAX_INDEX_COLS],
-    expressions: [Option<&'a Expr<'a>>; crate::storage::MAX_INDEX_COLS],
     n_columns: usize,
     nulls_not_distinct: bool,
-    /// A partial index's predicate: only rows it admits conflict.
-    predicate: Option<&'a Expr<'a>>,
 }
 
 /// Every unique key `infer_arbiter_indexes` infers for a target: a row
 /// conflicts when it equals another on any of them.
 #[derive(Clone, Copy)]
-pub(crate) struct KeyArbiters<'a> {
-    keys: [Option<KeyArbiter<'a>>; MAX_KEY_ARBITERS],
+pub(crate) struct KeyArbiters {
+    keys: [Option<KeyArbiter>; MAX_KEY_ARBITERS],
     deferrable: Option<DeferrableArbiter>,
 }
 
-impl<'a> KeyArbiters<'a> {
+impl KeyArbiters {
     const fn empty() -> Self {
         Self {
             keys: [None; MAX_KEY_ARBITERS],
@@ -8624,7 +8622,7 @@ impl<'a> KeyArbiters<'a> {
         }
     }
 
-    fn one(key: KeyArbiter<'a>) -> Self {
+    fn one(key: KeyArbiter) -> Self {
         let mut keys = [None; MAX_KEY_ARBITERS];
         keys[0] = Some(key);
         Self {
@@ -8653,7 +8651,7 @@ impl<'a> KeyArbiters<'a> {
         self
     }
 
-    fn push(&mut self, key: KeyArbiter<'a>) -> Result<(), SqlError> {
+    fn push(&mut self, key: KeyArbiter) -> Result<(), SqlError> {
         let free = self
             .keys
             .iter_mut()
@@ -8669,12 +8667,12 @@ impl<'a> KeyArbiters<'a> {
         Ok(())
     }
 
-    fn iter(&self) -> impl Iterator<Item = &KeyArbiter<'a>> {
+    fn iter(&self) -> impl Iterator<Item = &KeyArbiter> {
         self.keys.iter().flatten()
     }
 }
 
-impl<'a> Arbiter<'a> {
+impl Arbiter {
     fn for_physical<
         Definition0: crate::storage::DefinitionBacking,
         Definition1: crate::storage::DefinitionBacking,
@@ -8707,14 +8705,24 @@ impl<'a> Arbiter<'a> {
                         })?,
                 )
             }
+            // A partition arbitrates on its clones of the inferred keys.
             Self::Keys(arbiters) => {
                 let mut mapped = KeyArbiters {
                     deferrable: arbiters.deferrable,
                     ..KeyArbiters::empty()
                 };
                 for key in arbiters.iter() {
+                    let columns = remap_columns(physical, logical, &key.columns[..key.n_columns])?;
                     mapped.push(KeyArbiter {
-                        columns: remap_columns(physical, logical, &key.columns[..key.n_columns])?,
+                        oid: partition_key_oid(
+                            storage,
+                            logical,
+                            physical,
+                            key,
+                            &columns[..key.n_columns],
+                            txid,
+                        )?,
+                        columns,
                         ..*key
                     })?;
                 }
@@ -8724,30 +8732,76 @@ impl<'a> Arbiter<'a> {
     }
 }
 
+/// The OID of `physical`'s clone of `key`, a unique key of its partitioned
+/// ancestor `logical` whose columns are `columns` in `physical`: the
+/// partition index attached to `key`'s index, or, for a constraint, the
+/// partition's oldest constraint key on those columns, which PostgreSQL
+/// clones before the partition's own keys.
+fn partition_key_oid<
+    Definition0: crate::storage::DefinitionBacking,
+    Definition1: crate::storage::DefinitionBacking,
+>(
+    storage: &Storage,
+    logical: &crate::storage::TableDefinition<Definition0>,
+    physical: &crate::storage::TableDefinition<Definition1>,
+    key: &KeyArbiter,
+    columns: &[u16],
+    txid: u32,
+) -> Result<i32, SqlError> {
+    let missing = || {
+        sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "partition \"{}\" has no clone of unique index {}",
+            physical.name.as_str(),
+            key.oid
+        )
+    };
+    if storage
+        .unique_indexes_for(logical.schema.as_str(), logical.name.as_str(), txid)
+        .any(|index| index.relation_oid() == key.oid)
+    {
+        for index in
+            storage.unique_indexes_for(physical.schema.as_str(), physical.name.as_str(), txid)
+        {
+            let mut parent = index.mutable_for(txid).parent;
+            while let Some(ancestor) =
+                parent.and_then(|slot| storage.index_visible_to(usize::from(slot), txid))
+            {
+                if ancestor.relation_oid() == key.oid {
+                    return Ok(index.relation_oid());
+                }
+                parent = ancestor.mutable_for(txid).parent;
+            }
+        }
+        return Err(missing());
+    }
+    let mut oldest: Option<i32> = None;
+    let mut consider = |oid: i32| oldest = Some(oldest.map_or(oid, |oldest| oldest.min(oid)));
+    if !key.nulls_not_distinct
+        && let [column] = columns
+        && physical.columns()[usize::from(*column)].unique
+    {
+        consider(arbiter_oid(
+            physical.column_index_identity(usize::from(*column)),
+        ));
+    }
+    for unique in physical.uniques() {
+        if unique.columns() == columns
+            && unique.kind.nulls_not_distinct() == key.nulls_not_distinct
+            && !unique.timing.is_deferrable()
+        {
+            consider(arbiter_oid(unique.index_identity));
+        }
+    }
+    oldest.ok_or_else(missing)
+}
+
 pub(crate) fn same_index_expression(stored: &str, target: &str) -> bool {
     let target = target.trim();
     stored == target
         || (target.starts_with('(')
             && target.ends_with(')')
             && stored == target[1..target.len() - 1].trim())
-}
-
-/// An exclusion constraint consulted by an `ON CONFLICT` arbiter, with the
-/// proposed row's element values.
-#[derive(Clone, Copy)]
-struct ExclusionArbiter<'e, 'a> {
-    scan: constraints::ExclusionScan<'e, 'a>,
-    predicate: Option<&'a Expr<'a>>,
-    keys: constraints::ExclusionKeys<'a>,
-}
-
-#[derive(Clone, Copy)]
-struct PartialArbiter<'a> {
-    columns: [u16; crate::storage::MAX_INDEX_COLS],
-    expressions: [Option<&'a Expr<'a>>; crate::storage::MAX_INDEX_COLS],
-    n_columns: usize,
-    nulls_not_distinct: bool,
-    predicate: Option<&'a Expr<'a>>,
 }
 
 /// The unique keys an `ON CONFLICT (...) [WHERE ...]` target infers, as
@@ -8762,44 +8816,43 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
     columns: &[u16],
     txid: u32,
     arena: &'a Arena,
-) -> Result<KeyArbiters<'a>, SqlError> {
+) -> Result<KeyArbiters, SqlError> {
     let mut arbiters = KeyArbiters::empty();
     let expression_targets = || oc.target.iter().filter(|target| target.column.is_none());
     let same = |keys: &[u16]| {
         keys.iter().all(|key| columns.contains(key)) && columns.iter().all(|key| keys.contains(key))
     };
-    let plain = |oid: i32, keys: &[u16], nulls_not_distinct: bool| {
+    let key = |oid: i32, keys: &[u16], nulls_not_distinct: bool| {
         let mut held = [0u16; crate::storage::MAX_INDEX_COLS];
         held[..keys.len()].copy_from_slice(keys);
         KeyArbiter {
             oid,
             columns: held,
-            expressions: [None; crate::storage::MAX_INDEX_COLS],
             n_columns: keys.len(),
             nulls_not_distinct,
-            predicate: None,
         }
     };
     if expression_targets().next().is_none() {
         for (column, metadata) in def.columns().iter().enumerate() {
             if metadata.unique && same(&[column as u16]) {
-                arbiters.push(plain(
+                arbiters.push(key(
                     arbiter_oid(def.column_index_identity(column)),
                     &[column as u16],
                     false,
                 ))?;
             }
         }
-        for key in def.uniques() {
-            if !same(key.columns()) {
+        for unique in def.uniques() {
+            if !same(unique.columns()) {
                 continue;
             }
-            let oid = arbiter_oid(key.index_identity);
-            if key.timing.is_deferrable() {
+            let oid = arbiter_oid(unique.index_identity);
+            if unique.timing.is_deferrable() {
                 // Inferred all the same: the executor refuses it.
-                arbiters.deferrable = DeferrableArbiter::first(arbiters.deferrable, oid, key.name);
+                arbiters.deferrable =
+                    DeferrableArbiter::first(arbiters.deferrable, oid, unique.name);
             } else {
-                arbiters.push(plain(oid, key.columns(), key.kind.nulls_not_distinct()))?;
+                arbiters.push(key(oid, unique.columns(), unique.kind.nulls_not_distinct()))?;
             }
         }
     }
@@ -8838,64 +8891,31 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
             }
             continue;
         }
-        let predicate = match (index.predicate, oc.target_where) {
-            (None, _) => None,
-            (Some(_), None) => continue,
-            (Some(source), Some(target_where)) => {
-                let Some(table) = table else {
-                    continue;
-                };
-                let stored =
-                    crate::sql::parser::parse_expr(source.as_str(), arena).map_err(|_| {
-                        sql_err!(
-                            sqlstate::INTERNAL_ERROR,
-                            "stored index predicate does not parse"
-                        )
-                    })?;
-                let table_definition = storage.table_def(table, txid);
-                let mut resolve = |expression: &Expr<'a>| match expression {
-                    Expr::Column { name, .. } => def.column_index(name),
-                    _ => None,
-                };
-                if !crate::sql::query::predicate_is_implied(
-                    stored,
-                    &[Some(target_where)],
-                    &table_definition,
-                    &mut resolve,
-                ) {
-                    continue;
-                }
-                Some(expression_bindings::bound_index_expression(
-                    source.as_str(),
-                    storage,
-                    &index,
-                    crate::storage::ExpressionOwner::IndexPredicate,
-                    txid,
-                    arena,
-                )?)
-            }
-        };
-        let mut bound = [None; crate::storage::MAX_INDEX_COLS];
-        for (position, source) in expressions.iter().enumerate() {
-            if let Some(source) = source {
-                bound[position] = Some(expression_bindings::bound_index_expression(
-                    source.as_str(),
-                    storage,
-                    &index,
-                    crate::storage::ExpressionOwner::IndexKey(position as u8),
-                    txid,
-                    arena,
-                )?);
+        if let Some(source) = index.predicate {
+            let (Some(table), Some(target_where)) = (table, oc.target_where) else {
+                continue;
+            };
+            let stored = crate::sql::parser::parse_expr(source.as_str(), arena).map_err(|_| {
+                sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "stored index predicate does not parse"
+                )
+            })?;
+            let table_definition = storage.table_def(table, txid);
+            let mut resolve = |expression: &Expr<'a>| match expression {
+                Expr::Column { name, .. } => def.column_index(name),
+                _ => None,
+            };
+            if !crate::sql::query::predicate_is_implied(
+                stored,
+                &[Some(target_where)],
+                &table_definition,
+                &mut resolve,
+            ) {
+                continue;
             }
         }
-        arbiters.push(KeyArbiter {
-            oid: index.relation_oid(),
-            columns: index.columns,
-            expressions: bound,
-            n_columns: index.n_cols,
-            nulls_not_distinct: index.nulls_not_distinct,
-            predicate,
-        })?;
+        arbiters.push(key(index.relation_oid(), keys, index.nulls_not_distinct))?;
     }
     Ok(arbiters.before_deferrable())
 }
@@ -8903,10 +8923,10 @@ fn inferred_arbiters<'a, Definition0: crate::storage::DefinitionBacking>(
 /// Resolves `ON CONSTRAINT name` to the named UNIQUE/PRIMARY KEY; a
 /// deferrable one is refused at the first row the statement checks.
 /// A unique index is inferable by its definition but is not a constraint.
-fn arbiter_by_name<'a, Definition0: crate::storage::DefinitionBacking>(
+fn arbiter_by_name<Definition0: crate::storage::DefinitionBacking>(
     def: &crate::storage::TableDefinition<Definition0>,
     name: &str,
-) -> Option<KeyArbiters<'a>> {
+) -> Option<KeyArbiters> {
     let mut cols = [0u16; crate::storage::MAX_INDEX_COLS];
     for uk in def.uniques() {
         if uk.name.as_str() == name {
@@ -8919,10 +8939,8 @@ fn arbiter_by_name<'a, Definition0: crate::storage::DefinitionBacking>(
             return Some(KeyArbiters::one(KeyArbiter {
                 oid,
                 columns: cols,
-                expressions: [None; crate::storage::MAX_INDEX_COLS],
                 n_columns: n,
                 nulls_not_distinct: uk.kind.nulls_not_distinct(),
-                predicate: None,
             }));
         }
     }
@@ -8936,16 +8954,13 @@ fn arbiter_by_name<'a, Definition0: crate::storage::DefinitionBacking>(
             return Some(KeyArbiters::one(KeyArbiter {
                 oid: arbiter_oid(def.column_index_identity(i)),
                 columns: cols,
-                expressions: [None; crate::storage::MAX_INDEX_COLS],
                 n_columns: 1,
                 nulls_not_distinct: false,
-                predicate: None,
             }));
         }
     }
     None
 }
-
 /// PostgreSQL's refusal of a deferrable unique or exclusion constraint as an
 /// `ON CONFLICT` arbiter.
 fn deferrable_arbiter<Definition0: crate::storage::DefinitionBacking>(
@@ -8974,7 +8989,7 @@ pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking
     oc: &super::ast::OnConflict<'a>,
     txid: u32,
     arena: &'a Arena,
-) -> Result<Arbiter<'a>, SqlError> {
+) -> Result<Arbiter, SqlError> {
     if let Some(assignments) = oc.update {
         for (name, expression) in assignments {
             let column = def.column_index(name).ok_or_else(|| {
@@ -9081,7 +9096,7 @@ pub(crate) fn resolve_arbiter<'a, Definition0: crate::storage::DefinitionBacking
     Ok(Arbiter::Any(first_deferrable_index(storage, def, txid)))
 }
 
-impl Arbiter<'_> {
+impl Arbiter {
     /// The deferrable arbiter a row reaches when no earlier one conflicts.
     fn deferrable(&self) -> Option<DeferrableArbiter> {
         match self {
@@ -9105,401 +9120,211 @@ struct ConflictRow<'arena> {
     bytes: &'arena [u8],
 }
 
-/// Captures the matched current row before releasing its original byte owner.
-/// Ordinary query snapshots do not govern unique-key conflict detection.
-#[allow(clippy::too_many_arguments)]
+/// Finds the row an arbiter of `ON CONFLICT` finds the proposed row `values`
+/// in conflict with, as PostgreSQL's `ExecCheckIndexConstraints` does: the
+/// table's unique and exclusion indexes are visited in OID order, and each
+/// arbiter among them tests its predicate on the proposed row, computes that
+/// row's key once and probes for rows holding the key, computing the key of
+/// only the rows the probe names (see [`constraints::for_each_key_holder`]).
+/// The first conflict ends the search; a row another transaction is
+/// changing waits for it. The matched row's current bytes are captured.
+/// Ordinary query snapshots do not govern conflict detection.
 fn find_conflict<'a, Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
     table_index: usize,
     def: &crate::storage::TableDefinition<Definition0>,
-    schema: &[ColType],
-    values: &[Datum],
-    arbiter: &Arbiter<'a>,
+    values: &[Datum<'a>],
+    arbiter: &Arbiter,
     txid: u32,
     arena: &'a Arena,
 ) -> Result<Option<ConflictRow<'a>>, SqlError> {
-    let partial_count = storage
-        .unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid)
-        .filter(|index| index.mutable_for(txid).immediate)
-        .filter(|index| {
-            index.predicate.is_some()
-                || index.expressions[..index.n_cols]
-                    .iter()
-                    .any(Option::is_some)
-        })
-        .count();
-    let partial = arena
-        .alloc_slice_with(partial_count, |_| None::<PartialArbiter<'a>>)
-        .map_err(|_| crate::sql::eval::arena_full())?;
-    let mut next_partial = 0usize;
-    let partial_checked = |oid: i32| match arbiter {
-        Arbiter::Any(deferrable) => DeferrableArbiter::precedes(*deferrable, oid),
-        Arbiter::Exclusion(_) | Arbiter::Keys(_) => true,
-    };
-    for index in storage
-        .unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid)
-        .filter(|index| index.mutable_for(txid).immediate && partial_checked(index.relation_oid()))
-    {
-        if index.predicate.is_none()
-            && index.expressions[..index.n_cols]
-                .iter()
-                .all(Option::is_none)
-        {
-            continue;
+    use crate::sql::query::index_key_calls::with_key_index;
+    use core::ops::ControlFlow;
+    // The probes and the proposed row's publication are one step for other
+    // writers of this table, as its unique checks are.
+    storage.claim_table_keys(table_index)?;
+    let mut found = None;
+    let mut hit = |holder: &constraints::KeyHolder<'_>| -> Result<ControlFlow<()>, SqlError> {
+        if let Some(pending) = holder.pending.filter(|pending| pending.txid != txid) {
+            storage.wait_for_transaction(txid, pending.txid)?;
+            return Err(sql_err!(
+                sqlstate::INTERNAL_LOCK_WAIT,
+                "statement is waiting for a concurrent conflict-row writer"
+            ));
         }
-        let mut columns = [0u16; crate::storage::MAX_INDEX_COLS];
-        columns[..index.n_cols].copy_from_slice(&index.columns[..index.n_cols]);
-        let mut expressions = [None; crate::storage::MAX_INDEX_COLS];
-        for (position, source) in index.expressions.iter().enumerate().take(index.n_cols) {
-            if let Some(source) = source {
-                expressions[position] = Some(expression_bindings::bound_index_expression(
-                    source.as_str(),
+        let origin = match holder.snapshot.committed_lsn() {
+            Some(lsn) => ConflictRowOrigin::Committed(lsn),
+            None => ConflictRowOrigin::OwnCommand(
+                holder
+                    .pending
+                    .ok_or_else(|| {
+                        sql_err!(
+                            sqlstate::INTERNAL_ERROR,
+                            "conflict row has no owning command"
+                        )
+                    })?
+                    .cid,
+            ),
+        };
+        let bytes = arena.alloc_slice_copy(holder.bytes).map_err(|_| {
+            sql_err!(
+                sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                "ON CONFLICT row exceeds the statement arena"
+            )
+        })?;
+        found = Some(ConflictRow {
+            rowid: holder.rowid,
+            selected: PhysicalRow::local(table_index, holder.rowid, holder.snapshot),
+            origin,
+            bytes,
+        });
+        Ok(ControlFlow::Break(()))
+    };
+    // Whether the unique index `oid` arbitrates; a deferrable one never
+    // does, as the search stops at the first.
+    let arbitrates = |oid: i32, deferrable: bool| match arbiter {
+        Arbiter::Any(first) => !deferrable && DeferrableArbiter::precedes(*first, oid),
+        Arbiter::Exclusion(_) => false,
+        Arbiter::Keys(arbiters) => arbiters.iter().any(|key| key.oid == oid),
+    };
+    let mut flow = ControlFlow::Continue(());
+    constraints::for_each_row_key(storage, def, txid, &mut |key| {
+        if flow.is_break() {
+            return Ok(());
+        }
+        flow = match key {
+            constraints::RowKey::Column(column) => {
+                if !arbitrates(arbiter_oid(def.column_index_identity(column)), false) {
+                    return Ok(());
+                }
+                constraints::for_each_column_key_holder(
                     storage,
-                    &index,
-                    crate::storage::ExpressionOwner::IndexKey(position as u8),
+                    table_index,
+                    def,
+                    values,
+                    &[column as u16],
+                    false,
+                    None,
                     txid,
                     arena,
-                )?);
-            }
-        }
-        let predicate = match index.predicate {
-            Some(source) => Some(expression_bindings::bound_index_expression(
-                source.as_str(),
-                storage,
-                &index,
-                crate::storage::ExpressionOwner::IndexPredicate,
-                txid,
-                arena,
-            )?),
-            None => None,
-        };
-        partial[next_partial] = Some(PartialArbiter {
-            columns,
-            expressions,
-            n_columns: index.n_cols,
-            nulls_not_distinct: index.nulls_not_distinct,
-            predicate,
-        });
-        next_partial += 1;
-    }
-    // The exclusion constraints this arbiter consults, each parsed once.
-    let exclusion_arbiters = arena
-        .alloc_slice_with(def.n_exclusions, |_| None::<ExclusionArbiter<'_, 'a>>)
-        .map_err(|_| crate::sql::eval::arena_full())?;
-    for (position, (slot, exclusion)) in exclusion_arbiters
-        .iter_mut()
-        .zip(def.exclusions())
-        .enumerate()
-    {
-        let consulted = match arbiter {
-            Arbiter::Any(deferrable) => {
-                !exclusion.timing.is_deferrable()
-                    && DeferrableArbiter::precedes(
-                        *deferrable,
-                        arbiter_oid(exclusion.index_identity),
-                    )
-            }
-            Arbiter::Exclusion(selected) => *selected == position,
-            Arbiter::Keys { .. } => false,
-        };
-        if !consulted {
-            continue;
-        }
-        let predicate = constraints::exclusion_predicate(storage, txid, def, exclusion, arena)?;
-        let scan = constraints::ExclusionScan::new(exclusion, storage, txid, def, arena)?;
-        let member = predicate.map_or(Ok(true), |predicate| {
-            constraints::index_predicate_matches(storage, txid, def, values, predicate, arena)
-        })?;
-        let keys = scan.keys(storage, txid, def, values, arena)?;
-        // A row outside the predicate or with a NULL element meets nothing.
-        if member && !keys[..exclusion.len()].iter().any(Datum::is_null) {
-            *slot = Some(ExclusionArbiter {
-                scan,
-                predicate,
-                keys,
-            });
-        }
-    }
-    let exclusion_arbiters = &*exclusion_arbiters;
-    let exclusion_hit = |other: &[Datum<'_>]| -> Result<bool, SqlError> {
-        for arbiter in exclusion_arbiters.iter().flatten() {
-            if let Some(predicate) = arbiter.predicate
-                && !constraints::index_predicate_matches(
-                    storage, txid, def, other, predicate, arena,
+                    &mut hit,
                 )?
-            {
-                continue;
             }
-            let other_keys = arbiter.scan.keys(storage, txid, def, other, arena)?;
-            if arbiter
-                .scan
-                .conflicts(storage, txid, &arbiter.keys, &other_keys, arena)?
-            {
-                return Ok(true);
+            constraints::RowKey::Table(unique) => {
+                if !arbitrates(
+                    arbiter_oid(unique.index_identity),
+                    unique.timing.is_deferrable(),
+                ) {
+                    return Ok(());
+                }
+                constraints::for_each_column_key_holder(
+                    storage,
+                    table_index,
+                    def,
+                    values,
+                    unique.columns(),
+                    unique.kind.nulls_not_distinct(),
+                    None,
+                    txid,
+                    arena,
+                    &mut hit,
+                )?
             }
-        }
-        Ok(false)
-    };
-    let mut found = None;
-    let read = storage.validation_read();
-    read.for_each_row_state(
-        storage,
-        table_index,
-        &mut |rowid: u64, state: crate::storage::RowRead<'_>| {
-            use core::ops::ControlFlow;
-            crate::sql::query::check_timeout()?;
-            let pending = state.pending_last();
-            let Some(home) = read.visible_row_home(storage, table_index, rowid, state, txid)?
-            else {
-                return Ok(ControlFlow::Continue(()));
-            };
-            let origin = match home.snapshot().committed_lsn() {
-                Some(lsn) => ConflictRowOrigin::Committed(lsn),
-                None => ConflictRowOrigin::OwnCommand(
-                    pending
-                        .filter(|pending| pending.txid == txid)
-                        .ok_or_else(|| {
-                            sql_err!(
-                                sqlstate::INTERNAL_ERROR,
-                                "conflict row has no owning command"
-                            )
-                        })?
-                        .cid,
-                ),
-            };
-            let selected = PhysicalRow::local(table_index, rowid, home.snapshot());
-            let matched = storage.with_row_bytes(table_index, rowid, home, |bytes| {
-                // Index expression results never escape this evaluation. Original
-                // bytes belong to a heap owner or spill scratch outside the arena.
-                let mark = arena.mark();
-                let hit = (|| -> Result<bool, SqlError> {
-                    let mut other = [Datum::Null; MAX_COLUMNS];
-                    rowenc::decode(bytes, schema, &mut other)?;
-                    let key_hit = |cols: &[u16], nulls_not_distinct: bool| {
-                        for &column in cols {
-                            let column = column as usize;
-                            if values[column].is_null() || other[column].is_null() {
-                                if nulls_not_distinct
-                                    && values[column].is_null()
-                                    && other[column].is_null()
-                                {
-                                    continue;
-                                }
-                                return Ok(false);
-                            }
-                            if !compare_datums_collated(
-                                storage,
-                                txid,
-                                def.columns()[column].collation,
-                                &values[column],
-                                &other[column],
-                            )?
-                            .is_eq()
-                            {
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
-                    };
-                    match arbiter {
-                        // A named/inferred arbiter conflicts on its own columns only.
-                        Arbiter::Keys(arbiters) => {
-                            for KeyArbiter {
-                                columns,
-                                expressions,
-                                n_columns,
-                                nulls_not_distinct,
-                                predicate,
-                                ..
-                            } in arbiters.iter()
-                            {
-                                let hit = if let Some(predicate) = predicate
-                                    && !(crate::sql::exec::constraints::index_predicate_matches(
-                                        storage, txid, def, values, predicate, arena,
-                                    )?
-                                        && crate::sql::exec::constraints::index_predicate_matches(
-                                            storage, txid, def, &other, predicate, arena,
-                                        )?) {
-                                    false
-                                } else if expressions[..*n_columns].iter().all(Option::is_none) {
-                                    key_hit(&columns[..*n_columns], *nulls_not_distinct)?
-                                } else {
-                                    let keys = crate::sql::exec::constraints::index_key_values(
-                                        storage,
-                                        txid,
-                                        def,
-                                        values,
-                                        &columns[..*n_columns],
-                                        &expressions[..*n_columns],
-                                        arena,
-                                    )?;
-                                    let other_keys =
-                                        crate::sql::exec::constraints::index_key_values(
-                                            storage,
-                                            txid,
-                                            def,
-                                            &other,
-                                            &columns[..*n_columns],
-                                            &expressions[..*n_columns],
-                                            arena,
-                                        )?;
-                                    let collations =
-                                        crate::sql::exec::constraints::index_key_collations(
-                                            storage,
-                                            txid,
-                                            def,
-                                            &columns[..*n_columns],
-                                            &expressions[..*n_columns],
-                                            arena,
-                                        )?;
-                                    crate::sql::exec::constraints::key_values_equal(
-                                        storage,
-                                        txid,
-                                        &collations[..*n_columns],
-                                        &keys[..*n_columns],
-                                        &other_keys[..*n_columns],
-                                        *nulls_not_distinct,
-                                    )?
-                                };
-                                if hit {
-                                    return Ok(true);
-                                }
-                            }
-                            Ok(false)
-                        }
-                        Arbiter::Exclusion(_) => exclusion_hit(&other),
-                        // No target (DO NOTHING): any unique violation is a conflict.
-                        Arbiter::Any(deferrable) => {
-                            let checked = |oid: i32| DeferrableArbiter::precedes(*deferrable, oid);
-                            if exclusion_hit(&other)? {
-                                return Ok(true);
-                            }
-                            for (i, c) in def.columns().iter().enumerate() {
-                                if c.unique
-                                    && checked(arbiter_oid(def.column_index_identity(i)))
-                                    && key_hit(&[i as u16], false)?
-                                {
-                                    return Ok(true);
-                                }
-                            }
-                            for uk in def.uniques() {
-                                if !uk.timing.is_deferrable()
-                                    && checked(arbiter_oid(uk.index_identity))
-                                    && key_hit(uk.columns(), uk.kind.nulls_not_distinct())?
-                                {
-                                    return Ok(true);
-                                }
-                            }
-                            for index in storage
-                                .unique_indexes_for(def.schema.as_str(), def.name.as_str(), txid)
-                                .filter(|index| {
-                                    index.mutable_for(txid).immediate
-                                        && checked(index.relation_oid())
-                                })
-                            {
-                                if index.predicate.is_none()
-                                    && index.expressions[..index.n_cols]
-                                        .iter()
-                                        .all(Option::is_none)
-                                    && key_hit(
-                                        &index.columns[..index.n_cols],
-                                        index.nulls_not_distinct,
-                                    )?
-                                {
-                                    return Ok(true);
-                                }
-                            }
-                            for partial_index in partial.iter().flatten() {
-                                let candidate_member =
-                                    partial_index.predicate.map_or(Ok(true), |predicate| {
-                                        crate::sql::exec::constraints::index_predicate_matches(
-                                            storage, txid, def, values, predicate, arena,
-                                        )
-                                    })?;
-                                let other_member =
-                                    partial_index.predicate.map_or(Ok(true), |predicate| {
-                                        crate::sql::exec::constraints::index_predicate_matches(
-                                            storage, txid, def, &other, predicate, arena,
-                                        )
-                                    })?;
-                                let candidate_keys =
-                                    crate::sql::exec::constraints::index_key_values(
-                                        storage,
-                                        txid,
-                                        def,
-                                        values,
-                                        &partial_index.columns[..partial_index.n_columns],
-                                        &partial_index.expressions[..partial_index.n_columns],
-                                        arena,
-                                    )?;
-                                let other_keys = crate::sql::exec::constraints::index_key_values(
-                                    storage,
-                                    txid,
-                                    def,
-                                    &other,
-                                    &partial_index.columns[..partial_index.n_columns],
-                                    &partial_index.expressions[..partial_index.n_columns],
-                                    arena,
-                                )?;
-                                let collations =
-                                    crate::sql::exec::constraints::index_key_collations(
-                                        storage,
-                                        txid,
-                                        def,
-                                        &partial_index.columns[..partial_index.n_columns],
-                                        &partial_index.expressions[..partial_index.n_columns],
-                                        arena,
-                                    )?;
-                                if candidate_member
-                                    && other_member
-                                    && crate::sql::exec::constraints::key_values_equal(
-                                        storage,
-                                        txid,
-                                        &collations[..partial_index.n_columns],
-                                        &candidate_keys[..partial_index.n_columns],
-                                        &other_keys[..partial_index.n_columns],
-                                        partial_index.nulls_not_distinct,
-                                    )?
-                                {
-                                    return Ok(true);
-                                }
-                            }
-                            Ok(false)
-                        }
+            constraints::RowKey::Index(index) => {
+                if !arbitrates(index.relation_oid(), !index.mutable_for(txid).immediate) {
+                    return Ok(());
+                }
+                match constraints::EvaluatedIndexKey::of(storage, txid, def, index, arena)? {
+                    None => constraints::for_each_column_key_holder(
+                        storage,
+                        table_index,
+                        def,
+                        values,
+                        &index.columns[..index.n_cols],
+                        index.nulls_not_distinct,
+                        None,
+                        txid,
+                        arena,
+                        &mut hit,
+                    )?,
+                    Some(key) => {
+                        let Some(keys) = key.row_key(storage, txid, def, values, arena)? else {
+                            return Ok(());
+                        };
+                        let keys = &keys[..index.n_cols];
+                        let Some(hash) =
+                            constraints::index_entry_key_hash(storage, txid, index, keys)?
+                        else {
+                            return Ok(());
+                        };
+                        constraints::for_each_key_holder(
+                            storage,
+                            table_index,
+                            def,
+                            constraints::KeyProbe::Index(&key),
+                            keys,
+                            hash,
+                            None,
+                            txid,
+                            arena,
+                            &mut hit,
+                        )?
                     }
-                })();
-                // SAFETY: only a Boolean or owned error escapes expression work.
-                unsafe { arena.rewind_to(mark) };
-                if !hit? {
-                    return Ok(None);
                 }
-                if let Some(pending) = pending.filter(|pending| pending.txid != txid) {
-                    storage.wait_for_transaction(txid, pending.txid)?;
-                    return Err(sql_err!(
-                        sqlstate::INTERNAL_LOCK_WAIT,
-                        "statement is waiting for a concurrent conflict-row writer"
-                    ));
-                }
-                let retained = arena.alloc_slice_copy(bytes).map_err(|_| {
-                    sql_err!(
-                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                        "ON CONFLICT row exceeds the statement arena"
-                    )
-                })?;
-                Ok(Some(&*retained))
-            })?;
-            if let Some(bytes) = matched {
-                found = Some(ConflictRow {
-                    rowid,
-                    selected,
-                    origin,
-                    bytes,
-                });
-                return Ok(ControlFlow::Break(()));
             }
-            Ok(ControlFlow::Continue(()))
-        },
-    )?;
+            constraints::RowKey::Exclusion(position) => {
+                let exclusion = &def.exclusions()[position];
+                let consulted = match arbiter {
+                    Arbiter::Any(first) => {
+                        !exclusion.timing.is_deferrable()
+                            && DeferrableArbiter::precedes(
+                                *first,
+                                arbiter_oid(exclusion.index_identity),
+                            )
+                    }
+                    Arbiter::Exclusion(selected) => *selected == position,
+                    Arbiter::Keys(_) => false,
+                };
+                if !consulted {
+                    return Ok(());
+                }
+                let predicate =
+                    constraints::exclusion_predicate(storage, txid, def, exclusion, arena)?;
+                let scan = constraints::ExclusionScan::new(exclusion, storage, txid, def, arena)?;
+                let Some(keys) = with_key_index(exclusion.name.as_str(), || {
+                    if let Some(predicate) = predicate
+                        && !constraints::exclusion_predicate_holds(
+                            storage, txid, def, predicate, values, arena,
+                        )?
+                    {
+                        return Ok(None);
+                    }
+                    scan.keys(storage, txid, def, values, arena).map(Some)
+                })?
+                else {
+                    return Ok(());
+                };
+                let Some(hash) = scan.entry_hash(storage, txid, &keys)? else {
+                    return Ok(());
+                };
+                constraints::for_each_exclusion_conflict(
+                    storage,
+                    table_index,
+                    def,
+                    &scan,
+                    &keys,
+                    hash,
+                    predicate,
+                    None,
+                    txid,
+                    arena,
+                    Some(storage.validation_read()),
+                    &mut |holder, _| hit(holder),
+                )?
+            }
+        };
+        Ok(())
+    })?;
     Ok(found)
 }
 
@@ -9763,7 +9588,7 @@ fn handle_conflict<
     on_conflict: &Option<super::ast::OnConflict<'a>>,
     inserted: ColumnSet,
     alias: Option<&'a str>,
-    arbiter: &Arbiter<'a>,
+    arbiter: &Arbiter,
     checks: &ParsedChecks,
     view_check: Option<ViewCheck<'a>>,
     row_security_using: Option<super::query::RowSecurityPlan<'a>>,
@@ -9783,16 +9608,8 @@ where
     let Some(oc) = on_conflict else {
         return Ok(ConflictOutcome::Store);
     };
-    let Some(conflict) = find_conflict(
-        storage,
-        table_index,
-        def,
-        schema,
-        values,
-        arbiter,
-        txn.txid,
-        arena,
-    )?
+    let Some(conflict) =
+        find_conflict(storage, table_index, def, values, arbiter, txn.txid, arena)?
     else {
         if let Some(deferrable) = arbiter.deferrable() {
             return Err(deferrable_arbiter(def, deferrable.name));
@@ -78460,7 +78277,15 @@ fn scan_index_rows(
                 let row_mark = arena.mark();
                 let heap = constraints::HeapTuple::Stored(position);
                 let result = crate::sql::query::index_key_calls::with_key_row(rowid, || {
-                    check_index_tuple_sizes(storage, &definition, values, only, heap, txid, arena)
+                    check_index_tuple_sizes(
+                        storage,
+                        &definition,
+                        values,
+                        only.map_or(constraints::IndexSizes::All, constraints::IndexSizes::Index),
+                        heap,
+                        txid,
+                        arena,
+                    )
                 })
                 .and_then(|()| check(rowid, schema, values));
                 // SAFETY: validation returns only an owned error or success; key
@@ -93271,7 +93096,7 @@ fn finish_insert_row<'a, 'outer, 'snapshot, Definition0: crate::storage::Definit
     values: &mut [Datum<'a>; MAX_COLUMNS],
     generated: &constraints::ParsedDefaults<'a>,
     statement: &Insert<'a>,
-    arbiter: &Arbiter<'a>,
+    arbiter: &Arbiter,
     checks: &ParsedChecks<'a>,
     insert_check: Option<super::query::RowSecurityPlan<'a>>,
     view_check: Option<ViewCheck<'a>>,
@@ -93329,7 +93154,9 @@ where
                 &leaf_generated
             };
             let leaf_arbiter;
-            let arbiter = if mapping.is_some() {
+            // A partition arbitrates on its own indexes, even with the
+            // parent's column layout.
+            let arbiter = if table_index != logical_table_index {
                 leaf_arbiter =
                     match arbiter.for_physical(storage, logical_definition, definition, txn.txid) {
                         Ok(arbiter) => arbiter,
@@ -110197,7 +110024,7 @@ fn alter_table_relation(
                         storage,
                         &new_def,
                         values,
-                        only,
+                        only.map_or(constraints::IndexSizes::All, constraints::IndexSizes::Index),
                         constraints::HeapTuple::Stored(constraints::scan_position(rewritten)),
                         txn.txid,
                         arena,

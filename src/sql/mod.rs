@@ -26176,10 +26176,14 @@ impl Engine {
                     },
                 );
                 // Index key calls collected by the attempt run first; the
-                // attempt read placeholders in their place.
+                // attempt read placeholders in their place, so the keys it
+                // prepared from them are prepared again.
                 if invocations.has_collected_key_calls() {
                     let _ = invocations.take_pending();
                     let _ = invocations.take_pending_replay();
+                    self.shared
+                        .storage
+                        .discard_prepared_row_keys(table, rowid, txn.txid);
                     if let Err(error) = self.run_index_key_calls(
                         &invocations,
                         arena,

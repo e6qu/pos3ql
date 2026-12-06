@@ -355,7 +355,23 @@ pub(crate) fn deparse_expression<'a>(
     let mut output = Output::new(arena);
     match destination {
         Destination::Assignment(target) => context.assigned(expression, target, &mut output)?,
-        Destination::Condition => context.write(expression, Some(oid::BOOL), &mut output)?,
+        Destination::Condition => {
+            // A condition over a domain of boolean reaches boolean by an
+            // implicit relabeling, which PostgreSQL prints only inside an
+            // operator's or function's arguments.
+            let expected = if matches!(expression, Expr::Str(_) | Expr::Null)
+                || context.type_of(expression)?.is_none_or(|natural| {
+                    context
+                        .storage
+                        .domain_base_type_for_oid(natural, context.txid)
+                        .is_none_or(|base| base != ColType::Bool)
+                }) {
+                Some(oid::BOOL)
+            } else {
+                None
+            };
+            context.write(expression, expected, &mut output)?
+        }
         Destination::Value => context.write(expression, None, &mut output)?,
     }
     Ok(output.supported.then(|| output.text.as_str()))
@@ -1277,20 +1293,9 @@ impl Context<'_> {
             return self.array(items, Some(member), output);
         }
         let natural = self.type_of(expression)?;
-        // A domain value reaches its base type by an implicit relabeling,
-        // which PostgreSQL does not print.
-        let relabeled = |natural: i32, expected: i32| {
-            self.storage
-                .domain_base_type_for_oid(natural, self.txid)
-                .is_some_and(|base| base.oid() == expected)
-        };
         match (natural, expected) {
             // A row is a `record` without a coercion.
-            (Some(natural), Some(expected))
-                if natural != expected
-                    && expected != oid::RECORD
-                    && !relabeled(natural, expected) =>
-            {
+            (Some(natural), Some(expected)) if natural != expected && expected != oid::RECORD => {
                 if self.folded
                     && let Some(text) = numeric_literal_text(expression)
                     && let Some(ctype) = ColType::from_oid(expected)

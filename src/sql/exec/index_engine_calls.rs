@@ -217,8 +217,8 @@ fn refuse_reaching(
                 crate::sql::eval::with_detail(
                     sql_err!(
                         sqlstate::FEATURE_NOT_SUPPORTED,
-                        "index {} would call {}",
-                        crate::sql::eval::args::quote_identifier(name),
+                        "index \"{}\" would call {}",
+                        name,
                         routine
                     ),
                     format_args!("{ENGINE_DETAIL}"),

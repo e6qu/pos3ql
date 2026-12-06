@@ -22,7 +22,7 @@ create index on mu ((date_trunc('day', ts)));
 create index on mu ((to_char(n, '999')));
 create index on mu ((lower(t)));
 create function fs(int) returns int language plpgsql stable as 'begin return $1; end';
-create function fi(int) returns int language plpgsql immutable as 'begin return $1; end';
+create function fi(int) returns int language sql immutable as 'select $1 where true';
 create function sv(int) returns int language sql volatile as 'select $1';
 create function sv2(int) returns int language sql volatile as 'select $1 + extract(day from now())::int';
 create function ss(timestamptz) returns date language sql stable as 'select $1::date';

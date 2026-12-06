@@ -51,6 +51,7 @@ mod geometric_casts;
 mod geometry_assignments;
 mod hash_aggregate_small_work_mem;
 mod hash_outer_joins;
+mod index_engine_calls;
 mod index_expression_mutability;
 mod index_only_spilled_heap_fetches;
 mod index_parent_ownership;

@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 13 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 11 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -473,10 +473,7 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   computing an existing row's key only for rows the key's value binding or
   the pending key index names, and stopping at the first conflict. Other
   indexes are not consulted, and a partition arbitrates on its own clones of
-  the inferred keys even when its columns match the parent's. A unique
-  expression index whose key calls a PL/pgSQL function now catches a
-  committed duplicate: keys prepared at commit from a placeholder value are
-  prepared again (1122).
+  the inferred keys even when its columns match the parent's.
 - [ ] Probe expression and partial exclusion constraints, and NULL keys of
   `NULLS NOT DISTINCT` indexes, through a value binding. No binding holds
   those keys today, so `ON CONFLICT` and the write checks read every row and
@@ -484,8 +481,8 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   returns.
 - [x] An `ALTER TABLE` rewrite computes each row's volatile value once
   (`random()`, `clock_timestamp()`, `gen_random_uuid()` in a default or
-  `USING`), also when a PL/pgSQL index key or default makes the statement
-  run again, which failed with `0A000` (`expression restart requires owned
+  `USING`), also when a PL/pgSQL default or `USING` expression makes the
+  statement run again, which failed with `0A000` (`expression restart requires owned
   volatile values`); `random()` after `setseed` gives PostgreSQL's values.
   The writes of PL/pgSQL calls a utility statement made before it ran again
   are kept (they were rolled back). `table_rewrite` fires where and why
@@ -496,21 +493,24 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   the subcommands are checked; `ddl_command_start` fires once per
   statement, before the calls its attempts make. A `USING` naming a missing
   column fails before the rewrite, at the column. Adding or renaming to an
-  existing column names its relation (1123).
-- [x] A statement that runs again for a PL/pgSQL call (an index key, a
-  default, a select list) after computing volatile values (`random()`,
+  existing column names its relation (1122).
+- [x] A statement that runs again for a PL/pgSQL call (a `CHECK`
+  constraint, a default, a select list) after computing volatile values (`random()`,
   `clock_timestamp()`) no longer raises `0A000` (`expression restart requires
   owned volatile values`) when no routine that ran could have read them: it
   runs again from the session's generator state before the first of them,
   keeping each value from then on, so every value is computed once and
   `setseed` gives PostgreSQL's values (`INSERT INTO t (a) VALUES (1), (2)`
-  with a `random()` default and a PL/pgSQL key, `CREATE TABLE AS SELECT
-  random(), f(a)`). Fixture 1121.
+  with a `random()` default and a PL/pgSQL `CHECK`, `CREATE TABLE AS SELECT
+  random(), f(a)`). A value computed while a call's inputs are prepared
+  (`round(random()::numeric, 6), f(a)`, `f(a + (random() * 0)::int)`) is
+  computed once too: a replayed input restores the generator state its
+  evaluation left. Fixture 1121.
 - [ ] A utility statement a routine body runs (`DO $$ BEGIN ALTER TABLE t
-  ...; END $$`, `CREATE INDEX` alike) whose index key calls a PL/pgSQL
-  function raises `0A000` (`PL/pgSQL functions require a resumable query
-  executor`); its `table_rewrite` triggers fire before it runs, for every
-  table it rewrites.
+  ADD COLUMN c int DEFAULT g(); END $$` with `g` in PL/pgSQL) raises `0A000`
+  (`PL/pgSQL functions require a resumable query executor`); its
+  `table_rewrite` triggers fire before it runs, for every table it rewrites,
+  even when a later check fails (`ALTER COLUMN missing TYPE bigint`).
 
 **Messages, notices and positions:**
 
@@ -531,23 +531,43 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   (`UPDATE t SET a = 1/0 WHERE ''::tsquery IS NOT NULL`), and reading a
   stored view, default, rule or policy raises none, as PostgreSQL stores the
   converted constant. Fixture 1108.
-- [x] Index keys that call PL/pgSQL run once per row and index, in
-  PostgreSQL's order. `INSERT`, `COPY` and `UPDATE` compute a row's keys as it
-  is stored, each index in OID order (a reused catalog slot no longer changes
-  it), each key checked before the next index's is computed, so a row an
-  earlier unique key rejects runs no later key's routines; `CREATE INDEX`, `REINDEX`, `VACUUM FULL`, `CLUSTER` and `ALTER TABLE`
-  rewrites build index by index, a partial index's predicate before its key
-  for each row. Marking the clustered index computes no key. `ALTER COLUMN
-  TYPE` parses each affected index's definition again before the rewrite, so
-  `function k4(bigint) does not exist` comes before any key call, positioned
-  in that definition as PostgreSQL positions it. A key's nested routine calls
-  match. An expression's function that no longer resolves names its argument
-  types (`function k(bigint) does not exist`), not `does not exist for these
-  argument types`. Fixture 1121. Two differences remain, both client-visible
-  only through a key function's side effects: an `UPDATE` that changes no
-  indexed column computes its keys, as PostgreSQL does when the row's page
-  has no room for a HOT update (page fill is pos3ql's own); and `CLUSTER`
-  runs no sort comparisons through the key function, as its sort is internal.
+- [x] `INSERT`, `COPY` and `UPDATE` compute a row's index keys as it is
+  stored, each index in OID order (a reused catalog slot no longer changes
+  it), each key checked before the next index's is computed; `CREATE INDEX`,
+  `REINDEX`, `VACUUM FULL`, `CLUSTER` and `ALTER TABLE` rewrites build index
+  by index, a partial index's predicate before its key for each row. `ALTER
+  COLUMN TYPE` parses each affected index's definition again before the
+  rewrite, so `function k4(bigint) does not exist` is positioned in that
+  definition as PostgreSQL positions it, and names its argument types, not
+  `does not exist for these argument types`.
+- [x] An index or exclusion constraint whose key or predicate reaches a
+  PL/pgSQL function or a data-modifying SQL function, through calls,
+  operators, casts and the bodies of the SQL functions it calls, is refused
+  with `0A000` (`index expressions cannot call function k(integer)`), as is a
+  `CREATE OR REPLACE FUNCTION` after which an existing one would (`index "i"
+  would call function k(integer)`). pos3ql computes keys outside statements
+  too (checkpoints, reads of spilled rows, recovery), where the routine
+  engine does not run; such keys gave wrong results or failed there
+  (`VACUUM FULL` after a spill raised `argument of WHERE must be type
+  boolean, not type unknown`). A key evaluates its SQL functions directly in
+  statements as it does outside them, so it is the same wherever computed.
+- [ ] Index and exclusion keys that call PL/pgSQL or data-modifying SQL
+  functions, which PostgreSQL allows: the keys must be computed once, in the
+  statement that stores the row, and kept with it (in the row's WAL record,
+  memtable entry and checkpoint image) so that checkpoints, spilled-row
+  reads, recovery and unique-violation checks read them rather than
+  computing them again.
+- [x] Index, exclusion constraint, `CHECK`, policy, rule and trigger `WHEN`
+  conditions are coerced to boolean as PostgreSQL's `coerce_to_boolean`
+  does: another type fails with `argument of WHERE must be type boolean, not
+  type integer` (`CHECK`, `WHEN`, `POLICY` alike) positioned at the
+  expression (a policy's unpositioned), `NULL` and a domain over boolean
+  stand, an untyped literal is read as a boolean (`'x'` fails as boolean
+  input) and kept as that constant (`true`, `NULL::boolean`), and a true
+  index predicate leaves the index whole. An exclusion constraint's
+  predicate must call only immutable functions, as an index predicate's
+  must (`random()` was accepted). A domain over boolean prints without a
+  coercion. Fixtures 1123 and 1124.
 - [ ] An `ALTER TABLE` PostgreSQL does not rewrite (`ADD COLUMN c int DEFAULT
   5`, `DROP COLUMN`, a binary-coercible retype) computes no index key there,
   but pos3ql rewrites the rows itself and rebuilds each value binding, which
@@ -556,21 +576,6 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   must record that its rewrite kept the indexed values, and binding
   preparation and row publication must then reuse each binding whose
   columns are unchanged.
-- [ ] A volatile built-in evaluated while a routine call's inputs are
-  prepared (`round(random()::numeric, 6)` beside a PL/pgSQL `f(a)` in a
-  select list) is computed again each time the statement runs again, so
-  after `setseed` its values differ from PostgreSQL's. The input log keeps a
-  value only for the call an attempt stops in, and replays it whole, skipping
-  every value computed while preparing it; the log must record which of
-  those values a replayed input stands for, so the statement can keep the
-  others and restore the generator around them.
-- [ ] A unique violation on an expression key computes the existing row's key
-  once to confirm the match, where PostgreSQL compares the key stored in its
-  index: value bindings keep key hashes, not keys. Storing the expression keys
-  of PL/pgSQL-calling indexes would remove the call.
-- [ ] Each row restarts the statement once when a partial index's predicate
-  calls PL/pgSQL, since its key cannot be known until the predicate has run;
-  the notices match, but a large build does one restart per qualifying row.
 - [ ] Parse converts the literals of `CREATE TABLE AS` and `DECLARE` (their
   queries are parsed from text when they run, so their notices and analysis
   errors arrive at Execute today). A utility statement's type modifier

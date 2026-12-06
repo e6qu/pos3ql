@@ -293,7 +293,7 @@ impl<'a> PathScan<'a> {
     }
 
     /// The current row, as a one-table joined row.
-    pub(crate) fn row(&self) -> JoinRow<'_, 'a, 'a> {
+    pub(crate) fn row(&self, arena: &'a Arena) -> JoinRow<'_, 'a, 'a> {
         JoinRow {
             scope: &self.scope,
             values: JoinRowValues::Flat {
@@ -302,6 +302,7 @@ impl<'a> PathScan<'a> {
             },
             rowids: &self.rowid,
             visible: 1,
+            arena,
         }
     }
 
@@ -650,7 +651,7 @@ impl<'a> PathScan<'a> {
         hooks: &EvalHooks<'_, 'a>,
         outer: Option<&dyn ColumnLookup<'a>>,
     ) -> Result<bool, SqlError> {
-        let row = self.row();
+        let row = self.row(arena);
         let chained = Chained { inner: &row, outer };
         if let Some(filter) = self.filter
             && !where_passes(filter, arena, params, &chained, hooks)?

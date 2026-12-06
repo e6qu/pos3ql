@@ -1405,6 +1405,7 @@ impl<'a> JoinState<'a> {
             },
             rowids,
             visible: scope.n,
+            arena: work,
         })
     }
 }

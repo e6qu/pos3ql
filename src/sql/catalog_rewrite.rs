@@ -641,6 +641,7 @@ pub(super) fn rule_definition<'a>(
                         name: "",
                         type_oid: None,
                         merged: None,
+                        type_mod: -1,
                     })
                     .map_err(|_| arena_full())?;
                 for (index, target) in derived.iter_mut().enumerate() {

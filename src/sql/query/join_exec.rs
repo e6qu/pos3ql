@@ -623,6 +623,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             },
             rowids: &[],
             visible: self.scope.n,
+            arena: self.arena,
         };
         crate::sql::eval::eval_full(expression, self.arena, self.params, &row, self.hooks)
     }
@@ -653,6 +654,7 @@ impl<'r, 'a> JoinContext<'r, 'a> {
             },
             rowids: &[],
             visible: self.scope.n,
+            arena: self.arena,
         };
         let holds =
             crate::sql::eval::eval_full(expression, self.arena, self.params, &row, self.hooks)
@@ -1127,6 +1129,7 @@ fn run_modeled_sorted<'a>(
             values: JoinRowValues::Flat { values, offsets },
             rowids,
             visible: scope.n,
+            arena,
         })? {
             break;
         }
@@ -1153,7 +1156,7 @@ pub(super) fn run_modeled<'a>(
     while pull.next_row(storage, written, arena, hooks)? {
         let keep = {
             let _block = super::instrument::enter_block(block);
-            visit(&pull.row(written))?
+            visit(&pull.row(written, arena))?
         };
         pull.finish_row();
         if !keep {
@@ -1305,11 +1308,15 @@ impl<'a> OutputRow<'a> {
 
     /// The row last filled, over the plan's relations or, with
     /// parenthesized joins, over `written`.
-    pub(super) fn row<'s>(
+    pub(super) fn row<'s, 'v>(
         &'s self,
         model: &'s ModeledJoin<'a>,
         written: &'s QueryScope<'a>,
-    ) -> JoinRow<'s, 'a, 'a> {
+        arena: &'v Arena,
+    ) -> JoinRow<'s, 'v, 'a>
+    where
+        'a: 'v,
+    {
         match model.nested.as_ref() {
             None => JoinRow {
                 scope: written,
@@ -1319,6 +1326,7 @@ impl<'a> OutputRow<'a> {
                 },
                 rowids: self.rowids,
                 visible: written.n,
+                arena,
             },
             Some(_) => JoinRow {
                 scope: written,
@@ -1328,6 +1336,7 @@ impl<'a> OutputRow<'a> {
                 },
                 rowids: self.written_rowids,
                 visible: written.n,
+                arena,
             },
         }
     }

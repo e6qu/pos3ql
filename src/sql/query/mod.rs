@@ -127,7 +127,9 @@ mod collation_check;
 mod cte;
 mod view_write;
 pub(crate) use cte::set_tree_calls_volatile_builtin;
-pub(crate) use cte::{CteReader, dml_cte_runs_after, select_relations, set_query_relations};
+pub(crate) use cte::{
+    CteReader, check_with_names, dml_cte_runs_after, select_relations, set_query_relations,
+};
 pub(crate) use cte::{bind_stored_level_expression, captured_type_oid};
 pub(crate) use cte::{
     select_calls_user_routines, select_reads_repeatably, select_streams_with_calls,
@@ -1349,6 +1351,9 @@ struct DeferredCteStore<'a> {
     /// Runs of the query in progress: a reader inside one run's row can
     /// read further than that run has gone.
     producing: usize,
+    /// For a correlated query, the scope build whose enclosing row the
+    /// stored rows were run with.
+    generation: u64,
 }
 
 /// The single mutable store of a deferred query. Each access copies the
@@ -1446,6 +1451,7 @@ fn deferred_cte_store<'a>(
             count: 0,
             done: false,
             producing: 0,
+            generation: 0,
         })
         .map_err(|_| arena_full())?;
     let address = core::ptr::from_mut(&mut store[0]);
@@ -1453,6 +1459,53 @@ fn deferred_cte_store<'a>(
         .rows
         .store(address as usize, core::sync::atomic::Ordering::Relaxed);
     Ok(DeferredCteStoreRef(address))
+}
+
+/// Starts a correlated deferred query over for the scope build `build`, as
+/// PostgreSQL rescans a CTE whose parameters changed: rows stored for an
+/// earlier build ran with another enclosing row. References in one build
+/// share its rows. The store, and the arrays it grew, are reused.
+pub(crate) fn restart_correlated_cte<'a>(
+    deferred: super::ast::DeferredCteQuery<'a>,
+    build: u64,
+    arena: &'a Arena,
+) -> Result<(), SqlError> {
+    let store = deferred_cte_store(deferred, arena)?;
+    let current = store.get();
+    if current.generation == build {
+        return Ok(());
+    }
+    if current.producing != 0 {
+        return Err(sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "WITH query \"{}\" was started again while it ran",
+            deferred.name
+        ));
+    }
+    store.set(DeferredCteStore {
+        count: 0,
+        done: false,
+        generation: build,
+        ..current
+    });
+    Ok(())
+}
+
+/// The lookup a deferred query's names read beyond its own FROM items: the
+/// reader's enclosing row for a correlated query, otherwise only the
+/// routine variables around the statement.
+fn deferred_cte_outer<'r, 'a>(
+    deferred: super::ast::DeferredCteQuery<'a>,
+    outer: Option<&'r dyn ColumnLookup<'a>>,
+    variables: &'r Option<super::eval::RoutineVariables<'r, 'a>>,
+) -> Option<&'r dyn ColumnLookup<'a>> {
+    if deferred.correlated {
+        outer
+    } else {
+        variables
+            .as_ref()
+            .map(|variables| variables as &dyn ColumnLookup<'a>)
+    }
 }
 
 /// Runs a deferred query from its first row, passing `visit` each row at
@@ -1489,6 +1542,7 @@ fn run_deferred_cte<'a>(
     let _cte = instrument::enter_block(deferred.block);
     let _rerun = rerun.then(instrument::rerun);
     let variables = read.outer.map(super::eval::RoutineVariables);
+    let outer = deferred_cte_outer(deferred, read.outer, &variables);
     let mut position = 0usize;
     // `visit` stopped reading, or another run inside its row went further
     // than this one, whose reader then reads on from the store.
@@ -1501,9 +1555,7 @@ fn run_deferred_cte<'a>(
         arena,
         read.params,
         read.sequences,
-        variables
-            .as_ref()
-            .map(|variables| variables as &dyn ColumnLookup<'a>),
+        outer,
         &mut |row| {
             check_timeout()?;
             let this = position;
@@ -1636,9 +1688,7 @@ pub(crate) fn read_deferred_cte<'a>(
             arena,
             query.params,
             query.sequences,
-            variables
-                .as_ref()
-                .map(|variables| variables as &dyn ColumnLookup<'a>),
+            deferred_cte_outer(deferred, query.outer, &variables),
         )?;
         return Ok(rows);
     }
@@ -11804,53 +11854,37 @@ pub(super) fn resolve_position_target<'a>(
     Err(position_error())
 }
 
-/// The common type of a USING/NATURAL-merged column pair, per PostgreSQL's
-/// `select_common_type` (the preferred type of the category wins). `None`
-/// means the pair has no `=` operator — an error, as in PostgreSQL.
-fn common_using_type(a: ColType, b: ColType) -> Option<ColType> {
-    use ColType::*;
-    if a == b {
-        return Some(a);
+/// The type of a USING/NATURAL-merged column: PostgreSQL's
+/// `select_common_type` of the left side's type, then the right one's
+/// (`buildMergedJoinVar`). Of two string types that convert implicitly
+/// both ways the left one stays (`varchar` with `text` is `varchar`,
+/// `text` with `varchar` is `text`). `None` means the pair has no `=`
+/// operator: an error, as in PostgreSQL.
+fn using_common_type(
+    storage: &Storage,
+    txid: u32,
+    left: ColType,
+    right: ColType,
+) -> Option<ColType> {
+    if left == right {
+        return Some(left);
     }
-    if matches!((a, b), (Name, Text) | (Text, Name)) {
-        return Some(a);
-    }
-    if matches!((a, b), (Name, Varchar | Bpchar) | (Varchar | Bpchar, Name)) {
-        return Some(Name);
-    }
+    // A row from a function returning `record` takes the composite type.
     if let (ColType::Composite(slot), ColType::Record)
-    | (ColType::Record, ColType::Composite(slot)) = (a, b)
+    | (ColType::Record, ColType::Composite(slot)) = (left, right)
     {
         return Some(ColType::Composite(slot));
     }
-    let numeric_rank = |t: ColType| match t {
-        Int2 => Some(0),
-        Int4 => Some(1),
-        Int8 => Some(2),
-        Numeric => Some(3),
-        Float4 => Some(4),
-        Float8 => Some(5),
-        _ => None,
-    };
-    if let (Some(ra), Some(rb)) = (numeric_rank(a), numeric_rank(b)) {
-        return Some(if ra >= rb { a } else { b });
+    let common = storage
+        .select_common_type(&[left.oid(), right.oid()], txid)
+        .ok()?;
+    if common == left.oid() {
+        Some(left)
+    } else if common == right.oid() {
+        Some(right)
+    } else {
+        ColType::from_oid(common)
     }
-    if matches!(a, Text | Varchar | Bpchar) && matches!(b, Text | Varchar | Bpchar) {
-        return Some(Text);
-    }
-    let datetime_rank = |t: ColType| match t {
-        Date => Some(0),
-        Timestamp => Some(1),
-        Timestamptz => Some(2),
-        _ => None,
-    };
-    if let (Some(ra), Some(rb)) = (datetime_rank(a), datetime_rank(b)) {
-        return Some(if ra >= rb { a } else { b });
-    }
-    if matches!(a, Bit { .. }) && matches!(b, Bit { .. }) {
-        return Some(Bit { varying: true });
-    }
-    None
 }
 
 /// PostgreSQL's error for a trigger function read as a `FROM` source.
@@ -12606,6 +12640,7 @@ fn window_row<'r, 'a>(
     scope: &'r QueryScope<'a>,
     flat: &'r [Datum<'a>],
     offs: &'r [usize],
+    arena: &'a Arena,
 ) -> JoinRow<'r, 'a, 'a> {
     JoinRow {
         scope,
@@ -12615,6 +12650,7 @@ fn window_row<'r, 'a>(
         },
         rowids: &[],
         visible: scope.n,
+        arena,
     }
 }
 
@@ -18184,14 +18220,14 @@ fn project_row_skipping<'a>(
 }
 
 /// A star's column `entry` of `row`. A merged
-/// `USING` column is its first non-null side; a star never expands to a
-/// system column.
+/// `USING` column is its join alias variable's value; a star never expands
+/// to a system column.
 fn star_value<'a>(
     scope: &QueryScope,
     row: &JoinRow<'_, 'a, '_>,
     entry: ResolvedColumn,
 ) -> Result<Datum<'a>, SqlError> {
-    let value_of = |table: usize, column: usize| -> Result<Datum<'a>, SqlError> {
+    let mut value_of = |table: usize, column: usize| -> Result<Datum<'a>, SqlError> {
         let values = row.table_values(table).expect("bound");
         if values.is_empty() {
             return Ok(Datum::Null);
@@ -18200,15 +18236,7 @@ fn star_value<'a>(
     };
     match entry {
         ResolvedColumn::Table(table, column) => value_of(table, column),
-        ResolvedColumn::Merged(merged) => {
-            for &(table, column) in scope.merged[merged].parts {
-                let value = value_of(table, column)?;
-                if !value.is_null() {
-                    return Ok(value);
-                }
-            }
-            Ok(Datum::Null)
-        }
+        ResolvedColumn::Merged(merged) => scope.merged_value(merged, row.arena, &mut value_of),
         ResolvedColumn::TableOid(table) => Ok(row.table_oid(table).unwrap_or(Datum::Null)),
     }
 }
@@ -19640,7 +19668,8 @@ impl super::exec::ColTypeResolver for ScopeCols<'_, '_> {
             scope::ResolvedColumn::Table(table, column) => {
                 self.0.defs.get(table)?.columns.get(column)?.type_mod
             }
-            scope::ResolvedColumn::Merged(_) | scope::ResolvedColumn::TableOid(_) => -1,
+            scope::ResolvedColumn::Merged(merged) => self.0.merged[merged].type_mod,
+            scope::ResolvedColumn::TableOid(_) => -1,
         };
         Some(super::exec::StaticTypeMeta {
             ctype,
@@ -20249,7 +20278,19 @@ fn scope_column_metadata(
                 column.type_mod,
             )
         }
-        ResolvedColumn::Merged(_) | ResolvedColumn::TableOid(_) => (ctype.oid(), -1),
+        ResolvedColumn::Merged(merged) => {
+            let merged = &scope.merged[merged];
+            // Sides of one type keep it (an enum, composite or domain);
+            // `select_common_type` of others reads base types.
+            let &(table, column) = merged.parts.last().expect("a merged column has parts");
+            let left = scope_column_metadata(scope, merged.left, storage, txid)?.type_oid;
+            let right =
+                scope_column_metadata(scope, ResolvedColumn::Table(table, column), storage, txid)?
+                    .type_oid;
+            let type_oid = if left == right { left } else { ctype.oid() };
+            (type_oid, merged.type_mod)
+        }
+        ResolvedColumn::TableOid(_) => (ctype.oid(), -1),
     };
     Some(super::exec::StaticTypeMeta {
         ctype,
@@ -20269,7 +20310,8 @@ fn scope_column_type_mod(
         Ok(ResolvedColumn::Table(table, column)) => {
             scope.defs.get(table).expect("resolved").columns[column].type_mod
         }
-        Ok(ResolvedColumn::Merged(_) | ResolvedColumn::TableOid(_)) => -1,
+        Ok(ResolvedColumn::Merged(merged)) => scope.merged[merged].type_mod,
+        Ok(ResolvedColumn::TableOid(_)) => -1,
         Err(error)
             if matches!(
                 error.sqlstate.as_str(),
@@ -20761,6 +20803,7 @@ impl<'a> ReturningJoin<'a> {
             },
             rowids: self.rowids,
             visible: self.scope.n,
+            arena,
         })
     }
 }

@@ -1638,6 +1638,7 @@ fn subquery_outputs<'a>(
                 name: definition.columns[index].name.as_str(),
                 type_oid: None,
                 merged: None,
+                type_mod: -1,
             }
         })
         .map_err(|_| arena_full())?;
@@ -2679,6 +2680,7 @@ fn derived_relation_filter<'a>(
                 name: definition.columns[index].name.as_str(),
                 type_oid: None,
                 merged: None,
+                type_mod: -1,
             }
         })
         .map_err(|_| arena_full())?;
@@ -5923,7 +5925,7 @@ pub(super) fn plan_select<'a>(
     // A query's own `WITH` list follows the statement's rule
     // (`SS_process_ctes`) at every query level: a query run once is an
     // InitPlan of the query's top node, the others are inlined.
-    let (select, ctes) = query::expand_ctes_for_plan(statement, storage, txid, arena)?;
+    let (select, ctes) = query::expand_ctes_for_plan(statement, storage, txid, arena, outer)?;
     let prior =
         SUBPLAN_RELATIONS.with(|planned| planned.replace(planned.get() || !ctes.is_empty()));
     let plan = plan_ctes(storage, txid, ctes, outer, block, arena).and_then(|ctes| {
@@ -8420,6 +8422,7 @@ fn plan_pulled_select<'a>(
                                     .alloc_slice_with(outputs.len(), |index| {
                                         crate::sql::catalog::deparse::Column {
                                             merged: None,
+                                            type_mod: -1,
                                             ..outputs[index]
                                         }
                                     })
@@ -8455,6 +8458,7 @@ fn plan_pulled_select<'a>(
                                                 name: definition.columns[index].name.as_str(),
                                                 type_oid: None,
                                                 merged: None,
+                                                type_mod: -1,
                                             }
                                         })
                                         .map_err(|_| arena_full())?,
@@ -11122,6 +11126,7 @@ fn key_relations<'a>(
                 name: definition.columns[index].name.as_str(),
                 type_oid: None,
                 merged: None,
+                type_mod: -1,
             })
             .map_err(|_| arena_full())?;
         if values {
@@ -14190,6 +14195,7 @@ fn plan_merge<'a, 'e>(
                         name: definition.columns[index].name.as_str(),
                         type_oid: None,
                         merged: None,
+                        type_mod: -1,
                     }
                 })
                 .map_err(|_| arena_full())?;
@@ -14235,6 +14241,7 @@ fn plan_merge<'a, 'e>(
                         name: definition.columns[index].name.as_str(),
                         type_oid: None,
                         merged: None,
+                        type_mod: -1,
                     }
                 })
                 .map_err(|_| arena_full())?;
@@ -14275,6 +14282,7 @@ fn plan_merge<'a, 'e>(
                 name: member[index].name.as_str(),
                 type_oid: None,
                 merged: None,
+                type_mod: -1,
             })
             .map_err(|_| arena_full())?;
         *slot = crate::sql::catalog::deparse::Joined {
@@ -16253,7 +16261,7 @@ fn plan_folded_statement<'a>(
                 };
                 return plan_select(storage, txid, select, None, block, arena);
             }
-            let (select, ctes) = query::expand_ctes_for_plan(select, storage, txid, arena)?;
+            let (select, ctes) = query::expand_ctes_for_plan(select, storage, txid, arena, None)?;
             let prior = SUBPLAN_RELATIONS.with(|planned| planned.replace(!ctes.is_empty()));
             let plan = plan_ctes(storage, txid, ctes, None, block, arena).and_then(|ctes| {
                 plan_select_with_ctes(storage, txid, select, ctes, None, block, arena)
@@ -16265,7 +16273,8 @@ fn plan_folded_statement<'a>(
             // The statement's `WITH` queries PostgreSQL runs once are
             // InitPlans of its top node (`SS_process_ctes`).
             let wrapper = query::wrap_set_tree_with(set_query.with, set_query.body, arena)?;
-            let (expanded, ctes) = query::expand_ctes_for_plan(wrapper, storage, txid, arena)?;
+            let (expanded, ctes) =
+                query::expand_ctes_for_plan(wrapper, storage, txid, arena, None)?;
             let planned = SetQuery {
                 with: &[],
                 body: expanded.set_body.expect("the wrapper keeps its set body"),

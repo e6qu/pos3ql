@@ -388,7 +388,8 @@ pub(crate) fn with_joined_from_row<'a, 'r, R>(
     let order = arena
         .alloc_slice_with(scope.n, |table| table)
         .map_err(|_| arena_full())?;
-    let sources = super::materialize::sources_row(&scope, sources.bound, order, sources.rowids);
+    let sources =
+        super::materialize::sources_row(&scope, sources.bound, order, sources.rowids, arena);
     if let Some(matched_row) = matched_row {
         *matched_row.values = super::detached_join_values(&sources, arena, matched_row.arena)?;
     }

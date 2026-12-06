@@ -191,6 +191,9 @@ pub(crate) enum Columns<'s> {
 pub(crate) struct Column<'s> {
     pub name: &'s str,
     pub type_oid: Option<i32>,
+    /// The column's type modifier, -1 when it has none or is not tracked
+    /// (an expression's).
+    pub type_mod: i32,
     /// A join's merged `USING` column, printed as the input column it reads
     /// (`None` qualifier: a `FULL` join's, printed unqualified).
     pub merged: Option<(Option<&'s str>, &'s str)>,
@@ -612,8 +615,8 @@ fn numeric_rank(type_oid: i32) -> Option<u8> {
     })
 }
 
-/// `select_common_type` of two typed inputs: the numeric category's
-/// preferred direction, and `text` over the other string types.
+/// The result type of a cross-type arithmetic operator on two numeric
+/// types: the wider one.
 fn common_type(current: i32, next: i32) -> i32 {
     let rank = |type_oid: i32| match type_oid {
         oid::INT2 => Some(1),
@@ -626,7 +629,6 @@ fn common_type(current: i32, next: i32) -> i32 {
     };
     match (rank(current), rank(next)) {
         (Some(have), Some(found)) if found > have => next,
-        _ if next == oid::TEXT && matches!(current, oid::VARCHAR | oid::BPCHAR) => next,
         _ => current,
     }
 }
@@ -1039,6 +1041,26 @@ impl Context<'_> {
                 ..
             } => match sql_value_function(name) {
                 Some((_, result)) => Some(result),
+                // NULLIF returns its first argument as the resolved `=`
+                // operator reads it (`nullif(char, text)` is `text`).
+                None if *name == "nullif" && args.len() == 2 => {
+                    let (Some(left), Some(right)) =
+                        (self.type_of(args[0])?, self.type_of(args[1])?)
+                    else {
+                        return Ok(None);
+                    };
+                    if left == right {
+                        Some(left)
+                    } else if left < crate::storage::FIRST_NORMAL_OBJECT_ID
+                        && right < crate::storage::FIRST_NORMAL_OBJECT_ID
+                    {
+                        crate::sql::catalog::builtin_nullif_input_oids(left, right)
+                            .ok()
+                            .map(|(left, _)| left)
+                    } else {
+                        None
+                    }
+                }
                 None if is_conditional(name) => {
                     let mut found: Option<i32> = None;
                     let mut same = true;
@@ -1065,7 +1087,13 @@ impl Context<'_> {
                             };
                             found = Some(match found {
                                 None => argument,
-                                Some(current) => common_type(current, argument),
+                                Some(current) => match self
+                                    .storage
+                                    .select_common_type(&[current, argument], self.txid)
+                                {
+                                    Ok(common) => common,
+                                    Err(_) => return Ok(None),
+                                },
                             });
                         }
                     }

@@ -3631,6 +3631,11 @@ pub(crate) struct DeferredCteQuery<'a> {
     /// The query calls a volatile function, so running it again to reach
     /// rows past an earlier run would evaluate its first rows twice.
     pub volatile: bool,
+    /// The query reads columns of the query levels around the subquery
+    /// whose `WITH` clause holds it, as PostgreSQL's CTE plan takes their
+    /// values as parameters: it runs with its reader's enclosing row, and
+    /// again for each new query level its readers start.
+    pub correlated: bool,
     /// Zero until read, then the address of the persistent store its readers
     /// share (`DeferredCteStore`).
     pub rows: &'a core::sync::atomic::AtomicUsize,
@@ -3749,6 +3754,16 @@ impl Expr<'_> {
 }
 
 impl<'a> MaterializedCte<'a> {
+    /// The query of a `WITH` query that reads the levels around the
+    /// subquery holding it, which its readers run with their enclosing row.
+    pub(crate) fn correlated_query(&self) -> Option<&'a SetTree<'a>> {
+        match self.source {
+            MaterializedCteSource::Deferred(query) if query.correlated => Some(query.tree),
+            MaterializedCteSource::Recursive(query) => query.correlated_terms(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn rows(&self) -> &'a [&'a [u8]] {
         match self.source {
             MaterializedCteSource::Inline(rows) => rows,

@@ -20,8 +20,8 @@ use crate::storage::{
 use crate::util::StackStr;
 
 use super::{
-    Chained, arena_full, collect_aggs, collect_windows, common_using_type, select_into_rows,
-    table_func_def, table_func_def_outer, table_func_rows_outer,
+    Chained, arena_full, collect_aggs, collect_windows, select_into_rows, table_func_def,
+    table_func_def_outer, table_func_rows_outer, using_common_type,
 };
 
 fn catalog_scan(
@@ -415,9 +415,8 @@ fn validate_table_sample<'a>(
 }
 
 /// A `USING`/NATURAL join output column: the merged sides in join order. Its
-/// value is PostgreSQL's join output variable (`buildMergedJoinVar`): the
-/// left side's for an inner or left join, the right side's for a right
-/// join, and their `COALESCE` for a full join.
+/// value is PostgreSQL's join output variable (`buildMergedJoinVar`), each
+/// side read at the merged type: see [`MergedSource`].
 #[derive(Clone, Copy)]
 pub struct MergedColumn<'d> {
     pub name: &'d str,
@@ -426,13 +425,43 @@ pub struct MergedColumn<'d> {
     pub left: ResolvedColumn,
     /// The merging join's kind.
     pub kind: crate::sql::ast::JoinKind,
+    /// The side or sides the join alias variable reads.
+    pub source: MergedSource,
     /// The columns PostgreSQL's planner reads for the merged column's join
-    /// alias variable (`flatten_join_alias_vars`): the left side's for an
-    /// inner or left join, the right side's for a right join, both for a
-    /// full join, whose alias is their `COALESCE`.
+    /// alias variable (`flatten_join_alias_vars`): those of `source`.
     pub vars: &'d [(usize, usize)],
-    /// The merged column's type: the common type of the contributors.
+    /// The merged column's type: `select_common_type` of the left side's
+    /// type, then the right one's.
     pub ctype: ColType,
+    /// `select_common_typmod`: the sides' modifier when both are of the
+    /// merged type with the same modifier, else -1.
+    pub type_mod: i32,
+}
+
+/// The side a merged column's join alias variable reads, as
+/// `buildMergedJoinVar` picks it: a left join's left side, a right join's
+/// right side, a full join's `COALESCE` of both, and an inner join's side
+/// that needs no coercion to the merged type and modifier (the left one
+/// when both or neither do).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum MergedSource {
+    Left,
+    Right,
+    Coalesce,
+}
+
+impl MergedColumn<'_> {
+    /// An unused slot of a scope's merged-column table.
+    const EMPTY: MergedColumn<'static> = MergedColumn {
+        name: "",
+        parts: &[],
+        left: ResolvedColumn::Table(0, 0),
+        kind: crate::sql::ast::JoinKind::Inner,
+        source: MergedSource::Left,
+        vars: &[],
+        ctype: ColType::Bool,
+        type_mod: -1,
+    };
 }
 
 #[derive(Clone, Copy)]
@@ -454,6 +483,9 @@ pub enum ResolvedColumn {
     Merged(usize),
     TableOid(usize),
 }
+
+/// Scopes built so far, numbering each.
+static SCOPE_BUILDS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 pub(crate) fn materialized_definition<'a>(
     storage: &Storage,
@@ -668,6 +700,9 @@ pub struct QueryScope<'d> {
     /// runs it as it reads (`derived` holds an empty placeholder), so a
     /// reader that stops early leaves the query's later rows unrun.
     pub(crate) lazy_ctes: &'d mut [Option<LazyCte<'d>>],
+    /// This scope's identity among every scope built, by which a correlated
+    /// `WITH` query its FROM items read runs once for it.
+    build: u64,
     /// A parenthesized join whose query has not run (`derived` holds an
     /// empty placeholder): the join search runs its members instead, and
     /// any other plan runs it first ([`QueryScope::run_deferred_joins`]).
@@ -768,6 +803,29 @@ pub(crate) struct ScopeMember<'d> {
     relation: Option<(&'d str, &'d str)>,
     aliased: bool,
     scalar: bool,
+}
+
+/// Pushes the names of the range-table entries parenthesized join `table`
+/// holds, at any depth: each is out of reach behind an alias, so naming it
+/// is PostgreSQL's `invalid reference` (`errorMissingRTE`). A `USING ...
+/// AS` alias is no range-table entry; naming it hidden is a missing one.
+fn push_hidden_members<'a>(
+    table: &TableRef<'a>,
+    hidden: &mut ArenaList<'a, &'a str>,
+) -> Result<(), SqlError> {
+    let Some(members) = table.join_members else {
+        return Ok(());
+    };
+    for member in members.iter().filter(|member| !member.using_alias) {
+        hidden.push(member.name).map_err(|_| arena_full())?;
+    }
+    if let Some(inner) = table.subquery.and_then(|body| body.from.as_ref()) {
+        for item in core::iter::once(&inner.base).chain(inner.joins.iter().map(|join| &join.table))
+        {
+            push_hidden_members(item, hidden)?;
+        }
+    }
+    Ok(())
 }
 
 /// PostgreSQL's error for a FROM item that exists but is out of reach: an
@@ -1646,14 +1704,7 @@ impl<'d> QueryScope<'d> {
             .alloc_slice_with(table_count, |_| None)
             .map_err(|_| arena_full())?;
         let merged = arena
-            .alloc_slice_with(0, |_| MergedColumn {
-                name: "",
-                parts: &[],
-                left: ResolvedColumn::Table(0, 0),
-                kind: crate::sql::ast::JoinKind::Inner,
-                vars: &[],
-                ctype: ColType::Bool,
-            })
+            .alloc_slice_with(0, |_| MergedColumn::EMPTY)
             .map_err(|_| arena_full())?;
         let output = arena
             .alloc_slice_with(0, |_| ResolvedColumn::Table(0, 0))
@@ -1682,6 +1733,7 @@ impl<'d> QueryScope<'d> {
             external_runs,
             foreign_streams,
             lazy_ctes,
+            build: SCOPE_BUILDS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1,
             deferred_joins,
             defer_joins: false,
             comparison_collations: crate::sql::eval::ComparisonCollations::new(),
@@ -1909,9 +1961,7 @@ impl<'d> QueryScope<'d> {
         for name in self.hidden_members {
             hidden.push(*name).map_err(|_| arena_full())?;
         }
-        for member in members {
-            hidden.push(member.name).map_err(|_| arena_full())?;
-        }
+        push_hidden_members(tref, &mut hidden)?;
         self.hidden_members = hidden.as_slice();
         let sub = tref
             .subquery
@@ -2222,7 +2272,7 @@ impl<'d> QueryScope<'d> {
         )?;
         scope.sole_source = false;
         for (index, j) in from.joins.iter().enumerate() {
-            scope.merge_left_of(from, index, arena)?;
+            scope.merge_left_of(storage, txid, from, index, arena)?;
             scope.right_of_outer_join = j.kind.is_right_or_full();
             scope.add_exec(
                 storage,
@@ -2240,7 +2290,7 @@ impl<'d> QueryScope<'d> {
         scope.defer_joins = false;
         scope.consumer = None;
         scope.check_join_conditions(from, outer, None)?;
-        scope.build_merges(from, arena, Some(arena))?;
+        scope.build_merges(storage, txid, from, arena, Some(arena))?;
         scope.name_repeated_columns(arena)?;
         Ok(scope)
     }
@@ -2470,6 +2520,18 @@ impl<'d> QueryScope<'d> {
         self.names[self.n] = exposed;
         self.defs.set_arena(self.n, def_reference);
         let materialize = read.is_some();
+        // A correlated `WITH` query runs again for each scope reading it.
+        if materialize {
+            match m.source {
+                crate::sql::ast::MaterializedCteSource::Deferred(query) if query.correlated => {
+                    super::restart_correlated_cte(query, self.build, arena)?;
+                }
+                crate::sql::ast::MaterializedCteSource::Recursive(query) => {
+                    query.restart(self.build);
+                }
+                _ => {}
+            }
+        }
         let lazy = match m.source {
             crate::sql::ast::MaterializedCteSource::Recursive(query) => {
                 Some(LazyCte::Recursive(query))
@@ -2888,13 +2950,13 @@ impl<'d> QueryScope<'d> {
         scope.add_schema(storage, &from.base, txid, arena, outer)?;
         scope.lateral_from = lateral_from;
         for (index, j) in from.joins.iter().enumerate() {
-            scope.merge_left_of(from, index, arena)?;
+            scope.merge_left_of(storage, txid, from, index, arena)?;
             scope.right_of_outer_join = j.kind.is_right_or_full();
             scope.add_schema(storage, &j.table, txid, arena, outer)?;
         }
         scope.right_of_outer_join = false;
         scope.check_join_conditions(from, outer, None)?;
-        scope.build_merges(from, arena, join_conditions.then_some(arena))?;
+        scope.build_merges(storage, txid, from, arena, join_conditions.then_some(arena))?;
         scope.name_repeated_columns(arena)?;
         Ok(scope)
     }
@@ -3565,6 +3627,8 @@ impl<'d> QueryScope<'d> {
     /// joins to its left, so those merges must exist while it is typed.
     fn merge_left_of(
         &mut self,
+        storage: &Storage,
+        txid: u32,
         from: &FromClause<'d>,
         index: usize,
         arena: &'d Arena,
@@ -3579,13 +3643,15 @@ impl<'d> QueryScope<'d> {
                 base: from.base,
                 joins: &from.joins[..index],
             };
-            self.build_merges(&left, arena, None)?;
+            self.build_merges(storage, txid, &left, arena, None)?;
         }
         Ok(())
     }
 
     fn build_merges(
         &mut self,
+        storage: &Storage,
+        txid: u32,
         from: &FromClause<'d>,
         scratch_arena: &'d Arena,
         expression_arena: Option<&'d Arena>,
@@ -3608,14 +3674,7 @@ impl<'d> QueryScope<'d> {
             })
             .sum();
         self.merged = scratch_arena
-            .alloc_slice_with(merged_capacity, |_| MergedColumn {
-                name: "",
-                parts: &[],
-                left: ResolvedColumn::Table(0, 0),
-                kind: crate::sql::ast::JoinKind::Inner,
-                vars: &[],
-                ctype: ColType::Bool,
-            })
+            .alloc_slice_with(merged_capacity, |_| MergedColumn::EMPTY)
             .map_err(|_| arena_full())?;
         // Built again once every item is described, after an earlier pass
         // for a LATERAL item over the joins to its left.
@@ -3709,15 +3768,60 @@ impl<'d> QueryScope<'d> {
                 };
                 let left_type = self.output_type(left);
                 let right_type = right_def.columns[right_c].ctype;
-                let Some(ctype) = common_using_type(left_type, right_type) else {
-                    // PostgreSQL fails resolving the merged column's `=`
-                    // operator at parse time, even over empty tables.
-                    return Err(sql_err!(
+                // PostgreSQL fails resolving the merged column's `=`
+                // operator at parse time, even over empty tables; with no
+                // user-defined `=` only a built-in one can answer.
+                let missing_equality = || {
+                    crate::sql::error_position::missing_binary_operator(sql_err!(
                         sqlstate::UNDEFINED_FUNCTION,
                         "operator does not exist: {} = {}",
                         left_type.name(),
                         right_type.name()
-                    ));
+                    ))
+                };
+                // Built-in operand types resolve `=` as `NULLIF` does, through
+                // `pg_operator`'s rows (`point` has none); others by their
+                // comparison rules.
+                let operands = [left_type.oid(), right_type.oid()];
+                let builtin = operands.iter().all(|&operand| {
+                    operand < crate::storage::FIRST_NORMAL_OBJECT_ID
+                        && operand != crate::sql::types::oid::RECORD
+                });
+                if !storage.has_visible_operator_named("=", txid)
+                    && (crate::sql::exec::builtin_binary_type(
+                        &BinaryOp::Eq,
+                        operands[0],
+                        operands[1],
+                    )
+                    .is_err()
+                        || (builtin
+                            && crate::sql::catalog::builtin_nullif_input_oids(
+                                operands[0],
+                                operands[1],
+                            )
+                            .is_err()))
+                {
+                    return Err(missing_equality());
+                }
+                let Some(ctype) = using_common_type(storage, txid, left_type, right_type) else {
+                    return Err(missing_equality());
+                };
+                let left_type_mod = self.output_type_mod(left);
+                let right_type_mod = right_def.columns[right_c].type_mod;
+                let type_mod =
+                    if left_type == ctype && right_type == ctype && left_type_mod == right_type_mod
+                    {
+                        left_type_mod
+                    } else {
+                        -1
+                    };
+                let source = match join.kind {
+                    crate::sql::ast::JoinKind::Left => MergedSource::Left,
+                    crate::sql::ast::JoinKind::Right => MergedSource::Right,
+                    crate::sql::ast::JoinKind::Full => MergedSource::Coalesce,
+                    _ if left_type == ctype && left_type_mod == type_mod => MergedSource::Left,
+                    _ if right_type == ctype && right_type_mod == type_mod => MergedSource::Right,
+                    _ => MergedSource::Left,
                 };
                 let (first_part, prior_parts) = match left {
                     ResolvedColumn::Table(t, c) => (Some((t, c)), &[][..]),
@@ -3741,29 +3845,23 @@ impl<'d> QueryScope<'d> {
                     )
                     .map_err(|_| arena_full())?;
                 let left_vars: &[(usize, usize)] = match left {
-                    ResolvedColumn::Table(..) => core::slice::from_ref(
+                    ResolvedColumn::Merged(m) => self.merged[m].vars,
+                    _ => core::slice::from_ref(
                         first_part
                             .as_ref()
                             .expect("a table column is the first part"),
                     ),
-                    _ => {
-                        self.merged[match left {
-                            ResolvedColumn::Merged(m) => m,
-                            _ => unreachable!("checked above"),
-                        }]
-                        .vars
-                    }
                 };
                 let right_var = (right_t, right_c);
                 let vars = scratch_arena
                     .alloc_slice_with(
-                        match join.kind {
-                            crate::sql::ast::JoinKind::Right => 1,
-                            crate::sql::ast::JoinKind::Full => left_vars.len() + 1,
-                            _ => left_vars.len(),
+                        match source {
+                            MergedSource::Left => left_vars.len(),
+                            MergedSource::Right => 1,
+                            MergedSource::Coalesce => left_vars.len() + 1,
                         },
-                        |index| match join.kind {
-                            crate::sql::ast::JoinKind::Right => right_var,
+                        |index| match source {
+                            MergedSource::Right => right_var,
                             _ => left_vars.get(index).copied().unwrap_or(right_var),
                         },
                     )
@@ -3773,8 +3871,10 @@ impl<'d> QueryScope<'d> {
                     parts,
                     left,
                     kind: join.kind,
+                    source,
                     vars,
                     ctype,
+                    type_mod,
                 };
                 self.merged[self.n_merged] = merge;
                 self.n_merged += 1;
@@ -3875,6 +3975,15 @@ impl<'d> QueryScope<'d> {
             ResolvedColumn::Table(t, c) => self.defs.get(t).expect("resolved").columns[c].ctype,
             ResolvedColumn::Merged(m) => self.merged[m].ctype,
             ResolvedColumn::TableOid(_) => ColType::Oid,
+        }
+    }
+
+    /// The type modifier of a join-tree output column.
+    pub(crate) fn output_type_mod(&self, entry: ResolvedColumn) -> i32 {
+        match entry {
+            ResolvedColumn::Table(t, c) => self.defs.get(t).expect("resolved").columns[c].type_mod,
+            ResolvedColumn::Merged(m) => self.merged[m].type_mod,
+            ResolvedColumn::TableOid(_) => -1,
         }
     }
 
@@ -4030,10 +4139,49 @@ impl<'d> QueryScope<'d> {
         }
     }
 
+    /// The value of merged column `merged` in a joined row, as its join
+    /// alias variable ([`Self::merged_expression`]) evaluates: the side or
+    /// sides [`MergedSource`] names, each converted to the merged type.
+    /// `value` reads a table column; `arena` holds converted values.
+    pub(crate) fn merged_value<'v>(
+        &self,
+        merged: usize,
+        arena: &'v Arena,
+        value: &mut dyn FnMut(usize, usize) -> Result<Datum<'v>, SqlError>,
+    ) -> Result<Datum<'v>, SqlError> {
+        let mc = &self.merged[merged];
+        let &(right_table, right_column) = mc.parts.last().expect("a merged column has parts");
+        let mut side = |entry: ResolvedColumn| -> Result<Datum<'v>, SqlError> {
+            let datum = match entry {
+                ResolvedColumn::Table(table, index) => value(table, index)?,
+                ResolvedColumn::Merged(lower) => self.merged_value(lower, arena, value)?,
+                ResolvedColumn::TableOid(_) => {
+                    return Err(sql_err!(
+                        sqlstate::INTERNAL_ERROR,
+                        "a join's output has a system column"
+                    ));
+                }
+            };
+            if datum.is_null() || self.output_type(entry) == mc.ctype {
+                return Ok(datum);
+            }
+            crate::sql::eval::cast_to(datum, mc.ctype, arena)
+        };
+        let right = ResolvedColumn::Table(right_table, right_column);
+        match mc.source {
+            MergedSource::Left => side(mc.left),
+            MergedSource::Right => side(right),
+            MergedSource::Coalesce => match side(mc.left)? {
+                Datum::Null => side(right),
+                left => Ok(left),
+            },
+        }
+    }
+
     /// Merged column `merged` as PostgreSQL's join alias variable
-    /// (`buildMergedJoinVar`): a full join's `COALESCE` of its sides,
-    /// another join's left side (a right join's right side), each side
-    /// coerced to the merged type. `column` builds a table column.
+    /// (`buildMergedJoinVar`): the side or sides [`MergedSource`] names,
+    /// each coerced to the merged type, a full join's in a `COALESCE`.
+    /// `column` builds a table column.
     fn merged_expression<'a>(
         &self,
         merged: usize,
@@ -4068,10 +4216,10 @@ impl<'d> QueryScope<'d> {
                 .map_err(|_| arena_full())?)
         };
         let right = ResolvedColumn::Table(right_table, right_column);
-        match mc.kind {
-            crate::sql::ast::JoinKind::Right => return side(right),
-            crate::sql::ast::JoinKind::Full => {}
-            _ => return side(mc.left),
+        match mc.source {
+            MergedSource::Left => return side(mc.left),
+            MergedSource::Right => return side(right),
+            MergedSource::Coalesce => {}
         }
         let args = arena
             .alloc_slice_copy(&[side(mc.left)?, side(right)?])

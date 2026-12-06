@@ -451,7 +451,7 @@ fn run(
                 progress += 1;
                 checkpointer.block_reads().statement_progressed(owner);
                 let row = pull
-                    .with_row(&scope, |row| {
+                    .with_row(&scope, &arena, |row| {
                         let mut shown = Vec::new();
                         for item in statement.items {
                             let crate::sql::ast::SelectItem::Expr { expression, .. } = item else {

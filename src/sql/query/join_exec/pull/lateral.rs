@@ -85,6 +85,7 @@ impl<'a> Step<'_, '_, 'a> {
             },
             rowids: &[],
             visible: cx.scope.n,
+            arena: cx.arena,
         };
         let _block = instrument::enter_block(self.block.child(scan_segment(table)));
         if !record.projecting {
@@ -110,7 +111,7 @@ impl<'a> Step<'_, '_, 'a> {
             record.projecting = true;
         }
         let mut values = [Datum::Null; crate::sql::query::MAX_PROJ];
-        let row = node.row();
+        let row = node.row(cx.arena);
         let width = crate::sql::query::project_row(
             relation.select.items,
             row.scope,

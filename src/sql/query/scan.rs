@@ -1410,6 +1410,12 @@ fn pax_column_demand_bounded(
                 }
             }
         }
+        // A correlated `WITH` query runs with its reader's row.
+        if let Some(tree) = table.cte.and_then(|cte| cte.correlated_query())
+            && !collect_set(tree, scope, columns)
+        {
+            return false;
+        }
         table
             .subquery
             .is_none_or(|select| collect_select(select, scope, columns))
@@ -5135,6 +5141,8 @@ pub struct JoinRow<'s, 'v, 'd> {
     /// Names resolve over the first `visible` FROM items. A `LATERAL` item's
     /// body sees only the items to its left, not its own or later columns.
     pub(crate) visible: usize,
+    /// Holds a merged `USING` column's side converted to the merged type.
+    pub(crate) arena: &'v Arena,
 }
 
 impl<'s, 'v> JoinRow<'s, 'v, '_> {
@@ -5265,24 +5273,20 @@ impl<'v> JoinRow<'_, 'v, '_> {
     }
 
     /// The value of one join-tree output column: a merged USING column is its
-    /// first non-null contributor.
-    pub(crate) fn output_value(&self, entry: ResolvedColumn) -> Datum<'v> {
-        let one = |(table, column): (usize, usize)| {
-            self.table_values(table)
+    /// join alias variable's ([`QueryScope::merged_value`]).
+    pub(crate) fn output_value(&self, entry: ResolvedColumn) -> Result<Datum<'v>, SqlError> {
+        let mut one = |table: usize, column: usize| {
+            Ok(self
+                .table_values(table)
                 .and_then(|values| values.get(column))
                 .copied()
-                .unwrap_or(Datum::Null)
+                .unwrap_or(Datum::Null))
         };
         match entry {
-            ResolvedColumn::Table(table, column) => one((table, column)),
-            ResolvedColumn::Merged(merged) => self.scope.merged[merged]
-                .parts
-                .iter()
-                .map(|&part| one(part))
-                .find(|value| !value.is_null())
-                .unwrap_or(Datum::Null),
+            ResolvedColumn::Table(table, column) => one(table, column),
+            ResolvedColumn::Merged(merged) => self.scope.merged_value(merged, self.arena, &mut one),
             // Star expansion and join outputs never hold a system column.
-            ResolvedColumn::TableOid(table) => self.table_oid(table).unwrap_or(Datum::Null),
+            ResolvedColumn::TableOid(table) => Ok(self.table_oid(table).unwrap_or(Datum::Null)),
         }
     }
 }
@@ -5373,7 +5377,7 @@ impl<'v> ColumnLookup<'v> for JoinRow<'_, 'v, '_> {
         qualifier: Option<&str>,
         name: &str,
     ) -> Result<Datum<'v>, SqlError> {
-        let one = |t: usize, c: usize| match self.table_values(t) {
+        let mut one = |t: usize, c: usize| match self.table_values(t) {
             // Empty slice = LEFT-join null row.
             Some([]) => Ok(Datum::Null),
             Some(vals) => Ok(vals[c]),
@@ -5386,17 +5390,7 @@ impl<'v> ColumnLookup<'v> for JoinRow<'_, 'v, '_> {
         match self.visible_column(qualifier, name)? {
             ResolvedColumn::Table(t, c) => one(t, c),
             ResolvedColumn::TableOid(t) => self.table_oid(t),
-            // Merged USING/NATURAL column: the first non-null contributor.
-            ResolvedColumn::Merged(m) => {
-                let mc = &self.scope.merged[m];
-                for &(t, c) in mc.parts {
-                    let v = one(t, c)?;
-                    if !v.is_null() {
-                        return Ok(v);
-                    }
-                }
-                Ok(Datum::Null)
-            }
+            ResolvedColumn::Merged(m) => self.scope.merged_value(m, self.arena, &mut one),
         }
     }
 
@@ -9470,6 +9464,7 @@ fn scan_source_mode<'a>(
             },
             rowids: &bound_rowids[..scope.n],
             visible: scope.n,
+            arena,
         })
     }
 

@@ -2634,8 +2634,15 @@ fn table_ref_has_outer_ref<'a>(
             }
         }
     }
-    let Some(select) = table.subquery else {
-        return Ok(false);
+    // A correlated `WITH` query reads the levels around its reader.
+    let select = match (
+        table.subquery,
+        table.cte.and_then(|cte| cte.correlated_query()),
+    ) {
+        (Some(select), _) => select,
+        (None, Some(SetTree::Select(select))) => *select,
+        (None, Some(tree)) => super::wrap_set_tree_with(&[], tree, arena)?,
+        (None, None) => return Ok(false),
     };
     let scope = select
         .from

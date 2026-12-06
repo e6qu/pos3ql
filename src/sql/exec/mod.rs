@@ -97761,7 +97761,10 @@ fn emit_projected<Definition0: crate::storage::DefinitionBacking>(
             SelectItem::Wildcard(_) => {
                 if let Some(joined) = &joined_row {
                     for index in 0..joined.scope.star_columns() {
-                        projected[n] = joined.output_value(joined.scope.star_entry(index));
+                        projected[n] = match joined.output_value(joined.scope.star_entry(index)) {
+                            Ok(value) => value,
+                            Err(error) => return Ok(Err(error)),
+                        };
                         n += 1;
                     }
                 } else {
@@ -97781,7 +97784,10 @@ fn emit_projected<Definition0: crate::storage::DefinitionBacking>(
                 };
                 for index in 0..width {
                     projected[n] = match joined.scope.qualified_star_entry(q, index) {
-                        Ok(entry) => joined.output_value(entry),
+                        Ok(entry) => match joined.output_value(entry) {
+                            Ok(value) => value,
+                            Err(error) => return Ok(Err(error)),
+                        },
                         Err(error) => return Ok(Err(error)),
                     };
                     n += 1;

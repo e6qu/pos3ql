@@ -37,7 +37,7 @@
 //! closes when it ends, is rescanned or the reader finishes.
 
 use super::*;
-use crate::mem::arena::ArenaMark;
+use crate::mem::arena::{Arena, ArenaMark};
 use crate::mem::lease_pool::{LeaseError, LeasePool, MutableSlice};
 use crate::storage::{CursorScratch, RowCursorBuffers};
 use core::borrow::Borrow;
@@ -1244,19 +1244,24 @@ impl<'a, M: Borrow<ModeledJoin<'a>>> ModeledPull<'a, M> {
     }
 
     /// The current joined row over `written`, its values in the arena.
-    pub(super) fn row<'s>(&'s self, written: &'s QueryScope<'a>) -> JoinRow<'s, 'a, 'a> {
+    pub(super) fn row<'s>(
+        &'s self,
+        written: &'s QueryScope<'a>,
+        arena: &'a Arena,
+    ) -> JoinRow<'s, 'a, 'a> {
         debug_assert!(self.current);
-        self.output.row(self.model.borrow(), written)
+        self.output.row(self.model.borrow(), written, arena)
     }
 
     /// The current joined row over `written`.
     pub(crate) fn with_row<'work, R>(
         &'work self,
         written: &'work QueryScope<'a>,
+        work: &'work Arena,
         each: impl FnOnce(&JoinRow<'_, 'work, '_>) -> Result<R, SqlError>,
     ) -> Result<R, SqlError> {
         debug_assert!(self.current);
-        each(&self.output.row(self.model.borrow(), written))
+        each(&self.output.row(self.model.borrow(), written, work))
     }
 }
 
@@ -1700,6 +1705,7 @@ impl<'a> Step<'_, '_, 'a> {
                 values: JoinRowValues::Flat { values, offsets },
                 rowids: &[],
                 visible: cx.scope.n,
+                arena: cx.arena,
             };
             let _block = instrument::enter_block(self.block.child(scan_segment(rel)));
             super::super::select_into_rows(
@@ -1784,6 +1790,7 @@ impl<'a> Step<'_, '_, 'a> {
                 },
                 rowids: &[],
                 visible: cx.scope.n,
+                arena: cx.arena,
             };
             Some(&outer_row)
         } else {
@@ -1813,7 +1820,7 @@ impl<'a> Step<'_, '_, 'a> {
                 .alloc_slice_with(columns.len() + cx.model.expressions.len(), |_| Datum::Null)
                 .map_err(|_| arena_full())?;
             values[..columns.len()].copy_from_slice(columns);
-            let row = node.row();
+            let row = node.row(cx.arena);
             for (at, expression) in cx.model.expressions.iter().enumerate() {
                 if expression.of(rel) {
                     values[columns.len() + at] = crate::sql::eval::eval_full(

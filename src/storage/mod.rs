@@ -41740,6 +41740,26 @@ impl Storage {
             .then(|| (pending.identity, pending.prepared_keys.clone()))
     }
 
+    /// Drops the index hashes prepared for `transaction`'s newest version of
+    /// `rowid`, so the next preparation evaluates its keys again: an
+    /// evaluation that read a placeholder for a routine the engine had not
+    /// run yet prepared hashes of the wrong keys.
+    pub(crate) fn discard_prepared_row_keys(&self, table: usize, rowid: u64, transaction: u32) {
+        let (mut versions, rows) = row_ownership::acquire(|| {
+            Ok((
+                self.row_versions.try_write_for_batch()?,
+                self.tables[table].rows.try_read_for_batch()?,
+            ))
+        });
+        let Some(slot) = rows.get(&rowid).and_then(|state| state.pending.tail) else {
+            return;
+        };
+        let pending = &mut versions.pending_row_versions[slot];
+        if pending.change.txid == transaction {
+            pending.prepared_keys = None;
+        }
+    }
+
     /// Freeze each final pending row's index hashes before durability. Retried
     /// commits reuse the same owned result while row and binding identities match.
     pub(crate) fn prepare_commit_row_keys(

@@ -425,10 +425,12 @@ struct PendingRowRead {
 }
 
 impl Storage {
-    /// Visits the newest pending change of each row whose pending versions
-    /// may hold `signature`'s key with `hash` (see
-    /// [`Storage::for_each_pending_key_row`]): every row whose newest image
-    /// holds that key is visited. A unique check compares only these rows.
+    /// Visits the newest pending change of each row whose newest pending
+    /// version holds `signature`'s key with `hash` (see
+    /// [`Storage::for_each_pending_key_row`]); a row whose entry belongs only
+    /// to an older version is skipped. A unique check compares only these
+    /// rows, and only their key: an image outside a partial index's predicate
+    /// holds no entry.
     pub(crate) fn for_each_pending_key_change(
         &self,
         signature: &super::PendingKeySignature,
@@ -439,6 +441,9 @@ impl Storage {
         let table = signature.table();
         let target = self.metadata_walk_target(table);
         self.for_each_pending_key_row(signature, transaction, hash, &mut |rowid| {
+            if !self.newest_pending_holds_key(signature, rowid, hash) {
+                return Ok(core::ops::ControlFlow::Continue(()));
+            }
             let Some(state) = self.capture_resident_row_metadata(target, rowid)? else {
                 return Ok(core::ops::ControlFlow::Continue(()));
             };

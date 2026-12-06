@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 10 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 9 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -467,6 +467,21 @@ Fixture numbers refer to `tests/external/differential_exact/`.
 - [x] `ON CONFLICT DO NOTHING` without a target checks its arbiters in index
   order, so a deferrable constraint no longer raises `55000` for a row an
   earlier arbiter skips; `ALTER CONSTRAINT` reads its attribute lists (1070).
+- [x] `ON CONFLICT` probes its arbiters as PostgreSQL's
+  `ExecCheckIndexConstraints` does: in index OID order, testing a partial
+  index's predicate and computing the proposed row's key once, then
+  computing an existing row's key only for rows the key's value binding or
+  the pending key index names, and stopping at the first conflict. Other
+  indexes are not consulted, and a partition arbitrates on its own clones of
+  the inferred keys even when its columns match the parent's. A unique
+  expression index whose key calls a PL/pgSQL function now catches a
+  committed duplicate: keys prepared at commit from a placeholder value are
+  prepared again (1122).
+- [ ] Probe expression and partial exclusion constraints, and NULL keys of
+  `NULLS NOT DISTINCT` indexes, through a value binding. No binding holds
+  those keys today, so `ON CONFLICT` and the write checks read every row and
+  call the key and predicate functions of rows PostgreSQL's index never
+  returns.
 
 **Messages, notices and positions:**
 

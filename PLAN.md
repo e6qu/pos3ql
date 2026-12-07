@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 18 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 17 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -622,7 +622,19 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   statement that stores the row, and kept with it (in the row's WAL record,
   memtable entry and checkpoint image) so that checkpoints, spilled-row
   reads, recovery and unique-violation checks read them rather than
-  computing them again.
+  computing them again. The same holds for an `ALTER TABLE` PostgreSQL does
+  not rewrite after the transaction wrote to the table: pos3ql writes every
+  row again, so it computes again the keys of the rows the transaction
+  inserted (`BEGIN; INSERT ...; ALTER TABLE t ADD COLUMN c int DEFAULT 5`),
+  and, when the transaction's writes probed a unique expression or partial
+  index or an exclusion constraint before any rewrite, that key for each
+  row the transaction had not written; PostgreSQL computes none at the
+  `ALTER`. A rewrite keeps the keys of the rows the transaction updated
+  after an earlier rewrite.
+- [x] An index key in `CREATE INDEX` is a column, a function call or a
+  parenthesized expression, as PostgreSQL's `index_elem` reads it: `(a +
+  0)` and `(abs(a)::text)` are syntax errors there (they were accepted).
+  Fixture 1137.
 - [x] An error in an SQL function's body carries PostgreSQL's context: the
   body is the internal query with a `LINE n:` caret (folded and quoted names
   too), and the context line is `during startup`, `statement N` or `during
@@ -681,14 +693,15 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   tables or not. One that fails over the NULLs (`coalesce(b, 0) /
   coalesce(b, 0)`) fails once a row is null-extended, and only then.
   Fixture 1130.
-- [ ] An `ALTER TABLE` PostgreSQL does not rewrite (`ADD COLUMN c int DEFAULT
-  5`, `DROP COLUMN`, a binary-coercible retype) computes no index key there,
-  but pos3ql rewrites the rows itself and rebuilds each value binding, which
-  computes every expression key once. The rows keep their identifiers and
-  indexed values, so the bindings can be kept: the pending table definition
-  must record that its rewrite kept the indexed values, and binding
-  preparation and row publication must then reuse each binding whose
-  columns are unchanged.
+- [x] An `ALTER TABLE` PostgreSQL does not rewrite (`ADD COLUMN c int DEFAULT
+  5`, `DROP COLUMN`, a binary-coercible retype, `SET NOT NULL`, a `CHECK`)
+  computes no index key: the pending table definition records which columns
+  pos3ql's own row rewrite kept, and binding preparation and row
+  publication keep each binding over them. Validating stored rows computes
+  no key. A rewrite builds each index once, in OID order; a persistence or
+  access method change computes every key as PostgreSQL's rewrite does; a
+  binary-coercible retype builds again only the expression and partial
+  indexes over the retyped column. Fixture 1133.
 - [ ] Parse converts the literals of `CREATE TABLE AS` and `DECLARE` (their
   queries are parsed from text when they run, so their notices and analysis
   errors arrive at Execute today). A utility statement's type modifier

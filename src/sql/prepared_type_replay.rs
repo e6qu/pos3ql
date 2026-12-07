@@ -326,7 +326,7 @@ pub(super) fn stage_type_record(
                 target,
                 definition.clone(),
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )?;
             super::exec::stage_inbound_foreign_key_moves(
@@ -363,7 +363,7 @@ pub(super) fn stage_type_record(
                 target,
                 definition,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )?;
         }

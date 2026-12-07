@@ -1047,6 +1047,7 @@ mod tests {
             transition: crate::mem::lease_pool::SharedSlice::EMPTY,
             column_mapping: crate::mem::lease_pool::SharedSlice::EMPTY,
             rewrites_rows: false,
+            row_rewrite: crate::storage::RowRewrite::Preserved,
             class_tuple_private: true,
         }
     }
@@ -1091,7 +1092,7 @@ mod tests {
                     storage.select_table_definition(table, 7).0,
                     changed,
                     &mapping,
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();

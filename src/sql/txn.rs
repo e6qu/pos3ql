@@ -3689,7 +3689,7 @@ impl TxnState {
         target: crate::storage::TableDefinitionTarget,
         definition: crate::storage::TableDefBuilder,
         column_mapping: &[Option<crate::storage::SqlName>; crate::storage::MAX_COLUMNS],
-        rewrites_rows: bool,
+        row_rewrite: crate::storage::RowRewrite,
         invalidated_statistics: crate::storage::ColumnSet,
     ) -> Result<crate::storage::TableDefinitionTarget, SqlError> {
         if target.transaction() != self.txid {
@@ -3702,7 +3702,7 @@ impl TxnState {
             target,
             definition,
             column_mapping,
-            rewrites_rows,
+            row_rewrite,
             invalidated_statistics,
         )?;
         if let Err(error) = self.record_ddl(storage, DdlUndo::TableAltered(change)) {
@@ -3775,6 +3775,37 @@ impl TxnState {
         }
         let stores_image = image.is_some();
         let written = storage.write_pending_image(target, rowid, command, image, statistics);
+        self.record_row_write(storage, target, rowid, stores_image, written)
+    }
+
+    /// Writes a table rewrite's image of a row under the rewritten
+    /// definition `target` selects, keeping the row's identifier.
+    pub(crate) fn write_rewritten_row(
+        &mut self,
+        storage: &crate::storage::Storage,
+        target: crate::storage::TableDefinitionTarget,
+        rowid: u64,
+        command: u32,
+        image: crate::storage::HeapRowRead,
+    ) -> Result<crate::storage::PendingWriteUndo, SqlError> {
+        if target.transaction() != self.txid {
+            return Err(sql_err!(
+                crate::sql::eval::sqlstate::SERIALIZATION_FAILURE,
+                "row definition selection belongs to another transaction"
+            ));
+        }
+        let written = storage.write_rewritten_image(target, rowid, command, image);
+        self.record_row_write(storage, target, rowid, true, written)
+    }
+
+    fn record_row_write(
+        &mut self,
+        storage: &crate::storage::Storage,
+        target: crate::storage::TableDefinitionTarget,
+        rowid: u64,
+        stores_image: bool,
+        written: Result<crate::storage::PendingWriteUndo, SqlError>,
+    ) -> Result<crate::storage::PendingWriteUndo, SqlError> {
         // The row is published (or not written): other writers' key checks
         // of the table may proceed.
         storage.release_table_keys(target.table());

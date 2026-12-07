@@ -1202,7 +1202,7 @@ mod tests {
                 storage.select_table_definition(table, 7).0,
                 pending,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();

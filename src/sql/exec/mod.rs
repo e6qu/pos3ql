@@ -11307,7 +11307,7 @@ fn drop_table_kind_with_columns(
                                 child_target,
                                 updated,
                                 &identity_mapping,
-                                false,
+                                crate::storage::RowRewrite::Preserved,
                                 crate::storage::ColumnSet::EMPTY,
                             ) {
                                 return sql_fail(error);
@@ -20149,7 +20149,7 @@ pub(crate) fn drop_schema(
                         edit_target,
                         updated,
                         &identity_mapping,
-                        false,
+                        crate::storage::RowRewrite::Preserved,
                         crate::storage::ColumnSet::EMPTY,
                     ) {
                         return sql_fail(error);
@@ -66420,7 +66420,7 @@ fn rewrite_sequence_default_references(
             edit_target,
             altered,
             &mapping,
-            false,
+            crate::storage::RowRewrite::Preserved,
             crate::storage::ColumnSet::EMPTY,
         )?;
         let lsn = storage.bump_lsn();
@@ -66891,7 +66891,7 @@ fn remove_sequence_column_defaults(
             target,
             replacement,
             &mapping,
-            false,
+            crate::storage::RowRewrite::Preserved,
             crate::storage::ColumnSet::EMPTY,
         )?;
         if current.persistence == crate::storage::RelationPersistence::Temporary {
@@ -67097,7 +67097,7 @@ pub(crate) fn drop_dangling_table_expressions(
                 target,
                 replacement,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )?;
             if current.persistence != crate::storage::RelationPersistence::Temporary {
@@ -74827,7 +74827,7 @@ fn rewrite_composite_dependent_tables(
             edit_target,
             altered,
             &mapping,
-            false,
+            crate::storage::RowRewrite::Preserved,
             crate::storage::ColumnSet::EMPTY,
         )?;
         if current.persistence != crate::storage::RelationPersistence::Temporary {
@@ -79842,7 +79842,7 @@ fn stage_table_definition(
         edit_target,
         next,
         &mapping,
-        false,
+        crate::storage::RowRewrite::Preserved,
         crate::storage::ColumnSet::EMPTY,
     )?;
     Ok(())
@@ -103132,7 +103132,7 @@ fn rename_attached_index_constraint(
         edit_target,
         altered,
         &mapping,
-        false,
+        crate::storage::RowRewrite::Preserved,
         crate::storage::ColumnSet::EMPTY,
     )?;
     Ok(())
@@ -103405,7 +103405,7 @@ fn drop_dependent_foreign_keys(
             edit_target,
             altered,
             &mapping,
-            false,
+            crate::storage::RowRewrite::Preserved,
             crate::storage::ColumnSet::EMPTY,
         )?;
     }
@@ -105711,7 +105711,7 @@ fn alter_table_inheritance(
         child_target,
         updated,
         &mapping,
-        false,
+        crate::storage::RowRewrite::Preserved,
         crate::storage::ColumnSet::EMPTY,
     ) {
         return sql_fail(error);
@@ -106288,7 +106288,7 @@ fn alter_partition_attachment(
         child_target,
         new_def,
         &mapping,
-        false,
+        crate::storage::RowRewrite::Preserved,
         crate::storage::ColumnSet::EMPTY,
     ) {
         return sql_fail(error);
@@ -106362,7 +106362,7 @@ fn alter_partition_attachment(
                     dependent_target,
                     dependent,
                     &mapping,
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 ) {
                     return sql_fail(error);
@@ -107260,7 +107260,7 @@ fn alter_table_relation(
             edit_target,
             new_def.clone(),
             &mapping,
-            false,
+            crate::storage::RowRewrite::Preserved,
             crate::storage::ColumnSet::EMPTY,
         ) {
             return sql_fail(error);
@@ -107801,6 +107801,14 @@ fn alter_table_relation(
         if let Err(error) = reach_table_rewrite(storage, table_index, pg_rewrite_reason) {
             return sql_fail(error);
         }
+        // A persistence or access method change rewrites the table in
+        // PostgreSQL, which builds every index again; pos3ql keeps the rows,
+        // and computes their keys as that rebuild does.
+        if pg_rewrite_reason != 0
+            && let Err(error) = rebuild_table_index_keys(storage, txn.txid, table_index, arena)
+        {
+            return sql_fail(error);
+        }
         let mut mapping = [None; MAX_COLUMNS];
         let mut wal_mapping = [u16::MAX; MAX_COLUMNS];
         for column in 0..def.n_columns {
@@ -107925,7 +107933,7 @@ fn alter_table_relation(
             edit_target,
             new_def.clone(),
             &mapping,
-            false,
+            crate::storage::RowRewrite::Preserved,
             crate::storage::ColumnSet::EMPTY,
         ) {
             return sql_fail(error);
@@ -110526,11 +110534,13 @@ fn alter_table_relation(
             Err(error) => return sql_fail(error),
         };
         // Without a rewrite PostgreSQL keeps each index as it is and computes
-        // no key: the indexed values are unchanged.
+        // no key: the indexed values are unchanged. With one, each index's
+        // pass computes its keys once; the constraint keys over plain
+        // columns follow.
         let passes = order
             .iter()
-            .map(|(_, oid)| Some(*oid))
-            .chain([None])
+            .map(|(_, oid)| constraints::IndexSizes::Index(*oid))
+            .chain([constraints::IndexSizes::Constraints])
             .filter(|_| pg_rewrite_reason != 0);
         for only in passes {
             let mut rewritten = 0u64;
@@ -110540,7 +110550,7 @@ fn alter_table_relation(
                     storage,
                     &new_def,
                     values,
-                    only.map_or(constraints::IndexSizes::All, constraints::IndexSizes::Index),
+                    only,
                     constraints::HeapTuple::Stored(constraints::scan_position(rewritten)),
                     txn.txid,
                     arena,
@@ -110549,10 +110559,14 @@ fn alter_table_relation(
                 return sql_fail(error);
             }
         }
-        for phase in [
-            constraints::RebuildPhase::Kept,
-            constraints::RebuildPhase::Retyped,
-        ] {
+        // Without a rewrite PostgreSQL builds only the keys this statement
+        // adds and those over a retyped column, which it defines again.
+        let kept = if pg_rewrite_reason != 0 {
+            constraints::RebuildPhase::Kept
+        } else {
+            constraints::RebuildPhase::Added
+        };
+        for phase in [kept, constraints::RebuildPhase::Retyped] {
             if let Err(error) = constraints::check_sorted_builds(
                 storage,
                 table_index,
@@ -110785,12 +110799,28 @@ fn alter_table_relation(
         return sql_fail(error);
     }
 
+    let row_rewrite = if has_rewrite {
+        // A column keeps its values unless PostgreSQL's rewrite changes them:
+        // the index bindings over kept columns keep their keys.
+        let kept_sources = table_rewrite::kept_columns(storage, txn.txid, &def, statement.actions);
+        let mut kept_values = ColumnSet::EMPTY;
+        for (column, source) in source[..new_def.n_columns].iter().enumerate() {
+            if let ColSource::Keep(original) | ColSource::Cast { orig: original, .. } = *source
+                && kept_sources.contains(original)
+            {
+                kept_values.insert(column);
+            }
+        }
+        crate::storage::RowRewrite::Rewritten { kept_values }
+    } else {
+        crate::storage::RowRewrite::Preserved
+    };
     let row_write_target = match txn.write_table_definition(
         storage,
         edit_target,
         new_def.clone(),
         &column_mapping,
-        has_rewrite,
+        row_rewrite,
         invalidated_statistics,
     ) {
         Ok(target) => target,
@@ -111157,7 +111187,7 @@ fn alter_table_relation(
                     dependent_target,
                     dependent,
                     &mapping,
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 ) {
                     return sql_fail(error);
@@ -111173,16 +111203,10 @@ fn alter_table_relation(
         let image = rewritten_images[i]
             .take()
             .expect("rewritten input retained");
-        match txn.write_row(
-            storage,
-            row_write_target,
-            rowid,
-            txn.command_id(),
-            Some(image),
-            crate::storage::RowWriteStatistics::Untracked,
-        ) {
-            Ok(_) => {}
-            Err(error) => return sql_fail(error),
+        if let Err(error) =
+            txn.write_rewritten_row(storage, row_write_target, rowid, txn.command_id(), image)
+        {
+            return sql_fail(error);
         }
     }
     if let Err(error) =
@@ -111268,7 +111292,7 @@ pub(super) fn stage_inbound_foreign_key_moves<
             target,
             dependent,
             &mapping,
-            false,
+            crate::storage::RowRewrite::Preserved,
             crate::storage::ColumnSet::EMPTY,
         )?;
     }
@@ -111708,7 +111732,7 @@ fn rewrite_table_metadata(
         edit_target,
         next,
         &mapping,
-        false,
+        crate::storage::RowRewrite::Preserved,
         crate::storage::ColumnSet::EMPTY,
     )
     .map(|_| ())
@@ -119519,7 +119543,7 @@ mod tests {
                     target,
                     changed,
                     &mapping,
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();

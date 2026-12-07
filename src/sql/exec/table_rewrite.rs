@@ -6,7 +6,8 @@
 //! its index keys computed again. pos3ql's own storage rewrite is broader
 //! (it re-homes rows for a dropped column too); this module decides
 //! PostgreSQL's, from the table's definition before the statement and the
-//! subcommands that reach it.
+//! subcommands that reach it, and which columns keep their values through
+//! pos3ql's, so the index bindings over them keep their keys.
 
 use super::*;
 
@@ -105,6 +106,50 @@ pub(crate) fn rewrite_reason<D: crate::storage::DefinitionBacking>(
         };
     }
     Ok(reason)
+}
+
+/// The columns of `definition` whose values every row keeps through
+/// `actions`: all but a retyped column whose values change
+/// (`ATColumnChangeRequiresRewrite`) and a stored generated column whose
+/// expression `SET EXPRESSION` replaces.
+pub(crate) fn kept_columns<D: crate::storage::DefinitionBacking>(
+    storage: &Storage,
+    txid: u32,
+    definition: &crate::storage::TableDefinition<D>,
+    actions: &[AlterAction<'_>],
+) -> crate::storage::ColumnSet {
+    let mut changed = crate::storage::ColumnSet::EMPTY;
+    for action in actions {
+        match action {
+            AlterAction::AlterColumnType {
+                column,
+                type_name,
+                type_mod,
+                using,
+                ..
+            } => {
+                if let Some(index) = definition.column_index(column)
+                    && retyped_column_reason(
+                        storage,
+                        txid,
+                        &definition.columns()[index],
+                        type_name,
+                        *type_mod,
+                        *using,
+                    ) != 0
+                {
+                    changed.insert(index);
+                }
+            }
+            AlterAction::SetGeneratedExpression { column, .. } => {
+                if let Some(index) = definition.column_index(column) {
+                    changed.insert(index);
+                }
+            }
+            _ => {}
+        }
+    }
+    crate::storage::ColumnSet::all(definition.n_columns).difference(changed)
 }
 
 /// `ATExecAddColumn`: a column whose default cannot be stored once as the

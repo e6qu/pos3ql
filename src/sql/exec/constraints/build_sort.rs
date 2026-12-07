@@ -207,6 +207,9 @@ pub(crate) enum BuildKeys {
 pub(crate) enum RebuildPhase {
     /// Constraints that read no retyped column.
     Kept,
+    /// Of those, only the ones this statement adds, which have no index yet:
+    /// without a rewrite PostgreSQL builds no other.
+    Added,
     /// Constraints that read one.
     Retyped,
 }
@@ -219,6 +222,7 @@ impl BuildKeys {
             Self::Unindexed => oid.is_none(),
             Self::Rewrite(_) if index => false,
             Self::Rewrite(RebuildPhase::Kept) => !retyped,
+            Self::Rewrite(RebuildPhase::Added) => oid.is_none() && !retyped,
             Self::Rewrite(RebuildPhase::Retyped) => retyped,
         }
     }

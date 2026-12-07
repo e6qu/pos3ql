@@ -3445,16 +3445,24 @@ pub(crate) fn enforce_row_keys(
     checks: &ParsedChecks,
     arena: &Arena,
 ) -> Result<(), SqlError> {
-    check_index_tuple_sizes(
-        storage,
-        def,
-        values,
-        IndexSizes::Constraints,
-        HeapTuple::New,
-        txid,
-        arena,
-    )?;
-    let mut order = IndexKeyOrder::default();
+    // A stored row validated against a changed definition keeps the keys
+    // its indexes hold: PostgreSQL's validation scan computes none.
+    let existing = matches!(row, ConstraintRow::Existing { .. });
+    if !existing {
+        check_index_tuple_sizes(
+            storage,
+            def,
+            values,
+            IndexSizes::Constraints,
+            HeapTuple::New,
+            txid,
+            arena,
+        )?;
+    }
+    let mut order = IndexKeyOrder {
+        after: None,
+        done: existing,
+    };
     let constraint_table = storage
         .find_visible(def.schema.as_str(), def.name.as_str(), txid)
         .unwrap_or(table_index);

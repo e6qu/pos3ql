@@ -96,7 +96,13 @@ mod tests {
                 storage.select_table_definition(table, 8).0,
                 definition,
                 &mapping,
-                rewrite,
+                if rewrite {
+                    crate::storage::RowRewrite::Rewritten {
+                        kept_values: crate::storage::ColumnSet::EMPTY,
+                    }
+                } else {
+                    crate::storage::RowRewrite::Preserved
+                },
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap()
@@ -473,7 +479,9 @@ mod tests {
                         target,
                         definition,
                         &mapping,
-                        true,
+                        crate::storage::RowRewrite::Rewritten {
+                            kept_values: crate::storage::ColumnSet::EMPTY,
+                        },
                         crate::storage::ColumnSet::EMPTY,
                     )
                     .unwrap();

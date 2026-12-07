@@ -451,6 +451,24 @@ impl PendingKeyIndex {
         false
     }
 
+    /// The entry a version whose entries start at `head` holds for the
+    /// complete registration `id`: `None` unless `id` is complete, when a
+    /// newest image without an entry holds no key.
+    fn complete_version_hash(&self, head: u32, id: u32) -> Option<KeyHash> {
+        if self.registrations[id as usize].state != RegistrationState::Complete {
+            return None;
+        }
+        let mut cursor = head;
+        while let Some(index) = unlink(cursor) {
+            let node = &self.nodes[index];
+            if node.registration == id {
+                return Some(KeyHash::Entry(node.hash));
+            }
+            cursor = node.version_next;
+        }
+        Some(KeyHash::Absent)
+    }
+
     /// Adds `rowid`'s key hash for registration `id` to the version whose
     /// entries start at `head`.
     pub(super) fn insert(
@@ -546,6 +564,18 @@ struct PreparedKey {
     registration: u32,
     signature: PendingKeySignature,
     hash: KeyHash,
+    /// The entry of the row's preceding pending image, for an evaluated key
+    /// a table rewrite may keep.
+    preceding: Option<KeyHash>,
+}
+
+/// A table rewrite's image of `rowid`, which keeps the values of
+/// `kept_values` (the rewritten definition's ordinals) from the row's
+/// preceding pending image.
+#[derive(Clone, Copy)]
+pub(super) struct RewrittenKeys {
+    pub(super) rowid: u64,
+    pub(super) kept_values: super::ColumnSet,
 }
 
 /// One pending image's key hashes for the registrations maintained when it
@@ -691,6 +721,76 @@ impl Storage {
         result
     }
 
+    /// The columns, as `transaction` sees `table`, that `key`'s entry reads:
+    /// its columns, its expressions' and its predicate's; `None` when the
+    /// table's shape no longer has that key.
+    fn evaluated_key_columns(
+        &self,
+        table: usize,
+        transaction: u32,
+        key: EvaluatedKey,
+    ) -> Result<Option<super::ColumnSet>, SqlError> {
+        let selection =
+            super::key_preparation::ValueKeyPreparation::capture(self, table, transaction)?;
+        let definition = selection.definition();
+        let arena = self
+            .index_arena
+            .local()
+            .lock()
+            .expect("index expression arena lock poisoned");
+        let mark = arena.mark();
+        let reads = |text: &str| -> Result<super::ColumnSet, SqlError> {
+            let expression = crate::sql::parser::parse_expr(text, &arena)?;
+            crate::sql::exec::check_referenced_columns(expression, definition)
+        };
+        let result = (|| {
+            let mut columns = super::ColumnSet::EMPTY;
+            match key {
+                EvaluatedKey::Index(created_at) => {
+                    let Some(index) = selection.find_index(self, created_at)? else {
+                        return Ok(None);
+                    };
+                    for (position, expression) in
+                        index.expressions[..index.n_cols].iter().enumerate()
+                    {
+                        match expression {
+                            Some(source) => columns |= reads(source.as_str())?,
+                            None => columns.insert(usize::from(index.columns[position])),
+                        }
+                    }
+                    if let Some(source) = index.predicate {
+                        columns |= reads(source.as_str())?;
+                    }
+                }
+                EvaluatedKey::Exclusion(name) => {
+                    let Some(exclusion) = definition
+                        .exclusions()
+                        .iter()
+                        .find(|exclusion| exclusion.name == name)
+                    else {
+                        return Ok(None);
+                    };
+                    for element in exclusion.elements() {
+                        match element {
+                            super::ExclusionElement::Column(column) => {
+                                columns.insert(usize::from(column));
+                            }
+                            super::ExclusionElement::Expression(text) => columns |= reads(text)?,
+                        }
+                    }
+                    if let Some(predicate) = exclusion.predicate {
+                        columns |= reads(predicate.as_str())?;
+                    }
+                }
+            }
+            Ok(Some(columns))
+        })();
+        // SAFETY: only the column set leaves; parsed expressions were
+        // allocated above this mark.
+        unsafe { arena.rewind_to(mark) };
+        result
+    }
+
     /// Hashes a pending image for every key registration of its table. A
     /// deletion has no key and needs no entries.
     pub(super) fn prepare_pending_keys(
@@ -699,7 +799,24 @@ impl Storage {
         transaction: u32,
         image: Option<&super::row_heap::HeapRowRead>,
         schema: &[ColType],
+        rewritten: Option<RewrittenKeys>,
     ) -> Result<PreparedPendingKeys, SqlError> {
+        // A rewrite keeps the row's preceding pending image's entries of the
+        // evaluated keys over kept columns: PostgreSQL computes no key when
+        // it does not rewrite the table, and pos3ql's rewrite keeps the
+        // values those keys read.
+        let preceding_head = rewritten.and_then(|rewritten| {
+            let (versions, rows) = row_ownership::acquire(|| {
+                Ok((
+                    self.row_versions.try_read_for_batch()?,
+                    self.tables[table].rows.try_read_for_batch()?,
+                ))
+            });
+            rows.get(&rewritten.rowid)
+                .and_then(|state| state.pending.tail)
+                .filter(|&slot| versions.pending_row_versions[slot].change.txid == transaction)
+                .map(|slot| versions.pending_row_versions[slot].keys)
+        });
         loop {
             let (epoch, count) = {
                 let versions = row_ownership::acquire(|| self.row_versions.try_read_for_batch());
@@ -725,10 +842,18 @@ impl Storage {
                 versions
                     .pending_keys
                     .for_each_maintained(table, |registration, signature| {
+                        let preceding = preceding_head
+                            .filter(|_| signature.evaluated.is_some())
+                            .and_then(|head| {
+                                versions
+                                    .pending_keys
+                                    .complete_version_hash(head, registration)
+                            });
                         keys.push_reserved(PreparedKey {
                             registration,
                             signature: *signature,
                             hash: KeyHash::Absent,
+                            preceding,
                         })
                         .expect("registration count was reserved under the same epoch");
                     });
@@ -736,8 +861,18 @@ impl Storage {
             let mut values = [Datum::Null; MAX_COLUMNS];
             rowenc::decode(image, schema, &mut values[..schema.len()])?;
             for key in keys.as_mut_slice() {
-                key.hash =
-                    signature_hash(self, transaction, &key.signature, &values[..schema.len()])?;
+                key.hash = match (key.preceding, key.signature.evaluated, rewritten) {
+                    (Some(preceding), Some(evaluated), Some(rewritten))
+                        if self
+                            .evaluated_key_columns(table, transaction, evaluated)?
+                            .is_some_and(|columns| columns.is_subset_of(rewritten.kept_values)) =>
+                    {
+                        preceding
+                    }
+                    _ => {
+                        signature_hash(self, transaction, &key.signature, &values[..schema.len()])?
+                    }
+                };
             }
             return Ok(PreparedPendingKeys {
                 epoch,

@@ -866,6 +866,7 @@ mod tests {
                             transition: storage.metadata_pool.copy_slice(&[u16::MAX]).unwrap(),
                             column_mapping: storage.metadata_pool.copy_slice(&[None]).unwrap(),
                             rewrites_rows: false,
+                            row_rewrite: RowRewrite::Preserved,
                             class_tuple_private: true,
                         },
                         2,

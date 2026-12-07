@@ -898,7 +898,7 @@ mod tests {
                         storage.select_table_definition(table, 7).0,
                         moved.clone(),
                         &mapping,
-                        false,
+                        crate::storage::RowRewrite::Preserved,
                         crate::storage::ColumnSet::EMPTY,
                     )
                     .unwrap_err()
@@ -919,7 +919,7 @@ mod tests {
                     storage.select_table_definition(table, 7).0,
                     moved,
                     &mapping,
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1122,6 +1122,7 @@ mod tests {
                                     .copy_slice(&mapping[..2])
                                     .unwrap(),
                                 rewrites_rows: false,
+                                row_rewrite: RowRewrite::Preserved,
                                 class_tuple_private: false,
                             },
                             storage.max_catalog_versions_per_object,
@@ -1183,7 +1184,7 @@ mod tests {
                     storage.select_table_definition(table, 7).0,
                     first,
                     &first_mapping,
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -1208,7 +1209,7 @@ mod tests {
                         storage.select_table_definition(table, 7).0,
                         second.clone(),
                         &second_mapping,
-                        false,
+                        crate::storage::RowRewrite::Preserved,
                         crate::storage::ColumnSet::EMPTY,
                     )
                     .unwrap();
@@ -1295,7 +1296,7 @@ mod tests {
                     storage.select_table_definition(table, 7).0,
                     replacement,
                     &mapping,
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();

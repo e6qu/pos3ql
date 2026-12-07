@@ -4013,6 +4013,19 @@ pub(crate) struct PendingChange {
     pub moved_out: bool,
 }
 
+impl PendingChange {
+    /// Whether publishing this change replaces its row's entry in a binding
+    /// that reads `dependency_mask`: a deletion leaves every binding and an
+    /// insertion enters every one, while a changed image moves only the
+    /// entries whose key, predicate or payload read a changed column. A
+    /// binding this leaves alone computes no key for the row.
+    pub(super) fn moves_binding_entry(&self, dependency_mask: ColumnSet) -> bool {
+        self.loc.is_none()
+            || self.changes_existence
+            || dependency_mask.intersects(self.changed_columns)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PendingVersions {
     tail: Option<usize>,
@@ -5754,6 +5767,36 @@ struct EnforcerPublicationState {
     durable_dirty_lsn: u64,
 }
 
+impl EnforcerMetadata {
+    /// This binding's metadata with each table column renumbered by
+    /// `transition`; `None` when it reads a column `transition` drops. The
+    /// key positions in `expressions` name no table column and stay.
+    fn through_transition(&self, transition: &[u16], expressions: u32) -> Option<Self> {
+        let renumber = |column: usize| {
+            transition
+                .get(column)
+                .copied()
+                .filter(|&target| target != u16::MAX)
+        };
+        let renumber_set = |set: ColumnSet| {
+            let mut renumbered = ColumnSet::EMPTY;
+            for column in set.iter() {
+                renumbered.insert(usize::from(renumber(column)?));
+            }
+            Some(renumbered)
+        };
+        let mut renumbered = *self;
+        for (position, column) in renumbered.columns[..self.n_cols].iter_mut().enumerate() {
+            if expressions & (1 << position) == 0 {
+                *column = renumber(usize::from(*column))?;
+            }
+        }
+        renumbered.include_mask = renumber_set(self.include_mask)?;
+        renumbered.dependency_mask = renumber_set(self.dependency_mask)?;
+        Some(renumbered)
+    }
+}
+
 #[derive(Clone)]
 struct EnforcerSnapshot {
     binding: Enforcer,
@@ -6064,7 +6107,29 @@ struct PendingTableDef {
     /// Every visible row was re-homed into the heap under this definition, so
     /// the committed spill list becomes obsolete when this version commits.
     pub rewrites_rows: bool,
+    /// What this version, rather than the ones before it, did to the rows.
+    pub row_rewrite: RowRewrite,
     pub class_tuple_private: bool,
+}
+
+/// What an `ALTER TABLE` did to a table's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)] // Inline storage avoids runtime heap allocation.
+pub(crate) enum RowRewrite {
+    /// The rows keep their images; only the definition changed.
+    Preserved,
+    /// Every visible row was written again under the new definition, under
+    /// its identifier. `kept_values`, in the new definition's ordinals, are
+    /// the columns whose value every row keeps. An index binding that reads
+    /// only those keeps its entries instead of computing its keys again, as
+    /// PostgreSQL computes no key when it does not rewrite the table.
+    Rewritten { kept_values: ColumnSet },
+}
+
+impl RowRewrite {
+    pub(crate) fn rewrites(self) -> bool {
+        matches!(self, Self::Rewritten { .. })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -41443,35 +41508,9 @@ impl Storage {
         pending: &row_heap::HeapRowRead,
         schema: &[ColType],
     ) -> Result<ColumnSet, SqlError> {
-        let columns = schema.len();
-        let mut pending_payloads = [&[][..]; MAX_COLUMNS];
-        let mut pending_nulls = [false; MAX_COLUMNS];
-        rowenc::encoded_columns(
-            pending,
-            &schema[..columns],
-            &mut pending_payloads,
-            &mut pending_nulls,
-        )?;
-        let compare = |committed_bytes: &[u8]| {
-            let mut committed_payloads = [&[][..]; MAX_COLUMNS];
-            let mut committed_nulls = [false; MAX_COLUMNS];
-            rowenc::encoded_columns(
-                committed_bytes,
-                &schema[..columns],
-                &mut committed_payloads,
-                &mut committed_nulls,
-            )?;
-            let mut changed = ColumnSet::EMPTY;
-            for column in 0..columns {
-                if committed_nulls[column] != pending_nulls[column]
-                    || committed_payloads[column] != pending_payloads[column]
-                {
-                    changed.insert(column);
-                }
-            }
-            Ok(changed)
-        };
-        self.with_row_bytes(table_index, rowid, committed, compare)
+        self.with_row_bytes(table_index, rowid, committed, |committed| {
+            image_change_footprint(committed, pending, schema)
+        })
     }
 
     /// Shared row identities can fill before their row-byte heap, including
@@ -41789,8 +41828,14 @@ impl Storage {
             )),
         )?;
         drop(selected);
-        let prepared_keys =
-            key_preparation::PreparedRowKeyImage::capture(self, table_index, rowid, image, txid)?;
+        let prepared_keys = key_preparation::PreparedRowKeyImage::capture(
+            self,
+            table_index,
+            rowid,
+            image,
+            &pending,
+            txid,
+        )?;
 
         Ok(Some(key_preparation::PreparedCommittedRow {
             origin: self.catalog_sources.origin(),
@@ -42055,10 +42100,7 @@ impl Storage {
                         enforcer.as_ref().map(|enforcer| (binding, enforcer))
                     })
             {
-                if !rewritten
-                    && !pending.changes_existence
-                    && !enforcer.dependency_mask.intersects(pending.changed_columns)
-                {
+                if !pending.moves_binding_entry(enforcer.dependency_mask) {
                     continue;
                 }
                 let mut index = enforcer.cache.write();
@@ -44074,21 +44116,17 @@ impl Storage {
         }
     }
 
-    pub(crate) fn prepare_table_enforcers(
+    fn prepare_table_enforcers(
         &self,
         table: usize,
         transaction: u32,
         revision: u64,
-        rewrote_rows: bool,
+        rows: key_preparation::EnforcerRows,
     ) -> Result<(), SqlError> {
         self.build_enforcers_visible(
             table,
             Some(transaction),
-            if rewrote_rows {
-                key_preparation::EnforcerRows::Rebuild
-            } else {
-                key_preparation::EnforcerRows::ReusePrepared
-            },
+            rows,
             Some(BindingChange::TableDefinition { revision }),
         )
     }
@@ -44135,7 +44173,7 @@ impl Storage {
                 "table binding source no longer exists"
             )
         })?;
-        let rewritten = {
+        let rows = {
             let state = table.definition.read();
             if !target.matches_definition(self, &state) {
                 return Err(sql_err!(
@@ -44159,13 +44197,24 @@ impl Storage {
                         "selected table definition has no pending binding source"
                     )
                 })?;
-            pending.rewrites_rows
+            match pending.row_rewrite {
+                // The bindings the version before this one published, over
+                // columns this rewrite kept, keep their entries.
+                RowRewrite::Rewritten { kept_values } if !kept_values.is_empty() => {
+                    key_preparation::EnforcerRows::ReuseKept {
+                        kept_values,
+                        transition: pending.transition.clone(),
+                    }
+                }
+                _ if pending.rewrites_rows => key_preparation::EnforcerRows::Rebuild,
+                _ => key_preparation::EnforcerRows::ReusePrepared,
+            }
         };
         self.prepare_table_enforcers(
             target.table(),
             target.transaction,
             target.pending_revision,
-            rewritten,
+            rows,
         )
     }
 
@@ -44550,6 +44599,9 @@ impl Storage {
             ordered: bool,
             include_mask: ColumnSet,
             dependency_mask: ColumnSet,
+            /// Key positions computed by an expression, whose column entry
+            /// names no table column.
+            expressions: u32,
         }
         impl WantedBinding {
             fn matches(&self, enforcer: &EnforcerMetadata) -> bool {
@@ -44572,6 +44624,7 @@ impl Storage {
             ordered: true,
             include_mask: ColumnSet::EMPTY,
             dependency_mask: ColumnSet::EMPTY,
+            expressions: 0,
         };
         let table_definition = selection.definition();
         let wanted_capacity = table_definition
@@ -44742,6 +44795,11 @@ impl Storage {
                 *collation = index.comparison_collation(position);
             }
             want[n_want].dependency_mask = key_mask | include_mask;
+            for (position, expression) in index.expressions[..index.n_cols].iter().enumerate() {
+                if expression.is_some() {
+                    want[n_want].expressions |= 1 << position;
+                }
+            }
             let arena = self
                 .index_arena
                 .local()
@@ -44830,18 +44888,29 @@ impl Storage {
                 .push_reserved(true)
                 .expect("reserved binding population count");
         }
-        let reused = |wanted: &WantedBinding| match rows {
+        let reused = |wanted: &WantedBinding| match &rows {
             key_preparation::EnforcerRows::ReusePrepared => true,
             key_preparation::EnforcerRows::RebuildIndex(created_at) => wanted
                 .index_created_at
-                .is_some_and(|index| index != created_at),
+                .is_some_and(|index| index != *created_at),
+            key_preparation::EnforcerRows::ReuseKept { kept_values, .. } => {
+                wanted.dependency_mask.is_subset_of(*kept_values)
+            }
             key_preparation::EnforcerRows::Rebuild
             | key_preparation::EnforcerRows::RebuildRecovered => false,
+        };
+        // A published binding as the wanted shape numbers its columns.
+        let published_as = |metadata: &EnforcerMetadata, wanted: &WantedBinding| match &rows {
+            key_preparation::EnforcerRows::ReuseKept { transition, .. } => {
+                metadata.through_transition(transition, wanted.expressions)
+            }
+            _ => Some(*metadata),
         };
         if matches!(
             rows,
             key_preparation::EnforcerRows::ReusePrepared
                 | key_preparation::EnforcerRows::RebuildIndex(_)
+                | key_preparation::EnforcerRows::ReuseKept { .. }
         ) {
             let mut used = self
                 .metadata_pool
@@ -44856,24 +44925,23 @@ impl Storage {
                 if !reused(wanted) {
                     continue;
                 }
-                let Some((slot, enforcer)) =
-                    published[..n_published]
-                        .iter()
-                        .enumerate()
-                        .find_map(|(slot, enforcer)| {
-                            enforcer
-                                .as_ref()
-                                .filter(|enforcer| {
-                                    !used[slot] && wanted.matches(&enforcer.metadata)
-                                })
-                                .map(|enforcer| (slot, enforcer))
-                        })
+                let Some((slot, enforcer, metadata)) = published[..n_published]
+                    .iter()
+                    .enumerate()
+                    .find_map(|(slot, enforcer)| {
+                        let enforcer = enforcer.as_ref().filter(|_| !used[slot])?;
+                        let metadata = published_as(&enforcer.metadata, wanted)
+                            .filter(|metadata| wanted.matches(metadata))?;
+                        Some((slot, enforcer, metadata))
+                    })
                 else {
                     continue;
                 };
                 used[slot] = true;
-                let enforcer = enforcer.clone();
-                candidate[position] = Some(enforcer);
+                candidate[position] = Some(Enforcer {
+                    cache: enforcer.cache.clone(),
+                    metadata,
+                });
                 candidate_state[position] = prior_metadata[slot].state;
                 populate[position] = false;
                 count += 1;
@@ -45387,7 +45455,7 @@ impl Storage {
         target: TableDefinitionTarget,
         mut def: TableDefBuilder,
         column_mapping: &[Option<SqlName>; MAX_COLUMNS],
-        rewrites_rows: bool,
+        row_rewrite: RowRewrite,
         invalidated_statistics: ColumnSet,
     ) -> Result<TableDefinitionChange, SqlError> {
         if self.tables.get(target.table()).is_none() {
@@ -45400,7 +45468,7 @@ impl Storage {
             target,
             def,
             column_mapping,
-            rewrites_rows,
+            row_rewrite,
             invalidated_statistics,
         )
     }
@@ -63572,3 +63640,28 @@ mod table_name_tests;
     not(feature = "sql-fixture-suite")
 ))]
 mod startup_budget;
+
+/// The columns whose encoded value differs between two images of a row,
+/// both encoded under `schema`.
+fn image_change_footprint(
+    before: &[u8],
+    after: &[u8],
+    schema: &[ColType],
+) -> Result<ColumnSet, SqlError> {
+    let columns = schema.len();
+    let mut before_payloads = [&[][..]; MAX_COLUMNS];
+    let mut before_nulls = [false; MAX_COLUMNS];
+    rowenc::encoded_columns(before, schema, &mut before_payloads, &mut before_nulls)?;
+    let mut after_payloads = [&[][..]; MAX_COLUMNS];
+    let mut after_nulls = [false; MAX_COLUMNS];
+    rowenc::encoded_columns(after, schema, &mut after_payloads, &mut after_nulls)?;
+    let mut changed = ColumnSet::EMPTY;
+    for column in 0..columns {
+        if before_nulls[column] != after_nulls[column]
+            || before_payloads[column] != after_payloads[column]
+        {
+            changed.insert(column);
+        }
+    }
+    Ok(changed)
+}

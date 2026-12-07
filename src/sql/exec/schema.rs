@@ -132,7 +132,7 @@ pub(crate) fn rename(
                 target,
                 definition,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )?;
         }

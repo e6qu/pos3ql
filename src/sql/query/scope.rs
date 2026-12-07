@@ -5125,7 +5125,7 @@ mod tests {
                     storage.select_table_definition(table, 7).0,
                     definition("pending", 1),
                     &[None; MAX_COLUMNS],
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -5141,7 +5141,7 @@ mod tests {
                     storage.select_table_definition(table, 7).0,
                     definition("published", 1),
                     &[None; MAX_COLUMNS],
-                    false,
+                    crate::storage::RowRewrite::Preserved,
                     crate::storage::ColumnSet::EMPTY,
                 )
                 .unwrap();
@@ -5376,7 +5376,7 @@ mod tests {
                 storage.select_table_definition(table, 7).0,
                 definition("source", 2),
                 &[None; MAX_COLUMNS],
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();

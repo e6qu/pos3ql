@@ -1153,7 +1153,7 @@ fn statement_row_copy_chunks_reject_a_definition_changed_after_copy_begin() {
                 target,
                 definition,
                 &mapping,
-                false,
+                crate::storage::RowRewrite::Preserved,
                 crate::storage::ColumnSet::EMPTY,
             )
             .unwrap();
@@ -1430,6 +1430,127 @@ fn private_index_bindings_survive_table_changes_savepoints_and_cold_recovery() {
                     false
                 )),
                 ["23505"]
+            );
+        }
+    }
+}
+
+/// An ALTER TABLE PostgreSQL does not rewrite computes no index key, though
+/// pos3ql writes each row again: the bindings over unchanged columns keep
+/// their keys, across savepoints, restarts, checkpoints, and an empty disk.
+#[test]
+fn alter_without_rewrite_keeps_index_keys_through_recovery() {
+    for checkpoint in [false, true] {
+        for mode in [
+            crate::config::TransactionMode::Mvcc,
+            crate::config::TransactionMode::Locking,
+        ] {
+            let name = format!("alter-kept-index-keys-{checkpoint}-{mode:?}");
+            let mut config = test_config(&name);
+            config.transaction_mode = mode;
+            config.max_ddl_per_transaction = 32;
+            config.max_catalog_versions_per_object = 8;
+            config.object_store_on = true;
+            config.object_store_sim = true;
+            config.wal_upload = true;
+            config.wal_upload_sync = true;
+            config.object_store_bucket = format!("{name}-{}", std::process::id());
+            crate::object_store::sim::drop_namespace(&config.object_store_bucket);
+            let mut budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
+            let mut engine = Engine::new(&config, &mut budget).unwrap();
+            let mut session = ConfiguredTransactionSession::new(&config, &mut budget);
+            session.success_script(
+                &mut engine,
+                "CREATE FUNCTION kept_key(v int) RETURNS int LANGUAGE sql IMMUTABLE \
+                   AS $$ SELECT v $$; \
+                 CREATE TABLE kept_keys (a int, b int, z int); \
+                 INSERT INTO kept_keys VALUES (1, 10, 1), (2, 20, 2), (3, 30, 3); \
+                 CREATE UNIQUE INDEX kept_keys_a ON kept_keys (kept_key(a)); \
+                 CREATE UNIQUE INDEX kept_keys_b ON kept_keys (b); \
+                 CREATE OR REPLACE FUNCTION kept_key(v int) RETURNS int LANGUAGE sql \
+                   IMMUTABLE AS $$ SELECT v / (v - v) $$; \
+                 ALTER TABLE kept_keys ADD COLUMN d int DEFAULT 5, DROP COLUMN z; \
+                 BEGIN; \
+                 ALTER TABLE kept_keys ADD COLUMN e int DEFAULT 1; \
+                 SAVEPOINT s; \
+                 ALTER TABLE kept_keys DROP COLUMN d; \
+                 ROLLBACK TO SAVEPOINT s; \
+                 CREATE OR REPLACE FUNCTION kept_key(v int) RETURNS int LANGUAGE sql \
+                   IMMUTABLE AS $$ SELECT v $$; \
+                 UPDATE kept_keys SET b = 25 WHERE a = 2; \
+                 CREATE OR REPLACE FUNCTION kept_key(v int) RETURNS int LANGUAGE sql \
+                   IMMUTABLE AS $$ SELECT v / (v - v) $$; \
+                 ALTER TABLE kept_keys DROP COLUMN e, ALTER COLUMN b SET NOT NULL; \
+                 COMMIT",
+                false,
+            );
+            // A key computed after the function failed would have stopped
+            // those statements; the kept keys still find and refuse rows.
+            let checks = |session: &mut ConfiguredTransactionSession, engine: &mut Engine| {
+                session.success(
+                    engine,
+                    "CREATE OR REPLACE FUNCTION kept_key(v int) RETURNS int LANGUAGE sql \
+                       IMMUTABLE AS $$ SELECT v $$",
+                    false,
+                );
+                assert_eq!(
+                    data_rows(&session.success(
+                        engine,
+                        "SET enable_seqscan = off; \
+                         SELECT a, b, d FROM kept_keys WHERE kept_key(a) = 2; \
+                         SELECT a FROM kept_keys WHERE b = 25; \
+                         SELECT count(*) FROM kept_keys WHERE b = 20; \
+                         RESET enable_seqscan",
+                        false
+                    )),
+                    ["2|25|5", "2", "0"]
+                );
+                for duplicate in [
+                    "INSERT INTO kept_keys (a, b) VALUES (3, 99)",
+                    "INSERT INTO kept_keys (a, b) VALUES (99, 25)",
+                ] {
+                    assert_eq!(
+                        error_sqlstates(&session.execute(engine, duplicate, false)),
+                        ["23505"],
+                        "{duplicate}"
+                    );
+                }
+            };
+            checks(&mut session, &mut engine);
+            engine.commit_wal().unwrap();
+            if checkpoint {
+                assert!(engine.checkpoint().unwrap());
+            }
+            drop(session);
+            drop(engine);
+            let mut warm_budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
+            let mut warm = Engine::new(&config, &mut warm_budget).unwrap();
+            let mut session = ConfiguredTransactionSession::new(&config, &mut warm_budget);
+            checks(&mut session, &mut warm);
+            warm.commit_wal().unwrap();
+            drop(session);
+            drop(warm);
+            std::fs::remove_dir_all(&config.data_dir).unwrap();
+            let mut cold_budget = test_engine_budget(&config, test_engine_budget_bytes(1 << 29));
+            let mut cold = Engine::new(&config, &mut cold_budget).unwrap();
+            let mut session = ConfiguredTransactionSession::new(&config, &mut cold_budget);
+            checks(&mut session, &mut cold);
+            session.success(
+                &mut cold,
+                "INSERT INTO kept_keys (a, b) VALUES (4, 40); \
+                 UPDATE kept_keys SET b = 15 WHERE a = 1",
+                false,
+            );
+            assert_eq!(
+                data_rows(&session.success(
+                    &mut cold,
+                    "SET enable_seqscan = off; \
+                     SELECT a FROM kept_keys WHERE kept_key(a) = 4; \
+                     SELECT a FROM kept_keys WHERE b = 15; \
+                     RESET enable_seqscan",
+                    false
+                )),
+                ["4", "1"]
             );
         }
     }

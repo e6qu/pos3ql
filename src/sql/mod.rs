@@ -34881,7 +34881,15 @@ fn apply_prepared_table_wal_payload(
                 target,
                 definition,
                 &mapping,
-                !rewrite.preserve_rows,
+                // A prepared transaction's rewrite computes its bindings'
+                // keys again when it commits.
+                if rewrite.preserve_rows {
+                    crate::storage::RowRewrite::Preserved
+                } else {
+                    crate::storage::RowRewrite::Rewritten {
+                        kept_values: crate::storage::ColumnSet::EMPTY,
+                    }
+                },
                 crate::storage::ColumnSet::EMPTY,
             )?;
         return Ok(());

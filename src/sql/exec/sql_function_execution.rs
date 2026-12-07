@@ -1089,7 +1089,6 @@ impl SqlExecution {
                             Some(&mut progress),
                         )
                     } else {
-                        let output_mark = context.responder.mark();
                         let PlpgsqlExecHost::Routine {
                             engine,
                             guc,
@@ -1120,7 +1119,8 @@ impl SqlExecution {
                                 )
                             })
                             .map_err(response_full)?;
-                        context.responder.truncate_to(output_mark)?;
+                        // The statement's notices stay: PostgreSQL sends them
+                        // as its SQL function statements raise them.
                         result.map(|()| 0)
                     }
                 },

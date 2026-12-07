@@ -98,6 +98,7 @@ mod rewritten_expression_recovery;
 mod routine_calls;
 mod routine_identity_diagnostics;
 mod routine_selection;
+mod routine_utility_statements;
 mod row_history;
 mod row_layout;
 mod row_lock_conflicts;

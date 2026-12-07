@@ -102505,6 +102505,104 @@ fn validate_all_rows<Definition0: crate::storage::DefinitionBacking>(
     Ok(())
 }
 
+/// Which CHECK constraints of `new_def` an `ALTER TABLE` of `def` checks
+/// against the table's rows, by index, as PostgreSQL's `tab->constraints`
+/// holds them: the ones the statement adds, and the ones it rebuilds because
+/// a column they read changed type or generation expression. The others
+/// already hold for every row, whose values they read the rewrite keeps, and
+/// PostgreSQL does not evaluate them again. A rebuilt one is analysed again
+/// first, as `ATPostAlterTypeParse` does before any row is read, so one the
+/// new type no longer fits fails there, without a position; its functions
+/// and operators resolve again for the new types.
+fn altered_checks_to_validate<Definition0: crate::storage::DefinitionBacking>(
+    storage: &Storage,
+    txid: u32,
+    def: &crate::storage::TableDefinition<Definition0>,
+    new_def: &mut crate::storage::TableDefBuilder,
+    actions: &[AlterAction<'_>],
+    source: &[ColSource<'_>],
+    arena: &Arena,
+) -> Result<[bool; crate::storage::MAX_CHECKS], SqlError> {
+    let mut changed = ColumnSet::EMPTY;
+    for (column, source) in source[..new_def.n_columns].iter().enumerate() {
+        let rebuilt = match *source {
+            ColSource::Cast { .. } => true,
+            ColSource::Keep(orig) => {
+                let default = new_def.columns[column].default;
+                default.is_generated() && default != def.columns()[orig].default
+            }
+            ColSource::FillDefault(_) => false,
+        };
+        if rebuilt {
+            changed.insert(column);
+        }
+    }
+    let mut validate = [false; crate::storage::MAX_CHECKS];
+    for index in 0..new_def.n_checks {
+        let check = new_def.checks[index];
+        // A constraint dropped and added again under its name is new.
+        let kept = def
+            .checks()
+            .iter()
+            .any(|existing| existing.name == check.name)
+            && !actions.iter().any(|action| {
+                matches!(action, AlterAction::DropConstraint { name, .. }
+                    if *name == check.name.as_str())
+            });
+        if !kept {
+            validate[index] = check.validation.validated();
+            continue;
+        }
+        if changed == ColumnSet::EMPTY {
+            continue;
+        }
+        let mark = arena.mark();
+        let rebuilt = (|| {
+            let text = arena
+                .alloc_str(check.expression.as_str())
+                .map_err(|_| crate::sql::eval::arena_full())?;
+            let expression = crate::sql::parser::parse_expr(text, arena)?;
+            let variables = ddl::expression_variables(expression, &*new_def)?;
+            let rebuilt = variables.has_whole_row() || variables.columns().intersects(changed);
+            if rebuilt {
+                ddl::analyse_check_expression(storage, txid, &*new_def, expression, false, arena)?;
+            }
+            Ok::<_, SqlError>(rebuilt)
+        })();
+        // Only the verdict leaves; the parse is scratch.
+        unsafe { arena.rewind_to(mark) };
+        if rebuilt? {
+            expression_bindings::capture_expression_dependencies(
+                storage,
+                new_def,
+                crate::storage::ExpressionOwner::Check(check.name),
+                check.expression.as_str(),
+                txid,
+                arena,
+            )?;
+            validate[index] = check.validation.validated();
+        }
+    }
+    Ok(validate)
+}
+
+/// Marks the CHECK constraints of `validation`, a copy of the new
+/// definition, that [`altered_checks_to_validate`] leaves unchecked as not
+/// enforced, so validating its rows evaluates only the others.
+fn enforce_only_validated_checks(
+    validation: &mut crate::storage::TableDefBuilder,
+    validate: &[bool; crate::storage::MAX_CHECKS],
+) {
+    for (check, validate) in validation.checks[..validation.n_checks]
+        .iter_mut()
+        .zip(validate)
+    {
+        if !*validate {
+            check.validation = crate::storage::ConstraintValidation::NotEnforced;
+        }
+    }
+}
+
 /// Builds `def`'s selected unique keys over the rows of `table`, a relation
 /// with `def`'s columns, as PostgreSQL builds their indexes, the exclusion
 /// constraints among them too.
@@ -106876,17 +106974,22 @@ impl AlterTree {
 }
 
 /// PostgreSQL fires `table_rewrite` here, before the table's rows are copied
-/// and after every subcommand was checked. A statement whose owner fires
-/// events stops here until the event has fired.
+/// and after every subcommand was checked. The statement stops here until
+/// its owner, which runs every rewriting statement's attempts, fired it.
 fn reach_table_rewrite(storage: &Storage, table: usize, reason: i32) -> Result<(), SqlError> {
     if reason == 0 {
         return Ok(());
     }
-    super::query::reach_event_firing(super::query::EventFiring::TableRewrite {
+    match super::query::reach_event_firing(super::query::EventFiring::TableRewrite {
         relation_oid: crate::sql::catalog::user_table_oid(storage, table),
         reason,
-    })
-    .map(|_| ())
+    })? {
+        super::query::FiringReached::Done => Ok(()),
+        super::query::FiringReached::Unarmed => Err(sql_err!(
+            sqlstate::INTERNAL_ERROR,
+            "a table rewrite ran outside its statement's attempts"
+        )),
+    }
 }
 
 /// Every rewrite identity comes from this same retained byte source.
@@ -110154,6 +110257,19 @@ fn alter_table_relation(
     {
         return sql_fail(error);
     }
+    let validated_checks = match altered_checks_to_validate(
+        storage,
+        txn.txid,
+        &def,
+        &mut new_def,
+        statement.actions,
+        &source,
+        arena,
+    ) {
+        Ok(validated) => validated,
+        Err(error) => return sql_fail(error),
+    };
+    let validated_check_count = new_def.n_checks;
 
     if let Err(error) = reach_table_rewrite(storage, table_index, pg_rewrite_reason) {
         return sql_fail(error);
@@ -110269,9 +110385,22 @@ fn alter_table_relation(
     // set-not-null over an unchanged column), the new definition — including its
     // uniqueness — is validated against the stored rows, before anything is
     // journaled. A rewrite validates each transformed image instead, below.
+    debug_assert_eq!(
+        new_def.n_checks, validated_check_count,
+        "the checks keep their order after the rewrite event"
+    );
+    let mut validation_def = new_def.clone();
+    enforce_only_validated_checks(&mut validation_def, &validated_checks);
     if !has_rewrite
         && validate_definition
-        && let Err(e) = validate_all_rows(storage, table_index, &new_def, txn.txid, arena, false)
+        && let Err(e) = validate_all_rows(
+            storage,
+            table_index,
+            &validation_def,
+            txn.txid,
+            arena,
+            false,
+        )
     {
         return sql_fail(e);
     }
@@ -110279,12 +110408,7 @@ fn alter_table_relation(
     // Build every rewritten image and validate its content
     // (NOT NULL / CHECK / foreign keys), all before any journaling, so a
     // failure — a cast error included — leaves the table untouched.
-    let mut rewrite_validation_def = new_def.clone();
-    for check in &mut rewrite_validation_def.checks[..rewrite_validation_def.n_checks] {
-        if !check.validation.validated() {
-            check.validation = crate::storage::ConstraintValidation::NotEnforced;
-        }
-    }
+    let mut rewrite_validation_def = validation_def;
     for foreign_key in &mut rewrite_validation_def.fkeys[..rewrite_validation_def.n_fkeys] {
         if !foreign_key.validation.validated() {
             foreign_key.validation = crate::storage::ConstraintValidation::NotEnforced;

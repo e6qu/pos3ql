@@ -3714,7 +3714,29 @@ fn check_row_checks(
         sequences,
         ..crate::sql::eval::NO_HOOKS
     };
-    for (i, c) in def.checks().iter().enumerate() {
+    // A written row's checks run in name order, as PostgreSQL's relation
+    // cache sorts them (`checkcmp`); ALTER TABLE tests stored rows against
+    // the checks in the order it added or rebuilt them.
+    let constraints = def.checks();
+    let mut order = [0usize; crate::storage::MAX_CHECKS];
+    let order = &mut order[..constraints.len()];
+    for (position, slot) in order.iter_mut().enumerate() {
+        *slot = position;
+    }
+    if description != RowDescription::Existing {
+        for unsorted in 1..order.len() {
+            let mut position = unsorted;
+            while position > 0
+                && constraints[order[position - 1]].name.as_str()
+                    > constraints[order[position]].name.as_str()
+            {
+                order.swap(position - 1, position);
+                position -= 1;
+            }
+        }
+    }
+    for &i in order.iter() {
+        let c = &constraints[i];
         if !c.validation.enforced() {
             continue;
         }

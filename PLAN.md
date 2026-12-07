@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 15 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 14 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -576,11 +576,20 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   (`round(random()::numeric, 6), f(a)`, `f(a + (random() * 0)::int)`) is
   computed once too: a replayed input restores the generator state its
   evaluation left. Fixture 1121.
-- [ ] A utility statement a routine body runs (`DO $$ BEGIN ALTER TABLE t
-  ADD COLUMN c int DEFAULT g(); END $$` with `g` in PL/pgSQL) raises `0A000`
-  (`PL/pgSQL functions require a resumable query executor`); its
-  `table_rewrite` triggers fire before it runs, for every table it rewrites,
-  even when a later check fails (`ALTER COLUMN missing TYPE bigint`).
+- [x] A utility statement a routine body runs (a `DO` block, a PL/pgSQL or
+  SQL function, procedure or trigger, `EXECUTE`) calls PL/pgSQL functions in
+  its defaults, `USING` clauses, `CHECK` constraints, generated columns and
+  `CREATE TABLE AS` or materialized view queries as a top-level one does;
+  it raised `0A000` (`PL/pgSQL functions require a resumable query
+  executor`). Its `table_rewrite` triggers fire where PostgreSQL fires them,
+  after the subcommands are checked and once per rewritten table, not all
+  before it runs (`ALTER COLUMN missing TYPE bigint` fires none). An `ALTER
+  TABLE` evaluates only the `CHECK` constraints it adds or rebuilds against
+  the stored rows, not every one; a rebuilt one resolves its functions again
+  for the new column type before the rewrite (`function positive(bigint)
+  does not exist`, without a position). A written row's checks run in name
+  order, and an SQL function's utility statements keep their notices.
+  Fixture 1141.
 
 **Messages, notices and positions:**
 

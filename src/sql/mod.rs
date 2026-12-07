@@ -1694,10 +1694,23 @@ fn statement_result_types<'t>(statement: &Stmt<'_>, types: &'t [i32]) -> Option<
     }
 }
 
+/// One attempt of a utility statement that [`Engine::run_utility_attempts`]
+/// runs again after each routine call or event trigger it stopped for.
+type UtilityAttempt<'f> = dyn FnMut(
+        &mut Engine,
+        &mut TxnState,
+        &mut SqlPreparedPool,
+        &mut cursor::CursorPool,
+        &GucState,
+        &mut Responder<'_>,
+    ) -> Result<Result<(), SqlError>, WireFull>
+    + 'f;
+
 /// Utility statements that evaluate expressions outside any query, so a
 /// routine they call that needs the engine runs through
-/// [`Engine::execute_with_routine_replay`]. A concurrent index build runs
-/// across transactions of its own and is not replayed.
+/// [`Engine::run_utility_attempts`], wherever the statement runs. A
+/// concurrent index build runs across transactions of its own and is not
+/// replayed.
 fn calls_routines_outside_queries(statement: &Stmt<'_>, txn: &TxnState) -> bool {
     match statement {
         Stmt::CreateIndex { .. } => txn.concurrent_index.is_none(),
@@ -25444,7 +25457,9 @@ impl Engine {
     }
 
     /// Runs a typed procedural utility through the same command boundary as
-    /// static DDL while its executor remains in the procedural module.
+    /// static DDL while its executor remains in the procedural module. One
+    /// that evaluates expressions outside queries runs its attempts as a
+    /// top-level one does, so its PL/pgSQL calls and event triggers run.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn execute_routine_utility<F>(
         &mut self,
@@ -25455,10 +25470,10 @@ impl Engine {
         guc: &GucState,
         arena: &Arena,
         responder: &mut Responder,
-        execute: F,
+        mut execute: F,
     ) -> Result<Result<(), SqlError>, WireFull>
     where
-        F: FnOnce(
+        F: FnMut(
             &mut Self,
             &mut TxnState,
             &mut SqlPreparedPool,
@@ -25514,11 +25529,6 @@ impl Engine {
         {
             return Ok(Err(error));
         }
-        if let Err(error) =
-            self.fire_table_rewrites_before(statement, txn, sqlprep, cursors, guc, arena, responder)
-        {
-            return Ok(Err(error));
-        }
         let event_ddl_mark = txn.ddl().len();
         let event_catalog_stamp = self.shared.storage.catalog_identity_sequence();
         let event_ddl_origin = txn.ddl_origin();
@@ -25552,7 +25562,20 @@ impl Engine {
         if event_tag.is_some() {
             responder.begin_command_completion_capture();
         }
-        let outcome = execute(self, txn, sqlprep, cursors, guc, responder);
+        let outcome = if calls_routines_outside_queries(statement, txn) {
+            self.run_utility_attempts(
+                statement,
+                arena,
+                txn,
+                sqlprep,
+                cursors,
+                guc,
+                responder,
+                &mut execute,
+            )
+        } else {
+            execute(self, txn, sqlprep, cursors, guc, responder)
+        };
         let completion = if event_tag.is_some() {
             match responder.take_command_completion_tag(arena, matches!(outcome, Ok(Ok(())))) {
                 Ok(tag) => tag,
@@ -25856,10 +25879,7 @@ impl Engine {
         let touched_before = txn.touched().len();
         let result = if let Err(error) = prebuilt {
             Ok(Err(error))
-        } else if capture.is_none()
-            && calls_routines_outside_queries(statement, txn)
-            && query::with_active_routine_invocations(|context| context.is_none())
-        {
+        } else if capture.is_none() && calls_routines_outside_queries(statement, txn) {
             self.execute_with_routine_replay(
                 statement,
                 arena,
@@ -26053,64 +26073,11 @@ impl Engine {
         invocations.complete_event(arena, arena, rewrite_triggers)
     }
 
-    /// Fires `table_rewrite` for every table `statement` rewrites, before it
-    /// runs, where the statement cannot stop at each rewrite for the event
-    /// (a statement a routine body runs).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the triggers run with the statement's execution services"
-    )]
-    fn fire_table_rewrites_before(
-        &mut self,
-        statement: &Stmt<'_>,
-        txn: &mut TxnState,
-        sqlprep: &mut SqlPreparedPool,
-        cursors: &mut cursor::CursorPool,
-        guc: &GucState,
-        arena: &Arena,
-        responder: &mut Responder,
-    ) -> Result<(), SqlError> {
-        let Stmt::AlterTable(alter) = statement else {
-            return Ok(());
-        };
-        if !self.table_rewrite_triggers(statement, txn, guc) {
-            return Ok(());
-        }
-        let mut targets = ArenaList::new(arena);
-        exec::table_rewrite::rewrite_targets(
-            &self.shared.storage,
-            txn.txid,
-            alter,
-            arena,
-            &mut |slot, reason| targets.push((slot, reason)).map_err(|_| eval::arena_full()),
-        )?;
-        for &(slot, reason) in targets.as_slice() {
-            self.fire_event_triggers(
-                EventTriggerInvocation::TableRewrite {
-                    relation_oid: catalog::user_table_oid(&self.shared.storage, slot),
-                    reason,
-                },
-                EventTriggerExecution {
-                    txn,
-                    sqlprep,
-                    cursors,
-                    guc,
-                    arena,
-                    responder,
-                },
-            )?;
-        }
-        Ok(())
-    }
-
     /// Runs a utility statement whose expressions are evaluated outside a
     /// query (index builds, table rewrites, materialized view population,
-    /// `ANALYZE`) so that a routine needing the engine, such as a PL/pgSQL
-    /// function in an index expression, can run: a call that leaves the
-    /// statement rolls the attempt back, runs in the engine (under the
-    /// restricted search path when a maintenance operation made it), and the
-    /// statement runs again, replaying the results of the calls it already
-    /// made in their order.
+    /// `ANALYZE`) at top level or in an SQL routine's body, so that a routine
+    /// needing the engine, such as a PL/pgSQL default, can run (see
+    /// [`Engine::run_utility_attempts`]).
     #[expect(
         clippy::too_many_arguments,
         reason = "the replay loop forwards the statement's execution services"
@@ -26129,9 +26096,68 @@ impl Engine {
         reset_workspace: bool,
         snapshot_lease: &mut Option<crate::storage::StatementSnapshotLease>,
     ) -> Result<Result<(), SqlError>, WireFull> {
+        self.run_utility_attempts(
+            statement,
+            arena,
+            txn,
+            sqlprep,
+            cursors,
+            guc,
+            responder,
+            &mut |engine, txn, sqlprep, cursors, guc, responder| {
+                let touched_before = txn.touched().len();
+                let outcome = engine.execute_stmt_with_snapshot(
+                    statement,
+                    arena,
+                    params,
+                    txn,
+                    sqlprep,
+                    cursors,
+                    guc,
+                    routine_transaction_context,
+                    responder,
+                    reset_workspace,
+                    None,
+                    snapshot_lease,
+                )?;
+                // The rows the statement wrote prepare their commit keys in
+                // its log, whose calls their index builds already made.
+                Ok(outcome.and_then(|()| {
+                    engine
+                        .shared
+                        .storage
+                        .prepare_touched_row_keys(txn.txid, &txn.touched()[touched_before..])
+                }))
+            },
+        )
+    }
+
+    /// Runs the attempts of a utility statement whose expressions are
+    /// evaluated outside a query, wherever it runs (top level, a routine
+    /// body, dynamic SQL): a call that needs the engine leaves the statement,
+    /// which rolls the attempt back; the call runs in the engine (under the
+    /// restricted search path when a maintenance operation made it), and the
+    /// statement runs again, replaying the results of the calls it already
+    /// made in their order. Event triggers run on the engine too: an attempt
+    /// stops where PostgreSQL fires `ddl_command_start` and each
+    /// `table_rewrite` (after the subcommands are checked, before each
+    /// table's rows are copied), and they fire between attempts.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the replay loop forwards the statement's execution services"
+    )]
+    fn run_utility_attempts(
+        &mut self,
+        statement: &Stmt,
+        arena: &Arena,
+        txn: &mut TxnState,
+        sqlprep: &mut SqlPreparedPool,
+        cursors: &mut cursor::CursorPool,
+        guc: &GucState,
+        responder: &mut Responder,
+        attempt: &mut UtilityAttempt<'_>,
+    ) -> Result<Result<(), SqlError>, WireFull> {
         let invocations = query::RoutineInvocationState::for_engine_calls(arena);
-        // Event triggers run on the engine too: the attempts stop where
-        // PostgreSQL fires them, and they fire between attempts.
         invocations.arm_event_firings(self.table_rewrite_triggers(statement, txn, guc));
         let replay = match sequence::begin_replay_cursor() {
             Ok(replay) => replay,
@@ -26149,32 +26175,9 @@ impl Engine {
             );
             invocations.begin_attempt();
             let output_mark = responder.attempt_mark();
-            let touched_before = txn.touched().len();
             let outcome = query::with_routine_invocation_scope(
                 Some(query::RoutineInvocationContext::new(&invocations, arena)),
-                || {
-                    let outcome = self.execute_stmt_with_snapshot(
-                        statement,
-                        arena,
-                        params,
-                        txn,
-                        sqlprep,
-                        cursors,
-                        guc,
-                        routine_transaction_context,
-                        responder,
-                        reset_workspace,
-                        None,
-                        snapshot_lease,
-                    )?;
-                    // The rows the statement wrote prepare their commit keys
-                    // in its log, whose calls their index builds already made.
-                    Ok(outcome.and_then(|()| {
-                        self.shared
-                            .storage
-                            .prepare_touched_row_keys(txn.txid, &txn.touched()[touched_before..])
-                    }))
-                },
+                || attempt(self, txn, sqlprep, cursors, guc, responder),
             )?;
             let Err(error) = outcome else {
                 return Ok(outcome);
@@ -26443,8 +26446,7 @@ impl Engine {
         }
         let event_tag = event_trigger_tag(statement);
         // Under a utility statement's replay the attempt stops here for its
-        // owner to fire `ddl_command_start` once, and each table rewrite
-        // stops for `table_rewrite`; elsewhere they fire here.
+        // owner to fire `ddl_command_start` once; elsewhere it fires here.
         if let Some(tag) = event_tag
             && txn.concurrent_index.is_none()
             && has_event_trigger(
@@ -26474,12 +26476,6 @@ impl Engine {
             {
                 return Ok(Err(error));
             }
-        }
-        if !query::event_firings_armed()
-            && let Err(error) = self
-                .fire_table_rewrites_before(statement, txn, sqlprep, cursors, guc, arena, responder)
-        {
-            return Ok(Err(error));
         }
         // Event-trigger introspection is scoped to mutations performed by this
         // command. DDL executed by a start trigger has already completed its

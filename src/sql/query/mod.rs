@@ -31,8 +31,7 @@ pub(crate) mod index_key_calls;
 mod invocation_results;
 mod statement_events;
 pub(crate) use statement_events::{
-    EventFiring, FiringReached, event_firings_armed, keep_volatile_values, reach_event_firing,
-    volatile_value,
+    EventFiring, FiringReached, keep_volatile_values, reach_event_firing, volatile_value,
 };
 mod suspended_invocations;
 pub(crate) use invocation_results::OwnedRoutineResult;

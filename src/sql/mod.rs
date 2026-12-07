@@ -25503,10 +25503,19 @@ impl Engine {
                 statement_tag(statement)
             )));
         }
+        // Like the body's other statements, the utility runs as a new nested
+        // command: its caller's command, trigger depth and snapshot return
+        // when it ends, a wait included, so a trigger firing or statement
+        // that waits after it keeps its own identity.
+        let mut command = match txn.enter_trigger_sql(&self.shared.storage) {
+            Ok(command) => command,
+            Err(error) => return Ok(Err(error)),
+        };
+        let txn = &mut *command;
         let _snapshot_lease = match self.begin_command_snapshot(
             txn,
             true,
-            true,
+            false,
             !matches!(statement, Stmt::Checkpoint | Stmt::Vacuum { .. }),
             false,
         ) {

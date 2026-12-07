@@ -1126,6 +1126,45 @@ fn after_row_reads_yield_after_storage_waits() {
     }
 }
 
+/// An AFTER trigger that runs a utility statement and then waits on a cold
+/// read resumes as the same firing: the utility ran as a nested command, so
+/// the firing still belongs to its statement's command. PostgreSQL 18.6 gives
+/// the same notices, tag and columns.
+#[test]
+fn after_row_firing_waits_after_a_utility_statement() {
+    let mut cold = cold_table(
+        "after-utility-wait",
+        crate::config::TransactionMode::Mvcc,
+        "CREATE TABLE log(a int); CREATE TABLE src(a int); \
+         CREATE FUNCTION on_insert() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         DECLARE c text; BEGIN \
+         EXECUTE format('ALTER TABLE log ADD COLUMN c%s int DEFAULT %s', NEW.a, NEW.a + 7); \
+         SELECT code INTO c FROM cold_items WHERE id = NEW.a; \
+         RAISE NOTICE 'row % %', NEW.a, c; RETURN NULL; END$$; \
+         CREATE TRIGGER src_insert AFTER INSERT ON src \
+         FOR EACH ROW EXECUTE FUNCTION on_insert();",
+    );
+    // The rewritten table stays in memory: only the firing's read is cold.
+    cold.writer
+        .success(&mut cold.engine, "INSERT INTO log VALUES (5)", true);
+    let waits = cold.run("INSERT INTO src VALUES (1), (2)", false, |_, _| {});
+    let output = cold.writer.send.readable().to_vec();
+    assert!(
+        error_sqlstates(&output).is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output)
+    );
+    assert!(waits > 0, "the firing must wait on its cold read");
+    assert!(
+        cold.completion_waits > 0,
+        "the wait must keep the finished AFTER work"
+    );
+    assert_eq!(notice_messages(&output), ["row 1 c1", "row 2 c2"]);
+    assert_eq!(command_tags(&output), ["INSERT 0 2"]);
+    assert_eq!(cold.rows("SELECT a, c1, c2 FROM log"), ["5|8|9"]);
+    cold.finish();
+}
+
 /// With no block or disk cache, every restartable statement shape finishes:
 /// an attempt after a wait that would download a block the statement already
 /// downloaded reads the rest of the statement synchronously, so restarts

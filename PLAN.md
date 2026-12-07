@@ -654,7 +654,10 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   for the new column type before the rewrite (`function positive(bigint)
   does not exist`, without a position). A written row's checks run in name
   order, and an SQL function's utility statements keep their notices.
-  Fixture 1141.
+  The utility runs as a nested command like the body's other statements, so
+  an `AFTER` trigger that runs one and then waits (a cold read, a full
+  memtable) resumes instead of raising `40001` (`saved trigger firing
+  belongs to another execution`). Fixture 1141.
 - [x] A row that breaks several constraints reports the one PostgreSQL
   reports. `INSERT`, `UPDATE`, `COPY`, `ON CONFLICT DO UPDATE`, `MERGE` and
   replication apply check the domains of the values the statement forms

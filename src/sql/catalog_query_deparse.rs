@@ -882,7 +882,7 @@ impl<'r> Writer<'r> {
         let mut order_targets = ArenaList::new(arena);
         for (index, target) in level.targets.iter().enumerate() {
             let name = match naming.names.and_then(|names| names.get(index)) {
-                Some(name) => &*arena.alloc_str(name).map_err(full)?,
+                Some(name) => arena.alloc_str(name).map_err(full)?,
                 None => target.name,
             };
             order_targets
@@ -1362,6 +1362,10 @@ enum Source<'x> {
     RuleRow,
 }
 
+/// A `USING` column as written, and the input columns (entry, column) it
+/// merges from the left and the right.
+type UsingColumn<'x> = (&'x str, (u16, u16), (u16, u16));
+
 /// A join of two FROM items (PostgreSQL's `JoinExpr` and its range table
 /// entry).
 #[derive(Clone, Copy)]
@@ -1371,7 +1375,7 @@ struct JoinNode<'x> {
     /// The entry of its `USING` (or `NATURAL`) columns, if any.
     merged: Option<u16>,
     /// Each `USING` column as written, and the input columns it merges.
-    using: &'x [(&'x str, (u16, u16), (u16, u16))],
+    using: &'x [UsingColumn<'x>],
     /// Its output columns: the merged ones, then each input's others.
     output: Part<'x>,
     /// An aliased join's entry, whose columns are `output` renamed.
@@ -2331,9 +2335,7 @@ impl<'x, 's> ColumnPass<'x, 's> {
         let in_set = match set {
             Names::Entry(entry) => {
                 let start = self.starts[entry];
-                self.names[start..start + self.scope[entry].columns.len()]
-                    .iter()
-                    .any(|chosen| *chosen == Some(name))
+                self.names[start..start + self.scope[entry].columns.len()].contains(&Some(name))
             }
             Names::Pairs(pairs) => pairs
                 .iter()

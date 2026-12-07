@@ -585,7 +585,7 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   routine is named by PostgreSQL's `func_name`, so `CREATE FUNCTION
   out(int)` and `DROP FUNCTION out(int)` are syntax errors while `CALL
   left()`, `CREATE FUNCTION public.select(int)` and `DROP FUNCTION out` are
-  not (1147).
+  not (1148).
 - [ ] A write's `WITH` query read row by row in some shapes still runs whole
   before the first row is written: a data-modifying `WITH` query and the main
   statement that both read `c` each run their own run of it (`WITH c AS

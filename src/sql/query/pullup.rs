@@ -974,12 +974,12 @@ fn push_down_restrictions<'a>(
         let Some(body) = table.subquery else {
             continue;
         };
-        if table.lateral
-            || (position > 0
-                && matches!(
-                    from.joins[position - 1].kind,
-                    JoinKind::Left | JoinKind::Full
-                ))
+        // A `LATERAL` subquery takes the conjuncts that read only it too.
+        if (position > 0
+            && matches!(
+                from.joins[position - 1].kind,
+                JoinKind::Left | JoinKind::Full
+            ))
             || from.joins[position..]
                 .iter()
                 .any(|join| matches!(join.kind, JoinKind::Right | JoinKind::Full))

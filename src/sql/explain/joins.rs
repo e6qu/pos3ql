@@ -742,6 +742,8 @@ impl Writer<'_, '_, '_, '_> {
         let (mut node, used) = chosen_scan_node(&single, depth, &scan.path);
         let definition = single.defs.stored(0).expect("a plain table");
         let pushed = super::push_outer_mask(
+            self.storage,
+            self.txid,
             self.scope,
             scan.param & query::index_paths::joins::BASE_RELIDS,
         );

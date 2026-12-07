@@ -92,6 +92,9 @@ struct PlanNode {
     /// For the root of a subplan, how its parent runs it and its name
     /// (`InitPlan 1`, `SubPlan 2`, `CTE w`).
     subplan: Option<(SubplanKind, StackStr<72>)>,
+    /// For the root of a subplan, its number, which orders its relations in
+    /// the statement's range table.
+    subplan_number: u16,
     /// The subplans this node is nested in: PostgreSQL indents each
     /// subplan two columns past its parent's children.
     shift: u8,
@@ -322,6 +325,16 @@ impl PlanNode {
 
     /// Names the relation `old` of this node's query block `new` in its
     /// conditions, keys and target list.
+    /// [`substituted_columns`] over every text the node prints.
+    fn substitute_columns(&mut self, qualifier: &str, columns: &[&str], entries: &[&str]) {
+        for (_, qual) in self.quals.iter_mut().chain(self.verbose_quals.iter_mut()) {
+            *qual = substituted_columns(qual, qualifier, columns, entries);
+        }
+        self.output = substituted_columns(&self.output, qualifier, columns, entries);
+        self.keys.plain = substituted_columns(&self.keys.plain, qualifier, columns, entries);
+        self.keys.verbose = substituted_columns(&self.keys.verbose, qualifier, columns, entries);
+    }
+
     fn requalify(&mut self, old: &str, new: &str) {
         for (_, qual) in self.quals.iter_mut().chain(self.verbose_quals.iter_mut()) {
             *qual = requalified(qual, old, new);
@@ -461,6 +474,7 @@ impl PlanNode {
         verbose_quals: NO_QUALS,
         schema: StackStr::new(),
         subplan: None,
+        subplan_number: 0,
         shift: 0,
         relations: StackStr::new(),
         plain_relations: StackStr::new(),
@@ -1253,6 +1267,51 @@ fn relation_mask(
     placed.then_some(mask)
 }
 
+/// [`relation_mask`] of a join's conjunct, whose subplans run per row read
+/// the relations they are correlated with: the join that has them all
+/// evaluates it.
+fn join_relation_mask<'a>(
+    expression: &'a Expr<'a>,
+    resolve: &dyn Fn(Option<&str>, &str) -> Option<usize>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<Option<u64>, SqlError> {
+    if !expression.contains_subquery() || !sublinks_registered(expression, true) {
+        return Ok(relation_mask(expression, resolve));
+    }
+    let mut mask = 0u64;
+    let mut placed = true;
+    let mut add = |qualifier: Option<&str>, name: &str| match resolve(qualifier, name) {
+        Some(relation) if relation < 64 => {
+            mask |= 1 << relation;
+            true
+        }
+        _ => false,
+    };
+    expression.for_each_column_reference(&mut |qualifier, name| placed &= add(qualifier, name));
+    let mut sublinks = [&Expr::Null; MAX_CONJUNCTS];
+    let mut count = 0;
+    visit_sublinks(expression, &mut |node| {
+        if let Some(slot) = sublinks.get_mut(count) {
+            *slot = node;
+        }
+        count += 1;
+    });
+    if count > sublinks.len() {
+        return Ok(None);
+    }
+    for node in &sublinks[..count] {
+        query::subquery_outer_references(node, storage, txid, arena, &mut |reference| {
+            placed &= match reference {
+                Expr::Column { qualifier, name } => add(*qualifier, name),
+                _ => false,
+            };
+        })?;
+    }
+    Ok(placed.then_some(mask))
+}
+
 /// Whether PostgreSQL's planner turns `conjunct` into an equivalence class
 /// (an equality between columns or between a column and a constant), whose
 /// clauses it regenerates after the scan's other restrictions. An
@@ -1716,10 +1775,15 @@ struct JoinQuals<'a> {
     hash_cond: Option<StackStr<512>>,
     /// Per join, indexed by the depth of the relation it adds (`0` unused).
     join_filters: &'a mut [Option<StackStr<512>>],
+    /// The depths of the joins whose restrictions join their inputs.
+    join_clauses: u64,
 }
 
 /// `relations` are named as the query exposes them; `order` lists them in
-/// the order the joins add them.
+/// the order the joins add them. `lateral` holds, per `LATERAL` relation,
+/// the relations it reads (its `lateral_relids`): its scan is parameterized
+/// by them, so it filters by a conjunct reading only it and them
+/// (`join_clause_is_movable_into`).
 #[allow(clippy::too_many_arguments)]
 fn join_quals<'a>(
     storage: &Storage,
@@ -1730,6 +1794,7 @@ fn join_quals<'a>(
     hash: bool,
     indexes: &[Option<query::IndexAccessPlan<'a>>],
     parameterized: &[bool],
+    lateral: &[u64],
     arena: &'a Arena,
 ) -> Result<Option<JoinQuals<'a>>, SqlError> {
     let count_relations = relations.len();
@@ -1747,6 +1812,7 @@ fn join_quals<'a>(
         join_filters: arena
             .alloc_slice_with(count_relations, |_| None)
             .map_err(|_| arena_full())?,
+        join_clauses: 0,
     };
     let Some(condition) = condition else {
         return Ok(Some(quals));
@@ -1894,7 +1960,7 @@ fn join_quals<'a>(
         {
             continue;
         }
-        let Some(mask) = relation_mask(conjunct, &resolve) else {
+        let Some(mask) = join_relation_mask(conjunct, &resolve, storage, txid, arena)? else {
             return Ok(None);
         };
         if mask.count_ones() == 1 {
@@ -1942,6 +2008,37 @@ fn join_quals<'a>(
             .map(|relation| position[relation])
             .max()
             .expect("a join conjunct reads relations");
+        quals.join_clauses |= 1 << depth;
+        let last = order[depth];
+        let references = lateral.get(last).copied().unwrap_or(0);
+        if references != 0 && mask & !(1 << last) & !references == 0 {
+            // An equality of two columns is its equivalence class's, built
+            // with the outer relation's member first.
+            let conjunct = match conjunct {
+                Expr::Binary {
+                    operator: BinaryOp::Eq,
+                    left,
+                    right,
+                    source_position,
+                } if column_relation(left).is_some_and(|(relation, _)| relation == last)
+                    && column_relation(right).is_some_and(|(relation, _)| relation != last) =>
+                {
+                    &*arena
+                        .alloc(Expr::Binary {
+                            source_position: *source_position,
+                            operator: BinaryOp::Eq,
+                            left: right,
+                            right: left,
+                        })
+                        .map_err(|_| arena_full())?
+                }
+                _ => conjunct,
+            };
+            if !push(moved, moved_count, last, conjunct) {
+                return Ok(None);
+            }
+            continue;
+        }
         if hash
             && depth == 1
             && let Some(equality) = equijoin(conjunct, &resolve, order[0], arena)?
@@ -2272,7 +2369,8 @@ fn scan_filters<'a>(
                 pretty: false,
                 qualify: true,
                 order_targets: None,
-                bare: Some(exposed),
+                // A `Subquery Scan` qualifies its own columns too.
+                bare: relation.subquery.is_none().then_some(exposed),
                 domain_value: None,
                 sublinks: Some(&registered_sublink),
                 references: None,
@@ -2293,6 +2391,50 @@ fn scan_filters<'a>(
         }
     }
     Ok(true)
+}
+
+/// Per relation of `statement`'s FROM, for a `LATERAL` one the relations
+/// before it that it reads, as a mask over `relations`; 0 for the others.
+fn lateral_relations<'a>(
+    storage: &Storage,
+    txid: u32,
+    statement: &'a Select<'a>,
+    scope: &QueryScope<'_>,
+    relations: &[JoinRelation<'_>],
+    arena: &'a Arena,
+) -> Result<&'a [u64], SqlError> {
+    let masks = arena
+        .alloc_slice_with(scope.n, |_| 0u64)
+        .map_err(|_| arena_full())?;
+    let Some(from) = statement.from.as_ref() else {
+        return Ok(masks);
+    };
+    let items = core::iter::once(&from.base).chain(from.joins.iter().map(|join| &join.table));
+    for (table, item) in items.enumerate().take(scope.n.min(64)) {
+        if !scope.lateral[table] {
+            continue;
+        }
+        let mut mask = 0u64;
+        let mut visit = |qualifier: Option<&str>, name: &str| {
+            if let Some(relation) = resolve_relation(&relations[..table], qualifier, name) {
+                mask |= 1 << relation;
+            }
+        };
+        match item.subquery {
+            Some(body) => {
+                query::select_outer_columns(body, storage, txid, arena, &mut |qualifier, name| {
+                    visit(qualifier, name)
+                })?
+            }
+            None => {
+                for argument in item.func_args.into_iter().flatten() {
+                    argument.for_each_column_reference(&mut visit);
+                }
+            }
+        }
+        masks[table] = mask;
+    }
+    Ok(masks)
 }
 
 /// The relation of `relations` a column reference names, when exactly one
@@ -2328,8 +2470,10 @@ fn resolve_relation(
 /// filtered below the join; one reading only rows the join itself nulls,
 /// or both inputs, stays on the join as its hash condition or join filter.
 /// A `WHERE` conjunct reading a relation an outer join nulls filters the
-/// join's output (`Filter`) at the join that nulls it. None when a conjunct
-/// cannot be placed.
+/// join's output (`Filter`) at the join that nulls it. A `LATERAL`
+/// relation's scan filters by a conjunct of its join reading only it and the
+/// relations it reads (`lateral`, as [`join_quals`] takes it). None when a
+/// conjunct cannot be placed.
 #[allow(clippy::too_many_arguments)]
 fn outer_join_quals<'a>(
     storage: &Storage,
@@ -2341,6 +2485,7 @@ fn outer_join_quals<'a>(
     hash: bool,
     indexes: &[Option<query::IndexAccessPlan<'a>>],
     parameterized: &[bool],
+    lateral: &[u64],
     arena: &'a Arena,
 ) -> Result<Option<OuterJoinQuals<'a>>, SqlError> {
     use crate::sql::ast::JoinKind;
@@ -2364,6 +2509,10 @@ fn outer_join_quals<'a>(
             .filter(|&join| nulls(join, relation))
             .max()
             .unwrap_or(0)
+    };
+    let movable = |mask: u64, relation: usize| {
+        let references = lateral.get(relation).copied().unwrap_or(0);
+        references != 0 && mask & (1 << relation) != 0 && mask & !(1 << relation) & !references == 0
     };
     let own = arena
         .alloc_slice_with(count * MAX_CONJUNCTS, |_| &Expr::Null)
@@ -2392,6 +2541,7 @@ fn outer_join_quals<'a>(
         .map_err(|_| arena_full())?;
     let mut hash_conds = [&Expr::Null; MAX_CONJUNCTS];
     let mut hash_count = 0;
+    let mut join_clauses = 0u64;
     let push = |list: &mut [&'a Expr<'a>], counts: &mut [usize], slot: usize, conjunct| {
         if counts[slot] == MAX_CONJUNCTS {
             return false;
@@ -2424,7 +2574,7 @@ fn outer_join_quals<'a>(
             {
                 continue;
             }
-            let Some(mask) = relation_mask(conjunct, &resolve) else {
+            let Some(mask) = join_relation_mask(conjunct, &resolve, storage, txid, arena)? else {
                 return Ok(None);
             };
             if mask == 0 {
@@ -2432,6 +2582,9 @@ fn outer_join_quals<'a>(
             }
             let highest = 63 - mask.leading_zeros() as usize;
             let single = (mask.count_ones() == 1).then_some(highest);
+            if single.is_none() {
+                join_clauses |= 1 << if depth == 0 { highest } else { depth };
+            }
             let placed = if depth == 0 {
                 let nulled = (0..count)
                     .filter(|relation| mask & (1 << relation) != 0)
@@ -2441,6 +2594,12 @@ fn outer_join_quals<'a>(
                 if nulled == 0 {
                     match single {
                         Some(relation) => push(own, own_count, relation, conjunct),
+                        None if (joins[highest - 1].kind.is_cross()
+                            || joins[highest - 1].kind == JoinKind::Inner)
+                            && movable(mask, highest) =>
+                        {
+                            push(moved, moved_count, highest, conjunct)
+                        }
                         None if joins[highest - 1].kind.is_cross()
                             || joins[highest - 1].kind == JoinKind::Inner =>
                         {
@@ -2468,6 +2627,11 @@ fn outer_join_quals<'a>(
                 };
                 if pushed_down {
                     push(own, own_count, highest, conjunct)
+                } else if matches!(kind, JoinKind::Left | JoinKind::Inner)
+                    && single.is_none()
+                    && movable(mask, depth)
+                {
+                    push(moved, moved_count, depth, conjunct)
                 } else if hash
                     && depth == 1
                     && let Some(equality) = equijoin(conjunct, &resolve, 0, arena)?
@@ -2497,6 +2661,7 @@ fn outer_join_quals<'a>(
         hash_cond: None,
         join_filters: slots()?,
         post_filters: slots()?,
+        join_clauses,
     };
     if !scan_filters(
         storage,
@@ -2598,6 +2763,8 @@ struct OuterJoinQuals<'a> {
     hash_cond: Option<StackStr<512>>,
     join_filters: &'a mut [Option<StackStr<512>>],
     post_filters: &'a mut [Option<StackStr<512>>],
+    /// The depths of the joins whose restrictions join their inputs.
+    join_clauses: u64,
 }
 
 /// The index condition and filter of a scan of one relation reading
@@ -2703,9 +2870,14 @@ fn derived_relation_filter<'a>(
         }
     }
     let resolve = |qualifier: Option<&str>, name: &str| -> Option<usize> {
-        (qualifier.is_none_or(|qualifier| qualifier == exposed)
-            && columns.iter().any(|column| column.name == name))
-        .then_some(0)
+        if qualifier.is_none_or(|qualifier| qualifier == exposed)
+            && columns.iter().any(|column| column.name == name)
+        {
+            return Some(0);
+        }
+        // A correlated subquery's condition reads its enclosing query's
+        // relation as a parameter.
+        outer_column(storage, txid, qualifier, name).then_some(1)
     };
     let mut conjuncts = [&Expr::Null; MAX_CONJUNCTS];
     let mut count = 0;
@@ -2727,10 +2899,19 @@ fn derived_relation_filter<'a>(
         exposed,
         crate::sql::catalog::deparse::Columns::Derived(columns),
     )];
-    let joined = [crate::sql::catalog::deparse::Joined {
+    let own = crate::sql::catalog::deparse::Joined {
         unqualified: true,
         ..joined[0]
-    }];
+    };
+    let outer_relations = ScanOuterRelations::new(storage, txid, arena)?;
+    let outer_count = outer_relations.count;
+    let mut with_outer = [own; 9];
+    for at in 0..outer_count {
+        if let Some(joined) = outer_relations.joined(at) {
+            with_outer[at + 1] = joined;
+        }
+    }
+    let qualify = verbose || names == DerivedNames::Qualified;
     let context = crate::sql::catalog::deparse::Context {
         storage,
         txid,
@@ -2738,15 +2919,16 @@ fn derived_relation_filter<'a>(
         dependencies: None,
         table: None,
         parameters: &[],
-        joined: &joined,
+        joined: &with_outer[..=outer_count],
         pretty: false,
-        qualify: verbose || names == DerivedNames::Qualified,
+        qualify,
         domain_value: None,
         sublinks: Some(&registered_sublink),
         references: None,
         folded: true,
         order_targets: None,
-        bare: None,
+        // Its own columns print bare, the enclosing query's qualified.
+        bare: (outer_count != 0 && !qualify).then_some(exposed),
     };
     deparse_qual(&context, &conjuncts[..count], arena)
 }
@@ -2867,16 +3049,9 @@ fn single_relation_quals<'a>(
             return Some(0);
         }
         // A correlated subquery's condition reads its enclosing query's
-        // relation as a parameter.
-        let mut outer = false;
-        outer_relations(storage, txid, |relation, definition| {
-            outer |= qualifier.is_some_and(|qualifier| qualifier == relation)
-                && definition
-                    .columns()
-                    .iter()
-                    .any(|column| column.name.as_str() == name);
-        });
-        outer.then_some(1)
+        // relation as a parameter, by a qualified name or one its own
+        // relation lacks.
+        outer_column(storage, txid, qualifier, name).then_some(1)
     };
     let mut conjuncts = [&Expr::Null; MAX_CONJUNCTS];
     let mut count = 0;
@@ -2957,32 +3132,13 @@ fn single_relation_quals<'a>(
             .alloc_slice_with(ordered.len(), |position| ordered[position].2)
             .map_err(|_| arena_full())?
     };
-    // The enclosing query's relation, or the relations a join's
-    // parameterized scan reads, whose columns print qualified.
-    let (outer, outer_count) = OUTER_RELATIONS.with(|outer| {
-        let outer = outer.borrow();
-        let count = JOIN_OUTER_RELATIONS
-            .with(core::cell::Cell::get)
-            .max(1)
-            .min(outer.1);
-        let mut taken = [(StackStr::<64>::new(), 0usize); 8];
-        for (at, held) in taken.iter_mut().enumerate().take(count) {
-            *held = outer.0[outer.1 - count + at];
-        }
-        (taken, count)
-    });
-    let outer_definitions: [_; 8] =
-        core::array::from_fn(|at| (at < outer_count).then(|| storage.table_def(outer[at].1, txid)));
-    let mut outer_names = [""; 8];
-    for (name, (held, _)) in outer_names.iter_mut().zip(&outer).take(outer_count) {
-        *name = arena.alloc_str(held.as_str()).map_err(|_| arena_full())?;
-    }
+    let outer_relations = ScanOuterRelations::new(storage, txid, arena)?;
+    let outer_count = outer_relations.count;
     let own = crate::sql::catalog::deparse::Joined::new(exposed, &aliased);
     let mut with_outer = [own; 9];
     for at in 0..outer_count {
-        if let Some(definition) = outer_definitions[at].as_deref() {
-            with_outer[at + 1] =
-                crate::sql::catalog::deparse::Joined::new(outer_names[at], definition);
+        if let Some(joined) = outer_relations.joined(at) {
+            with_outer[at + 1] = joined;
         }
     }
     let joined: &[crate::sql::catalog::deparse::Joined<'_>] = &with_outer[..=outer_count];
@@ -3011,6 +3167,84 @@ fn single_relation_quals<'a>(
         None => None,
     };
     Ok((index_cond, deparse_qual(&context, conjuncts, arena)?))
+}
+
+/// The relations a scan's conditions read around its own, whose columns
+/// print qualified: the enclosing query's, or those a join's parameterized
+/// scan reads.
+struct ScanOuterRelations<'s, 'a> {
+    definitions: [Option<crate::storage::TableDefinitionRead<'s>>; 8],
+    columns: [Option<&'a [crate::sql::catalog::deparse::Column<'a>]>; 8],
+    names: [&'a str; 8],
+    count: usize,
+}
+
+impl<'s, 'a> ScanOuterRelations<'s, 'a> {
+    fn new(storage: &'s Storage, txid: u32, arena: &'a Arena) -> Result<Self, SqlError> {
+        let (outer, count) = OUTER_RELATIONS.with(|outer| {
+            let outer = outer.borrow();
+            let count = JOIN_OUTER_RELATIONS
+                .with(core::cell::Cell::get)
+                .max(1)
+                .min(outer.1);
+            let mut taken = [OuterRelation::EMPTY; 8];
+            for (at, held) in taken.iter_mut().enumerate().take(count) {
+                *held = outer.0[outer.1 - count + at];
+            }
+            (taken, count)
+        });
+        let mut relations = Self {
+            definitions: core::array::from_fn(|at| match outer[at].source {
+                OuterSource::Stored(slot) if at < count => Some(storage.table_def(slot, txid)),
+                _ => None,
+            }),
+            columns: [None; 8],
+            names: [""; 8],
+            count,
+        };
+        for at in 0..count {
+            relations.names[at] = arena
+                .alloc_str(outer[at].name.as_str())
+                .map_err(|_| arena_full())?;
+            if let OuterSource::Columns { start, count } = outer[at].source {
+                let columns = arena
+                    .alloc_slice_with(count, |_| crate::sql::catalog::deparse::Column {
+                        name: "",
+                        type_oid: None,
+                        merged: None,
+                        type_mod: -1,
+                    })
+                    .map_err(|_| arena_full())?;
+                let held = OUTER_COLUMNS.with(|held| held.borrow().0);
+                for (column, (name, type_oid)) in
+                    columns.iter_mut().zip(&held[start..start + count])
+                {
+                    column.name = arena.alloc_str(name.as_str()).map_err(|_| arena_full())?;
+                    column.type_oid = *type_oid;
+                }
+                relations.columns[at] = Some(columns);
+            }
+        }
+        Ok(relations)
+    }
+
+    /// Relation `at` as the deparser reads it.
+    fn joined(&self, at: usize) -> Option<crate::sql::catalog::deparse::Joined<'_>> {
+        match (self.columns[at], self.definitions[at].as_deref()) {
+            (Some(columns), _) => Some(crate::sql::catalog::deparse::Joined {
+                unqualified: true,
+                ..crate::sql::catalog::deparse::Joined::rule_columns(
+                    self.names[at],
+                    crate::sql::catalog::deparse::Columns::Derived(columns),
+                )
+            }),
+            (None, Some(definition)) => Some(crate::sql::catalog::deparse::Joined::new(
+                self.names[at],
+                definition,
+            )),
+            (None, None) => None,
+        }
+    }
 }
 
 /// The members a FROM item's partitioned table or inheritance tree scan
@@ -5900,6 +6134,7 @@ fn scan_node<'a>(
         verbose_quals: NO_QUALS,
         schema,
         subplan: None,
+        subplan_number: 0,
         shift: 0,
         relations: StackStr::new(),
         plain_relations: StackStr::new(),
@@ -6088,80 +6323,189 @@ thread_local! {
     /// Whether the statement being planned scans a partitioned table or an
     /// inheritance tree whose members joined its range table.
     static EXPANDED_RELATIONS: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
-    /// The single stored relation of each query level around the one being
-    /// planned, by exposed name and slot, which a correlated subquery's
-    /// conditions name qualified.
-    static OUTER_RELATIONS: core::cell::RefCell<([(StackStr<64>, usize); 8], usize)> =
-        const { core::cell::RefCell::new(([(StackStr::new(), 0); 8], 0)) };
+    /// The relations of the query levels around the one being planned, by
+    /// exposed name, which a correlated subquery's conditions name
+    /// qualified.
+    static OUTER_RELATIONS: core::cell::RefCell<([OuterRelation; 8], usize)> =
+        const { core::cell::RefCell::new(([OuterRelation::EMPTY; 8], 0)) };
+    /// The columns of the [`OUTER_RELATIONS`] that are not stored tables, by
+    /// name and type.
+    static OUTER_COLUMNS: core::cell::RefCell<OuterColumns> =
+        const { core::cell::RefCell::new(([(StackStr::new(), None); 256], 0)) };
     /// How many of the top [`OUTER_RELATIONS`] a join's parameterized scan
     /// reads, all of which its conditions print qualified.
     static JOIN_OUTER_RELATIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-/// Pushes the relations of `mask` in `scope` as the ones whose values a
-/// join's parameterized scan reads, returning how many it pushed.
-fn push_outer_mask(scope: &QueryScope<'_>, mask: Relids) -> usize {
+/// The columns held for [`OUTER_RELATIONS`], by name and type, and how many
+/// are in use.
+type OuterColumns = ([(StackStr<64>, Option<i32>); 256], usize);
+
+/// A relation of a query level around the one being planned.
+#[derive(Clone, Copy)]
+struct OuterRelation {
+    name: StackStr<64>,
+    source: OuterSource,
+}
+
+#[derive(Clone, Copy)]
+enum OuterSource {
+    /// A stored table, by slot.
+    Stored(usize),
+    /// A subquery's, function's or `WITH` query's rows: `count` of
+    /// [`OUTER_COLUMNS`] from `start`.
+    Columns { start: usize, count: usize },
+}
+
+impl OuterRelation {
+    /// How many relations around the query being planned are held.
+    const CAPACITY: usize = 8;
+    const EMPTY: Self = Self {
+        name: StackStr::new(),
+        source: OuterSource::Stored(0),
+    };
+}
+
+/// Pushes the relation `name`, read from `source`, around the query being
+/// planned; false when the relations are at capacity.
+fn push_outer(name: &str, source: OuterSource) -> bool {
     OUTER_RELATIONS.with(|outer| {
         let mut outer = outer.borrow_mut();
-        let mut pushed = 0;
-        for table in 0..scope.n {
-            if !mask.contains(table as u32) {
-                continue;
-            }
-            let count = outer.1;
-            if count == outer.0.len() {
-                break;
-            }
-            outer.0[count] = (StackStr::from_str(scope.names[table]), scope.slots[table]);
-            outer.1 = count + 1;
-            pushed += 1;
+        let count = outer.1;
+        if count == outer.0.len() {
+            return false;
         }
-        JOIN_OUTER_RELATIONS.with(|join| join.set(pushed));
-        pushed
+        outer.0[count] = OuterRelation {
+            name: StackStr::from_str(name),
+            source,
+        };
+        outer.1 = count + 1;
+        true
     })
+}
+
+/// Pushes FROM item `table` of `scope` around the query being planned: a
+/// stored table by slot, another relation by its columns. False when the
+/// relations or their columns are at capacity.
+fn push_scope_relation(storage: &Storage, txid: u32, scope: &QueryScope<'_>, table: usize) -> bool {
+    let slot = scope.slots[table];
+    if scope.derived[table].is_none() && slot != usize::MAX {
+        return push_outer(scope.names[table], OuterSource::Stored(slot));
+    }
+    let Some(definition) = scope.defs.get(table) else {
+        return false;
+    };
+    let columns = &definition.columns[..definition.n_columns];
+    let start = OUTER_COLUMNS.with(|held| {
+        let mut held = held.borrow_mut();
+        let start = held.1;
+        if held.0.len() - start < columns.len() {
+            return None;
+        }
+        for (at, column) in columns.iter().enumerate() {
+            held.0[start + at] = (
+                StackStr::from_str(column.name.as_str()),
+                storage.routine_type_oid(column.ctype, column.user_type, txid),
+            );
+        }
+        held.1 = start + columns.len();
+        Some(start)
+    });
+    let Some(start) = start else {
+        return false;
+    };
+    let pushed = push_outer(
+        scope.names[table],
+        OuterSource::Columns {
+            start,
+            count: columns.len(),
+        },
+    );
+    if !pushed {
+        OUTER_COLUMNS.with(|held| held.borrow_mut().1 = start);
+    }
+    pushed
+}
+
+/// Pops the `pushed` relations pushed last, and their columns.
+fn pop_outer(pushed: usize) {
+    OUTER_RELATIONS.with(|outer| {
+        let mut outer = outer.borrow_mut();
+        outer.1 -= pushed;
+        let end = outer.0[..outer.1]
+            .iter()
+            .map(|relation| match relation.source {
+                OuterSource::Columns { start, count } => start + count,
+                OuterSource::Stored(_) => 0,
+            })
+            .max()
+            .unwrap_or(0);
+        OUTER_COLUMNS.with(|held| held.borrow_mut().1 = end);
+    });
+}
+
+/// Pushes the relations of `mask` in `scope` as the ones whose values a
+/// join's parameterized scan reads, returning how many it pushed.
+fn push_outer_mask(storage: &Storage, txid: u32, scope: &QueryScope<'_>, mask: Relids) -> usize {
+    let mut pushed = 0;
+    for table in 0..scope.n {
+        if !mask.contains(table as u32) {
+            continue;
+        }
+        if !push_scope_relation(storage, txid, scope, table) {
+            break;
+        }
+        pushed += 1;
+    }
+    JOIN_OUTER_RELATIONS.with(|join| join.set(pushed));
+    pushed
 }
 
 /// Pops relations [`push_outer_mask`] pushed.
 fn pop_outer_relations(pushed: usize) {
     JOIN_OUTER_RELATIONS.with(|join| join.set(0));
-    OUTER_RELATIONS.with(|outer| outer.borrow_mut().1 -= pushed);
+    pop_outer(pushed);
 }
 
-/// Pushes the stored relations left of `table` in `scope` as relations
-/// around the query being planned, returning how many it pushed.
-fn push_outer_relations(scope: &QueryScope<'_>, table: usize) -> usize {
-    OUTER_RELATIONS.with(|outer| {
-        let mut outer = outer.borrow_mut();
-        let mut pushed = 0;
-        for left in 0..table {
-            let slot = scope.slots[left];
-            if scope.derived[left].is_some() || slot == usize::MAX {
-                continue;
-            }
-            let count = outer.1;
-            if count == outer.0.len() {
-                break;
-            }
-            outer.0[count] = (StackStr::from_str(scope.names[left]), slot);
-            outer.1 = count + 1;
-            pushed += 1;
-        }
-        pushed
-    })
-}
-
-/// The relations of the query levels around the one being planned.
-fn outer_relations(
+/// Pushes the relations left of `table` in `scope` as relations around the
+/// query being planned, returning how many it pushed.
+fn push_outer_relations(
     storage: &Storage,
     txid: u32,
-    mut visit: impl FnMut(&str, &crate::storage::TableDef),
-) {
+    scope: &QueryScope<'_>,
+    table: usize,
+) -> usize {
+    let mut pushed = 0;
+    for left in 0..table {
+        if !push_scope_relation(storage, txid, scope, left) {
+            break;
+        }
+        pushed += 1;
+    }
+    pushed
+}
+
+/// Whether a relation of the query levels around the one being planned has
+/// the column `qualifier.name` (or `name`, unqualified).
+fn outer_column(storage: &Storage, txid: u32, qualifier: Option<&str>, name: &str) -> bool {
     OUTER_RELATIONS.with(|outer| {
         let outer = outer.borrow();
-        for (name, slot) in &outer.0[..outer.1] {
-            visit(name.as_str(), &storage.table_def(*slot, txid));
-        }
-    });
+        outer.0[..outer.1].iter().any(|relation| {
+            qualifier.is_none_or(|qualifier| qualifier == relation.name.as_str())
+                && match relation.source {
+                    OuterSource::Stored(slot) => storage
+                        .table_def(slot, txid)
+                        .columns()
+                        .iter()
+                        .any(|column| column.name.as_str() == name),
+                    OuterSource::Columns { start, count } => OUTER_COLUMNS.with(|held| {
+                        held.borrow().0[start..start + count]
+                            .iter()
+                            .any(|(column, _)| column.as_str() == name)
+                    }),
+                }
+        })
+    })
 }
 
 /// Plans the select-list, `WHERE` and `HAVING` subqueries of `statement`
@@ -6234,41 +6578,35 @@ fn plan_sublinks<'a>(
         });
     }
     let found = found.as_slice();
-    let relation = statement.from.as_ref().and_then(|from| {
-        (from.joins.is_empty() && from.base.subquery.is_none() && !from.base.is_function_source())
-            .then(|| {
-                (
-                    from.base.alias.unwrap_or(from.base.table),
-                    from.base.schema,
-                    from.base.table,
-                )
-            })
-    });
+    // The query's FROM items, which a correlated subquery's conditions read.
+    let scope = match statement.from.as_ref() {
+        Some(from) if !found.is_empty() => Some(QueryScope::resolve_schema(
+            storage, from, txid, arena, outer,
+        )?),
+        _ => None,
+    };
     let mut planned = crate::mem::arena::ArenaList::new(arena);
     for &(node, origin) in found {
         let Some(select) = sublink_query(node) else {
             continue;
         };
         let correlated = query::subquery_node_correlated(node, storage, txid, arena)?;
-        let outer_slot =
-            relation.and_then(|(_, schema, table)| relation_slot(storage, txid, schema, table));
-        if correlated && outer_slot.is_none() {
-            continue;
-        }
-        let pushed = correlated
-            && OUTER_RELATIONS.with(|outer| {
-                let mut outer = outer.borrow_mut();
-                let count = outer.1;
-                if count == outer.0.len() {
-                    return false;
+        let mut pushed = 0;
+        if correlated && let Some(scope) = scope.as_ref() {
+            for table in 0..scope.n {
+                if !push_scope_relation(storage, txid, scope, table) {
+                    pop_outer(pushed);
+                    return Err(sql_err!(
+                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                        "EXPLAIN reads at most {} relations around a subquery",
+                        OuterRelation::CAPACITY
+                    ));
                 }
-                outer.0[count] = (
-                    StackStr::from_str(relation.expect("checked").0),
-                    outer_slot.expect("checked"),
-                );
-                outer.1 = count + 1;
-                true
-            });
+                pushed += 1;
+            }
+        }
+        // Its conditions may name any of them.
+        let prior_outer = JOIN_OUTER_RELATIONS.with(|join| join.replace(pushed));
         SUBLINK_DEPTH.with(|depth| depth.set(depth.get() + 1));
         let inner = plan_select(
             storage,
@@ -6279,9 +6617,8 @@ fn plan_sublinks<'a>(
             arena,
         );
         SUBLINK_DEPTH.with(|depth| depth.set(depth.get() - 1));
-        if pushed {
-            OUTER_RELATIONS.with(|outer| outer.borrow_mut().1 -= 1);
-        }
+        JOIN_OUTER_RELATIONS.with(|join| join.set(prior_outer));
+        pop_outer(pushed);
         let Plan { nodes, count, .. } = inner?;
         // `simplify_EXISTS_query` drops an `EXISTS` subquery's output.
         if matches!(node, Expr::Exists(_)) {
@@ -6375,10 +6712,12 @@ fn plan_ctes<'a>(
         let cte_block = block.child(Segment::Cte(cte.position));
         let plan = match cte.query {
             // Execution runs the query as a set operation's one branch.
+            // PostgreSQL plans it as its own query level, preprocessed and
+            // its constants folded (`subquery_planner`).
             query::PlannedCteQuery::Select(select) => plan_derived(
                 storage,
                 txid,
-                select,
+                preprocess_select(select, storage, txid, arena)?,
                 outer,
                 cte_block.child(Segment::Branch(0)),
                 arena,
@@ -6543,84 +6882,13 @@ fn attach_subplans<'a>(
     let mut attached = Plan::new(arena, total)?;
     attached.methods = plan.methods;
     attached.planning_micros = plan.planning_micros;
-    // PostgreSQL names each relation of the statement's range table
-    // uniquely, in order: the query's own first, then each subplan's, a
-    // repeated name taking the first free `_1`, `_2`, ... suffix.
-    let used = arena
-        .alloc_slice_with(total, |_| StackStr::<96>::new())
-        .map_err(|_| arena_full())?;
-    let mut used_count = 0usize;
-    for node in nodes {
-        if !node.relation.as_str().is_empty() && used_count < used.len() {
-            used[used_count] = StackStr::from_str(node.exposed_name());
-            used_count += 1;
-        }
-    }
     let ordered = arena
         .alloc_slice_with(sublinks.len(), |index| index)
         .map_err(|_| arena_full())?;
     ordered.sort_unstable_by_key(|&index| sublinks[index].number);
-    let renamed = arena
-        .alloc_slice_with(total, |_| None::<StackStr<96>>)
-        .map_err(|_| arena_full())?;
-    let mut offsets = [0usize; MAX_SUBPLANS];
-    let mut offset = 0usize;
-    for (index, sublink) in sublinks.iter().enumerate() {
-        offsets[index.min(MAX_SUBPLANS - 1)] = offset;
-        offset += sublink.nodes.len();
-    }
-    for &index in ordered.iter() {
-        for (at, node) in sublinks[index].nodes.iter().enumerate() {
-            if node.relation.as_str().is_empty() {
-                continue;
-            }
-            // A write's scan of its target reads the write's own range
-            // table entry.
-            if let Some(target) = sublinks[index].nodes[..at].iter().position(|earlier| {
-                matches!(
-                    earlier.name.as_str(),
-                    "Insert" | "Update" | "Delete" | "Merge"
-                ) && earlier.relation == node.relation
-                    && earlier.alias == node.alias
-            }) {
-                renamed[offsets[index] + at] = renamed[offsets[index] + target];
-                continue;
-            }
-            let name = node.exposed_name();
-            let mut unique = StackStr::<96>::from_str(name);
-            let mut suffix = 1usize;
-            while used[..used_count]
-                .iter()
-                .any(|held| held.as_str() == unique.as_str())
-            {
-                unique = StackStr::new();
-                let _ = write!(unique, "{name}_{suffix}");
-                suffix += 1;
-            }
-            if unique.as_str() != name {
-                renamed[offsets[index] + at] = Some(unique);
-            }
-            if used_count < used.len() {
-                used[used_count] = unique;
-                used_count += 1;
-            }
-        }
-    }
     let push_subplan = |attached: &mut Plan<'a>, parent: PlanNode, index: usize| {
         let sublink = &sublinks[index];
         for (at, node) in sublink.nodes.iter().enumerate() {
-            // The conditions and lists of a renamed relation's query block
-            // name it as renamed.
-            let mut node = *node;
-            for (other, renamed_node) in sublink.nodes.iter().enumerate() {
-                let Some(new) = renamed[offsets[index] + other] else {
-                    continue;
-                };
-                if renamed_node.key.map(|key| key.block) == node.key.map(|key| key.block) {
-                    node.requalify(renamed_node.exposed_name(), new.as_str());
-                }
-            }
-            let node = &node;
             let mut name = StackStr::<72>::new();
             match sublink.cte {
                 Some(cte) => {
@@ -6638,12 +6906,16 @@ fn attach_subplans<'a>(
                 } else {
                     node.subplan
                 },
+                subplan_number: if at == 0 {
+                    sublink.number
+                } else {
+                    node.subplan_number
+                },
                 initplan_charge: if at == 0 && sublink.kind == SubplanKind::InitPlan {
                     sublink.initplan_cost()
                 } else {
                     node.initplan_charge
                 },
-                alias: renamed[offsets[index] + at].unwrap_or(node.alias),
                 ..*node
             })?;
         }
@@ -8378,10 +8650,13 @@ fn plan_pulled_select<'a>(
             && statement.from.as_ref().is_some_and(|from| {
                 from.joins.iter().all(|join| {
                     join.kind.is_cross() || join.kind == crate::sql::ast::JoinKind::Inner
-                }) && !scope.lateral[..scope.n].iter().any(|&lateral| lateral)
+                })
             })
     });
     let mut join_condition = statement.where_clause;
+    // The joins, by the position of the relation each adds, whose
+    // restrictions read both inputs.
+    let mut join_clauses = 0u64;
     if inner_joins && let (Some(from), Some(scope)) = (statement.from.as_ref(), scope.as_ref()) {
         // A `USING` or `NATURAL` join's condition is the one analysis
         // synthesized.
@@ -8456,8 +8731,8 @@ fn plan_pulled_select<'a>(
                     // function's, read by a `Function Scan`.
                     (None, None)
                         if item.cte.is_some()
-                            || ((item.func_args.is_some() || item.rows_from.is_some())
-                                && !scope.lateral[table]) =>
+                            || item.func_args.is_some()
+                            || item.rows_from.is_some() =>
                     {
                         match scope.defs.get(table) {
                             Some(definition) => Some(JoinRelation {
@@ -8693,17 +8968,18 @@ fn plan_pulled_select<'a>(
                 hash_join,
                 scan_indexes,
                 used_parameterized,
+                lateral_relations(storage, txid, statement, scope, relations, arena)?,
                 arena,
             )? {
                 filters.copy_from_slice(quals.filters);
                 verbose_filters.copy_from_slice(quals.verbose_filters);
                 join_filters.copy_from_slice(quals.join_filters);
                 stages[0] = stages[0].with_qual(QualLabel::HashCond, quals.hash_cond);
+                join_clauses = quals.join_clauses;
             }
             joined_index_conditions(storage, txid, relations, scan_indexes, index_conds, arena)?;
         } else if scope.n >= 2
             && let Some(from) = statement.from.as_ref()
-            && !scope.lateral[..scope.n].iter().any(|&lateral| lateral)
             && table_order[..scope.n]
                 .iter()
                 .enumerate()
@@ -8725,6 +9001,7 @@ fn plan_pulled_select<'a>(
                 hash_join,
                 scan_indexes,
                 used_parameterized,
+                lateral_relations(storage, txid, statement, scope, relations, arena)?,
                 arena,
             )? {
                 filters.copy_from_slice(quals.filters);
@@ -8732,6 +9009,7 @@ fn plan_pulled_select<'a>(
                 join_filters.copy_from_slice(quals.join_filters);
                 post_filters.copy_from_slice(quals.post_filters);
                 stages[0] = stages[0].with_qual(QualLabel::HashCond, quals.hash_cond);
+                join_clauses = quals.join_clauses;
             }
             joined_index_conditions(storage, txid, relations, scan_indexes, index_conds, arena)?;
         } else if hash_join
@@ -9287,16 +9565,24 @@ fn plan_pulled_select<'a>(
             // Its conditions name the stored relations to its left
             // qualified, as the enclosing query's in a correlated subplan.
             let left_relations = if scope.lateral[table] {
-                push_outer_relations(scope, table)
+                push_outer_relations(storage, txid, scope, table)
             } else {
                 0
             };
+            // Its scans read any of them.
+            let prior_outer = (left_relations != 0)
+                .then(|| JOIN_OUTER_RELATIONS.with(|join| join.replace(left_relations)));
             let derived = plan_derived(storage, txid, body, Some(&enclosing), derived_block, arena);
-            OUTER_RELATIONS.with(|outer| outer.borrow_mut().1 -= left_relations);
+            if let Some(prior) = prior_outer {
+                JOIN_OUTER_RELATIONS.with(|join| join.set(prior));
+            }
+            pop_outer(left_relations);
             let derived = derived?;
+            // Its subplans' relations are named with the statement's.
+            let (units, _) = subplan_units(&derived.nodes[..derived.count], arena)?;
             for at in 0..derived.count {
                 let node = &mut derived.nodes[at];
-                if node.relation.as_str().is_empty() {
+                if node.relation.as_str().is_empty() || units[at] != 0 {
                     continue;
                 }
                 let exposed = StackStr::<96>::from_str(node.exposed_name());
@@ -9311,8 +9597,26 @@ fn plan_pulled_select<'a>(
                 }
                 used.push(unique).map_err(|_| arena_full())?;
             }
-            plan = with_derived_plan(plan, scope.names[table], passes_through, derived, arena)?;
+            let mut columns = [""; 64];
+            let column_count = match scope.defs.get(table) {
+                Some(definition) if definition.n_columns <= columns.len() => {
+                    for (slot, column) in columns.iter_mut().zip(definition.columns.iter()) {
+                        *slot = column.name.as_str();
+                    }
+                    definition.n_columns
+                }
+                _ => 0,
+            };
+            plan = with_derived_plan(
+                plan,
+                scope.names[table],
+                &columns[..column_count],
+                passes_through,
+                derived,
+                arena,
+            )?;
         }
+        mark_unique_inner_subqueries(&mut plan, block, &table_order[..n], join_clauses, statement);
         plan.planning_micros = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
         return Ok(plan);
     }
@@ -10756,10 +11060,74 @@ fn plan_derived_body<'a>(
     }
 }
 
-/// `plan` with `derived`, the plan of the derived table exposed as `name`,
-/// under its `Subquery Scan`. PostgreSQL drops a scan that neither filters
-/// nor reshapes the rows (`SELECT * FROM (...) s`) and runs the derived
-/// plan in its place.
+/// Marks each inner or left join of `statement`'s relations, in join
+/// `order`, as `Inner Unique` when its restrictions read both inputs and its
+/// inner input is a subquery returning at most one row: a plain aggregate,
+/// as `query_is_distinct_for` finds an aggregate without `GROUP BY` for any
+/// join clause (`innerrel_is_unique`).
+fn mark_unique_inner_subqueries(
+    plan: &mut Plan<'_>,
+    block: BlockId,
+    order: &[usize],
+    join_clauses: u64,
+    statement: &Select<'_>,
+) {
+    let Some(from) = statement.from.as_ref() else {
+        return;
+    };
+    for (position, &relation) in order.iter().enumerate().take(64).skip(1) {
+        let kind = relation
+            .checked_sub(1)
+            .and_then(|join| from.joins.get(join))
+            .map(|join| join.kind);
+        let item = match relation {
+            0 => &from.base,
+            _ => &from.joins[relation - 1].table,
+        };
+        if join_clauses & (1 << position) == 0
+            || item.subquery.is_none()
+            || !kind.is_none_or(|kind| {
+                kind.is_cross()
+                    || matches!(
+                        kind,
+                        crate::sql::ast::JoinKind::Inner | crate::sql::ast::JoinKind::Left
+                    )
+            })
+        {
+            continue;
+        }
+        let nodes = &mut plan.nodes[..plan.count];
+        let role = Role::Join(u16::try_from(position).unwrap_or(u16::MAX));
+        let Some(join) = nodes
+            .iter()
+            .position(|node| node.key == Some(NodeKey::new(block, role)))
+        else {
+            continue;
+        };
+        // The inner input is the join's last child, below any `Subquery
+        // Scan` of it.
+        let depth = nodes[join].depth;
+        let Some(mut inner) = (join + 1..nodes.len())
+            .take_while(|&at| nodes[at].depth > depth)
+            .filter(|&at| nodes[at].depth == depth + 1 && nodes[at].subplan.is_none())
+            .last()
+        else {
+            continue;
+        };
+        while nodes[inner].name.as_str() == "Subquery Scan"
+            && nodes
+                .get(inner + 1)
+                .is_some_and(|next| next.depth == nodes[inner].depth + 1)
+        {
+            inner += 1;
+        }
+        if nodes[inner].name.as_str() == "Aggregate" && nodes[inner].keys.plain.as_str().is_empty()
+        {
+            nodes[join].inner_unique = true;
+        }
+    }
+}
+
 /// Whether a query's target list holds entries its select list lacks
 /// (`resjunk`): `ORDER BY`, `GROUP BY`, `DISTINCT ON` or window keys that
 /// are not output columns. A subquery whose plan returns them keeps its
@@ -10820,9 +11188,17 @@ fn has_resjunk_targets(body: &Select<'_>) -> bool {
             .all(listed))
 }
 
+/// `plan` with `derived`, the plan of the derived table exposed as `name`
+/// whose output columns are `columns`, under its `Subquery Scan`.
+/// PostgreSQL drops a scan that neither filters nor reshapes the rows
+/// (`SELECT * FROM (...) s`) and runs the derived plan in its place; the
+/// nodes above then read the derived plan's targets in
+/// place of the scan's columns, and print them as `get_variable` does: a
+/// column bare, any other expression in parentheses (`(count(*))`).
 fn with_derived_plan<'a>(
     plan: Plan<'a>,
     name: &str,
+    columns: &[&str],
     passes_through: bool,
     derived: Plan<'_>,
     arena: &'a Arena,
@@ -10851,8 +11227,34 @@ fn with_derived_plan<'a>(
         });
     let mut expanded = Plan::new(arena, plan.count + derived.count)?;
     expanded.methods = plan.methods;
+    // The derived plan's targets, one per column, when its scan is dropped.
+    let mut entries = [""; 64];
+    let mut entry_count = 0usize;
+    if replaced
+        && !columns.is_empty()
+        && let Some(top) = derived.nodes[..derived.count].first()
+    {
+        for entry in output_entries(top.output.as_str()) {
+            if let Some(slot) = entries.get_mut(entry_count) {
+                *slot = entry;
+            }
+            entry_count += 1;
+        }
+    }
+    let substitute = entry_count == columns.len() && entry_count <= entries.len();
+    let read = |node: &PlanNode| -> PlanNode {
+        let mut node = *node;
+        if substitute {
+            node.substitute_columns(
+                crate::sql::catalog::deparse::printed_name(name),
+                columns,
+                &entries[..entry_count],
+            );
+        }
+        node
+    };
     for node in &plan.nodes[..at - usize::from(unmaterialized)] {
-        expanded.push(*node)?;
+        expanded.push(read(node))?;
     }
     let depth = if unmaterialized {
         scan.depth - 1
@@ -10874,9 +11276,115 @@ fn with_derived_plan<'a>(
         })?;
     }
     for node in &plan.nodes[at + 1..plan.count] {
-        expanded.push(*node)?;
+        expanded.push(read(node))?;
     }
     Ok(expanded)
+}
+
+/// The entries of an `Output:` list: its items separated by `, ` outside
+/// parentheses, brackets and quotes.
+fn output_entries(text: &str) -> impl Iterator<Item = &str> {
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut index = 0usize;
+    let mut nesting = 0usize;
+    let mut quoted: Option<u8> = None;
+    core::iter::from_fn(move || {
+        if start > bytes.len() || text.is_empty() {
+            return None;
+        }
+        while index < bytes.len() {
+            let byte = bytes[index];
+            match quoted {
+                Some(quote) if byte == quote => quoted = None,
+                Some(_) => {}
+                None => match byte {
+                    b'\'' | b'"' => quoted = Some(byte),
+                    b'(' | b'[' => nesting += 1,
+                    b')' | b']' => nesting = nesting.saturating_sub(1),
+                    b',' if nesting == 0 && bytes.get(index + 1) == Some(&b' ') => {
+                        let entry = &text[start..index];
+                        index += 2;
+                        start = index;
+                        return Some(entry);
+                    }
+                    _ => {}
+                },
+            }
+            index += 1;
+        }
+        let entry = &text[start..];
+        start = bytes.len() + 1;
+        Some(entry)
+    })
+}
+
+/// `text` with each column of `qualifier` among `columns` replaced by its
+/// entry of `entries`: a column bare, any other expression in parentheses.
+fn substituted_columns<const N: usize>(
+    text: &StackStr<N>,
+    qualifier: &str,
+    columns: &[&str],
+    entries: &[&str],
+) -> StackStr<N> {
+    let source = text.as_str();
+    let mut out = StackStr::<N>::new();
+    let bytes = source.as_bytes();
+    let mut quoted: Option<u8> = None;
+    let mut index = 0;
+    let identifier = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'$';
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match quoted {
+            Some(quote) => {
+                if byte == quote {
+                    quoted = None;
+                }
+            }
+            None if byte == b'\'' || byte == b'"' => quoted = Some(byte),
+            None => {
+                let starts = index == 0 || {
+                    let prior = bytes[index - 1];
+                    !(identifier(prior) || prior == b'.')
+                };
+                let column = starts
+                    .then(|| source[index..].strip_prefix(qualifier))
+                    .flatten()
+                    .and_then(|rest| rest.strip_prefix('.'))
+                    .and_then(|rest| {
+                        let length = rest.bytes().take_while(|&byte| identifier(byte)).count();
+                        columns
+                            .iter()
+                            .position(|column| *column == &rest[..length])
+                            .map(|position| (position, length))
+                    });
+                if let Some((position, length)) = column {
+                    let entry = entries[position];
+                    // A column; a constant is parenthesized like any other
+                    // expression.
+                    let plain = entry
+                        .bytes()
+                        .next()
+                        .is_some_and(|first| !first.is_ascii_digit())
+                        && !matches!(entry, "true" | "false" | "NULL")
+                        && entry
+                            .bytes()
+                            .all(|byte| identifier(byte) || byte == b'.' || byte == b'"');
+                    if plain {
+                        let _ = out.write_str(entry);
+                    } else {
+                        let _ = write!(out, "({entry})");
+                    }
+                    index += qualifier.len() + 1 + length;
+                    continue;
+                }
+            }
+        }
+        let character = source[index..].chars().next().unwrap_or(' ');
+        let _ = out.write_char(character);
+        index += character.len_utf8();
+    }
+    if out.is_truncated() { *text } else { out }
 }
 
 /// One `Sort Key` or `Group Key` item: an expression and, for a sort, its
@@ -11552,6 +12060,7 @@ fn physical_scan_node(
         verbose_quals: NO_QUALS,
         schema: StackStr::from_str(storage.table_def(slot, txid).schema.as_str()),
         subplan: None,
+        subplan_number: 0,
         shift: 0,
         relations: StackStr::new(),
         plain_relations: StackStr::new(),
@@ -11735,6 +12244,7 @@ fn push_set_tree(
                 verbose_quals: NO_QUALS,
                 schema: StackStr::new(),
                 subplan: None,
+                subplan_number: 0,
                 shift: 0,
                 relations: StackStr::new(),
                 plain_relations: StackStr::new(),
@@ -12370,24 +12880,15 @@ fn write_initplans<'a, 'e>(
             continue;
         };
         let correlated = query::subquery_node_correlated(node, storage, txid, arena)?;
-        let pushed = if correlated {
-            OUTER_RELATIONS.with(|outer| {
-                let mut outer = outer.borrow_mut();
-                let mut pushed = 0;
-                for relation in &relations[..relation_count] {
-                    let count = outer.1;
-                    if count == outer.0.len() {
-                        break;
-                    }
-                    outer.0[count] = *relation;
-                    outer.1 = count + 1;
-                    pushed += 1;
+        let mut pushed = 0;
+        if correlated {
+            for (name, slot) in &relations[..relation_count] {
+                if !push_outer(name.as_str(), OuterSource::Stored(*slot)) {
+                    break;
                 }
-                pushed
-            })
-        } else {
-            0
-        };
+                pushed += 1;
+            }
+        }
         // The subquery's conditions may name any of the write's relations.
         let prior_outer = JOIN_OUTER_RELATIONS.with(|join| join.replace(pushed));
         SUBLINK_DEPTH.with(|depth| depth.set(depth.get() + 1));
@@ -12401,7 +12902,7 @@ fn write_initplans<'a, 'e>(
         );
         SUBLINK_DEPTH.with(|depth| depth.set(depth.get() - 1));
         JOIN_OUTER_RELATIONS.with(|join| join.set(prior_outer));
-        OUTER_RELATIONS.with(|outer| outer.borrow_mut().1 -= pushed);
+        pop_outer(pushed);
         let Plan { nodes, count, .. } = inner?;
         if matches!(node, Expr::Exists(_)) {
             nodes[0].width = 0;
@@ -12796,6 +13297,7 @@ fn plan_write<'a>(
             .map(|slot| StackStr::from_str(storage.table_def(slot, txid).schema.as_str()))
             .unwrap_or_default(),
         subplan: None,
+        subplan_number: 0,
         shift: 0,
         relations: StackStr::new(),
         plain_relations: StackStr::new(),
@@ -13089,6 +13591,7 @@ fn plan_write<'a>(
                 hashed,
                 scan_indexes,
                 joined_parameterized,
+                &[],
                 arena,
             )? {
                 filters.copy_from_slice(quals.filters);
@@ -13281,6 +13784,7 @@ fn plan_write<'a>(
             plan = with_derived_plan(
                 plan,
                 scope.names[table],
+                &[],
                 false,
                 plan_derived(
                     storage,
@@ -14944,9 +15448,11 @@ fn plan_merge<'a, 'e>(
                 }
             }
         }
+        // Its subplans' relations are named with the statement's.
+        let (units, _) = subplan_units(&derived.nodes[..derived.count], arena)?;
         for at in 0..derived.count {
             let node = &mut derived.nodes[at];
-            if node.relation.as_str().is_empty() {
+            if node.relation.as_str().is_empty() || units[at] != 0 {
                 continue;
             }
             let exposed = StackStr::<96>::from_str(node.exposed_name());
@@ -14959,7 +15465,7 @@ fn plan_merge<'a, 'e>(
             }
             used.push(unique).map_err(|_| arena_full())?;
         }
-        with_derived_plan(plan, name, true, derived, arena)
+        with_derived_plan(plan, name, &[], true, derived, arena)
     };
     if let Some(read) = read.as_ref() {
         plan = derived_query(
@@ -16252,7 +16758,8 @@ pub(super) fn plan_statement<'a>(
         NAMELESS_DUMMIES.with(|dummies| dummies.set((!named, false)));
         let plan = plan_folded_statement(storage, txid, statement, block, arena);
         let (_, seen) = NAMELESS_DUMMIES.with(|dummies| dummies.replace((false, false)));
-        let plan = plan?;
+        let mut plan = plan?;
+        name_subplan_relations(&mut plan, arena)?;
         let scans = plan.nodes[..plan.count]
             .iter()
             .any(|node| !node.relation.as_str().is_empty() || node.name.as_str() == "Values Scan");
@@ -16261,6 +16768,115 @@ pub(super) fn plan_statement<'a>(
         }
         named = true;
     }
+}
+
+/// The number of the innermost subplan holding each of `nodes` (0 for
+/// none), from the subplans each node's depth is nested in, and the
+/// largest.
+fn subplan_units<'r>(
+    nodes: &[PlanNode],
+    arena: &'r Arena,
+) -> Result<(&'r mut [u16], u16), SqlError> {
+    let units = arena
+        .alloc_slice_with(nodes.len(), |_| 0u16)
+        .map_err(|_| arena_full())?;
+    let mut open = [(0u8, 0u16); 64];
+    let mut depth = 0usize;
+    let mut last = 0u16;
+    for (at, node) in nodes.iter().enumerate() {
+        while depth > 0 && node.depth <= open[depth - 1].0 {
+            depth -= 1;
+        }
+        if node.subplan.is_some() && node.subplan_number != 0 {
+            let Some(slot) = open.get_mut(depth) else {
+                return Err(sql_err!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "EXPLAIN subplans nest deeper than {}",
+                    open.len()
+                ));
+            };
+            *slot = (node.depth, node.subplan_number);
+            depth += 1;
+        }
+        units[at] = if depth == 0 { 0 } else { open[depth - 1].1 };
+        last = last.max(units[at]);
+    }
+    Ok((units, last))
+}
+
+/// Names each relation the statement's subplans scan uniquely, as
+/// `set_rtable_names` names the statement's flattened range table: after
+/// the relations of the statement's own query levels, each subplan's, by
+/// number (an inner subplan is planned, and numbered, before the one
+/// holding it), a repeated name taking the first free `_1`, `_2`, ...
+/// suffix. Subplans at every depth share the one namespace. The conditions
+/// and lists of a renamed relation's query block name it as renamed.
+fn name_subplan_relations(plan: &mut Plan<'_>, arena: &Arena) -> Result<(), SqlError> {
+    let nodes = &mut plan.nodes[..plan.count];
+    let (units, last) = subplan_units(nodes, arena)?;
+    if last == 0 {
+        return Ok(());
+    }
+    let used = arena
+        .alloc_slice_with(nodes.len(), |_| StackStr::<96>::new())
+        .map_err(|_| arena_full())?;
+    let mut used_count = 0usize;
+    for (at, node) in nodes.iter().enumerate() {
+        if units[at] == 0 && !node.relation.as_str().is_empty() {
+            used[used_count] = StackStr::from_str(node.exposed_name());
+            used_count += 1;
+        }
+    }
+    let renamed = arena
+        .alloc_slice_with(nodes.len(), |_| None::<StackStr<96>>)
+        .map_err(|_| arena_full())?;
+    for number in 1..=last {
+        for at in 0..nodes.len() {
+            let node = &nodes[at];
+            if units[at] != number || node.relation.as_str().is_empty() {
+                continue;
+            }
+            // A write's scan of its target reads the write's own range
+            // table entry.
+            if let Some(target) = (0..at).find(|&earlier| {
+                units[earlier] == number
+                    && matches!(
+                        nodes[earlier].name.as_str(),
+                        "Insert" | "Update" | "Delete" | "Merge"
+                    )
+                    && nodes[earlier].relation == node.relation
+                    && nodes[earlier].alias == node.alias
+            }) {
+                renamed[at] = renamed[target];
+                continue;
+            }
+            let name = node.exposed_name();
+            let unique = unique_rtable_name(name, &used[..used_count]);
+            if unique.as_str() != name {
+                renamed[at] = Some(unique);
+            }
+            used[used_count] = unique;
+            used_count += 1;
+        }
+    }
+    for at in 0..nodes.len() {
+        let Some(new) = renamed[at] else {
+            continue;
+        };
+        let old = StackStr::<96>::from_str(nodes[at].exposed_name());
+        let block = nodes[at].key.map(|key| key.block);
+        for other in 0..nodes.len() {
+            let same_level = match block {
+                Some(block) => nodes[other].key.map(|key| key.block) == Some(block),
+                None => nodes[other].key.is_none() && units[other] == units[at],
+            };
+            if same_level {
+                nodes[other].requalify(old.as_str(), new.as_str());
+            }
+        }
+        nodes[at].alias = new;
+    }
+    Ok(())
 }
 
 fn plan_folded_statement<'a>(
@@ -17529,7 +18145,7 @@ pub(super) fn lateral_subquery_plan<'a>(
 ) -> Result<Option<Plan<'a>>, SqlError> {
     // The subquery's relations join the statement's range table, so its
     // sort keys print qualified.
-    let pushed = push_outer_mask(scope, outer);
+    let pushed = push_outer_mask(storage, txid, scope, outer);
     let prior = SUBPLAN_RELATIONS.with(|planned| planned.replace(true));
     let planned = plan_select(storage, txid, select, None, block, arena);
     SUBPLAN_RELATIONS.with(|planned| planned.set(prior));

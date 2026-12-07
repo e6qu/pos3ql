@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 17 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 15 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -469,16 +469,20 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   The check now reads each nested `WITH` query, and a FROM item that reads
   the levels around it, with those levels' columns, so a subquery reading
   only its own levels stays an InitPlan (1135).
-- [ ] `EXPLAIN` numbers a relation name repeated across nested subplans per
-  query level rather than over the statement's range table in subplan
-  order: a recursive `WITH` query in a subquery prints `WorkTable Scan on w
-  w_1` and `CTE Scan on w` where PostgreSQL prints `WorkTable Scan on w` and
-  `CTE Scan on w w_1`.
-- [ ] `EXPLAIN VERBOSE` of a `WITH` query in a subquery prints its output
-  columns by name (`Output: ?column?`, `Output: x`) where PostgreSQL prints
-  the expressions (`Output: (t.a + 1)`), and a `LATERAL` item's aggregate
-  output as `d.c` and an enclosing column unqualified where PostgreSQL
-  prints `(count(*))` and `t.a`.
+- [x] `EXPLAIN` names repeated relations once over the statement's range
+  table, as `set_rtable_names` does: the statement's own first, then each
+  subplan's by number, so a recursive `WITH` query in a subquery prints
+  `WorkTable Scan on w` and `CTE Scan on w w_1`. `VERBOSE` prints a `WITH`
+  query's outputs in a subquery as expressions (`Output: (t.a + 1)`, a
+  constant folded to `2`), a removed subquery's outputs in parentheses
+  (`(count(*))`, `(5)`), the enclosing query's columns qualified, and
+  `sum(x)` over a subquery or `WITH` query. A `LATERAL` item's conditions
+  now print, on its scan when they read only it and the relations it reads,
+  pushed into it, or on its join, with `Inner Unique` over a one-row
+  aggregate; before, `EXPLAIN` dropped them. A correlated subquery over a
+  join, subquery, function or `WITH` query prints its subplan and filter
+  instead of being left out, and `EXPLAIN SELECT (WITH w ... SELECT sum(x)
+  FROM w)` no longer fails with `relation "w" does not exist` (1136).
 - [ ] `EXPLAIN` of a subquery's own `WITH` list: when any view exists, the
   statement's view expansion inlines a nested `MATERIALIZED` query (`Subquery
   Scan` instead of `CTE Scan` and its `CTE` InitPlan), and a nested recursive

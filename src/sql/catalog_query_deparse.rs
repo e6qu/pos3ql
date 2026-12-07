@@ -1333,6 +1333,9 @@ fn segments<'x>(
 /// A join tree's output columns: (item, column) by position in the level.
 type Part<'x> = &'x [(u16, u16)];
 
+/// A `USING` column as written, and the input columns it merges.
+type UsingColumn<'x> = (&'x str, (u16, u16), (u16, u16));
+
 /// A node of a level's join tree: an entry, or a join of two nodes.
 #[derive(Clone, Copy)]
 enum Node {

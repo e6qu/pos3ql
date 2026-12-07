@@ -5615,6 +5615,26 @@ impl<'a> ColumnLookup<'a> for Chained<'_, 'a> {
             .or_else(|| self.outer?.outer_aggregate(call))
     }
 
+    /// The inner row is one query level: when it answers the name, it is
+    /// one of the levels to pass.
+    fn enclosing_past(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+        levels: u32,
+    ) -> Result<Option<&dyn ColumnLookup<'a>>, SqlError> {
+        let levels = if crate::sql::eval::level_answers(self.inner, qualifier, name) {
+            levels - 1
+        } else {
+            levels
+        };
+        match self.outer {
+            outer if levels == 0 => Ok(outer),
+            Some(outer) => outer.enclosing_past(qualifier, name, levels),
+            None => self.inner.enclosing_past(qualifier, name, levels),
+        }
+    }
+
     fn suggest_columns(
         &self,
         suggestion: &mut crate::sql::column_suggestion::ColumnSuggestion<'_>,

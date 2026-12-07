@@ -1657,6 +1657,15 @@ fn leaf_col_unknown<'a>(
                     if matches!(expression, Expr::Cast { .. }) {
                         return false;
                     }
+                    // A subquery's output is typed, its untyped literals
+                    // resolved inside it, though catalog-free inference
+                    // cannot see the type.
+                    if matches!(
+                        expression,
+                        Expr::Subquery(_) | Expr::ArraySubquery(_) | Expr::RowSubquery { .. }
+                    ) {
+                        return false;
+                    }
                     // An untyped literal stays unknown whatever the FROM.
                     if matches!(
                         exec::infer_type_pub(expression, None).map(|t| t.0),

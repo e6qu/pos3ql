@@ -1118,6 +1118,29 @@ impl<'a> ColumnLookup<'a> for DerivedTableOuter<'_, '_, '_, 'a> {
             .unwrap_or_default()
     }
 
+    /// The FROM items in reach before the derived table are one query level.
+    fn enclosing_past(
+        &self,
+        qualifier: Option<&str>,
+        name: &str,
+        levels: u32,
+    ) -> Result<Option<&dyn ColumnLookup<'a>>, SqlError> {
+        let levels = if self.sibling_qualifier(qualifier, name).is_some() {
+            levels - 1
+        } else {
+            levels
+        };
+        match self.enclosing {
+            enclosing if levels == 0 => Ok(enclosing),
+            Some(enclosing) => enclosing.enclosing_past(qualifier, name, levels),
+            None => Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a WITH query's reference to \"{}\" cannot reach the query level it reads",
+                name
+            )),
+        }
+    }
+
     fn lookup(&self, qualifier: Option<&str>, name: &str) -> Result<Datum<'a>, SqlError> {
         if let Some(qualifier) = self.sibling_qualifier(qualifier, name) {
             return left_items(self).lookup(qualifier, name);

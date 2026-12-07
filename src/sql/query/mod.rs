@@ -49,7 +49,7 @@ mod routine_contract_tests;
 mod hashagg;
 mod setops;
 mod simplehash;
-pub(crate) use cte::{RecursiveChunk, RecursiveCteQuery};
+pub(crate) use cte::{CteEnclosing, RecursiveChunk, RecursiveCteQuery};
 pub(crate) use setops::describe_set_body;
 pub use setops::set_query;
 pub(crate) use setops::set_query_into_rows;
@@ -1492,15 +1492,17 @@ pub(crate) fn restart_correlated_cte<'a>(
 }
 
 /// The lookup a deferred query's names read beyond its own FROM items: the
-/// reader's enclosing row for a correlated query, otherwise only the
-/// routine variables around the statement.
+/// reader's enclosing row for a correlated query, past the query levels
+/// between the reader and the query's own level for the names they answer
+/// too, otherwise only the routine variables around the statement.
 fn deferred_cte_outer<'r, 'a>(
     deferred: super::ast::DeferredCteQuery<'a>,
     outer: Option<&'r dyn ColumnLookup<'a>>,
     variables: &'r Option<super::eval::RoutineVariables<'r, 'a>>,
+    shadowed: &'r mut Option<super::eval::ShadowedEnclosing<'r, 'a>>,
 ) -> Option<&'r dyn ColumnLookup<'a>> {
     if deferred.correlated {
-        outer
+        super::eval::ShadowedEnclosing::wrap(outer, deferred.shadowed(), shadowed)
     } else {
         variables
             .as_ref()
@@ -1542,7 +1544,8 @@ fn run_deferred_cte<'a>(
     let _cte = instrument::enter_block(deferred.block);
     let _rerun = rerun.then(instrument::rerun);
     let variables = read.outer.map(super::eval::RoutineVariables);
-    let outer = deferred_cte_outer(deferred, read.outer, &variables);
+    let mut shadowed = None;
+    let outer = deferred_cte_outer(deferred, read.outer, &variables, &mut shadowed);
     let mut position = 0usize;
     // `visit` stopped reading, or another run inside its row went further
     // than this one, whose reader then reads on from the store.
@@ -1681,6 +1684,7 @@ pub(crate) fn read_deferred_cte<'a>(
     if deferred_cte_dry_run(query) {
         let _cte = instrument::enter_block(deferred.block);
         let variables = query.outer.map(super::eval::RoutineVariables);
+        let mut shadowed = None;
         let (rows, _, _) = setops::materialize_set_body_tied(
             query.storage,
             query.txid,
@@ -1688,7 +1692,7 @@ pub(crate) fn read_deferred_cte<'a>(
             arena,
             query.params,
             query.sequences,
-            deferred_cte_outer(deferred, query.outer, &variables),
+            deferred_cte_outer(deferred, query.outer, &variables, &mut shadowed),
         )?;
         return Ok(rows);
     }
@@ -12064,7 +12068,15 @@ where
     'a: 'o,
 {
     let sel = if outer.is_some() || !sel.with.is_empty() {
-        expand_ctes(sel, storage, txid, arena)?
+        // A nested `WITH` query reads the names around the statement by type.
+        let types = outer.map(scope::OuterColumnTypes);
+        cte::expand_ctes_in(
+            sel,
+            storage,
+            txid,
+            types.as_ref().map(|types| types as &dyn ColumnLookup<'a>),
+            arena,
+        )?
     } else {
         sel
     };

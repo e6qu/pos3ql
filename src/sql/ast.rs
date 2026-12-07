@@ -3639,6 +3639,38 @@ pub(crate) struct DeferredCteQuery<'a> {
     /// Zero until read, then the address of the persistent store its readers
     /// share (`DeferredCteStore`).
     pub rows: &'a core::sync::atomic::AtomicUsize,
+    /// Set for a correlated query: what it reads around the subquery holding
+    /// it, and the names this reader resolves past the levels in between.
+    pub shadowing: Option<&'a CteShadowing<'a>>,
+}
+
+impl<'a> DeferredCteQuery<'a> {
+    /// The names this reader resolves past query levels between it and the
+    /// level holding the `WITH` clause.
+    pub(crate) fn shadowed(&self) -> &'a [ShadowedReference<'a>] {
+        self.shadowing.map_or(&[], |shadowing| shadowing.shadowed)
+    }
+}
+
+/// What a correlated `WITH` query reads around the subquery holding it, and
+/// the names one of its readers resolves past the query levels between them.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CteShadowing<'a> {
+    pub enclosing: &'a crate::sql::query::CteEnclosing<'a>,
+    pub shadowed: &'a [ShadowedReference<'a>],
+}
+
+/// A name a correlated `WITH` query reads from the query levels around the
+/// subquery holding it, which `levels` query levels between one of its
+/// readers and that subquery answer too. PostgreSQL binds the name when it
+/// analyses the `WITH` query, before those levels exist, so the reader
+/// resolves it past them (see [`crate::sql::eval::ShadowedEnclosing`]). A
+/// whole-row reference is spelled as an unqualified name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShadowedReference<'a> {
+    pub qualifier: Option<&'a str>,
+    pub name: &'a str,
+    pub levels: u32,
 }
 
 /// A data-modifying `WITH` query bound into one statement attempt. The
@@ -3761,6 +3793,16 @@ impl<'a> MaterializedCte<'a> {
             MaterializedCteSource::Deferred(query) if query.correlated => Some(query.tree),
             MaterializedCteSource::Recursive(query) => query.correlated_terms(),
             _ => None,
+        }
+    }
+
+    /// The names this reader of a correlated query resolves past query
+    /// levels between it and the level holding the `WITH` clause.
+    pub(crate) fn shadowed(&self) -> &'a [ShadowedReference<'a>] {
+        match self.source {
+            MaterializedCteSource::Deferred(query) => query.shadowed(),
+            MaterializedCteSource::Recursive(query) => query.shadowed(),
+            _ => &[],
         }
     }
 

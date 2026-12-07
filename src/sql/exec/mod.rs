@@ -111850,11 +111850,14 @@ pub fn resolve_output_name<'a>(
                         // different expressions — ambiguous (`SELECT s, s` is
                         // not, both being the same column).
                         Some(f) if *f != **item_expr => {
-                            return Err(sql_err!(
-                                crate::sql::eval::sqlstate::AMBIGUOUS_COLUMN,
-                                "{} \"{}\" is ambiguous",
-                                clause,
-                                name
+                            return Err(crate::sql::error_position::at_expression(
+                                sql_err!(
+                                    crate::sql::eval::sqlstate::AMBIGUOUS_COLUMN,
+                                    "{} \"{}\" is ambiguous",
+                                    clause,
+                                    name
+                                ),
+                                expression,
                             ));
                         }
                         Some(_) => {}

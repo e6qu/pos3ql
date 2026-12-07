@@ -119,3 +119,85 @@ fn nested_with_clauses_report_postgresql_errors() {
         );
     });
 }
+
+#[test]
+fn nested_readers_read_the_level_the_with_query_names() {
+    with_engine("shadowed-with-references", |engine, budget| {
+        for sql in [
+            "CREATE TABLE t (a int)",
+            "INSERT INTO t VALUES (1), (2)",
+            "CREATE TABLE u2 (a int)",
+            "INSERT INTO u2 VALUES (100), (200)",
+            "CREATE TABLE ut (a text)",
+            "INSERT INTO ut VALUES ('zz')",
+            "CREATE FUNCTION shadowed_k(k int) RETURNS bigint LANGUAGE plpgsql AS $$ \
+             DECLARE r bigint; BEGIN SELECT (WITH w AS (SELECT a + k AS x) \
+             SELECT sum((SELECT x FROM w)) FROM u2) INTO r FROM t WHERE t.a = k; \
+             RETURN r; END $$",
+            "CREATE FUNCTION renamed_k(k int) RETURNS int LANGUAGE plpgsql AS $$ \
+             DECLARE r int; BEGIN SELECT (WITH w(z) AS (SELECT t.a + k) \
+             SELECT z FROM w) INTO r FROM t WHERE t.a = k; RETURN r; END $$",
+        ] {
+            run_with(engine, budget, sql);
+        }
+        // `u2.a` sits between each reader and the subquery holding the
+        // `WITH` clause; the query's `a` still reads `t.a`.
+        let cases: [(&str, &[&str]); 11] = [
+            (
+                "SELECT a, (WITH w AS (SELECT a AS x) SELECT (SELECT x FROM w) \
+                 FROM u2 LIMIT 1) FROM t ORDER BY 1",
+                &["1|1", "2|2"],
+            ),
+            (
+                "SELECT a, (WITH w AS MATERIALIZED (SELECT a AS x) SELECT \
+                 sum((SELECT x FROM w)) FROM u2) FROM t ORDER BY 1",
+                &["1|2", "2|4"],
+            ),
+            (
+                "SELECT a, (WITH RECURSIVE w(x) AS (SELECT a UNION ALL SELECT x + a \
+                 FROM w WHERE x < 3) SELECT sum((SELECT sum(x) FROM w)) FROM u2) \
+                 FROM t ORDER BY 1",
+                &["1|12", "2|12"],
+            ),
+            (
+                "SELECT a, (WITH w AS (SELECT t.a AS x) SELECT sum((SELECT x FROM w)) \
+                 FROM u2 AS t) FROM t ORDER BY 1",
+                &["1|2", "2|4"],
+            ),
+            // The reader's own column `a` does not answer the query's `a`.
+            (
+                "SELECT a, (WITH w AS (SELECT a AS a) SELECT sum((SELECT a FROM w)) \
+                 FROM u2) FROM t ORDER BY 1",
+                &["1|2", "2|4"],
+            ),
+            (
+                "SELECT a, (WITH w AS (SELECT a AS x) SELECT count(*) FROM u2 \
+                 HAVING count(*) = (SELECT x FROM w) + 1) FROM t ORDER BY 1",
+                &["1|2", "2|NULL"],
+            ),
+            (
+                "SELECT a, (WITH w AS (SELECT a AS x) SELECT sum(g) FROM u2, \
+                 generate_series(1, (SELECT x FROM w)) g) FROM t ORDER BY 1",
+                &["1|2", "2|6"],
+            ),
+            (
+                "SELECT pg_typeof((WITH w AS (SELECT a AS x) SELECT (SELECT x FROM w) \
+                 FROM ut)) FROM t ORDER BY 1",
+                &["integer", "integer"],
+            ),
+            // The query's `t.a` does not make `sum` an aggregate of `t`.
+            (
+                "SELECT a, (WITH w AS (SELECT t.a AS x) SELECT sum((SELECT x FROM w)) \
+                 FROM ut) FROM t ORDER BY 1",
+                &["1|1", "2|2"],
+            ),
+            // A routine variable the query reads is known while it is
+            // analysed, wherever its reader sits.
+            ("SELECT a, shadowed_k(a) FROM t ORDER BY 1", &["1|4", "2|8"]),
+            ("SELECT a, renamed_k(a) FROM t ORDER BY 1", &["1|2", "2|4"]),
+        ];
+        for (sql, expected) in cases {
+            assert_eq!(data_rows(&run_with(engine, budget, sql)), expected, "{sql}");
+        }
+    });
+}

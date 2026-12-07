@@ -1323,7 +1323,8 @@ impl<'storage, 'v, 'callback> Walker<'storage, 'v, 'callback> {
     where
         'storage: 'a,
     {
-        let select = super::expand_ctes(select, self.storage, self.txid, self.arena)?;
+        let select =
+            super::cte::expand_ctes_in(select, self.storage, self.txid, outer, self.arena)?;
         if let Some(tree) = select.set_body {
             self.set_tree(tree, outer)?;
             // A set operation's ORDER BY names only its output columns, which

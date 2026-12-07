@@ -417,12 +417,29 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   read, and a recursive one read by a join runs an iteration at a time, so
   rows PostgreSQL never computes are evaluated (and can error); a reader past
   an earlier stop reruns it (`0A000` when volatile).
-- [ ] A `WITH` query that reads an enclosing level, read from a subquery
-  nested below the one holding it, resolves an unqualified name against the
-  levels in between: with `u2(a)` holding 100, `SELECT a, (WITH w AS (SELECT
-  a AS x) SELECT (SELECT x FROM w) FROM u2) FROM t` returns 100 where
-  PostgreSQL returns `t.a`. The query's run needs its readers' lookup to skip
-  the levels between them and its own.
+- [x] A `WITH` query that reads an enclosing level reads the level
+  PostgreSQL's analysis bound each name to, even from a reader nested below
+  query levels with a column of the same name: `SELECT a, (WITH w AS (SELECT
+  a AS x) SELECT (SELECT x FROM w) FROM u2) FROM t` returns `t.a`, not
+  `u2.a`, materialized, inlined or recursive, qualified or as a whole row,
+  in a select list, `WHERE`, `HAVING`, `ORDER BY`, `ON`, `LATERAL`, a
+  function argument, `UPDATE` or `DELETE`, with the type of the column it
+  reads, and alongside a PL/pgSQL routine's variables (a query with a
+  column list, `WITH w(z) AS (SELECT t.a + k)`, no longer fails with
+  `column "k" does not exist`). Each reader resolves those names past the levels in between, and
+  a subquery reading such a query, or a derived table reading a name its
+  siblings also have, counts as correlated; the query's names never make
+  an aggregate around a nested reader belong to the level they read
+  (`sum((SELECT x FROM w))` stays the subquery's). A materialized or
+  recursive `WITH` query's scalar subquery output keeps the subquery's type
+  (`(SELECT 1)` is an integer, not text), and an ambiguous `ORDER BY` or
+  `GROUP BY` name reports its position (1129).
+- [ ] A correlated `WITH` query PostgreSQL does not inline (`MATERIALIZED`,
+  or volatile) runs once per run of the subquery holding it, shared by all
+  its readers there; pos3ql runs it again for each reader's scope: `SELECT
+  (WITH w AS MATERIALIZED (SELECT a + random() AS x) SELECT (SELECT x FROM
+  w) = (SELECT x FROM w)) FROM t` returns false where PostgreSQL returns
+  true. The restart needs the run of the holding subquery as its identity.
 - [ ] `EXPLAIN` of a subquery's own `WITH` list: when any view exists, the
   statement's view expansion inlines a nested `MATERIALIZED` query (`Subquery
   Scan` instead of `CTE Scan` and its `CTE` InitPlan), and a nested recursive

@@ -101,7 +101,17 @@ pub(super) fn prepare_move<'arena>(
         return Ok(false);
     }
     compute_generated(definition, generated, values, storage, txn.txid, arena)?;
-    storage.validate_partition_target(target, definition, values, txn.txid)?;
+    crate::sql::exec::constraints::check_partition_constraint(
+        storage,
+        target,
+        definition,
+        values,
+        txn.txid,
+        crate::sql::exec::constraints::RowDescription::Write {
+            table: target,
+            written: ColumnSet::EMPTY,
+        },
+    )?;
     Ok(true)
 }
 

@@ -627,6 +627,29 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   does not exist`, without a position). A written row's checks run in name
   order, and an SQL function's utility statements keep their notices.
   Fixture 1141.
+- [x] A row that breaks several constraints reports the one PostgreSQL
+  reports. `INSERT`, `UPDATE`, `COPY`, `ON CONFLICT DO UPDATE`, `MERGE` and
+  replication apply check the domains of the values the statement forms
+  first (every column on insert, an omitted one as NULL; the assigned
+  columns on update; each `COPY` field as it is read, with its `column c:
+  "-2"` context, then the defaults it fills), before `BEFORE` triggers,
+  whose `NEW.b := -7` checks its domain at the assignment (a PL/pgSQL
+  variable's domain whose `CHECK` calls a PL/pgSQL function no longer
+  raises `0A000`, and its failure has no `PL/pgSQL assignment` context
+  line). Then come
+  generated columns with their domains, NOT NULL, `CHECK` constraints, the
+  partition constraint of a partition written directly (with its failing
+  row and table), keys, and a view's `CHECK OPTION` last. `ALTER TABLE`
+  computes each row's new values (retyped columns in subcommand order, then
+  added ones, a domain column's default or NULL checking its domain), then
+  checks NOT NULL and its rebuilt, added and `VALIDATE`d `CHECK`
+  constraints in PostgreSQL's queue order, row by row; a whole-row check is
+  not rebuilt. New keys are built before that scan when the table is not
+  rewritten and after it when it is; foreign keys follow, one at a time
+  over every row. An added `NOT NULL` column without a default fails in
+  that scan with its schema, table and column, and an added column's
+  generation expression is analysed before the next subcommand. Fixture
+  1142.
 
 **Messages, notices and positions:**
 

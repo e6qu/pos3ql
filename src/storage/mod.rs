@@ -41169,7 +41169,10 @@ impl Storage {
     }
 
     /// Resolves a logical insert target to its owning leaf.  One typed catalog
-    /// representation drives VALUES, COPY, MERGE and logical apply alike.
+    /// representation drives VALUES, COPY, MERGE and logical apply alike. A
+    /// leaf written directly is its own target: its partition constraint is
+    /// checked with the row's other constraints
+    /// ([`Self::partition_constraint_accepts`]).
     pub fn partition_target(
         &self,
         table: usize,
@@ -41177,6 +41180,9 @@ impl Storage {
         values: &[crate::sql::types::Datum],
         txid: u32,
     ) -> Result<usize, SqlError> {
+        if self.table_def(table, txid).partition.scheme.is_none() {
+            return Ok(table);
+        }
         let row = PartitionRow::new(definition, values)?;
         let mut current = table;
         loop {
@@ -41204,14 +41210,16 @@ impl Storage {
         }
     }
 
-    /// Checks each attachment using the row's own physical column definition.
-    pub(crate) fn validate_partition_target(
+    /// Whether a row of `leaf` satisfies its partition constraint: its own
+    /// bound and each ancestor's, read with the row's own physical column
+    /// definition.
+    pub(crate) fn partition_constraint_accepts(
         &self,
         leaf: usize,
         definition: &TableDefinition<impl DefinitionBacking>,
         values: &[crate::sql::types::Datum],
         txid: u32,
-    ) -> Result<(), SqlError> {
+    ) -> Result<bool, SqlError> {
         let row = PartitionRow::new(definition, values)?;
         let mut child = leaf;
         while let Some(PartitionAttachment { parent, bound, .. }) =
@@ -41224,15 +41232,11 @@ impl Storage {
                 row,
                 txid,
             )? {
-                return Err(sql_err!(
-                    sqlstate::CHECK_VIOLATION,
-                    "new row for relation \"{}\" violates partition constraint",
-                    self.table_def(child, txid).name.as_str()
-                ));
+                return Ok(false);
             }
             child = usize::from(parent);
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(crate) fn partition_child_target(

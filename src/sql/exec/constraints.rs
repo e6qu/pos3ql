@@ -735,61 +735,92 @@ pub(crate) fn column_domain_target(
     Ok(Some(crate::storage::TypeDefinitionTarget::Bound(reference)))
 }
 
-/// Enforces every domain-typed column's NOT NULL and CHECK constraints against a
-/// candidate row: base coercion has already happened, so this only runs the
-/// domain's own rules, binding `VALUE` to each column's value.
+/// Enforces the NOT NULL and CHECK constraints of the domains of `columns`
+/// of a row being written, in column order, binding `VALUE` to each value.
+/// PostgreSQL coerces each value it assigns to its column's domain
+/// (`CoerceToDomain`) as it forms the row, so these run before any trigger,
+/// NOT NULL or CHECK constraint of the table sees the row.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "domain checks evaluate with the statement's parameters and sequences"
+)]
 pub(crate) fn check_domain_constraints(
     storage: &Storage,
     def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
     values: &[Datum],
+    columns: crate::storage::ColumnSet,
     txid: u32,
     arena: &Arena,
     params: &[Datum],
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
 ) -> Result<(), SqlError> {
     for (i, col) in def.columns().iter().enumerate() {
-        if let Some(domain) = col
-            .user_type
-            .and_then(crate::storage::UserTypeName::information_schema_domain_binding)
-        {
-            match (col.ctype, values.get(i).copied().unwrap_or(Datum::Null)) {
-                (ColType::Array(element), Datum::Array { raw, .. }) => {
-                    for item in crate::sql::array::elements(raw, element) {
-                        // The element's declared length applies as it does
-                        // to a scalar of the domain.
-                        let item = crate::sql::exec::apply_typmod(
-                            item,
-                            domain.base(),
-                            domain.base_type_mod(),
-                            arena,
-                        )?;
-                        domain.validate(&item)?;
-                    }
-                }
-                (ColType::Array(_), _) => {}
-                (_, value) => domain.validate(&value)?,
-            }
-            continue;
+        if columns.contains(i) {
+            check_column_domain(
+                storage,
+                col,
+                values.get(i).copied().unwrap_or(Datum::Null),
+                txid,
+                arena,
+                params,
+                sequences,
+            )?;
         }
-        let Some(slot) = column_domain_target(storage, col, txid)? else {
-            continue;
-        };
-        let value = values.get(i).copied().unwrap_or(Datum::Null);
-        // The column was already coerced to the base representation. Reusing
-        // the catalog-aware path applies every inherited constraint as well as
-        // the leaf domain's rules.
-        let _ = coerce_domain_value(
-            storage,
-            slot,
-            value,
-            crate::sql::eval::DomainCoercion::Assignment,
-            txid,
-            arena,
-            params,
-            sequences,
-        )?;
     }
     Ok(())
+}
+
+/// Enforces the constraints of `column`'s domain, when it has one, on
+/// `value`. Base coercion has already happened; this runs only the domain's
+/// own rules.
+pub(crate) fn check_column_domain(
+    storage: &Storage,
+    column: &ColumnMeta,
+    value: Datum,
+    txid: u32,
+    arena: &Arena,
+    params: &[Datum],
+    sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
+) -> Result<(), SqlError> {
+    if let Some(domain) = column
+        .user_type
+        .and_then(crate::storage::UserTypeName::information_schema_domain_binding)
+    {
+        match (column.ctype, value) {
+            (ColType::Array(element), Datum::Array { raw, .. }) => {
+                for item in crate::sql::array::elements(raw, element) {
+                    // The element's declared length applies as it does to a
+                    // scalar of the domain.
+                    let item = crate::sql::exec::apply_typmod(
+                        item,
+                        domain.base(),
+                        domain.base_type_mod(),
+                        arena,
+                    )?;
+                    domain.validate(&item)?;
+                }
+            }
+            (ColType::Array(_), _) => {}
+            (_, value) => domain.validate(&value)?,
+        }
+        return Ok(());
+    }
+    let Some(slot) = column_domain_target(storage, column, txid)? else {
+        return Ok(());
+    };
+    // Reusing the catalog-aware path applies every inherited constraint as
+    // well as the leaf domain's rules.
+    coerce_domain_value(
+        storage,
+        slot,
+        value,
+        crate::sql::eval::DomainCoercion::Assignment,
+        txid,
+        arena,
+        params,
+        sequences,
+    )
+    .map(|_| ())
 }
 
 /// 23505 for the key `columns` of `values`, with PostgreSQL's detail and
@@ -3591,8 +3622,8 @@ impl ConstraintRow {
 }
 
 /// Enforces constraints using the exact identity that the caller will store,
-/// in PostgreSQL's order: the row's own CHECK and domain constraints before
-/// its index keys and foreign keys.
+/// in PostgreSQL's order: the row's own CHECK constraints before its index
+/// keys and foreign keys. The row's domains were checked as it was formed.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enforce_row_constraints(
     storage: &Storage,
@@ -3634,8 +3665,8 @@ pub(crate) fn enforce_row_constraints(
     )
 }
 
-/// The row's CHECK, partition bound and domain constraints, which
-/// PostgreSQL's `ExecConstraints` tests before the row is stored.
+/// The row's CHECK and partition bound constraints, which PostgreSQL's
+/// `ExecConstraints` tests before the row is stored.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn enforce_row_checks(
     storage: &Storage,
@@ -3659,8 +3690,7 @@ pub(crate) fn enforce_row_checks(
         params,
         sequences,
         description,
-    )?;
-    check_domain_constraints(storage, def, values, txid, arena, params, sequences)
+    )
 }
 
 /// The row's unique, exclusion and foreign key constraints, which PostgreSQL
@@ -3758,13 +3788,11 @@ pub(crate) fn enforce_row_keys(
     Ok(())
 }
 
-/// Validates a candidate row's *content* — NOT NULL, CHECK, and outbound
-/// foreign keys — without the uniqueness scan or index keys, which the
-/// rebuilt indexes evaluate after the rewrite. ALTER's row rewrite uses this to
-/// validate freshly transformed images before any of them is journaled: the
-/// uniqueness of a rewritten column against the other rewritten rows can't be
-/// judged against storage (which still holds the old images), so it is checked
-/// separately once the new images are in place.
+/// Validates a rewritten row's content as `ATRewriteTable` does: its NOT
+/// NULL constraints in column order, then the CHECK constraints of `def` in
+/// its order. The row's new values checked their domains as they were
+/// computed; its keys and foreign keys are checked once every row is
+/// rewritten.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_row_content(
     storage: &Storage,
@@ -3774,7 +3802,6 @@ pub(crate) fn check_row_content(
     arena: &Arena,
     params: &[Datum],
     txid: u32,
-    read: ValidationRead,
     sequences: Option<&dyn crate::sql::eval::SequenceAccess>,
     description: RowDescription,
 ) -> Result<(), SqlError> {
@@ -3790,10 +3817,62 @@ pub(crate) fn check_row_content(
         params,
         sequences,
         description,
-    )?;
-    check_domain_constraints(storage, def, values, txid, arena, params, sequences)?;
-    check_fk_child(storage, def, values, txid, read, arena)?;
-    Ok(())
+    )
+}
+
+/// Checks one stored or rewritten row against the foreign key `fk` of
+/// `def`, as `validateForeignKeyConstraint` checks each row of the table.
+pub(crate) fn check_row_foreign_key(
+    storage: &Storage,
+    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    fk: &crate::storage::ForeignKey,
+    values: &[Datum],
+    txid: u32,
+    read: ValidationRead,
+    arena: &Arena,
+) -> Result<(), SqlError> {
+    if fk
+        .columns()
+        .iter()
+        .any(|&column| values[column as usize].is_null())
+    {
+        return Ok(());
+    }
+    check_fk_child_one_at(
+        storage,
+        def,
+        fk,
+        values,
+        txid,
+        ParentRead::Validation(read),
+        arena,
+    )
+}
+
+/// The partition constraint of a row written to `leaf`, whose definition
+/// is `def`, as `ExecPartitionCheck` tests it: PostgreSQL names the
+/// partition the row is written to, whichever bound rejects it.
+pub(crate) fn check_partition_constraint(
+    storage: &Storage,
+    leaf: usize,
+    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
+    values: &[Datum],
+    txid: u32,
+    description: RowDescription,
+) -> Result<(), SqlError> {
+    if storage.partition_constraint_accepts(leaf, def, values, txid)? {
+        return Ok(());
+    }
+    let detail = failing_row_detail(storage, txid, description, def.columns(), values)?;
+    crate::sql::eval::stash_object_diagnostic(
+        detail.as_ref().map(DetailText::as_str),
+        crate::sql::eval::ErrorObjects::table(def.schema.as_str(), def.name.as_str()),
+    );
+    Err(sql_err!(
+        crate::sql::eval::sqlstate::CHECK_VIOLATION,
+        "new row for relation \"{}\" violates partition constraint",
+        def.name.as_str()
+    ))
 }
 
 fn check_detached_partition_bound(
@@ -3917,38 +3996,6 @@ fn check_row_checks(
                 def.name.as_str(),
                 c.name.as_str()
             ));
-        }
-    }
-    Ok(())
-}
-
-/// Enforces this table's outbound foreign keys: each non-NULL referencing tuple
-/// must match a row in the parent (MATCH SIMPLE — a NULL in any referencing
-/// column satisfies the constraint). Missing referent raises 23503.
-fn check_fk_child(
-    storage: &Storage,
-    def: &crate::storage::TableDefinition<impl crate::storage::DefinitionBacking>,
-    values: &[Datum],
-    txid: u32,
-    read: ValidationRead,
-    arena: &Arena,
-) -> Result<(), SqlError> {
-    for fk in def.fkeys() {
-        if fk.validation.enforced()
-            && !fk
-                .columns()
-                .iter()
-                .any(|&column| values[column as usize].is_null())
-        {
-            check_fk_child_one_at(
-                storage,
-                def,
-                fk,
-                values,
-                txid,
-                ParentRead::Validation(read),
-                arena,
-            )?;
         }
     }
     Ok(())

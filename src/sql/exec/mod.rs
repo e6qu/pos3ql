@@ -6283,6 +6283,13 @@ fn validate_default_partition_rows(
                             .keys(&parent_def, scheme)?
                             .matches(bound)?
                         {
+                            crate::sql::eval::stash_object_diagnostic(
+                                None,
+                                crate::sql::eval::ErrorObjects::table(
+                                    definition.schema.as_str(),
+                                    definition.name.as_str(),
+                                ),
+                            );
                             return Err(sql_err!(
                                 sqlstate::CHECK_VIOLATION,
                                 "updated partition constraint for default partition \"{}\" would be violated by some row",
@@ -9903,6 +9910,19 @@ where
         written: inserted | assigned_columns(oc.update.unwrap_or(&[]), logical_definition),
     };
     let generated = parse_generated(def, arena, storage, txn.txid)?;
+    // The assigned values were coerced to their columns' domains as the
+    // update's target list formed them.
+    let sequences = crate::sql::sequence::SeqEval::new(storage, seq_session, txn.txid);
+    constraints::check_domain_constraints(
+        storage,
+        def,
+        &new_values[..def.n_columns],
+        updated_columns,
+        txn.txid,
+        arena,
+        params,
+        Some(&sequences),
+    )?;
     // The updated row keeps the stored datums it passes on.
     if !fire_partition_row_triggers(
         storage,
@@ -9958,39 +9978,32 @@ where
             ));
         }
     }
-    let view_values = if view_check.is_some() {
-        partition_insert::logical_insert_values(
-            mapping,
-            logical_definition.n_columns,
-            &new_values[..def.n_columns],
-            arena,
-        )?
-    } else {
-        &new_values[..def.n_columns]
-    };
-    enforce_view_check(
-        view_check,
-        logical_definition,
-        view_values,
-        ViewCheckContext {
+    // A partition written directly rejects the row; one reached through
+    // its parent would move it, which ON CONFLICT DO UPDATE refuses.
+    if table_index == logical_table_index {
+        constraints::check_partition_constraint(
             storage,
-            txid: txn.txid,
-            arena,
-            params,
-            seq_session,
+            table_index,
+            def,
+            &new_values[..def.n_columns],
+            txn.txid,
             description,
-        },
-    )?;
-    if let Err(error) =
-        storage.validate_partition_target(table_index, def, &new_values[..def.n_columns], txn.txid)
-    {
-        if error.sqlstate == sqlstate::CHECK_VIOLATION {
-            return Err(sql_err!(
+        )?;
+    } else if !storage.partition_constraint_accepts(
+        table_index,
+        def,
+        &new_values[..def.n_columns],
+        txn.txid,
+    )? {
+        return Err(crate::sql::eval::with_detail(
+            sql_err!(
                 sqlstate::FEATURE_NOT_SUPPORTED,
                 "invalid ON UPDATE specification"
-            ));
-        }
-        return Err(error);
+            ),
+            format_args!(
+                "The result tuple would appear in a different partition than the original tuple."
+            ),
+        ));
     }
     check_not_null(storage, txn.txid, def, &new_values, description)?;
     enforce_row_constraints(
@@ -10026,6 +10039,31 @@ where
         txn.command_id(),
         Some(new_image),
         crate::storage::RowWriteStatistics::Tracked,
+    )?;
+    // A view's CHECK OPTION tests the row once it is stored and its keys
+    // are checked, as `ExecUpdateEpilogue` does.
+    let view_values = if view_check.is_some() {
+        partition_insert::logical_insert_values(
+            mapping,
+            logical_definition.n_columns,
+            &new_values[..def.n_columns],
+            arena,
+        )?
+    } else {
+        &new_values[..def.n_columns]
+    };
+    enforce_view_check(
+        view_check,
+        logical_definition,
+        view_values,
+        ViewCheckContext {
+            storage,
+            txid: txn.txid,
+            arena,
+            params,
+            seq_session,
+            description,
+        },
     )?;
 
     if referenced_key_changed(
@@ -34830,7 +34868,7 @@ fn plpgsql_element_assignment<'a>(
 /// computed is converted to the variable's type inside that query, so what
 /// the conversion raises names the `PL/pgSQL assignment`.
 fn store_assigned_local<'a>(
-    context: &TriggerExecContext<'_, 'a, '_>,
+    context: &mut TriggerExecContext<'_, 'a, '_>,
     locals: &[TriggerLocalDecl],
     local_values: &mut [Datum<'a>],
     assignment: TriggerLocalAssignment<'_>,
@@ -39776,7 +39814,7 @@ fn trigger_record_path_assignment<'a>(
 }
 
 fn assign_trigger_local<'a>(
-    context: &TriggerExecContext<'_, 'a, '_>,
+    context: &mut TriggerExecContext<'_, 'a, '_>,
     locals: &[TriggerLocalDecl],
     values: &mut [Datum<'a>],
     target: PlpgsqlVariableName,
@@ -39811,19 +39849,25 @@ fn assign_trigger_local<'a>(
             locals[index].name.as_str()
         ));
     }
-    let sequences = crate::sql::sequence::SeqEval::new(
-        context.storage(),
-        context.seq_session(),
-        context.txn.txid,
-    );
-    values[index] = coerce_plpgsql_local(
-        locals[index],
-        value,
-        context.storage(),
-        context.txn.txid,
-        context.arena,
-        &sequences,
-    )?;
+    let local = locals[index];
+    let (txid, arena) = (context.txn.txid, context.arena);
+    let domain = ColumnMeta {
+        ctype: local.ctype,
+        user_type: local.user_type,
+        ..ColumnMeta::EMPTY
+    };
+    values[index] =
+        if constraints::column_domain_target(context.storage(), &domain, txid)?.is_some() {
+            // The domain's CHECK constraints may call routines, which run as
+            // the statement's own calls do.
+            execute_procedural_query(context, false, None, |storage, sequences| {
+                coerce_plpgsql_local(local, value, storage, txid, arena, sequences)
+            })?
+        } else {
+            let sequences =
+                crate::sql::sequence::SeqEval::new(context.storage(), context.seq_session(), txid);
+            coerce_plpgsql_local(local, value, context.storage(), txid, arena, &sequences)?
+        };
     Ok(())
 }
 
@@ -39982,7 +40026,7 @@ fn plpgsql_into_target(
     reason = "an INTO target reaches the variables and the trigger's records"
 )]
 fn assign_plpgsql_into_target<'a>(
-    context: &TriggerExecContext<'_, 'a, '_>,
+    context: &mut TriggerExecContext<'_, 'a, '_>,
     definition: crate::storage::RelationDefinition<'_>,
     records: &mut TriggerRows<'_, 'a>,
     locals: &[TriggerLocalDecl],
@@ -40266,6 +40310,13 @@ fn assign_trigger_record_column<'a>(
             };
         }
     };
+    // The field's domain checks the value as it is assigned, not when the
+    // row is stored; its CHECK may call routines.
+    let field = definition.columns()[column];
+    let (txid, arena) = (context.txn.txid, context.arena);
+    execute_procedural_query(context, false, None, |storage, sequences| {
+        constraints::check_column_domain(storage, &field, value, txid, arena, &[], Some(sequences))
+    })?;
     records.record_mut(record).set_field(column, value);
 
     Ok(())
@@ -40524,7 +40575,7 @@ pub(super) fn trigger_record_row<'a>(
 /// the variable's ordinary conversion. A record variable's field keeps its
 /// current type, as in PostgreSQL.
 fn assign_trigger_record_field<'a>(
-    context: &TriggerExecContext<'_, 'a, '_>,
+    context: &mut TriggerExecContext<'_, 'a, '_>,
     locals: &[TriggerLocalDecl],
     values: &mut [Datum<'a>],
     record: usize,
@@ -42508,6 +42559,15 @@ fn execute_trigger_step_in<'a>(
                                     // A kept plan resolves the target field
                                     // only when the value is stored.
                                     if kept && record_reference_error(&error) {
+                                        return crate::sql::error_context::raised_after_query(
+                                            error,
+                                        );
+                                    }
+                                    // A domain checks the value as it is
+                                    // stored, after the assignment's query.
+                                    if error.sqlstate == sqlstate::CHECK_VIOLATION
+                                        || error.sqlstate == sqlstate::NOT_NULL_VIOLATION
+                                    {
                                         return crate::sql::error_context::raised_after_query(
                                             error,
                                         );
@@ -47311,10 +47371,12 @@ fn fire_row_trigger_slot<'a, Definition0: crate::storage::DefinitionBacking>(
         && let (Some(leaf), crate::storage::TriggerTarget::Table(declaring_table), Some(values)) =
             (clone_table, target, new.as_deref())
         && usize::from(declaring_table) != leaf
-        && context
-            .storage()
-            .validate_partition_target(leaf, definition, values, context.txn.txid)
-            .is_err()
+        && !context.storage().partition_constraint_accepts(
+            leaf,
+            definition,
+            values,
+            context.txn.txid,
+        )?
     {
         return Err(sql_err!(
             sqlstate::FEATURE_NOT_SUPPORTED,
@@ -84686,6 +84748,7 @@ fn copy_row_in_frame<'a>(
             .column
             .set(Some((StackStr::from_str(col.name.as_str()), *field)));
         let use_default = defaulted[i];
+        let sequences = crate::sql::sequence::SeqEval::new(storage, seq_session, coercion_txid);
         values[col_index] = match field {
             None => Datum::Null,
             Some(_) if use_default => Datum::Null,
@@ -84695,13 +84758,22 @@ fn copy_row_in_frame<'a>(
                 storage,
                 txn.txid,
                 arena,
-                Some(&crate::sql::sequence::SeqEval::new(
-                    storage,
-                    seq_session,
-                    coercion_txid,
-                )),
+                Some(&sequences),
             )?,
         };
+        // The column's input function checks its domain, a NULL field's
+        // too, under the field's context.
+        if !use_default {
+            constraints::check_column_domain(
+                storage,
+                col,
+                values[col_index],
+                txn.txid,
+                arena,
+                &[],
+                Some(&sequences),
+            )?;
+        }
         frame.column.set(None);
         explicit[col_index] = !use_default;
     }
@@ -84712,6 +84784,16 @@ fn copy_row_in_frame<'a>(
         def,
         &default_exprs,
         &mut values,
+        &explicit,
+        arena,
+    )?;
+    check_default_domains(
+        storage,
+        txn.txid,
+        seq_session,
+        def,
+        &default_exprs,
+        &values,
         &explicit,
         arena,
     )?;
@@ -84857,6 +84939,21 @@ fn copy_row_binary_in_frame<'a>(
                 )),
             )?
         };
+        // The column's receive function checks its domain, a NULL field's
+        // too.
+        constraints::check_column_domain(
+            storage,
+            &col,
+            values[col_index],
+            txn.txid,
+            arena,
+            &[],
+            Some(&crate::sql::sequence::SeqEval::new(
+                storage,
+                seq_session,
+                coercion_txid,
+            )),
+        )?;
         frame.column.set(None);
         explicit[col_index] = true;
     }
@@ -84870,6 +84967,16 @@ fn copy_row_binary_in_frame<'a>(
         def,
         &default_exprs,
         &mut values,
+        &explicit,
+        arena,
+    )?;
+    check_default_domains(
+        storage,
+        txn.txid,
+        seq_session,
+        def,
+        &default_exprs,
+        &values,
         &explicit,
         arena,
     )?;
@@ -85091,12 +85198,6 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
                 return Ok(CopyRowOutcome::Filtered);
             }
             compute_generated(physical, generated, values, storage, txn.txid, arena)?;
-            storage.validate_partition_target(
-                target,
-                physical,
-                &values[..physical.n_columns],
-                txn.txid,
-            )?;
             check_not_null(storage, txn.txid, physical, values, description)?;
             let mut schema = [ColType::Bool; MAX_COLUMNS];
             physical.schema(&mut schema);
@@ -85118,6 +85219,14 @@ fn finish_copy_row<'a, Definition0: crate::storage::DefinitionBacking>(
                     seq_session,
                     coercion_txid,
                 )),
+                description,
+            )?;
+            constraints::check_partition_constraint(
+                storage,
+                target,
+                physical,
+                &values[..physical.n_columns],
+                txn.txid,
                 description,
             )?;
             if let Err(error) = constraints::enforce_row_keys(
@@ -85283,6 +85392,16 @@ pub(crate) fn apply_replication_insert(
         &explicit,
         arena,
     )?;
+    check_default_domains(
+        storage,
+        txn.txid,
+        context.services.seq_session,
+        &definition,
+        &defaults,
+        &values,
+        &explicit,
+        arena,
+    )?;
     fill_auto_increment(
         storage,
         table_index,
@@ -85357,26 +85476,34 @@ fn apply_replication_insert_values<'arena, Definition0: crate::storage::Definiti
                 return Ok(());
             }
             compute_generated(definition, generated, values, storage, txn.txid, arena)?;
-            storage.validate_partition_target(
+            let description = constraints::RowDescription::Write {
+                table: target_table,
+                written: ColumnSet::EMPTY,
+            };
+            check_not_null(storage, txn.txid, definition, values, description)?;
+            constraints::enforce_row_checks(
+                storage,
+                definition,
+                &values[..definition.n_columns],
+                txn.txid,
+                checks,
+                arena,
+                &[],
+                None,
+                description,
+            )?;
+            constraints::check_partition_constraint(
+                storage,
                 target_table,
                 definition,
                 &values[..definition.n_columns],
                 txn.txid,
-            )?;
-            check_not_null(
-                storage,
-                txn.txid,
-                definition,
-                values,
-                constraints::RowDescription::Write {
-                    table: target_table,
-                    written: ColumnSet::EMPTY,
-                },
+                description,
             )?;
             let mut schema = [ColType::Bool; MAX_COLUMNS];
             definition.schema(&mut schema);
             let rowid = storage.next_rowid()?;
-            enforce_row_constraints(
+            constraints::enforce_row_keys(
                 storage,
                 target_table,
                 definition,
@@ -85387,12 +85514,6 @@ fn apply_replication_insert_values<'arena, Definition0: crate::storage::Definiti
                 Some(txn),
                 checks,
                 arena,
-                &[],
-                None,
-                constraints::RowDescription::Write {
-                    table: target_table,
-                    written: ColumnSet::EMPTY,
-                },
             )?;
             // A subscription forms each value from the message.
             store_row(
@@ -85469,21 +85590,35 @@ fn decode_replication_tuple<'a, Definition0: crate::storage::DefinitionBacking>(
                     None,
                 )?
             }
-            TupleColumn::Binary(bytes) => coerce(
-                decode_binary_field_with_catalog(
-                    column.ctype,
-                    bytes,
-                    arena,
+            TupleColumn::Binary(bytes) => {
+                let value = coerce(
+                    decode_binary_field_with_catalog(
+                        column.ctype,
+                        bytes,
+                        arena,
+                        storage,
+                        txn.txid,
+                        None,
+                    )?,
+                    column,
                     storage,
                     txn.txid,
+                    arena,
                     None,
-                )?,
-                column,
-                storage,
-                txn.txid,
-                arena,
-                None,
-            )?,
+                )?;
+                // The column's receive function checks its domain, as the
+                // text input above does.
+                constraints::check_column_domain(
+                    storage,
+                    column,
+                    value,
+                    txn.txid,
+                    arena,
+                    &[],
+                    None,
+                )?;
+                value
+            }
             TupleColumn::UnchangedToast if allow_unchanged_toast => Datum::Null,
             TupleColumn::UnchangedToast => {
                 return Err(sql_err!(
@@ -85999,23 +86134,33 @@ pub(crate) fn apply_replication_update(
         txn.txid,
         arena,
     )?;
-    storage.validate_partition_target(
+    // The apply worker checks the row's own constraints before its
+    // partition constraint (`ExecSimpleRelationUpdate`).
+    let description = constraints::RowDescription::Write {
+        table: row_table,
+        written: ColumnSet::EMPTY,
+    };
+    check_not_null(storage, txn.txid, definition, &new_values, description)?;
+    constraints::enforce_row_checks(
+        storage,
+        definition,
+        &new_values[..definition.n_columns],
+        txn.txid,
+        &checks,
+        arena,
+        &[],
+        None,
+        description,
+    )?;
+    constraints::check_partition_constraint(
+        storage,
         row_table,
         definition,
         &new_values[..definition.n_columns],
         txn.txid,
+        description,
     )?;
-    check_not_null(
-        storage,
-        txn.txid,
-        definition,
-        &new_values,
-        constraints::RowDescription::Write {
-            table: row_table,
-            written: ColumnSet::EMPTY,
-        },
-    )?;
-    enforce_row_constraints(
+    constraints::enforce_row_keys(
         storage,
         row_table,
         definition,
@@ -86026,12 +86171,6 @@ pub(crate) fn apply_replication_update(
         Some(txn),
         &checks,
         arena,
-        &[],
-        None,
-        constraints::RowDescription::Write {
-            table: row_table,
-            written: ColumnSet::EMPTY,
-        },
     )?;
     row.available(storage, txn, "updated")?;
     store_row(
@@ -87810,6 +87949,17 @@ fn compute_generated<'a, Definition0: crate::storage::DefinitionBacking>(
                 &context,
                 &hooks,
             )?;
+            // The generated value is coerced to its column's domain as it is
+            // computed.
+            constraints::check_column_domain(
+                storage,
+                &def.columns()[i],
+                values[i],
+                txid,
+                arena,
+                crate::sql::eval::NO_PARAMS,
+                None,
+            )?;
         }
     }
     Ok(())
@@ -87875,6 +88025,59 @@ where
         crate::sql::eval::NO_PARAMS,
         &NoColumns,
         hooks,
+    )
+}
+
+/// The columns whose values an INSERT's target list forms: every column but
+/// the generated ones. PostgreSQL coerces each to its domain there, an
+/// omitted column without a default as a NULL, before the row is routed or
+/// any trigger runs.
+fn formed_columns<Definition0: crate::storage::DefinitionBacking>(
+    def: &crate::storage::TableDefinition<Definition0>,
+) -> ColumnSet {
+    let mut columns = ColumnSet::EMPTY;
+    for (index, column) in def.columns().iter().enumerate() {
+        if !column.default.is_generated() {
+            columns.insert(index);
+        }
+    }
+    columns
+}
+
+/// Checks the domains of the defaults COPY or a subscription's apply
+/// computed for the columns its data left out or marked DEFAULT, in column
+/// order, as PostgreSQL evaluates their coerced default expressions. A
+/// column without a default is left NULL without a domain check.
+#[expect(clippy::too_many_arguments, reason = "row-default execution context")]
+fn check_default_domains<Definition0: crate::storage::DefinitionBacking>(
+    storage: &Storage,
+    txid: u32,
+    seq_session: &crate::sql::guc::SeqSession,
+    def: &crate::storage::TableDefinition<Definition0>,
+    defaults: &constraints::ParsedDefaults<'_>,
+    values: &[Datum; MAX_COLUMNS],
+    explicit: &[bool; MAX_COLUMNS],
+    arena: &Arena,
+) -> Result<(), SqlError> {
+    let mut columns = ColumnSet::EMPTY;
+    for (index, column) in def.columns().iter().enumerate() {
+        if !explicit[index]
+            && !column.default.is_generated()
+            && (column.default.constant().is_some() || defaults[index].is_some())
+        {
+            columns.insert(index);
+        }
+    }
+    let sequences = crate::sql::sequence::SeqEval::new(storage, seq_session, txid);
+    constraints::check_domain_constraints(
+        storage,
+        def,
+        &values[..def.n_columns],
+        columns,
+        txid,
+        arena,
+        &[],
+        Some(&sequences),
     )
 }
 
@@ -91676,6 +91879,25 @@ fn merge_target<'a>(
                                 physical_new[..row_definition.n_columns]
                                     .copy_from_slice(pair_physical);
                                 row_layout.overlay(&new_values, &mut physical_new);
+                                // The assigned values were coerced to their
+                                // columns' domains as the action's target
+                                // list formed them.
+                                if let Err(error) = constraints::check_domain_constraints(
+                                    storage,
+                                    row_definition,
+                                    &physical_new[..row_definition.n_columns],
+                                    row_layout.column_set(action_update_columns),
+                                    txn.txid,
+                                    arena,
+                                    params,
+                                    Some(&crate::sql::sequence::SeqEval::new(
+                                        storage,
+                                        seq_session,
+                                        coercion_txid,
+                                    )),
+                                ) {
+                                    return sql_fail(error);
+                                }
                                 if !match fire_partition_row_triggers(
                                     storage,
                                     txn,
@@ -91759,11 +91981,16 @@ fn merge_target<'a>(
                                         Ok(false) => break,
                                         Err(error) => return sql_fail(error),
                                     }
-                                } else if let Err(error) = storage.validate_partition_target(
+                                } else if let Err(error) = constraints::check_partition_constraint(
+                                    storage,
                                     updated_table,
                                     new_definition,
                                     &persisted[..new_definition.n_columns],
                                     txn.txid,
+                                    constraints::RowDescription::Write {
+                                        table: table_index,
+                                        written: update_columns | insert_columns,
+                                    },
                                 ) {
                                     return sql_fail(error);
                                 }
@@ -93372,6 +93599,20 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
         seq_session,
         txn.txid,
     )?;
+    constraints::check_domain_constraints(
+        storage,
+        def,
+        &row[..def.n_columns],
+        formed_columns(def),
+        txn.txid,
+        arena,
+        params,
+        Some(&crate::sql::sequence::SeqEval::new(
+            storage,
+            seq_session,
+            coercion_txid,
+        )),
+    )?;
     let mut row_arr = row;
     partition_insert::with_partition_insert_row(
         storage,
@@ -93415,12 +93656,6 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
                 return Ok(None);
             }
             compute_generated(def, generated, row_arr, storage, txn.txid, arena)?;
-            storage.validate_partition_target(
-                target_table,
-                def,
-                &row_arr[..def.n_columns],
-                txn.txid,
-            )?;
             if let Some(plan) = row_security_check {
                 let logical_values = partition_insert::logical_insert_values(
                     mapping,
@@ -93458,10 +93693,33 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
                 }
             }
             check_not_null(storage, txn.txid, def, row_arr, description)?;
+            constraints::enforce_row_checks(
+                storage,
+                def,
+                &row_arr[..def.n_columns],
+                txn.txid,
+                checks,
+                arena,
+                params,
+                Some(&crate::sql::sequence::SeqEval::new(
+                    storage,
+                    seq_session,
+                    coercion_txid,
+                )),
+                description,
+            )?;
+            constraints::check_partition_constraint(
+                storage,
+                target_table,
+                def,
+                &row_arr[..def.n_columns],
+                txn.txid,
+                description,
+            )?;
             let mut schema = [ColType::Bool; MAX_COLUMNS];
             def.schema(&mut schema);
             let row = ConstraintRow::insert(storage.next_rowid()?);
-            enforce_row_constraints(
+            constraints::enforce_row_keys(
                 storage,
                 target_table,
                 def,
@@ -93472,13 +93730,6 @@ fn merge_insert<'a, Definition0: crate::storage::DefinitionBacking, Scope: Colum
                 Some(txn),
                 checks,
                 arena,
-                params,
-                Some(&crate::sql::sequence::SeqEval::new(
-                    storage,
-                    seq_session,
-                    coercion_txid,
-                )),
-                description,
             )?;
             store_row(
                 storage,
@@ -93577,6 +93828,22 @@ where
     let seq_session = services.seq_session;
     let coercion_txid = txn.txid;
     let logical_table_index = logical_target.table();
+    if let Err(error) = constraints::check_domain_constraints(
+        storage,
+        definition,
+        &values[..definition.n_columns],
+        formed_columns(definition),
+        txn.txid,
+        arena,
+        params,
+        Some(&crate::sql::sequence::SeqEval::new(
+            storage,
+            seq_session,
+            coercion_txid,
+        )),
+    ) {
+        return Ok(Err(error));
+    }
 
     match partition_insert::with_partition_insert_row(
         storage,
@@ -93672,14 +93939,6 @@ where
             {
                 return Ok(Err(error));
             }
-            if let Err(error) = storage.validate_partition_target(
-                table_index,
-                definition,
-                &values[..definition.n_columns],
-                txn.txid,
-            ) {
-                return Ok(Err(error));
-            }
             if let Some(plan) = insert_check {
                 let logical_values = match partition_insert::logical_insert_values(
                     mapping,
@@ -93717,39 +93976,41 @@ where
                     Err(error) => return Ok(Err(error)),
                 }
             }
-            let view_values = if view_check.is_some() {
-                match partition_insert::logical_insert_values(
-                    mapping,
-                    logical_definition.n_columns,
-                    &values[..definition.n_columns],
-                    arena,
-                ) {
-                    Ok(values) => values,
-                    Err(error) => return Ok(Err(error)),
-                }
-            } else {
-                &values[..definition.n_columns]
-            };
             let description = constraints::RowDescription::Write {
                 table: logical_table_index,
                 written: written_columns,
             };
-            if let Err(error) = enforce_view_check(
-                view_check,
-                logical_definition,
-                view_values,
-                ViewCheckContext {
+            // `ExecConstraints` checks NOT NULL and then the CHECK
+            // constraints, before the partition constraint and before the
+            // row meets a conflicting one.
+            if let Err(error) = check_not_null(storage, txn.txid, definition, values, description) {
+                return Ok(Err(error));
+            }
+            if let Err(error) = constraints::enforce_row_checks(
+                storage,
+                definition,
+                &values[..definition.n_columns],
+                txn.txid,
+                checks,
+                arena,
+                params,
+                Some(&crate::sql::sequence::SeqEval::new(
                     storage,
-                    txid: txn.txid,
-                    arena,
-                    params,
                     seq_session,
-                    description,
-                },
+                    coercion_txid,
+                )),
+                description,
             ) {
                 return Ok(Err(error));
             }
-            if let Err(error) = check_not_null(storage, txn.txid, definition, values, description) {
+            if let Err(error) = constraints::check_partition_constraint(
+                storage,
+                table_index,
+                definition,
+                &values[..definition.n_columns],
+                txn.txid,
+                description,
+            ) {
                 return Ok(Err(error));
             }
             let mut schema = [ColType::Bool; MAX_COLUMNS];
@@ -93858,7 +94119,7 @@ where
                     Err(error) => return Ok(Err(error)),
                 }
             };
-            if let Err(error) = enforce_row_constraints(
+            if let Err(error) = constraints::enforce_row_keys(
                 storage,
                 table_index,
                 definition,
@@ -93869,13 +94130,6 @@ where
                 Some(txn),
                 checks,
                 arena,
-                params,
-                Some(&crate::sql::sequence::SeqEval::new(
-                    storage,
-                    seq_session,
-                    coercion_txid,
-                )),
-                description,
             ) {
                 return Ok(Err(error));
             }
@@ -93928,6 +94182,36 @@ where
                 row.stored(),
                 &values[..definition.n_columns],
                 arena,
+            ) {
+                return Ok(Err(error));
+            }
+            // A view's CHECK OPTION tests the row once it is stored and its
+            // keys are checked, as `ExecInsert` does.
+            let view_values = if view_check.is_some() {
+                match partition_insert::logical_insert_values(
+                    mapping,
+                    logical_definition.n_columns,
+                    &values[..definition.n_columns],
+                    arena,
+                ) {
+                    Ok(values) => values,
+                    Err(error) => return Ok(Err(error)),
+                }
+            } else {
+                &values[..definition.n_columns]
+            };
+            if let Err(error) = enforce_view_check(
+                view_check,
+                logical_definition,
+                view_values,
+                ViewCheckContext {
+                    storage,
+                    txid: txn.txid,
+                    arena,
+                    params,
+                    seq_session,
+                    description,
+                },
             ) {
                 return Ok(Err(error));
             }
@@ -99991,6 +100275,24 @@ pub(crate) fn update<'a>(
                 drop(expression_snapshot);
                 let mut physical_new = physical_old;
                 row_layout.overlay(&logical_new, &mut physical_new);
+                // The assigned values were coerced to their columns' domains
+                // as the update's target list formed them.
+                if let Err(error) = constraints::check_domain_constraints(
+                    storage,
+                    row_definition,
+                    &physical_new[..row_definition.n_columns],
+                    row_layout.column_set(updated_columns),
+                    txn.txid,
+                    arena,
+                    params,
+                    Some(&crate::sql::sequence::SeqEval::new(
+                        storage,
+                        seq_session,
+                        coercion_txid,
+                    )),
+                ) {
+                    return sql_fail(error);
+                }
                 let old_transition =
                     match detached_values(&physical_old[..row_definition.n_columns], arena) {
                         Ok(values) => values,
@@ -100087,11 +100389,16 @@ pub(crate) fn update<'a>(
                         Ok(false) => continue,
                         Err(error) => return sql_fail(error),
                     }
-                } else if let Err(error) = storage.validate_partition_target(
+                } else if let Err(error) = constraints::check_partition_constraint(
+                    storage,
                     target_table,
                     new_definition,
                     &persisted[..new_definition.n_columns],
                     txn.txid,
+                    constraints::RowDescription::Write {
+                        table: table_index,
+                        written: assigned_columns(statement.assignments, def),
+                    },
                 ) {
                     return sql_fail(error);
                 }
@@ -100135,21 +100442,6 @@ pub(crate) fn update<'a>(
                     table: table_index,
                     written: assigned_columns(statement.assignments, def),
                 };
-                if let Err(error) = enforce_view_check(
-                    view_check,
-                    def,
-                    &new_values[..def.n_columns],
-                    ViewCheckContext {
-                        storage,
-                        txid: txn.txid,
-                        arena,
-                        params,
-                        seq_session,
-                        description,
-                    },
-                ) {
-                    return sql_fail(error);
-                }
                 let persisted = &persisted[..new_definition.n_columns];
                 if let Err(error) =
                     check_not_null(storage, txn.txid, new_definition, persisted, description)
@@ -100205,6 +100497,23 @@ pub(crate) fn update<'a>(
                     Some(txn),
                     &new_layout.checks,
                     arena,
+                ) {
+                    return sql_fail(error);
+                }
+                // A view's CHECK OPTION tests the row once its keys are
+                // checked, as `ExecUpdateEpilogue` does.
+                if let Err(error) = enforce_view_check(
+                    view_check,
+                    def,
+                    &new_values[..def.n_columns],
+                    ViewCheckContext {
+                        storage,
+                        txid: txn.txid,
+                        arena,
+                        params,
+                        seq_session,
+                        description,
+                    },
                 ) {
                     return sql_fail(error);
                 }
@@ -102391,8 +102700,24 @@ fn alter_type_auto_castable(from: ColType, to: ColType) -> bool {
     )
 }
 
+/// When an `ALTER TABLE` builds the indexes of its new keys relative to the
+/// check of its rows' constraints.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyBuilds {
+    /// A table PostgreSQL only scans keeps its rows, and its new keys'
+    /// indexes are built in an earlier pass.
+    BeforeRows,
+    /// A table PostgreSQL rewrites has every index rebuilt after its rows
+    /// are copied and checked.
+    AfterRows,
+}
+
 /// Validates stored rows against a proposed definition using current committed
-/// and own changes. Ordinary queries retain their transaction snapshot.
+/// and own changes. Ordinary queries retain their transaction snapshot. As
+/// `ATRewriteTables` does, it checks each row's NOT NULL and CHECK
+/// constraints in the definition's order, building the new keys before or
+/// after that as `keys` says, and then checks the foreign keys one at a
+/// time, each over every row.
 fn validate_all_rows<Definition0: crate::storage::DefinitionBacking>(
     storage: &Storage,
     table_index: usize,
@@ -102400,6 +102725,7 @@ fn validate_all_rows<Definition0: crate::storage::DefinitionBacking>(
     txid: u32,
     arena: &Arena,
     include_descendants: bool,
+    keys: KeyBuilds,
 ) -> Result<(), SqlError> {
     let read = storage.validation_read();
     let mut validated = TableDefBuilder::from_definition(new_def);
@@ -102413,7 +102739,13 @@ fn validate_all_rows<Definition0: crate::storage::DefinitionBacking>(
             foreign_key.validation = crate::storage::ConstraintValidation::NotEnforced;
         }
     }
-    let new_def = &validated;
+    // The rows' own pass leaves the foreign keys to the last one.
+    let mut row_def = validated.clone();
+    for foreign_key in &mut row_def.fkeys[..row_def.n_fkeys] {
+        foreign_key.validation = crate::storage::ConstraintValidation::NotEnforced;
+    }
+    let foreign_keys = &validated;
+    let new_def = &row_def;
     let checks = parse_checks(new_def, storage, txid, arena)?;
     let mut schema = [ColType::Bool; MAX_COLUMNS];
     new_def.schema(&mut schema);
@@ -102430,17 +102762,21 @@ fn validate_all_rows<Definition0: crate::storage::DefinitionBacking>(
             candidate == table_index
         }
     };
-    // PostgreSQL builds a new key's index before it checks the rows'
-    // content.
-    for candidate in (0..storage.table_count()).filter(|&candidate| selected(candidate)) {
-        check_unique_builds(
-            storage,
-            candidate,
-            new_def,
-            constraints::BuildKeys::Unindexed,
-            txid,
-            arena,
-        )?;
+    let build_keys = || {
+        for candidate in (0..storage.table_count()).filter(|&candidate| selected(candidate)) {
+            check_unique_builds(
+                storage,
+                candidate,
+                new_def,
+                constraints::BuildKeys::Unindexed,
+                txid,
+                arena,
+            )?;
+        }
+        Ok::<_, SqlError>(())
+    };
+    if keys == KeyBuilds::BeforeRows {
+        build_keys()?;
     }
     for candidate in 0..storage.table_count() {
         if !selected(candidate) {
@@ -102502,104 +102838,344 @@ fn validate_all_rows<Definition0: crate::storage::DefinitionBacking>(
             )?;
         }
     }
+    if keys == KeyBuilds::AfterRows {
+        build_keys()?;
+    }
+    for foreign_key in foreign_keys.fkeys() {
+        if !foreign_key.validation.enforced() {
+            continue;
+        }
+        for candidate in (0..storage.table_count()).filter(|&candidate| selected(candidate)) {
+            let physical = (*storage.table_def(candidate, txid)).clone();
+            let mut physical_schema = [ColType::Bool; MAX_COLUMNS];
+            physical.schema(&mut physical_schema);
+            // SAFETY: only an owned validation result escapes each row.
+            unsafe {
+                constraints::for_each_validation_row(
+                    storage,
+                    candidate,
+                    txid,
+                    read,
+                    &physical_schema[..physical.n_columns],
+                    arena,
+                    &mut |_, physical_values| {
+                        let mut values = [Datum::Null; MAX_COLUMNS];
+                        for (index, column) in foreign_keys.columns().iter().enumerate() {
+                            let source =
+                                physical.column_index(column.name.as_str()).ok_or_else(|| {
+                                    sql_err!(
+                                        sqlstate::INTERNAL_ERROR,
+                                        "inherited row is missing column \"{}\"",
+                                        column.name.as_str()
+                                    )
+                                })?;
+                            values[index] = physical_values[source];
+                        }
+                        constraints::check_row_foreign_key(
+                            storage,
+                            foreign_keys,
+                            foreign_key,
+                            &values[..foreign_keys.n_columns],
+                            txid,
+                            read,
+                            arena,
+                        )
+                    },
+                )?;
+            }
+        }
+    }
     Ok(())
 }
 
-/// Which CHECK constraints of `new_def` an `ALTER TABLE` of `def` checks
-/// against the table's rows, by index, as PostgreSQL's `tab->constraints`
-/// holds them: the ones the statement adds, and the ones it rebuilds because
-/// a column they read changed type or generation expression. The others
-/// already hold for every row, whose values they read the rewrite keeps, and
-/// PostgreSQL does not evaluate them again. A rebuilt one is analysed again
-/// first, as `ATPostAlterTypeParse` does before any row is read, so one the
-/// new type no longer fits fails there, without a position; its functions
-/// and operators resolve again for the new types.
-fn altered_checks_to_validate<Definition0: crate::storage::DefinitionBacking>(
-    storage: &Storage,
-    txid: u32,
-    def: &crate::storage::TableDefinition<Definition0>,
-    new_def: &mut crate::storage::TableDefBuilder,
-    actions: &[AlterAction<'_>],
-    source: &[ColSource<'_>],
-    arena: &Arena,
-) -> Result<[bool; crate::storage::MAX_CHECKS], SqlError> {
-    let mut changed = ColumnSet::EMPTY;
-    for (column, source) in source[..new_def.n_columns].iter().enumerate() {
-        let rebuilt = match *source {
-            ColSource::Cast { .. } => true,
-            ColSource::Keep(orig) => {
-                let default = new_def.columns[column].default;
-                default.is_generated() && default != def.columns()[orig].default
-            }
-            ColSource::FillDefault(_) => false,
+/// The CHECK constraints and foreign keys of an altered table's new
+/// definition that `ALTER TABLE` checks the table's rows against, by
+/// position, in PostgreSQL's order (`tab->constraints`). First come the CHECK
+/// constraints it rebuilds because a column they read changed type or
+/// generation expression: each such column's, in subcommand order, in their
+/// creation order (`pg_depend`'s). Then come the ones it adds, as its passes
+/// queue them (the parser puts the constraints written on added columns
+/// first), then the ones `VALIDATE CONSTRAINT` names. Each row is checked
+/// against all of them before the next row is read. The foreign keys follow
+/// in a pass of their own after every row: the ones it defines again over a
+/// retyped column, the ones it adds, then the ones it validates. A partitioned table's validated constraints check its
+/// partitions' rows, after that pass. The constraints it keeps already hold
+/// for every row whose values the rewrite keeps, and PostgreSQL does not
+/// evaluate them again.
+struct AlterValidation {
+    checks: [u16; crate::storage::MAX_CHECKS],
+    n_checks: usize,
+    foreign_keys: [u16; crate::storage::MAX_FKEYS],
+    n_foreign_keys: usize,
+    partition_checks: [u16; crate::storage::MAX_CHECKS],
+    n_partition_checks: usize,
+    partition_foreign_keys: [u16; crate::storage::MAX_FKEYS],
+    n_partition_foreign_keys: usize,
+}
+
+impl AlterValidation {
+    /// Orders the constraints of `new_def` that an `ALTER TABLE` of `def`
+    /// running `actions` checks. A rebuilt CHECK constraint is analysed again
+    /// first, as `ATPostAlterTypeParse` does before any row is read, so one
+    /// the new type no longer fits fails there, without a position; its
+    /// functions and operators resolve again for the new types.
+    fn new<Definition0: crate::storage::DefinitionBacking>(
+        storage: &Storage,
+        txid: u32,
+        def: &crate::storage::TableDefinition<Definition0>,
+        new_def: &mut crate::storage::TableDefBuilder,
+        actions: &[AlterAction<'_>],
+        arena: &Arena,
+    ) -> Result<Self, SqlError> {
+        let mut order = Self {
+            checks: [0; crate::storage::MAX_CHECKS],
+            n_checks: 0,
+            foreign_keys: [0; crate::storage::MAX_FKEYS],
+            n_foreign_keys: 0,
+            partition_checks: [0; crate::storage::MAX_CHECKS],
+            n_partition_checks: 0,
+            partition_foreign_keys: [0; crate::storage::MAX_FKEYS],
+            n_partition_foreign_keys: 0,
         };
-        if rebuilt {
-            changed.insert(column);
+        let validated_by_action = |name: SqlName| {
+            actions.iter().any(|action| {
+                matches!(action, AlterAction::ValidateConstraint(validated)
+                    if *validated == name.as_str())
+            })
+        };
+        let dropped = |name: SqlName| {
+            actions.iter().any(|action| {
+                matches!(action, AlterAction::DropConstraint { name: dropped, .. }
+                    if *dropped == name.as_str())
+            })
+        };
+        // A constraint dropped and added again under its name is new.
+        let kept_check = |check: &crate::storage::CheckConstraint| {
+            !dropped(check.name) && def.checks().iter().any(|old| old.name == check.name)
+        };
+        // The columns each kept CHECK constraint reads by name; a whole-row
+        // reference depends on no column.
+        let mut reads = [ColumnSet::EMPTY; crate::storage::MAX_CHECKS];
+        for (index, check) in new_def.checks[..new_def.n_checks].iter().enumerate() {
+            if !kept_check(check) {
+                continue;
+            }
+            let mark = arena.mark();
+            let columns = (|| {
+                let text = arena
+                    .alloc_str(check.expression.as_str())
+                    .map_err(|_| crate::sql::eval::arena_full())?;
+                let expression = crate::sql::parser::parse_expr(text, arena)?;
+                Ok::<_, SqlError>(ddl::expression_variables(expression, &*new_def)?.columns())
+            })();
+            // Only the column set leaves; the parse is scratch.
+            unsafe { arena.rewind_to(mark) };
+            reads[index] = columns?;
+        }
+        let mut rebuilt = [false; crate::storage::MAX_CHECKS];
+        // ALTER TYPE runs in its own pass, before SET EXPRESSION's.
+        let mut changed = [0usize; crate::storage::MAX_COLUMNS];
+        let mut n_changed = 0;
+        for retyping in [true, false] {
+            for action in actions {
+                let column = match action {
+                    AlterAction::AlterColumnType { column, .. } if retyping => column,
+                    AlterAction::SetGeneratedExpression { column, .. } if !retyping => column,
+                    _ => continue,
+                };
+                if let Some(index) = new_def.column_index(column)
+                    && !changed[..n_changed].contains(&index)
+                {
+                    changed[n_changed] = index;
+                    n_changed += 1;
+                }
+            }
+        }
+        for &column in &changed[..n_changed] {
+            loop {
+                // The oldest check reading the column not yet rebuilt.
+                let next = (0..new_def.n_checks)
+                    .filter(|&index| !rebuilt[index] && reads[index].contains(column))
+                    .min_by_key(|&index| {
+                        new_def.checks[index]
+                            .identity
+                            .map_or(u64::MAX, |identity| identity.created_at())
+                    });
+                let Some(index) = next else {
+                    break;
+                };
+                rebuilt[index] = true;
+                let check = new_def.checks[index];
+                let mark = arena.mark();
+                let analysed = (|| {
+                    let text = arena
+                        .alloc_str(check.expression.as_str())
+                        .map_err(|_| crate::sql::eval::arena_full())?;
+                    let expression = crate::sql::parser::parse_expr(text, arena)?;
+                    ddl::analyse_check_expression(
+                        storage, txid, &*new_def, expression, false, arena,
+                    )
+                })();
+                // Only the verdict leaves; the parse is scratch.
+                unsafe { arena.rewind_to(mark) };
+                analysed?;
+                expression_bindings::capture_expression_dependencies(
+                    storage,
+                    new_def,
+                    crate::storage::ExpressionOwner::Check(check.name),
+                    check.expression.as_str(),
+                    txid,
+                    arena,
+                )?;
+                if check.validation.validated() && !validated_by_action(check.name) {
+                    order.push_check(index);
+                }
+            }
+        }
+        for (index, check) in new_def.checks[..new_def.n_checks].iter().enumerate() {
+            if !kept_check(check)
+                && check.validation.validated()
+                && !validated_by_action(check.name)
+            {
+                order.push_check(index);
+            }
+        }
+        let kept_key = |key: &crate::storage::ForeignKey| {
+            !dropped(key.name) && def.fkeys().iter().any(|old| old.name == key.name)
+        };
+        // A kept foreign key over a retyped column is defined again too.
+        let mut rebuilt_keys = [false; crate::storage::MAX_FKEYS];
+        for &column in &changed[..n_changed] {
+            loop {
+                let next = (0..new_def.n_fkeys)
+                    .filter(|&index| {
+                        let key = &new_def.fkeys[index];
+                        !rebuilt_keys[index]
+                            && kept_key(key)
+                            && key.columns().contains(&(column as u16))
+                    })
+                    .min_by_key(|&index| {
+                        new_def.fkeys[index]
+                            .identity
+                            .map_or(u64::MAX, |identity| identity.created_at())
+                    });
+                let Some(index) = next else {
+                    break;
+                };
+                rebuilt_keys[index] = true;
+                let key = &new_def.fkeys[index];
+                if key.validation.validated() && !validated_by_action(key.name) {
+                    order.foreign_keys[order.n_foreign_keys] = index as u16;
+                    order.n_foreign_keys += 1;
+                }
+            }
+        }
+        for (index, key) in new_def.fkeys[..new_def.n_fkeys].iter().enumerate() {
+            if !kept_key(key) && key.validation.validated() && !validated_by_action(key.name) {
+                order.foreign_keys[order.n_foreign_keys] = index as u16;
+                order.n_foreign_keys += 1;
+            }
+        }
+        for action in actions {
+            let AlterAction::ValidateConstraint(name) = action else {
+                continue;
+            };
+            if let Some(index) = new_def.checks[..new_def.n_checks]
+                .iter()
+                .position(|check| check.name.as_str() == *name)
+            {
+                let was_validated = def
+                    .checks()
+                    .iter()
+                    .any(|old| old.name.as_str() == *name && old.validation.validated());
+                if was_validated || !new_def.checks[index].validation.validated() {
+                    continue;
+                }
+                if new_def.partition.is_partitioned() {
+                    order.partition_checks[order.n_partition_checks] = index as u16;
+                    order.n_partition_checks += 1;
+                } else {
+                    order.push_check(index);
+                }
+            } else if let Some(index) = new_def.fkeys[..new_def.n_fkeys]
+                .iter()
+                .position(|key| key.name.as_str() == *name)
+            {
+                let was_validated = def
+                    .fkeys()
+                    .iter()
+                    .any(|old| old.name.as_str() == *name && old.validation.validated());
+                if was_validated || !new_def.fkeys[index].validation.validated() {
+                    continue;
+                }
+                if new_def.partition.is_partitioned() {
+                    order.partition_foreign_keys[order.n_partition_foreign_keys] = index as u16;
+                    order.n_partition_foreign_keys += 1;
+                } else {
+                    order.foreign_keys[order.n_foreign_keys] = index as u16;
+                    order.n_foreign_keys += 1;
+                }
+            }
+        }
+        Ok(order)
+    }
+
+    fn push_check(&mut self, index: usize) {
+        if !self.checks[..self.n_checks].contains(&(index as u16)) {
+            self.checks[self.n_checks] = index as u16;
+            self.n_checks += 1;
         }
     }
-    let mut validate = [false; crate::storage::MAX_CHECKS];
-    for index in 0..new_def.n_checks {
-        let check = new_def.checks[index];
-        // A constraint dropped and added again under its name is new.
-        let kept = def
-            .checks()
-            .iter()
-            .any(|existing| existing.name == check.name)
-            && !actions.iter().any(|action| {
-                matches!(action, AlterAction::DropConstraint { name, .. }
-                    if *name == check.name.as_str())
-            });
-        if !kept {
-            validate[index] = check.validation.validated();
-            continue;
+
+    /// A copy of `definition` that holds, of its CHECK constraints and
+    /// foreign keys, only the ones to check, in the order to check them.
+    fn definition(
+        &self,
+        definition: &crate::storage::TableDefBuilder,
+    ) -> crate::storage::TableDefBuilder {
+        let mut validation = definition.clone();
+        for (slot, &index) in self.checks[..self.n_checks].iter().enumerate() {
+            validation.checks[slot] = definition.checks[usize::from(index)];
         }
-        if changed == ColumnSet::EMPTY {
-            continue;
+        validation.n_checks = self.n_checks;
+        for (slot, &index) in self.foreign_keys[..self.n_foreign_keys].iter().enumerate() {
+            validation.fkeys[slot] = definition.fkeys[usize::from(index)];
         }
-        let mark = arena.mark();
-        let rebuilt = (|| {
-            let text = arena
-                .alloc_str(check.expression.as_str())
-                .map_err(|_| crate::sql::eval::arena_full())?;
-            let expression = crate::sql::parser::parse_expr(text, arena)?;
-            let variables = ddl::expression_variables(expression, &*new_def)?;
-            let rebuilt = variables.has_whole_row() || variables.columns().intersects(changed);
-            if rebuilt {
-                ddl::analyse_check_expression(storage, txid, &*new_def, expression, false, arena)?;
-            }
-            Ok::<_, SqlError>(rebuilt)
-        })();
-        // Only the verdict leaves; the parse is scratch.
-        unsafe { arena.rewind_to(mark) };
-        if rebuilt? {
-            expression_bindings::capture_expression_dependencies(
+        validation.n_fkeys = self.n_foreign_keys;
+        validation
+    }
+
+    /// The validated constraints of a partitioned table, which check its
+    /// partitions' rows once its own constraints are checked.
+    fn validate_partition_constraints(
+        &self,
+        storage: &Storage,
+        table_index: usize,
+        definition: &crate::storage::TableDefBuilder,
+        txid: u32,
+        arena: &Arena,
+    ) -> Result<(), SqlError> {
+        for &index in &self.partition_checks[..self.n_partition_checks] {
+            crate::sql::exec::constraints::validate_check_constraint(
                 storage,
-                new_def,
-                crate::storage::ExpressionOwner::Check(check.name),
-                check.expression.as_str(),
+                table_index,
+                definition,
+                &definition.checks[usize::from(index)],
                 txid,
                 arena,
             )?;
-            validate[index] = check.validation.validated();
         }
-    }
-    Ok(validate)
-}
-
-/// Marks the CHECK constraints of `validation`, a copy of the new
-/// definition, that [`altered_checks_to_validate`] leaves unchecked as not
-/// enforced, so validating its rows evaluates only the others.
-fn enforce_only_validated_checks(
-    validation: &mut crate::storage::TableDefBuilder,
-    validate: &[bool; crate::storage::MAX_CHECKS],
-) {
-    for (check, validate) in validation.checks[..validation.n_checks]
-        .iter_mut()
-        .zip(validate)
-    {
-        if !*validate {
-            check.validation = crate::storage::ConstraintValidation::NotEnforced;
+        for &index in &self.partition_foreign_keys[..self.n_partition_foreign_keys] {
+            crate::sql::exec::constraints::validate_foreign_key_constraint(
+                storage,
+                table_index,
+                definition,
+                &definition.fkeys[usize::from(index)],
+                txid,
+                arena,
+            )?;
         }
+        Ok(())
     }
 }
 
@@ -106119,7 +106695,15 @@ fn alter_partition_attachment(
             Ok(count) => count,
             Err(error) => return sql_fail(error),
         };
-        if let Err(error) = validate_all_rows(storage, child, &new_def, txn.txid, arena, true) {
+        if let Err(error) = validate_all_rows(
+            storage,
+            child,
+            &new_def,
+            txn.txid,
+            arena,
+            true,
+            KeyBuilds::BeforeRows,
+        ) {
             return sql_fail(error);
         }
         let mut schema = [ColType::Bool; MAX_COLUMNS];
@@ -106159,6 +106743,13 @@ fn alter_partition_attachment(
                             values,
                             txn.txid,
                         )? {
+                            crate::sql::eval::stash_object_diagnostic(
+                                None,
+                                crate::sql::eval::ErrorObjects::table(
+                                    child_def.schema.as_str(),
+                                    child_def.name.as_str(),
+                                ),
+                            );
                             return Err(sql_err!(
                                 sqlstate::CHECK_VIOLATION,
                                 "partition constraint of relation \"{}\" is violated by some row",
@@ -108134,30 +108725,9 @@ fn alter_table_relation(
         return sql_ok();
     }
 
-    // An added NOT NULL column without a default only needs to know whether
-    // a row exists. Retain rewrite inputs after the new definition is known.
+    // Retain rewrite inputs after the new definition is known.
     let ddl_read = storage.validation_read();
     scratch.clear();
-    let mut has_rows = false;
-    if statement
-        .actions
-        .iter()
-        .any(|action| matches!(action, AlterAction::AddColumn { .. }))
-        && let Err(error) =
-            ddl_read.for_each_row_state(storage, table_index, &mut |rowid, state| {
-                if ddl_read
-                    .visible_row_home(storage, table_index, rowid, state, txn.txid)?
-                    .is_some()
-                {
-                    has_rows = true;
-                    Ok(core::ops::ControlFlow::Break(()))
-                } else {
-                    Ok(core::ops::ControlFlow::Continue(()))
-                }
-            })
-    {
-        return sql_fail(error);
-    }
 
     // An index keeps the column names it has through a rename of the
     // table's columns.
@@ -108511,22 +109081,16 @@ fn alter_table_relation(
                         meta.auto_increment = false;
                     }
                 }
-                // NOT NULL without a default over a non-empty table is a
-                // constraint violation, as in PostgreSQL.
-                if matches!(meta.default, crate::storage::ColumnDefault::None)
-                    && meta.not_null.is_required()
-                    && has_rows
-                {
-                    return sql_fail(sql_err!(
-                        sqlstate::NOT_NULL_VIOLATION,
-                        "column \"{}\" of relation \"{}\" contains null values",
-                        c.name,
-                        statement.table.name
-                    ));
-                }
                 let index = new_def.n_columns;
                 new_def.columns[index] = meta;
                 new_def.n_columns += 1;
+                // The column's generation expression is analysed as it is
+                // added, against the columns before it.
+                if let Err(error) = crate::sql::exec::ddl::validate_generated_column(
+                    &new_def, &meta, None, storage, txn.txid, arena,
+                ) {
+                    return sql_fail(error);
+                }
                 if let Err(error) = expression_bindings::capture_column_expression_dependencies(
                     storage,
                     &mut new_def,
@@ -109892,19 +110456,12 @@ fn alter_table_relation(
                             name
                         ));
                     }
+                    // The rows are checked against it with the statement's
+                    // other constraints (`AlterValidation`).
                     if !check.validation.validated() {
-                        if let Err(error) = crate::sql::exec::constraints::validate_check_constraint(
-                            storage,
-                            table_index,
-                            &new_def,
-                            &check,
-                            txn.txid,
-                            arena,
-                        ) {
-                            return sql_fail(error);
-                        }
                         new_def.checks[index].validation =
                             crate::storage::ConstraintValidation::EnforcedValidated;
+                        validate_definition = true;
                     }
                 } else if let Some(index) = new_def.fkeys[..new_def.n_fkeys]
                     .iter()
@@ -109919,20 +110476,9 @@ fn alter_table_relation(
                         ));
                     }
                     if !foreign_key.validation.validated() {
-                        if let Err(error) =
-                            crate::sql::exec::constraints::validate_foreign_key_constraint(
-                                storage,
-                                table_index,
-                                &new_def,
-                                &foreign_key,
-                                txn.txid,
-                                arena,
-                            )
-                        {
-                            return sql_fail(error);
-                        }
                         new_def.fkeys[index].validation =
                             crate::storage::ConstraintValidation::EnforcedValidated;
+                        validate_definition = true;
                     }
                 } else if let Some(column) = not_null_column(&new_def, name) {
                     // Validating checks the stored rows below, against the
@@ -110257,16 +110803,15 @@ fn alter_table_relation(
     {
         return sql_fail(error);
     }
-    let validated_checks = match altered_checks_to_validate(
+    let validation_order = match AlterValidation::new(
         storage,
         txn.txid,
         &def,
         &mut new_def,
         statement.actions,
-        &source,
         arena,
     ) {
-        Ok(validated) => validated,
+        Ok(order) => order,
         Err(error) => return sql_fail(error),
     };
     let validated_check_count = new_def.n_checks;
@@ -110389,8 +110934,7 @@ fn alter_table_relation(
         new_def.n_checks, validated_check_count,
         "the checks keep their order after the rewrite event"
     );
-    let mut validation_def = new_def.clone();
-    enforce_only_validated_checks(&mut validation_def, &validated_checks);
+    let validation_def = validation_order.definition(&new_def);
     if !has_rewrite
         && validate_definition
         && let Err(e) = validate_all_rows(
@@ -110400,20 +110944,20 @@ fn alter_table_relation(
             txn.txid,
             arena,
             false,
+            if pg_rewrite_reason == 0 {
+                KeyBuilds::BeforeRows
+            } else {
+                KeyBuilds::AfterRows
+            },
         )
     {
         return sql_fail(e);
     }
 
-    // Build every rewritten image and validate its content
-    // (NOT NULL / CHECK / foreign keys), all before any journaling, so a
-    // failure — a cast error included — leaves the table untouched.
-    let mut rewrite_validation_def = validation_def;
-    for foreign_key in &mut rewrite_validation_def.fkeys[..rewrite_validation_def.n_fkeys] {
-        if !foreign_key.validation.validated() {
-            foreign_key.validation = crate::storage::ConstraintValidation::NotEnforced;
-        }
-    }
+    // Build every rewritten image and validate its content (NOT NULL, CHECK,
+    // keys, foreign keys), all before any journaling, so a failure — a cast
+    // error included — leaves the table untouched.
+    let rewrite_validation_def = validation_def;
     let checks = match parse_checks(&rewrite_validation_def, storage, txn.txid, arena) {
         Ok(c) => c,
         Err(e) => return sql_fail(e),
@@ -110431,6 +110975,26 @@ fn alter_table_relation(
         Ok(g) => g,
         Err(e) => return sql_fail(e),
     };
+    // PostgreSQL computes a row's new values in the order it queued them
+    // (`tab->newvals`): the retyped columns' in subcommand order, then the
+    // added columns'. Each checks its domain as it is computed.
+    let mut value_order = [0usize; MAX_COLUMNS];
+    let mut ordered = ColumnSet::EMPTY;
+    let mut n_ordered = 0;
+    let retyped_columns = statement.actions.iter().filter_map(|action| match action {
+        AlterAction::AlterColumnType { column, .. } => new_def
+            .column_index(column)
+            .filter(|&index| matches!(source[index], ColSource::Cast { .. })),
+        _ => None,
+    });
+    for column in retyped_columns.chain(0..new_def.n_columns) {
+        if !ordered.contains(column) {
+            ordered.insert(column);
+            value_order[n_ordered] = column;
+            n_ordered += 1;
+        }
+    }
+    let value_order = &value_order[..n_ordered];
     // A restarted attempt reads the volatile values (a `random()` default,
     // a `USING clock_timestamp()`) the first one computed for each row.
     let kept_values = super::query::keep_volatile_values();
@@ -110457,7 +111021,7 @@ fn alter_table_relation(
                     return sql_fail(e);
                 }
                 let mut out = [Datum::Null; MAX_COLUMNS];
-                for c in 0..new_def.n_columns {
+                for &c in value_order {
                     out[c] = match source[c] {
                         ColSource::Keep(orig) => old_values[orig],
                         ColSource::Cast {
@@ -110583,6 +111147,25 @@ fn alter_table_relation(
                             }
                         }
                     };
+                    // A retyped or added column of a domain coerces its new
+                    // value to the domain, NULL included.
+                    if !matches!(source[c], ColSource::Keep(_))
+                        && let Err(error) = constraints::check_column_domain(
+                            storage,
+                            &new_def.columns[c],
+                            out[c],
+                            txn.txid,
+                            arena,
+                            &[],
+                            Some(&crate::sql::sequence::SeqEval::new(
+                                storage,
+                                seq_session,
+                                coercion_txid,
+                            )),
+                        )
+                    {
+                        return sql_fail(error);
+                    }
                 }
                 if let Err(e) =
                     compute_generated(&new_def, &new_generated, &mut out, storage, txn.txid, arena)
@@ -110590,22 +111173,25 @@ fn alter_table_relation(
                     return sql_fail(e);
                 }
                 let values = &out[..new_def.n_columns];
-                if let Err(e) = crate::sql::exec::constraints::check_row_content(
-                    storage,
-                    &rewrite_validation_def,
-                    values,
-                    &checks,
-                    arena,
-                    &[],
-                    txn.txid,
-                    ddl_read,
-                    Some(&crate::sql::sequence::SeqEval::new(
+                // A table PostgreSQL rewrites checks each row as it copies
+                // it; one it only scans builds its new keys first.
+                if pg_rewrite_reason != 0
+                    && let Err(e) = crate::sql::exec::constraints::check_row_content(
                         storage,
-                        seq_session,
-                        coercion_txid,
-                    )),
-                    constraints::RowDescription::Existing,
-                ) {
+                        &rewrite_validation_def,
+                        values,
+                        &checks,
+                        arena,
+                        &[],
+                        txn.txid,
+                        Some(&crate::sql::sequence::SeqEval::new(
+                            storage,
+                            seq_session,
+                            coercion_txid,
+                        )),
+                        constraints::RowDescription::Existing,
+                    )
+                {
                     return sql_fail(e);
                 }
                 // The rewritten table's columns, not yet installed, decide
@@ -110784,6 +111370,50 @@ fn alter_table_relation(
                 return sql_fail(error);
             }
         }
+        drop(_maintenance);
+        let sequences = crate::sql::sequence::SeqEval::new(storage, seq_session, coercion_txid);
+        if pg_rewrite_reason == 0
+            && let Err(error) = rows(true, &mut |_, values, _| {
+                constraints::check_row_content(
+                    storage,
+                    &rewrite_validation_def,
+                    values,
+                    &checks,
+                    arena,
+                    &[],
+                    txn.txid,
+                    Some(&sequences),
+                    constraints::RowDescription::Existing,
+                )
+            })
+        {
+            return sql_fail(error);
+        }
+        // The foreign keys come last, each over every row.
+        for foreign_key in rewrite_validation_def.fkeys() {
+            if let Err(error) = rows(true, &mut |_, values, _| {
+                constraints::check_row_foreign_key(
+                    storage,
+                    &rewrite_validation_def,
+                    foreign_key,
+                    values,
+                    txn.txid,
+                    ddl_read,
+                    arena,
+                )
+            }) {
+                return sql_fail(error);
+            }
+        }
+    }
+    if let Err(error) = validation_order.validate_partition_constraints(
+        storage,
+        table_index,
+        &new_def,
+        txn.txid,
+        arena,
+    ) {
+        return sql_fail(error);
     }
 
     if dropped_any
@@ -111342,8 +111972,15 @@ fn alter_table_relation(
                 // A partition's existing rows must satisfy the constraints it
                 // gains, as PostgreSQL builds each cloned index.
                 if gained_constraints
-                    && let Err(error) =
-                        validate_all_rows(storage, descendant, &dependent, txn.txid, arena, false)
+                    && let Err(error) = validate_all_rows(
+                        storage,
+                        descendant,
+                        &dependent,
+                        txn.txid,
+                        arena,
+                        false,
+                        KeyBuilds::BeforeRows,
+                    )
                 {
                     return sql_fail(error);
                 }

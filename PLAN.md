@@ -464,7 +464,10 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `UNION ALL`, a sort whose output nothing postpones, an aggregate without
   `GROUP BY`, and a query without `FROM` run whole at the first read, as
   PostgreSQL's plan computes them. A producer whose readers' read positions
-  do not fit the arena is not opened (1144).
+  do not fit the arena is not opened (1144). Everything the producer keeps,
+  its column types included, is in the persistent tail, so a correlated
+  reader whose outer scan waits on storage continues it (forced-spill 1144
+  failed with `cannot cast type integer to boolean[]`).
 - [ ] A non-recursive `WITH` query the producer cannot pull still runs again
   from its first row when read past a stop, and fails with
   `FEATURE_NOT_SUPPORTED` if it calls a volatile or user-defined function:

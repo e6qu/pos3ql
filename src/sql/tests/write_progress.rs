@@ -1165,6 +1165,54 @@ fn after_row_firing_waits_after_a_utility_statement() {
     cold.finish();
 }
 
+/// A `WITH` query run once and continued by a correlated subquery for each
+/// row of a cold table keeps one paused run across the scan's waits: each
+/// row's call runs once, when the first reader reaches it, as in PostgreSQL
+/// 18.6.
+#[test]
+fn paused_with_query_runs_continue_across_cold_reads() {
+    for (sql, rows, notices) in [
+        (
+            "WITH w AS MATERIALIZED (SELECT note(g) AS x FROM generate_series(1, 4) g) \
+             SELECT id, (SELECT x FROM w WHERE x >= id LIMIT 1) FROM cold_items \
+             WHERE id <= 3 ORDER BY id",
+            &["1|1", "2|2", "3|3"][..],
+            &["note 1", "note 2", "note 3"][..],
+        ),
+        (
+            "WITH w AS MATERIALIZED (SELECT note(g) AS x FROM generate_series(1, 6) g) \
+             SELECT id, (SELECT x FROM w WHERE x > id * 2 - 2 LIMIT 1) FROM cold_items \
+             WHERE id <= 3 ORDER BY id",
+            &["1|1", "2|3", "3|5"][..],
+            &["note 1", "note 2", "note 3", "note 4", "note 5"][..],
+        ),
+        (
+            "WITH w AS MATERIALIZED (SELECT note(id) AS x FROM cold_items) \
+             SELECT (SELECT x FROM w LIMIT 1), (SELECT x FROM w LIMIT 1 OFFSET 2)",
+            &["1|3"][..],
+            &["note 1", "note 2", "note 3"][..],
+        ),
+    ] {
+        let mut cold = cold_table(
+            "with-run-waits",
+            crate::config::TransactionMode::Mvcc,
+            "CREATE FUNCTION note(int) RETURNS int LANGUAGE plpgsql AS \
+             $$ BEGIN RAISE NOTICE 'note %', $1; RETURN $1; END $$;",
+        );
+        let waits = cold.run(sql, false, |_, _| {});
+        let output = cold.writer.send.readable().to_vec();
+        assert!(
+            error_sqlstates(&output).is_empty(),
+            "{sql}: {}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(waits > 0, "{sql}: the scan must wait on its cold read");
+        assert_eq!(data_rows(&output), rows, "{sql}");
+        assert_eq!(notice_messages(&output), notices, "{sql}");
+        cold.finish();
+    }
+}
+
 /// With no block or disk cache, every restartable statement shape finishes:
 /// an attempt after a wait that would download a block the statement already
 /// downloaded reads the rest of the statement synchronously, so restarts

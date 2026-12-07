@@ -1387,7 +1387,8 @@ struct DeferredProducer<'a> {
     readers: [Option<(RetainedSelect<'a>, &'a Arena)>; DEFERRED_PRODUCER_QUERIES],
     next: usize,
     count: usize,
-    /// The query's column types, which each query's values are converted to.
+    /// The query's column types, which each query's values are converted
+    /// to; kept in the persistent tail, as everything the producer holds.
     target: &'a [ColType],
     /// A row is being run; a read of the store from inside it fails.
     running: bool,
@@ -1704,9 +1705,25 @@ fn open_deferred_producer<'a>(
             _ => return Ok(None),
         }
     }
+    // The producer outlives the reader that opens it, whose scratch the
+    // rewinds between its rows reclaim: the types it converts every later
+    // row to are kept in the persistent tail.
     let target = {
         let _cte = instrument::enter_block(deferred.block);
-        setops::set_body_columns(storage, txid, deferred.tree, arena, None)?.0
+        let mark = arena.mark();
+        let described = setops::set_body_columns(storage, txid, deferred.tree, arena, None).map(
+            |(columns, _)| {
+                let mut types = [ColType::Bool; MAX_PROJ];
+                types[..columns.len()].copy_from_slice(columns);
+                (types, columns.len())
+            },
+        );
+        // SAFETY: the description's scratch is copied out above.
+        unsafe { arena.rewind_to(mark) };
+        let (types, width) = described?;
+        arena
+            .alloc_persistent_slice_with(width, |index| types[index])
+            .map_err(|_| arena_full())?
     };
     let mut readers: [Option<(RetainedSelect<'a>, &'a Arena)>; DEFERRED_PRODUCER_QUERIES] =
         Default::default();

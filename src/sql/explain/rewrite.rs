@@ -641,7 +641,7 @@ impl<'a> Rewriter<'_, 'a> {
         if let Some(select) = insert.select {
             // Views the query reads are read through their queries.
             let probe = if self.storage.has_any_view() {
-                query::expand_ctes(select, self.storage, self.txid, arena)?
+                query::expand_views(select, self.storage, self.txid, arena)?
             } else {
                 select
             };
@@ -1449,6 +1449,12 @@ fn passes_columns(
     if source.set_body.is_some() {
         return Ok(false);
     }
+    // Its FROM items read its own `WITH` queries through their queries.
+    let source = if source.with.is_empty() {
+        source
+    } else {
+        query::expand_ctes(source, storage, txid, arena)?
+    };
     if let Some(derived) = derived {
         // The query names the derived table's columns in order.
         if select.items.len() != derived.items.len() {

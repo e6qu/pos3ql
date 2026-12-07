@@ -160,6 +160,7 @@ pub(crate) use cte::expand_from_schema;
 pub(crate) use cte::{
     PlannedCte, PlannedCteQuery, expand_ctes_for_plan, expand_dml_ctes_for_plan, wrap_set_tree_with,
 };
+pub(crate) use cte::{expand_dml_views, expand_set_tree_views, expand_views};
 pub(crate) mod instrument;
 mod outer_joins;
 pub(crate) mod postgres_memory;
@@ -167,14 +168,13 @@ pub(crate) mod postgres_values;
 mod pullup;
 mod query_runs;
 pub(crate) mod transition_memory;
-pub(crate) use cte::expand_dml_ctes_schema;
 use cte::expand_set_tree_exec;
 pub(crate) use cte::filter_view_rows;
 pub(crate) use cte::{
     RuleInsertTarget, RuleReturningRelation, RuleReturningSource, RuleTransitionType,
     TransitionReferences, attach_rule_source, check_rule_condition_aggregates,
     check_rule_insert_values, describe_stored_set_query, dml_parameter_scope_query,
-    expand_set_tree, expand_stored_query, expand_stored_query_exec, expand_stored_rule_action_exec,
+    expand_stored_query, expand_stored_query_exec, expand_stored_rule_action_exec,
     expand_stored_rule_expression_exec, expand_stored_statement_exec, restrict_rule_original,
     rule_original_transition, rule_relation_ref, rule_returning_entries, rule_returning_items,
     rule_select, rule_transition_source,

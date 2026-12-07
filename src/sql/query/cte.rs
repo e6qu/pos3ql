@@ -42,6 +42,56 @@ pub fn expand_ctes<'a>(
     )
 }
 
+/// `sel` with each view it reads replaced by the view's query, as
+/// PostgreSQL's rewriter does: every `WITH` list stays in place, in `sel`,
+/// in its subqueries and in the views' queries, for the planner to plan.
+pub(crate) fn expand_views<'a>(
+    sel: &'a Select<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<&'a Select<'a>, SqlError> {
+    if !storage.has_any_view() {
+        return Ok(sel);
+    }
+    subst_select(
+        sel,
+        kept_views_context(storage, txid, None, None, 0, ViewReader::Session),
+        arena,
+    )
+}
+
+/// The context of [`expand_views`] at one query level: no `WITH` query in
+/// scope yet.
+fn kept_views_context<'c, 'a, 's>(
+    storage: &'s Storage,
+    txid: u32,
+    path: Option<crate::storage::PathContext>,
+    dependencies: Option<crate::storage::StoredQueryDependencyView<'s>>,
+    depth: u32,
+    authorization_role: ViewReader,
+) -> Subst<'c, 'a, 's, 'a> {
+    Subst {
+        ctes: &[],
+        materialized: &[],
+        storage,
+        txid,
+        depth,
+        path,
+        dependencies,
+        authorization_role,
+        qualifier: None,
+        rule_transition: None,
+        recursive_state: None,
+        execution: None,
+        shallow: false,
+        enclosing: None,
+        deferred_inline: &[],
+        analysis_outer: None,
+        kept: Some(&[]),
+    }
+}
+
 /// [`expand_ctes`] for an analysis that knows the names around `sel` by
 /// type only (`outer`), such as a routine's variables: a `WITH` query nested
 /// in `sel` that reads them is described with them.
@@ -178,6 +228,7 @@ pub(crate) fn bind_stored_level_expression<'a>(
             enclosing: None,
             deferred_inline: &[],
             analysis_outer: None,
+            kept: None,
         },
         arena,
     )
@@ -209,6 +260,7 @@ pub(crate) fn expand_stored_expression<'a>(
             enclosing: None,
             deferred_inline: &[],
             analysis_outer: None,
+            kept: None,
         },
         arena,
     )
@@ -277,6 +329,7 @@ pub(super) fn expand_stored_expression_under<'a>(
             enclosing: None,
             deferred_inline: &[],
             analysis_outer: None,
+            kept: None,
         },
         arena,
     )
@@ -425,6 +478,9 @@ fn with_schema_context<'a, 's, R>(
     outer: Option<&dyn crate::sql::eval::ColumnLookup<'a>>,
     build: impl for<'c> FnOnce(Subst<'c, 'a, 's, 'a>) -> Result<R, SqlError>,
 ) -> Result<R, SqlError> {
+    // A plan keeps the `WITH` lists of the query levels below, which it
+    // plans level by level as PostgreSQL does.
+    let kept = planned.is_some().then_some(&[][..]);
     // Resolve CTEs in dependency order so each reads only resolved ones.
     let mut resolved = ArenaList::new(arena);
     let mut materialized = ArenaList::new(arena);
@@ -447,6 +503,7 @@ fn with_schema_context<'a, 's, R>(
             enclosing: None,
             deferred_inline: &[],
             analysis_outer: outer,
+            kept,
         };
         let self_references = select_references(cte.query, cte.name);
         if (cte.search.is_some() || cte.cycle.is_some()) && (!cte.recursive || self_references == 0)
@@ -507,6 +564,7 @@ fn with_schema_context<'a, 's, R>(
                     enclosing: None,
                     deferred_inline: &[],
                     analysis_outer: outer,
+                    kept,
                 };
                 planned
                     .list
@@ -535,6 +593,7 @@ fn with_schema_context<'a, 's, R>(
                     enclosing: None,
                     deferred_inline: &[],
                     analysis_outer: outer,
+                    kept,
                 };
                 visit(ScopedCte::Select(subst_select(cte.query, context, arena)?))?;
             }
@@ -613,6 +672,7 @@ fn with_schema_context<'a, 's, R>(
         enclosing: None,
         deferred_inline: &[],
         analysis_outer: outer,
+        kept,
     };
     build(context)
 }
@@ -769,6 +829,30 @@ pub(crate) fn expand_dml_ctes_schema<'a>(
             Ok(&*arena.alloc(statement).map_err(|_| arena_full())?)
         },
     )
+}
+
+/// [`expand_views`] for a data-modifying statement: the views it reads
+/// replaced by their queries, every `WITH` list kept in place.
+pub(crate) fn expand_dml_views<'a>(
+    statement: &'a Stmt<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<&'a Stmt<'a>, SqlError> {
+    let context = kept_views_context(storage, txid, None, None, 0, ViewReader::Session);
+    let statement = match statement {
+        Stmt::Insert(insert) => Stmt::Insert(subst_insert(insert, context, arena)?),
+        Stmt::Update(update) => Stmt::Update(subst_update(update, context, arena)?),
+        Stmt::Delete(delete) => Stmt::Delete(subst_delete(delete, context, arena)?),
+        Stmt::Merge(merge) => Stmt::Merge(subst_merge(merge, context, arena)?),
+        _ => {
+            return Err(sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "a statement reading views is not a write"
+            ));
+        }
+    };
+    Ok(&*arena.alloc(statement).map_err(|_| arena_full())?)
 }
 
 /// [`expand_ctes_for_plan`] for a data-modifying main statement and its
@@ -1156,6 +1240,7 @@ fn materialized_input_context<'a, 's>(
         enclosing: None,
         deferred_inline: &[],
         analysis_outer: None,
+        kept: None,
     }
 }
 
@@ -2770,6 +2855,7 @@ pub(crate) fn rule_returning_items<'a>(
         enclosing: None,
         deferred_inline: &[],
         analysis_outer: None,
+        kept: None,
     };
     let push_source_star = |items: &mut ArenaList<'a, SelectItem<'a>>,
                             source: RuleReturningSource<'a>|
@@ -3945,6 +4031,7 @@ pub(crate) fn filter_view_rows<'a>(
         enclosing: None,
         deferred_inline: &[],
         analysis_outer: None,
+        kept: None,
     };
     let outer_columns = crate::sql::exec::CatalogCols {
         remote_ctid: false,
@@ -4367,6 +4454,7 @@ pub(super) fn substitute_relation_columns<'a>(
         enclosing: None,
         deferred_inline: &[],
         analysis_outer: None,
+        kept: None,
     };
     subst_expr(expression, context, arena)
 }
@@ -4511,6 +4599,7 @@ pub fn rewrite_view_dml<'a>(
         enclosing: None,
         deferred_inline: &[],
         analysis_outer: None,
+        kept: None,
     };
     // `*` also covers the FROM items of `UPDATE ... FROM` and `DELETE ... USING`,
     // and MERGE's source.
@@ -5036,7 +5125,7 @@ fn with_exec_context<'a, 's, 'e, R>(
         let mut scoped_ctes = ArenaList::new(arena);
         let mut scoped_materialized = ArenaList::new(arena);
         fill_scoped_bindings(
-            with,
+            visible_ctes(with, cte_index),
             resolved.as_slice(),
             inherited_ctes,
             materialized.as_slice(),
@@ -5061,6 +5150,7 @@ fn with_exec_context<'a, 's, 'e, R>(
             enclosing: levels,
             deferred_inline: scoped_deferred.as_slice(),
             analysis_outer: None,
+            kept: None,
         };
         let self_references = select_references(cte.query, cte.name);
         if (cte.search.is_some() || cte.cycle.is_some())
@@ -5221,6 +5311,7 @@ fn with_exec_context<'a, 's, 'e, R>(
         enclosing: levels,
         deferred_inline: scoped_deferred.as_slice(),
         analysis_outer: None,
+        kept: None,
     };
     build(context)
 }
@@ -5266,6 +5357,17 @@ fn check_column_list(cte: &Cte<'_>, available: usize) -> Result<(), SqlError> {
         ));
     }
     Ok(())
+}
+
+/// The queries of a `WITH` list the query at `position` sees, which hide
+/// the enclosing queries' names: those written before it, or every one in
+/// a `RECURSIVE` list.
+fn visible_ctes<'w, 'a>(with: &'w [Cte<'a>], position: usize) -> &'w [Cte<'a>] {
+    if with.iter().any(|cte| cte.recursive) {
+        with
+    } else {
+        &with[..position]
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5559,6 +5661,23 @@ pub(crate) fn expand_set_tree<'a>(
     Ok(expanded.set_body.expect("wrapper keeps its set body"))
 }
 
+/// [`expand_views`] for a set operation's branches.
+pub(crate) fn expand_set_tree_views<'a>(
+    tree: &'a SetTree<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<&'a SetTree<'a>, SqlError> {
+    if !storage.has_any_view() {
+        return Ok(tree);
+    }
+    subst_set_tree(
+        tree,
+        kept_views_context(storage, txid, None, None, 0, ViewReader::Session),
+        arena,
+    )
+}
+
 /// Like [`expand_set_tree`], but for execution: recursive CTEs materialize to
 /// their fixpoint (see [`expand_ctes_exec`]).
 #[allow(clippy::too_many_arguments)]
@@ -5706,6 +5825,10 @@ struct Subst<'c, 'a, 's, 'e> {
     /// analysis knows by type (a routine's variables), which a nested `WITH`
     /// query is described with.
     analysis_outer: Option<&'c dyn crate::sql::eval::ColumnLookup<'a>>,
+    /// For the rewriter's expansion of views alone: `WITH` lists stay in
+    /// place, and these are the names of the `WITH` queries in scope, which
+    /// a FROM item reads as written. `None` inlines `WITH` queries.
+    kept: Option<&'c [&'a str]>,
 }
 
 /// A correlated `WITH` query its readers inline, and its deferred form: a
@@ -7619,6 +7742,7 @@ fn reject_recursive_name_collision<'a>(
             enclosing: None,
             deferred_inline: &[],
             analysis_outer: None,
+            kept: None,
         },
         arena,
     )?;
@@ -7903,6 +8027,7 @@ fn append_recursive_state<'a>(
             enclosing: None,
             deferred_inline: &[],
             analysis_outer: None,
+            kept: None,
         },
         arena,
     )?;
@@ -8590,6 +8715,7 @@ fn plan_recursive<'a>(
         enclosing: outer.enclosing,
         deferred_inline: &[],
         analysis_outer: None,
+        kept: None,
     };
     let step_tree = subst_set_tree(recursive_tree, context, arena)?;
     let mut step_desc = [ColDesc::new("", 0, 0); MAX_PROJ];
@@ -9368,6 +9494,11 @@ fn subst_select<'a>(
     if select.with.is_empty() {
         return subst_select_body(select, context, arena);
     }
+    if let Some(kept) = context.kept
+        && select.with.iter().all(|cte| cte.dml.is_none())
+    {
+        return subst_kept_with(select, kept, context, arena);
+    }
     // A data-modifying query below the top level fails once analysed, so
     // nothing in the clause runs.
     let modifies = select.with.iter().any(|cte| cte.dml.is_some());
@@ -9411,7 +9542,10 @@ fn subst_select<'a>(
             scoped.push(*binding).map_err(|_| arena_full())?;
         }
         for binding in context.ctes {
-            if select.with.iter().any(|local| local.name == binding.0) {
+            if visible_ctes(select.with, index)
+                .iter()
+                .any(|local| local.name == binding.0)
+            {
                 continue;
             }
             scoped.push(*binding).map_err(|_| arena_full())?;
@@ -9419,11 +9553,7 @@ fn subst_select<'a>(
         let child = Subst {
             ctes: scoped.as_slice(),
             materialized: materialized_not_shadowed(
-                if cte.recursive {
-                    select.with
-                } else {
-                    &select.with[..index]
-                },
+                visible_ctes(select.with, index),
                 context.materialized,
                 arena,
             )?,
@@ -9510,6 +9640,64 @@ fn subst_select<'a>(
         },
         arena,
     )
+}
+
+/// [`subst_select`] keeping `select`'s `WITH` list: each query, and the
+/// body, with the views they read expanded. A query sees the queries
+/// written before it, a recursive list all of them, and the body all.
+fn subst_kept_with<'a>(
+    select: &'a Select<'a>,
+    kept: &[&'a str],
+    context: Subst<'_, 'a, '_, '_>,
+    arena: &'a Arena,
+) -> Result<&'a Select<'a>, SqlError> {
+    let recursive = select.with.iter().any(|cte| cte.recursive);
+    let names: &[&str] = arena
+        .alloc_slice_with(select.with.len() + kept.len(), |at| {
+            select
+                .with
+                .get(at)
+                .map_or_else(|| kept[at - select.with.len()], |cte| cte.name)
+        })
+        .map_err(|_| arena_full())?;
+    let mut ctes = ArenaList::new(arena);
+    for (index, cte) in select.with.iter().enumerate() {
+        // A non-recursive query reads only the queries written before it.
+        let visible = if recursive {
+            names
+        } else {
+            let mut visible = ArenaList::new(arena);
+            for (at, name) in names.iter().enumerate() {
+                if at < index || at >= select.with.len() {
+                    visible.push(*name).map_err(|_| arena_full())?;
+                }
+            }
+            visible.as_slice()
+        };
+        let query = subst_select(
+            cte.query,
+            Subst {
+                kept: Some(visible),
+                ..context
+            },
+            arena,
+        )?;
+        ctes.push(Cte { query, ..*cte }).map_err(|_| arena_full())?;
+    }
+    let body = subst_select_body(
+        select,
+        Subst {
+            kept: Some(names),
+            ..context
+        },
+        arena,
+    )?;
+    Ok(&*arena
+        .alloc(Select {
+            with: ctes.as_slice(),
+            ..*body
+        })
+        .map_err(|_| arena_full())?)
 }
 
 fn subst_select_body<'a>(
@@ -10194,6 +10382,13 @@ fn subst_tableref<'a>(
             ..*t
         });
     }
+    // A `WITH` query kept in place is read as written.
+    if t.schema.is_none()
+        && !t.is_function_source()
+        && context.kept.is_some_and(|kept| kept.contains(&t.table))
+    {
+        return Ok(*t);
+    }
     // An unqualified name matching a materialized (recursive) CTE resolves to
     // its precomputed row set.
     if t.schema.is_none()
@@ -10407,7 +10602,20 @@ fn subst_tableref<'a>(
             dependencies.view(),
             arena,
         )?;
-        let expanded = if let Some(execution) = context.execution {
+        let expanded = if context.kept.is_some() {
+            subst_select(
+                vsel,
+                kept_views_context(
+                    context.storage,
+                    context.txid,
+                    Some(view_path),
+                    Some(dependencies.view()),
+                    context.depth + 1,
+                    authorization_role,
+                ),
+                arena,
+            )?
+        } else if let Some(execution) = context.execution {
             with_exec_context(
                 vsel.with,
                 context.storage,

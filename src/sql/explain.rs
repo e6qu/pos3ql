@@ -6335,6 +6335,10 @@ thread_local! {
     /// How many of the top [`OUTER_RELATIONS`] a join's parameterized scan
     /// reads, all of which its conditions print qualified.
     static JOIN_OUTER_RELATIONS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    /// Whether the query about to be planned is a `MERGE`'s read of its
+    /// source, whose whole row the write reads: a subquery source's scan
+    /// returns that row as well as the columns the query names.
+    static SOURCE_ROW_READ: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// The columns held for [`OUTER_RELATIONS`], by name and type, and how many
@@ -7008,6 +7012,7 @@ fn plan_pulled_select<'a>(
 ) -> Result<Plan<'a>, SqlError> {
     let key = |role| Some(NodeKey::new(block, role));
     let started = std::time::Instant::now();
+    let source_row = SOURCE_ROW_READ.with(|read| read.replace(false));
     let written = statement;
     let statement = pulled;
     // A query of one foreign table plans what execution sends: the local
@@ -9549,7 +9554,13 @@ fn plan_pulled_select<'a>(
                     || statement
                         .items
                         .iter()
-                        .all(|item| matches!(item, SelectItem::Wildcard(_))));
+                        .all(|item| matches!(item, SelectItem::Wildcard(_)))
+                    || !source_row
+                        && lists_columns(
+                            statement.items,
+                            scope.names[table],
+                            scope.defs.get(table),
+                        ));
             let derived_block = block.child(Segment::Derived(
                 u16::try_from(table).map_err(|_| arena_full())?,
             ));
@@ -11040,12 +11051,14 @@ fn plan_derived_body<'a>(
     arena: &'a Arena,
 ) -> Result<Plan<'a>, SqlError> {
     match body.set_body {
-        Some(tree) => plan_set_query(
+        // A set operation with its own `WITH` list plans the list's
+        // queries first.
+        Some(tree) if body.with.is_empty() => plan_set_query(
             storage,
             txid,
             &SetQuery {
-                with: body.with,
-                body: query::expand_set_tree(body.with, tree, storage, txid, None, None, arena)?,
+                with: &[],
+                body: query::expand_set_tree_views(tree, storage, txid, arena)?,
                 order_by: body.order_by,
                 limit: body.limit,
                 offset: body.offset,
@@ -11056,7 +11069,7 @@ fn plan_derived_body<'a>(
             block,
             arena,
         ),
-        None => plan_select(storage, txid, body, outer, block, arena),
+        _ => plan_select(storage, txid, body, outer, block, arena),
     }
 }
 
@@ -11126,6 +11139,28 @@ fn mark_unique_inner_subqueries(
             nodes[join].inner_unique = true;
         }
     }
+}
+
+/// Whether `items` name the columns of the relation `name` defines, each
+/// once and in order, so a scan of it returns them as they are.
+fn lists_columns(
+    items: &[SelectItem<'_>],
+    name: &str,
+    definition: Option<crate::storage::RelationDefinition<'_>>,
+) -> bool {
+    definition.is_some_and(|definition| {
+        definition.n_columns == items.len()
+            && items
+                .iter()
+                .zip(definition.columns.iter())
+                .all(|(item, column)| {
+                    matches!(item, SelectItem::Expr {
+                        expression: Expr::Column { qualifier, name: listed },
+                        ..
+                    } if *listed == column.name.as_str()
+                        && qualifier.is_none_or(|qualifier| qualifier == name))
+                })
+    })
 }
 
 /// Whether a query's target list holds entries its select list lacks
@@ -11211,20 +11246,9 @@ fn with_derived_plan<'a>(
         return Ok(plan);
     };
     let scan = plan.nodes[at];
+    // A `Materialize` above the scan stays above the plan in its place:
+    // the planner chose it for the scan, whatever runs below.
     let replaced = passes_through && scan.qualifications().next().is_none();
-    // A nested loop rescans an inner plan that keeps its own rows without
-    // a `Materialize` (`ExecMaterializesOutput`).
-    let materialized_above = at > 0
-        && plan.nodes[at - 1].name.as_str() == "Materialize"
-        && plan.nodes[at - 1].depth + 1 == scan.depth;
-    let unmaterialized = replaced
-        && materialized_above
-        && derived.nodes[..derived.count].first().is_some_and(|top| {
-            matches!(
-                top.name.as_str(),
-                "Sort" | "Incremental Sort" | "Materialize" | "Function Scan" | "CTE Scan"
-            )
-        });
     let mut expanded = Plan::new(arena, plan.count + derived.count)?;
     expanded.methods = plan.methods;
     // The derived plan's targets, one per column, when its scan is dropped.
@@ -11253,12 +11277,10 @@ fn with_derived_plan<'a>(
         }
         node
     };
-    for node in &plan.nodes[..at - usize::from(unmaterialized)] {
+    for node in &plan.nodes[..at] {
         expanded.push(read(node))?;
     }
-    let depth = if unmaterialized {
-        scan.depth - 1
-    } else if replaced {
+    let depth = if replaced {
         scan.depth
     } else {
         expanded.push(scan)?;
@@ -12584,29 +12606,37 @@ pub(super) fn plan_set_query<'a>(
         child = node;
     }
     // PostgreSQL names each range table entry uniquely: a relation the
-    // branches read again gets a numeric suffix (`t1_1`).
-    for at in 0..plan.count {
-        let node = plan.nodes[at];
-        if node.relation.as_str().is_empty() {
-            continue;
-        }
-        let name = node.exposed_name();
-        let earlier = plan.nodes[..at]
-            .iter()
-            .filter(|earlier| !earlier.relation.as_str().is_empty())
-            .filter(|earlier| {
-                let exposed = earlier.exposed_name();
-                exposed == name
-                    || exposed
-                        .strip_prefix(name)
-                        .and_then(|suffix| suffix.strip_prefix('_'))
-                        .is_some_and(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
-            })
-            .count();
-        if earlier != 0 {
-            let mut alias = StackStr::new();
-            let _ = write!(alias, "{name}_{earlier}");
-            plan.nodes[at].alias = alias;
+    // branches read again gets a numeric suffix (`t1_1`). The branches'
+    // own relations come first, then each subplan's, by number.
+    let (units, last) = subplan_units(&plan.nodes[..plan.count], arena)?;
+    let mut named = crate::mem::arena::ArenaList::new(arena);
+    for number in 0..=last {
+        for at in 0..plan.count {
+            let node = plan.nodes[at];
+            if units[at] != number || node.relation.as_str().is_empty() {
+                continue;
+            }
+            let name = node.exposed_name();
+            let earlier = named
+                .as_slice()
+                .iter()
+                .filter(|earlier: &&StackStr<96>| {
+                    let exposed = earlier.as_str();
+                    exposed == name
+                        || exposed
+                            .strip_prefix(name)
+                            .and_then(|suffix| suffix.strip_prefix('_'))
+                            .is_some_and(|suffix| suffix.bytes().all(|byte| byte.is_ascii_digit()))
+                })
+                .count();
+            if earlier != 0 {
+                let mut alias = StackStr::new();
+                let _ = write!(alias, "{name}_{earlier}");
+                plan.nodes[at].alias = alias;
+            }
+            named
+                .push(StackStr::<96>::from_str(plan.nodes[at].exposed_name()))
+                .map_err(|_| arena_full())?;
         }
     }
     plan.planning_micros = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
@@ -13831,7 +13861,9 @@ fn plan_write<'a>(
         let root = source_plan.nodes[0];
         let source_nodes = &source_plan.nodes[..source_plan.count];
         // A pulled-up query's InitPlans belong to the `INSERT`, whose node
-        // runs them and pays for them in place of the source's top node.
+        // runs them and pays for them in place of the source's top node. A
+        // pulled-up query has no `WITH` list: a `CTE` InitPlan there is a
+        // subquery's, whose scan PostgreSQL removed.
         let moved = |at: usize| {
             pulled
                 && source_nodes[at].depth > root.depth
@@ -13840,8 +13872,9 @@ fn plan_write<'a>(
                     .rev()
                     .find(|node| node.depth == root.depth + 1)
                     .is_some_and(|top| {
-                        top.subplan
-                            .is_some_and(|(kind, _)| kind == SubplanKind::InitPlan)
+                        top.subplan.is_some_and(|(kind, label)| {
+                            kind == SubplanKind::InitPlan && !label.as_str().starts_with("CTE ")
+                        })
                     })
         };
         let charge = (1..source_nodes.len())
@@ -15409,7 +15442,10 @@ fn plan_merge<'a, 'e>(
                              select: &Select<'_>,
                              segment,
                              output: Option<targets::Output>| {
-        let derived = plan_derived(storage, txid, select, None, block.child(segment), arena)?;
+        SOURCE_ROW_READ.with(|read| read.set(true));
+        let derived = plan_derived(storage, txid, select, None, block.child(segment), arena);
+        SOURCE_ROW_READ.with(|read| read.set(false));
+        let derived = derived?;
         // A scan the query keeps under the relation's name returns what
         // the join reads of it.
         if let Some(output) = output
@@ -16891,7 +16927,7 @@ fn plan_folded_statement<'a>(
             if select.with.is_empty() {
                 let select = if storage.has_any_view() {
                     // A view is read through its query (its `_RETURN` rule).
-                    query::expand_ctes(select, storage, txid, arena)?
+                    query::expand_views(select, storage, txid, arena)?
                 } else {
                     select
                 };
@@ -16925,15 +16961,8 @@ fn plan_folded_statement<'a>(
             plan
         }
         Stmt::SetQuery(set_query) => {
-            let body = query::expand_set_tree(
-                set_query.with,
-                set_query.body,
-                storage,
-                txid,
-                None,
-                None,
-                arena,
-            )?;
+            // A view is read through its query (its `_RETURN` rule).
+            let body = query::expand_set_tree_views(set_query.body, storage, txid, arena)?;
             let planned = SetQuery {
                 with: &[],
                 body,
@@ -16946,8 +16975,7 @@ fn plan_folded_statement<'a>(
         {
             // The views a statement reads are read through their queries;
             // its target stays as written.
-            let expanded =
-                query::expand_dml_ctes_schema(statement, &[], storage, txid, None, None, arena)?;
+            let expanded = query::expand_dml_views(statement, storage, txid, arena)?;
             plan_modification(
                 storage,
                 txid,
@@ -17029,7 +17057,7 @@ fn preprocess_select<'a>(
     arena: &'a Arena,
 ) -> Result<&'a Select<'a>, SqlError> {
     let expanded = if select.with.is_empty() && storage.has_any_view() {
-        query::expand_ctes(select, storage, txid, arena)?
+        query::expand_views(select, storage, txid, arena)?
     } else {
         select
     };

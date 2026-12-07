@@ -483,10 +483,23 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   join, subquery, function or `WITH` query prints its subplan and filter
   instead of being left out, and `EXPLAIN SELECT (WITH w ... SELECT sum(x)
   FROM w)` no longer fails with `relation "w" does not exist` (1136).
-- [ ] `EXPLAIN` of a subquery's own `WITH` list: when any view exists, the
-  statement's view expansion inlines a nested `MATERIALIZED` query (`Subquery
-  Scan` instead of `CTE Scan` and its `CTE` InitPlan), and a nested recursive
-  query is planned as its non-recursive term alone.
+- [x] `EXPLAIN` of a subquery's own `WITH` list: a view is read through its
+  query as PostgreSQL's rewriter replaces it, and every `WITH` list stays
+  where it was written, in the statement, its subqueries, set operation
+  branches and writes, and the views' own queries. Before, once any view
+  existed, `EXPLAIN` inlined a nested `MATERIALIZED` query (`Subquery Scan`
+  instead of `CTE Scan` and its `CTE` InitPlan) and planned a nested
+  recursive query as its non-recursive term alone; a statement with its own
+  `WITH` list, or a set operation, did so even without a view. A `WITH`
+  query sees only the queries of its list written before it, so
+  `WITH x AS (SELECT * FROM w), w AS (...)` reads the enclosing query's `w`
+  instead of failing with `relation "w" does not exist`. `EXPLAIN INSERT ...
+  SELECT` over a query with its own `WITH` list no longer fails that way. A
+  `Subquery Scan` whose select list names its columns in order is removed
+  (`trivial_subqueryscan`), a removed scan keeps the `Materialize` above it,
+  a subquery reading no enclosing name no longer keeps a `WITH` subquery from
+  being merged, and a set operation names its branches' relations before
+  their subplans' (1140).
 - [x] Derived tables drop unread outputs (`remove_unused_subquery_outputs`),
   so `SELECT * FROM t WHERE EXISTS (SELECT 1 FROM (SELECT 10 / t.x) s)` no
   longer fails on a zero `x`. A routine body's column names stay read, and

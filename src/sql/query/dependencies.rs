@@ -169,10 +169,109 @@ struct EnclosingLevel<'s, 'd, 'a> {
     /// A RETURNING list's `old` and `new` names and the target they read.
     returning: Option<([&'s str; 2], &'s str)>,
     parent: Option<&'s dyn EnclosingColumns>,
+    /// The query a level without a schema describes its columns from, when
+    /// a subquery's routine call reads them by type.
+    source: Option<LevelSource<'s, 'a>>,
     /// Columns its subqueries read before the level's own relations are
     /// recorded, which the level marks once they are.
     deferred:
         core::cell::RefCell<crate::mem::arena::ArenaList<'a, (DependencyClass, usize, usize)>>,
+}
+
+impl EnclosingLevel<'_, '_, '_> {
+    /// Runs `run` with the levels around this one by type, the routine's
+    /// variables last, or with nothing when there are none.
+    fn with_parent_row(
+        &self,
+        transition: Option<&dyn ColTypeResolver>,
+        run: &mut WithOuterRow<'_>,
+    ) -> Result<(), SqlError> {
+        match (self.parent, transition) {
+            (Some(parent), transition) => {
+                parent.with_row(transition, &mut |outer| run(Some(outer)))
+            }
+            (None, Some(transition)) => run(Some(&super::scope::ResolverColumns(transition))),
+            (None, None) => run(None),
+        }
+    }
+}
+
+/// A query level whose FROM items are described on demand: they read a
+/// derived table, function, view or `WITH` query.
+#[derive(Clone, Copy)]
+struct LevelSource<'s, 'a> {
+    select: &'a Select<'a>,
+    ctes: &'s CteNames<'a>,
+    context: CollectionContext<'s>,
+    storage: &'s Storage,
+    txid: u32,
+    arena: &'a Arena,
+}
+
+impl LevelSource<'_, '_> {
+    /// Runs `run` with the level's FROM items described over `outer`, or
+    /// with none for a level without FROM items.
+    fn with_scope(
+        &self,
+        outer: Option<&dyn ColumnLookup<'_>>,
+        run: &mut dyn FnMut(Option<&super::QueryScope<'_>>) -> Result<(), SqlError>,
+    ) -> Result<(), SqlError> {
+        let Some(from) = self.select.from.as_ref() else {
+            return run(None);
+        };
+        let arena = self.arena;
+        let mark = arena.mark();
+        let result = (|| {
+            let from = level_from(
+                self.select,
+                from,
+                *self.ctes,
+                self.storage,
+                self.txid,
+                arena,
+            )?;
+            let bound =
+                self.context
+                    .bound_from(&from, self.storage, self.txid, *self.ctes, arena)?;
+            let bound = arena.alloc(bound).map_err(|_| arena_full())?;
+            let scope =
+                super::QueryScope::resolve_schema(self.storage, bound, self.txid, arena, outer)?;
+            run(Some(&scope))
+        })();
+        // The scope's descriptions end with this run.
+        unsafe { arena.rewind_to(mark) };
+        result
+    }
+}
+
+/// A level's FROM items, with the `WITH` queries they read described in
+/// place.
+fn level_from<'a>(
+    select: &'a Select<'a>,
+    from: &'a FromClause<'a>,
+    ctes: CteNames<'a>,
+    storage: &Storage,
+    txid: u32,
+    arena: &'a Arena,
+) -> Result<FromClause<'a>, SqlError> {
+    if !from_reads_cte(from, ctes) {
+        return Ok(*from);
+    }
+    let level = arena
+        .alloc(Select {
+            with: ctes.definitions_in(arena)?,
+            from: Some(*from),
+            ..*select
+        })
+        .map_err(|_| arena_full())?;
+    super::expand_ctes(level, storage, txid, arena)?
+        .from
+        .ok_or_else(|| {
+            sql_err!(
+                sqlstate::INTERNAL_ERROR,
+                "WITH expansion removed a FROM clause"
+            )
+        })
 }
 
 impl EnclosingColumns for EnclosingLevel<'_, '_, '_> {
@@ -225,12 +324,25 @@ impl EnclosingColumns for EnclosingLevel<'_, '_, '_> {
         run: &mut dyn FnMut(&dyn ColumnLookup<'_>) -> Result<(), SqlError>,
     ) -> Result<(), SqlError> {
         // A level without a schema resolves every name in `mark`, so no
-        // column is found missing beneath it.
+        // column is found missing beneath it; its query describes its
+        // columns by type.
         let Some(scope) = self.scope else {
-            return Err(sql_err!(
-                sqlstate::INTERNAL_ERROR,
-                "an enclosing query level without a column schema cannot describe a branch"
-            ));
+            let Some(source) = self.source else {
+                return Err(sql_err!(
+                    sqlstate::INTERNAL_ERROR,
+                    "an enclosing query level without a column schema cannot describe a branch"
+                ));
+            };
+            return self.with_parent_row(transition, &mut |outer| {
+                source.with_scope(outer, &mut |scope| {
+                    let own = scope.map(super::scope::ScopeTypes);
+                    match (own.as_ref(), outer) {
+                        (Some(own), outer) => run(&super::Chained { inner: own, outer }),
+                        (None, Some(outer)) => run(outer),
+                        (None, None) => run(&crate::sql::eval::NoColumns),
+                    }
+                })
+            });
         };
         let own = LevelTypes {
             scope: super::scope::ScopeTypes(scope),
@@ -1567,6 +1679,7 @@ fn collect_dml_expression<'a>(
         scope,
         returning,
         parent: context.enclosing,
+        source: None,
         deferred: core::cell::RefCell::new(crate::mem::arena::ArenaList::new(arena)),
     };
     collect_expression(
@@ -3563,6 +3676,14 @@ fn collect_select<'a>(
             scope: level_scope.as_ref(),
             returning: None,
             parent: context.enclosing,
+            source: Some(LevelSource {
+                select,
+                ctes: &visible_ctes,
+                context,
+                storage,
+                txid,
+                arena,
+            }),
             deferred: core::cell::RefCell::new(crate::mem::arena::ArenaList::new(arena)),
         };
         let nested = CollectionContext {
@@ -4424,12 +4545,72 @@ fn collect_routine_dependencies<'a>(
     context: CollectionContext<'_>,
     ctes: CteNames<'a>,
 ) -> Result<(), SqlError> {
+    let outer = context.transition.map(super::scope::ResolverColumns);
+    let alone = collect_level_routine_dependencies(
+        select,
+        storage,
+        txid,
+        dependencies,
+        arena,
+        context,
+        ctes,
+        context.transition,
+        outer
+            .as_ref()
+            .map(|outer| outer as &dyn crate::sql::eval::ColumnLookup<'_>),
+    );
+    let Some(enclosing) = context.enclosing else {
+        return alone;
+    };
+    match alone {
+        Err(error)
+            if error.sqlstate == sqlstate::UNDEFINED_COLUMN
+                || error.sqlstate == sqlstate::UNDEFINED_TABLE => {}
+        alone => return alone,
+    }
+    // A name the subquery's routine arguments read that the subquery does
+    // not answer names a level around it, as PostgreSQL resolves the call
+    // against them.
+    enclosing.with_row(context.transition, &mut |row| {
+        let row = Some(row);
+        let types = row.map(|row| crate::sql::eval::RuntimeColumnTypes { row, catalog: None });
+        collect_level_routine_dependencies(
+            select,
+            storage,
+            txid,
+            dependencies,
+            arena,
+            context,
+            ctes,
+            types.as_ref().map(|types| types as &dyn ColTypeResolver),
+            row,
+        )
+    })
+}
+
+/// [`collect_routine_dependencies`] with the names around the level known
+/// by type as `around`, and as `outer` to its FROM items.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "stored query analysis keeps its arena and captured identities explicit"
+)]
+fn collect_level_routine_dependencies<'a>(
+    select: &'a Select<'a>,
+    storage: &Storage,
+    txid: u32,
+    dependencies: &mut StoredQueryDependencies,
+    arena: &'a Arena,
+    context: CollectionContext<'_>,
+    ctes: CteNames<'a>,
+    around: Option<&dyn ColTypeResolver>,
+    outer: Option<&dyn crate::sql::eval::ColumnLookup<'_>>,
+) -> Result<(), SqlError> {
     let resolver = DependencyTypes {
         hidden: None,
         merge_condition: false,
         scope: None,
         excluded: None,
-        transition: context.transition,
+        transition: around,
         storage,
         txid,
         returning_output: None,
@@ -4443,44 +4624,15 @@ fn collect_routine_dependencies<'a>(
         };
         let mark = arena.mark();
         let result = (|| {
-            let from = if from_reads_cte(from, ctes) {
-                // A level reading `WITH` queries describes them in place.
-                let level = arena
-                    .alloc(Select {
-                        with: ctes.definitions_in(arena)?,
-                        from: Some(*from),
-                        ..*select
-                    })
-                    .map_err(|_| arena_full())?;
-                super::expand_ctes(level, storage, txid, arena)?
-                    .from
-                    .ok_or_else(|| {
-                        sql_err!(
-                            sqlstate::INTERNAL_ERROR,
-                            "WITH expansion removed a FROM clause"
-                        )
-                    })?
-            } else {
-                *from
-            };
+            let from = level_from(select, from, ctes, storage, txid, arena)?;
             let bound = context.bound_from(&from, storage, txid, ctes, arena)?;
-            // A routine's variables are the levels around a stored body's query.
-            let outer = context.transition.map(super::scope::ResolverColumns);
-            let scope = super::QueryScope::resolve_schema(
-                storage,
-                &bound,
-                txid,
-                arena,
-                outer
-                    .as_ref()
-                    .map(|outer| outer as &dyn crate::sql::eval::ColumnLookup<'_>),
-            )?;
+            let scope = super::QueryScope::resolve_schema(storage, &bound, txid, arena, outer)?;
             let resolver = DependencyTypes {
                 hidden: None,
                 merge_condition: false,
                 scope: Some(&scope),
                 excluded: None,
-                transition: context.transition,
+                transition: around,
                 storage,
                 txid,
                 returning_output: None,

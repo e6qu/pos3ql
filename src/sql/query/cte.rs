@@ -152,6 +152,7 @@ pub(crate) fn expand_stored_query_exec<'a>(
         None,
         None,
         &[],
+        None,
         |name| body_references(select, name),
         |context| subst_select_body(select, context, arena),
     )
@@ -579,6 +580,7 @@ fn with_schema_context<'a, 's, R>(
                         root: planned.outer,
                         root_levels: true,
                     },
+                    None,
                 )?;
                 materialized
                     .push((cte.name, relation))
@@ -954,6 +956,7 @@ pub(crate) fn expand_enclosed_ctes_exec<'a>(
         enclosing,
         None,
         &[],
+        None,
         |name| body_references(sel, name),
         |context| subst_select_body(sel, context, arena),
     )
@@ -999,6 +1002,7 @@ pub(crate) fn expand_stream_ctes<'a>(
         None,
         None,
         &[],
+        None,
         |name| body_references(sel, name),
         |context| subst_select_body(sel, context, arena),
     );
@@ -1403,6 +1407,7 @@ pub(crate) fn expand_stored_rule_expression_exec<'a>(
         None,
         None,
         &[],
+        None,
         |_| 0,
         |context| {
             subst_expr(
@@ -3653,6 +3658,7 @@ fn expand_stored_statement_with_transition<'a>(
         None,
         None,
         &[],
+        None,
         |name| statement_references(body, name),
         |context| {
             let context = Subst {
@@ -3745,6 +3751,7 @@ fn expand_dml_ctes_with_relations<'a>(
         None,
         None,
         &[],
+        None,
         |name| statement_references(statement, name),
         |context| {
             let expanded = match statement {
@@ -5001,6 +5008,9 @@ fn with_exec_context<'a, 's, 'e, R>(
     enclosing: Option<&dyn crate::sql::eval::ColumnLookup<'a>>,
     levels: Option<&'a EnclosingLevel<'a>>,
     inherited_deferred: &[InlineCorrelated<'a>],
+    // The written query whose `WITH` clause this is, when it is a subquery:
+    // a correlated query run once per run of it shares that run.
+    holder: Option<u64>,
     root_references: impl Fn(&str) -> usize,
     build: impl for<'c> FnOnce(Subst<'c, 'a, 's, 'e>) -> Result<R, SqlError>,
 ) -> Result<R, SqlError> {
@@ -5113,6 +5123,7 @@ fn with_exec_context<'a, 's, 'e, R>(
                 txid,
                 arena,
                 execution.params,
+                holder,
             )?;
             materialized
                 .push((cte.name, recursive))
@@ -5146,6 +5157,7 @@ fn with_exec_context<'a, 's, 'e, R>(
                             .map(|row| row as &dyn crate::sql::eval::ColumnLookup<'a>),
                         root_levels: false,
                     },
+                    holder,
                 )?;
                 materialized
                     .push((cte.name, relation))
@@ -5170,7 +5182,7 @@ fn with_exec_context<'a, 's, 'e, R>(
                         .map_err(|_| arena_full())?;
                     if outer.correlated(tree, storage, txid, arena)? {
                         let relation = materialize_query_cte(
-                            cte, cte_index, query, volatile, storage, txid, arena, outer,
+                            cte, cte_index, query, volatile, storage, txid, arena, outer, None,
                         )?;
                         scoped_deferred
                             .push(InlineCorrelated {
@@ -5301,6 +5313,7 @@ fn materialize_query_cte<'a>(
     txid: u32,
     arena: &'a Arena,
     outer: CteOuter<'_, 'a>,
+    holder: Option<u64>,
 ) -> Result<&'a MaterializedCte<'a>, SqlError> {
     let (name, aliases) = (cte.name, cte.columns);
     // A WITH query run once is its own block of an explained plan.
@@ -5337,7 +5350,7 @@ fn materialize_query_cte<'a>(
         .alloc_slice_with(ncols, |index| described[index].collation)
         .map_err(|_| arena_full())?;
     let shadowing = if correlated {
-        let enclosing = cte_enclosing(tree, outer.levels, storage, txid, arena)?;
+        let enclosing = cte_enclosing(tree, outer.levels, holder, storage, txid, arena)?;
         Some(cte_shadowing(enclosing, &[], arena)?)
     } else {
         None
@@ -5747,6 +5760,16 @@ pub(crate) struct EnclosingLevel<'a> {
 pub(crate) struct CteEnclosing<'a> {
     levels: Option<&'a EnclosingLevel<'a>>,
     references: &'a [(Option<&'a str>, &'a str)],
+    /// The identity of the subquery holding the query, for a query
+    /// PostgreSQL runs once per run of that subquery: its readers in one
+    /// run share the query's rows. A query its readers inline has none.
+    holder: Option<u64>,
+}
+
+impl CteEnclosing<'_> {
+    pub(crate) fn holder(&self) -> Option<u64> {
+        self.holder
+    }
 }
 
 impl core::fmt::Debug for CteEnclosing<'_> {
@@ -5763,6 +5786,7 @@ impl core::fmt::Debug for CteEnclosing<'_> {
 fn cte_enclosing<'a>(
     tree: &'a SetTree<'a>,
     levels: Option<&'a EnclosingLevel<'a>>,
+    holder: Option<u64>,
     storage: &Storage,
     txid: u32,
     arena: &'a Arena,
@@ -5791,6 +5815,7 @@ fn cte_enclosing<'a>(
         .alloc(CteEnclosing {
             levels,
             references: references.as_slice(),
+            holder,
         })
         .map(|enclosing| &*enclosing)
         .map_err(|_| arena_full())
@@ -5981,6 +6006,7 @@ impl<'a> InlineCorrelated<'a> {
                     context.txid,
                     arena,
                     outer,
+                    None,
                 )?
             }
         };
@@ -8375,6 +8401,10 @@ fn external_recursive_union(
 /// storage is arena-bounded: recursion that a reader drains without end
 /// fails loudly with arena exhaustion, and the statement timeout is honored
 /// per iteration.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "a recursive query's plan reads its whole expansion context"
+)]
 fn plan_recursive<'a>(
     cte: &'a Cte<'a>,
     position: usize,
@@ -8383,6 +8413,7 @@ fn plan_recursive<'a>(
     txid: u32,
     arena: &'a Arena,
     params: &[Datum<'a>],
+    holder: Option<u64>,
 ) -> Result<&'a MaterializedCte<'a>, SqlError> {
     // A WITH query run once is its own block of an explained plan: a
     // `Recursive Union` of its two terms. Its readers run it.
@@ -8588,8 +8619,8 @@ fn plan_recursive<'a>(
             .map_err(|_| arena_full())?;
         Some(CorrelatedRecursion {
             terms,
-            build: arena.alloc_atomic_usize(0).map_err(|_| arena_full())?,
-            enclosing: cte_enclosing(terms, outer.enclosing, storage, txid, arena)?,
+            run: arena.alloc_atomic_usize(0).map_err(|_| arena_full())?,
+            enclosing: cte_enclosing(terms, outer.enclosing, holder, storage, txid, arena)?,
         })
     } else {
         None
@@ -8669,7 +8700,7 @@ pub(crate) struct RecursivePlan<'a> {
 #[derive(Clone, Copy)]
 struct CorrelatedRecursion<'a> {
     terms: &'a SetTree<'a>,
-    build: &'a core::sync::atomic::AtomicUsize,
+    run: &'a core::sync::atomic::AtomicUsize,
     enclosing: &'a CteEnclosing<'a>,
 }
 
@@ -8728,6 +8759,14 @@ impl<'a> RecursiveCteQuery<'a> {
         core::ptr::eq(self.progress, other.progress)
     }
 
+    /// The identity of the subquery whose runs each run a correlated query
+    /// once, shared by its readers there.
+    pub(crate) fn holder(&self) -> Option<u64> {
+        self.plan
+            .correlated
+            .and_then(|correlated| correlated.enclosing.holder)
+    }
+
     /// The names this reader resolves past query levels between it and the
     /// level holding the `WITH` clause.
     pub(crate) fn shadowed(&self) -> &'a [crate::sql::ast::ShadowedReference<'a>] {
@@ -8740,17 +8779,18 @@ impl<'a> RecursiveCteQuery<'a> {
         self.plan.correlated.map(|correlated| correlated.terms)
     }
 
-    /// Starts a correlated query over for the scope build `build`, as
-    /// PostgreSQL rescans a recursive CTE whose parameters changed.
-    pub(crate) fn restart(&self, build: u64) {
+    /// Starts a correlated query over for `run` (a run of the subquery
+    /// holding it), as PostgreSQL rescans a recursive CTE whose parameters
+    /// changed.
+    pub(crate) fn restart(&self, run: u64) {
         let Some(correlated) = self.plan.correlated else {
             return;
         };
-        let build = build as usize;
-        if correlated.build.load(core::sync::atomic::Ordering::Relaxed) != build {
+        let run = run as usize;
+        if correlated.run.load(core::sync::atomic::Ordering::Relaxed) != run {
             correlated
-                .build
-                .store(build, core::sync::atomic::Ordering::Relaxed);
+                .run
+                .store(run, core::sync::atomic::Ordering::Relaxed);
             self.progress
                 .store(0, core::sync::atomic::Ordering::Relaxed);
         }
@@ -9354,6 +9394,7 @@ fn subst_select<'a>(
             None,
             context.enclosing,
             context.deferred_inline,
+            Some(select.instrument_identity()),
             |name| body_references(select, name),
             |inner| subst_select_body(select, inner, arena),
         );
@@ -9436,6 +9477,7 @@ fn subst_select<'a>(
                     enclosing: cte_enclosing(
                         tree,
                         context.enclosing,
+                        None,
                         context.storage,
                         context.txid,
                         arena,
@@ -10388,6 +10430,7 @@ fn subst_tableref<'a>(
                 None,
                 None,
                 &[],
+                None,
                 |name| body_references(vsel, name),
                 |inner| subst_select_body(vsel, inner, arena),
             )?

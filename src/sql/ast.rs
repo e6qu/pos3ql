@@ -3650,6 +3650,13 @@ impl<'a> DeferredCteQuery<'a> {
     pub(crate) fn shadowed(&self) -> &'a [ShadowedReference<'a>] {
         self.shadowing.map_or(&[], |shadowing| shadowing.shadowed)
     }
+
+    /// The identity of the subquery whose runs each run a correlated query
+    /// once, shared by its readers there.
+    pub(crate) fn holder(&self) -> Option<u64> {
+        self.shadowing
+            .and_then(|shadowing| shadowing.enclosing.holder())
+    }
 }
 
 /// What a correlated `WITH` query reads around the subquery holding it, and

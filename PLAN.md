@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 17 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 18 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -434,12 +434,33 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   recursive `WITH` query's scalar subquery output keeps the subquery's type
   (`(SELECT 1)` is an integer, not text), and an ambiguous `ORDER BY` or
   `GROUP BY` name reports its position (1129).
-- [ ] A correlated `WITH` query PostgreSQL does not inline (`MATERIALIZED`,
-  or volatile) runs once per run of the subquery holding it, shared by all
-  its readers there; pos3ql runs it again for each reader's scope: `SELECT
+- [x] A correlated `WITH` query PostgreSQL does not inline (`MATERIALIZED`,
+  volatile, or recursive) runs once per run of the subquery holding it,
+  shared by all its readers there, and again for the next run: `SELECT
   (WITH w AS MATERIALIZED (SELECT a + random() AS x) SELECT (SELECT x FROM
-  w) = (SELECT x FROM w)) FROM t` returns false where PostgreSQL returns
-  true. The restart needs the run of the holding subquery as its identity.
+  w) = (SELECT x FROM w)) FROM t` returns true, and `nextval` calls and
+  notices count once per outer row, for readers in the select list,
+  `WHERE`, joins, `LATERAL` items, set operations and nested subqueries, in
+  scalar, `EXISTS`, `IN`, `ARRAY` and `LATERAL` holders, and in routine
+  bodies. A reader finds the run by the holding query level's identity in
+  a fixed per-thread stack of subquery runs. A routine called in a nested
+  subquery of a view, SQL function or PL/pgSQL statement now resolves its
+  argument types against the levels around the subquery (`SELECT (SELECT
+  note(a)) FROM t` failed with `column "a" does not exist`) (1134).
+- [ ] A `WITH` query PostgreSQL runs once that calls a volatile function,
+  read past the rows an earlier read of it stopped at (`WITH w AS
+  MATERIALIZED (SELECT note(g) AS x FROM generate_series(1, 3) g) SELECT
+  (SELECT x FROM w LIMIT 1) + (SELECT sum(x) FROM w)`), fails with
+  `FEATURE_NOT_SUPPORTED`. PostgreSQL's CTE scan pulls the query's next
+  rows on demand; pos3ql runs a query by pushing its rows to a reader, so a
+  stopped run cannot be continued, and running it again would call the
+  volatile functions again for the rows already read. Continuing it needs a
+  run that can pause between rows.
+- [ ] `EXPLAIN` of a subquery holding a correlated recursive `WITH` query
+  (`EXPLAIN SELECT a, (WITH RECURSIVE w(x) AS (SELECT a UNION ALL SELECT x
+  + 1 FROM w WHERE x < 3) SELECT sum(x) FROM w) FROM t`) fails with `column
+  "a" does not exist`: the correlation check describes the recursive query
+  without the levels around the subquery. The statement itself runs.
 - [ ] `EXPLAIN` of a subquery's own `WITH` list: when any view exists, the
   statement's view expansion inlines a nested `MATERIALIZED` query (`Subquery
   Scan` instead of `CTE Scan` and its `CTE` InitPlan), and a nested recursive

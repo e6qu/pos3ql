@@ -166,6 +166,7 @@ mod outer_joins;
 pub(crate) mod postgres_memory;
 pub(crate) mod postgres_values;
 mod pullup;
+mod query_runs;
 pub(crate) mod transition_memory;
 pub(crate) use cte::expand_dml_ctes_schema;
 use cte::expand_set_tree_exec;
@@ -1461,18 +1462,19 @@ fn deferred_cte_store<'a>(
     Ok(DeferredCteStoreRef(address))
 }
 
-/// Starts a correlated deferred query over for the scope build `build`, as
-/// PostgreSQL rescans a CTE whose parameters changed: rows stored for an
-/// earlier build ran with another enclosing row. References in one build
-/// share its rows. The store, and the arrays it grew, are reused.
+/// Starts a correlated deferred query over for `run` (a run of the subquery
+/// holding it, or a scope build of a reader that inlines it), as PostgreSQL
+/// rescans a CTE whose parameters changed: rows stored for an earlier run
+/// ran with another enclosing row. References in one run share its rows.
+/// The store, and the arrays it grew, are reused.
 pub(crate) fn restart_correlated_cte<'a>(
     deferred: super::ast::DeferredCteQuery<'a>,
-    build: u64,
+    run: u64,
     arena: &'a Arena,
 ) -> Result<(), SqlError> {
     let store = deferred_cte_store(deferred, arena)?;
     let current = store.get();
-    if current.generation == build {
+    if current.generation == run {
         return Ok(());
     }
     if current.producing != 0 {
@@ -1485,7 +1487,7 @@ pub(crate) fn restart_correlated_cte<'a>(
     store.set(DeferredCteStore {
         count: 0,
         done: false,
-        generation: build,
+        generation: run,
         ..current
     });
     Ok(())
@@ -17131,6 +17133,9 @@ fn select_into_rows_mode<'a>(
     recycle_rows: bool,
     emit: &mut crate::sql::query::RowSink<'_>,
 ) -> Result<(), SqlError> {
+    // A query level run here, such as a `LATERAL` subquery for each row to
+    // its left, starts a run its `WITH` queries share.
+    let _run = query_runs::enter(statement);
     let statement = expand_select_record_calls(statement, storage, txid, arena, outer)?;
     let statement = pullup::pull_up_subqueries(statement, storage, txid, arena, outer)?;
     // `min` and `max` of a local table read the first row of each ordered

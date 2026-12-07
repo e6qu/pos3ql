@@ -7104,6 +7104,57 @@ pub(crate) fn select_streams_with_calls(select: &Select<'_>, storage: &Storage, 
     !select_contains_function(&rest, &calls)
 }
 
+/// Whether a write reads an ordinary query of its `WITH` list more than
+/// once, directly or through later queries of the list, and that query
+/// calls a user routine, itself or through a `WITH` query it reads.
+/// PostgreSQL runs such a query once, computing each row when a reader
+/// first pulls it: one reader can read it row by row between the rows the
+/// write changes, and a later reader read on from there, so the routine
+/// sees the rows written before.
+pub(crate) fn write_shares_query_with_calls(
+    ctes: &[Cte<'_>],
+    statement: &Stmt<'_>,
+    storage: &Storage,
+    txid: u32,
+    arena: &Arena,
+) -> Result<bool, SqlError> {
+    let mark = arena.mark();
+    let shared = (|| {
+        // A query of the list reads only the queries before it.
+        let calls = arena
+            .alloc_slice_with(ctes.len(), |_| false)
+            .map_err(|_| arena_full())?;
+        for (index, cte) in ctes.iter().enumerate() {
+            calls[index] = cte.dml.is_none()
+                && !cte.recursive
+                && (select_calls_user_routines(cte.query, storage, txid)
+                    || ctes[..index]
+                        .iter()
+                        .zip(calls.iter())
+                        .any(|(read, &calls)| {
+                            calls && select_references(cte.query, read.name) > 0
+                        }));
+        }
+        // Its readers are the statement's and the later queries'.
+        Ok(ctes
+            .iter()
+            .zip(calls.iter())
+            .enumerate()
+            .any(|(index, (cte, &calls))| {
+                calls
+                    && statement_references(statement, cte.name)
+                        + ctes[index + 1..]
+                            .iter()
+                            .map(|reader| cte_references(reader, cte.name))
+                            .sum::<usize>()
+                        > 1
+            }))
+    })();
+    // SAFETY: the flags allocated after `mark` are not read past here.
+    unsafe { arena.rewind_to(mark) };
+    shared
+}
+
 /// Whether a query calls a user-defined function or aggregate anywhere.
 pub(crate) fn select_calls_user_routines(
     select: &Select<'_>,

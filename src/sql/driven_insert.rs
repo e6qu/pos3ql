@@ -67,7 +67,9 @@ impl<'a> DrivenInsert<'a> {
     /// a table without rules, or `None` when the retained reader does not
     /// run its source. Rows before `next` were written by earlier attempts,
     /// and `progress` keeps the source values of an unfinished row `next`:
-    /// the reader skips past them.
+    /// the reader skips past them. With `deferred`, the statement arena, the
+    /// source reads the ordinary `WITH` queries the statement runs once from
+    /// stores there, and a `UNION ALL` source reads its queries in turn.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn open(
         storage: &Storage,
@@ -80,13 +82,23 @@ impl<'a> DrivenInsert<'a> {
         buffers: &mut crate::storage::RowCursorBuffers,
         next: usize,
         progress: &exec::RowProgress,
+        deferred: Option<&'a Arena>,
+        sequences: &dyn SequenceAccess,
     ) -> Result<Option<Self>, SqlError> {
+        let sequences = Some(sequences);
         let skip = next + usize::from(progress.keeps_source_row(next));
         let Stmt::Insert(insert) = statement else {
             return Ok(None);
         };
         let Some(select) = insert.select else {
             return Ok(None);
+        };
+        let select = match (deferred, select.set_body) {
+            (Some(_), Some(_)) => match query::appended_select(select, storage, txn.txid, block)? {
+                Some(appended) => appended,
+                None => return Ok(None),
+            },
+            _ => select,
         };
         let Some(crate::storage::ResolvedRelation::Table(table)) =
             storage.resolve_relation(insert.table.schema, insert.table.name, txn.txid)
@@ -111,7 +123,7 @@ impl<'a> DrivenInsert<'a> {
         storage.set_read_snapshot(snapshot);
         let opened = query::without_routine_invocations(|| {
             query::RetainedSelect::open_driven_source(
-                storage, txn.txid, select, params, block, responder,
+                storage, txn.txid, select, params, block, responder, deferred,
             )
         });
         let mut reader = match opened {
@@ -143,6 +155,7 @@ impl<'a> DrivenInsert<'a> {
                     crate::storage::CursorScratch::Reader(&mut *buffers),
                     work,
                     params,
+                    sequences,
                 )? {
                     return Err(sql_err!(
                         sqlstate::INTERNAL_ERROR,
@@ -406,6 +419,8 @@ impl Engine {
             self.shared.storage.set_read_snapshot(snapshot);
             let next = {
                 let (work, buffers) = self.work.cursor_parts();
+                let sequences =
+                    sequence::SeqEval::new(&self.shared.storage, guc.seq_session(), txid);
                 query::with_routine_invocation_scope(
                     Some(query::RoutineInvocationContext::new(writes, owner)),
                     || {
@@ -417,6 +432,7 @@ impl Engine {
                             crate::storage::CursorScratch::Reader(&mut *buffers),
                             work,
                             params,
+                            Some(&sequences),
                         )
                     },
                 )

@@ -993,6 +993,8 @@ impl<'a> JoinState<'a> {
                     .transpose(),
                     None => next_source_row(
                         &mut level.scan.source,
+                        storage,
+                        None,
                         state_arena,
                         scratch.reborrow(),
                         level.scan.decoded_columns,
@@ -1201,6 +1203,8 @@ impl<'a> JoinState<'a> {
             let mark = state_arena.mark();
             let row = next_source_row(
                 &mut level.scan.source,
+                storage,
+                None,
                 state_arena,
                 scratch.reborrow(),
                 level.scan.decoded_columns,

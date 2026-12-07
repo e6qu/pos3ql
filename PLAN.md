@@ -464,15 +464,17 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   `UNION ALL`, a sort whose output nothing postpones, an aggregate without
   `GROUP BY`, and a query without `FROM` run whole at the first read, as
   PostgreSQL's plan computes them. A producer whose readers' read positions
-  do not fit the arena is not opened (1144). Everything the producer keeps,
-  its column types included, is in the persistent tail, so a correlated
-  reader whose outer scan waits on storage continues it (forced-spill 1144
-  failed with `cannot cast type integer to boolean[]`).
+  do not fit the arena is not opened (1144). A query reading another
+  `WITH` query (`v AS (SELECT x * 10 AS y FROM w)`) pulls that query's rows
+  through its store as a retained source, so both run once and their calls
+  interleave as PostgreSQL's CTE scans interleave them (1146). Everything
+  the producer keeps, its column types included, is in the persistent tail,
+  so a correlated reader whose outer scan waits on storage continues it
+  (forced-spill 1144 failed with `cannot cast type integer to boolean[]`).
 - [ ] A non-recursive `WITH` query the producer cannot pull still runs again
   from its first row when read past a stop, and fails with
   `FEATURE_NOT_SUPPORTED` if it calls a volatile or user-defined function:
-  a query reading another `WITH` query (`v AS (SELECT x * 10 AS y FROM
-  w)`), a sort with volatile output (`SELECT note(a) FROM t ORDER BY a`),
+  a sort with volatile output (`SELECT note(a) FROM t ORDER BY a`),
   a grouping, a window function or set-returning output, a nested `WITH`,
   more than eight `UNION ALL` queries, readers whose read positions do not
   fit the statement arena, a run under `EXPLAIN ANALYZE` (retained readers
@@ -558,18 +560,47 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   rows each FETCH returns.
 - [ ] A row-locking cursor over a join locks each row as FETCH returns it;
   today the first FETCH locks every joined row.
-- [ ] A `WITH` query that one reader of a materialized `INSERT ... SELECT`
-  source reads row by row and a later reader reads whole (an aggregate, a
-  sort or a join over it) runs its calls as the source materializes; in
-  PostgreSQL the first reader's rows see the rows inserted before them:
-  with `f` counting `t`'s rows, `WITH c AS (SELECT f() AS n FROM s) INSERT
-  INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c` inserts 0, 1, 2
-  and 3 where pos3ql inserts 0, 0, 0 and 3: the aggregate reader is not
-  split (`deferred_source.rs`), so `c` runs whole as the source
-  materializes, before the first row is written. The insert needs to write
-  each row as its reader pulls it from `c`'s paused run: the driven insert
-  (`driven_insert.rs`) reading a deferred `WITH` query and calling user
-  routines between rows.
+- [x] A `WITH` query a write reads more than once and that calls a user
+  routine, itself or through a `WITH` query it reads, runs once, each row
+  computed when a reader first pulls it: `WITH c AS (SELECT f() AS n FROM
+  s) INSERT INTO t SELECT n FROM c UNION ALL SELECT count(*) FROM c`, with
+  `f` counting `t`'s rows, inserts 0, 1, 2 and 3 (pos3ql inserted 0, 0, 0
+  and 3). The driven insert (`driven_insert.rs`) reads such a query from
+  the statement arena's store as a retained source, so its first reader
+  writes each row before pulling the next and a later reader (an
+  aggregate, a filter, a grouping, a sort) reads the rows already computed;
+  a data-modifying `WITH` query's `INSERT` reads the queries before it the
+  same way. `UPDATE ... FROM` and `DELETE ... USING` run a `WITH` query
+  they join whole before changing a row, as PostgreSQL's hash or merge join
+  does (each call ran once per changed row, seeing the sums already
+  changed). Row triggers, `RETURNING`, `ON CONFLICT`, parameters,
+  `nextval`, errors and savepoints match (1145). Along the way: a
+  non-volatile SQL function's statements read under the calling
+  statement's snapshot, as PostgreSQL runs a read-only function under its
+  caller's active snapshot (each read the latest rows, so a `STABLE`
+  function saw rows its calling statement had just written); a statement
+  with a `WITH` list that rules rewrite into more than one query fails with
+  PostgreSQL's `WITH cannot be used in a query that is rewritten by rules
+  into multiple queries` (pos3ql ran the `WITH` queries for each); and a
+  routine is named by PostgreSQL's `func_name`, so `CREATE FUNCTION
+  out(int)` and `DROP FUNCTION out(int)` are syntax errors while `CALL
+  left()`, `CREATE FUNCTION public.select(int)` and `DROP FUNCTION out` are
+  not (1147).
+- [ ] A write's `WITH` query read row by row in some shapes still runs whole
+  before the first row is written: a data-modifying `WITH` query and the main
+  statement that both read `c` each run their own run of it (`WITH c AS
+  (SELECT k, cnt() AS n FROM s), w AS (INSERT INTO t SELECT k, n FROM c
+  RETURNING n) INSERT INTO log SELECT n FROM w UNION ALL SELECT sum(n) FROM c`
+  runs `c`'s calls again for the main statement, whose sum is 9 where
+  PostgreSQL's is 3), as each expansion of the `WITH` list builds its own
+  store; and a reader that reaches the query through a join, a `FROM` subquery
+  or an inlined `WITH` query (`v AS (SELECT a * 10 + c AS n FROM w)` read
+  once), a call in an appended branch's expressions, a sorted reader while
+  object storage is on (the retained sort holds its rows in memory, where the
+  general executor sorts in external runs), a routine body's statement, or
+  `EXPLAIN ANALYZE` materializes the source first. Each needs the driven
+  insert's retained reader to read a deferred store through that shape, and
+  the stores to outlive one expansion of the list.
 - [x] Constant folding of aggregate arguments, filters and orderings, window
   specifications, `FROM` subqueries, `MERGE` into a view, join conditions
   inside a parenthesized join and custom plan parameters: folding raises an

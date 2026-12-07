@@ -132,6 +132,7 @@ pub(crate) use cte::{
 pub(crate) use cte::{bind_stored_level_expression, captured_type_oid};
 pub(crate) use cte::{
     select_calls_user_routines, select_reads_repeatably, select_streams_with_calls,
+    write_shares_query_with_calls,
 };
 pub(crate) use view_write::NotAutoUpdatable;
 pub use view_write::{
@@ -1392,6 +1393,11 @@ struct DeferredProducer<'a> {
     target: &'a [ColType],
     /// A row is being run; a read of the store from inside it fails.
     running: bool,
+    /// The current query's row whose evaluation handed a routine call to
+    /// the engine, with the invocation log position it started at: the next
+    /// read evaluates that row again from there, replaying the finished
+    /// call, as a write driven row by row completes the call and reads on.
+    resume: Option<Option<InvocationPosition>>,
 }
 
 /// The `UNION ALL` queries one producer reads, as a retained stream's
@@ -1407,6 +1413,7 @@ impl<'a> DeferredProducer<'a> {
     fn close(&mut self) {
         self.readers = Default::default();
         self.next = self.count;
+        self.resume = None;
     }
 
     /// Runs the query's next row into `arena`'s persistent tail; `None` at
@@ -1421,7 +1428,7 @@ impl<'a> DeferredProducer<'a> {
                 .as_mut()
                 .expect("an unfinished query keeps its reader");
             let mark = arena.mark();
-            let row = pulled_row(reader, block, self.target, arena, read);
+            let row = pulled_row(reader, block, self.target, &mut self.resume, arena, read);
             // SAFETY: the row kept is encoded in the persistent tail; the
             // values it was built from are scratch.
             unsafe { arena.rewind_to(mark) };
@@ -1438,8 +1445,55 @@ impl<'a> DeferredProducer<'a> {
 }
 
 /// One row of a pulled query's reader, filtered, projected, converted to the
-/// query's column types and encoded in `arena`'s persistent tail.
+/// query's column types and encoded in `arena`'s persistent tail. A row
+/// whose evaluation hands a call off stays prepared in `resume`.
 fn pulled_row<'a>(
+    reader: &mut RetainedSelect<'a>,
+    block: &'a Arena,
+    target: &[ColType],
+    resume: &mut Option<Option<InvocationPosition>>,
+    arena: &'a Arena,
+    read: DeferredCteRead<'_, 'a>,
+) -> Result<Option<&'a [u8]>, SqlError> {
+    let storage = read.storage;
+    loop {
+        check_timeout()?;
+        let start = match resume.take() {
+            Some(start) => {
+                seek_active_invocations(start)?;
+                start
+            }
+            None => {
+                if !reader.prepare_statement_row(
+                    storage,
+                    read.txid,
+                    crate::sql::datetime::now_micros(),
+                    block,
+                    crate::storage::CursorScratch::Statement,
+                    arena,
+                    read.params,
+                    read.sequences,
+                )? {
+                    return Ok(None);
+                }
+                active_invocation_position()
+            }
+        };
+        match pulled_row_values(reader, block, target, arena, read) {
+            Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => {
+                *resume = Some(start);
+                return Err(error);
+            }
+            Ok(None) => continue,
+            Ok(Some(row)) => return Ok(Some(row)),
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// [`pulled_row`] for the reader's prepared row: `None` when its filter
+/// rejects or its bounds skip it.
+fn pulled_row_values<'a>(
     reader: &mut RetainedSelect<'a>,
     block: &'a Arena,
     target: &[ColType],
@@ -1447,21 +1501,27 @@ fn pulled_row<'a>(
     read: DeferredCteRead<'_, 'a>,
 ) -> Result<Option<&'a [u8]>, SqlError> {
     let (storage, txid, params) = (read.storage, read.txid, read.params);
-    loop {
-        check_timeout()?;
-        if !reader.prepare_statement_row(
-            storage,
-            txid,
-            crate::sql::datetime::now_micros(),
-            block,
-            crate::storage::CursorScratch::Statement,
-            arena,
-            params,
-        )? {
-            return Ok(None);
-        }
-        let mark = arena.mark();
-        if !reader.evaluate_statement_predicate(
+    let mark = arena.mark();
+    if !reader.evaluate_statement_predicate(
+        storage,
+        txid,
+        arena,
+        params,
+        read.sequences,
+        None,
+        arena,
+    )? || reader.skip_statement_row()
+    {
+        reader.finish_statement_row(block, false);
+        // SAFETY: the rejected row's values were dropped.
+        unsafe { arena.rewind_to(mark) };
+        return Ok(None);
+    }
+    let mut values = [Datum::Null; MAX_PROJ];
+    let mut width = 0usize;
+    for index in 0..reader.statement_items_len() {
+        for value in reader.evaluate_statement_item(
+            index,
             storage,
             txid,
             arena,
@@ -1469,50 +1529,30 @@ fn pulled_row<'a>(
             read.sequences,
             None,
             arena,
-        )? || reader.skip_statement_row()
-        {
-            reader.finish_statement_row(block, false);
-            // SAFETY: the rejected row's values were dropped.
-            unsafe { arena.rewind_to(mark) };
-            continue;
+        )? {
+            let Some(slot) = values.get_mut(width) else {
+                return Err(sql_err!(
+                    sqlstate::PROGRAM_LIMIT_EXCEEDED,
+                    "target lists can have at most {} entries",
+                    MAX_PROJ
+                ));
+            };
+            *slot = *value;
+            width += 1;
         }
-        let mut values = [Datum::Null; MAX_PROJ];
-        let mut width = 0usize;
-        for index in 0..reader.statement_items_len() {
-            for value in reader.evaluate_statement_item(
-                index,
-                storage,
-                txid,
-                arena,
-                params,
-                read.sequences,
-                None,
-                arena,
-            )? {
-                let Some(slot) = values.get_mut(width) else {
-                    return Err(sql_err!(
-                        sqlstate::PROGRAM_LIMIT_EXCEEDED,
-                        "target lists can have at most {} entries",
-                        MAX_PROJ
-                    ));
-                };
-                *slot = *value;
-                width += 1;
-            }
-        }
-        if width != target.len() {
-            return Err(sql_err!(
-                sqlstate::SYNTAX_ERROR,
-                "each UNION query must have the same number of columns"
-            ));
-        }
-        for (value, &column) in values[..width].iter_mut().zip(target) {
-            *value = setops::coerce_set_value(*value, column, arena)?;
-        }
-        let row = super::exec::encode_projected_persistent_pub(&values[..width], arena)?;
-        reader.finish_statement_row(block, true);
-        return Ok(Some(row));
     }
+    if width != target.len() {
+        return Err(sql_err!(
+            sqlstate::SYNTAX_ERROR,
+            "each UNION query must have the same number of columns"
+        ));
+    }
+    for (value, &column) in values[..width].iter_mut().zip(target) {
+        *value = setops::coerce_set_value(*value, column, arena)?;
+    }
+    let row = super::exec::encode_projected_persistent_pub(&values[..width], arena)?;
+    reader.finish_statement_row(block, true);
+    Ok(Some(row))
 }
 
 /// The queries of a deferred query's `UNION ALL`, in the order PostgreSQL's
@@ -1750,14 +1790,16 @@ fn open_deferred_producer<'a>(
             count,
             target,
             running: false,
+            resume: None,
         })
         .map_err(|_| arena_full())?;
     Ok(Some(core::ptr::from_mut(producer)))
 }
 
 /// Row `index` of a deferred query a producer runs, running the rows before
-/// it that no reader read yet; `None` past its last row. A failed row ends
-/// the run: the next read runs the query again from its first row, as the
+/// it that no reader read yet; `None` past its last row. A row that hands a
+/// routine call off stays the next one to run; any other failure ends the
+/// run: the next read runs the query again from its first row, as the
 /// attempt that failed is abandoned.
 fn pulled_deferred_row<'a>(
     deferred: super::ast::DeferredCteQuery<'a>,
@@ -1798,6 +1840,12 @@ fn pulled_deferred_row<'a>(
                 let mut current = store.get();
                 current.done = true;
                 store.set(current);
+            }
+            // The row stays prepared: a reader that completes the call
+            // reads it again, as a write driven row by row does. An attempt
+            // that stops for the call instead runs in a fresh arena.
+            Err(error) if error.sqlstate == sqlstate::INTERNAL_ROUTINE_INVOCATION => {
+                return Err(error);
             }
             Err(error) => {
                 producer.close();
@@ -2232,6 +2280,44 @@ pub(crate) fn read_deferred_cte<'a>(
     }
     record_cte_storage(deferred.block, store.rows());
     Ok(store.rows())
+}
+
+/// Row `index` of a deferred ordinary `WITH` query, for a reader that keeps
+/// its own position, as a `CTE Scan` reads its tuplestore: a paused run
+/// continues to that row; `None` past the query's last row. A query no
+/// producer can pause runs whole at the first read past its stored rows.
+pub(crate) fn deferred_cte_row<'a>(
+    deferred: super::ast::DeferredCteQuery<'a>,
+    index: usize,
+    arena: &'a Arena,
+    read: DeferredCteRead<'_, 'a>,
+) -> Result<Option<&'a [u8]>, SqlError> {
+    let store = deferred_cte_store(deferred, arena)?;
+    if let Some(row) = store.rows().get(index) {
+        return Ok(Some(*row));
+    }
+    if store.get().done {
+        return Ok(None);
+    }
+    if let DeferredRun::Pulled(producer) = deferred_run(deferred, store, arena, read)? {
+        return pulled_deferred_row(deferred, store, producer, index, arena, read);
+    }
+    if store.get().count == 0 && store.get().producing == 0 {
+        run_deferred_cte(
+            deferred,
+            Some(store),
+            usize::MAX,
+            arena,
+            read,
+            &mut |_, _| Ok(true),
+        )?;
+        return Ok(store.rows().get(index).copied());
+    }
+    Err(sql_err!(
+        sqlstate::INTERNAL_ERROR,
+        "WITH query \"{}\" was read past the rows an unfinished run stored",
+        deferred.name
+    ))
 }
 
 /// Under `EXPLAIN ANALYZE`, records the memory the tuplestore of the `WITH`

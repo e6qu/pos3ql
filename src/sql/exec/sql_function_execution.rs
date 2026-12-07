@@ -53,6 +53,11 @@ struct SqlSource {
     /// A volatile function's statements read the catalog as it is when they
     /// run; others read it under the calling statement's snapshot.
     catalog_reads: query::CatalogReads,
+    /// The calling statement's read and commit snapshots, which a
+    /// non-volatile function's statements read under, as PostgreSQL runs a
+    /// read-only function under its caller's active snapshot. A volatile
+    /// function's statements each take a new snapshot.
+    caller_snapshot: Option<(u32, u64)>,
 }
 
 impl SqlSource {
@@ -712,6 +717,10 @@ impl SqlExecution {
             } else {
                 context.txn.enter_trigger_sql(context.host.storage())?
             };
+            let caller_snapshot = self
+                .source
+                .caller_snapshot
+                .map(|(read, commit)| context.host.storage().cursor_snapshot(read, commit));
             let result = {
                 let mut statement_context = TriggerExecContext {
                     host: context.host.reborrow(),
@@ -752,6 +761,7 @@ impl SqlExecution {
                     }
                 }
             };
+            drop(caller_snapshot);
             match result {
                 Err(error) if control_flow::is_execution_wait(&error) => {
                     self.command = Some(command.suspend());
@@ -1380,6 +1390,12 @@ pub(in crate::sql) fn execute_sql_function<'a>(
                 } else {
                     query::CatalogReads::Statement
                 },
+                caller_snapshot: (routine.attributes.volatility
+                    != crate::storage::RoutineVolatility::Volatile)
+                    .then(|| {
+                        let storage = context.storage();
+                        (storage.read_snapshot(), storage.commit_snapshot())
+                    }),
             },
             arguments,
             result,

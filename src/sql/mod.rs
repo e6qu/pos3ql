@@ -17649,7 +17649,20 @@ impl Engine {
         (sqlprep, cursors): StatementServices<'_>,
         responder: &mut Responder,
     ) -> Result<Option<&'a [(&'a str, &'a ast::MaterializedCte<'a>)]>, SqlError> {
+        let role = guc.session_replication_role();
         if !with.iter().any(|c| c.dml.is_some()) {
+            // A statement without a `WITH` list may be rewritten into several.
+            if let query::CteReader::Statement(statement) = main
+                && !with.is_empty()
+            {
+                rule_rewrite::check_with_main_statement(
+                    &self.shared.storage,
+                    txn.txid,
+                    role,
+                    statement,
+                    arena,
+                )?;
+            }
             return Ok(None);
         }
         // Analysis precedes every side effect: a duplicate name or an
@@ -17658,14 +17671,17 @@ impl Engine {
         query::check_with_names(with)?;
         for cte in with {
             if let Some(dml) = cte.dml {
-                rule_rewrite::check_with_query(
-                    &self.shared.storage,
-                    txn.txid,
-                    guc.session_replication_role(),
-                    dml,
-                    arena,
-                )?;
+                rule_rewrite::check_with_query(&self.shared.storage, txn.txid, role, dml, arena)?;
             }
+        }
+        if let query::CteReader::Statement(statement) = main {
+            rule_rewrite::check_with_main_statement(
+                &self.shared.storage,
+                txn.txid,
+                role,
+                statement,
+                arena,
+            )?;
         }
         let deferred = query::with_active_routine_invocations(|context| {
             context.map(|(invocations, _)| invocations.hold_output_for_write_queries())
@@ -18040,6 +18056,7 @@ impl Engine {
                 progress,
                 arena,
                 txn,
+                guc,
                 responder,
             ) {
                 // SAFETY: as above.
@@ -18129,6 +18146,7 @@ impl Engine {
         progress: &exec::RowProgress,
         arena: &Arena,
         txn: &mut TxnState,
+        guc: &GucState,
         responder: &mut Responder,
     ) -> Result<Option<KeptDriven>, SqlError> {
         if !matches!(with[index].dml, Some(Stmt::Insert(insert)) if insert.select.is_some()) {
@@ -18161,6 +18179,17 @@ impl Engine {
                 .map_err(|_| query::arena_full_pub())?;
         }
         let (dml, _) = self.analyze_dml_cte(with, index, earlier.as_slice(), txn, block, params)?;
+        // Ordinary queries before it that its source reads more than once
+        // keep their stores in the statement arena, as the main write's do.
+        let shared = statement_arena.keeps_finalized()
+            && !query::instrument::active()
+            && query::write_shares_query_with_calls(
+                &with[..index],
+                dml,
+                &self.shared.storage,
+                txn.txid,
+                statement_arena,
+            )?;
         let (work, buffers) = self.work.cursor_parts();
         DrivenInsert::open(
             &self.shared.storage,
@@ -18173,6 +18202,8 @@ impl Engine {
             buffers,
             read,
             progress,
+            shared.then_some(statement_arena),
+            &sequence::SeqEval::new(&self.shared.storage, guc.seq_session(), txn.txid),
         )
         // SAFETY: the reader lives in the persistent block and reads the
         // statement's syntax and parameters, which outlive the statement's
@@ -20799,6 +20830,7 @@ impl Engine {
                     crate::storage::CursorScratch::Reader(&mut *buffers),
                     work,
                     params,
+                    None,
                 )
             };
             let next = match next {
@@ -23872,8 +23904,28 @@ impl Engine {
         let Some(select) = insert.select else {
             return Ok(None);
         };
+        // A query of the `WITH` list read more than once whose calls run
+        // between the written rows is read from the statement arena's
+        // stores, so each of its rows runs when a reader first reads it.
+        // `EXPLAIN ANALYZE` counts its nodes in the general executor, and
+        // only a root arena keeps the runs paused between rows.
+        let shared = match with {
+            Some((ctes, _)) if arena.keeps_finalized() && !query::instrument::active() => {
+                match query::write_shares_query_with_calls(
+                    ctes,
+                    statement,
+                    &self.shared.storage,
+                    txn.txid,
+                    arena,
+                ) {
+                    Ok(shared) => shared,
+                    Err(error) => return Ok(Some(Err(error))),
+                }
+            }
+            _ => false,
+        };
         let driven = match with {
-            Some((ctes, _)) => insert_reads_write_query(ctes, statement),
+            Some((ctes, _)) => shared || insert_reads_write_query(ctes, statement),
             // A user routine's results stay in the statement arena's
             // retained tail for the statement, so a source of any length
             // that calls one materializes, its output calls still running
@@ -23921,6 +23973,8 @@ impl Engine {
                 buffers,
                 progress.resume_index(),
                 progress,
+                shared.then_some(arena),
+                &sequence::SeqEval::new(&self.shared.storage, guc.seq_session(), txn.txid),
             )
         };
         let mut driven = match opened {

@@ -66,16 +66,8 @@ pub(crate) fn expand_ctes_in<'a>(
         arena,
         None,
         None,
-        |context| {
-            subst_select_body(
-                sel,
-                Subst {
-                    analysis_outer: outer,
-                    ..context
-                },
-                arena,
-            )
-        },
+        outer,
+        |context| subst_select_body(sel, context, arena),
     )
 }
 
@@ -410,6 +402,7 @@ fn expand_ctes_with_path<'a>(
         arena,
         None,
         None,
+        None,
         |context| subst_select_body(sel, context, arena),
     )
 }
@@ -429,6 +422,7 @@ fn with_schema_context<'a, 's, R>(
     arena: &'a Arena,
     mut visit: Option<&mut dyn FnMut(ScopedCte<'a>) -> Result<(), SqlError>>,
     mut planned: Option<&mut PlannedCtes<'_, 'a>>,
+    outer: Option<&dyn crate::sql::eval::ColumnLookup<'a>>,
     build: impl for<'c> FnOnce(Subst<'c, 'a, 's, 'a>) -> Result<R, SqlError>,
 ) -> Result<R, SqlError> {
     // Resolve CTEs in dependency order so each reads only resolved ones.
@@ -452,7 +446,7 @@ fn with_schema_context<'a, 's, R>(
             shallow: false,
             enclosing: None,
             deferred_inline: &[],
-            analysis_outer: None,
+            analysis_outer: outer,
         };
         let self_references = select_references(cte.query, cte.name);
         if (cte.search.is_some() || cte.cycle.is_some()) && (!cte.recursive || self_references == 0)
@@ -486,7 +480,7 @@ fn with_schema_context<'a, 's, R>(
         } else if cte.recursive && self_references > 0 {
             let root = CteOuter {
                 levels: None,
-                root: planned.as_ref().and_then(|planned| planned.outer),
+                root: outer,
                 root_levels: true,
             };
             let entry = describe_recursive_materialized(cte, context, root, storage, txid, arena)?;
@@ -512,7 +506,7 @@ fn with_schema_context<'a, 's, R>(
                     shallow: false,
                     enclosing: None,
                     deferred_inline: &[],
-                    analysis_outer: None,
+                    analysis_outer: outer,
                 };
                 planned
                     .list
@@ -540,7 +534,7 @@ fn with_schema_context<'a, 's, R>(
                     shallow: false,
                     enclosing: None,
                     deferred_inline: &[],
-                    analysis_outer: None,
+                    analysis_outer: outer,
                 };
                 visit(ScopedCte::Select(subst_select(cte.query, context, arena)?))?;
             }
@@ -549,7 +543,7 @@ fn with_schema_context<'a, 's, R>(
             if !cte.columns.is_empty() {
                 let outer = CteOuter {
                     levels: None,
-                    root: planned.as_ref().and_then(|planned| planned.outer),
+                    root: outer,
                     root_levels: true,
                 };
                 check_query_columns(cte, query, outer, storage, txid, arena)?;
@@ -577,7 +571,7 @@ fn with_schema_context<'a, 's, R>(
                     arena,
                     CteOuter {
                         levels: None,
-                        root: planned.outer,
+                        root: outer,
                         root_levels: true,
                     },
                     None,
@@ -618,7 +612,7 @@ fn with_schema_context<'a, 's, R>(
         shallow: false,
         enclosing: None,
         deferred_inline: &[],
-        analysis_outer: None,
+        analysis_outer: outer,
     };
     build(context)
 }
@@ -663,9 +657,6 @@ pub(crate) enum PlannedCteQuery<'a> {
 /// the statement is expanded for planning.
 struct PlannedCtes<'l, 'a> {
     root_references: &'l dyn Fn(&str) -> usize,
-    /// The types of the query levels around the statement, for a subquery
-    /// planned on its own.
-    outer: Option<&'l dyn crate::sql::eval::ColumnLookup<'a>>,
     list: ArenaList<'a, PlannedCte<'a>>,
 }
 
@@ -684,9 +675,6 @@ pub(crate) fn expand_ctes_for_plan<'a>(
     let types = outer.map(super::scope::OuterColumnTypes);
     let mut planned = PlannedCtes {
         root_references: &references,
-        outer: types
-            .as_ref()
-            .map(|types| types as &dyn crate::sql::eval::ColumnLookup<'a>),
         list: ArenaList::new(arena),
     };
     let expanded = with_schema_context(
@@ -700,6 +688,9 @@ pub(crate) fn expand_ctes_for_plan<'a>(
         arena,
         None,
         Some(&mut planned),
+        types
+            .as_ref()
+            .map(|types| types as &dyn crate::sql::eval::ColumnLookup<'a>),
         |context| subst_select_body(sel, context, arena),
     )?;
     Ok((
@@ -735,6 +726,7 @@ pub(super) fn visit_cte_sources<'a>(
         arena,
         Some(visit),
         None,
+        None,
         |_| Ok(()),
     )
 }
@@ -758,6 +750,7 @@ pub(crate) fn expand_dml_ctes_schema<'a>(
         0,
         ViewReader::Session,
         arena,
+        None,
         None,
         None,
         |context| {
@@ -791,7 +784,6 @@ pub(crate) fn expand_dml_ctes_for_plan<'a>(
     let references = |name: &str| statement_references(statement, name);
     let mut planned = PlannedCtes {
         root_references: &references,
-        outer: None,
         list: ArenaList::new(arena),
     };
     let expanded = with_schema_context(
@@ -805,6 +797,7 @@ pub(crate) fn expand_dml_ctes_for_plan<'a>(
         arena,
         None,
         Some(&mut planned),
+        None,
         |context| {
             let statement = match statement {
                 Stmt::Insert(insert) => Stmt::Insert(subst_insert(insert, context, arena)?),
@@ -848,6 +841,7 @@ pub(crate) fn expand_from_schema<'a>(
         arena,
         None,
         None,
+        None,
         |context| {
             let expanded = subst_from(from, context, arena)?;
             Ok(&*arena.alloc(expanded).map_err(|_| arena_full())?)
@@ -876,6 +870,7 @@ pub(crate) fn expand_dml_from_schema<'a>(
         0,
         ViewReader::Session,
         arena,
+        None,
         None,
         None,
         |context| {

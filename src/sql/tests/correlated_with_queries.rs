@@ -249,3 +249,41 @@ fn correlated_with_queries_run_once_per_run_of_their_subquery() {
         }
     });
 }
+
+/// `EXPLAIN` of subqueries holding `WITH` queries that read the levels
+/// around them, at any depth: each query is described with those levels'
+/// columns. A recursive query in a subplan prints PostgreSQL's nodes; the
+/// relation names it repeats are numbered per query level.
+#[test]
+fn explain_describes_correlated_with_queries_with_their_levels() {
+    with_engine("explain-correlated-with", |engine, budget| {
+        for sql in [
+            "CREATE TABLE t (a int)",
+            "INSERT INTO t VALUES (1), (2)",
+            "CREATE TABLE u2 (b int)",
+            "INSERT INTO u2 VALUES (10), (20)",
+        ] {
+            run_with(engine, budget, sql);
+        }
+        for sql in [
+            "EXPLAIN (COSTS OFF) SELECT a, (WITH RECURSIVE w(x) AS (SELECT a \
+             UNION ALL SELECT x + 1 FROM w WHERE x < 3) SELECT sum(x) FROM w) FROM t",
+            "EXPLAIN (COSTS OFF) SELECT a, (WITH RECURSIVE w AS (SELECT a AS x \
+             UNION ALL SELECT x + 1 FROM w WHERE x < 3) SELECT sum(x) FROM w) FROM t",
+            "EXPLAIN (COSTS OFF) SELECT a, (SELECT (WITH RECURSIVE w(x) AS \
+             (SELECT a + b UNION ALL SELECT x + 1 FROM w WHERE x < 25) \
+             SELECT count(*) FROM w) FROM u2 LIMIT 1) FROM t",
+            "EXPLAIN (COSTS OFF) SELECT a FROM t WHERE EXISTS (WITH RECURSIVE w(x) AS \
+             (SELECT a UNION ALL SELECT x + 1 FROM w WHERE x < 3) SELECT 1 FROM w WHERE x = 3)",
+            "EXPLAIN (COSTS OFF, VERBOSE) SELECT a, (WITH RECURSIVE w(x) AS (SELECT a \
+             UNION ALL SELECT x + 1 FROM w WHERE x < 3) SELECT sum(x) FROM w) FROM t",
+        ] {
+            let plan = data_rows(&run_with(engine, budget, sql));
+            assert!(
+                plan.iter().any(|line| line.contains("Recursive Union"))
+                    && plan.iter().any(|line| line.contains("WorkTable Scan on w")),
+                "{sql}: {plan:?}"
+            );
+        }
+    });
+}

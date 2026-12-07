@@ -128,7 +128,7 @@ Each PR completes a related set of behavior and its tests.
 | Order | Milestone | Status | Depends on |
 |---|---|---|---|
 | 1 | [Isolate readers and bound cleanup](#isolate-readers-and-bound-cleanup) | Done | — |
-| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 17 executor, message and catalog items open) | — |
+| 2 | [Match PostgreSQL at the public interface](#match-postgresql-at-the-public-interface) | In progress (checks compare only the public interface; 18 executor, message and catalog items open) | — |
 | 3 | [Run SQL on a reloadable pool of CPU workers](#run-sql-on-a-reloadable-pool-of-cpu-workers) | In progress (reads, DML, their foreign-key checks, triggers and commits run side by side; DDL, `COPY`, `SET` and savepoints one at a time) | 1, 2 |
 | 4 | [Pause and resume the remaining paths](#pause-and-resume-the-remaining-paths) | In progress (pull executor) | — |
 | 5 | [Implement refused features](#implement-refused-features) | In progress | 2 |
@@ -456,11 +456,29 @@ Fixture numbers refer to `tests/external/differential_exact/`.
   stopped run cannot be continued, and running it again would call the
   volatile functions again for the rows already read. Continuing it needs a
   run that can pause between rows.
-- [ ] `EXPLAIN` of a subquery holding a correlated recursive `WITH` query
-  (`EXPLAIN SELECT a, (WITH RECURSIVE w(x) AS (SELECT a UNION ALL SELECT x
-  + 1 FROM w WHERE x < 3) SELECT sum(x) FROM w) FROM t`) fails with `column
-  "a" does not exist`: the correlation check describes the recursive query
-  without the levels around the subquery. The statement itself runs.
+- [x] A recursive `WITH` query, or one with a column list, inside a
+  subquery is described with the columns of the query levels around it,
+  at any depth, in `LATERAL` items, `EXISTS`, `IN` and `ARRAY` holders, and
+  in `EXPLAIN` run directly, through PL/pgSQL's `EXECUTE` or for a prepared
+  statement. `EXPLAIN SELECT a, (WITH RECURSIVE w(x) AS (SELECT a UNION ALL
+  SELECT x + 1 FROM w WHERE x < 3) SELECT sum(x) FROM w) FROM t` failed with
+  `column "a" does not exist`, and so did running `SELECT a, (SELECT (WITH
+  RECURSIVE w(x) AS (SELECT a + b UNION ALL ...) SELECT count(*) FROM w)
+  FROM u2 LIMIT 1) FROM t`, whose middle subquery was taken for
+  uncorrelated because the correlation check skipped nested `WITH` queries.
+  The check now reads each nested `WITH` query, and a FROM item that reads
+  the levels around it, with those levels' columns, so a subquery reading
+  only its own levels stays an InitPlan (1135).
+- [ ] `EXPLAIN` numbers a relation name repeated across nested subplans per
+  query level rather than over the statement's range table in subplan
+  order: a recursive `WITH` query in a subquery prints `WorkTable Scan on w
+  w_1` and `CTE Scan on w` where PostgreSQL prints `WorkTable Scan on w` and
+  `CTE Scan on w w_1`.
+- [ ] `EXPLAIN VERBOSE` of a `WITH` query in a subquery prints its output
+  columns by name (`Output: ?column?`, `Output: x`) where PostgreSQL prints
+  the expressions (`Output: (t.a + 1)`), and a `LATERAL` item's aggregate
+  output as `d.c` and an enclosing column unqualified where PostgreSQL
+  prints `(count(*))` and `t.a`.
 - [ ] `EXPLAIN` of a subquery's own `WITH` list: when any view exists, the
   statement's view expansion inlines a nested `MATERIALIZED` query (`Subquery
   Scan` instead of `CTE Scan` and its `CTE` InitPlan), and a nested recursive
